@@ -1,0 +1,22 @@
+{
+  "schema": "spacedeck/v1",
+  "ok": true,
+  "command": "run",
+  "results": [
+    {
+      "host": "queue1",
+      "status": "ok",
+      "exit": 0,
+      "stdout": "partial\n",
+      "stderr": "spacedeck: output passed 33554432 bytes and was truncated\n",
+      "duration_ms": 41
+    }
+  ],
+  "summary": {
+    "total": 1,
+    "ok": 1,
+    "failed": 0,
+    "unreachable": 0
+  },
+  "output_truncated": true
+}

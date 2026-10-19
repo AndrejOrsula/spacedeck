@@ -21,15 +21,16 @@ pub fn path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
-    if let Some(p) = std::env::var_os("SPACEDECK_CONFIG") {
+    // Empty reads as unset, as for the XDG variables: a literal empty
+    // path would resolve against whatever directory the command ran in.
+    if let Some(p) = std::env::var_os("SPACEDECK_CONFIG").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(p));
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .ok_or_else(|| {
-            "neither --config, $SPACEDECK_CONFIG, $XDG_CONFIG_HOME nor $HOME is set".to_owned()
-        })?;
+    let base = spacedeck::paths::config_home().ok_or_else(|| {
+        "neither --config, $SPACEDECK_CONFIG, an absolute $XDG_CONFIG_HOME nor an absolute $HOME \
+         is set"
+            .to_owned()
+    })?;
     Ok(base.join("spacedeck").join("config.toml"))
 }
 

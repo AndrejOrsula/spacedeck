@@ -164,13 +164,13 @@ impl CapacityPolicy {
 }
 
 #[cfg(feature = "system")]
-const PROBE_DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 #[cfg(feature = "system")]
 const COMMAND_DEADLINE_SECONDS: &str = "3";
 #[cfg(feature = "system")]
 const COMMAND_KILL_GRACE_SECONDS: &str = "1";
 #[cfg(feature = "system")]
-const OUTPUT_LIMIT: usize = 64 * 1024;
+pub(crate) const OUTPUT_LIMIT: usize = 64 * 1024;
 #[cfg(feature = "system")]
 const RECOVERY_FIELDS: [&str; 4] = [
     "gpu_recovery_action",
@@ -257,6 +257,11 @@ async fn probe_inner(transport: &dyn Transport, host: &Host) -> GpuRecovery {
         return GpuRecovery::unknown("GPU recovery query failed");
     };
 
+    parse_csv_observation(host, fields, &values)
+}
+
+#[cfg(feature = "system")]
+fn parse_csv_observation(host: &Host, fields: Vec<String>, values: &ExecOutcome) -> GpuRecovery {
     let csv_fields = std::iter::once("index".to_owned())
         .chain(std::iter::once("uuid".to_owned()))
         .chain(fields)
@@ -299,6 +304,11 @@ async fn fallback_query(transport: &dyn Transport, host: &Host) -> GpuRecovery {
     let Some(outcome) = run_target(transport, host, "-q").await else {
         return GpuRecovery::unknown("GPU recovery fallback query failed");
     };
+    parse_fallback_observation(host, &outcome)
+}
+
+#[cfg(feature = "system")]
+fn parse_fallback_observation(host: &Host, outcome: &ExecOutcome) -> GpuRecovery {
     let (cards, malformed, saw_card) = parse_query_output(&outcome.stdout, host.gpus);
     if !saw_card && host.gpus == 0 && outcome.exit == Some(0) && !outcome.truncated && !malformed {
         return GpuRecovery::unsupported();
@@ -373,6 +383,122 @@ fn select_recovery_fields(help: &str) -> Option<Vec<String>> {
         }
     }
     Some(found)
+}
+
+/// The folded protocol mirrors `probe_inner`, including its deliberately
+/// narrow fallback conditions. Rust verifies the shell's selected fields
+/// before interpreting any CSV.
+#[cfg(feature = "system")]
+pub(crate) fn placement_script() -> String {
+    use crate::placement_read::section;
+    let mut script = format!(
+        "sd_recovery_limit={OUTPUT_LIMIT}\nsd_recovery_grace={COMMAND_KILL_GRACE_SECONDS}\nsd_recovery_deadline={COMMAND_DEADLINE_SECONDS}\nsd_recovery_allowed={}\nsd_recovery() {{\n",
+        crate::render::sh_quote(&RECOVERY_FIELDS.join(",")),
+    );
+    section(&mut script, "readiness", READINESS_COMMAND, OUTPUT_LIMIT);
+    script.push_str(
+        r#"
+  [ "$sd_frame_exit" = 0 ] && [ "$sd_frame_truncated" = 0 ] || return
+  [ "$(cat "$sd_frame_dir/output")" = ready ] || return
+"#,
+    );
+    section(
+        &mut script,
+        "help",
+        "timeout -k \"$sd_recovery_grace\" \"$sd_recovery_deadline\" nvidia-smi --help-query-gpu",
+        OUTPUT_LIMIT,
+    );
+    script.push_str(
+        r#"
+  [ "$sd_frame_truncated" = 0 ] || return
+  case "$sd_frame_exit" in
+    0) ;;
+    124|125|126|127) return ;;
+    *) sd_capture fallback "$sd_recovery_limit" sd_fallback; return ;;
+  esac
+  sd_recovery_fields=$(awk -v allowed="$sd_recovery_allowed" '
+    BEGIN { n=split(allowed,names,","); for (i=1;i<=n;i++) supported[names[i]]=1 }
+    { line=$0; sub(/^[ \t\r]+/, "", line); sub(/^--query-gpu=/, "", line);
+      split(line, words, /[ \t\r]+/); token=words[1];
+      gsub(/^[,:`\047"]+|[,:`\047"]+$/, "", token);
+      if (supported[token] && !seen[token]++) {
+        printf "%s%s", sep, token; sep=",";
+      }
+    }' "$sd_frame_dir/output")
+"#,
+    );
+    section(
+        &mut script,
+        "fields",
+        "printf '%s\\n' \"$sd_recovery_fields\"",
+        OUTPUT_LIMIT,
+    );
+    script.push_str(r#"
+  if [ -z "$sd_recovery_fields" ]; then
+    sd_capture fallback "$sd_recovery_limit" sd_fallback
+  else
+    sd_capture query "$sd_recovery_limit" sd_csv
+  fi
+}
+sd_fallback() { timeout -k "$sd_recovery_grace" "$sd_recovery_deadline" nvidia-smi -q; }
+sd_csv() { timeout -k "$sd_recovery_grace" "$sd_recovery_deadline" nvidia-smi "--query-gpu=index,uuid,$sd_recovery_fields" --format=csv,noheader,nounits; }
+sd_recovery
+"#);
+    script
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn parse_placement(
+    host: &Host,
+    sections: &crate::placement_read::Sections,
+) -> GpuRecovery {
+    let Some(readiness) = sections.get("readiness") else {
+        return GpuRecovery::unknown("GPU recovery probe readiness failed");
+    };
+    if readiness.truncated || readiness.exit != Some(0) {
+        return GpuRecovery::unknown("GPU recovery probe readiness failed");
+    }
+    match readiness.stdout.trim() {
+        "absent" => return GpuRecovery::unsupported(),
+        "ready" => {}
+        _ => return GpuRecovery::unknown("numeric target timeout is unavailable"),
+    }
+    let Some(help) = sections.get("help") else {
+        return GpuRecovery::unknown("GPU recovery help query failed");
+    };
+    if help.truncated {
+        return GpuRecovery::unknown("GPU recovery help query was truncated");
+    }
+    let fields = if help.exit == Some(0) {
+        let Some(fields) = select_recovery_fields(&help.stdout) else {
+            return GpuRecovery::unknown("GPU recovery help output was malformed");
+        };
+        let Some(selected) = sections.get("fields") else {
+            return GpuRecovery::unknown("GPU recovery field selection was missing");
+        };
+        if selected.exit != Some(0)
+            || selected.truncated
+            || selected.stdout != format!("{}\n", fields.join(","))
+        {
+            return GpuRecovery::unknown("GPU recovery field selection disagreed");
+        }
+        fields
+    } else if target_wrapper_failed(help.exit) {
+        return GpuRecovery::unknown("GPU recovery help query failed");
+    } else {
+        Vec::new()
+    };
+    if fields.is_empty() {
+        sections.get("fallback").map_or_else(
+            || GpuRecovery::unknown("GPU recovery fallback query failed"),
+            |outcome| parse_fallback_observation(host, outcome),
+        )
+    } else {
+        sections.get("query").map_or_else(
+            || GpuRecovery::unknown("GPU recovery query failed"),
+            |outcome| parse_csv_observation(host, fields, outcome),
+        )
+    }
 }
 
 #[cfg(feature = "system")]
@@ -872,4 +998,142 @@ fn bounded_value(value: &str) -> String {
 
 fn bound_reason(reason: &str) -> String {
     bounded_value(reason)
+}
+
+#[cfg(all(test, feature = "system"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod folded_tests {
+    use super::*;
+    use crate::placement_read::Sections;
+
+    fn target() -> Host {
+        Host {
+            name: "folded".to_owned(),
+            addr: "unused.invalid".to_owned(),
+            local: false,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 1,
+            slots: 1,
+            slots_explicit: false,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        }
+    }
+
+    fn observation(stdout: &str, exit: i32) -> ExecOutcome {
+        ExecOutcome {
+            stdout: stdout.to_owned(),
+            exit: Some(exit),
+            ..ExecOutcome::default()
+        }
+    }
+
+    fn csv() -> Sections {
+        [
+            ("readiness", "ready\n"),
+            ("help", "gpu_recovery_action\n"),
+            ("fields", "gpu_recovery_action\n"),
+            ("query", "0, GPU-folded, None\n"),
+        ]
+        .into_iter()
+        .map(|(name, text)| (name.to_owned(), observation(text, 0)))
+        .collect()
+    }
+
+    #[test]
+    fn folded_readiness_distinguishes_absent_tools_and_unsupported_timeouts() {
+        for (text, expected) in [
+            ("absent\n", RecoveryState::Unsupported),
+            ("no_timeout\n", RecoveryState::Unknown),
+            ("no_numeric_timeout\n", RecoveryState::Unknown),
+            ("no_numeric_kill_timeout\n", RecoveryState::Unknown),
+        ] {
+            let mut sections = csv();
+            sections.insert("readiness".to_owned(), observation(text, 0));
+            assert_eq!(parse_placement(&target(), &sections).state, expected);
+        }
+        assert_eq!(
+            parse_placement(&target(), &Sections::new()).state,
+            RecoveryState::Unknown
+        );
+    }
+
+    #[test]
+    fn folded_help_failures_only_fall_back_when_the_vendor_query_is_runnable() {
+        for exit in [2, 124, 125, 126, 127] {
+            let mut sections = csv();
+            sections.insert("help".to_owned(), observation("", exit));
+            sections.insert(
+                "fallback".to_owned(),
+                observation(
+                    "GPU 0000:01:00.0\n    UUID : GPU-fallback\n    GPU Recovery Action : Reset\n",
+                    0,
+                ),
+            );
+            assert_eq!(
+                parse_placement(&target(), &sections).state,
+                if exit == 2 {
+                    RecoveryState::Unhealthy
+                } else {
+                    RecoveryState::Unknown
+                }
+            );
+        }
+        let mut sections = csv();
+        sections.insert("help".to_owned(), observation("name\n", 0));
+        sections.insert("fields".to_owned(), observation("\n", 0));
+        sections.insert(
+            "fallback".to_owned(),
+            observation(
+                "GPU 0000:01:00.0\n    UUID : GPU-fallback\n    GPU Recovery Action : Reset\n",
+                0,
+            ),
+        );
+        assert_eq!(
+            parse_placement(&target(), &sections).state,
+            RecoveryState::Unhealthy
+        );
+    }
+
+    #[test]
+    fn folded_truncation_and_field_disagreement_cannot_establish_health() {
+        assert_eq!(
+            parse_placement(&target(), &csv()).state,
+            RecoveryState::Healthy
+        );
+        for name in ["readiness", "help", "fields", "query"] {
+            let mut sections = csv();
+            sections.get_mut(name).unwrap().truncated = true;
+            assert_eq!(
+                parse_placement(&target(), &sections).state,
+                RecoveryState::Unknown,
+                "section={name}"
+            );
+        }
+        let mut sections = csv();
+        sections.get_mut("fields").unwrap().stdout = "remapped_rows.pending\n".to_owned();
+        assert_eq!(
+            parse_placement(&target(), &sections).state,
+            RecoveryState::Unknown
+        );
+        sections.get_mut("help").unwrap().stdout = "gpu_recovery_action".to_owned();
+        assert_eq!(
+            parse_placement(&target(), &sections).state,
+            RecoveryState::Unknown
+        );
+    }
+
+    #[test]
+    fn folded_partial_csv_keeps_an_unhealthy_card_actionable() {
+        let mut sections = csv();
+        sections.insert("query".to_owned(), observation("0, GPU-folded, Reset\n", 2));
+        sections.get_mut("query").unwrap().truncated = true;
+        let recovery = parse_placement(&target(), &sections);
+        assert_eq!(recovery.state, RecoveryState::Unhealthy);
+        assert!(recovery.error.is_some());
+        assert_eq!(CapacityPolicy::for_host(&target(), recovery).effective, 0);
+    }
 }

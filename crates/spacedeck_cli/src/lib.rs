@@ -1291,13 +1291,14 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, CliError> {
         Command::Logs(args) => {
             let (config, _) = load(cli)?;
             let hosts = hosts_matching(cli, &args.on)?;
-            job_cmds::logs(cli, args, &hosts, config.defaults.max_concurrent).await
+            job_cmds::logs(cli, args, &hosts, spacedeck::ops::ReadBounds::of(&config)).await
         }
         Command::Tail(args) => cmd_tail(cli, args).await,
         Command::Cancel(args) => {
             let (config, _) = load(cli)?;
             let hosts = hosts_matching(cli, &args.on)?;
-            let code = job_cmds::cancel(cli, args, &hosts, config.defaults.max_concurrent).await?;
+            let code = job_cmds::cancel(cli, args, &hosts, spacedeck::ops::ReadBounds::of(&config))
+                .await?;
             record_action(
                 "cancel",
                 &args.on,
@@ -1391,7 +1392,7 @@ async fn cmd_job(cli: &Cli, args: &job_cmds::JobArgs) -> Result<ExitCode, CliErr
         cli,
         args,
         &hosts,
-        config.defaults.max_concurrent,
+        spacedeck::ops::ReadBounds::of(&config),
         spacedeck::ring::Ring::discover(config.defaults.ring_samples),
     )
     .await
@@ -2552,8 +2553,10 @@ fn note_skipped_lines(skipped: usize, path: &std::path::Path) {
 
 /// `spacedeck ledger`.
 async fn cmd_ledger(cli: &Cli, args: &LedgerArgs) -> Result<ExitCode, CliError> {
-    let ledger = spacedeck::ledger::Ledger::discover()
-        .ok_or_else(|| "no state directory: $HOME and $XDG_STATE_HOME are both unset".to_owned())?;
+    let ledger = spacedeck::ledger::Ledger::discover().ok_or_else(|| {
+        "no state directory: neither an absolute $XDG_STATE_HOME nor an absolute $HOME is set"
+            .to_owned()
+    })?;
     let now = spacedeck::ring::now_unix_ms();
     let days = args.days;
     let (ledger, read) = blocking_reads()
@@ -2911,7 +2914,13 @@ async fn cmd_tail(cli: &Cli, args: &job_cmds::LogArgs) -> Result<ExitCode, CliEr
         offset: args.offset,
         follow: true,
     };
-    job_cmds::logs(cli, &followed, &hosts, config.defaults.max_concurrent).await
+    job_cmds::logs(
+        cli,
+        &followed,
+        &hosts,
+        spacedeck::ops::ReadBounds::of(&config),
+    )
+    .await
 }
 
 /// `spacedeck wake`.
@@ -2994,8 +3003,10 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
 async fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, CliError> {
     use spacedeck::plan::{PlanStore, now_secs};
 
-    let store = PlanStore::discover()
-        .ok_or_else(|| "no state directory: $HOME and $XDG_STATE_HOME are both unset".to_owned())?;
+    let store = PlanStore::discover().ok_or_else(|| {
+        "no state directory: neither an absolute $XDG_STATE_HOME nor an absolute $HOME is set"
+            .to_owned()
+    })?;
 
     match sub {
         PlansCommand::List => {

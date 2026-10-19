@@ -305,8 +305,12 @@ pub fn sparkline(series: &[Option<u64>]) -> String {
         .map(|value| match value {
             None => ' ',
             Some(v) => {
-                let level = (v * 7)
-                    .checked_div(max)
+                // In `u128`: `v * 7` overflows `u64` above `u64::MAX / 7`, a
+                // value only hostile telemetry sends, but one that panicked in
+                // a debug build and wrapped in a release one. A zero
+                // maximum still divides to nothing, the lowest bar.
+                let level = (u128::from(*v) * 7)
+                    .checked_div(u128::from(max))
                     .and_then(|l| usize::try_from(l).ok())
                     .unwrap_or(0);
                 BARS[level.min(7)]
@@ -661,12 +665,7 @@ impl Ring {
     /// The conventional location, `~/.local/state/spacedeck/telemetry/`.
     #[must_use]
     pub fn default_dir() -> Option<std::path::PathBuf> {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|h| std::path::PathBuf::from(h).join(".local").join("state"))
-            })?;
+        let base = crate::paths::state_home()?;
         Some(base.join("spacedeck").join("telemetry"))
     }
 
@@ -1760,6 +1759,24 @@ mod tests {
         assert_eq!(sparkline(&util).chars().nth(10), Some(' '));
         assert_eq!(sparkline(&util).chars().nth(4), Some('█'));
         assert_eq!(sparkline(&[]), "");
+    }
+
+    /// Values near `u64::MAX` scale without overflow; `v = max =
+    /// u64::MAX` is the top bar, and zero and gaps are unchanged.
+    #[test]
+    fn a_sparkline_scales_values_near_u64_max() {
+        assert_eq!(sparkline(&[Some(u64::MAX)]), "█");
+        assert_eq!(
+            sparkline(&[
+                Some(u64::MAX),
+                Some(u64::MAX - 1),
+                Some(u64::MAX / 2),
+                Some(0),
+                None
+            ]),
+            "█▇▄▁ "
+        );
+        assert_eq!(sparkline(&[Some(0), None, Some(0)]), "▁ ▁");
     }
 
     #[test]

@@ -166,11 +166,7 @@ impl Ledger {
     /// The conventional location, `~/.local/state/spacedeck/ledger.jsonl`.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
-            })?;
+        let base = crate::paths::state_home()?;
         Some(base.join("spacedeck").join("ledger.jsonl"))
     }
 

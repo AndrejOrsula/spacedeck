@@ -17,6 +17,7 @@ algo = ["ppo", "sac"]
 cwd = "~/src/example-project"
 tag = "{algo}-s{seed}"
 command = [
+  "scripts/with_exclusive_locks.sh", "--",
   "./train", "run",
   "--config", "configs/{algo}-s{seed}.toml",
 ]

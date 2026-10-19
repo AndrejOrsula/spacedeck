@@ -44,6 +44,16 @@ pub(crate) fn stored_log_job_over(
     name: &str,
     transport: Arc<dyn spacedeck::transport::Transport>,
 ) -> StoredLogJob {
+    stored_log_job_configured(name, transport, "")
+}
+
+/// As [`stored_log_job_over`], with `config` (TOML tables such as
+/// `[defaults]`) placed before the fixture's host table.
+pub(crate) fn stored_log_job_configured(
+    name: &str,
+    transport: Arc<dyn spacedeck::transport::Transport>,
+    config: &str,
+) -> StoredLogJob {
     let root = loop {
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let candidate = std::env::temp_dir().join(format!(
@@ -59,7 +69,7 @@ pub(crate) fn stored_log_job_over(
     let target = root.join("target");
     std::fs::create_dir_all(&target).unwrap();
     let inventory_text = format!(
-        "[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
+        "{config}[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
         target.display().to_string()
     );
     let (config, inventory) = Inventory::from_toml(&inventory_text).unwrap();

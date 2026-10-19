@@ -4180,7 +4180,7 @@ async fn a_manifest_cancel_whose_only_host_is_unreachable_names_that_host() {
         &client,
         &hosts,
         &CancelSelector::Manifest("sweep".to_owned()),
-        4,
+        spacedeck_core::ops::ReadBounds::new(4, std::time::Duration::ZERO),
     )
     .await;
     assert!(resolution.targets.is_empty(), "{resolution:?}");
@@ -4213,7 +4213,7 @@ async fn a_cancel_over_two_hosts_targets_what_answered_and_names_the_rest() {
         &client,
         &hosts,
         &CancelSelector::Manifest("sweep".to_owned()),
-        4,
+        spacedeck_core::ops::ReadBounds::new(4, std::time::Duration::ZERO),
     )
     .await;
     let targets: Vec<(String, _)> = resolution
@@ -4243,14 +4243,26 @@ async fn a_job_id_cancel_is_found_past_an_unreachable_host_or_names_it() {
     let transport = LocalTransport::new().with_unreachable("beta");
     let client = JobClient::new(&transport);
 
-    let found = resolve_cancel(&client, &hosts, &CancelSelector::Job(id.clone()), 4).await;
+    let found = resolve_cancel(
+        &client,
+        &hosts,
+        &CancelSelector::Job(id.clone()),
+        spacedeck_core::ops::ReadBounds::new(4, std::time::Duration::ZERO),
+    )
+    .await;
     assert_eq!(found.targets.len(), 1, "{found:?}");
     assert_eq!(found.targets[0].0.name, "alpha");
     assert_eq!(found.targets[0].1, id);
     assert!(!found.is_incomplete(), "{found:?}");
 
     let elsewhere = spacedeck_core::job::JobId::mint();
-    let missing = resolve_cancel(&client, &hosts, &CancelSelector::Job(elsewhere), 4).await;
+    let missing = resolve_cancel(
+        &client,
+        &hosts,
+        &CancelSelector::Job(elsewhere),
+        spacedeck_core::ops::ReadBounds::new(4, std::time::Duration::ZERO),
+    )
+    .await;
     assert!(missing.targets.is_empty(), "{missing:?}");
     assert_eq!(missing.unreachable_hosts(), vec!["beta".to_owned()]);
 }

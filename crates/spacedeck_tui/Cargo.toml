@@ -31,12 +31,15 @@ spacedeck.workspace = true
 # sitting at rather than the fleet host's own clipboard.
 base64 = { workspace = true, optional = true }
 ratatui.workspace = true
-reqwest = { workspace = true, optional = true }
+# `stream` is what lets a response body be read and bounded chunk by chunk
+# instead of buffered whole before its size is known.
+reqwest = { workspace = true, optional = true, features = ["stream"] }
 crossterm = { workspace = true, optional = true }
 futures.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+unicode-width.workspace = true
 
 # The browser's wall clock, for a plan's remaining lifetime. A wasm32 build has
 # no `SystemTime`: calling it panics, which left the Config tab of the browser
@@ -52,6 +55,12 @@ reqwest = { workspace = true, optional = true, features = ["rustls"] }
 axum.workspace = true
 spacedeck_server.workspace = true
 tokio = { workspace = true }
+
+# A pseudo-terminal for the terminal-lifecycle tests: the cockpit's
+# raw mode, alternate screen and cursor are checked on a private PTY, never on
+# the terminal running the tests.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["pty", "termios", "std"] }
 
 [lints]
 workspace = true

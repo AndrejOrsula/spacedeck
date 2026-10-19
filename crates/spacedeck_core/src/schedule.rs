@@ -3738,6 +3738,14 @@ impl ResumeError {
     }
 }
 
+/// A read under [`crate::transport::within`] that ran out of time is a
+/// transport failure of the client, as one the transport reported itself.
+impl From<crate::transport::TransportError> for ResumeError {
+    fn from(error: crate::transport::TransportError) -> Self {
+        Self::Client(JobClientError::Transport(error))
+    }
+}
+
 /// Selects exactly one coordinated run from the configured authority.
 ///
 /// Explicit IDs are matched only against that manifest's bounded authority
@@ -6231,16 +6239,17 @@ async fn place_round(
         // never stops watching what it launched.
         return (0, None, false, None);
     }
-    let mut room = read_capacity(client, hosts).await;
+    let policy = manifest.manifest.policy();
+    let sampler = options
+        .sampler
+        .as_ref()
+        .filter(|_| manifest.manifest.prefer.is_some() || policy.is_active());
+    if let Some(sampler) = sampler {
+        sampler.invalidate();
+    }
+    let mut room = read_placement(client, hosts, sampler.map(std::convert::AsRef::as_ref)).await;
     let seen = Some(room.len());
     let mut placed = 0usize;
-    let policy = manifest.manifest.policy();
-    if (manifest.manifest.prefer.is_some() || policy.is_active())
-        && let Some(sampler) = &options.sampler
-    {
-        sampler.invalidate();
-        sample_room(client, hosts, sampler, &mut room).await;
-    }
     let mut exclusions = Vec::new();
     if policy.is_active() {
         if options.sampler.is_none() {
@@ -6682,82 +6691,46 @@ async fn observe_round(
     (finished, Some(polled), unavailable)
 }
 
-/// Attaches one fresh telemetry sample to every candidate.
-///
-/// Only when a preference or policy will read it: the same O(hosts) round trip occupancy
-/// already paid, and no ring needed. A host that did not answer keeps no
-/// sample and sorts last under the preference, without ceasing to be a
-/// candidate.
-async fn sample_room(
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    sampler: &crate::telemetry::Sampler,
-    room: &mut [Candidate<'_>],
-) {
-    let fresh = sampler
-        .sample(client.transport(), hosts, room.len().max(1))
-        .await;
-    // Indexed once, so the room costs O(hosts log hosts) rather than a scan of
-    // every sample per candidate; the first sample of a host wins, as `find`
-    // chose it.
-    let mut by_host = BTreeMap::new();
-    for sample in &fresh {
-        by_host.entry(sample.host.as_str()).or_insert(sample);
-    }
-    for candidate in room {
-        candidate.sample = by_host
-            .get(candidate.host.name.as_str())
-            .map(|sample| (*sample).clone());
-    }
-}
-
 /// Reads free capacity from every host, skipping the ones that do not answer.
 ///
-/// An unreachable host is simply not a candidate this round. Treating it as an
-/// error would abort a fleet-wide drain because one machine rebooted, which is
-/// the opposite of what a fleet tool is for.
+/// Context warm-up aside, this costs one exec per host.
 pub async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Candidate<'a>> {
-    // In parallel with a bound, for the reason `observe_round` is: this is the
-    // read that decides where the next job goes, and paying for it one host at
-    // a time made placement the slowest step of a drain on a fleet of any size.
-    // The order of the results is the order of `hosts`, which placement depends
-    // on — `buffered` preserves it.
-    let mut reads = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        reads.push(async move {
-            let occupancy = client.occupancy(host).await.ok()?;
-            let mut free = occupancy.free();
-            // `strict_gpu = true` is Q-CLI reference's settled answer: on this host, a GPU
-            // that somebody else is already using is not capacity, whatever the
-            // lease tree says. The lease is per UNIX user, so it cannot see a
-            // colleague's work at all — which is exactly the gap this closes,
-            // and the key had been read by nothing.
-            //
-            // Only for hosts that asked. The default stays soft, and a host
-            // that did not opt in is scheduled on its leases as before, so this
-            // costs one extra round trip per opted-in host per round and none
-            // elsewhere. A probe that could not answer is not an idle card: the
-            // host sits this round out, as an unreachable one does, instead of
-            // receiving the work the opt-in exists to keep off it.
-            if host.strict_gpu && free > 0 {
-                match client.foreign_gpu_groups(host).await {
-                    Ok(0) => {}
-                    Ok(_) => free = 0,
-                    Err(_) => return None,
-                }
-            }
-            Some(free)
-        });
-    }
+    read_placement(client, hosts, None).await
+}
+
+/// Reads capacity and optional telemetry in one framed exchange per host.
+///
+/// Occupancy remains authoritative. An unreachable host or a strict
+/// host with free slots and inconclusive GPU evidence sits out.
+/// A fresh cached sample omits its target section; recovery stays fresh.
+pub async fn read_placement<'a>(
+    client: &JobClient<'_>,
+    hosts: &'a [Host],
+    sampler: Option<&crate::telemetry::Sampler>,
+) -> Vec<Candidate<'a>> {
+    let reads: Vec<_> = hosts
+        .iter()
+        .map(|host| client.placement_read(host, sampler))
+        .collect();
     let reads = crate::fanout::buffered(reads, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
-    let mut out = Vec::with_capacity(hosts.len());
-    for (host, free) in hosts.iter().zip(reads) {
-        let Some(free) = free else {
-            continue;
-        };
-        out.push(Candidate::new(host, free));
+    let mut observations = Vec::new();
+    let mut room = Vec::with_capacity(hosts.len());
+    for (host, read) in hosts.iter().zip(reads) {
+        if let Some(crate::placement_read::Read { free, sample }) = read {
+            if let Some(sample) = &sample {
+                observations.push(sample.clone());
+            }
+            if let Some(free) = free {
+                let mut candidate = Candidate::new(host, free);
+                candidate.sample = sample;
+                room.push(candidate);
+            }
+        }
     }
-    out
+    if let Some(sampler) = sampler {
+        sampler.record_summary(&observations).await;
+    }
+    room
 }
 
 /// A candidate pool, and which hosts each job-level `on` expression names.
@@ -7357,6 +7330,104 @@ mod tests {
                 .unwrap()
                 .name,
             "c"
+        );
+    }
+
+    #[test]
+    fn recorded_fleet_reproduces_2026_10_18_snapshot() {
+        use crate::telemetry::{SessionIdle, SessionSample};
+
+        // Keep the snapshot's queue1..queue10 input order. Its disk figures are
+        // rounded, so equal representative values expose the name-sort and
+        // cursor tie rule: queue10, queue4, queue2. STATUS reports that same
+        // order; PLAN lists the same tied group as queue2, queue4, queue10.
+        let fleet = [
+            ("queue1", 2_500, 26),
+            ("queue2", 3_300, 26),
+            ("queue3", 3_200, 28),
+            ("queue4", 3_300, 28),
+            ("queue5", 198, 26),
+            ("queue6", 3_000, 27),
+            ("queue7", 564, 27),
+            ("queue8", 645, 23),
+            ("queue9", 3_200, 28),
+            ("queue10", 3_300, 30),
+        ];
+        let hosts: Vec<_> = fleet
+            .iter()
+            .map(|(name, _, _)| host(name, &[], 1))
+            .collect();
+        let old = |user: &str, line: u32| SessionSample {
+            user: user.to_owned(),
+            line: format!("pts/{line}"),
+            idle: SessionIdle::Old,
+        };
+        let candidates: Vec<_> = hosts
+            .iter()
+            .enumerate()
+            .map(|(index, host)| {
+                let (_, disk_gib, temperature_c) = fleet[index];
+                let mut candidate = sampled(host, 1, 0.0, Some(temperature_c));
+                let sample = candidate.sample.as_mut().unwrap();
+                sample.disk_available_kb = Some(disk_gib * 1024 * 1024);
+                sample.probe_user = Some("probe".to_owned());
+                match index {
+                    0 => sample.sessions.push(old("ardan", 4)),
+                    4 => {
+                        // §7.5 omits queue5's terminal names; these fixture
+                        // labels represent its seven aatiyaa and one goodwin sessions.
+                        sample
+                            .sessions
+                            .extend((1..=7).map(|line| old("aatiyaa", line)));
+                        sample.sessions.push(old("goodwin", 8));
+                    }
+                    7 => sample.sessions.push(old("ardan", 2)),
+                    _ => {}
+                }
+                candidate
+            })
+            .collect();
+        let policy = PlacementPolicy {
+            min_disk_kib: Some(200 * 1024 * 1024),
+            unattended: Some(crate::manifest::Unattended { idle_hours: 8 }),
+        };
+        let (mut admitted, exclusions) = admit(&candidates, &policy, |_| None);
+        assert_eq!(exclusions.len(), 1);
+        assert_eq!(exclusions[0].host, "queue5");
+
+        let mut cursor = 0;
+        let mut ranking = Vec::new();
+        while !admitted.is_empty() {
+            let selected = choose(&job(1, &[]), &admitted, &mut cursor, Some(Prefer::MostDisk))
+                .unwrap()
+                .name
+                .clone();
+            ranking.push(selected.clone());
+            let index = admitted
+                .iter()
+                .position(|candidate| candidate.host.name == selected)
+                .unwrap();
+            admitted.remove(index);
+        }
+        assert_eq!(
+            ranking,
+            [
+                "queue10", "queue4", "queue2", "queue9", "queue3", "queue6", "queue1", "queue8",
+                "queue7",
+            ]
+        );
+
+        let zero_idle_policy = PlacementPolicy {
+            unattended: Some(crate::manifest::Unattended { idle_hours: 0 }),
+            ..policy
+        };
+        let (_, zero_idle_exclusions) = admit(&candidates, &zero_idle_policy, |_| None);
+        assert_eq!(
+            zero_idle_exclusions
+                .iter()
+                .map(|item| item.host.as_str())
+                .collect::<Vec<_>>(),
+            vec!["queue1", "queue5", "queue8"]
         );
     }
 
@@ -8490,7 +8561,7 @@ seed = ["only"]
             Box::pin(async move {
                 use base64::Engine as _;
 
-                let probe = command
+                let script = command
                     .split_whitespace()
                     .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
                     .and_then(|encoded| {
@@ -8498,11 +8569,30 @@ seed = ["only"]
                             .decode(encoded)
                             .ok()
                     })
-                    .is_some_and(|script| {
-                        String::from_utf8_lossy(&script).contains("--query-compute-apps")
-                    });
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                let probe = script
+                    .as_ref()
+                    .is_some_and(|script| script.contains("--query-compute-apps"));
                 if !probe {
                     return self.inner.exec(host, command, stdin).await;
+                }
+                if let Some(rest) = script
+                    .as_deref()
+                    .and_then(|s| s.split("SD_PLACEMENT_").nth(1))
+                {
+                    let token: String = rest
+                        .chars()
+                        .take_while(char::is_ascii_alphanumeric)
+                        .collect();
+                    let marker = format!("SD_PLACEMENT_{token}");
+                    return Ok(crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: format!(
+                            "{marker} occupancy 0 0 \n{marker} foreign {} 0 \n{marker} readiness 0 0 YWJzZW50Cg==\n{marker} sample_done\n{marker} done\n",
+                            i32::from(self.fails)
+                        ),
+                        ..crate::transport::ExecOutcome::default()
+                    });
                 }
                 Ok(crate::transport::ExecOutcome {
                     exit: Some(if self.fails { 3 } else { 0 }),

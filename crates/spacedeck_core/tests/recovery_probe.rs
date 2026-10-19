@@ -44,6 +44,8 @@ impl Fixture {
         std::fs::create_dir_all(&bin).expect("fixture bin");
         std::fs::create_dir_all(&home).expect("fixture home");
         std::fs::create_dir_all(&state).expect("fixture state");
+        // Composed reads capture frames in the target's private TMPDIR.
+        std::fs::create_dir_all(state.join("tmp")).expect("fixture tmp");
         if mode == "no_nvidia" {
             // Keep readiness deterministic even on a machine that has a real
             // timeout, while leaving nvidia-smi absent from this private PATH.
@@ -370,6 +372,138 @@ async fn duplicate_csv_identity_is_unknown() {
 
     assert_eq!(recovery.state, RecoveryState::Unknown);
     assert!(recovery.error.is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
+    use spacedeck_core::{jobs::JobClient, schedule::read_placement, telemetry::Sampler};
+
+    // Both paths execute the same private vendor shim through /bin/sh.
+    // This exercises mawk-compatible field selection and the fallback gates,
+    // not only canned frames.
+    for mode in [
+        "mixed",
+        "na",
+        "malformed",
+        "garbled_action",
+        "partial",
+        "duplicate",
+        "fallback",
+        "duplicate_fallback_healthy",
+        "duplicate_fallback_unhealthy",
+    ] {
+        let fixture = Fixture::new(mode);
+        // The runner may default to gawk. Exercise mawk explicitly where it
+        // exists, because the folded target must not need GNU awk.
+        if Path::new("/usr/bin/mawk").is_file() {
+            write_executable(
+                &fixture.bin.join("awk"),
+                "#!/bin/sh\nexec /usr/bin/mawk \"$@\"\n",
+            );
+        }
+        let transport = fixture.transport();
+        let target = host("folded", if mode == "mixed" { 2 } else { 1 }, false);
+        let expected = probe(&transport, &target).await;
+        let client = JobClient::new(&transport);
+        let sampler = Sampler::new(Duration::ZERO);
+        let hosts = [target];
+        let room = read_placement(&client, &hosts, Some(&sampler)).await;
+        assert_eq!(room.len(), 1, "mode={mode}");
+        let policy = room[0]
+            .sample
+            .as_ref()
+            .unwrap()
+            .capacity_policy
+            .as_ref()
+            .unwrap();
+        assert_eq!(policy.recovery, expected, "mode={mode}");
+        assert_eq!(room[0].free, policy.effective, "mode={mode}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserved() {
+    use spacedeck_core::{jobs::JobClient, schedule::read_placement, telemetry::Sampler};
+
+    for numeric_timeout in [false, true] {
+        let fixture = Fixture::new("bounded-folded");
+        write_executable(
+            &fixture.bin.join("nvidia-smi"),
+            "#!/bin/sh\ncase \"$*\" in\n*--help-query-gpu*) head -c 70000 /dev/zero | tr '\\000' x;;\n*) exit 2;;\nesac\n",
+        );
+        if !numeric_timeout {
+            write_executable(&fixture.bin.join("timeout"), "#!/bin/sh\nexit 1\n");
+        }
+        let transport = fixture.transport();
+        let client = JobClient::new(&transport);
+        let hosts = [host("bounded", 1, false)];
+        let sampler = Sampler::new(Duration::ZERO);
+        let room = read_placement(&client, &hosts, Some(&sampler)).await;
+        assert_eq!(room.len(), 1);
+        let recovery = &room[0]
+            .sample
+            .as_ref()
+            .unwrap()
+            .capacity_policy
+            .as_ref()
+            .unwrap()
+            .recovery;
+        assert_eq!(recovery.state, RecoveryState::Unknown);
+        assert_eq!(
+            recovery.error.as_deref(),
+            Some(if numeric_timeout {
+                "GPU recovery help query was truncated"
+            } else {
+                "numeric target timeout is unavailable"
+            })
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn folded_reads_probe_recovery_only_for_configured_or_measured_cards() {
+    use spacedeck_core::{jobs::JobClient, schedule::read_placement, telemetry::Sampler};
+
+    for discovered in [false, true] {
+        let fixture = Fixture::new("no-cards-in-capabilities");
+        let log = fixture.root.join("vendor.argv");
+        let card = if discovered {
+            "0, NVIDIA Fixture, 1024, 0, 0, 40, GPU-fresh"
+        } else {
+            ""
+        };
+        write_executable(
+            &fixture.bin.join("nvidia-smi"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ncase \"$*\" in\n*--query-gpu=index,name,*) printf '%s\\n' '{}' ;;\n*--help-query-gpu*) printf '%s\\n' gpu_recovery_action ;;\n*--query-gpu=index,uuid,*) printf '%s\\n' '0, GPU-fresh, Reset' ;;\nesac\nexit 0\n",
+                sh_quote(&log),
+                card,
+            ),
+        );
+        let transport = fixture.transport();
+        let client = JobClient::new(&transport);
+        let hosts = [host("cpu", 0, true)];
+        let sampler = Sampler::new(Duration::ZERO);
+        let room = read_placement(&client, &hosts, Some(&sampler)).await;
+        assert_eq!(room.len(), 1);
+        let sample = room[0].sample.as_ref().unwrap();
+        let policy = sample.capacity_policy.as_ref().unwrap();
+        assert_eq!(sample.gpus.len(), usize::from(discovered));
+        assert_eq!(
+            policy.recovery.state,
+            if discovered {
+                RecoveryState::Unhealthy
+            } else {
+                RecoveryState::Unsupported
+            }
+        );
+        assert_eq!(policy.warning.is_some(), discovered);
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("--query-gpu=index,name,"));
+        assert_eq!(calls.contains("--help-query-gpu"), discovered);
+        assert_eq!(calls.contains("--query-gpu=index,uuid,"), discovered);
+        assert!(!calls.lines().any(|line| line == "-q"));
+    }
 }
 
 #[test]

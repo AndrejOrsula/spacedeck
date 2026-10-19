@@ -671,7 +671,7 @@ seed = ["one"]
         1
     );
     let jobs = first_client
-        .jobs_of_manifest_strict(&inventory, "scheduler-race")
+        .jobs_of_manifest_strict(&inventory, "scheduler-race", std::time::Duration::ZERO)
         .await
         .expect("inspect target records");
     assert_eq!(

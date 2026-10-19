@@ -81,7 +81,26 @@ fn render_schema(schema: &Schema) -> Result<String> {
     for verb in &schema.verbs {
         render_verb(&mut out, verb);
     }
+    render_drain_events(&mut out);
     Ok(out.trim_end().to_owned())
+}
+
+/// Documents the JSON progress objects emitted by submit and resume drains.
+///
+/// These shapes follow `job_cmds::Printer`; keep this table in step with its
+/// four callbacks and their serialized fields.
+fn render_drain_events(out: &mut String) {
+    out.push_str("## Submit and resume drain events\n\n");
+    out.push_str(
+        "With `--json`, `submit` and `resume` print these progress objects as NDJSON, one per line. \
+         Every object has `schema` (`spacedeck/v1`) and `type`; `run_id` is present when the drain \
+         has coordinated lineage.\n\n",
+    );
+    out.push_str("| `type` | Other fields |\n|--------|--------------|\n");
+    out.push_str("| `held` | `reason` |\n");
+    out.push_str("| `waiting` | `index`, `reason` |\n");
+    out.push_str("| `job_placed` | `job_id`, `host`, `tag` (nullable) |\n");
+    out.push_str("| `job_finished` | `job_id`, `host`, `tag` (nullable), `status` |\n\n");
 }
 
 /// The binary itself: its global options and the verb index.
@@ -470,5 +489,23 @@ mod tests {
             "a positional is labelled with both its id and its value name"
         );
         assert!(rendered.contains("`<ARGV>...`"), "{rendered}");
+    }
+
+    #[test]
+    fn submit_and_resume_drain_event_types_and_fields_are_documented() {
+        let rendered = page();
+        for expected in [
+            "`schema` (`spacedeck/v1`)",
+            "`run_id` is present when the drain has coordinated lineage",
+            "| `held` | `reason` |",
+            "| `waiting` | `index`, `reason` |",
+            "| `job_placed` | `job_id`, `host`, `tag` (nullable) |",
+            "| `job_finished` | `job_id`, `host`, `tag` (nullable), `status` |",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected}: {rendered}"
+            );
+        }
     }
 }

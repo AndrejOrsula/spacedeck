@@ -60,6 +60,8 @@ notify = { version = "8.2", default-features = false, features = ["macos_fsevent
 # backend is a default, and a WASM cockpit has no terminal to drive.
 ratatui = { version = "0.30", default-features = false }
 ratzilla = "0.3"
+# Display width for cutting table cells; already in ratatui's graph.
+unicode-width = "0.2"
 # The cockpit's remote data source. Default features off because they pull a
 # native TLS stack that does not exist under wasm32, where the same code has to
 # compile against the browser's fetch instead.

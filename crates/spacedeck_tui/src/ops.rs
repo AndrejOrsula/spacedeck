@@ -2336,6 +2336,16 @@ mod native {
             self.config.defaults.max_concurrent
         }
 
+        /// The fan-out and single-read deadline of every read that
+        /// asks hosts about one job: a host that answered and then stalled is
+        /// reported unreachable instead of holding the pane.
+        fn read_bounds(&self) -> spacedeck::ops::ReadBounds {
+            spacedeck::ops::ReadBounds::new(
+                self.read_concurrency(),
+                self.config.defaults.telemetry_timeout,
+            )
+        }
+
         /// Runs one local filesystem read on the blocking pool.
         ///
         /// Admission happens before `spawn_blocking`, and the permit lives in
@@ -3357,6 +3367,7 @@ mod native {
                     self.inventory.hosts(),
                     &hosts,
                     &spec,
+                    self.read_bounds(),
                 )
                 .await
                 {
@@ -3372,16 +3383,21 @@ mod native {
                                 "the coordinated gang run from the watch plan no longer exists",
                             ));
                         }
-                        spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
-                            .await
-                            .map_err(|error| OpsError::refused(error.to_string()))?
+                        spacedeck::ops::snapshot_gang_watch(
+                            &client,
+                            &hosts,
+                            &spec,
+                            self.read_bounds(),
+                        )
+                        .await
+                        .map_err(gang_watch_error)?
                     }
-                    Err(error) => return Err(OpsError::refused(error.to_string())),
+                    Err(error) => return Err(gang_watch_error(error)),
                 }
             } else {
-                spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
+                spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec, self.read_bounds())
                     .await
-                    .map_err(|error| OpsError::refused(error.to_string()))?
+                    .map_err(gang_watch_error)?
             };
             if snapshot.manifest_id != spec.gang_id || snapshot.members.is_empty() {
                 return Err(OpsError::refused(
@@ -3663,14 +3679,7 @@ mod native {
                     .remove(id);
             }
             let client = self.job_client();
-            match spacedeck::ops::lookup_job(
-                &client,
-                &self.hosts,
-                id,
-                self.config.defaults.max_concurrent,
-            )
-            .await
-            {
+            match spacedeck::ops::lookup_job(&client, &self.hosts, id, self.read_bounds()).await {
                 spacedeck::ops::JobLookup::Found { location, .. } => {
                     let host = location.host;
                     self.job_hosts
@@ -4402,6 +4411,16 @@ mod native {
         Some(error)
     }
 
+    /// A gang watch that could not take its snapshot. A read that did not
+    /// finish keeps its host, kind and retry flag, as every other unanswered
+    /// read does; what the fleet's records said is a refusal.
+    fn gang_watch_error(error: spacedeck::ops::GangWatchError) -> OpsError {
+        match error {
+            spacedeck::ops::GangWatchError::Polling(source) => OpsError::from(source),
+            other => OpsError::refused(other.to_string()),
+        }
+    }
+
     /// The cockpit's sentence for a resume that could not be worked out.
     ///
     /// An unreachable host is a refusal, not a gap to plan around: a
@@ -4626,7 +4645,10 @@ mod native {
                 let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
                 let client = self.job_client();
                 let host = self.host_of(&id).await?;
-                let slice = client.log(host, &id, stderr, offset, 64 * 1024).await?;
+                let read = client.log(host, &id, stderr, offset, 64 * 1024);
+                let slice =
+                    spacedeck::transport::within(&host.name, self.read_bounds().deadline, read)
+                        .await?;
                 Ok(LogChunk {
                     text: slice.text().into_owned(),
                     next_offset: slice.next_offset,
@@ -4818,7 +4840,7 @@ mod native {
                     &client,
                     &self.hosts,
                     &selector,
-                    self.read_concurrency(),
+                    self.read_bounds(),
                 )
                 .await;
                 let unanswered = resolution.unreachable_hosts();
@@ -5007,15 +5029,23 @@ mod native {
                 let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
                 let host = self.host_of(&id).await?;
                 let client = self.job_client();
-                let meta = client.meta(host, &id).await?;
-                let report = client.poll(host, std::slice::from_ref(&id)).await?;
+                // One deadline over the three reads, as the served
+                // status does.
+                let reads = async {
+                    let meta = client.meta(host, &id).await?;
+                    let report = client.poll(host, std::slice::from_ref(&id)).await?;
+                    // The supervisor's own record, which is where
+                    // `result_line` lives — the ecosystem's result convention,
+                    // and until now reachable only through `job --json`.
+                    let outcome = client.outcome(host, &id).await.unwrap_or_default();
+                    Ok::<_, spacedeck::jobs::JobClientError>((meta, report, outcome))
+                };
+                let (meta, report, outcome) =
+                    spacedeck::transport::within(&host.name, self.read_bounds().deadline, reads)
+                        .await?;
                 let observation = report.jobs.iter().find(|j| j.id == id);
                 let status = observation.map(|j| j.reconcile(&report.boot_id));
                 let liveness_error = observation.and_then(|j| j.liveness_error.clone());
-                // The supervisor's own record, which is where `result_line`
-                // lives — the ecosystem's result convention, and until now
-                // reachable only through `job --json`.
-                let outcome = client.outcome(host, &id).await.unwrap_or_default();
                 // Historical context belongs to this native application's
                 // selected ring. Keep the filesystem read behind the same
                 // bounded admission as sampler writes; a diagnostic read
@@ -6534,7 +6564,7 @@ command = ["true"]
                 "{}",
                 placed.note
             );
-            let status = crate::submit_status(&answer);
+            let status = crate::adapter::submit_status(&answer);
             assert!(status.contains(&expected), "{status}");
             assert!(warnings.take().is_empty(), "each warning is reported once");
             let _ = std::fs::remove_dir_all(state);
@@ -6596,7 +6626,7 @@ command = ["true"]
                     retryable: true,
                 }],
             };
-            let status = crate::cancel_status(&answer);
+            let status = crate::adapter::cancel_status(&answer);
             assert_eq!(
                 status,
                 "cancel: 1/1 job(s) stopped; 1 host(s) could not be asked (b), job(s) there may \
@@ -6608,7 +6638,7 @@ command = ["true"]
                 ..answer.clone()
             };
             assert_eq!(
-                crate::cancel_status(&complete),
+                crate::adapter::cancel_status(&complete),
                 "cancel: 1/1 job(s) stopped"
             );
 
@@ -6622,7 +6652,7 @@ command = ["true"]
                 ..answer.clone()
             };
             assert_eq!(
-                crate::cancel_status(&both),
+                crate::adapter::cancel_status(&both),
                 "cancel: 0/1 job(s) stopped; 1 job(s) not confirmed stopped; 1 host(s) could \
                  not be asked (b), job(s) there may still be running"
             );
@@ -6636,7 +6666,7 @@ command = ["true"]
             }))
             .unwrap();
             assert_eq!(
-                crate::cancel_status(&legacy),
+                crate::adapter::cancel_status(&legacy),
                 "cancel: 1/1 job(s) stopped; some jobs were not confirmed stopped"
             );
         }

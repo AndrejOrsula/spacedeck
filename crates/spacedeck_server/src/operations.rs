@@ -701,22 +701,28 @@ impl Spacedeck {
     ) -> Result<answers::JobStatus, FaceError> {
         let id =
             JobId::parse(raw).map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
-        match spacedeck::ops::lookup_job(
-            client,
-            hosts,
-            &id,
-            self.config().defaults.max_concurrent.max(1),
-        )
-        .await
-        {
+        let bounds = spacedeck::ops::ReadBounds::of(self.config());
+        match spacedeck::ops::lookup_job(client, hosts, &id, bounds).await {
             spacedeck::ops::JobLookup::Found { location, .. } => {
                 let host = location.host;
-                let meta = client.meta(host, &id).await.ok();
-                // The result line and the timings the supervisor wrote at
-                // exit. This tool's own doc comment has always promised
-                // them, and the architecture names this return alongside `job --json`
-                // as where the result line is surfaced.
-                let outcome = client.outcome(host, &id).await.unwrap_or_default();
+                // The record and the result line share one deadline, the
+                // lookup's: a host that answered the poll and then
+                // stalled is a typed unavailable host, not a request held
+                // open. Within the deadline a record that cannot be read
+                // stays absent and a missing outcome stays empty, as before.
+                let reads = async {
+                    let meta = client.meta(host, &id).await.ok();
+                    // The result line and the timings the supervisor wrote at
+                    // exit. This tool's own doc comment has always promised
+                    // them, and the architecture names this return alongside `job --json`
+                    // as where the result line is surfaced.
+                    let outcome = client.outcome(host, &id).await.unwrap_or_default();
+                    Ok::<_, spacedeck::jobs::JobClientError>((meta, outcome))
+                };
+                let (meta, outcome) =
+                    spacedeck::transport::within(&host.name, bounds.deadline, reads)
+                        .await
+                        .map_err(coordinated_job_client_error)?;
                 let telemetry_context = self
                     .job_telemetry_context(
                         &host.name,

@@ -91,6 +91,22 @@ pub enum ServeError {
     /// No token was supplied.
     #[error("a bearer token is required: set SPACEDECK_SERVE_TOKEN or pass --token")]
     NoToken,
+    /// A token is longer than the event stream's first frame may be.
+    ///
+    /// A browser authenticates its event socket only with that frame, which is
+    /// capped at [`MAX_CLIENT_FRAME_BYTES`]; a longer token would serve every
+    /// route but leave the cockpit unable to subscribe.
+    #[error(
+        "the {which} is {length} bytes; the browser cockpit sends it as one WebSocket frame of at most {max} bytes, so it could never subscribe to events"
+    )]
+    TokenTooLong {
+        /// Which token: `bearer token` or `read-only token`.
+        which: &'static str,
+        /// Its length in bytes.
+        length: usize,
+        /// The longest token the event stream accepts.
+        max: usize,
+    },
     /// The socket could not be opened.
     #[error("cannot listen on {addr}: {message}")]
     Bind {
@@ -1802,14 +1818,8 @@ async fn logs(
     // the cockpit's Log view waited on the whole fleet to read one file. The
     // hosts' order is kept, so the host that answers for a job is still the
     // first one in the inventory that has it.
-    let found = match spacedeck::ops::lookup_job(
-        &client,
-        &hosts,
-        &job,
-        api.deck.config().defaults.max_concurrent.max(1),
-    )
-    .await
-    {
+    let bounds = spacedeck::ops::ReadBounds::of(api.deck.config());
+    let found = match spacedeck::ops::lookup_job(&client, &hosts, &job, bounds).await {
         spacedeck::ops::JobLookup::Found { location, .. } => Some(location),
         spacedeck::ops::JobLookup::NotFound { .. } => None,
         spacedeck::ops::JobLookup::Unavailable { evidence } => {
@@ -1818,10 +1828,10 @@ async fn logs(
     };
     if let Some(found) = found {
         let host = found.host;
-        return match client
-            .log(host, &job, query.stderr.unwrap_or(false), offset, max_bytes)
-            .await
-        {
+        // Under the same deadline as the lookup: the host answered
+        // its poll, which does not mean it will finish this read.
+        let read = client.log(host, &job, query.stderr.unwrap_or(false), offset, max_bytes);
+        return match spacedeck::transport::within(&host.name, bounds.deadline, read).await {
             Ok(slice) => Json(json!({
                 "schema": spacedeck::contract::SCHEMA,
                 "ok": true,
@@ -2698,10 +2708,26 @@ async fn events(
         // not many external operations.
         api.deck.note_usage(Face::Server, "events");
     }
-    upgrade.on_upgrade(move |socket| {
-        stream_events(api, socket, pre_authorised, authenticated, unauthenticated)
-    })
+    // Bounded before anything is read: the codec refuses a longer frame from
+    // its header, so a token-less peer cannot make the process buffer the
+    // default 64 MiB per message while it waits for a token.
+    upgrade
+        .max_message_size(MAX_CLIENT_FRAME_BYTES)
+        .max_frame_size(MAX_CLIENT_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            stream_events(api, socket, pre_authorised, authenticated, unauthenticated)
+        })
 }
+
+/// The most a client may send on the event socket in one message or frame.
+///
+/// The client sends one thing that matters, its token; after that only
+/// control frames. The WebSocket codec's defaults (64 MiB per message, 16 MiB
+/// per frame) let each of the sixteen sockets waiting for a token make this
+/// process buffer that much before any comparison. Four kibibytes holds any
+/// token an operator types or generates, and `serve` refuses a longer one
+/// before it binds.
+pub const MAX_CLIENT_FRAME_BYTES: usize = 4096;
 
 /// How long a client has to send its token before the socket is closed.
 ///
@@ -2998,6 +3024,46 @@ async fn events_pump(api: Api, sender: tokio::sync::mpsc::Sender<EventFrame>) {
     }
 }
 
+/// Reads a header-less client's token frame and trades its waiting place for
+/// an authenticated one.
+///
+/// The error is the close reason a browser can surface in its log; every
+/// refusal is a policy close. No frame, the wrong kind of frame, or nothing
+/// within the deadline is refused; so is a frame past the size bound, which
+/// arrives as a read error raised from its header before its payload was
+/// buffered.
+async fn first_frame_permit<S>(api: &Api, stream: &mut S) -> Result<SocketPermit, String>
+where
+    S: futures::Stream<Item = Result<axum::extract::ws::Message, axum::Error>> + Unpin,
+{
+    use axum::extract::ws::Message;
+    use futures::StreamExt as _;
+
+    let offered = match tokio::time::timeout(TOKEN_FRAME_DEADLINE, stream.next()).await {
+        Ok(Some(Ok(Message::Text(offered)))) => offered,
+        Ok(Some(Err(_))) => {
+            return Err(format!(
+                "event stream token frame was unreadable or longer than \
+                 {MAX_CLIENT_FRAME_BYTES} bytes"
+            ));
+        }
+        _ => return Err("event stream requires a text token as its first frame".to_owned()),
+    };
+    // Either token opens the stream: it is a read, and the read-only token is
+    // what a phone watching the fleet carries.
+    let matches_full = secrets_match(offered.trim(), &api.token);
+    let matches_readonly = api
+        .readonly_token
+        .as_deref()
+        .is_some_and(|readonly| !readonly.is_empty() && secrets_match(offered.trim(), readonly));
+    if !matches_full && !matches_readonly {
+        return Err("event stream token was refused".to_owned());
+    }
+    let event_limit = api.deck.config().limits.max_event_connections;
+    try_acquire(&api.authenticated_sockets, event_limit)
+        .ok_or_else(|| "event stream refused: authenticated socket limit reached".to_owned())
+}
+
 async fn stream_events(
     api: Api,
     socket: axum::extract::ws::WebSocket,
@@ -3026,48 +3092,20 @@ async fn stream_events(
             .await;
             return;
         };
-        let first = tokio::time::timeout(TOKEN_FRAME_DEADLINE, stream.next()).await;
-        // No frame, the wrong kind of frame, or nothing within the deadline is
-        // a protocol refusal, with a reason a browser can surface in its log.
-        let Ok(Some(Ok(Message::Text(offered)))) = first else {
-            send_close(
-                &mut sink,
-                close_code::POLICY,
-                "event stream requires a text token as its first frame",
-            )
-            .await;
-            return;
-        };
-        // Either token opens the stream: it is a read, and the read-only
-        // token is what a phone watching the fleet carries.
-        let matches_full = secrets_match(offered.trim(), &api.token);
-        let matches_readonly = api.readonly_token.as_deref().is_some_and(|readonly| {
-            !readonly.is_empty() && secrets_match(offered.trim(), readonly)
-        });
-        if !matches_full && !matches_readonly {
-            send_close(
-                &mut sink,
-                close_code::POLICY,
-                "event stream token was refused",
-            )
-            .await;
-            return;
+        match first_frame_permit(&api, &mut stream).await {
+            Ok(permit) => {
+                drop(release);
+                authenticated = Some(permit);
+                // Header-less browser clients authenticate with their first
+                // frame. Stamp after that decision, once, before the stream
+                // starts polling.
+                api.deck.note_usage(Face::Server, "events");
+            }
+            Err(reason) => {
+                send_close(&mut sink, close_code::POLICY, reason).await;
+                return;
+            }
         }
-        let event_limit = api.deck.config().limits.max_event_connections;
-        let Some(permit) = try_acquire(&api.authenticated_sockets, event_limit) else {
-            send_close(
-                &mut sink,
-                close_code::POLICY,
-                "event stream refused: authenticated socket limit reached",
-            )
-            .await;
-            return;
-        };
-        drop(release);
-        authenticated = Some(permit);
-        // Header-less browser clients authenticate with their first frame.
-        // Stamp after that decision, once, before the stream starts polling.
-        api.deck.note_usage(Face::Server, "events");
     }
 
     let Some(_authenticated) = authenticated else {
@@ -3125,11 +3163,26 @@ async fn stream_events(
 ///
 /// # Errors
 ///
-/// [`ServeError::NoToken`] for an empty token, [`ServeError::PublicBind`] for a
-/// non-private address nobody asked for.
+/// [`ServeError::NoToken`] for an empty token, [`ServeError::TokenTooLong`]
+/// for a token the event stream's first frame cannot carry,
+/// [`ServeError::PublicBind`] for a non-private address nobody asked for.
 pub fn check_servable(options: &ServeOptions) -> Result<(), ServeError> {
     if options.token.is_empty() {
         return Err(ServeError::NoToken);
+    }
+    for (which, token) in [
+        ("bearer token", Some(options.token.as_str())),
+        ("read-only token", options.readonly_token.as_deref()),
+    ] {
+        if let Some(token) = token
+            && token.len() > MAX_CLIENT_FRAME_BYTES
+        {
+            return Err(ServeError::TokenTooLong {
+                which,
+                length: token.len(),
+                max: MAX_CLIENT_FRAME_BYTES,
+            });
+        }
     }
     if !is_private(&options.addr) && !options.allow_public_bind {
         return Err(ServeError::PublicBind { addr: options.addr });
@@ -3976,6 +4029,41 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(error, ServeError::PublicBind { .. }), "{error}");
+    }
+
+    #[test]
+    fn a_token_the_first_frame_cannot_carry_is_refused_before_binding() {
+        let options = |token: String, readonly_token: Option<String>| ServeOptions {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            token,
+            readonly_token,
+            allow_public_bind: false,
+            cockpit_dir: None,
+        };
+        let longest = "t".repeat(MAX_CLIENT_FRAME_BYTES);
+        check_servable(&options(longest.clone(), Some(longest.clone()))).unwrap();
+
+        let error = check_servable(&options(format!("{longest}t"), None)).unwrap_err();
+        assert_eq!(
+            error,
+            ServeError::TokenTooLong {
+                which: "bearer token",
+                length: MAX_CLIENT_FRAME_BYTES + 1,
+                max: MAX_CLIENT_FRAME_BYTES,
+            }
+        );
+        let error =
+            check_servable(&options("t".to_owned(), Some(format!("{longest}r")))).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ServeError::TokenTooLong {
+                    which: "read-only token",
+                    ..
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]

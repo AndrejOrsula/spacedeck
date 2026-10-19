@@ -199,3 +199,141 @@ async fn oversized_event_frame_is_closed_with_a_visible_size_reason() {
     }
     server.abort();
 }
+
+/// Reads the next message and returns its close frame's code and reason.
+async fn close_of(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> (u16, String) {
+    let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .expect("the server answered within the deadline")
+        .expect("the server sent a frame before closing")
+        .expect("the frame was readable");
+    match message {
+        tokio_tungstenite::tungstenite::Message::Close(Some(frame)) => {
+            (u16::from(frame.code), frame.reason.to_string())
+        }
+        other => panic!("expected a close frame, got {other:?}"),
+    }
+}
+
+/// The global ceiling on sockets waiting for a token frame (`http.rs`).
+const MAX_UNAUTHENTICATED_SOCKETS: usize = 16;
+/// WebSocket close code 1008, policy violation.
+const POLICY: u16 = 1008;
+
+#[tokio::test]
+async fn an_oversized_first_frame_is_refused_with_policy_and_frees_its_place() {
+    let (uri, server) = served(1, "uptime=1\n").await;
+
+    // Hold every waiting place but one, so a leaked place would be visible as
+    // a refused upgrade below. Each holder sends nothing; the deadline that
+    // would close them (5 s) is longer than this test.
+    let mut held = Vec::new();
+    for _ in 0..MAX_UNAUTHENTICATED_SOCKETS - 1 {
+        held.push(tokio_tungstenite::connect_async(&uri).await.unwrap().0);
+    }
+
+    let (mut oversized, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
+    let frame = "t".repeat(spacedeck_server::http::MAX_CLIENT_FRAME_BYTES + 1);
+    oversized
+        .send(tokio_tungstenite::tungstenite::Message::Text(frame.into()))
+        .await
+        .unwrap();
+    let (code, reason) = close_of(&mut oversized).await;
+    assert_eq!(code, POLICY, "{reason}");
+    assert!(reason.contains("longer than 4096 bytes"), "{reason}");
+    drop(oversized);
+
+    // The refused socket gave its place back: the last place opens again,
+    // and the one after it is refused, which shows the ceiling is still held.
+    let mut admitted = None;
+    for _ in 0..50 {
+        match tokio_tungstenite::connect_async(&uri).await {
+            Ok((socket, _)) => {
+                admitted = Some(socket);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    let admitted = admitted.expect("the oversized frame's waiting place was released");
+    match tokio_tungstenite::connect_async(&uri).await.unwrap_err() {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        other => panic!("the ceiling was not held: {other:?}"),
+    }
+    drop((admitted, held));
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_first_frame_at_the_bound_is_read_and_compared() {
+    let (uri, server) = served(1, "uptime=1\n").await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
+    let frame = "t".repeat(spacedeck_server::http::MAX_CLIENT_FRAME_BYTES);
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(frame.into()))
+        .await
+        .unwrap();
+    // Read in full and compared: refused as the wrong token, not as too long.
+    let (code, reason) = close_of(&mut socket).await;
+    assert_eq!(code, POLICY, "{reason}");
+    assert_eq!(reason, "event stream token was refused");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_wrong_or_empty_first_frame_token_is_refused_without_a_stream() {
+    for offered in ["not-the-token", "", "   "] {
+        let (uri, server) = served(1, "uptime=1\n").await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                offered.to_owned().into(),
+            ))
+            .await
+            .unwrap();
+        let (code, reason) = close_of(&mut socket).await;
+        assert_eq!(code, POLICY, "{offered:?}: {reason}");
+        assert_eq!(reason, "event stream token was refused", "{offered:?}");
+
+        // A refusal opens nothing: the only authenticated place is still free
+        // for the right token, which then gets its first event.
+        let (mut good, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
+        good.send(tokio_tungstenite::tungstenite::Message::Text(
+            TOKEN.to_owned().into(),
+        ))
+        .await
+        .unwrap();
+        let sample = tokio::time::timeout(Duration::from_secs(3), good.next())
+            .await
+            .expect("the right token was admitted after a refusal")
+            .expect("the admitted socket stayed open")
+            .expect("its event was readable");
+        assert!(sample.is_text(), "{offered:?}: {sample:?}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_binary_first_frame_is_refused_as_not_a_text_token() {
+    let (uri, server) = served(1, "uptime=1\n").await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            TOKEN.as_bytes().to_vec().into(),
+        ))
+        .await
+        .unwrap();
+    let (code, reason) = close_of(&mut socket).await;
+    assert_eq!(code, POLICY, "{reason}");
+    assert_eq!(
+        reason,
+        "event stream requires a text token as its first frame"
+    );
+    server.abort();
+}

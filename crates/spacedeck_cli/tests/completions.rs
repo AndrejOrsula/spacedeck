@@ -183,3 +183,65 @@ fn fish_completion_parses_value_flags_before_host_and_payload() {
 
     std::fs::remove_dir_all(root).expect("scratch cleanup");
 }
+
+/// The dynamic values come from the file `--config` names, before or
+/// after the subcommand, and from the default one only when the line names
+/// none.
+#[test]
+fn fish_completion_reads_the_configuration_the_line_names() {
+    if !fish_available() {
+        eprintln!("skipping fish completion regression: fish is unavailable");
+        return;
+    }
+
+    let root = scratch_root();
+    let config = root.join("config.toml");
+    std::fs::write(&config, CONFIG).expect("config");
+    let other = root.join("other.toml");
+    std::fs::write(
+        &other,
+        "[hosts.edge]\naddr = \"edge\"\n\n[groups]\nelsewhere = [\"edge\"]\n\n\
+         [sync.papers]\ndirection = \"push\"\nsources = [\"~/papers\"]\nto = \"@elsewhere:papers\"\n",
+    )
+    .expect("other config");
+    let script = root.join("spacedeck.fish");
+    std::fs::write(&script, generated_script(&config)).expect("fish script");
+    let other = other.display();
+
+    let before = complete(
+        &script,
+        &format!("spacedeck --config {other} run @"),
+        &config,
+    );
+    assert!(before.contains("@elsewhere"), "{before}");
+    assert!(!before.contains("@work"), "{before}");
+
+    let after = complete(
+        &script,
+        &format!("spacedeck run --config {other} @"),
+        &config,
+    );
+    assert!(after.contains("@elsewhere"), "{after}");
+
+    let on = complete(
+        &script,
+        &format!("spacedeck --config={other} status --on @"),
+        &config,
+    );
+    assert!(on.contains("@elsewhere"), "{on}");
+
+    let profiles = complete(
+        &script,
+        &format!("spacedeck --config {other} sync "),
+        &config,
+    );
+    assert!(profiles.contains("papers"), "{profiles}");
+
+    let default = complete(&script, "spacedeck run @", &config);
+    assert!(
+        default.contains("@work") && !default.contains("@elsewhere"),
+        "{default}"
+    );
+
+    std::fs::remove_dir_all(root).expect("scratch cleanup");
+}

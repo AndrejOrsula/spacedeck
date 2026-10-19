@@ -55,6 +55,10 @@ impl std::fmt::Display for Direction {
 pub struct SyncProfile {
     /// Push or pull.
     pub direction: Direction,
+    /// Override compression. When absent, inventory hosts tagged `lan` disable
+    /// compression; other hosts and by-name endpoints retain `--compress`.
+    #[serde(default)]
+    pub compress: Option<bool>,
     /// Local paths to send. Push only.
     #[serde(default)]
     pub sources: Vec<String>,
@@ -484,6 +488,7 @@ impl SyncProfile {
     pub fn copy(host_set: &str, sources: Vec<String>, destination: &str) -> Self {
         Self {
             direction: Direction::Push,
+            compress: None,
             sources,
             to: Some(format!("{host_set}:{destination}")),
             from: None,
@@ -506,6 +511,7 @@ impl SyncProfile {
     pub fn fetch(host_set: &str, remote: &str, into: &str) -> Self {
         Self {
             direction: Direction::Pull,
+            compress: None,
             sources: Vec::new(),
             to: None,
             from: Some(format!("{host_set}:{remote}")),
@@ -712,12 +718,13 @@ impl SyncProfile {
         dry_run: bool,
     ) -> Result<Transfer, SyncError> {
         let endpoint = self.checked_remote_endpoint(name)?;
-        self.remote_transfer(name, host, addr, &endpoint, dry_run)
+        self.remote_transfer(name, host, addr, &endpoint, dry_run, true)
     }
 
     /// Builds one transfer using the inventory host's selected backend.
     ///
-    /// SSH hosts retain [`Self::transfer`] byte-for-byte. A `local = true`
+    /// SSH hosts use [`Self::transfer`] options with the inventory LAN
+    /// compression default. A `local = true`
     /// host never uses its compatibility `addr` projection: both endpoint
     /// sides are passed as direct local filesystem paths to rsync.
     ///
@@ -736,7 +743,14 @@ impl SyncProfile {
             self.local_transfer(name, host, &endpoint, dry_run)
         } else {
             let endpoint = self.checked_remote_endpoint(name)?;
-            self.remote_transfer(name, &host.name, &host.addr, &endpoint, dry_run)
+            self.remote_transfer(
+                name,
+                &host.name,
+                &host.addr,
+                &endpoint,
+                dry_run,
+                !host.tags.iter().any(|tag| tag == "lan"),
+            )
         }
     }
 
@@ -747,8 +761,9 @@ impl SyncProfile {
         addr: &str,
         endpoint: &Endpoint,
         dry_run: bool,
+        compress: bool,
     ) -> Result<Transfer, SyncError> {
-        let mut argv = self.rsync_argv(dry_run);
+        let mut argv = self.rsync_argv(dry_run, compress);
         if self.mkpath && self.direction == Direction::Push && !is_dry_run(&argv) {
             let rsync_path = crate::workflow::rsync_path_for_directory_command(&endpoint.path)
                 .map_err(|error| SyncError::MkpathInvalidDestination {
@@ -827,7 +842,7 @@ impl SyncProfile {
         };
         validate_local_transfer(name, &sources, &destination, self.effective_delete())?;
 
-        let mut argv = self.rsync_argv(dry_run);
+        let mut argv = self.rsync_argv(dry_run, !host.tags.iter().any(|tag| tag == "lan"));
         argv.push("--".to_owned());
         match self.direction {
             Direction::Push => {
@@ -855,8 +870,11 @@ impl SyncProfile {
         })
     }
 
-    fn rsync_argv(&self, dry_run: bool) -> Vec<String> {
-        let mut argv = vec!["rsync".to_owned(), "-a".to_owned(), "--compress".to_owned()];
+    fn rsync_argv(&self, dry_run: bool, compress: bool) -> Vec<String> {
+        let mut argv = vec!["rsync".to_owned(), "-a".to_owned()];
+        if self.compress.unwrap_or(compress) {
+            argv.push("--compress".to_owned());
+        }
         // Partial transfers are the norm on a fleet link that drops, and
         // resuming beats restarting a checkpoint directory from zero.
         argv.push("--partial".to_owned());
@@ -3370,6 +3388,65 @@ exclude = ["__pycache__/", ".git/"]
 "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn compression_defaults_follow_inventory_tags_and_explicit_profiles_win() {
+        let mut host = Host {
+            name: "fixture".to_owned(),
+            addr: "fixture.invalid".to_owned(),
+            local: false,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: false,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+        for local in [false, true] {
+            host.local = local;
+            for lan in [false, true] {
+                host.tags = if lan {
+                    vec!["lan".to_owned()]
+                } else {
+                    Vec::new()
+                };
+                for explicit in [None, Some(false), Some(true)] {
+                    for mut profile in [
+                        SyncProfile::copy(
+                            "fixture",
+                            vec!["/tmp/source".to_owned()],
+                            "/tmp/destination",
+                        ),
+                        SyncProfile::fetch("fixture", "/tmp/source", "/tmp/destination"),
+                    ] {
+                        profile.compress = explicit;
+                        let transfer = profile.transfer_for_host("fixture", &host, false).unwrap();
+                        assert_eq!(
+                            transfer.argv.iter().any(|arg| arg == "--compress"),
+                            explicit.unwrap_or(!lan),
+                            "local={local}, lan={lan}, explicit={explicit:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut profile = push();
+        for explicit in [None, Some(false), Some(true)] {
+            profile.compress = explicit;
+            let transfer = profile
+                .transfer("fixture", "fixture", "fixture.invalid", false)
+                .unwrap();
+            assert_eq!(
+                transfer.argv.iter().any(|arg| arg == "--compress"),
+                explicit.unwrap_or(true)
+            );
+        }
+        let profile: SyncProfile = toml::from_str("direction='push'\nsources=['/tmp/source']\nto='fixture:/tmp/destination'\ncompress=false").unwrap();
+        assert_eq!(profile.compress, Some(false));
     }
 
     /// A pull whose `into` has no `{host}`, so every machine lands in one place.

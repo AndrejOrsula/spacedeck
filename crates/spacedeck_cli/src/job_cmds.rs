@@ -284,8 +284,9 @@ fn classify_gang_watch(error: spacedeck::ops::GangWatchError) -> CliError {
         .with_code(ErrorCode::InvalidArguments),
         E::NotFound { .. } | E::EmptyMembership { .. } => CliError::not_found(message),
         E::Manifest(_) | E::Gang(_) => CliError::classified(message, ErrorCode::InvalidManifest),
-        // A host did not answer for a rank, so the world size is not known;
-        // that is a fleet that was asked, never a usage error.
+        // The fleet's records did not prove the world size, so the watch
+        // fails closed; that is a fleet that was asked, never a usage error.
+        // A host that did not answer at all arrives as `Polling` above.
         E::MembershipUncertain { .. } => {
             CliError::total_failure(message).with_code(ErrorCode::Unreachable)
         }
@@ -600,9 +601,9 @@ async fn locate<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     id: &JobId,
-    concurrency: usize,
+    bounds: spacedeck::ops::ReadBounds,
 ) -> spacedeck::ops::JobLookup<'h> {
-    spacedeck::ops::lookup_job(client, hosts, id, concurrency).await
+    spacedeck::ops::lookup_job(client, hosts, id, bounds).await
 }
 
 fn lookup_unavailable(
@@ -722,7 +723,10 @@ fn as_id_prefix(raw: &str) -> Option<String> {
 /// The scan is [`PollScope::All`], because the job somebody wants the log of
 /// has usually finished, and it is O(jobs) on each host — the cost the design keeps
 /// out of the default listing. It is paid only by someone who typed a prefix,
-/// and never by a caller who gave a whole id.
+/// and never by a caller who gave a whole id. Each host's scan runs under
+/// `bounds.deadline`: a host that stalls after the handshake is an
+/// unanswered host, so the prefix is refused as incomplete rather than the
+/// command hanging on it.
 ///
 /// An ambiguous prefix is refused with every candidate named. Picking the
 /// newest would be defensible right up to the first time it cancels the wrong
@@ -733,7 +737,7 @@ async fn resolve_job_id(
     hosts: &[Host],
     raw: &str,
     scope_expression: &str,
-    concurrency: usize,
+    bounds: spacedeck::ops::ReadBounds,
 ) -> Result<JobId, spacedeck::ops::FleetError> {
     if let Some(id) = JobId::parse(raw).ok().or_else(|| whole_id(raw)) {
         return Ok(id);
@@ -746,10 +750,13 @@ async fn resolve_job_id(
         return parse_id(raw);
     };
 
-    let reports = for_each_host(hosts, concurrency, move |host| async move {
-        client
-            .poll_scoped(host, &[], spacedeck::launch::PollScope::All)
-            .await
+    let reports = for_each_host(hosts, bounds.concurrency, move |host| async move {
+        spacedeck::transport::within(
+            &host.name,
+            bounds.deadline,
+            client.poll_scoped(host, &[], spacedeck::launch::PollScope::All),
+        )
+        .await
     })
     .await;
 
@@ -2070,22 +2077,7 @@ async fn matrix_policy_plan(
     config: &spacedeck::Config,
 ) -> MatrixPolicyPlan {
     let options = submit_options(config, None, false, false);
-    let mut room = schedule::read_capacity(client, &prepared.hosts).await;
-    if let Some(sampler) = options.sampler {
-        let samples = sampler
-            .sample(
-                client.transport(),
-                &prepared.hosts,
-                config.defaults.max_concurrent,
-            )
-            .await;
-        for candidate in &mut room {
-            candidate.sample = samples
-                .iter()
-                .find(|sample| sample.host == candidate.host.name)
-                .cloned();
-        }
-    }
+    let room = schedule::read_placement(client, &prepared.hosts, options.sampler.as_deref()).await;
     let (admitted, mut excluded) =
         schedule::admit(&room, &prepared.manifest.manifest.policy(), |_| None);
     for host in &prepared.hosts {
@@ -2931,16 +2923,16 @@ pub async fn show(
     cli: &crate::Cli,
     args: &JobArgs,
     hosts: &[Host],
-    concurrency: usize,
+    bounds: spacedeck::ops::ReadBounds,
     ring: Option<spacedeck::ring::Ring>,
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
-    let id = resolve_job_id(cli, &client, hosts, &args.id, &args.on, concurrency)
+    let id = resolve_job_id(cli, &client, hosts, &args.id, &args.on, bounds)
         .await
         .map_err(classify_fleet)?;
 
-    let (host, status, liveness_error) = match locate(&client, hosts, &id, concurrency).await {
+    let (host, status, liveness_error) = match locate(&client, hosts, &id, bounds).await {
         spacedeck::ops::JobLookup::Found { location, .. } => {
             (location.host, location.status, location.liveness_error)
         }
@@ -2954,12 +2946,20 @@ pub async fn show(
             return Ok(lookup_unavailable(cli, &id, &evidence));
         }
     };
-    let meta = client.meta(host, &id).await.ok();
-    // Everything the supervisor wrote at exit. The architecture says the result line is
-    // surfaced here; it was written on the target and read by nobody. The
-    // lifecycle journal rides on the same exec, so the found host
-    // pays one round trip for all of it and the others pay nothing more.
-    let outcome = client.outcome(host, &id).await.unwrap_or_default();
+    // The record and the result line share the lookup's deadline: a
+    // host that answered the poll and then stalled is reported unreachable
+    // rather than holding the command. Within the deadline a record that
+    // cannot be read stays absent and a missing outcome stays empty.
+    let reads = async {
+        let meta = client.meta(host, &id).await.ok();
+        // Everything the supervisor wrote at exit. The architecture says the result line is
+        // surfaced here; it was written on the target and read by nobody. The
+        // lifecycle journal rides on the same exec, so the found host
+        // pays one round trip for all of it and the others pay nothing more.
+        let outcome = client.outcome(host, &id).await.unwrap_or_default();
+        Ok::<_, JobClientError>((meta, outcome))
+    };
+    let (meta, outcome) = spacedeck::transport::within(&host.name, bounds.deadline, reads).await?;
     // Historical context is a local read of the answering face's selected
     // ring. Keep it behind the same bounded blocking admission as sampler
     // writes; a diagnostic read must never occupy an async runtime worker or
@@ -3263,6 +3263,10 @@ struct LogView<'a> {
     stream: Stream,
     stderr: bool,
     sink: &'a dyn LogSink,
+    /// The single-read deadline each finite log or status read runs
+    /// under; zero, the default, is unbounded. The long-lived follow channel
+    /// is not a single read and is not covered by it.
+    read_deadline: std::time::Duration,
 }
 
 impl<'a> LogView<'a> {
@@ -3288,7 +3292,30 @@ impl<'a> LogView<'a> {
             },
             stderr,
             sink,
+            read_deadline: std::time::Duration::ZERO,
         }
+    }
+
+    /// The same view with every finite read bounded by `deadline`.
+    fn bounded(mut self, deadline: std::time::Duration) -> Self {
+        self.read_deadline = deadline;
+        self
+    }
+
+    /// One log slice from `offset`, under the view's read deadline.
+    async fn read_slice(
+        &self,
+        client: &JobClient<'_>,
+        offset: u64,
+    ) -> Result<spacedeck::job::LogSlice, JobClientError> {
+        let read = client.log(self.host, self.id, self.stderr, offset, LOG_CHUNK_BYTES);
+        spacedeck::transport::within(&self.host.name, self.read_deadline, read).await
+    }
+
+    /// The job's status, under the view's read deadline.
+    async fn read_status(&self, client: &JobClient<'_>) -> Result<JobStatus, JobClientError> {
+        let read = client.status(self.host, self.id);
+        spacedeck::transport::within(&self.host.name, self.read_deadline, read).await
     }
 
     /// Emit one closing record. Every JSON read path calls this exactly once.
@@ -3482,16 +3509,7 @@ async fn follow_logs_polling(
     // The mode record has already started the JSON stream, even if no log byte
     // has arrived yet. A later read failure therefore closes with a summary.
     loop {
-        let slice = match client
-            .log(
-                view.host,
-                view.id,
-                view.stderr,
-                cursor.offset,
-                LOG_CHUNK_BYTES,
-            )
-            .await
-        {
+        let slice = match view.read_slice(client, cursor.offset).await {
             Ok(slice) => slice,
             Err(error) => {
                 if cursor.emitted {
@@ -3534,8 +3552,8 @@ async fn follow_logs_polling(
             }
         }
         if status_worth_reading(polled.progressed()) {
-            status = client
-                .status(view.host, view.id)
+            status = view
+                .read_status(client)
                 .await
                 .unwrap_or_else(|_| status.clone());
         }
@@ -3664,16 +3682,7 @@ async fn read_logs(
     mut cursor: LogCursor,
 ) -> Result<ExitCode, CliError> {
     loop {
-        let slice = match client
-            .log(
-                view.host,
-                view.id,
-                view.stderr,
-                cursor.offset,
-                LOG_CHUNK_BYTES,
-            )
-            .await
-        {
+        let slice = match view.read_slice(client, cursor.offset).await {
             Ok(slice) => slice,
             Err(error) => {
                 if cursor.emitted {
@@ -3710,15 +3719,15 @@ pub async fn logs(
     cli: &crate::Cli,
     args: &LogArgs,
     hosts: &[Host],
-    concurrency: usize,
+    bounds: spacedeck::ops::ReadBounds,
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
-    let id = resolve_job_id(cli, &client, hosts, &args.id, &args.on, concurrency)
+    let id = resolve_job_id(cli, &client, hosts, &args.id, &args.on, bounds)
         .await
         .map_err(classify_fleet)?;
 
-    let (host, status) = match locate(&client, hosts, &id, concurrency).await {
+    let (host, status) = match locate(&client, hosts, &id, bounds).await {
         spacedeck::ops::JobLookup::Found { location, .. } => (location.host, location.status),
         spacedeck::ops::JobLookup::NotFound { .. } => {
             return Err(CliError::not_found(format!(
@@ -3731,7 +3740,7 @@ pub async fn logs(
         }
     };
 
-    let view = LogView::new(cli, &id, host, args.stderr);
+    let view = LogView::new(cli, &id, host, args.stderr).bounded(bounds.deadline);
     if args.follow {
         let cursor = LogCursor::new(args.offset, cli.json);
         return follow_logs_stream(&view, &client, status, cursor).await;
@@ -3748,15 +3757,14 @@ pub async fn cancel(
     cli: &crate::Cli,
     args: &CancelArgs,
     hosts: &[Host],
-    concurrency: usize,
+    bounds: spacedeck::ops::ReadBounds,
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
 
     // Resolve the selector into a list of (host, job) first, whichever form it
     // took. Everything after this point is the same for one job and for fifty.
-    let (targets, unanswered) =
-        resolve_cancel_targets(cli, &client, args, hosts, concurrency).await?;
+    let (targets, unanswered) = resolve_cancel_targets(cli, &client, args, hosts, bounds).await?;
     // What a single-id selector actually resolved to. A prefix is the operator's
     // shorthand; the sentence that reads a cancel back should name the job that
     // would stop, not the six characters that found it.
@@ -3794,7 +3802,7 @@ pub async fn cancel(
         });
     }
 
-    let results = cancel_targets(&client, &targets, args.grace, concurrency).await?;
+    let results = cancel_targets(&client, &targets, args.grace, bounds.concurrency).await?;
     print_cancel_results(cli, &results, &unanswered);
     Ok(cancel_exit_code(&results, unanswered.len()))
 }
@@ -4175,11 +4183,11 @@ async fn resolve_cancel_targets<'h>(
     client: &JobClient<'_>,
     args: &CancelArgs,
     hosts: &'h [Host],
-    concurrency: usize,
+    bounds: spacedeck::ops::ReadBounds,
 ) -> Result<(Vec<(&'h Host, JobId)>, Vec<UnansweredHost>), CliError> {
     let selector = match &args.id {
         Some(raw) => spacedeck::jobs::CancelSelector::Job(
-            resolve_job_id(cli, client, hosts, raw, &args.on, concurrency)
+            resolve_job_id(cli, client, hosts, raw, &args.on, bounds)
                 .await
                 .map_err(classify_fleet)?,
         ),
@@ -4208,7 +4216,7 @@ async fn resolve_cancel_targets<'h>(
         }
     }
 
-    let resolution = spacedeck::jobs::resolve_cancel(client, hosts, &selector, concurrency).await;
+    let resolution = spacedeck::jobs::resolve_cancel(client, hosts, &selector, bounds).await;
     let unanswered = resolution
         .unreachable
         .into_iter()
@@ -5334,6 +5342,7 @@ async fn resume_gang(
         inventory,
         inventory,
         run_id,
+        spacedeck::ops::ReadBounds::of(config),
     )
     .await?;
     if let Err(error) = run_sync_hooks(
@@ -6207,6 +6216,7 @@ async fn supervise_gang(
         context.inventory,
         selected_hosts,
         run_id,
+        spacedeck::ops::ReadBounds::of(context.config),
     )
     .await?;
 
@@ -6428,12 +6438,19 @@ pub async fn watch(
     })?;
     let transport = crate::transport_for(cli)?;
     let client = JobClient::with_authority(&transport, authority.clone());
-    let selected = match spacedeck::schedule::select_coordinated_run(
-        &client,
-        authority,
-        inventory,
-        &args.gang_id,
-        requested_run_id.as_ref(),
+    // Selection and snapshot are reads before supervision starts, each under
+    // the configured deadline.
+    let bounds = spacedeck::ops::ReadBounds::of(config);
+    let selected = match spacedeck::transport::within(
+        &authority.locator,
+        bounds.deadline,
+        spacedeck::schedule::select_coordinated_run(
+            &client,
+            authority,
+            inventory,
+            &args.gang_id,
+            requested_run_id.as_ref(),
+        ),
     )
     .await
     {
@@ -6448,9 +6465,10 @@ pub async fn watch(
                 interval_secs: args.interval.max(1),
                 grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
             };
-            let snapshot = spacedeck::ops::snapshot_gang_watch(&client, selected_hosts, &spec)
-                .await
-                .map_err(classify_gang_watch)?;
+            let snapshot =
+                spacedeck::ops::snapshot_gang_watch(&client, selected_hosts, &spec, bounds)
+                    .await
+                    .map_err(classify_gang_watch)?;
             return watch_snapshot(cli, args, selected_hosts, &client, snapshot).await;
         }
         Err(error) => return Err(classify_resume(error, &args.on)),
@@ -6472,11 +6490,13 @@ pub async fn watch(
         inventory,
         selected_hosts,
         &selected.record.run_id,
+        bounds,
     )
     .await
 }
 
 /// Starts supervision from one selected coordinated run.
+#[allow(clippy::too_many_arguments)]
 async fn watch_selected(
     cli: &crate::Cli,
     args: &WatchArgs,
@@ -6485,6 +6505,7 @@ async fn watch_selected(
     inventory: &[Host],
     selected_hosts: &[Host],
     run_id: &spacedeck::run::RunId,
+    bounds: spacedeck::ops::ReadBounds,
 ) -> Result<ExitCode, CliError> {
     let spec = spacedeck::ops::GangWatchSpec {
         gang_id: args.gang_id.clone(),
@@ -6499,6 +6520,7 @@ async fn watch_selected(
         inventory,
         selected_hosts,
         &spec,
+        bounds,
     )
     .await
     .map_err(classify_gang_watch)?;
@@ -6988,7 +7010,13 @@ mod tests {
             spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").expect("test job id");
 
         assert!(!matches!(
-            super::locate(&client, &hosts, &id, 1).await,
+            super::locate(
+                &client,
+                &hosts,
+                &id,
+                spacedeck::ops::ReadBounds::new(1, std::time::Duration::ZERO)
+            )
+            .await,
             spacedeck::ops::JobLookup::Found { .. }
         ));
         assert_eq!(maximum.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -8581,6 +8609,7 @@ command = ["true"]
         config.sync.insert(
             "push-code".to_owned(),
             spacedeck::sync::SyncProfile {
+                compress: None,
                 direction: spacedeck::sync::Direction::Push,
                 sources: vec![source.to_string_lossy().into_owned()],
                 to: Some(format!("sync:{}", destination.display())),
@@ -8776,6 +8805,7 @@ command = ["true"]
         config.sync.insert(
             "push-code".to_owned(),
             spacedeck::sync::SyncProfile {
+                compress: None,
                 direction: spacedeck::sync::Direction::Push,
                 sources: vec![source.to_string_lossy().into_owned()],
                 to: Some(format!("sync:{}", root.join("destination").display())),
@@ -9110,6 +9140,87 @@ command = ["true"]
         assert_eq!(error.retryable, Some(true));
         assert!(error.message.contains("connection refused"), "{error}");
         assert_eq!(cancel_exit_code(&results, 0), ExitCode::TotalFailure);
+    }
+
+    /// Answers every host's capability probe, then answers `fine`'s poll with
+    /// no jobs and never answers `wedged`'s.
+    struct WedgedPollTransport {
+        calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    }
+
+    impl spacedeck::transport::Transport for WedgedPollTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> spacedeck::transport::BoxFuture<
+            'a,
+            Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
+        > {
+            let first = {
+                let mut calls = self.calls.lock().expect("wedged poll transport lock");
+                let count = calls.entry(host.name.clone()).or_default();
+                *count += 1;
+                *count == 1
+            };
+            let stdout = if first {
+                format!(
+                    "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
+                    host.name
+                )
+            } else if host.name == "wedged" {
+                return Box::pin(std::future::pending());
+            } else {
+                "boot_id\tboot-fine\npoll_complete\t0\n".to_owned()
+            };
+            Box::pin(async move {
+                Ok(spacedeck::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prefix_lookup_refuses_a_scan_a_wedged_host_never_finished() {
+        // The prefix scan awaited every host with no deadline, so one
+        // host that went quiet after its handshake hung `logs`, `job` and
+        // `cancel` given a short id. It is now an unanswered host, and the
+        // incomplete scan refuses the prefix as an unreachable host does.
+        let transport = WedgedPollTransport {
+            calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        let client = JobClient::new(&transport);
+        let hosts = [test_host("fine"), test_host("wedged")];
+        let bounds = spacedeck::ops::ReadBounds::new(2, std::time::Duration::from_millis(200));
+
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::resolve_job_id(
+                &prefix_cli(false),
+                &client,
+                &hosts,
+                "01M0Q9",
+                "@all",
+                bounds,
+            ),
+        )
+        .await
+        .expect("the prefix scan is bounded by the read deadline")
+        .expect_err("a scan one host never finished cannot prove a prefix unique");
+
+        assert_eq!(error.kind, spacedeck::ops::FleetErrorKind::Transport);
+        assert_eq!(error.host.as_deref(), Some("wedged"));
+        assert!(error.retryable);
+        assert!(
+            error.message.contains("use a complete job id"),
+            "{}",
+            error.message
+        );
     }
 
     /// Answers every host's capability probe, then answers `fine`'s foreign

@@ -353,14 +353,8 @@ impl Spacedeck {
         // The search is the core's, fanned out there and keeping the hosts'
         // order so the same host answers as before. Serially, an agent tailing
         // a log paid every switched-off machine's `connect_timeout` per poll.
-        let found = match spacedeck::ops::lookup_job(
-            &client,
-            &hosts,
-            &id,
-            self.config().defaults.max_concurrent.max(1),
-        )
-        .await
-        {
+        let bounds = spacedeck::ops::ReadBounds::of(self.config());
+        let found = match spacedeck::ops::lookup_job(&client, &hosts, &id, bounds).await {
             spacedeck::ops::JobLookup::Found { location, .. } => Some(location),
             spacedeck::ops::JobLookup::NotFound { .. } => None,
             spacedeck::ops::JobLookup::Unavailable { evidence } => {
@@ -379,8 +373,10 @@ impl Spacedeck {
         };
         if let Some(found) = found {
             let host = found.host;
-            let slice = client
-                .log(host, &id, args.stderr.unwrap_or(false), offset, max_bytes)
+            // Under the lookup's deadline: answering the poll does not
+            // mean the host will finish this read.
+            let read = client.log(host, &id, args.stderr.unwrap_or(false), offset, max_bytes);
+            let slice = spacedeck::transport::within(&host.name, bounds.deadline, read)
                 .await
                 // Typed, like the lookup above: a read that timed out keeps
                 // its host and retryability instead of a bare internal error.

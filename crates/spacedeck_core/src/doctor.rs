@@ -225,7 +225,7 @@ fn state_check_for(stores: &LocalStores) -> Check {
     let Some(dir) = stores.state_dir() else {
         return Check::fail(
             "state",
-            "no state directory: $HOME and $XDG_STATE_HOME are both unset",
+            "no state directory: neither an absolute $XDG_STATE_HOME nor an absolute $HOME is set",
         );
     };
     let writable = crate::statedir::create_private_dir(&dir).is_ok() && can_write_into(&dir);

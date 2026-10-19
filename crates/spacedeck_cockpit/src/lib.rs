@@ -366,19 +366,117 @@ fn paint<B: Backend>(
 /// A frame callback that can schedule itself again.
 type FrameCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 
-/// Hands every animation frame to the painter, for the life of the page.
+/// Hands frames to the painter, for the life of the page.
+///
+/// Outside the e-ink mode every animation frame is offered and the change gate
+/// decides what is drawn. The e-ink mode paints once every two seconds, so
+/// asking for sixty frames a second only kept an e-reader's JS thread awake to
+/// refuse them: after each frame it sleeps on a timer until its next
+/// permitted paint, and a window resize, which rebuilds the backend's grid
+/// blank, wakes it at once. A change to the app waits for the next paint, as
+/// it always has in that mode.
 fn run_frames(mut painter: Painter) {
+    let schedule = Rc::new(RefCell::new(FrameSchedule::default()));
     let callback: FrameCallback = Rc::new(RefCell::new(None));
-    let next = Rc::clone(&callback);
-    *callback.borrow_mut() = Some(Closure::wrap(Box::new(move || {
-        painter.frame();
-        if let (Some(window), Some(closure)) = (web_sys::window(), next.borrow().as_ref()) {
-            let _ = window.request_animation_frame(closure.as_ref().unchecked_ref());
-        }
-    }) as Box<dyn FnMut()>));
-    let first = callback.borrow();
-    if let (Some(window), Some(closure)) = (web_sys::window(), first.as_ref()) {
-        let _ = window.request_animation_frame(closure.as_ref().unchecked_ref());
+    let request: Rc<dyn Fn()> = {
+        let callback = Rc::clone(&callback);
+        let schedule = Rc::clone(&schedule);
+        Rc::new(move || {
+            if !schedule.borrow_mut().want_frame() {
+                return;
+            }
+            let asked = match (web_sys::window(), callback.borrow().as_ref()) {
+                (Some(window), Some(closure)) => window
+                    .request_animation_frame(closure.as_ref().unchecked_ref())
+                    .is_ok(),
+                _ => false,
+            };
+            if !asked {
+                schedule.borrow_mut().frame_done();
+            }
+        })
+    };
+    let timer: Closure<dyn FnMut()> = {
+        let schedule = Rc::clone(&schedule);
+        let request = Rc::clone(&request);
+        Closure::wrap(Box::new(move || {
+            schedule.borrow_mut().timer_done();
+            request();
+        }) as Box<dyn FnMut()>)
+    };
+    let eink = painter.pacing.eink.is_some();
+    {
+        let schedule = Rc::clone(&schedule);
+        let request = Rc::clone(&request);
+        *callback.borrow_mut() = Some(Closure::wrap(Box::new(move || {
+            schedule.borrow_mut().frame_done();
+            painter.frame();
+            let Some(throttle) = painter.pacing.eink.as_ref() else {
+                request();
+                return;
+            };
+            let now = web_sys::window()
+                .and_then(|w| w.performance())
+                .map_or(0.0, |p| p.now());
+            let Some(wait) = schedule.borrow_mut().eink_timer(now, throttle) else {
+                return;
+            };
+            let set = web_sys::window().is_some_and(|window| {
+                window
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(
+                        timer.as_ref().unchecked_ref(),
+                        wait,
+                    )
+                    .is_ok()
+            });
+            if !set {
+                // No timer: the next frame keeps the loop alive.
+                schedule.borrow_mut().timer_done();
+                request();
+            }
+        }) as Box<dyn FnMut()>));
+    }
+    if eink && let Some(window) = web_sys::window() {
+        let request = Rc::clone(&request);
+        let on_resize = Closure::wrap(Box::new(move || request()) as Box<dyn FnMut()>);
+        let _ =
+            window.add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
+        on_resize.forget();
+    }
+    request();
+}
+
+/// What the frame loop is already waiting on, so it never asks twice.
+///
+/// A resize can wake the e-ink loop while its timer is pending, and a timer
+/// can fire while a frame is outstanding; without this each would start a
+/// second chain of frames or timers.
+#[derive(Debug, Default)]
+struct FrameSchedule {
+    frame_requested: bool,
+    timer_pending: bool,
+}
+
+impl FrameSchedule {
+    /// Whether to ask for an animation frame: not while one is outstanding.
+    fn want_frame(&mut self) -> bool {
+        !std::mem::replace(&mut self.frame_requested, true)
+    }
+
+    /// The outstanding frame ran, or asking for it failed.
+    fn frame_done(&mut self) {
+        self.frame_requested = false;
+    }
+
+    /// After an e-ink frame at `now`, the milliseconds to sleep before the
+    /// next one, unless a timer is already set.
+    fn eink_timer(&mut self, now: f64, throttle: &EinkThrottle) -> Option<i32> {
+        (!std::mem::replace(&mut self.timer_pending, true)).then(|| throttle.wait_ms(now))
+    }
+
+    /// The pending timer fired, or setting it failed.
+    fn timer_done(&mut self) {
+        self.timer_pending = false;
     }
 }
 
@@ -500,15 +598,15 @@ fn install_document_key_listener(
     Ok(())
 }
 
-/// The wall clock, in milliseconds since the Unix epoch.
+/// The wall clock, in milliseconds since the Unix epoch: `Date.now()`, the
+/// clock the terminal's `SystemTime` reads.
 ///
-/// `timeOrigin` is when the page began, as an epoch time; `now()` is the
-/// monotonic span since. Their sum is the wall clock, and neither call needs a
-/// dependency this crate does not already have.
+/// Not `timeOrigin + performance.now()`: that is the page's start plus a
+/// monotonic span, which stops tracking the wall clock after a suspend or a
+/// clock step, so job ages drifted from the terminal's.
 #[cfg(target_arch = "wasm32")]
 fn wall_clock_ms() -> Option<u64> {
-    let performance = web_sys::window()?.performance()?;
-    let epoch_ms = performance.time_origin() + performance.now();
+    let epoch_ms = wasm_bindgen_futures::js_sys::Date::now();
     if epoch_ms.is_finite() && epoch_ms >= 0.0 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some(epoch_ms as u64)
@@ -520,6 +618,28 @@ fn wall_clock_ms() -> Option<u64> {
 #[cfg(not(target_arch = "wasm32"))]
 fn wall_clock_ms() -> Option<u64> {
     None
+}
+
+/// The page's monotonic clock in milliseconds, for the age of what a failed
+/// refresh leaves on screen: `performance.now()` does not jump when the wall
+/// clock is set, which is the same reason the terminal uses `Instant`.
+#[cfg(target_arch = "wasm32")]
+fn monotonic_ms() -> u64 {
+    let now = web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or(0.0, |p| p.now());
+    if now.is_finite() && now >= 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let now = now as u64;
+        now
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn monotonic_ms() -> u64 {
+    0
 }
 
 /// How long the e-ink mode leaves the screen alone between repaints.
@@ -625,6 +745,20 @@ struct EinkThrottle {
 }
 
 impl EinkThrottle {
+    /// Milliseconds from `now` until a frame may next be painted, rounded up
+    /// so a timer set for it never fires early; none before the first paint.
+    fn wait_ms(&self, now: f64) -> i32 {
+        let wait = self
+            .last_paint
+            .map_or(0.0, |last| last + EINK_REPAINT_MS - now)
+            .clamp(0.0, EINK_REPAINT_MS)
+            .ceil();
+        // Clamped to two seconds above, so the cast cannot truncate.
+        #[allow(clippy::cast_possible_truncation)]
+        let wait = wait as i32;
+        wait
+    }
+
     /// Whether a frame at `now` may be painted, remembering it if so.
     fn admits(&mut self, now: f64) -> bool {
         match self.last_paint {
@@ -1780,6 +1914,9 @@ struct EffectExecutor {
     /// executor — a key, an answer, a tick, a control — rather than beside
     /// each of the many writes to `app` those entries make.
     dirty: Rc<Cell<bool>>,
+    /// When each view last had a good answer, for the age a failed refresh
+    /// reports.
+    fresh: Rc<RefCell<spacedeck_tui::adapter::Freshness>>,
     #[cfg(all(test, target_arch = "wasm32"))]
     test_completion: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
 }
@@ -1802,6 +1939,7 @@ impl EffectExecutor {
             base: Rc::new(RefCell::new(String::new())),
             storage_warning: Rc::new(RefCell::new(None)),
             dirty: Rc::new(Cell::new(true)),
+            fresh: Rc::new(RefCell::new(spacedeck_tui::adapter::Freshness::default())),
             #[cfg(all(test, target_arch = "wasm32"))]
             test_completion: Rc::new(RefCell::new(None)),
         }
@@ -2965,7 +3103,11 @@ impl EffectExecutor {
         }
         let refused = if accepted {
             self.remember_plan(&answer, &ticket.selection);
-            absorb_browser_answer(&mut self.app.borrow_mut(), answer);
+            absorb_browser_answer(
+                &mut self.app.borrow_mut(),
+                &mut self.fresh.borrow_mut(),
+                answer,
+            );
             self.app.borrow().failure.as_deref() == Some(HttpOps::TOKEN_REFUSED)
         } else {
             false
@@ -4356,98 +4498,6 @@ fn plan_text<R>(plan: &spacedeck_tui::ops::Plan<R>) -> String {
     )
 }
 
-fn submit_message(answer: &spacedeck_tui::ops::SubmitAnswer) -> String {
-    match answer {
-        spacedeck_tui::ops::SubmitAnswer::Already(answer) => {
-            format!(
-                "{}: {}",
-                manifest_run_label(&answer.manifest_id, answer.run_id.as_deref()),
-                answer.note
-            )
-        }
-        spacedeck_tui::ops::SubmitAnswer::Placed(answer) => with_drain_warnings(
-            format!(
-                "{}: {} placed, {} unplaced — watch them on the Jobs tab",
-                manifest_run_label(&answer.manifest_id, answer.run_id.as_deref()),
-                answer.finished.len() + answer.running.len(),
-                answer.unplaced.len()
-            ),
-            &answer.note,
-        ),
-    }
-}
-
-/// `message` followed by the drain warnings a served answer carries on its
-/// note — a lost job whose leases could not be reclaimed — which the
-/// cockpit's own sentence would otherwise replace.
-fn with_drain_warnings(message: String, note: &str) -> String {
-    match spacedeck_tui::ops::note_warnings(note) {
-        Some(warnings) => format!("{message}; {warnings}"),
-        None => message,
-    }
-}
-
-fn manifest_run_label(manifest_id: &str, run_id: Option<&str>) -> String {
-    run_id.map_or_else(
-        || manifest_id.to_owned(),
-        |run_id| format!("{manifest_id} run {run_id}"),
-    )
-}
-
-fn resume_message(answer: &spacedeck_tui::ops::ResumeAnswer) -> String {
-    let status = match answer {
-        spacedeck_tui::ops::ResumeAnswer::Preview(answer) => format!(
-            "{}: {} left, {} already placed",
-            manifest_run_label(&answer.manifest_id, answer.run_id.as_deref()),
-            answer.remaining,
-            answer.already_placed
-        ),
-        spacedeck_tui::ops::ResumeAnswer::Placed(answer) => with_drain_warnings(
-            format!(
-                "{}: {} left, {} placed now — watch them on the Jobs tab",
-                manifest_run_label(&answer.manifest_id, answer.run_id.as_deref()),
-                answer.remaining,
-                answer.running.len()
-            ),
-            &answer.note,
-        ),
-    };
-    let errors = match answer {
-        spacedeck_tui::ops::ResumeAnswer::Preview(answer) => &answer.liveness_errors,
-        spacedeck_tui::ops::ResumeAnswer::Placed(answer) => &answer.liveness_errors,
-    };
-    if let Some(detail) = spacedeck_tui::ops::resume_liveness_detail(errors) {
-        format!("{status}; liveness error {detail}")
-    } else {
-        status
-    }
-}
-
-fn cancel_message(answer: &spacedeck_tui::ops::Cancelled) -> String {
-    if answer.ok {
-        format!("cancelled {} job(s)", answer.summary.total)
-    } else {
-        format!(
-            "cancelled {} of {} job(s)",
-            answer.cancelled.len(),
-            answer.summary.total
-        )
-    }
-}
-
-fn wake_message(answer: &spacedeck_tui::ops::Woken) -> String {
-    let sent = answer.sent.iter().filter(|packet| packet.sent).count();
-    if answer.ok {
-        format!("sent {sent} wake packet(s)")
-    } else {
-        format!("sent {sent} of {} wake packet(s)", answer.summary.total)
-    }
-}
-
-fn watch_lifecycle_text(lifecycle: spacedeck_tui::ops::WatchLifecycle) -> String {
-    format!("{lifecycle:?}").to_ascii_lowercase()
-}
-
 fn watch_profile_name(
     app: &App,
     snapshot: Option<&spacedeck_tui::ops::GangWatchSnapshot>,
@@ -4492,8 +4542,10 @@ fn absorb_watch_status(app: &mut App, status: spacedeck_tui::ops::WatchStatus) {
     app.watch_events = status.events;
     app.watch_dropped_events = status.dropped_events;
     let profile = watch_profile_name(app, status.snapshot.as_ref());
-    app.sync_state
-        .insert(profile, watch_lifecycle_text(status.lifecycle));
+    app.sync_state.insert(
+        profile,
+        spacedeck_tui::adapter::watch_lifecycle_text(status.lifecycle).to_owned(),
+    );
     let event = app.watch_events.last().map(|event| event.text.as_str());
     let run = app
         .watch_run_id
@@ -4502,17 +4554,25 @@ fn absorb_watch_status(app: &mut App, status: spacedeck_tui::ops::WatchStatus) {
     app.status = match event {
         Some(event) if !event.is_empty() => format!(
             "watch {}{}: {}",
-            watch_lifecycle_text(status.lifecycle),
+            spacedeck_tui::adapter::watch_lifecycle_text(status.lifecycle),
             run,
             event
         ),
-        _ => format!("watch {}{run}", watch_lifecycle_text(status.lifecycle)),
+        _ => format!(
+            "watch {}{run}",
+            spacedeck_tui::adapter::watch_lifecycle_text(status.lifecycle)
+        ),
     };
 }
 
 #[allow(clippy::too_many_lines)]
-fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
+fn absorb_browser_answer(
+    app: &mut App,
+    fresh: &mut spacedeck_tui::adapter::Freshness,
+    answer: BrowserAnswer,
+) {
     app.alarm = false;
+    let now = monotonic_ms();
     match answer {
         BrowserAnswer::Fleet(result, trends) => match result {
             Ok(hosts) => {
@@ -4521,34 +4581,48 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 app.trends = trends;
                 app.absorb_fleet(hosts);
                 app.status = format!("{count} host(s), {down} unreachable");
+                fresh.mark(View::Fleet, now);
             }
             // Kept against the view as well as on the status line, so an
             // empty table says it could not ask rather than that there is
-            // nothing — the terminal cockpit's rule.
-            Err(error) => app.load_failed(View::Fleet, error.message),
+            // nothing — the terminal cockpit's rule — and with the age
+            // of the rows still shown, as the terminal says it.
+            Err(error) => {
+                app.load_failed(View::Fleet, fresh.stale(View::Fleet, error.message, now));
+            }
         },
         BrowserAnswer::Jobs(result) => match result {
             Ok(listing) => {
                 app.status = spacedeck_tui::app::jobs_summary(&listing.listing);
                 app.absorb_jobs_with_diagnostics(listing);
+                fresh.mark(View::Jobs, now);
             }
-            Err(error) => app.load_failed(View::Jobs, error.message),
+            Err(error) => app.load_failed(View::Jobs, fresh.stale(View::Jobs, error.message, now)),
         },
         BrowserAnswer::Logs { job, result } => {
             if app.log_job.as_deref() != Some(job.as_str()) {
                 return;
             }
             match result {
-                Ok(chunk) => app.absorb_logs(&chunk),
-                Err(error) => app.fail(error),
+                Ok(chunk) => {
+                    app.absorb_logs(&chunk);
+                    fresh.mark(View::Logs, now);
+                }
+                Err(error) => app.fail(fresh.stale(View::Logs, error.message, now)),
             }
         }
         BrowserAnswer::Sessions(result) => match result {
             Ok(listing) => {
                 app.status = spacedeck_tui::app::sessions_summary(&listing);
                 app.absorb_sessions_listing(listing);
+                fresh.mark(View::Sessions, now);
             }
-            Err(error) => app.load_failed(View::Sessions, error.message),
+            Err(error) => {
+                app.load_failed(
+                    View::Sessions,
+                    fresh.stale(View::Sessions, error.message, now),
+                );
+            }
         },
         BrowserAnswer::Peek {
             host,
@@ -4589,7 +4663,7 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
             }
             Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
                 app.pending_plan = None;
-                app.status = cancel_message(&answer);
+                spacedeck_tui::adapter::show_cancelled(app, &answer);
             }
             Err(error) => {
                 app.pending_plan = None;
@@ -4616,7 +4690,7 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
             }
             Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
                 app.pending_plan = None;
-                app.status = wake_message(&answer);
+                spacedeck_tui::adapter::show_woken(app, &answer);
             }
             Err(error) => {
                 app.pending_plan = None;
@@ -4651,7 +4725,7 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
             }
             Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
                 app.pending_plan = None;
-                app.status = resume_message(&answer);
+                app.status = spacedeck_tui::adapter::resume_status(&answer);
             }
             Err(error) => {
                 app.pending_plan = None;
@@ -4708,7 +4782,7 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
             }
             Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
                 app.pending_plan = None;
-                app.status = submit_message(&answer);
+                app.status = spacedeck_tui::adapter::submit_status(&answer);
                 app.overlay = spacedeck_tui::app::Overlay::None;
             }
             Err(error) => {
@@ -4912,8 +4986,10 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 app.watch_events.clear();
                 app.watch_dropped_events = 0;
                 let profile = watch_profile_name(app, started.snapshot.as_ref());
-                app.sync_state
-                    .insert(profile, watch_lifecycle_text(started.lifecycle));
+                app.sync_state.insert(
+                    profile,
+                    spacedeck_tui::adapter::watch_lifecycle_text(started.lifecycle).to_owned(),
+                );
                 app.status = started.summary;
                 if let Some(run_id) = &app.watch_run_id {
                     let _ = std::fmt::Write::write_fmt(
@@ -4939,7 +5015,7 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 app.watch_lifecycle = Some(answer.lifecycle);
                 app.status = format!(
                     "watch heartbeat: {}{} ({}s lease)",
-                    watch_lifecycle_text(answer.lifecycle),
+                    spacedeck_tui::adapter::watch_lifecycle_text(answer.lifecycle),
                     app.watch_run_id
                         .as_deref()
                         .map_or_else(String::new, |run_id| format!(" · run {run_id}")),
@@ -4965,8 +5041,10 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 app.watch_gang_id = None;
                 app.watch_run_id = None;
                 app.watch_summary = Some(stopped.summary.clone());
-                app.sync_state
-                    .insert(profile, watch_lifecycle_text(stopped.lifecycle));
+                app.sync_state.insert(
+                    profile,
+                    spacedeck_tui::adapter::watch_lifecycle_text(stopped.lifecycle).to_owned(),
+                );
                 app.status = stopped.summary;
             }
             Err(error) => app.fail(error),
@@ -5859,6 +5937,7 @@ mod tests {
         let request = ResumeRequest::new("sweep");
         super::absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             BrowserAnswer::Resume {
                 result: Ok(Gated::Plan(Plan {
                     token: "unresolved-plan".to_owned(),
@@ -5888,6 +5967,7 @@ mod tests {
         app.face = spacedeck_tui::app::Face::Browser;
         super::absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             BrowserAnswer::Resume {
                 result: Ok(Gated::Completed(ResumeAnswer::Preview(
                     spacedeck_tui::ops::ResumePreview {
@@ -5938,9 +6018,10 @@ mod tests {
         assert_eq!(app.borrow().overlay, spacedeck_tui::app::Overlay::None);
     }
 
-    /// A served drain's warnings ride on the answer note, which the cockpit's
-    /// own sentence replaces; a lost job whose leases stay held must still be
-    /// named on the status line, and an unwarned answer must read as before.
+    /// A served drain's warnings ride on the answer note; a lost job whose
+    /// leases stay held must still be named on the status line. The browser
+    /// prints the terminal's sentence (`spacedeck_tui::adapter`, §3.1), which
+    /// carries the whole note.
     #[wasm_bindgen_test]
     fn submit_and_resume_messages_keep_the_drain_warnings_a_note_carries() {
         let warned = "watch the Jobs tab; warning: could not reclaim the leases of lost \
@@ -5956,13 +6037,14 @@ mod tests {
             )
         };
         assert_eq!(
-            super::submit_message(&submitted(warned)),
-            "seed: 0 placed, 0 unplaced — watch them on the Jobs tab; warning: could not \
-             reclaim the leases of lost job sd-1 on edge: refused; warning: 2 more not shown"
+            spacedeck_tui::adapter::submit_status(&submitted(warned)),
+            "submit seed: 1 job(s), 0 running, 0 unplaced — watch the Jobs tab; warning: \
+             could not reclaim the leases of lost job sd-1 on edge: refused; warning: 2 more \
+             not shown"
         );
         assert_eq!(
-            super::submit_message(&submitted("watch the Jobs tab")),
-            "seed: 0 placed, 0 unplaced — watch them on the Jobs tab"
+            spacedeck_tui::adapter::submit_status(&submitted("watch the Jobs tab")),
+            "submit seed: 1 job(s), 0 running, 0 unplaced — watch the Jobs tab"
         );
         let resumed = spacedeck_tui::ops::ResumeAnswer::Placed(
             serde_json::from_value(serde_json::json!({
@@ -5973,9 +6055,10 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(
-            super::resume_message(&resumed),
-            "seed: 0 left, 0 placed now — watch them on the Jobs tab; warning: could not \
-             reclaim the leases of lost job sd-1 on edge: refused; warning: 2 more not shown"
+            spacedeck_tui::adapter::resume_status(&resumed),
+            "resume seed: 0 remaining, 0 running, 0 unplaced — watch the Jobs tab; warning: \
+             could not reclaim the leases of lost job sd-1 on edge: refused; warning: 2 more \
+             not shown"
         );
     }
 
@@ -7246,6 +7329,7 @@ mod tests {
         let mut app = App::new(Vec::new());
         absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             BrowserAnswer::Jobs(Err(spacedeck_tui::ops::OpsError::transport(
                 "no host answered the jobs listing",
                 true,
@@ -7259,6 +7343,7 @@ mod tests {
         );
         absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             BrowserAnswer::Jobs(Ok(JobListing {
                 listing: Listing {
                     rows: Vec::new(),
@@ -7271,6 +7356,7 @@ mod tests {
         assert!(!app.load_errors.contains_key(&spacedeck_tui::View::Jobs));
         absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             BrowserAnswer::Fleet(
                 Err(spacedeck_tui::ops::OpsError::transport(
                     "cannot reach",
@@ -7280,6 +7366,83 @@ mod tests {
             ),
         );
         assert!(app.load_errors.contains_key(&spacedeck_tui::View::Fleet));
+    }
+
+    /// The canned cancel and wake answers the terminal's absorb
+    /// test reads show the same status line and alarm here.
+    #[wasm_bindgen_test]
+    fn cancel_and_wake_answers_show_the_status_both_faces_share() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../spacedeck_tui/tests/fixtures/status_parity.json"
+        ))
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let answer = match (case.get("cancel"), case.get("wake")) {
+                (Some(cancel), None) => BrowserAnswer::Cancel {
+                    result: Ok(spacedeck_tui::ops::Gated::Completed(
+                        serde_json::from_value(cancel.clone()).unwrap(),
+                    )),
+                },
+                (None, Some(wake)) => BrowserAnswer::Wake {
+                    result: Ok(spacedeck_tui::ops::Gated::Completed(
+                        serde_json::from_value(wake.clone()).unwrap(),
+                    )),
+                },
+                _ => panic!("{name}: a case holds exactly one of cancel or wake"),
+            };
+            let mut app = App::new(Vec::new());
+            absorb_browser_answer(
+                &mut app,
+                &mut spacedeck_tui::adapter::Freshness::default(),
+                answer,
+            );
+            assert_eq!(app.status, case["status"].as_str().unwrap(), "{name}");
+            assert_eq!(app.alarm, case["alarm"].as_bool().unwrap(), "{name}");
+        }
+    }
+
+    /// A refresh that fails after a good one says how old the rows
+    /// still on screen are, as the terminal does; one that never had a good
+    /// answer says only what failed.
+    #[wasm_bindgen_test]
+    fn a_failed_refresh_after_a_good_one_reports_the_age_of_the_rows_shown() {
+        let mut app = App::new(Vec::new());
+        let mut fresh = spacedeck_tui::adapter::Freshness::default();
+        let refused = || {
+            BrowserAnswer::Jobs(Err(spacedeck_tui::ops::OpsError::transport(
+                "no host answered the jobs listing",
+                true,
+            )))
+        };
+        absorb_browser_answer(&mut app, &mut fresh, refused());
+        assert_eq!(app.status, "no host answered the jobs listing");
+        absorb_browser_answer(
+            &mut app,
+            &mut fresh,
+            BrowserAnswer::Jobs(Ok(JobListing {
+                listing: Listing {
+                    rows: Vec::new(),
+                    unreachable: 0,
+                },
+                retention_warnings: Vec::new(),
+            })),
+        );
+        absorb_browser_answer(&mut app, &mut fresh, refused());
+        assert!(
+            app.status
+                .starts_with("no host answered the jobs listing — showing data from "),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            app.load_errors
+                .get(&spacedeck_tui::View::Jobs)
+                .map(String::as_str),
+            Some(app.status.as_str())
+        );
     }
 
     #[wasm_bindgen_test]
@@ -7334,9 +7497,16 @@ mod tests {
             assert_eq!(app.jobs[0].id, "sd-readable", "failed refresh keeps rows");
             assert_eq!(app.jobs_unreachable, 2, "failed refresh keeps last count");
             assert_eq!(app.jobs_retention_warnings, ["retention-host"]);
-            assert_eq!(
-                app.load_errors.get(&View::Jobs).map(String::as_str),
-                Some("jobs backend unavailable")
+            // With the age of the rows kept on screen, as the terminal says
+            // it.
+            let error = app
+                .load_errors
+                .get(&View::Jobs)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                error.starts_with("jobs backend unavailable — showing data from "),
+                "{error}"
             );
             let frame = browser_frame(&app);
             assert!(
@@ -7409,6 +7579,7 @@ mod tests {
         down.error = Some("No route to host".to_owned());
         absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             BrowserAnswer::Run {
                 result: Ok(spacedeck_tui::ops::RunAnswer::Rows(vec![
                     spacedeck_tui::ops::RunRow {
@@ -8041,7 +8212,11 @@ mod tests {
         )
         .await;
         let mut app = app;
-        absorb_browser_answer(&mut app, answer);
+        absorb_browser_answer(
+            &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
+            answer,
+        );
         assert_eq!(
             app.status,
             spacedeck_tui::app::run_closing_line(&spacedeck::contract::Summary::default(), 0)
@@ -8175,6 +8350,7 @@ mod tests {
         app.absorb_fleet(vec![sample]);
         absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             BrowserAnswer::HostDetail {
                 host: "dgx-queue-01".to_owned(),
                 result: Ok(vec![("jobs".to_owned(), "Supported".to_owned())]),
@@ -8198,11 +8374,43 @@ mod tests {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod parsing_tests {
     use super::{
-        FramePacing, IDLE_REPAINT_MS, PendingPlans, SelectionSnapshot, api_base, cells_in,
-        decode_query_component, paint, query_value, should_draw, wake_request, without_token,
+        EINK_REPAINT_MS, EinkThrottle, FramePacing, FrameSchedule, IDLE_REPAINT_MS, PendingPlans,
+        SelectionSnapshot, api_base, cells_in, decode_query_component, paint, query_value,
+        should_draw, wake_request, without_token,
     };
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+
+    /// The e-ink loop sleeps until its next permitted paint, and asks
+    /// for one frame and one timer at a time.
+    #[test]
+    fn the_eink_loop_sleeps_until_its_next_paint() {
+        let mut throttle = EinkThrottle::default();
+        assert_eq!(throttle.wait_ms(0.0), 0, "nothing painted yet");
+        assert!(throttle.admits(100.0));
+        assert_eq!(throttle.wait_ms(100.0), 2_000);
+        assert_eq!(throttle.wait_ms(1_099.5), 1_001, "rounded up, never early");
+        assert_eq!(throttle.wait_ms(100.0 + EINK_REPAINT_MS), 0);
+        assert_eq!(throttle.wait_ms(50_000.0), 0);
+
+        let mut schedule = FrameSchedule::default();
+        assert!(schedule.want_frame());
+        assert!(
+            !schedule.want_frame(),
+            "a resize while a frame is outstanding"
+        );
+        schedule.frame_done();
+        assert_eq!(schedule.eink_timer(600.0, &throttle), Some(1_500));
+        assert_eq!(
+            schedule.eink_timer(700.0, &throttle),
+            None,
+            "a frame woken early leaves the pending timer in charge"
+        );
+        schedule.timer_done();
+        assert!(schedule.want_frame());
+        schedule.frame_done();
+        assert_eq!(schedule.eink_timer(2_100.0, &throttle), Some(0));
+    }
 
     #[test]
     fn a_still_cockpit_is_drawn_twice_a_second_and_a_change_at_once() {
@@ -8934,6 +9142,7 @@ mod executor_tests {
 
         super::absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             super::BrowserAnswer::WatchStop(Ok(WatchStopped {
                 operation_id: "watch-1".to_owned(),
                 lifecycle: WatchLifecycle::Detached,
@@ -9546,7 +9755,11 @@ mod executor_tests {
         );
 
         let mut browser = App::new(Vec::new());
-        absorb_browser_answer(&mut browser, answer);
+        absorb_browser_answer(
+            &mut browser,
+            &mut spacedeck_tui::adapter::Freshness::default(),
+            answer,
+        );
         let spacedeck_tui::app::Overlay::Confirm { then, .. } = browser.overlay else {
             panic!("watch plan should request approval");
         };
@@ -9622,6 +9835,7 @@ mod executor_tests {
 
         absorb_browser_answer(
             &mut app,
+            &mut spacedeck_tui::adapter::Freshness::default(),
             BrowserAnswer::WatchStop(Ok(WatchStopped {
                 operation_id: "watch-1".to_owned(),
                 lifecycle: WatchLifecycle::Cancelled,

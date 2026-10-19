@@ -1378,6 +1378,17 @@ Human streams: stdout = `answer`; stderr = `narration`.
 $ spacedeck completions fish
 ```
 
+## Submit and resume drain events
+
+With `--json`, `submit` and `resume` print these progress objects as NDJSON, one per line. Every object has `schema` (`spacedeck/v1`) and `type`; `run_id` is present when the drain has coordinated lineage.
+
+| `type` | Other fields |
+|--------|--------------|
+| `held` | `reason` |
+| `waiting` | `index`, `reason` |
+| `job_placed` | `job_id`, `host`, `tag` (nullable) |
+| `job_finished` | `job_id`, `host`, `tag` (nullable), `status` |
+
 <!-- End auto-generated cli -->
 
 ## Exit codes

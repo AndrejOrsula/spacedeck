@@ -43,14 +43,18 @@ fn fish_overlay(command: &mut clap::Command, name: &str) -> String {
          # Asked of the binary at completion time, so an inventory change is\n\
          # completable immediately and without regenerating this script.\n",
     );
-    let _ = writeln!(
-        overlay,
-        "complete -c {name} -l on -x -a \"({name} config sets 2>/dev/null)\""
-    );
     overlay.push_str(&fish_optspec_function(
         &root_optspec_function,
         &root_optspecs,
     ));
+    let config_function = format!("__fish_{function_name}_config");
+    overlay.push_str(&fish_config_function(
+        &config_function,
+        &root_optspec_function,
+        name,
+    ));
+    let sets = format!("({config_function} sets)");
+    let _ = writeln!(overlay, "complete -c {name} -l on -x -a \"{sets}\"");
 
     let mut set_commands = Vec::new();
     let mut path = Vec::new();
@@ -71,7 +75,7 @@ fn fish_overlay(command: &mut clap::Command, name: &str) -> String {
         ));
         let _ = writeln!(
             overlay,
-            "complete -c {name} -n \"{predicate}\" -f -a \"({name} config sets 2>/dev/null)\""
+            "complete -c {name} -n \"{predicate}\" -f -a \"{sets}\""
         );
     }
 
@@ -102,7 +106,7 @@ fn fish_overlay(command: &mut clap::Command, name: &str) -> String {
         ));
         let _ = writeln!(
             overlay,
-            "complete -c {name} -n \"{run_context}; and not {run_has_set}\" -f -a \"({name} config sets 2>/dev/null)\""
+            "complete -c {name} -n \"{run_context}; and not {run_has_set}\" -f -a \"{sets}\""
         );
         let _ = writeln!(
             overlay,
@@ -113,9 +117,32 @@ fn fish_overlay(command: &mut clap::Command, name: &str) -> String {
     let _ = writeln!(
         overlay,
         "complete -c {name} -n \"__fish_seen_subcommand_from sync\" -f \
-         -a \"({name} config profiles 2>/dev/null)\""
+         -a \"({config_function} profiles)\""
     );
     overlay
+}
+
+/// A fish function that asks `config <what>` of the configuration the line
+/// being completed names.
+///
+/// `--config` is global, so it may stand before or after the subcommand;
+/// argparse with the root options and `--ignore-unknown` finds it in either
+/// place and stops at `--`, past which the words belong to a payload. Without
+/// it the inventory values came from the default file whatever the line said.
+fn fish_config_function(function_name: &str, root_optspec_function: &str, name: &str) -> String {
+    format!(
+        "function {function_name}\n\
+         set -l what $argv\n\
+         set -l words (commandline -opc)\n\
+         set -e words[1]\n\
+         argparse -i ({root_optspec_function}) -- $words 2>/dev/null\n\
+         if set -q _flag_config[1]\n\
+         {name} --config $_flag_config[-1] config $what 2>/dev/null\n\
+         else\n\
+         {name} config $what 2>/dev/null\n\
+         end\n\
+         end\n\n"
+    )
 }
 
 /// Returns fish argparse option specs for a command.
@@ -326,8 +353,19 @@ mod tests {
     fn the_fish_overlay_uses_generated_argument_metadata() {
         let mut command = crate::Cli::command();
         let overlay = fish_overlay(&mut command, "spacedeck");
-        assert!(overlay.contains("spacedeck config sets"), "{overlay}");
-        assert!(overlay.contains("spacedeck config profiles"), "{overlay}");
+        assert!(
+            overlay.contains("(__fish_spacedeck_config sets)"),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains("(__fish_spacedeck_config profiles)"),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains("spacedeck --config $_flag_config[-1] config $what"),
+            "{overlay}"
+        );
+        assert!(!overlay.contains("spacedeck config sets"), "{overlay}");
         assert!(
             overlay.contains("cwd=") && overlay.contains("timeout=") && overlay.contains("env="),
             "{overlay}"

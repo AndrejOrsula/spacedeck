@@ -1540,7 +1540,7 @@ impl Spacedeck {
             client,
             hosts,
             &selector,
-            self.config().defaults.max_concurrent.max(1),
+            spacedeck::ops::ReadBounds::of(self.config()),
         )
         .await;
         // Owned, so the answer does not borrow the host slice the caller

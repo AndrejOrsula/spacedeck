@@ -768,6 +768,51 @@ fn config_init_write_puts_the_written_path_on_stdout() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Empty `SPACEDECK_CONFIG`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`
+/// read as unset. Read literally, they resolved `spacedeck/...` against the
+/// working directory, and `config init --write` wrote into it.
+#[test]
+fn empty_config_and_xdg_values_fall_back_to_home() {
+    let dir = scratch("config-xdg-empty");
+    let work = dir.join("work");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let ssh = dir.join("ssh_config");
+    std::fs::write(&ssh, "Host edge\n  HostName edge.example\n").unwrap();
+    let expected = home.join(".config/spacedeck/config.toml");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env("TMPDIR", &dir)
+        .env("SPACEDECK_CONFIG", "")
+        .env("XDG_CONFIG_HOME", "")
+        .env("XDG_STATE_HOME", "")
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .args(["config", "init", "--write", "--ssh-config"])
+        .arg(&ssh)
+        .output()
+        .expect("failed to run config init");
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        expected.is_file(),
+        "expected config at {}",
+        expected.display()
+    );
+    let stray: Vec<_> = std::fs::read_dir(&work)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "nothing may be written relative to the working directory: {stray:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn config_init_never_imports_a_wildcard_as_a_grant() {
     // Its own directory, so it cannot collide with another test's fixture.

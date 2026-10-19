@@ -3884,7 +3884,9 @@ impl<'a> JobClient<'a> {
     /// A watch snapshot cannot treat an unreachable host as an absent member:
     /// the missing host may own a rank. This strict variant also rejects
     /// divergent copies of the same manifest, since their gang plans would
-    /// not describe one immutable approval target.
+    /// not describe one immutable approval target. Each host's read runs under
+    /// `deadline` (zero is unbounded), so a host that stalls after the
+    /// handshake is a failed read rather than a snapshot that never returns.
     ///
     /// # Errors
     ///
@@ -3894,11 +3896,17 @@ impl<'a> JobClient<'a> {
         &self,
         hosts: &[Host],
         manifest_id: &str,
+        deadline: std::time::Duration,
     ) -> Result<Option<(String, String)>, JobClientError> {
         let preferred = crate::token::home(manifest_id, hosts);
         let mut found: Option<(String, String)> = None;
         if let Some(host) = preferred
-            && let Some(text) = self.read_manifest(host, manifest_id).await?
+            && let Some(text) = crate::transport::within(
+                &host.name,
+                deadline,
+                self.read_manifest(host, manifest_id),
+            )
+            .await?
         {
             found = Some((host.name.clone(), text));
         }
@@ -3906,7 +3914,8 @@ impl<'a> JobClient<'a> {
             if preferred.is_some_and(|preferred| preferred.name == host.name) {
                 continue;
             }
-            let Some(text) = self.read_manifest(host, manifest_id).await? else {
+            let read = self.read_manifest(host, manifest_id);
+            let Some(text) = crate::transport::within(&host.name, deadline, read).await? else {
                 continue;
             };
             if let Some((found_on, existing)) = &found {
@@ -3975,34 +3984,40 @@ impl<'a> JobClient<'a> {
     /// Every polled job's record is read, in framed batches: membership is
     /// decided by `meta.json` alone, never by the poll line's label, so a
     /// record whose label disagrees can neither drop a rank nor hide a failure.
+    /// Each host's poll and record reads share `deadline` (zero is
+    /// unbounded).
     pub async fn jobs_of_manifest_strict(
         &self,
         hosts: &[Host],
         manifest_id: &str,
+        deadline: std::time::Duration,
     ) -> Result<Vec<(String, JobMeta, JobStatus)>, JobClientError> {
         let mut out = Vec::new();
         for host in hosts {
-            let report = self.poll_scoped(host, &[], PollScope::All).await?;
-            let ids: Vec<JobId> = report
-                .jobs
-                .iter()
-                .map(|observation| observation.id.clone())
-                .collect();
-            let mut next = report.jobs.iter();
-            self.check_meta_records(host, &ids, |_, meta| {
-                let Some(observation) = next.next() else {
-                    return Ok(());
-                };
-                if meta.manifest_id.as_deref() == Some(manifest_id) {
-                    out.push((
-                        host.name.clone(),
-                        meta,
-                        observation.reconcile(&report.boot_id),
-                    ));
-                }
-                Ok(())
-            })
-            .await?;
+            let reads = async {
+                let report = self.poll_scoped(host, &[], PollScope::All).await?;
+                let ids: Vec<JobId> = report
+                    .jobs
+                    .iter()
+                    .map(|observation| observation.id.clone())
+                    .collect();
+                let mut next = report.jobs.iter();
+                self.check_meta_records(host, &ids, |_, meta| {
+                    let Some(observation) = next.next() else {
+                        return Ok(());
+                    };
+                    if meta.manifest_id.as_deref() == Some(manifest_id) {
+                        out.push((
+                            host.name.clone(),
+                            meta,
+                            observation.reconcile(&report.boot_id),
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+            };
+            crate::transport::within(&host.name, deadline, reads).await?;
         }
         Ok(out)
     }
@@ -4947,6 +4962,17 @@ impl<'a> JobClient<'a> {
             capacity: capacity_policy.effective,
             capacity_policy: Some(capacity_policy),
         })
+    }
+
+    /// Reads placement evidence in one target interpreter after context
+    /// warm-up. Missing authoritative evidence excludes the host.
+    pub(crate) async fn placement_read(
+        &self,
+        host: &Host,
+        sampler: Option<&crate::telemetry::Sampler>,
+    ) -> Option<crate::placement_read::Read> {
+        let context = self.context(host).await.ok()?;
+        Some(crate::placement_read::read(self.transport, host, &context, sampler).await)
     }
 }
 
@@ -8053,9 +8079,11 @@ impl CancelResolution<'_> {
 /// rest — a face turns an empty resolution with an unreachable host into
 /// `unreachable`, never `not_found`.
 ///
-/// The polls are fanned out with a bound of `concurrency`, as
+/// The polls are fanned out `bounds.concurrency` at a time, as
 /// [`crate::listing::list_jobs`] does: a fleet with several hosts switched off
-/// used to pay their connect timeouts one after another.
+/// used to pay their connect timeouts one after another. Each poll is a read
+/// and runs under `bounds.deadline`, so a host that stalls after the handshake
+/// is one unreachable host rather than a cancel that never starts.
 ///
 /// A single job id is located rather than scanned for: the polls are consumed
 /// as they answer, and the first host that reports the job is the answer — the
@@ -8072,18 +8100,22 @@ pub async fn resolve_cancel<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     selector: &CancelSelector,
-    concurrency: usize,
+    bounds: crate::ops::ReadBounds,
 ) -> CancelResolution<'h> {
     if let CancelSelector::Job(id) = selector {
-        return locate_job(client, hosts, id, concurrency).await;
+        return locate_job(client, hosts, id, bounds).await;
     }
     // Built in a loop rather than by `map`, for the higher-ranked-bound reason
     // `list_jobs` gives. `buffered` keeps the host order.
     let mut polls = Vec::with_capacity(hosts.len());
     for host in hosts {
-        polls.push(client.poll_scoped(host, &[], crate::launch::PollScope::Active));
+        polls.push(crate::transport::within(
+            &host.name,
+            bounds.deadline,
+            client.poll_scoped(host, &[], crate::launch::PollScope::Active),
+        ));
     }
-    let reports = crate::fanout::buffered(polls, concurrency).await;
+    let reports = crate::fanout::buffered(polls, bounds.concurrency).await;
     let selector_label = match selector {
         CancelSelector::Manifest(name) | CancelSelector::Gang(name) => crate::job::poll_label(name),
         CancelSelector::Job(_) | CancelSelector::AllMine => None,
@@ -8154,18 +8186,24 @@ async fn locate_job<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     id: &JobId,
-    concurrency: usize,
+    bounds: crate::ops::ReadBounds,
 ) -> CancelResolution<'h> {
     use futures::stream::StreamExt as _;
 
     let mut polls = Vec::with_capacity(hosts.len());
     for host in hosts {
-        polls.push(async move { (host, client.poll(host, std::slice::from_ref(id)).await) });
+        polls.push(async move {
+            let poll = client.poll(host, std::slice::from_ref(id));
+            (
+                host,
+                crate::transport::within(&host.name, bounds.deadline, poll).await,
+            )
+        });
     }
     // Unordered, so a found job is not held behind a slower host earlier in
     // the list; the stream is dropped on the first match, which drops the
     // polls still in flight.
-    let mut answers = futures::stream::iter(polls).buffer_unordered(concurrency.max(1));
+    let mut answers = futures::stream::iter(polls).buffer_unordered(bounds.concurrency.max(1));
     let mut unreachable: Vec<(&Host, JobClientError)> = Vec::new();
     while let Some((host, report)) = answers.next().await {
         match report {
@@ -8275,14 +8313,26 @@ mod tests {
 
         let manifest = CancelSelector::Manifest("manifest ".to_owned());
         assert_eq!(manifest.describe(), "manifest manifest ");
-        let resolution = resolve_cancel(&client, std::slice::from_ref(&host), &manifest, 1).await;
+        let resolution = resolve_cancel(
+            &client,
+            std::slice::from_ref(&host),
+            &manifest,
+            crate::ops::ReadBounds::new(1, std::time::Duration::ZERO),
+        )
+        .await;
         assert!(resolution.unreachable.is_empty());
         assert_eq!(resolution.targets.len(), 1);
         assert_eq!(resolution.targets[0].1, live);
 
         let gang = CancelSelector::Gang("gang ".to_owned());
         assert_eq!(gang.describe(), "gang gang ");
-        let resolution = resolve_cancel(&client, std::slice::from_ref(&host), &gang, 1).await;
+        let resolution = resolve_cancel(
+            &client,
+            std::slice::from_ref(&host),
+            &gang,
+            crate::ops::ReadBounds::new(1, std::time::Duration::ZERO),
+        )
+        .await;
         assert!(resolution.unreachable.is_empty());
         assert_eq!(resolution.targets.len(), 1);
         assert_eq!(resolution.targets[0].1, live);
@@ -8354,7 +8404,7 @@ mod tests {
         };
         let client = JobClient::new(&transport);
         let jobs = client
-            .jobs_of_manifest_strict(&[follow_host()], "sweep")
+            .jobs_of_manifest_strict(&[follow_host()], "sweep", std::time::Duration::ZERO)
             .await
             .unwrap();
         // The mislabeled job is still a member: its record says so.
@@ -8426,7 +8476,7 @@ mod tests {
         };
         let client = JobClient::new(&transport);
         let error = client
-            .jobs_of_manifest_strict(&[follow_host()], "sweep")
+            .jobs_of_manifest_strict(&[follow_host()], "sweep", std::time::Duration::ZERO)
             .await
             .unwrap_err();
         let JobClientError::CorruptMetadata { id, message, .. } = &error else {

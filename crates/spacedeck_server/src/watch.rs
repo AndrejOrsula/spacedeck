@@ -502,18 +502,35 @@ impl Operation {
         state.runner_started = runner_started;
     }
 
-    fn mark_detached(&self) -> bool {
+    /// Detaches the watch when its client lease has run out at `now`, deciding
+    /// and acting under one lock.
+    ///
+    /// The reaper used to read the expiry, release the lock and then detach
+    /// unconditionally. A heartbeat that sampled its clock just before the
+    /// deadline could take the lock in between, renew the lease and answer
+    /// `Renewed` — and the reaper then detached the watch it had just renewed.
+    /// Re-reading the deadline under the same lock that detaches makes
+    /// the two orders the only outcomes: renewed and attached, or expired and
+    /// refused to the late heartbeat.
+    fn mark_detached_if_expired(&self, now: Instant) -> bool {
         let mut state = lock_recover(&self.state);
-        if state.state.is_terminal() || !state.state.attached() {
+        if state.state.is_terminal() || !state.state.attached() || now < state.lease_deadline {
             return false;
         }
+        self.detach_locked(&mut state, now);
+        true
+    }
+
+    /// Ends supervision of an attached watch whose lease has run out. The
+    /// caller holds the state lock and has checked that the watch is attached
+    /// and its deadline has passed.
+    fn detach_locked(&self, state: &mut OperationState, now: Instant) {
         state.state = match self.kind {
             WatchKind::Sync => WatchState::Expired,
             WatchKind::Gang => WatchState::Unsupervised,
         };
-        state.finished_at = Some(Instant::now());
+        state.finished_at = Some(now);
         self.cancellation.detach();
-        true
     }
 
     fn request_stop(&self) -> StopDecision {
@@ -553,12 +570,7 @@ impl Operation {
             return HeartbeatDecision::NotAttached;
         }
         if now >= state.lease_deadline {
-            state.state = match self.kind {
-                WatchKind::Sync => WatchState::Expired,
-                WatchKind::Gang => WatchState::Unsupervised,
-            };
-            state.finished_at = Some(now);
-            self.cancellation.detach();
+            self.detach_locked(&mut state, now);
             return HeartbeatDecision::Expired;
         }
         let since = now.saturating_duration_since(state.last_heartbeat);
@@ -734,11 +746,7 @@ impl RegistryInner {
     fn reap(&self, now: Instant) {
         let active: Vec<_> = lock_recover(&self.state).active.values().cloned().collect();
         for operation in active {
-            let expired = {
-                let state = lock_recover(&operation.state);
-                state.state.attached() && now >= state.lease_deadline
-            };
-            if expired && operation.mark_detached() {
+            if operation.mark_detached_if_expired(now) {
                 operation.emit(
                     "detached".to_owned(),
                     "client lease expired; supervision is detached".to_owned(),
@@ -1604,6 +1612,10 @@ async fn prepare_gang(
             .unwrap_or(spacedeck::launch::DEFAULT_KILL_GRACE_SECS),
     };
     let client = deck.job_client();
+    // Every read before approval — the snapshot, the run selection that
+    // re-reads it, the authority pin — is one read under the deadline;
+    // a host that stalls is an unavailable host.
+    let bounds = spacedeck::ops::ReadBounds::of(deck.config());
     let snapshot = if deck.token_authority().is_some() {
         let (authority, _) = deck.require_run_authority()?;
         match spacedeck::ops::snapshot_gang_watch_with_authority(
@@ -1612,6 +1624,7 @@ async fn prepare_gang(
             deck.inventory().hosts(),
             &hosts,
             &spec,
+            bounds,
         )
         .await
         {
@@ -1628,12 +1641,16 @@ async fn prepare_gang(
                         })),
                     )
                 })?;
-                let selected = spacedeck::schedule::select_coordinated_run(
-                    &client,
-                    &authority,
-                    deck.inventory().hosts(),
-                    gang_id,
-                    Some(selected_run_id),
+                let selected = spacedeck::transport::within(
+                    &authority.locator,
+                    bounds.deadline,
+                    spacedeck::schedule::select_coordinated_run(
+                        &client,
+                        &authority,
+                        deck.inventory().hosts(),
+                        gang_id,
+                        Some(selected_run_id),
+                    ),
                 )
                 .await
                 .map_err(|error| crate::state::coordinated_selection_error(&error))?;
@@ -1697,17 +1714,20 @@ async fn prepare_gang(
             Err(spacedeck::ops::GangWatchError::NoCoordinatedRun { .. }) if run_id.is_none() => {
                 // A name-only legacy watch is permitted only after the
                 // authority catalog proves there is no coordinated run.
-                let pin = client
-                    .measure_run_authority_pin(Some(&authority), deck.inventory().hosts())
-                    .await
-                    .map_err(FaceError::from)?;
+                let pin = spacedeck::transport::within(
+                    &authority.locator,
+                    bounds.deadline,
+                    client.measure_run_authority_pin(Some(&authority), deck.inventory().hosts()),
+                )
+                .await
+                .map_err(crate::operations::coordinated_job_client_error)?;
                 let binding = CoordinatedWatchBinding {
                     manifest_id: gang_id.to_owned(),
                     run_id: None,
                     authority_pin: pin,
                     catalog_run_ids: Vec::new(),
                 };
-                let snapshot = spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
+                let snapshot = spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec, bounds)
                     .await
                     .map_err(core_gang_error)?;
                 if let Some(expected) = &request.snapshot
@@ -1751,7 +1771,7 @@ async fn prepare_gang(
         if run_id.is_some() {
             let _ = deck.require_run_authority()?;
         }
-        spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
+        spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec, bounds)
             .await
             .map_err(core_gang_error)?
     };
@@ -1840,12 +1860,19 @@ async fn revalidate_coordinated_binding(
     };
     let (authority, _) = deck.require_run_authority()?;
     let client = deck.job_client();
-    let selected = spacedeck::schedule::select_coordinated_run(
-        &client,
-        &authority,
-        deck.inventory().hosts(),
-        &binding.manifest_id,
-        binding.run_id.as_ref(),
+    // The same deadline as preparation: approval must not wait on a host
+    // that stalled since the plan was made.
+    let deadline = spacedeck::ops::ReadBounds::of(deck.config()).deadline;
+    let selected = spacedeck::transport::within(
+        &authority.locator,
+        deadline,
+        spacedeck::schedule::select_coordinated_run(
+            &client,
+            &authority,
+            deck.inventory().hosts(),
+            &binding.manifest_id,
+            binding.run_id.as_ref(),
+        ),
     )
     .await;
     let (authority_changed, catalog_changed, identity_changed) = match selected {
@@ -1863,10 +1890,13 @@ async fn revalidate_coordinated_binding(
         Err(spacedeck::schedule::ResumeError::LegacyPlacementRefused { .. })
             if binding.run_id.is_none() =>
         {
-            let latest_pin = client
-                .measure_run_authority_pin(Some(&authority), deck.inventory().hosts())
-                .await
-                .map_err(FaceError::from)?;
+            let latest_pin = spacedeck::transport::within(
+                &authority.locator,
+                deadline,
+                client.measure_run_authority_pin(Some(&authority), deck.inventory().hosts()),
+            )
+            .await
+            .map_err(crate::operations::coordinated_job_client_error)?;
             (
                 latest_pin != binding.authority_pin,
                 !binding.catalog_run_ids.is_empty(),
@@ -2012,7 +2042,11 @@ fn core_gang_error(error: spacedeck::ops::GangWatchError) -> FaceError {
                 },
             })),
         ),
-        spacedeck::ops::GangWatchError::Polling(error) => FaceError::from(error),
+        // The failing host and whether a retry can help travel with the code,
+        // as they do for every other read that did not finish.
+        spacedeck::ops::GangWatchError::Polling(error) => {
+            crate::operations::coordinated_job_client_error(error)
+        }
         other => FaceError::refused(other.to_string()),
     }
 }
@@ -2200,6 +2234,61 @@ mod tests {
             .unwrap();
         assert_eq!(late.state, WatchState::Unsupervised);
         assert!(!late.attached);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_that_renews_before_the_reaper_acts_keeps_the_watch_attached() {
+        // The reaper sampled its clock at the lease deadline and decided
+        // to detach; a heartbeat that sampled its clock just before the
+        // deadline renewed the lease first. The reaper's decision is re-made
+        // under the lock that detaches, so the renewed watch stays attached and
+        // no `detached` event is emitted.
+        let registry = WatchRegistry::new(1);
+        let started = registry
+            .start(
+                "caller-one-000000".to_owned(),
+                WatchKind::Gang,
+                fingerprint("gang"),
+                "gang".to_owned(),
+                None,
+                None,
+            )
+            .unwrap()
+            .started;
+        let operation = registry
+            .find_owned(&started.operation_id, "caller-one-000000")
+            .unwrap();
+        let reaper_sample = Instant::now() + CLIENT_LEASE;
+        tokio::time::advance(CLIENT_LEASE - Duration::from_millis(1)).await;
+        assert!(matches!(operation.heartbeat(), HeartbeatDecision::Renewed));
+
+        // The reaper's own sample predates the renewal: neither the check
+        // nor the reaper that makes it may detach the renewed watch. There is
+        // no unconditional detach left for a reaper to call.
+        assert!(!operation.mark_detached_if_expired(reaper_sample));
+        registry.inner.reap(reaper_sample);
+        let status = registry
+            .status(&started.operation_id, "caller-one-000000", 0)
+            .unwrap();
+        assert!(status.attached, "{status:?}");
+        assert!(
+            status.events.iter().all(|event| event.kind != "detached"),
+            "{status:?}"
+        );
+
+        // The renewed lease still runs out on its own.
+        tokio::time::advance(CLIENT_LEASE).await;
+        registry.inner.reap(Instant::now());
+        let status = registry
+            .status(&started.operation_id, "caller-one-000000", 0)
+            .unwrap();
+        assert_eq!(status.state, WatchState::Unsupervised);
+        assert!(!status.attached);
+        assert!(
+            status.events.iter().any(|event| event.kind == "detached"),
+            "{status:?}"
+        );
+        assert!(!operation.mark_detached_if_expired(Instant::now()));
     }
 
     #[tokio::test(start_paused = true)]

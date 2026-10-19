@@ -744,6 +744,8 @@ fn the_seed_sweep_plans_five_seeds_by_two_algorithms_onto_the_gpu_hosts() {
         assert_eq!(
             job["command"],
             serde_json::json!([
+                "scripts/with_exclusive_locks.sh",
+                "--",
                 "./train",
                 "run",
                 "--config",
@@ -754,7 +756,14 @@ fn the_seed_sweep_plans_five_seeds_by_two_algorithms_onto_the_gpu_hosts() {
     }
     assert_eq!(
         command["command"],
-        serde_json::json!(["./train", "run", "--config", "configs/ppo-s0.toml"])
+        serde_json::json!([
+            "scripts/with_exclusive_locks.sh",
+            "--",
+            "./train",
+            "run",
+            "--config",
+            "configs/ppo-s0.toml"
+        ])
     );
     assert!(
         command.get("cwd").is_none(),

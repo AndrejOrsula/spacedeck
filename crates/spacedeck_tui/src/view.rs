@@ -708,15 +708,28 @@ fn draw_probing(frame: &mut Frame, area: Rect, app: &App, hint: &str) {
     frame.render_widget(table, area);
 }
 
-/// Cuts a cell to `width` characters, marking the cut.
+/// Cuts a cell to `width` terminal columns, marking the cut.
 ///
 /// A host name cut to `node[` or a header cut to `directio` reads as a
-/// different word; `node[1-…` reads as a cut one.
+/// different word; `node[1-…` reads as a cut one. Counted in display columns,
+/// not characters: a wide character takes two, a combining mark none,
+/// so a label of either kind neither overflows its cell nor loses its marks.
 fn ellipsis(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+    if text.width() <= width {
         return text.to_owned();
     }
-    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    let Some(room) = width.checked_sub(1) else {
+        return String::new();
+    };
+    let mut used = 0;
+    let mut out: String = text
+        .chars()
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= room
+        })
+        .collect();
     out.push('…');
     out
 }
@@ -4100,6 +4113,16 @@ mod tests {
             screen.contains("did not finish the SSH handshake"),
             "{screen}"
         );
+    }
+
+    /// Cut by display width, not by character count.
+    #[test]
+    fn ellipsis_counts_display_columns() {
+        assert_eq!(ellipsis("甲乙丙", 4), "甲…");
+        assert_eq!(ellipsis("甲乙丙", 6), "甲乙丙");
+        assert_eq!(ellipsis("e\u{301}xyz", 3), "e\u{301}x…");
+        assert_eq!(ellipsis("node[1-8]", 7), "node[1…");
+        assert_eq!(ellipsis("abc", 0), "");
     }
 
     #[test]

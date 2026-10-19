@@ -94,7 +94,7 @@ Declared in `spacedeck_core::ops` (`crates/spacedeck_core/src/ops.rs`).
 | `Gang(…)` | `cannot build gang watch plan: {0}` | The stored manifest is not a valid gang plan. |
 | `Polling(…)` | `gang watch polling failed: {0}` | A target query failed before it returned a member list. |
 | `EmptyMembership { gang_id }` | `gang {gang_id:?} has no retained member records` | A manifest was found but no retained member record was visible. |
-| `MembershipUncertain { gang_id, reason }` | `gang {gang_id:?} membership is uncertain: {reason}` | The target data did not prove the complete admitted world and rank map.<br><br>A watch must fail closed here. Treating an inaccessible host, a pruned retained record, or malformed legacy metadata as an absent rank can turn a partial gang into a false successful completion. |
+| `MembershipUncertain { gang_id, reason }` | `gang {gang_id:?} membership is uncertain: {reason}` | The target data did not prove the complete admitted world and rank map.<br><br>A watch must fail closed here. Treating a pruned retained record, malformed legacy metadata or a member whose identity changed as an absent rank can turn a partial gang into a false successful completion. A host that could not be read at all is not evidence about the gang: that is a `Self::Polling` failure, an unavailable host. |
 | `Observer(…)` | `gang watch progress callback failed: {0}` | The operation's progress sink rejected an event. |
 
 ## `WatchError`
@@ -659,6 +659,7 @@ Declared in `spacedeck_server::http` (`crates/spacedeck_server/src/http.rs`).
 |---------|---------|---------------|
 | `PublicBind { addr }` | `{addr} is not a loopback or private address; this listener reaches every host in the inventory, so pass --allow-public-bind if that is really what you want` | The bind address is public and nobody said that was intended. |
 | `NoToken` | `a bearer token is required: set SPACEDECK_SERVE_TOKEN or pass --token` | No token was supplied. |
+| `TokenTooLong { which, length, max }` | `the {which} is {length} bytes; the browser cockpit sends it as one WebSocket frame of at most {max} bytes, so it could never subscribe to events` | A token is longer than the event stream's first frame may be.<br><br>A browser authenticates its event socket only with that frame, which is capped at `MAX_CLIENT_FRAME_BYTES`; a longer token would serve every route but leave the cockpit unable to subscribe. |
 | `Bind { addr, message }` | `cannot listen on {addr}: {message}` | The socket could not be opened. |
 
 ## `BoundedSessionError`

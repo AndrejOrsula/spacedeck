@@ -798,6 +798,57 @@ impl Sampler {
         self.ring.as_ref()
     }
 
+    pub(crate) const fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    /// Reserves an ordinary cache fill for a composed placement read. The
+    /// second cache check shares the same turnstile as `sample_each`, so a
+    /// simultaneous viewer cannot duplicate or overwrite that fill.
+    pub(crate) async fn prepare_placement(
+        &self,
+        host: &Host,
+    ) -> (Option<tokio::sync::OwnedMutexGuard<()>>, Option<HostSample>) {
+        if let Some(sample) = self.cached(host) {
+            return (None, Some(sample));
+        }
+        let guard = self.turnstile(&host.name).lock_owned().await;
+        if let Some(sample) = self.cached(host) {
+            return (None, Some(sample));
+        }
+        (Some(guard), None)
+    }
+
+    pub(crate) fn store_placement(
+        &self,
+        host: &Host,
+        sample: &HostSample,
+        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) {
+        if guard.is_none() {
+            return;
+        }
+        self.store(host, sample);
+        drop(guard);
+    }
+
+    pub(crate) async fn record_fresh(&self, sample: &HostSample) {
+        if let Some(ring) = self.ring.clone() {
+            let recorded = sample.clone();
+            let _ = self.blocking.run(move || ring.record(&recorded)).await;
+        }
+    }
+
+    pub(crate) async fn record_summary(&self, samples: &[HostSample]) {
+        if let Some(ring) = self.ring.clone() {
+            let summary = crate::ring::SweepSummary::of(samples, crate::ring::now_unix_ms());
+            let _ = self
+                .blocking
+                .run(move || ring.write_summary(&summary))
+                .await;
+        }
+    }
+
     /// Samples every host, serving any entry younger than the TTL from cache.
     ///
     /// The result is in the order the hosts were given, whatever order they
@@ -908,13 +959,12 @@ impl Sampler {
                     host, recovery,
                 )));
 
-                if fresh_telemetry && let Some(ring) = self.ring.clone() {
+                if fresh_telemetry {
                     // Off the async worker: the append may compact, and
                     // the state root can be a slow or networked `$HOME`
                     // — which is a stalled runtime thread rather
                     // than a slow write.
-                    let recorded = sample.clone();
-                    let _ = self.blocking.run(move || ring.record(&recorded)).await;
+                    self.record_fresh(&sample).await;
                 }
                 (index, sample)
             }
@@ -931,13 +981,7 @@ impl Sampler {
             done[index] = Some(sample);
         }
         let samples: Vec<HostSample> = done.into_iter().flatten().collect();
-        if let Some(ring) = self.ring.clone() {
-            let summary = crate::ring::SweepSummary::of(&samples, crate::ring::now_unix_ms());
-            let _ = self
-                .blocking
-                .run(move || ring.write_summary(&summary))
-                .await;
-        }
+        self.record_summary(&samples).await;
         samples
     }
 

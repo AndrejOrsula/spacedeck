@@ -20,6 +20,8 @@ pub mod env;
 pub mod hostset;
 pub mod inventory;
 pub mod job_diagnostics;
+#[cfg(feature = "system")]
+mod placement_read;
 pub mod recovery;
 pub mod render;
 pub mod ring;
@@ -77,6 +79,8 @@ pub mod local;
 pub mod ledger;
 #[cfg(feature = "system")]
 pub mod listing;
+#[cfg(feature = "system")]
+pub mod paths;
 #[cfg(feature = "system")]
 pub mod schedule;
 // Behind the feature because it reads `~/.ssh/config` through `ssh`, which is

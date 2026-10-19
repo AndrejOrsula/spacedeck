@@ -13,6 +13,7 @@
 //! reused untouched. One UI codebase, two targets; view-layer divergence would
 //! be a bug rather than a feature.
 
+pub mod adapter;
 pub mod app;
 pub mod ops;
 #[cfg(feature = "http")]
@@ -33,6 +34,78 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+
+/// The cockpit's hold on the terminal: raw mode and the alternate screen, put
+/// back whatever ends the run.
+///
+/// Taken right after raw mode is enabled, so a setup step that fails later
+/// returns through `Drop`. The panic hook and the hand-over to a foreground
+/// command call the same [`restore_terminal`], so there is one teardown.
+#[cfg(feature = "native")]
+struct TerminalGuard {
+    armed: bool,
+}
+
+#[cfg(feature = "native")]
+impl TerminalGuard {
+    /// Enables raw mode and enters the alternate screen.
+    fn enter() -> std::io::Result<Self> {
+        Self::enter_with(|| execute!(std::io::stdout(), EnterAlternateScreen))
+    }
+
+    /// [`Self::enter`] with the step after raw mode supplied, so a test can
+    /// fail it.
+    fn enter_with(screen: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<Self> {
+        enable_raw_mode()?;
+        let guard = Self { armed: true };
+        screen()?;
+        Ok(guard)
+    }
+
+    /// Restores the terminal now and reports what `Drop` would swallow.
+    fn restore(mut self) -> std::io::Result<()> {
+        self.armed = false;
+        restore_terminal()
+    }
+}
+
+#[cfg(feature = "native")]
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = restore_terminal();
+        }
+    }
+}
+
+/// Leaves raw mode and the alternate screen and shows the cursor.
+///
+/// Each step runs whatever the one before it returned, so one failed write
+/// cannot leave the others in place; the first failure is reported. Raw mode
+/// goes first because it has the widest effect on the shell. `ratatui::restore`
+/// is not used: it stops at the first failure and never shows the cursor.
+#[cfg(feature = "native")]
+fn restore_terminal() -> std::io::Result<()> {
+    let raw = disable_raw_mode();
+    let screen = execute!(std::io::stdout(), LeaveAlternateScreen);
+    let cursor = execute!(std::io::stdout(), crossterm::cursor::Show);
+    raw.and(screen).and(cursor)
+}
+
+/// Restores the terminal before any panic is reported.
+///
+/// A panic leaves a shell in raw mode on the alternate screen with no cursor
+/// exactly when the cockpit has just told the operator nothing, and the hook
+/// runs even where nothing unwinds past the guard. The report follows the
+/// restore, so the message lands on a usable screen.
+#[cfg(feature = "native")]
+fn restore_terminal_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = restore_terminal();
+        report(info);
+    }));
+}
 
 pub use app::{
     App, BROWSER_ENV_INVALID, ConfirmationMeta, Effect, ExecTarget, Key, OverlayKind, PendingPlan,
@@ -206,32 +279,14 @@ pub async fn run(
             .map_or(0, |d| d.as_secs())
     );
 
-    // A panic anywhere below unwinds straight past the restore after the
-    // loop, and leaves the shell in raw mode on the alternate screen with no
-    // cursor: the operator's terminal is broken exactly when the cockpit has
-    // just told them nothing. The hook restores the terminal first and then
-    // reports the panic the way Rust would have, so the message is readable.
-    let report = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
-        report(info);
-    }));
-
-    enable_raw_mode()?;
-    let mut out = std::io::stdout();
-    execute!(out, EnterAlternateScreen)?;
-    let backend = ratatui::backend::CrosstermBackend::new(out);
+    restore_terminal_on_panic();
+    let guard = TerminalGuard::enter()?;
+    let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let mut terminal = ratatui::Terminal::new(backend)?;
 
-    // Restoring the terminal must happen whatever ends the loop: leaving a
-    // shell in raw mode with no cursor is a rude thing to do to somebody whose
-    // fleet just broke.
     let result = event_loop(&mut terminal, &mut app, ops.as_ref()).await;
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    guard.restore()?;
     if app.quit_abandoned {
         // Said again where it survives the closed screen: the operator
         // confirmed the quit, but the terminal they return to should still
@@ -1160,33 +1215,38 @@ fn mutation_completed(ticket: &RequestTicket, answer: &Answer) -> bool {
 }
 
 #[cfg(feature = "native")]
-/// When each view last had a good answer, so a failure can say how old what
-/// is on screen is.
-///
-/// A refresh that fails leaves the previous rows up, on purpose. Without a
-/// timestamp those rows look current, and an operator reading a job as
-/// `running` off a table that stopped updating ten minutes ago is being
-/// misled by the cockpit's own restraint.
-#[derive(Default)]
+/// The terminal's clock for [`adapter::Freshness`]: milliseconds since the
+/// cockpit started, from a monotonic source, so a wall-clock step cannot make
+/// what is on screen look newer or older than it is.
 struct Freshness {
-    good: std::collections::BTreeMap<View, Instant>,
+    origin: Instant,
+    shown: adapter::Freshness,
+}
+
+#[cfg(feature = "native")]
+impl Default for Freshness {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            shown: adapter::Freshness::default(),
+        }
+    }
 }
 
 #[cfg(feature = "native")]
 impl Freshness {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn mark(&mut self, view: View) {
-        self.good.insert(view, Instant::now());
+        let now = self.now_ms();
+        self.shown.mark(view, now);
     }
 
     /// The failure message, with the age of what is still on screen.
     fn stale(&self, view: View, error: String) -> String {
-        match self.good.get(&view) {
-            Some(at) => format!(
-                "{error} — showing data from {}s ago",
-                at.elapsed().as_secs()
-            ),
-            None => error,
-        }
+        self.shown.stale(view, error, self.now_ms())
     }
 }
 
@@ -1248,163 +1308,6 @@ fn recent_manifests(history: &[ops::HistoryRow], available: Vec<String>) -> Vec<
         .collect();
     ordered.extend(remaining);
     ordered
-}
-
-#[cfg(feature = "native")]
-fn submit_status(answer: &crate::ops::SubmitAnswer) -> String {
-    let (status, run_id) = match answer {
-        crate::ops::SubmitAnswer::Already(answer) => (
-            format!(
-                "submit {} already applied: {}",
-                answer.manifest_id, answer.note
-            ),
-            answer.run_id.as_deref(),
-        ),
-        crate::ops::SubmitAnswer::Placed(answer) => (
-            format!(
-                "submit {}: {} job(s), {} running, {} unplaced{}",
-                answer.manifest_id,
-                answer.total,
-                answer.running.len(),
-                answer.unplaced.len(),
-                if answer.note.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", answer.note)
-                }
-            ),
-            answer.run_id.as_deref(),
-        ),
-    };
-    prepend_run_identity(status, run_id)
-}
-
-#[cfg(feature = "native")]
-fn resume_status(answer: &crate::ops::ResumeAnswer) -> String {
-    let (status, run_id, errors) = match answer {
-        crate::ops::ResumeAnswer::Preview(answer) => (
-            format!(
-                "resume {}: {} remaining, {} already placed",
-                answer.manifest_id, answer.remaining, answer.already_placed
-            ),
-            answer.run_id.as_deref(),
-            &answer.liveness_errors,
-        ),
-        crate::ops::ResumeAnswer::Placed(answer) => (
-            format!(
-                "resume {}: {} remaining, {} running, {} unplaced{}",
-                answer.manifest_id,
-                answer.remaining,
-                answer.running.len(),
-                answer.unplaced.len(),
-                if answer.note.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", answer.note)
-                }
-            ),
-            answer.run_id.as_deref(),
-            &answer.liveness_errors,
-        ),
-    };
-    append_resume_liveness(prepend_run_identity(status, run_id), errors)
-}
-
-#[cfg(feature = "native")]
-fn prepend_run_identity(mut status: String, run_id: Option<&str>) -> String {
-    if let Some(run_id) = run_id {
-        status.insert_str(0, &format!("run-id {run_id}; "));
-    }
-    status
-}
-
-#[cfg(feature = "native")]
-fn append_resume_liveness(
-    mut status: String,
-    errors: &[crate::ops::ResumeLivenessError],
-) -> String {
-    if let Some(detail) = crate::ops::resume_liveness_detail(errors) {
-        status.push_str("; liveness error ");
-        status.push_str(&detail);
-    }
-    status
-}
-
-#[cfg(feature = "native")]
-fn watch_lifecycle_text(lifecycle: crate::ops::WatchLifecycle) -> &'static str {
-    match lifecycle {
-        crate::ops::WatchLifecycle::Starting => "starting",
-        crate::ops::WatchLifecycle::Running => "running",
-        crate::ops::WatchLifecycle::Detached => "detached",
-        crate::ops::WatchLifecycle::Unsupervised => "unsupervised",
-        crate::ops::WatchLifecycle::Stopping => "stopping",
-        crate::ops::WatchLifecycle::Completed => "completed",
-        crate::ops::WatchLifecycle::Failed => "failed",
-        crate::ops::WatchLifecycle::Cancelled => "cancelled",
-        crate::ops::WatchLifecycle::Expired => "expired",
-    }
-}
-
-#[cfg(feature = "native")]
-fn cancel_status(answer: &crate::ops::Cancelled) -> String {
-    use std::fmt::Write as _;
-    let summary = &answer.summary;
-    // Stopped out of asked, not "signalled": every row was counted as
-    // signalled, the failed and indeterminate ones included.
-    let mut status = format!(
-        "cancel: {}/{} job(s) stopped",
-        summary.total.saturating_sub(summary.not_stopped),
-        summary.total
-    );
-    if summary.not_stopped > 0 {
-        let _ = write!(
-            status,
-            "; {} job(s) not confirmed stopped",
-            summary.not_stopped
-        );
-    }
-    if !answer.unreachable.is_empty() {
-        // A partial cancel must not read as a complete one. The hosts
-        // that could not be asked are named, because the jobs there are the
-        // ones still running.
-        let hosts: Vec<&str> = answer
-            .unreachable
-            .iter()
-            .map(|row| row.host.as_str())
-            .collect();
-        let _ = write!(
-            status,
-            "; {} host(s) could not be asked ({}), job(s) there may still be running",
-            hosts.len(),
-            hosts.join(", ")
-        );
-    }
-    if !answer.ok && summary.not_stopped == 0 && answer.unreachable.is_empty() {
-        // A server from before `not_stopped` says only `ok: false`; its
-        // verdict is still shown rather than a clean-looking count.
-        status.push_str("; some jobs were not confirmed stopped");
-    }
-    status
-}
-
-#[cfg(feature = "native")]
-fn wake_status(answer: &crate::ops::Woken) -> String {
-    let local_total = answer.sent.len();
-    let local_sent = answer.sent.iter().filter(|packet| packet.sent).count();
-    // The server's summary counts relay outcomes; with no relay it is empty,
-    // so using it as the packet denominator renders the impossible "1/0".
-    // Keep local packets and relay outcomes visible in one bounded count.
-    let sent = local_sent + answer.summary.ok;
-    let total = local_total + answer.summary.total;
-    let failed = answer.sent.iter().filter(|packet| !packet.sent).count()
-        + answer.summary.failed
-        + answer.summary.unreachable
-        + answer.summary.cancelled;
-    if answer.ok && failed == 0 {
-        format!("wake: {sent}/{total} packet(s) sent")
-    } else {
-        format!("wake: {sent}/{total} packet(s) sent; some failed")
-    }
 }
 
 #[cfg(feature = "native")]
@@ -1536,13 +1439,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             }
             Ok(crate::ops::Gated::Completed(answer)) => {
                 app.overlay = crate::app::Overlay::None;
-                if answer.ok {
-                    app.status = cancel_status(&answer);
-                } else {
-                    // Partial is a failed outcome: raise the alarm so the
-                    // status line does not look like a clean success.
-                    app.fail(cancel_status(&answer));
-                }
+                adapter::show_cancelled(app, &answer);
                 match jobs {
                     Some(Ok(result)) => {
                         fresh.mark(View::Jobs);
@@ -1583,7 +1480,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             }
             Ok(crate::ops::Gated::Completed(answer)) => {
                 app.overlay = crate::app::Overlay::None;
-                app.status = wake_status(&answer);
+                adapter::show_woken(app, &answer);
             }
         },
         Answer::WatchStart { result } => match result {
@@ -1658,15 +1555,20 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 {
                     app.sync_state.insert(
                         profile,
-                        format!("watch {}", watch_lifecycle_text(started.lifecycle)),
+                        format!("watch {}", adapter::watch_lifecycle_text(started.lifecycle)),
                     );
                 }
                 app.status = app.watch_run_id.as_ref().map_or_else(
-                    || format!("watch started: {}", watch_lifecycle_text(started.lifecycle)),
+                    || {
+                        format!(
+                            "watch started: {}",
+                            adapter::watch_lifecycle_text(started.lifecycle)
+                        )
+                    },
                     |run_id| {
                         format!(
                             "watch started for run-id {run_id}: {}",
-                            watch_lifecycle_text(started.lifecycle)
+                            adapter::watch_lifecycle_text(started.lifecycle)
                         )
                     },
                 );
@@ -1680,7 +1582,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 app.watch_lifecycle = Some(answer.lifecycle);
                 app.status = format!(
                     "watch heartbeat: {} ({}s lease)",
-                    watch_lifecycle_text(answer.lifecycle),
+                    adapter::watch_lifecycle_text(answer.lifecycle),
                     answer.lease_secs
                 );
             }
@@ -1710,13 +1612,18 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 {
                     app.sync_state.insert(
                         profile,
-                        format!("watch {}", watch_lifecycle_text(answer.lifecycle)),
+                        format!("watch {}", adapter::watch_lifecycle_text(answer.lifecycle)),
                     );
                 }
                 let event = app.watch_events.last().map(|event| event.text.as_str());
                 let status = event.map_or_else(
-                    || format!("watch {}", watch_lifecycle_text(answer.lifecycle)),
-                    |text| format!("watch {}: {text}", watch_lifecycle_text(answer.lifecycle)),
+                    || format!("watch {}", adapter::watch_lifecycle_text(answer.lifecycle)),
+                    |text| {
+                        format!(
+                            "watch {}: {text}",
+                            adapter::watch_lifecycle_text(answer.lifecycle)
+                        )
+                    },
                 );
                 app.status = app.watch_run_id.as_ref().map_or(status.clone(), |run_id| {
                     format!("run-id {run_id}; {status}")
@@ -1800,7 +1707,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 app.submit_plan_token = None;
                 app.submit_plan_expires_at = None;
                 app.overlay = crate::app::Overlay::None;
-                app.status = submit_status(&answer);
+                app.status = adapter::submit_status(&answer);
             }
         },
         Answer::Resume { result, .. } => match result {
@@ -1848,7 +1755,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             }
             Ok(crate::ops::Gated::Completed(answer)) => {
                 app.overlay = crate::app::Overlay::None;
-                app.status = resume_status(&answer);
+                app.status = adapter::resume_status(&answer);
             }
         },
         Answer::WriteHost(result) => match result {
@@ -2493,9 +2400,9 @@ async fn hand_over(
         return Ok(());
     }
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    // The terminal changes hands: the same teardown as the end of the run,
+    // and on the way back an error returns through `run`'s guard.
+    restore_terminal()?;
 
     println!("spacedeck: {label}  (exit to return to the cockpit)");
     let outcome = host
@@ -2890,6 +2797,43 @@ mod sweep_tests {
     };
     use spacedeck::telemetry::{GpuSample, HostSample};
     use std::sync::{Arc, Mutex};
+
+    /// Each canned cancel and wake answer shows the status line
+    /// and alarm the fixture records. The browser cockpit reads the same file
+    /// through its own absorb, so the two faces cannot drift apart.
+    #[test]
+    fn cancel_and_wake_answers_show_the_status_both_faces_share() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/status_parity.json")).unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let answer = match (case.get("cancel"), case.get("wake")) {
+                (Some(cancel), None) => Answer::Cancel {
+                    result: Ok(Gated::Completed(
+                        serde_json::from_value(cancel.clone()).unwrap(),
+                    )),
+                    jobs: None,
+                },
+                (None, Some(wake)) => Answer::Wake {
+                    result: Ok(Gated::Completed(
+                        serde_json::from_value(wake.clone()).unwrap(),
+                    )),
+                },
+                _ => panic!("{name}: a case holds exactly one of cancel or wake"),
+            };
+            let mut app = App::new(Vec::new());
+            absorb(
+                &mut app,
+                &mut Freshness::default(),
+                &CannedOps::default(),
+                answer,
+            );
+            assert_eq!(app.status, case["status"].as_str().unwrap(), "{name}");
+            assert_eq!(app.alarm, case["alarm"].as_bool().unwrap(), "{name}");
+        }
+    }
 
     #[test]
     fn failed_approved_submit_and_run_return_their_token_for_one_revocation() {
@@ -3434,8 +3378,8 @@ mod sweep_tests {
             note: String::new(),
         });
 
-        assert!(super::submit_status(&replay).contains(&format!("run-id {run_id}")));
-        assert!(super::submit_status(&placed).contains(&format!("run-id {run_id}")));
+        assert!(crate::adapter::submit_status(&replay).contains(&format!("run-id {run_id}")));
+        assert!(crate::adapter::submit_status(&placed).contains(&format!("run-id {run_id}")));
     }
 
     #[test]
@@ -4436,5 +4380,217 @@ mod sweep_tests {
         assert!(app.log_text.is_empty(), "{:?}", app.log_text);
         assert_eq!(app.log_offset, 0);
         let _ = View::Logs;
+    }
+}
+
+/// On a private pseudo-terminal.
+///
+/// The test binary runs itself again in a new session (`setsid`) whose
+/// standard streams are a fresh PTY's slave side, so crossterm switches that
+/// PTY into raw mode; the terminal running the tests is never touched. The
+/// child fails a setup step after raw mode is on, or panics after hiding the
+/// cursor; the parent reads everything written to the PTY and its line
+/// discipline afterwards.
+#[cfg(all(test, feature = "native", target_os = "linux"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod terminal_lifecycle_tests {
+    use super::{TerminalGuard, restore_terminal_on_panic};
+    use rustix::termios::{LocalModes, isatty, tcgetattr};
+    use std::io::Read as _;
+    use std::os::fd::OwnedFd;
+    use std::process::{Command, Stdio};
+
+    const ENTER_SCREEN: &[u8] = b"\x1b[?1049h";
+    const LEAVE_SCREEN: &[u8] = b"\x1b[?1049l";
+    const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
+    const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+    const RAW_ON: &str = "child: raw mode on";
+    const PANIC: &str = "injected panic after hiding the cursor";
+
+    /// The child's side. In the ordinary suite the switch is unset and this
+    /// returns at once.
+    #[test]
+    fn pty_child() {
+        let Ok(mode) = std::env::var("SPACEDECK_TUI_PTY_CHILD") else {
+            return;
+        };
+        // crossterm falls back to `/dev/tty` when stdin is no terminal; the
+        // child refuses to go on rather than reach for any terminal but the
+        // PTY it was given.
+        assert!(
+            isatty(std::io::stdin()),
+            "the child's stdin must be the PTY"
+        );
+        let raw_on = || {
+            let modes = tcgetattr(std::io::stdin()).unwrap().local_modes;
+            if !modes.contains(LocalModes::ICANON) && !modes.contains(LocalModes::ECHO) {
+                println!("{RAW_ON}");
+            }
+        };
+        restore_terminal_on_panic();
+        match mode.as_str() {
+            "setup-error" => {
+                let entered = TerminalGuard::enter_with(|| {
+                    raw_on();
+                    crossterm::execute!(
+                        std::io::stdout(),
+                        crossterm::terminal::EnterAlternateScreen
+                    )?;
+                    Err(std::io::Error::other("injected setup failure"))
+                });
+                assert!(entered.is_err(), "the injected failure is returned");
+            }
+            "panic" | "panic-unguarded" => {
+                let guard = TerminalGuard::enter().unwrap();
+                raw_on();
+                crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide).unwrap();
+                if mode == "panic-unguarded" {
+                    // Nothing unwinds past the guard, as under `panic =
+                    // "abort"` or in a thread that never reaches it: only the
+                    // hook can restore the terminal.
+                    std::mem::forget(guard);
+                }
+                panic!("{PANIC}");
+            }
+            other => panic!("unknown child mode {other:?}"),
+        }
+    }
+
+    struct Outcome {
+        code: Option<i32>,
+        output: Vec<u8>,
+        modes: LocalModes,
+    }
+
+    fn open_pty() -> (OwnedFd, OwnedFd) {
+        use rustix::fs::{Mode, OFlags};
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        let master =
+            openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = rustix::fs::open(
+            name.as_c_str(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        (master, slave)
+    }
+
+    fn run_child(mode: &str) -> Outcome {
+        let (master, slave) = open_pty();
+        let cooked = tcgetattr(&slave).unwrap().local_modes;
+        assert!(
+            cooked.contains(LocalModes::ICANON | LocalModes::ECHO),
+            "a fresh PTY starts cooked: {cooked:?}"
+        );
+        // Drained while the child runs: a PTY buffers only a few KiB, and a
+        // child blocked on a full one would never exit.
+        let mut master = std::fs::File::from(master);
+        let reader = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            // Ends in EIO once every slave descriptor is closed.
+            let _ = master.read_to_end(&mut output);
+            output
+        });
+        let mut child = Command::new("setsid")
+            .arg("--wait")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal_lifecycle_tests::pty_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("SPACEDECK_TUI_PTY_CHILD", mode)
+            .env("RUST_BACKTRACE", "0")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .spawn()
+            .expect("setsid starts the child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the {mode} child did not exit within 60 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let modes = tcgetattr(&slave).unwrap().local_modes;
+        drop(slave);
+        Outcome {
+            code: status.code(),
+            output: reader.join().unwrap(),
+            modes,
+        }
+    }
+
+    fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+        haystack
+            .get(from..)?
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .map(|at| at + from)
+    }
+
+    /// Raw mode was on in the child and is off again, and the screen and
+    /// cursor were given back after `after`, the last thing set up.
+    fn assert_restored(mode: &str, outcome: &Outcome, after: &[u8]) -> usize {
+        let text = String::from_utf8_lossy(&outcome.output);
+        assert!(
+            text.contains(RAW_ON),
+            "{mode}: raw mode never came on: {text:?}"
+        );
+        assert!(
+            outcome
+                .modes
+                .contains(LocalModes::ICANON | LocalModes::ECHO),
+            "{mode}: the PTY was left in raw mode: {:?}",
+            outcome.modes
+        );
+        let entered = find(&outcome.output, ENTER_SCREEN, 0)
+            .unwrap_or_else(|| panic!("{mode}: never entered the alternate screen: {text:?}"));
+        let set_up = find(&outcome.output, after, entered)
+            .unwrap_or_else(|| panic!("{mode}: setup did not get that far: {text:?}"));
+        let left = find(&outcome.output, LEAVE_SCREEN, set_up)
+            .unwrap_or_else(|| panic!("{mode}: the alternate screen was not left: {text:?}"));
+        let shown = find(&outcome.output, SHOW_CURSOR, set_up)
+            .unwrap_or_else(|| panic!("{mode}: the cursor was not shown: {text:?}"));
+        left.max(shown)
+    }
+
+    #[test]
+    fn a_setup_failure_after_raw_mode_restores_the_terminal() {
+        let outcome = run_child("setup-error");
+        assert_eq!(
+            outcome.code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&outcome.output)
+        );
+        assert_restored("setup-error", &outcome, ENTER_SCREEN);
+    }
+
+    #[test]
+    fn a_panic_after_hiding_the_cursor_restores_the_terminal_before_reporting() {
+        for mode in ["panic", "panic-unguarded"] {
+            let outcome = run_child(mode);
+            let text = String::from_utf8_lossy(&outcome.output).into_owned();
+            assert_eq!(outcome.code, Some(101), "{mode}: {text}");
+            let restored = assert_restored(mode, &outcome, HIDE_CURSOR);
+            let reported = find(&outcome.output, PANIC.as_bytes(), 0)
+                .unwrap_or_else(|| panic!("{mode}: the panic was not reported: {text:?}"));
+            assert!(
+                restored < reported,
+                "{mode}: the panic was reported before the terminal was restored: {text:?}"
+            );
+        }
     }
 }

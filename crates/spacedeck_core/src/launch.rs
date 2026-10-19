@@ -3019,7 +3019,6 @@ pub fn outcome_script(state_root: &StateRoot, id: &JobId) -> String {
         ("result_line", "result_line"),
         ("started_at", "started_at"),
         ("ended_at", "ended_at"),
-        ("events", "events.jsonl"),
     ] {
         let _ = writeln!(s, "printf '{key}='");
         let _ = writeln!(
@@ -3028,6 +3027,30 @@ pub fn outcome_script(state_root: &StateRoot, id: &JobId) -> String {
         );
         let _ = writeln!(s, "printf '\\n'");
     }
+    // The journal is read as a tail, like `stderr.log`: its writer
+    // caps it at `LIFECYCLE_EVENT_CAP_BYTES`, so only a damaged or raced file
+    // is longer, and shipping all of it would make every outcome read pay for
+    // the damage. A file longer than the cap loses its first line, which the
+    // cut may have split; a file within it is read whole, still through `tail`
+    // so one that grows between the size check and the read stays bounded.
+    let cap = crate::job::LIFECYCLE_EVENT_CAP_BYTES;
+    let _ = writeln!(s, "printf 'events='");
+    let _ = writeln!(
+        s,
+        "SD_EZ=$(wc -c <\"$SD_D/events.jsonl\" 2>/dev/null | tr -d '[:space:]')"
+    );
+    let _ = writeln!(s, "if [ \"${{SD_EZ:-0}}\" -gt {cap} ] 2>/dev/null; then");
+    let _ = writeln!(
+        s,
+        "  tail -c {cap} \"$SD_D/events.jsonl\" 2>/dev/null | sed '1d' | base64 2>/dev/null | tr -d '\\n' || true"
+    );
+    let _ = writeln!(s, "else");
+    let _ = writeln!(
+        s,
+        "  tail -c {cap} \"$SD_D/events.jsonl\" 2>/dev/null | base64 2>/dev/null | tr -d '\\n' || true"
+    );
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "printf '\\n'");
     // Keep the diagnostic read optional: an old job may have no stderr.log,
     // and a read failure must not turn an otherwise valid outcome into one.
     // A fresh private directory keeps the read path outside the job tree. The
@@ -4101,6 +4124,73 @@ mod tests {
         let parsed = parse_outcome(&oversized, &id);
         assert_eq!(parsed.stderr_tail, None);
         assert!(!parsed.stderr_tail_truncated);
+    }
+
+    /// The journal is read as a bounded tail. A journal longer than its
+    /// writer's cap loses the first line the cut may have split, so no
+    /// partial line reaches the parser as a skipped one; a journal within the
+    /// cap is read whole.
+    #[cfg(unix)]
+    #[test]
+    fn the_outcome_script_reads_the_journal_as_a_bounded_tail() {
+        use crate::render::WireCommand;
+        use std::path::PathBuf;
+
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-outcome-events-tail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::new(base.to_str().unwrap(), "machine");
+        let id = job_id();
+        let directory = PathBuf::from(root.job_dir(&id));
+        std::fs::create_dir_all(&directory).unwrap();
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let line = |event: &str| {
+            format!(
+                "{{\"schema\":\"{}\",\"event\":\"{event}\",\"job_id\":\"{id}\"}}\n",
+                crate::job::LIFECYCLE_EVENT_SCHEMA
+            )
+        };
+        let read = || {
+            let wire = WireCommand::default().render(&outcome_script(&root, &id));
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(wire)
+                .env("TMPDIR", &tmp)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            parse_outcome(&String::from_utf8(output.stdout).unwrap(), &id).events
+        };
+        let cap = usize::try_from(crate::job::LIFECYCLE_EVENT_CAP_BYTES).unwrap();
+
+        // One damaged line far longer than the cap, then a good one.
+        let mut damaged = vec![b'x'; 2 * cap];
+        damaged.push(b'\n');
+        damaged.extend_from_slice(line("supervisor_started").as_bytes());
+        std::fs::write(directory.join("events.jsonl"), damaged).unwrap();
+        let journal = read();
+        let names: Vec<&str> = journal.events.iter().map(|e| e.event.as_str()).collect();
+        assert_eq!(names, ["supervisor_started"]);
+        assert_eq!(journal.skipped, 0, "the cut line must not reach the parser");
+
+        let whole = format!("{}{}", line("supervisor_started"), line("payload_started"));
+        std::fs::write(directory.join("events.jsonl"), whole).unwrap();
+        let journal = read();
+        assert_eq!(journal.events.len(), 2);
+        assert_eq!(journal.skipped, 0);
+
+        std::fs::remove_file(directory.join("events.jsonl")).unwrap();
+        let journal = read();
+        assert!(journal.events.is_empty() && journal.skipped == 0);
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[cfg(unix)]

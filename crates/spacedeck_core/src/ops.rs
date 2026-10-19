@@ -1731,6 +1731,57 @@ mod tests {
         }
     }
 
+    /// Answers every capability probe, then never answers a poll sent to a
+    /// host whose name starts with `stall`: the host accepted the session and
+    /// went quiet, which no command timeout bounds for a read.
+    #[derive(Debug, Default)]
+    struct StalledPollTransport {
+        probed: Mutex<HashSet<String>>,
+    }
+
+    impl crate::transport::Transport for StalledPollTransport {
+        fn approval_identity(
+            &self,
+            _host: &crate::Host,
+        ) -> Result<serde_json::Value, crate::transport::TransportError> {
+            Ok(serde_json::json!({"backend": "local"}))
+        }
+
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            let host_name = host.name.clone();
+            let is_probe = self.probed.lock().unwrap().insert(host_name.clone());
+            if !is_probe && host_name.starts_with("stall") {
+                return Box::pin(std::future::pending());
+            }
+            let stdout = if is_probe {
+                format!(
+                    "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
+                     setsid_wait=yes\nbase64=-d\nproc=yes\nmachine_id=machine-{host_name}\n\
+                     boot_id=boot-{host_name}\npath=/usr/bin:/bin\nhome=/tmp\n\
+                     has_python3=yes\n"
+                )
+            } else {
+                "boot_id\tboot\npoll_complete\t0\n".to_owned()
+            };
+            Box::pin(async move {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
     #[derive(Debug, Default)]
     struct FleetTransport {
         calls: Mutex<HashMap<String, usize>>,
@@ -2503,7 +2554,14 @@ mod tests {
         let hosts = [host("ghost", 1), host("sandbox", 1)];
         let id = crate::job::JobId::mint();
         assert!(
-            super::locate_job(&client, &hosts, &id, 4).await.is_none(),
+            super::locate_job(
+                &client,
+                &hosts,
+                &id,
+                super::ReadBounds::new(4, std::time::Duration::ZERO)
+            )
+            .await
+            .is_none(),
             "no host holds a job that was never submitted"
         );
     }
@@ -2515,7 +2573,13 @@ mod tests {
         let hosts = [host("ghost", 1), host("sandbox", 1)];
         let id = crate::job::JobId::mint();
 
-        let result = lookup_job(&client, &hosts, &id, 2).await;
+        let result = lookup_job(
+            &client,
+            &hosts,
+            &id,
+            super::ReadBounds::new(2, std::time::Duration::ZERO),
+        )
+        .await;
 
         assert!(matches!(result, JobLookup::Unavailable { .. }));
         assert!(
@@ -2523,7 +2587,14 @@ mod tests {
             "an unreachable host cannot support an authoritative absence"
         );
         assert!(
-            locate_job(&client, &hosts, &id, 2).await.is_none(),
+            locate_job(
+                &client,
+                &hosts,
+                &id,
+                super::ReadBounds::new(2, std::time::Duration::ZERO)
+            )
+            .await
+            .is_none(),
             "compatibility lookup still returns None"
         );
     }
@@ -2538,7 +2609,14 @@ mod tests {
         ];
         let id = crate::job::JobId::mint();
 
-        match lookup_job(&client, &hosts, &id, 2).await {
+        match lookup_job(
+            &client,
+            &hosts,
+            &id,
+            super::ReadBounds::new(2, std::time::Duration::ZERO),
+        )
+        .await
+        {
             JobLookup::NotFound { evidence } => {
                 assert_eq!(evidence.queried, 2);
                 assert_eq!(evidence.answered, 2);
@@ -2565,7 +2643,14 @@ mod tests {
         let target_name = target.name.clone();
         let hosts = [ghost, target];
 
-        match lookup_job(&client, &hosts, &id, 2).await {
+        match lookup_job(
+            &client,
+            &hosts,
+            &id,
+            super::ReadBounds::new(2, std::time::Duration::ZERO),
+        )
+        .await
+        {
             JobLookup::Found { location, evidence } => {
                 assert_eq!(location.host.name, target_name);
                 assert_eq!(location.status, crate::job::JobStatus::Exited(0));
@@ -2592,7 +2677,13 @@ mod tests {
 
         let hosts = [target];
         let id = crate::job::JobId::mint();
-        let result = lookup_job(&client, &hosts, &id, 1).await;
+        let result = lookup_job(
+            &client,
+            &hosts,
+            &id,
+            super::ReadBounds::new(1, std::time::Duration::ZERO),
+        )
+        .await;
         match result {
             JobLookup::Unavailable { evidence } => {
                 assert_eq!(evidence.answered, 0);
@@ -2616,7 +2707,13 @@ mod tests {
             hosts.push(host(&name, 1));
         }
         let client = crate::jobs::JobClient::new(&transport);
-        let result = lookup_job(&client, &hosts, &crate::job::JobId::mint(), 4).await;
+        let result = lookup_job(
+            &client,
+            &hosts,
+            &crate::job::JobId::mint(),
+            super::ReadBounds::new(4, std::time::Duration::ZERO),
+        )
+        .await;
 
         match result {
             JobLookup::Unavailable { evidence } => {
@@ -2636,10 +2733,216 @@ mod tests {
             .map(|index| host(&format!("lookup-bound-{index}-{}", std::process::id()), 1))
             .collect();
 
-        let result = lookup_job(&client, &hosts, &crate::job::JobId::mint(), 2).await;
+        let result = lookup_job(
+            &client,
+            &hosts,
+            &crate::job::JobId::mint(),
+            super::ReadBounds::new(2, std::time::Duration::ZERO),
+        )
+        .await;
 
         assert!(matches!(result, JobLookup::NotFound { .. }));
         assert_eq!(transport.peak.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_stalls_after_its_probe_is_unavailable_within_the_deadline() {
+        // The poll used to be awaited with no deadline, so a host that
+        // accepted the session and went quiet held the lookup, and every face
+        // waiting on it, for as long as the channel stayed open.
+        let transport = StalledPollTransport::default();
+        let client = crate::jobs::JobClient::new(&transport);
+        let hosts = [host("stall-poll", 1), host("answer-poll", 1)];
+        let deadline = Duration::from_millis(300);
+        let started = tokio::time::Instant::now();
+
+        // The paused clock advances to the guard if the deadline regresses,
+        // so a lost bound fails here instead of hanging the suite.
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            lookup_job(
+                &client,
+                &hosts,
+                &crate::job::JobId::mint(),
+                super::ReadBounds::new(2, deadline),
+            ),
+        )
+        .await
+        .expect("the lookup is bounded by its read deadline");
+
+        let elapsed = started.elapsed();
+        assert!(elapsed >= deadline && elapsed < deadline * 2, "{elapsed:?}");
+        match result {
+            JobLookup::Unavailable { evidence } => {
+                assert_eq!(evidence.queried, 2);
+                assert_eq!(evidence.answered, 1);
+                assert_eq!(evidence.failed, 1);
+                assert_eq!(evidence.failures[0].host, "stall-poll");
+                assert_eq!(evidence.failures[0].kind, FleetErrorKind::Transport);
+                assert!(evidence.failures[0].retryable);
+            }
+            other => panic!("a stalled host was not an unavailable lookup: {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_resolution_bounds_a_host_that_stalls_after_its_probe() {
+        // The same deadline covers the polls a cancel resolves its targets
+        // with, by id and by selector: a stalled host is one unreachable host
+        // and the cancel is reported incomplete, never left waiting.
+        let hosts = [host("stall-cancel", 1), host("answer-cancel", 1)];
+        let bounds = super::ReadBounds::new(2, Duration::from_millis(300));
+
+        for selector in [
+            crate::jobs::CancelSelector::Job(crate::job::JobId::mint()),
+            crate::jobs::CancelSelector::AllMine,
+        ] {
+            // A fresh session per selector: the fixture answers only the first
+            // command on a host as its capability probe.
+            let transport = StalledPollTransport::default();
+            let client = crate::jobs::JobClient::new(&transport);
+            let resolution = tokio::time::timeout(
+                Duration::from_secs(60),
+                crate::jobs::resolve_cancel(&client, &hosts, &selector, bounds),
+            )
+            .await
+            .expect("the cancel resolution is bounded by its read deadline");
+            assert!(resolution.targets.is_empty(), "{selector:?}");
+            assert_eq!(
+                resolution.unreachable_hosts(),
+                ["stall-cancel"],
+                "{selector:?}"
+            );
+            assert!(
+                matches!(
+                    resolution.unreachable[0].1,
+                    crate::jobs::JobClientError::Transport(
+                        crate::transport::TransportError::ReadTimedOut {
+                            timeout_ms: 300,
+                            ..
+                        }
+                    )
+                ),
+                "{selector:?}: {:?}",
+                resolution.unreachable[0].1
+            );
+        }
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test(start_paused = true)]
+    async fn gang_watch_preparation_bounds_a_host_that_stalls_after_its_probe() {
+        // The manifest, member and run reads a watch makes before its
+        // approval ran with no deadline, so a host that accepted the session
+        // and went quiet held watch start for as long as the channel stayed
+        // open. Each read is now one bounded read.
+        let deadline = Duration::from_millis(300);
+        let bounds = super::ReadBounds::new(1, deadline);
+        let legacy = super::GangWatchSpec {
+            gang_id: "gang".to_owned(),
+            run_id: None,
+            on: "@all".to_owned(),
+            interval_secs: 2,
+            grace_secs: 1,
+        };
+
+        // The legacy path: the manifest read stalls, and a host that never
+        // answered is unavailable, neither a smaller gang nor evidence that
+        // the membership changed.
+        let transport = StalledPollTransport::default();
+        let client = crate::jobs::JobClient::new(&transport);
+        let hosts = [host("stall-gang", 1)];
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            super::snapshot_gang_watch(&client, &hosts, &legacy, bounds),
+        )
+        .await
+        .expect("the legacy snapshot is bounded by its read deadline");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= deadline && elapsed < deadline * 2, "{elapsed:?}");
+        match result {
+            Err(super::GangWatchError::Polling(crate::jobs::JobClientError::Transport(
+                crate::transport::TransportError::ReadTimedOut {
+                    host,
+                    timeout_ms: 300,
+                },
+            ))) => assert_eq!(host, "stall-gang"),
+            other => panic!("a stalled manifest read was not unavailable: {other:?}"),
+        }
+
+        // The strict member read the legacy path makes next.
+        let transport = StalledPollTransport::default();
+        let client = crate::jobs::JobClient::new(&transport);
+        let error = tokio::time::timeout(
+            Duration::from_secs(60),
+            client.jobs_of_manifest_strict(&hosts, "gang", deadline),
+        )
+        .await
+        .expect("the strict member read is bounded by its read deadline")
+        .expect_err("a stalled member read is not an empty membership");
+        assert!(
+            matches!(
+                &error,
+                crate::jobs::JobClientError::Transport(
+                    crate::transport::TransportError::ReadTimedOut { host, timeout_ms: 300 }
+                ) if host == "stall-gang"
+            ),
+            "{error}"
+        );
+
+        // The authority path, by name and by exact run: the catalog and the
+        // run record are read from the locator, and a stall there is a typed
+        // polling failure the faces report as unavailable.
+        let authority = crate::token::TokenAuthority {
+            locator: "stall-authority".to_owned(),
+            machine_id: "machine-stall-authority".to_owned(),
+            namespace: "fleet".to_owned(),
+        };
+        let inventory = [host("stall-authority", 1)];
+        let exact = super::GangWatchSpec {
+            run_id: Some(crate::run::RunId::parse("c".repeat(64)).unwrap()),
+            ..legacy.clone()
+        };
+        for spec in [legacy, exact] {
+            let transport = StalledPollTransport::default();
+            let client = crate::jobs::JobClient::with_authority(&transport, authority.clone());
+            let started = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(60),
+                super::snapshot_gang_watch_with_authority(
+                    &client, &authority, &inventory, &inventory, &spec, bounds,
+                ),
+            )
+            .await
+            .expect("the authority snapshot is bounded by its read deadline");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= deadline && elapsed < deadline * 2,
+                "{elapsed:?}: {result:?}"
+            );
+            match result {
+                Err(super::GangWatchError::Polling(crate::jobs::JobClientError::Transport(
+                    crate::transport::TransportError::ReadTimedOut {
+                        host,
+                        timeout_ms: 300,
+                    },
+                ))) => assert_eq!(host, "stall-authority"),
+                other => panic!("a stalled authority read was not a polling failure: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn read_bounds_take_the_configured_fan_out_and_deadline() {
+        let mut config = crate::Config::default();
+        config.defaults.max_concurrent = 0;
+        config.defaults.telemetry_timeout = Duration::from_millis(1500);
+
+        let bounds = super::ReadBounds::of(&config);
+
+        assert_eq!(bounds.concurrency, 1, "a zero fan-out would never poll");
+        assert_eq!(bounds.deadline, Duration::from_millis(1500));
     }
 
     #[test]
@@ -3110,6 +3413,44 @@ pub enum JobLookup<'h> {
     },
 }
 
+/// How a read that asks every host fans out (the single-read deadline).
+///
+/// `concurrency` hosts are asked at once, and each host's read must finish
+/// within `deadline` or that host is reported unavailable; zero means no
+/// bound, as `telemetry_timeout` reads it. Every face builds this from its
+/// configuration with [`ReadBounds::of`], so a lookup cannot be started with
+/// a fan-out bound and no deadline.
+#[cfg(feature = "system")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadBounds {
+    /// Hosts asked at once; at least one.
+    pub concurrency: usize,
+    /// How long one host's read may take before it is abandoned.
+    pub deadline: std::time::Duration,
+}
+
+#[cfg(feature = "system")]
+impl ReadBounds {
+    /// Bounds from explicit values; a zero `concurrency` is raised to one.
+    #[must_use]
+    pub fn new(concurrency: usize, deadline: std::time::Duration) -> Self {
+        Self {
+            concurrency: concurrency.max(1),
+            deadline,
+        }
+    }
+
+    /// The configured bounds: `max_concurrent` hosts at once, each under
+    /// `telemetry_timeout`, the deadline the listing paths already used.
+    #[must_use]
+    pub fn of(config: &crate::Config) -> Self {
+        Self::new(
+            config.defaults.max_concurrent,
+            config.defaults.telemetry_timeout,
+        )
+    }
+}
+
 /// Finds the host holding one job.
 ///
 /// Fanned out, and the hosts' order is kept — so the host that answers for a
@@ -3126,9 +3467,9 @@ pub async fn locate_job<'h>(
     client: &crate::jobs::JobClient<'_>,
     hosts: &'h [crate::Host],
     id: &crate::job::JobId,
-    concurrency: usize,
+    bounds: ReadBounds,
 ) -> Option<JobLocation<'h>> {
-    match lookup_job(client, hosts, id, concurrency).await {
+    match lookup_job(client, hosts, id, bounds).await {
         JobLookup::Found { location, .. } => Some(location),
         JobLookup::NotFound { .. } | JobLookup::Unavailable { .. } => None,
     }
@@ -3136,25 +3477,32 @@ pub async fn locate_job<'h>(
 
 /// Finds the host holding one job and preserves incomplete-search evidence.
 ///
-/// One read-only poll is sent to each host, bounded by `concurrency`; this
-/// operation never retries a command. A host with a transport or parse failure
-/// is recorded as failed. If no host reports the job, any such failure yields
-/// [`JobLookup::Unavailable`] instead of an authoritative
-/// [`JobLookup::NotFound`]. A found job wins because its target-side record is
-/// direct evidence, while failures from other hosts remain visible in the
-/// returned evidence.
+/// One read-only poll is sent to each host, `bounds.concurrency` at a time and
+/// each under `bounds.deadline`; this operation never retries a command. A host
+/// with a transport or parse failure is recorded as failed, and so is a host
+/// that accepted the connection and then did not finish its poll within the
+/// deadline (`ReadTimedOut`): it used to hold the lookup, and every face
+/// waiting on it, for as long as the channel stayed open. If no host reports
+/// the job, any such failure yields [`JobLookup::Unavailable`] instead of an
+/// authoritative [`JobLookup::NotFound`]. A found job wins because its
+/// target-side record is direct evidence, while failures from other hosts
+/// remain visible in the returned evidence.
 #[cfg(feature = "system")]
 pub async fn lookup_job<'h>(
     client: &crate::jobs::JobClient<'_>,
     hosts: &'h [crate::Host],
     id: &crate::job::JobId,
-    concurrency: usize,
+    bounds: ReadBounds,
 ) -> JobLookup<'h> {
     let mut pending = Vec::with_capacity(hosts.len());
     for host in hosts {
-        pending.push(client.poll(host, std::slice::from_ref(id)));
+        pending.push(crate::transport::within(
+            &host.name,
+            bounds.deadline,
+            client.poll(host, std::slice::from_ref(id)),
+        ));
     }
-    let polled = crate::fanout::buffered(pending, concurrency).await;
+    let polled = crate::fanout::buffered(pending, bounds.concurrency).await;
     let mut evidence = JobLookupEvidence {
         queried: hosts.len(),
         ..JobLookupEvidence::default()
@@ -3226,9 +3574,11 @@ pub enum GangWatchError {
     },
     /// The target data did not prove the complete admitted world and rank map.
     ///
-    /// A watch must fail closed here. Treating an inaccessible host, a pruned
-    /// retained record, or malformed legacy metadata as an absent rank can
-    /// turn a partial gang into a false successful completion.
+    /// A watch must fail closed here. Treating a pruned retained record,
+    /// malformed legacy metadata or a member whose identity changed as an
+    /// absent rank can turn a partial gang into a false successful completion.
+    /// A host that could not be read at all is not evidence about the gang:
+    /// that is a [`Self::Polling`] failure, an unavailable host.
     #[error("gang {gang_id:?} membership is uncertain: {reason}")]
     MembershipUncertain {
         /// Requested gang identity.
@@ -3887,6 +4237,19 @@ fn uncertain_membership(gang_id: &str, reason: impl Into<String>) -> GangWatchEr
     }
 }
 
+/// A failed membership read, classified by whether a host answered.
+///
+/// A read that never finished — an unreachable host, or one that stalled past
+/// its deadline — is an unavailable host, retryable and reported as
+/// such; only what an answering host said can make the membership uncertain.
+#[cfg(feature = "system")]
+fn gang_read_error(gang_id: &str, error: crate::jobs::JobClientError) -> GangWatchError {
+    match error {
+        error @ crate::jobs::JobClientError::Transport(_) => GangWatchError::Polling(error),
+        error => uncertain_membership(gang_id, error.to_string()),
+    }
+}
+
 #[cfg(feature = "system")]
 fn ensure_legacy_gang_watch(spec: &GangWatchSpec) -> Result<(), GangWatchError> {
     if spec.run_id.is_some() {
@@ -4165,7 +4528,9 @@ pub fn validate_gang_snapshot_members(
 /// This is intentionally separate from [`run_gang_watch`]. Callers must take
 /// this snapshot before they show a confirmation prompt; otherwise a rank
 /// ending or a manifest changing while the prompt is open changes what the
-/// approval actually means.
+/// approval actually means. Every host read runs under `bounds.deadline`:
+/// a host that stalls after the handshake is a typed polling
+/// failure, as an unreachable one is, never a smaller or uncertain gang.
 ///
 /// # Errors
 ///
@@ -4178,6 +4543,7 @@ pub async fn snapshot_gang_watch(
     client: &crate::jobs::JobClient<'_>,
     hosts: &[crate::Host],
     spec: &GangWatchSpec,
+    bounds: ReadBounds,
 ) -> Result<GangWatchSnapshot, GangWatchError> {
     // An explicit selector must never fall back to retained name-path copies:
     // coordinated snapshots are owned by the run authority.
@@ -4185,9 +4551,9 @@ pub async fn snapshot_gang_watch(
     // The manifest and member list are read before approval so the caller can
     // bind exactly these facts into its confirmation token.
     let Some((found_on, text)) = client
-        .find_manifest_strict(hosts, &spec.gang_id)
+        .find_manifest_strict(hosts, &spec.gang_id, bounds.deadline)
         .await
-        .map_err(|error| uncertain_membership(&spec.gang_id, error.to_string()))?
+        .map_err(|error| gang_read_error(&spec.gang_id, error))?
     else {
         return Err(GangWatchError::NotFound {
             gang_id: spec.gang_id.clone(),
@@ -4199,9 +4565,9 @@ pub async fn snapshot_gang_watch(
     // allowed to skip an unavailable host, but approval must preserve that
     // uncertainty: a missing rank cannot be interpreted as a smaller gang.
     let records = client
-        .jobs_of_manifest_strict(hosts, &spec.gang_id)
+        .jobs_of_manifest_strict(hosts, &spec.gang_id, bounds.deadline)
         .await
-        .map_err(|error| uncertain_membership(&spec.gang_id, error.to_string()))?;
+        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
     // A legacy name read must never fold coordinated job-v2 members into its
     // membership. Those records require their authority snapshot and exact
     // run selector, even when their manifest name matches this legacy copy.
@@ -4232,12 +4598,13 @@ async fn select_gang_watch_run(
     authority: &crate::token::TokenAuthority,
     inventory: &[crate::Host],
     spec: &GangWatchSpec,
+    deadline: std::time::Duration,
 ) -> Result<crate::run::RunId, GangWatchError> {
     if let Some(run_id) = &spec.run_id {
         return Ok(run_id.clone());
     }
-    let runs = client
-        .list_runs_with_authority(Some(authority), inventory, &spec.gang_id)
+    let catalog = client.list_runs_with_authority(Some(authority), inventory, &spec.gang_id);
+    let runs = crate::transport::within(&authority.locator, deadline, catalog)
         .await
         .map_err(GangWatchError::Polling)?;
     let run_ids = runs
@@ -4315,11 +4682,14 @@ async fn read_one_gang_watch_member(
     client: &crate::jobs::JobClient<'_>,
     selected_hosts: &[crate::Host],
     spec: &GangWatchSpec,
-    run_id: &crate::run::RunId,
     record: &crate::run::RunRecord,
     member: &crate::token::SubmissionMember,
     permit: &crate::run::RunPermit,
+    deadline: std::time::Duration,
 ) -> Result<(String, crate::job::JobMeta, crate::job::JobStatus), GangWatchError> {
+    // The caller validated the record against the selected run, so its own
+    // run identity is the one every member must carry.
+    let run_id = &record.run_id;
     let rank = member.ordinal;
     if member.host.as_deref() != Some(permit.host.as_str()) {
         return Err(uncertain_membership(
@@ -4369,10 +4739,12 @@ async fn read_one_gang_watch_member(
     // Reprobe at this identity boundary. A cached alias answer must not let
     // an inventory edit redirect this exact member read.
     client.forget(&host.name).await;
-    let context = client
-        .context(host)
+    // Each member read runs under the read deadline: a pinned host
+    // that stalls after the handshake is an unavailable host, as an
+    // unreachable one is, instead of holding the watch start open.
+    let context = crate::transport::within(&host.name, deadline, client.context(host))
         .await
-        .map_err(|error| uncertain_membership(&spec.gang_id, error.to_string()))?;
+        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
     if context.capabilities.machine_id.as_deref() != Some(candidate.machine_id.as_str())
         || context.state_root.path() != candidate.state_root
         || run_watch_local_identity(client, host)? != candidate.local_identity
@@ -4388,10 +4760,9 @@ async fn read_one_gang_watch_member(
     let job_id = crate::job::JobId::parse(&permit.job_id).map_err(|error| {
         uncertain_membership(&spec.gang_id, format!("invalid permit job ID: {error}"))
     })?;
-    let meta = client
-        .meta(host, &job_id)
+    let meta = crate::transport::within(&host.name, deadline, client.meta(host, &job_id))
         .await
-        .map_err(|error| uncertain_membership(&spec.gang_id, error.to_string()))?;
+        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
     validate_coordinated_member_meta(
         &spec.gang_id,
         run_id,
@@ -4402,10 +4773,9 @@ async fn read_one_gang_watch_member(
         },
         &meta,
     )?;
-    let status = client
-        .status(host, &job_id)
+    let status = crate::transport::within(&host.name, deadline, client.status(host, &job_id))
         .await
-        .map_err(|error| uncertain_membership(&spec.gang_id, error.to_string()))?;
+        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
     Ok((host.name.clone(), meta, status))
 }
 
@@ -4414,8 +4784,8 @@ async fn read_gang_watch_members(
     client: &crate::jobs::JobClient<'_>,
     selected_hosts: &[crate::Host],
     spec: &GangWatchSpec,
-    run_id: &crate::run::RunId,
     record: &crate::run::RunRecord,
+    deadline: std::time::Duration,
 ) -> Result<Vec<(String, crate::job::JobMeta, crate::job::JobStatus)>, GangWatchError> {
     let mut records = Vec::with_capacity(record.permits.len());
     for permit in &record.permits {
@@ -4437,10 +4807,10 @@ async fn read_gang_watch_members(
                 client,
                 selected_hosts,
                 spec,
-                run_id,
                 record,
                 member,
                 permit,
+                deadline,
             )
             .await?,
         );
@@ -4458,6 +4828,7 @@ async fn read_gang_watch_members(
 /// member access and must contain every permit's pinned host. With no explicit
 /// `spec.run_id`, the catalog must contain exactly one run. Only an empty
 /// catalog returns [`GangWatchError::NoCoordinatedRun`] for legacy fallback.
+/// The catalog, run-record and member reads each run under `bounds.deadline`.
 ///
 /// # Errors
 ///
@@ -4470,15 +4841,17 @@ pub async fn snapshot_gang_watch_with_authority(
     inventory: &[crate::Host],
     selected_hosts: &[crate::Host],
     spec: &GangWatchSpec,
+    bounds: ReadBounds,
 ) -> Result<GangWatchSnapshot, GangWatchError> {
-    let run_id = select_gang_watch_run(client, authority, inventory, spec).await?;
-    let selected = client
-        .read_run_with_authority(Some(authority), inventory, &spec.gang_id, &run_id)
+    let run_id = select_gang_watch_run(client, authority, inventory, spec, bounds.deadline).await?;
+    let read = client.read_run_with_authority(Some(authority), inventory, &spec.gang_id, &run_id);
+    let selected = crate::transport::within(&authority.locator, bounds.deadline, read)
         .await
         .map_err(GangWatchError::Polling)?;
     let crate::jobs::run::CoordinatedRun { record, snapshot } = selected;
     let plan = validate_gang_watch_run_snapshot(spec, &run_id, &record, &snapshot)?;
-    let records = read_gang_watch_members(client, selected_hosts, spec, &run_id, &record).await?;
+    let records =
+        read_gang_watch_members(client, selected_hosts, spec, &record, bounds.deadline).await?;
     let members = validate_gang_snapshot_members(&spec.gang_id, &plan, records)?;
     Ok(GangWatchSnapshot {
         manifest_id: spec.gang_id.clone(),

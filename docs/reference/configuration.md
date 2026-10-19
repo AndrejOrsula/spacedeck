@@ -139,6 +139,7 @@ Parsed by `SyncProfile` (`crates/spacedeck_core/src/sync.rs`).
 | Key | Type | Required | What it does |
 |-----|------|----------|--------------|
 | `direction` | `Direction` | yes | Push or pull. |
+| `compress` | `bool` | no | Override compression. When absent, inventory hosts tagged `lan` disable compression; other hosts and by-name endpoints retain `--compress`. |
 | `sources` | `Vec<String>` | no | Local paths to send. Push only. |
 | `to` | `String` | no | Destination, as `<host-set>:<remote path>`. Push only. |
 | `from` | `String` | no | Source, as `<host-set>:<remote path>`. Pull only. |

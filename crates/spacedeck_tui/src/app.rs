@@ -4319,10 +4319,21 @@ impl App {
             View::Sessions => self
                 .selected_session()
                 .map(|s| format!("{}/{}", s.host, s.name)),
-            View::Config => self
-                .config_hosts
-                .get(self.config_cursor)
-                .map(|h| h.name.clone()),
+            View::Config => match self.config_pane {
+                1 => self
+                    .config_sets
+                    .get(self.config_cursor)
+                    .map(|set| set.name.clone()),
+                2 => self
+                    .config_plans
+                    .get(self.config_cursor)
+                    .map(|plan| plan.token.clone()),
+                3 => self.candidates.get(self.config_cursor).cloned(),
+                _ => self
+                    .config_hosts
+                    .get(self.config_cursor)
+                    .map(|host| host.name.clone()),
+            },
             View::Run => self
                 .run_results
                 .get(self.result_cursor)
@@ -7961,6 +7972,47 @@ mod tests {
         app.view = View::Fleet;
         app.absorb_fleet(vec![host("nova", false)]);
         assert_eq!(app.on_key(Key::Char('y')), Effect::Yank("nova".to_owned()));
+    }
+
+    #[test]
+    fn config_yank_copies_the_selected_pane_identifier() {
+        let mut app = app();
+        app.view = View::Config;
+        app.config_hosts = vec![ConfigHostRow {
+            name: "host-a".to_owned(),
+            addr: "127.0.0.1".to_owned(),
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            no_exec: false,
+            probe: None,
+        }];
+        app.config_sets = vec![SetRow {
+            name: "@work".to_owned(),
+            kind: "group".to_owned(),
+            members: vec!["host-a".to_owned()],
+        }];
+        app.config_plans = vec![PlanRow {
+            token: "plan-token".to_owned(),
+            action: "run".to_owned(),
+            summary: "run uptime".to_owned(),
+            expires_in: 60,
+        }];
+        app.candidates = vec!["new-host".to_owned()];
+
+        for (pane, expected) in [
+            (0, "host-a"),
+            (1, "@work"),
+            (2, "plan-token"),
+            (3, "new-host"),
+        ] {
+            app.config_pane = pane;
+            assert_eq!(
+                app.on_key(Key::Char('y')),
+                Effect::Yank(expected.to_owned()),
+                "pane {pane}"
+            );
+        }
     }
 
     #[test]

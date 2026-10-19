@@ -42,6 +42,98 @@ pub struct HttpOps {
     /// The hosts of the last run that did not run, for
     /// [`FleetOps::take_run_outcomes`].
     run_outcomes: std::sync::Mutex<Vec<spacedeck::contract::HostResult>>,
+    /// The largest response body read before the answer is refused;
+    /// [`RESPONSE_CEILING_BYTES`] unless the caller lowered it.
+    response_ceiling: usize,
+}
+
+/// JSON's worst-case expansion of one output byte: a control byte such as
+/// `0x01` is written `\u0001`.
+const JSON_ESCAPE_FACTOR: usize = 6;
+
+/// What the response ceiling allows each host for the envelope and its own
+/// metadata (status, exit, duration, error text, retry flag).
+const HOST_METADATA_BYTES: usize = 1024;
+
+/// The hosts whose metadata [`RESPONSE_CEILING_BYTES`] covers: 16 MiB at
+/// [`HOST_METADATA_BYTES`] each.
+const RESPONSE_CEILING_HOSTS: usize = 16_384;
+
+/// The response bound for a route whose answer carries `output_bytes` of
+/// retained output across `hosts` hosts: every output byte escaped at JSON's
+/// worst case, plus 1 KiB per host for the envelope and its metadata.
+#[must_use]
+pub const fn response_ceiling(output_bytes: usize, hosts: usize) -> usize {
+    JSON_ESCAPE_FACTOR * output_bytes + HOST_METADATA_BYTES * hosts
+}
+
+/// The largest response body any route's contract admits, 400 MiB.
+///
+/// `/api/v1/run` is the largest: its retained output is at most
+/// [`spacedeck::contract::AGGREGATE_OUTPUT_CEILING_BYTES`] (64 MiB) across all
+/// hosts, JSON escaping turns one byte into at most six, and 16 MiB covers the
+/// envelope and per-host metadata for 16,384 hosts:
+/// 6 × 64 MiB + 16 MiB. Sync and fetch output sit under the same ceiling.
+/// Listings and session peeks have no count cap of their own, so every route
+/// takes this bound rather than a smaller guess; a listing larger than it is
+/// refused, not read. [`HttpOps::with_response_ceiling`] lowers it for one
+/// client.
+pub const RESPONSE_CEILING_BYTES: usize = response_ceiling(
+    spacedeck::contract::AGGREGATE_OUTPUT_CEILING_BYTES,
+    RESPONSE_CEILING_HOSTS,
+);
+
+/// Reads a response body as JSON, refusing it as soon as it passes `ceiling`.
+///
+/// The one reader every route goes through, on native and in the browser.
+/// The body is consumed chunk by chunk and each chunk is checked
+/// before it is kept, so an oversized answer is refused while it is still
+/// arriving, whatever its `Content-Length` says and whether or not it sent
+/// one; a declared length above the bound is refused before any of the body
+/// is read. Dropping the stream closes the connection.
+///
+/// A body that ends early or is not JSON reads as `Null`, as it always has, so
+/// [`interpret`] answers with the status's own error.
+async fn read_json(
+    response: reqwest::Response,
+    ceiling: usize,
+) -> Result<serde_json::Value, OpsError> {
+    use futures::StreamExt as _;
+
+    let limit = u64::try_from(ceiling).unwrap_or(u64::MAX);
+    if let Some(declared) = response.content_length()
+        && declared > limit
+    {
+        return Err(oversized_response(ceiling, declared));
+    }
+    let mut body = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let Ok(chunk) = chunk else {
+            return Ok(serde_json::Value::Null);
+        };
+        if chunk.len() > ceiling - body.len() {
+            let read = body.len().saturating_add(chunk.len());
+            return Err(oversized_response(
+                ceiling,
+                u64::try_from(read).unwrap_or(u64::MAX),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+}
+
+/// The refusal of a response larger than any route's contract admits. Not
+/// retryable: the same request would get the same answer.
+fn oversized_response(ceiling: usize, read: u64) -> OpsError {
+    OpsError::transport(
+        format!(
+            "the server's response is larger than the {ceiling}-byte bound (at least {read} \
+             bytes); refused before reading the rest"
+        ),
+        false,
+    )
 }
 
 /// Server safety/version advertisement required by mutating requests.
@@ -354,7 +446,7 @@ impl HttpOps {
             .send()
             .await
             .map_err(|error| unanswered(&error, &self.base))?;
-        let (answer, outcomes) = Self::answer(response).await?;
+        let (answer, outcomes) = Self::answer(response, self.response_ceiling).await?;
         if let Ok(mut kept) = self.run_outcomes.lock() {
             *kept = outcomes;
         }
@@ -370,9 +462,10 @@ impl HttpOps {
     /// the one face that has no shell.
     async fn answer(
         response: reqwest::Response,
+        ceiling: usize,
     ) -> Result<(RunAnswer, Vec<spacedeck::contract::HostResult>), OpsError> {
         let status = response.status();
-        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        let body = read_json(response, ceiling).await?;
         if status == reqwest::StatusCode::ACCEPTED {
             let plan = Self::plan(&body, ())?.ok_or_else(|| {
                 OpsError::transport(
@@ -417,6 +510,17 @@ impl HttpOps {
         Ok(self)
     }
 
+    /// Lowers the largest response body this client reads, as
+    /// [`Self::with_request_timeout`] shortens how long it waits.
+    ///
+    /// The default, [`RESPONSE_CEILING_BYTES`], admits every answer a route's
+    /// contract allows; a lower bound refuses the larger of them.
+    #[must_use]
+    pub fn with_response_ceiling(mut self, bytes: usize) -> Self {
+        self.response_ceiling = bytes;
+        self
+    }
+
     /// Points a cockpit at a running `spacedeck serve`.
     ///
     /// # Errors
@@ -444,6 +548,7 @@ impl HttpOps {
             trends: std::sync::Mutex::new(BTreeMap::new()),
             capabilities: std::sync::Mutex::new(None),
             run_outcomes: std::sync::Mutex::new(Vec::new()),
+            response_ceiling: RESPONSE_CEILING_BYTES,
         })
     }
 
@@ -529,7 +634,7 @@ impl HttpOps {
             .await
             .map_err(|e| unanswered(&e, &self.base))?;
         let status = response.status();
-        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        let body = read_json(response, self.response_ceiling).await?;
         // A plan is 202, which `interpret` reads as a success — which it is:
         // the answer to a mutating call that needs confirming is the plan.
         interpret(status, body)
@@ -548,7 +653,7 @@ impl HttpOps {
             .await
             .map_err(|e| unanswered(&e, &self.base))?;
         let status = response.status();
-        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        let body = read_json(response, self.response_ceiling).await?;
         interpret(status, body)
     }
 
@@ -976,7 +1081,7 @@ impl HttpOps {
                 failure
             })?;
         let status = response.status();
-        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        let body = read_json(response, self.response_ceiling).await?;
         interpret(status, body)
     }
 
@@ -1287,6 +1392,17 @@ struct SessionEnvelopeRow {
     name: String,
     backend: String,
     exited: bool,
+}
+
+/// Names the requested host on a session peek failure that does not name one:
+/// the status line says whose pane could not be read, whether the
+/// response failed to arrive, to parse, or named another session.
+fn peek_failure(error: OpsError, host: &str) -> OpsError {
+    if error.host.is_some() {
+        error
+    } else {
+        error.on_host(host)
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1825,7 +1941,11 @@ impl FleetOps for HttpOps {
     ) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let url = self.session_url(host, session)?;
-            let envelope: PeekEnvelope = Self::decode(self.get_url(url).await?, "session peek")?;
+            let envelope: PeekEnvelope = self
+                .get_url(url)
+                .await
+                .and_then(|value| Self::decode(value, "session peek"))
+                .map_err(|error| peek_failure(error, host))?;
             if envelope.host != host || envelope.session != session || envelope.backend.is_empty() {
                 return Err(OpsError::transport(
                     format!(
@@ -1833,7 +1953,8 @@ impl FleetOps for HttpOps {
                         envelope.host, envelope.session, envelope.backend
                     ),
                     false,
-                ));
+                )
+                .on_host(host));
             }
             Ok(envelope.text)
         })
@@ -1849,7 +1970,11 @@ impl FleetOps for HttpOps {
             let mut url = self.session_url(host, session)?;
             url.query_pairs_mut()
                 .append_pair("backend", backend.as_str());
-            let envelope: PeekEnvelope = Self::decode(self.get_url(url).await?, "session peek")?;
+            let envelope: PeekEnvelope = self
+                .get_url(url)
+                .await
+                .and_then(|value| Self::decode(value, "session peek"))
+                .map_err(|error| peek_failure(error, host))?;
             if envelope.host != host
                 || envelope.session != session
                 || envelope.backend != backend.as_str()
@@ -1863,7 +1988,8 @@ impl FleetOps for HttpOps {
                         backend.as_str()
                     ),
                     false,
-                ));
+                )
+                .on_host(host));
             }
             Ok(envelope.text)
         })
@@ -2470,6 +2596,203 @@ mod tests {
         hold.abort();
     }
 
+    /// A raw HTTP/1.1 responder: answers the first request on `listener` with
+    /// `head` and then `chunks`, each written as one write, and holds the
+    /// connection open until `release` fires. `sent` counts the chunks written.
+    #[cfg(feature = "native")]
+    async fn respond_and_withhold(
+        listener: tokio::net::TcpListener,
+        head: String,
+        chunks: Vec<Vec<u8>>,
+        sent: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0, "the client closed before sending its request");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        socket.write_all(head.as_bytes()).await.unwrap();
+        for chunk in chunks {
+            if socket.write_all(&chunk).await.is_err() {
+                return;
+            }
+            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = release.await;
+    }
+
+    /// A body with no `Content-Length` that runs past the bound is
+    /// refused while it is still arriving. The responder sends chunks past
+    /// the bound and then withholds the rest of the body; a reader that waited
+    /// for the whole body before checking its size would wait here for the
+    /// test's deadline and fail.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn an_oversized_streamed_body_is_refused_before_the_sender_finishes() {
+        const CEILING: usize = 64 * 1024;
+        const CHUNK: usize = 16 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        // Chunked transfer coding: the length is never declared.
+        let chunks: Vec<Vec<u8>> = (0..(CEILING / CHUNK + 2))
+            .map(|_| {
+                let mut framed = format!("{CHUNK:x}\r\n").into_bytes();
+                framed.extend(std::iter::repeat_n(b' ', CHUNK));
+                framed.extend_from_slice(b"\r\n");
+                framed
+            })
+            .collect();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, withheld) = tokio::sync::oneshot::channel();
+        let responder = tokio::spawn(respond_and_withhold(
+            listener,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             transfer-encoding: chunked\r\n\r\n"
+                .to_owned(),
+            chunks,
+            sent.clone(),
+            withheld,
+        ));
+        let ops = HttpOps::new(&format!("http://{bound}"), "t")
+            .unwrap()
+            .with_response_ceiling(CEILING);
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), ops.fleet())
+            .await
+            .expect("the reader waited for a body that never ends")
+            .unwrap_err();
+
+        assert_eq!(error.kind, OpsErrorKind::Transport, "{error}");
+        assert!(!error.retryable, "{error}");
+        assert!(error.message.contains("65536-byte bound"), "{error}");
+        assert!(
+            sent.load(std::sync::atomic::Ordering::SeqCst) > CEILING / CHUNK,
+            "the bound was not passed"
+        );
+        assert!(!responder.is_finished(), "the sender finished first");
+        let _ = release.send(());
+        responder.abort();
+    }
+
+    /// A declared length above the bound is refused before the body is read,
+    /// even though the responder sends only a few bytes and then withholds
+    /// the rest: the header alone settles it.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn a_declared_length_above_the_bound_is_refused_before_the_body() {
+        const CEILING: usize = 64 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, withheld) = tokio::sync::oneshot::channel();
+        let responder = tokio::spawn(respond_and_withhold(
+            listener,
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\n\r\n",
+                CEILING + 1
+            ),
+            vec![b"{\"hosts\":[".to_vec()],
+            sent,
+            withheld,
+        ));
+        let ops = HttpOps::new(&format!("http://{bound}"), "t")
+            .unwrap()
+            .with_response_ceiling(CEILING);
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), ops.fleet())
+            .await
+            .expect("the reader waited for a body it should have refused")
+            .unwrap_err();
+
+        assert_eq!(error.kind, OpsErrorKind::Transport, "{error}");
+        assert!(error.message.contains("at least 65537 bytes"), "{error}");
+        let _ = release.send(());
+        responder.abort();
+    }
+
+    /// The production bound is the arithmetic: 6 × 64 MiB of escaped run
+    /// output plus 16 MiB of envelope and per-host metadata, 400 MiB.
+    #[test]
+    fn the_response_ceiling_is_the_largest_run_answer_the_contract_admits() {
+        assert_eq!(
+            RESPONSE_CEILING_BYTES,
+            6 * spacedeck::contract::AGGREGATE_OUTPUT_CEILING_BYTES + (16 << 20)
+        );
+        assert_eq!(RESPONSE_CEILING_BYTES, 400 << 20);
+        let ops = HttpOps::new("http://127.0.0.1:9", "t").unwrap();
+        assert_eq!(ops.response_ceiling, RESPONSE_CEILING_BYTES);
+    }
+
+    /// A run answer at the bound's own formula — every output byte a control
+    /// byte that JSON writes as `\u0001`, spread over three hosts with their
+    /// metadata — is read whole by a client whose bound is that formula for
+    /// the same output and hosts, and refused one byte below its own length.
+    /// The production bound is the same formula at 64 MiB and 16,384 hosts,
+    /// so this is the maximal valid run at a size a test can serve.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn a_maximal_escaped_run_answer_is_read_whole_at_the_formula_bound() {
+        const HOSTS: usize = 3;
+        const OUTPUT_PER_HOST: usize = 16 * 1024;
+        let results: Vec<_> = (0..HOSTS)
+            .map(|index| {
+                spacedeck::contract::HostResult::ok(
+                    format!("host-{index}"),
+                    0,
+                    "\u{1}".repeat(OUTPUT_PER_HOST),
+                    1_250,
+                )
+            })
+            .collect();
+        let body = serde_json::to_vec(&spacedeck::contract::Envelope::new("run", results)).unwrap();
+        let formula = response_ceiling(HOSTS * OUTPUT_PER_HOST, HOSTS);
+        assert!(body.len() > 6 * HOSTS * OUTPUT_PER_HOST, "{}", body.len());
+        assert!(body.len() <= formula, "{} > {formula}", body.len());
+
+        for (ceiling, accepted) in [(formula, true), (body.len(), true), (body.len() - 1, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bound = listener.local_addr().unwrap();
+            let (release, withheld) = tokio::sync::oneshot::channel::<()>();
+            drop(release);
+            let mut framed = format!("{:x}\r\n", body.len()).into_bytes();
+            framed.extend_from_slice(&body);
+            framed.extend_from_slice(b"\r\n0\r\n\r\n");
+            let responder = tokio::spawn(respond_and_withhold(
+                listener,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 transfer-encoding: chunked\r\n\r\n"
+                    .to_owned(),
+                vec![framed],
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                withheld,
+            ));
+            let response = reqwest::Client::new()
+                .get(format!("http://{bound}/api/v1/run"))
+                .send()
+                .await
+                .unwrap();
+            let answer = HttpOps::answer(response, ceiling).await;
+            match (accepted, answer) {
+                (true, Ok((RunAnswer::Rows(rows), _))) => {
+                    assert_eq!(rows.len(), 1, "identical outputs fold into one row");
+                    assert_eq!(rows[0].output.len(), OUTPUT_PER_HOST);
+                }
+                (false, Err(error)) => {
+                    assert!(error.message.contains("bound"), "{error}");
+                }
+                (accepted, other) => panic!("ceiling {ceiling}, accepted {accepted}: {other:?}"),
+            }
+            responder.abort();
+        }
+    }
+
     /// Native HTTPS uses certificate verification, and a caller can add a
     /// test CA to one client without changing the process trust store.
     ///
@@ -2974,6 +3297,101 @@ mod tests {
         assert_eq!(error.host.as_deref(), Some("edge"), "{error:?}");
         assert!(!error.retryable, "{error:?}");
         assert_eq!(error.message, "pane dump failed");
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn http_peek_decode_and_mismatch_failures_keep_requested_host() {
+        use axum::{http::StatusCode, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/sessions/edge/malformed",
+                get(|| async { (StatusCode::OK, "not json") }),
+            )
+            .route(
+                "/api/v1/sessions/edge/shape",
+                get(|| async { axum::Json(serde_json::json!({"schema": "spacedeck/v1"})) }),
+            )
+            .route(
+                "/api/v1/sessions/edge/identity",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "schema": "spacedeck/v1",
+                        "host": "other",
+                        "session": "identity",
+                        "backend": "tmux",
+                        "text": "pane",
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/sessions/edge/backend",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "schema": "spacedeck/v1",
+                        "host": "edge",
+                        "session": "backend",
+                        "backend": "screen",
+                        "text": "pane",
+                    }))
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+        let malformed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ops.peek("edge", "malformed"),
+        )
+        .await
+        .expect("malformed peek fixture timed out")
+        .expect_err("malformed peek response unexpectedly succeeded");
+        let shape =
+            tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek("edge", "shape"))
+                .await
+                .expect("shape peek fixture timed out")
+                .expect_err("misshapen peek response unexpectedly succeeded");
+        let identity = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ops.peek("edge", "identity"),
+        )
+        .await
+        .expect("identity peek fixture timed out")
+        .expect_err("mismatched identity response unexpectedly succeeded");
+        let backend = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ops.peek_for_backend("edge", "backend", spacedeck::session::Backend::Tmux),
+        )
+        .await
+        .expect("backend peek fixture timed out")
+        .expect_err("mismatched backend response unexpectedly succeeded");
+        server.abort();
+        let _ = server.await;
+
+        for error in [&malformed, &shape, &identity, &backend] {
+            assert_eq!(error.kind, OpsErrorKind::Transport, "{error:?}");
+            assert_eq!(error.host.as_deref(), Some("edge"), "{error:?}");
+            assert!(!error.retryable, "{error:?}");
+        }
+        // A body that is not JSON fails in the bounded reader, one that is
+        // JSON of the wrong shape in the decode; both name the host.
+        assert_eq!(malformed.message, "200 OK: the server sent no JSON body");
+        assert!(
+            shape.message.starts_with("invalid session peek response:"),
+            "{shape:?}"
+        );
+        assert_eq!(
+            identity.message,
+            "session peek response named other/identity (\"tmux\"); expected edge/identity"
+        );
+        assert_eq!(
+            backend.message,
+            "session peek response named edge/backend (\"screen\"); expected edge/backend (tmux)"
+        );
     }
 
     #[cfg(feature = "native")]

@@ -1081,7 +1081,7 @@ tag = "s{{seed}}"
     );
     assert_eq!(runs[0].run_id, first_run_id);
     let retained = client
-        .jobs_of_manifest_strict(&inventory, "authority-cap-retry")
+        .jobs_of_manifest_strict(&inventory, "authority-cap-retry", std::time::Duration::ZERO)
         .await
         .expect("coordinated job metadata");
     assert_eq!(retained.len(), 2);

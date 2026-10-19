@@ -802,8 +802,10 @@ fn gate(
     plan_only: bool,
     plan_token: Option<&str>,
 ) -> Result<bool, CliError> {
-    let store = spacedeck::plan::PlanStore::discover()
-        .ok_or_else(|| "no state directory: $HOME and $XDG_STATE_HOME are both unset".to_owned())?;
+    let store = spacedeck::plan::PlanStore::discover().ok_or_else(|| {
+        "no state directory: neither an absolute $XDG_STATE_HOME nor an absolute $HOME is set"
+            .to_owned()
+    })?;
     let identity = Transport::approval_identity(transport, host)?;
     payload["transport_identity"] = identity;
     let names = vec![host.name.clone()];
