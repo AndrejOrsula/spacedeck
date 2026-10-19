@@ -1564,8 +1564,8 @@ mod tests {
         // ran to completion while the fan-out reported a timeout. Here the
         // payload writes a file *after* the timeout has passed, and the
         // assertion is that the file never appears.
-        let marker =
-            std::env::temp_dir().join(format!("spacedeck-timeout-marker-{}", std::process::id()));
+        let marker = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-timeout-marker-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
 
         let t = LocalTransport::new();
@@ -1963,7 +1963,7 @@ mod tests {
         // that was indistinguishable from a payload that exited 125.
         use std::os::unix::fs::PermissionsExt as _;
 
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-exec-refusal-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

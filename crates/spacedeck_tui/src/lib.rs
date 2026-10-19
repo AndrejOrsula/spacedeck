@@ -4043,7 +4043,7 @@ mod sweep_tests {
                 app.status
             );
             clock.release_due(
-                now + (delay - std::time::Duration::from_millis(1)),
+                now + delay.saturating_sub(std::time::Duration::from_millis(1)),
                 &mut queue,
             );
             assert!(queue.is_empty(), "released before its wait: {queue:?}");

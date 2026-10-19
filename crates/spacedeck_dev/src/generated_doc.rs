@@ -309,7 +309,7 @@ mod tests {
     fn fixture_root() -> PathBuf {
         loop {
             let number = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
+            let root = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-dev-generated-doc-{}-{number}",
                 std::process::id()
             ));

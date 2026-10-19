@@ -18,7 +18,7 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::FutureExt as _;
 use spacedeck::HostTransport;
@@ -152,7 +152,8 @@ impl Fixture {
             );
         }
 
-        let root = std::env::temp_dir().join(format!("n-{:x}", std::process::id()));
+        let root =
+            spacedeck_test_support::scratch_root().join(format!("n-{:x}", std::process::id()));
         std::fs::create_dir(&root).expect("create fixture root");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
             .expect("restrict fixture root");
@@ -1018,45 +1019,26 @@ command = ["sleep", "300"]
 }
 
 async fn run_isolated_child() {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let root = std::env::temp_dir().join(format!("sd-ne-{}-{stamp:x}", std::process::id()));
-    let home = root.join("home");
-    let state = root.join("state");
-    let cache = root.join("cache");
-    let runtime = root.join("runtime");
-    let tmp = root.join("tmp");
-    for directory in [&home, &state, &cache, &runtime, &tmp] {
-        std::fs::create_dir_all(directory).expect("create isolated child directory");
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-            .expect("restrict isolated child directory");
-    }
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-        .expect("restrict isolated child root");
-    let mut command =
-        tokio::process::Command::new(std::env::current_exe().expect("native TUI test executable"));
+    let env = spacedeck_test_support::PrivateEnv::new("tui-local-success-child");
+    let mut command = Command::new(std::env::current_exe().expect("native TUI test executable"));
     command
         .args(["--exact", "local_native_success_paths", "--nocapture"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("USER", "spacedeck-fixture")
-        .env("LANG", "C.UTF-8")
-        .env("HOME", &home)
-        .env("TMPDIR", &tmp)
-        .env("XDG_STATE_HOME", &state)
-        .env("XDG_CONFIG_HOME", &cache)
-        .env("XDG_CACHE_HOME", &cache)
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env("SPACEDECK_TUI_NATIVE_LOCAL_CHILD", "1");
-    let mut child = command.spawn().expect("spawn isolated native TUI test");
+        .env("LANG", "C.UTF-8");
+    env.apply(&mut command);
+    command.env("SPACEDECK_TUI_NATIVE_LOCAL_CHILD", "1");
+    let mut child = tokio::process::Command::from(command)
+        .spawn()
+        .expect("spawn isolated native TUI test");
     let status = match tokio::time::timeout(CHILD_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             let _ = child.start_kill();
             panic!(
                 "native local child wait failed: {error}; root retained at {}",
-                root.display()
+                env.root().display()
             );
         }
         Err(error) => {
@@ -1064,16 +1046,16 @@ async fn run_isolated_child() {
             let reap = tokio::time::timeout(OP_TIMEOUT, child.wait()).await;
             panic!(
                 "native local child timed out after {CHILD_TIMEOUT:?}: {error}; kill={kill:?} reap={reap:?}; root retained at {}",
-                root.display()
+                env.root().display()
             );
         }
     };
     assert!(
         status.success(),
         "native local child failed: {status:?}; root retained at {}",
-        root.display()
+        env.root().display()
     );
-    std::fs::remove_dir_all(&root).expect("remove isolated child root");
+    std::fs::remove_dir_all(env.root()).expect("remove isolated child root");
 }
 
 fn operator_sentinels() -> Vec<Sentinel> {

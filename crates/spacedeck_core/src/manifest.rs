@@ -274,6 +274,15 @@ impl PlacementPolicy {
 /// Returns `None` for malformed input or byte-count overflow.
 #[must_use]
 pub fn parse_size_kib(raw: &str) -> Option<u64> {
+    let bytes = parse_size_bytes(raw)?;
+    Some(bytes / 1024 + u64::from(bytes % 1024 != 0))
+}
+
+/// Parses an integer byte count with an optional binary K/M/G/T suffix.
+///
+/// Returns `None` for malformed input or byte-count overflow.
+#[must_use]
+pub fn parse_size_bytes(raw: &str) -> Option<u64> {
     let (digits, multiplier) = match raw.as_bytes().last()? {
         b'K' => (raw.strip_suffix('K')?, 1024u64),
         b'M' => (raw.strip_suffix('M')?, 1024u64.pow(2)),
@@ -285,8 +294,7 @@ pub fn parse_size_kib(raw: &str) -> Option<u64> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let bytes = digits.parse::<u64>().ok()?.checked_mul(multiplier)?;
-    Some(bytes / 1024 + u64::from(bytes % 1024 != 0))
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
 }
 
 fn wall_minutes(raw: &str) -> Option<u16> {
@@ -371,9 +379,14 @@ pub struct ManifestMeta {
     /// Client-local wall-clock placement window in an explicit timezone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Window>,
-    /// Minimum available HOME-filesystem space, in bytes with binary K/M/G/T suffixes.
+    /// Minimum available space on every filesystem the job writes — its `cwd`
+    /// (HOME when unset) and the target state root — in bytes with binary
+    /// K/M/G/T suffixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_disk_avail: Option<String>,
+    /// Per-payload memory limit, in bytes with binary K/M/G/T suffixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max: Option<String>,
     /// Foreign interactive-session admission policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<Unattended>,
@@ -421,7 +434,8 @@ impl fmt::Display for ManifestKind {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobSpec {
-    /// Directory to enter before running.
+    /// Directory to enter before running. A leading `~` or `~/` names the
+    /// target account's home; any other path, `~user` included, is literal.
     #[serde(default)]
     pub cwd: Option<String>,
     /// What to run.
@@ -531,6 +545,11 @@ impl ManifestMeta {
                 message: error.to_string(),
             })?;
         }
+        if self.memory_max.is_some() && self.memory_max_bytes().is_none() {
+            return Err(ManifestError::Parse {
+                message: "memory_max needs integer bytes with optional K/M/G/T suffix".to_owned(),
+            });
+        }
         if self.min_disk_avail.is_some() && self.min_disk_kib().is_none() {
             return Err(ManifestError::Parse {
                 message: "min_disk_avail needs integer bytes with optional K/M/G/T suffix"
@@ -539,6 +558,12 @@ impl ManifestMeta {
         }
 
         Ok(())
+    }
+
+    /// Parsed payload memory limit in bytes; validate before scheduling.
+    #[must_use]
+    pub fn memory_max_bytes(&self) -> Option<u64> {
+        self.memory_max.as_deref().and_then(parse_size_bytes)
     }
 
     /// Parsed minimum free disk space; validate the manifest before scheduling.
@@ -851,6 +876,34 @@ pub fn preview_matrix(
 }
 
 impl Manifest {
+    /// The target paths a placement round measures for `min_disk_avail` and
+    /// `prefer = "most-disk"`: the job working directory, or HOME
+    /// (`~`) when `[job] cwd` is omitted. A templated `cwd` varies per job,
+    /// so the directory above its first template is measured instead
+    /// (`~/projects/{repo}` measures `~/src`). `{{` and `}}` are literal
+    /// braces, as when the `cwd` is rendered. The placement read adds each
+    /// host's state root. Empty when neither key is set, so other manifests
+    /// pay nothing.
+    #[must_use]
+    pub fn placement_disk_paths(&self) -> Vec<String> {
+        if self.manifest.min_disk_avail.is_none() && self.manifest.prefer != Some(Prefer::MostDisk)
+        {
+            return Vec::new();
+        }
+        let path = match self.job.cwd.as_deref() {
+            None => "~".to_owned(),
+            Some(cwd) => match literal_prefix(cwd) {
+                (literal, false) => literal,
+                (literal, true) => match literal.rfind('/') {
+                    Some(0) => "/".to_owned(),
+                    Some(slash) => literal[..slash].to_owned(),
+                    None => ".".to_owned(),
+                },
+            },
+        };
+        vec![path]
+    }
+
     /// Parses a manifest from TOML.
     ///
     /// # Errors
@@ -1417,6 +1470,25 @@ fn joined(vocabulary: &BTreeSet<String>) -> String {
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The text of `template` before its first `{variable}`, with `{{` and `}}`
+/// read as the literal braces [`substitute`] renders them as, and whether a
+/// variable followed.
+fn literal_prefix(template: &str) -> (String, bool) {
+    let mut literal = String::with_capacity(template.len());
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('{', Some('{')) | ('}', Some('}')) => {
+                chars.next();
+                literal.push(c);
+            }
+            ('{', _) => return (literal, true),
+            _ => literal.push(c),
+        }
+    }
+    (literal, false)
 }
 
 /// Replaces every `{variable}` in `text` with its value.
@@ -2259,6 +2331,62 @@ mod placement_policy_tests {
         ] {
             assert_eq!(parse_size_kib(raw), None, "{raw}");
         }
+    }
+
+    #[test]
+    fn memory_max_uses_exact_binary_bytes_and_rejects_invalid_values() {
+        assert_eq!(parse_size_bytes("1"), Some(1));
+        assert_eq!(parse_size_bytes("2K"), Some(2 * 1024));
+        assert_eq!(parse_size_bytes("3M"), Some(3 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("4G"), Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("5T"), Some(5 * 1024u64.pow(4)));
+        assert_eq!(parse_size_bytes("18446744073709551616"), None);
+        assert_eq!(parse_size_bytes("18446744073709551615K"), None);
+        assert_eq!(parse_size_bytes("1.5G"), None);
+
+        let manifest = document("memory_max = '3G'", false);
+        manifest.validate().unwrap();
+        assert_eq!(
+            manifest.manifest.memory_max_bytes(),
+            Some(3 * 1024 * 1024 * 1024)
+        );
+        assert!(document("memory_max = 'bad'", false).validate().is_err());
+        assert!(Manifest::from_toml(
+            "[manifest]\nname = 'policy'\non = '@all'\nmemory_mxa = '1G'\n[job]\ncommand = ['true']"
+        )
+        .is_err());
+        document("memory_max = '1G'", true).validate().unwrap();
+    }
+
+    #[test]
+    fn placement_disk_paths_follow_the_job_cwd_only_when_disk_matters() {
+        let paths = |keys: &str, cwd: Option<&str>| {
+            let cwd = cwd.map_or_else(String::new, |cwd| format!("cwd = '{cwd}'\n"));
+            Manifest::from_toml(&format!(
+                "[manifest]\nname = 'disk'\non = '@all'\n{keys}\n[matrix]\nrepo = ['a']\n[job]\n{cwd}command = ['true']\n"
+            ))
+            .unwrap()
+            .placement_disk_paths()
+        };
+        assert!(paths("", Some("/scratch")).is_empty());
+        assert!(paths("prefer = 'least-loaded'", None).is_empty());
+        assert_eq!(paths("min_disk_avail = '1G'", None), ["~"]);
+        assert_eq!(
+            paths("prefer = 'most-disk'", Some("/scratch/run")),
+            ["/scratch/run"]
+        );
+        let floor = "min_disk_avail = '1G'";
+        assert_eq!(paths(floor, Some("~/projects/{repo}")), ["~/projects"]);
+        assert_eq!(paths(floor, Some("~/{repo}")), ["~"]);
+        assert_eq!(paths(floor, Some("/{repo}/x")), ["/"]);
+        assert_eq!(paths(floor, Some("{repo}")), ["."]);
+        assert_eq!(paths(floor, Some("runs/{repo}")), ["runs"]);
+        // Escaped braces are literal, as rendering makes them.
+        assert_eq!(
+            paths(floor, Some("/scratch/{{literal}}/run")),
+            ["/scratch/{literal}/run"]
+        );
+        assert_eq!(paths(floor, Some("/s/{{x}}/{repo}/y")), ["/s/{x}"]);
     }
 
     #[test]

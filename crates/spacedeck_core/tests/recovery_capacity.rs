@@ -189,8 +189,8 @@ fn explicit_host(name: &str, root: &str, gpus: u32) -> Host {
 async fn cached_telemetry_still_refreshes_gpu_recovery() {
     let transport = Arc::new(RecoveryTransport::default());
     let sampler = Sampler::new(std::time::Duration::from_secs(60));
-    let root =
-        std::env::temp_dir().join(format!("spacedeck-recovery-sample-{}", std::process::id()));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-recovery-sample-{}", std::process::id()));
     let root = root.to_string_lossy().into_owned();
     let host = host("recovery", &root, 1);
 
@@ -226,7 +226,7 @@ async fn cached_telemetry_still_refreshes_gpu_recovery() {
 async fn occupancy_refreshes_recovery_on_each_read() {
     let transport = Arc::new(RecoveryTransport::default());
     let client = JobClient::new(transport.as_ref());
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-recovery-occupancy-{}",
         std::process::id()
     ));
@@ -255,8 +255,8 @@ async fn occupancy_refreshes_recovery_on_each_read() {
 async fn gpu_less_sampling_does_not_contact_recovery_probe() {
     let transport = Arc::new(RecoveryTransport::default());
     let sampler = Sampler::new(std::time::Duration::from_secs(60));
-    let root =
-        std::env::temp_dir().join(format!("spacedeck-recovery-gpuless-{}", std::process::id()));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-recovery-gpuless-{}", std::process::id()));
     let root = root.to_string_lossy().into_owned();
     let host = host("cpu", &root, 0);
 
@@ -279,7 +279,7 @@ async fn measured_gpu_on_undeclared_host_keeps_explicit_capacity_with_warning() 
     let transport = Arc::new(RecoveryTransport::default());
     transport.unhealthy.store(true, Ordering::SeqCst);
     let client = JobClient::new(transport.as_ref());
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-recovery-measured-{}",
         std::process::id()
     ));
@@ -307,8 +307,8 @@ async fn failed_recovery_keeps_occupancy_reachable_with_unknown_normal_capacity(
     let transport = Arc::new(RecoveryTransport::default());
     transport.recovery_failure.store(true, Ordering::SeqCst);
     let client = JobClient::new(transport.as_ref());
-    let root =
-        std::env::temp_dir().join(format!("spacedeck-recovery-unknown-{}", std::process::id()));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-recovery-unknown-{}", std::process::id()));
     let root = root.to_string_lossy().into_owned();
     let host = host("recovery", &root, 1);
 
@@ -331,8 +331,8 @@ async fn fleet_samples_does_not_repeat_the_fresh_recovery_probe() {
     let transport = Arc::new(RecoveryTransport::default());
     let client = JobClient::new(transport.as_ref());
     let sampler = Sampler::new(std::time::Duration::from_secs(60));
-    let root =
-        std::env::temp_dir().join(format!("spacedeck-recovery-fleet-{}", std::process::id()));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-recovery-fleet-{}", std::process::id()));
     let root = root.to_string_lossy().into_owned();
     let host = host("recovery", &root, 1);
 
@@ -366,7 +366,7 @@ async fn positive_slot_admission_uses_fresh_effective_capacity() {
     let transport = Arc::new(RecoveryTransport::default());
     transport.unhealthy.store(true, Ordering::SeqCst);
     let client = JobClient::new(transport.as_ref());
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-recovery-admission-{}",
         std::process::id()
     ));
@@ -396,7 +396,7 @@ async fn zero_slot_admission_bypasses_gpu_recovery_and_keeps_tenant_claim() {
     let transport = Arc::new(RecoveryTransport::default());
     transport.unhealthy.store(true, Ordering::SeqCst);
     let client = JobClient::new(transport.as_ref());
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-recovery-zero-slot-{}",
         std::process::id()
     ));

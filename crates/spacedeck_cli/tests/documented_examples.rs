@@ -318,7 +318,7 @@ mod runtime_examples {
 
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
+            let root = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-z3b-examples-{}-{}",
                 std::process::id(),
                 unique_suffix()

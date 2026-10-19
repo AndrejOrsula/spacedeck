@@ -1320,7 +1320,7 @@ mod tests {
             user: "fixture".to_owned(),
             path: std::env::var("PATH").unwrap(),
             lang: "C.UTF-8".to_owned(),
-            tmpdir: std::env::temp_dir(),
+            tmpdir: spacedeck_test_support::scratch_root(),
             term: None,
         })
     }

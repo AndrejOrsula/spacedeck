@@ -6069,7 +6069,7 @@ mod native {
         fn scratch_config(label: &str) -> std::path::PathBuf {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
+            let dir = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-tui-append-host-{}-{label}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -6197,7 +6197,7 @@ command = ["true"]
 
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-            let state = std::env::temp_dir().join(format!(
+            let state = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-tui-native-plan-{}-{label}-{suffix}",
                 std::process::id()
             ));
@@ -6738,7 +6738,7 @@ command = ["true"]
 
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-            let state = std::env::temp_dir().join(format!(
+            let state = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-tui-native-plan-local-auth-{}-{label}-{suffix}",
                 std::process::id()
             ));
@@ -6793,7 +6793,7 @@ command = ["true"]
         #[tokio::test]
         async fn native_ledger_reads_the_boundary_selected_store() {
             let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
-            let dir = std::env::temp_dir().join(format!(
+            let dir = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-tui-native-ledger-{}",
                 std::process::id()
             ));
@@ -7175,7 +7175,7 @@ command = ["true"]
 
         #[tokio::test]
         async fn a_native_submit_with_a_relative_authority_root_is_refused_before_transport() {
-            let dir = std::env::temp_dir().join(format!(
+            let dir = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-tui-relative-authority-{}",
                 std::process::id()
             ));
@@ -7521,7 +7521,7 @@ tags = ["no-exec"]
                 plan_token: None,
                 snapshot: None,
             };
-            let dir = std::env::temp_dir().join(format!(
+            let dir = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-native-watch-{}-{}",
                 std::process::id(),
                 operation_id

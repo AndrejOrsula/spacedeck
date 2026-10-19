@@ -30,6 +30,7 @@ enum Fault {
     Foreign,
     BusyForeign,
     Sample,
+    Disk,
     Unhealthy,
 }
 
@@ -55,21 +56,48 @@ fn frame(marker: &str, name: &str, text: &str, exit: i32) -> String {
     )
 }
 
-fn telemetry(host: &Host) -> String {
-    // Deterministic synthetic disk, session and generic GPU samples.
-    let index: usize = host
-        .name
+fn queue_index(host: &Host) -> usize {
+    host.name
         .strip_prefix("queue")
         .unwrap()
         .parse::<usize>()
         .unwrap()
-        - 1;
-    let disk_kib = match index {
-        4 => 198 * 1024_u64.pow(2),
-        6 => 564 * 1024_u64.pow(2),
-        7 => 645 * 1024_u64.pow(2),
-        _ => [25, 33, 32, 33, 0, 30, 0, 0, 32, 33][index] * 1024_u64.pow(3) / 10,
-    };
+        - 1
+}
+
+/// Synthetic free-space samples retain the policy boundary cases.
+fn disk_kib(host: &Host) -> u64 {
+    let index = queue_index(host);
+    [250, 330, 320, 330, 176, 300, 390, 410, 320, 420][index] * 1024_u64.pow(2)
+}
+
+/// The disk section's answer for each `sd_disk_path` call in the script.
+/// `/scratch` is a synthetic, nearly full filesystem on one sample host.
+fn disk(host: &Host, script: &str) -> String {
+    let mut out = String::new();
+    for path in script
+        .lines()
+        .filter_map(|line| line.strip_prefix("sd_disk_path '")?.strip_suffix('\''))
+    {
+        let available = if path == "/scratch" && host.name == "queue10" {
+            64 * 1024_u64.pow(2)
+        } else {
+            disk_kib(host)
+        };
+        writeln!(
+            out,
+            "disk_path={},536870912,{available}",
+            base64::engine::general_purpose::STANDARD.encode(path)
+        )
+        .unwrap();
+    }
+    out
+}
+
+fn telemetry(host: &Host) -> String {
+    // Deterministic synthetic disk, session and generic GPU samples.
+    let index = queue_index(host);
+    let disk_kib = disk_kib(host);
     let session = match index {
         0 | 7 => "session=sample-user,pts/1,old\n".to_owned(),
         4 => "session=sample-user,pts/1,old\nsession=sample-guest,pts/2,old\n".to_owned(),
@@ -84,6 +112,76 @@ fn telemetry(host: &Host) -> String {
         "uptime={uptime}\nload={load} 0 0\nmem_total=8388608\nmem_avail=6291456\ndisk_total=536870912\ndisk_avail={disk_kib}\nprobe_user=runner\n{session}gpu=0, NVIDIA Example GPU, [N/A], [N/A], 0, {temp}, GPU-{}\ngpu_procs=0\n",
         host.name
     )
+}
+
+/// The framed placement answer: occupancy, foreign, disk, sample and the
+/// recovery sections, shaped by the host's recorded fault.
+fn placement_answer(
+    host: &Host,
+    script: &str,
+    rest: &str,
+    fault: Option<Fault>,
+) -> Result<ExecOutcome, TransportError> {
+    if fault == Some(Fault::Exec) {
+        return Err(TransportError::ExecFailed {
+            host: host.name.clone(),
+            message: "synthetic host offline".to_owned(),
+        });
+    }
+    let token: String = rest
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    let marker = format!("SD_PLACEMENT_{token}");
+    let mut text = String::new();
+    if fault != Some(Fault::MissingOccupancy) {
+        text += &frame(
+            &marker,
+            "occupancy",
+            if fault == Some(Fault::BusyForeign) {
+                "slot=0\n"
+            } else {
+                ""
+            },
+            i32::from(fault == Some(Fault::Occupancy)),
+        );
+    }
+    if host.strict_gpu {
+        text += &frame(
+            &marker,
+            "foreign",
+            "",
+            i32::from(matches!(fault, Some(Fault::Foreign | Fault::BusyForeign))),
+        );
+    }
+    if script.contains("sd_disk()") {
+        text += &frame(
+            &marker,
+            "disk",
+            &disk(host, script),
+            i32::from(fault == Some(Fault::Disk)),
+        );
+    }
+    if script.contains("sd_sample()") && fault != Some(Fault::Sample) {
+        text += &frame(&marker, "sample", &telemetry(host), 0);
+    }
+    writeln!(text, "{marker} sample_done").unwrap();
+    for (name, value) in [("readiness", "ready\n"), ("help", HELP), ("fields", FIELDS)] {
+        text += &frame(&marker, name, value, 0);
+    }
+    let action = if fault == Some(Fault::Unhealthy) {
+        "Reset"
+    } else {
+        "None"
+    };
+    text += &frame(
+        &marker,
+        "query",
+        &format!("0, GPU-{}, {action}, No, No, No\n", host.name),
+        0,
+    );
+    writeln!(text, "{marker} done").unwrap();
+    Ok(outcome(text))
 }
 
 impl Transport for Fleet {
@@ -119,59 +217,7 @@ impl Transport for Fleet {
                 .filter(|(name, _)| name == &host.name)
                 .map(|(_, fault)| fault);
             if let Some(rest) = script.split("SD_PLACEMENT_").nth(1) {
-                if fault == Some(Fault::Exec) {
-                    return Err(TransportError::ExecFailed {
-                        host: host.name.clone(),
-                        message: "synthetic host offline".to_owned(),
-                    });
-                }
-                let token: String = rest
-                    .chars()
-                    .take_while(char::is_ascii_alphanumeric)
-                    .collect();
-                let marker = format!("SD_PLACEMENT_{token}");
-                let mut text = String::new();
-                if fault != Some(Fault::MissingOccupancy) {
-                    text += &frame(
-                        &marker,
-                        "occupancy",
-                        if fault == Some(Fault::BusyForeign) {
-                            "slot=0\n"
-                        } else {
-                            ""
-                        },
-                        i32::from(fault == Some(Fault::Occupancy)),
-                    );
-                }
-                if host.strict_gpu {
-                    text += &frame(
-                        &marker,
-                        "foreign",
-                        "",
-                        i32::from(matches!(fault, Some(Fault::Foreign | Fault::BusyForeign))),
-                    );
-                }
-                if script.contains("sd_sample()") && fault != Some(Fault::Sample) {
-                    text += &frame(&marker, "sample", &telemetry(host), 0);
-                }
-                writeln!(text, "{marker} sample_done").unwrap();
-                for (name, value) in [("readiness", "ready\n"), ("help", HELP), ("fields", FIELDS)]
-                {
-                    text += &frame(&marker, name, value, 0);
-                }
-                let action = if fault == Some(Fault::Unhealthy) {
-                    "Reset"
-                } else {
-                    "None"
-                };
-                text += &frame(
-                    &marker,
-                    "query",
-                    &format!("0, GPU-{}, {action}, No, No, No\n", host.name),
-                    0,
-                );
-                writeln!(text, "{marker} done").unwrap();
-                return Ok(outcome(text));
+                return placement_answer(host, &script, rest, fault);
             }
             if script.contains("echo \"uname=$(uname") {
                 return Ok(outcome(format!(
@@ -253,7 +299,13 @@ async fn synthetic_hosts_use_one_exec_per_round_and_keep_policy_placement() {
     fleet.calls.lock().unwrap().clear();
 
     for round in 1..=2 {
-        let room = read_placement(&client, &hosts, Some(&sampler)).await;
+        let room = read_placement(
+            &client,
+            &hosts,
+            Some(&sampler),
+            &manifest(8).placement_disk_paths(),
+        )
+        .await;
         assert_eq!(room.len(), 10);
         for host in &hosts {
             assert_eq!(fleet.calls.lock().unwrap()[&host.name], round);
@@ -274,7 +326,7 @@ async fn synthetic_hosts_use_one_exec_per_round_and_keep_policy_placement() {
         assert_eq!(excluded, ["queue1", "queue5", "queue8"]);
     }
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Exec));
-    let room = read_placement(&client, &hosts, Some(&sampler)).await;
+    let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
     assert_eq!(room.len(), 9);
     assert!(room.iter().all(|c| c.host.name != "queue2"));
     let jobs = manifest(8).expand(100).unwrap();
@@ -295,7 +347,7 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
         assert!(room.iter().all(|c| c.host.name != "queue2"));
     }
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Sample));
-    let room = read_placement(&client, &hosts, Some(&sampler)).await;
+    let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
     assert_eq!(room.len(), 10);
     let (_, excluded) = admit(&room, &manifest(8).manifest.policy(), |_| None);
     assert!(
@@ -303,8 +355,28 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
             .iter()
             .any(|e| e.host == "queue2" && e.reason == "no telemetry sample")
     );
+
+    // A disk section that does not complete leaves that host's job path
+    // unmeasured, and a disk floor refuses it rather than falling back to
+    // the HOME figure.
+    *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Disk));
+    let room = read_placement(
+        &client,
+        &hosts,
+        Some(&sampler),
+        &manifest(8).placement_disk_paths(),
+    )
+    .await;
+    assert_eq!(room.len(), 10);
+    let (_, excluded) = admit(&room, &manifest(8).manifest.policy(), |_| None);
+    let hosts_out: Vec<_> = excluded.iter().map(|e| e.host.as_str()).collect();
+    assert_eq!(hosts_out, ["queue2", "queue5"]);
+    assert_eq!(
+        excluded[0].reason,
+        "free disk unknown: placement disk section did not complete"
+    );
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Unhealthy));
-    let room = read_placement(&client, &hosts, Some(&sampler)).await;
+    let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
     let candidate = room.iter().find(|c| c.host.name == "queue2").unwrap();
     assert_eq!(candidate.free, 0);
     let policy = candidate
@@ -333,7 +405,7 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
     measured.slots_explicit = true;
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Unhealthy));
     let hosts = [measured];
-    let room = read_placement(&client, &hosts, Some(&sampler)).await;
+    let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
     assert_eq!(room[0].free, 2);
     let policy = room[0]
         .sample
@@ -352,15 +424,15 @@ async fn folded_samples_share_the_ordinary_cache_and_record_only_fresh_probes() 
     let client = JobClient::new(&fleet);
     let hosts = hosts();
     warm(&client, &hosts, &fleet).await;
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-placement-ring-{}",
         ulid::Ulid::generate()
     ));
     let ring = spacedeck_core::ring::Ring::at(&root, 10);
     let sampler = Sampler::new(Duration::from_secs(60)).with_ring(Some(ring.clone()));
     let (first, second) = tokio::join!(
-        read_placement(&client, &hosts, Some(&sampler)),
-        read_placement(&client, &hosts, Some(&sampler))
+        read_placement(&client, &hosts, Some(&sampler), &[]),
+        read_placement(&client, &hosts, Some(&sampler), &[])
     );
     assert_eq!((first.len(), second.len()), (10, 10));
     assert_eq!(
@@ -387,7 +459,7 @@ async fn folded_samples_share_the_ordinary_cache_and_record_only_fresh_probes() 
         );
     }
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Unhealthy));
-    let cached = read_placement(&client, &hosts, Some(&sampler)).await;
+    let cached = read_placement(&client, &hosts, Some(&sampler), &[]).await;
     let changed = cached.iter().find(|c| c.host.name == "queue2").unwrap();
     assert_eq!(changed.free, 0);
     assert_eq!(
@@ -410,7 +482,7 @@ async fn folded_samples_share_the_ordinary_cache_and_record_only_fresh_probes() 
         );
     }
     sampler.invalidate();
-    read_placement(&client, &hosts, Some(&sampler)).await;
+    read_placement(&client, &hosts, Some(&sampler), &[]).await;
     for host in &hosts {
         assert_eq!(ring.read(&host.name).len(), 2);
     }
@@ -492,7 +564,10 @@ async fn ordinary_readers_can_use_folded_telemetry_before_its_recovery_finishes(
         assert_eq!(transport.fleet.calls.lock().unwrap()["queue1"], 4);
         transport.recovery.add_permits(1);
     };
-    let (room, ()) = tokio::join!(read_placement(&client, &hosts, Some(&sampler)), observer);
+    let (room, ()) = tokio::join!(
+        read_placement(&client, &hosts, Some(&sampler), &[]),
+        observer
+    );
     assert_eq!(room.len(), 1);
     assert!(room[0].sample.as_ref().unwrap().reachable);
 }

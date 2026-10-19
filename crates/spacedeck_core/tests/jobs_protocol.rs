@@ -509,7 +509,7 @@ async fn manifest_bytes_use_complete_stdin_frame_and_never_command_text() {
             truncated: false,
         },
     };
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-manifest-{}",
         std::process::id()
     ));
@@ -576,7 +576,7 @@ async fn manifest_secrets_never_reach_the_decoded_wire_script_or_command() {
             truncated: false,
         },
     };
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-manifest-secret-{}",
         std::process::id()
     ));
@@ -623,7 +623,7 @@ async fn manifest_secrets_never_reach_the_decoded_wire_script_or_command() {
 
 #[tokio::test]
 async fn authority_claim_is_atomic_framed_and_fingerprint_bound() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-token-{}",
         std::process::id()
     ));
@@ -691,7 +691,7 @@ async fn authority_claim_is_atomic_framed_and_fingerprint_bound() {
 
 #[tokio::test]
 async fn authority_lookup_is_read_only_and_rejects_legacy_sync_marker() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-token-lookup-{}",
         std::process::id()
     ));
@@ -745,7 +745,7 @@ async fn authority_lookup_is_read_only_and_rejects_legacy_sync_marker() {
 
 #[tokio::test]
 async fn authority_claim_refuses_an_old_probe_without_python3_before_mutation() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-token-capability-{}",
         std::process::id()
     ));
@@ -834,7 +834,7 @@ async fn authority_matrix_retry_counts_a_held_member_before_placing_pending_work
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-authority-cap-{}-{nonce}",
         std::process::id()
     ));
@@ -1171,7 +1171,7 @@ fn poll_rejects_run_identity_symlink_without_corrupting_other_run_row() {
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-poll-identity-{}-{nonce}",
         std::process::id()
     ));
@@ -1258,7 +1258,7 @@ fn authority_refusal_fixture(
 ) {
     use spacedeck_core::schedule::{PreparedSubmission, prepare_submission};
 
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-run-authority-refusal-{}-{mismatch}-{}",
         std::process::id(),
         SystemTime::now()
@@ -1374,7 +1374,7 @@ async fn assert_authority_refusal_before_side_effects(mismatch: bool) {
 
 #[tokio::test]
 async fn gang_rank_ids_are_stable_and_hostfile_precedes_rank_launches() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-gang-{}",
         std::process::id()
     ));
@@ -1470,7 +1470,7 @@ slots_per_job = 0
 
 #[tokio::test]
 async fn gang_retry_does_not_cancel_a_reconciled_rank() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-gang-retry-{}",
         std::process::id()
     ));
@@ -1593,7 +1593,7 @@ fn assert_reconciled_gang_failure(error: &JobClientError, job_id: &spacedeck_cor
 
 #[tokio::test]
 async fn invalid_gang_admission_fails_before_target_probe_or_publication() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-gang-invalid-{}",
         std::process::id()
     ));
@@ -1643,7 +1643,8 @@ slots_per_job = 0
 
 #[tokio::test]
 async fn gang_launch_reports_uncertain_survivor_cleanup() {
-    let root = std::env::temp_dir().join(format!("spacedeck-gang-unwind-{}", std::process::id()));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-gang-unwind-{}", std::process::id()));
     let mut target = host("authority", &root);
     target.peer_addr = Some("127.0.0.1".to_owned());
     let manifest = spacedeck_core::manifest::Manifest::from_toml(
@@ -1737,7 +1738,8 @@ slots_per_job = 0
 
 #[tokio::test]
 async fn sparse_global_gang_ranks_fail_before_any_target_work() {
-    let root = std::env::temp_dir().join(format!("spacedeck-gang-sparse-{}", std::process::id()));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-gang-sparse-{}", std::process::id()));
     let mut target = host("authority", &root);
     target.peer_addr = Some("127.0.0.1".to_owned());
     let manifest = spacedeck_core::manifest::Manifest::from_toml(
@@ -1846,7 +1848,7 @@ async fn submit_one_slot_with_failing_launch(
         calls: Arc::clone(&calls),
         error,
     };
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-post-spawn-{}",
         std::process::id()
     ));
@@ -1933,7 +1935,7 @@ async fn launch_readiness_loss_preserves_a_zero_slot_submission() {
             truncated: false,
         },
     };
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-launch-{}",
         std::process::id()
     ));
@@ -1956,7 +1958,7 @@ async fn launch_readiness_loss_preserves_a_zero_slot_submission() {
 
 #[tokio::test]
 async fn target_tenant_reservation_enforces_the_cap_before_launch() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-tenant-{}",
         std::process::id()
     ));
@@ -1991,7 +1993,7 @@ async fn target_tenant_reservation_enforces_the_cap_before_launch() {
 
 #[tokio::test]
 async fn concurrent_clients_racing_a_zero_slot_tenant_cap_admit_exactly_one() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-tenant-race-{}",
         std::process::id()
     ));

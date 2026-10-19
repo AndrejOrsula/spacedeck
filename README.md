@@ -7,7 +7,7 @@ targets; operations probe the system tools they require.
 
 ## Install
 
-Public release is pending; build from source with Rust 1.90 (edition 2024):
+Public release is pending; build from source with Rust 1.92 (edition 2024):
 
 ```console
 $ git clone git@github.com:AndrejOrsula/spacedeck.git

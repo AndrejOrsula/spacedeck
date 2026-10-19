@@ -9,7 +9,7 @@ use crate::requests::{
     JobCancelArgs, JobStatusArgs, LedgerArgs, LedgerBy, ListSessionsArgs, NoArgs, PeekBackend,
     PeekSessionArgs, PlansRevokeArgs, ReplayArgs, ResumeArgs, SubmitArgs, SyncArgs, WakeArgs,
 };
-use crate::state::{FaceError, Spacedeck};
+use crate::state::{FaceError, Spacedeck, coordinated_job_client_error};
 use serde_json::{Value, json};
 use spacedeck::audit::AuditEntry;
 use spacedeck::contract::Summary;
@@ -2974,45 +2974,6 @@ fn coordinated_resume_error(error: schedule::CoordinatedResumeError) -> FaceErro
     }
 }
 
-/// Preserve the typed classification and diagnostic while exposing the
-/// failure-origin host and retryability when the job client knows them.
-pub(crate) fn coordinated_job_client_error(error: spacedeck::jobs::JobClientError) -> FaceError {
-    let host = error.host().map(str::to_owned);
-    let (source_code, retryable) = match &error {
-        spacedeck::jobs::JobClientError::Transport(transport) => {
-            (None, Some(transport.is_retryable()))
-        }
-        // Neither is worth a retry: acknowledged progress must be reconciled
-        // first, and a target that answered with a failed command will answer
-        // the same again (the CLI says so too).
-        spacedeck::jobs::JobClientError::AcknowledgedRunProgress { .. }
-        | spacedeck::jobs::JobClientError::RemoteFailed { .. } => (None, Some(false)),
-        spacedeck::jobs::JobClientError::PartialGangLaunch { source, .. } => (
-            Some(FaceError::from(source.as_ref().clone()).code),
-            Some(false),
-        ),
-        _ => (None, None),
-    };
-    let mut face_error = FaceError::from(error);
-    if let Some(source_code) = source_code {
-        face_error.code = source_code;
-    }
-    if face_error.code == spacedeck::contract::ErrorCode::Unreachable {
-        face_error.kind = crate::state::FaceErrorKind::Internal;
-    }
-    if host.is_some() || retryable.is_some() {
-        let mut data = json!({"code": face_error.code});
-        if let Some(host) = host {
-            data["host"] = json!(host);
-        }
-        if let Some(retryable) = retryable {
-            data["retryable"] = json!(retryable);
-        }
-        face_error.data = Some(data);
-    }
-    face_error
-}
-
 fn submit_error(error: schedule::SubmitError) -> FaceError {
     match error {
         schedule::SubmitError::RunCoordinationRequired => FaceError::refused_with_data(
@@ -3789,7 +3750,7 @@ mod filtered_job_status_deadline_tests {
     const SLACK: Duration = Duration::from_secs(5);
 
     fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
-        let base = std::env::temp_dir().join(format!(
+        let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-job-status-deadline-{}-{name}",
             std::process::id()
         ));

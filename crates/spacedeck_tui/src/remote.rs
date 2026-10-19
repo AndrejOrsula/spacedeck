@@ -2830,7 +2830,8 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let directory = std::env::temp_dir().join(format!("spacedeck-tui-tls-{suffix}"));
+        let directory =
+            spacedeck_test_support::scratch_root().join(format!("spacedeck-tui-tls-{suffix}"));
         std::fs::create_dir(&directory).unwrap();
         let _directory = DirectoryGuard(directory.clone());
         let root_certificate = directory.join("root.pem");

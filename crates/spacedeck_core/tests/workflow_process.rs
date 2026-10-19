@@ -24,7 +24,7 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let path = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-workflow-rust-{}-{nonce}-{sequence}",
             std::process::id()
         ));

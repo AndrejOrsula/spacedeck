@@ -33,7 +33,7 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-recovery-probe-{}-{stamp}-{}",
             std::process::id(),
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
@@ -407,7 +407,7 @@ async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
         let client = JobClient::new(&transport);
         let sampler = Sampler::new(Duration::ZERO);
         let hosts = [target];
-        let room = read_placement(&client, &hosts, Some(&sampler)).await;
+        let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
         assert_eq!(room.len(), 1, "mode={mode}");
         let policy = room[0]
             .sample
@@ -438,7 +438,7 @@ async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserv
         let client = JobClient::new(&transport);
         let hosts = [host("bounded", 1, false)];
         let sampler = Sampler::new(Duration::ZERO);
-        let room = read_placement(&client, &hosts, Some(&sampler)).await;
+        let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
         assert_eq!(room.len(), 1);
         let recovery = &room[0]
             .sample
@@ -484,7 +484,7 @@ async fn folded_reads_probe_recovery_only_for_configured_or_measured_cards() {
         let client = JobClient::new(&transport);
         let hosts = [host("cpu", 0, true)];
         let sampler = Sampler::new(Duration::ZERO);
-        let room = read_placement(&client, &hosts, Some(&sampler)).await;
+        let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
         assert_eq!(room.len(), 1);
         let sample = room[0].sample.as_ref().unwrap();
         let policy = sample.capacity_policy.as_ref().unwrap();

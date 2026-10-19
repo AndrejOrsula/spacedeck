@@ -10,7 +10,7 @@ use crate::inventory::Host;
 use crate::jobs::{HostContext, Occupancy};
 use crate::launch;
 use crate::recovery::{CapacityPolicy, GpuRecovery};
-use crate::telemetry::{HostSample, Sampler};
+use crate::telemetry::{DiskPathSample, HostSample, Sampler};
 use crate::transport::{ExecOutcome, Transport};
 
 pub(crate) type Sections = BTreeMap<String, ExecOutcome>;
@@ -26,6 +26,7 @@ fn script(
     marker: &str,
     sample_deadline: Option<Duration>,
     recover: bool,
+    disk_paths: &[String],
 ) -> String {
     let mut script = prelude(marker);
     section(
@@ -34,6 +35,14 @@ fn script(
         &launch::occupancy_script(&context.state_root),
         crate::transport::OUTPUT_CEILING_BYTES,
     );
+    if !disk_paths.is_empty() {
+        section(
+            &mut script,
+            "disk",
+            &disk_script(disk_paths),
+            crate::transport::OUTPUT_CEILING_BYTES,
+        );
+    }
     if host.strict_gpu {
         section(
             &mut script,
@@ -64,11 +73,16 @@ fn script(
     script
 }
 
+/// `disk_paths` are the manifest's job paths; when any is given, the
+/// host's state root is measured too. Their figures go on the returned sample
+/// only, never into the sampler's shared cache, because they belong to this
+/// manifest.
 pub(crate) async fn read(
     transport: &dyn Transport,
     host: &Host,
     context: &HostContext,
     sampler: Option<&Sampler>,
+    disk_paths: &[String],
 ) -> Read {
     let (mut turn, cached) = if let Some(sampler) = sampler {
         sampler.prepare_placement(host).await
@@ -85,9 +99,15 @@ pub(crate) async fn read(
             .as_ref()
             .is_some_and(|sample| !sample.gpus.is_empty());
     let sample_deadline = sampler.filter(|_| fresh).map(Sampler::deadline);
-    let command = context
-        .wire
-        .render(&script(host, context, &marker, sample_deadline, recover));
+    let disk_paths = measured_disk_paths(disk_paths, context);
+    let command = context.wire.render(&script(
+        host,
+        context,
+        &marker,
+        sample_deadline,
+        recover,
+        &disk_paths,
+    ));
     let mut sample = cached;
     let sections = {
         let mut ordinary = |sections: &Sections| {
@@ -146,11 +166,127 @@ pub(crate) async fn read(
         if fresh && let Some(sampler) = sampler {
             sampler.record_fresh(sample).await;
         }
+        if !disk_paths.is_empty() {
+            (sample.disk_paths, sample.disk_path_errors) =
+                disk_figures(sections.as_ref(), &disk_paths);
+        }
     }
     Read {
         free: sections.as_ref().and_then(|s| free(host, s, policy)),
         sample,
     }
+}
+
+/// The paths a placement read measures: the manifest's own and, when there
+/// is any, the host's state root, sorted and without duplicates.
+fn measured_disk_paths(disk_paths: &[String], context: &HostContext) -> Vec<String> {
+    let mut paths = disk_paths.to_vec();
+    if !paths.is_empty() {
+        paths.push(context.state_root.path().to_owned());
+        paths.sort();
+        paths.dedup();
+    }
+    paths
+}
+
+/// The figures for `disk_paths` from the `disk` section, or one error naming
+/// the section when it did not complete.
+fn disk_figures(
+    sections: Option<&Sections>,
+    disk_paths: &[String],
+) -> (Vec<DiskPathSample>, Vec<String>) {
+    match sections.and_then(|s| s.get("disk")) {
+        Some(out) if out.exit == Some(0) && !out.truncated => parse_disk(&out.stdout, disk_paths),
+        _ => (
+            Vec::new(),
+            vec!["placement disk section did not complete".to_owned()],
+        ),
+    }
+}
+
+/// Measures the filesystem holding each path, one `disk_path=` line apiece.
+///
+/// A leading `~` is the target account's home. A path that does not exist
+/// yet is measured at its nearest existing ancestor, because that is where it
+/// would be created; a relative path is taken from the login directory, as
+/// the launch's `cd` takes it. Paths travel base64-encoded so that commas and
+/// newlines in them cannot break the line format.
+fn disk_script(paths: &[String]) -> String {
+    let mut script = String::from(
+        r#"sd_disk_path() {
+  case "$1" in
+    '~') sd_probe=$HOME ;;
+    '~/'*) sd_probe=$HOME/${1#??} ;;
+    /*) sd_probe=$1 ;;
+    *) sd_probe=./$1 ;;
+  esac
+  while [ ! -e "$sd_probe" ]; do
+    case "$sd_probe" in
+      */*) sd_probe=${sd_probe%/*}; [ -n "$sd_probe" ] || sd_probe=/ ;;
+      *) sd_probe=. ;;
+    esac
+  done
+  sd_values=$(df -P -k "$sd_probe" 2>/dev/null | awk 'NR == 2 { print $2 "," $4 }')
+  sd_path64=$(printf '%s' "$1" | base64 | tr -d '\n')
+  case "$sd_values" in
+    [0-9]*,[0-9]*) printf 'disk_path=%s,%s\n' "$sd_path64" "$sd_values" ;;
+    *) printf 'disk_path_error=%s\n' "$sd_path64" ;;
+  esac
+}
+"#,
+    );
+    for path in paths {
+        let _ = writeln!(script, "sd_disk_path {}", crate::render::sh_quote(path));
+    }
+    script
+}
+
+/// Reads [`disk_script`]'s answer. Every requested path must come back
+/// measured; anything else is an error naming the path, so that admission
+/// fails closed on it.
+fn parse_disk(stdout: &str, requested: &[String]) -> (Vec<DiskPathSample>, Vec<String>) {
+    let decode = |text: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    };
+    let mut disks = Vec::new();
+    let mut errors = Vec::new();
+    for line in stdout.lines() {
+        if let Some(value) = line.strip_prefix("disk_path=") {
+            let mut fields = value.split(',');
+            let measured = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                (Some(path), Some(total), Some(available), None) => {
+                    decode(path).zip(total.parse::<u64>().ok().zip(available.parse::<u64>().ok()))
+                }
+                _ => None,
+            };
+            match measured {
+                Some((path, (total_kb, available_kb))) => disks.push(DiskPathSample {
+                    path,
+                    total_kb,
+                    available_kb,
+                }),
+                None => errors.push(format!("malformed disk line {line:?}")),
+            }
+        } else if let Some(value) = line.strip_prefix("disk_path_error=") {
+            match decode(value) {
+                Some(path) => errors.push(format!("no filesystem figure for {path:?}")),
+                None => errors.push(format!("malformed disk line {line:?}")),
+            }
+        }
+    }
+    for path in requested {
+        let answered = disks.iter().any(|disk| &disk.path == path)
+            || errors
+                .iter()
+                .any(|error| error.contains(&format!("{path:?}")));
+        if !answered {
+            errors.push(format!("no filesystem figure for {path:?}"));
+        }
+    }
+    (disks, errors)
 }
 
 fn ordinary_sample(host: &Host, sections: Option<&Sections>) -> HostSample {
@@ -361,6 +497,75 @@ mod tests {
         assert_eq!(cut_scalar["help"].stdout, "\u{fffd}");
     }
 
+    #[test]
+    fn every_requested_disk_path_must_come_back_measured() {
+        let encode = |path: &str| base64::engine::general_purpose::STANDARD.encode(path);
+        let requested = ["~".to_owned(), "/state".to_owned(), "/gone".to_owned()];
+        let stdout = format!(
+            "disk_path={},900,700\ndisk_path_error={}\n",
+            encode("~"),
+            encode("/state")
+        );
+        let (disks, errors) = parse_disk(&stdout, &requested);
+        assert_eq!(
+            disks,
+            [DiskPathSample {
+                path: "~".to_owned(),
+                total_kb: 900,
+                available_kb: 700,
+            }]
+        );
+        assert_eq!(
+            errors,
+            [
+                "no filesystem figure for \"/state\"",
+                "no filesystem figure for \"/gone\""
+            ]
+        );
+        let (disks, errors) = parse_disk("disk_path=fn0,900\n", &[]);
+        assert!(disks.is_empty());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    /// The disk section run by dash: home-relative, missing and spaced paths
+    /// are each measured on the filesystem that holds them.
+    #[cfg(unix)]
+    #[test]
+    fn the_disk_section_measures_each_path_in_a_real_shell() {
+        let home = spacedeck_test_support::scratch("placement-disk");
+        std::fs::create_dir_all(home.join("a b")).unwrap();
+        let spaced = home.join("a b").to_str().unwrap().to_owned();
+        let requested = [
+            "~".to_owned(),
+            "~/not/made/yet".to_owned(),
+            spaced,
+            "relative/missing".to_owned(),
+        ];
+        let output = std::process::Command::new("/bin/dash")
+            .arg("-c")
+            .arg(disk_script(&requested))
+            .env("HOME", &home)
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let (disks, errors) = parse_disk(&String::from_utf8(output.stdout).unwrap(), &requested);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            disks
+                .iter()
+                .map(|disk| disk.path.as_str())
+                .collect::<Vec<_>>(),
+            requested.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert!(
+            disks
+                .iter()
+                .all(|disk| disk.total_kb >= disk.available_kb && disk.total_kb > 0)
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// The composed exchange run by a real POSIX shell, through the same wire
     /// encoding the transport uses: the occupancy section reports the held
     /// slots, a failing section keeps its status, an over-long one is marked
@@ -371,8 +576,8 @@ mod tests {
         use crate::job::StateRoot;
         use crate::render::WireCommand;
 
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-placement-shell-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-placement-shell-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = StateRoot::under(base.join("state").to_str().unwrap(), "machine");
         for slot in ["0", "2"] {
@@ -411,7 +616,7 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         };
 
-        let composed = run(&script(&host, &context, "SD_SHELL", None, false));
+        let composed = run(&script(&host, &context, "SD_SHELL", None, false, &[]));
         let sections = parse(&composed, "SD_SHELL").expect(&composed);
         assert_eq!(sections.keys().collect::<Vec<_>>(), ["occupancy"]);
         assert_eq!(sections["occupancy"].exit, Some(0));

@@ -725,7 +725,8 @@ mod tests {
     /// missing root file are silent.
     #[test]
     fn an_unreadable_ssh_include_is_a_warning_with_its_reason() {
-        let dir = std::env::temp_dir().join(format!("spacedeck-doctor-inc-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-doctor-inc-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("good")).unwrap();
         std::fs::write(dir.join("good/a"), "Host a\n").unwrap();
         let root = dir.join("config");
@@ -748,7 +749,8 @@ mod tests {
     fn no_agent_with_an_unencrypted_key_is_ok_and_names_the_key() {
         use russh::keys::ssh_key::{LineEnding, PrivateKey, private::Ed25519Keypair};
 
-        let dir = std::env::temp_dir().join(format!("spacedeck-doctor-key-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-doctor-key-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let path = dir.join("id_ed25519");
@@ -907,8 +909,8 @@ mod tests {
             );
             return;
         }
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-doctor-readonly-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-doctor-readonly-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -932,8 +934,8 @@ mod tests {
 
     #[test]
     fn injected_state_is_the_state_doctor_inspects() {
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-doctor-stores-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-doctor-stores-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = crate::Config::default();
         let stores = LocalStores {

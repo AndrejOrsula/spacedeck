@@ -130,9 +130,7 @@ impl HostTransport {
     }
 
     fn local_transport(&self, host: &Host) -> Result<&LocalTransport, TransportError> {
-        let result = self
-            .local
-            .get_or_init(|| production_local_transport().map_err(|error| error.to_string()));
+        let result = self.local.get_or_init(production_local_transport);
         result.as_ref().map_err(|error| TransportError::ExecFailed {
             host: host.name.clone(),
             message: format!("local execution is unavailable: {error}"),

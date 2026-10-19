@@ -852,11 +852,13 @@ class WorkflowTargetTests(unittest.TestCase):
         )
         fence_process = None
         try:
-            for _ in range(100):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
                 if self.query()[1]["lease"]["stages"]:
                     break
                 time.sleep(0.01)
             lease = self.query()[1]["lease"]
+            self.assertTrue(lease["stages"], "guard never registered its stage")
             request = dict(self.base)
             request.update(
                 state_base=str(self.state),

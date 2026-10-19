@@ -37,13 +37,16 @@ use spacedeck_tui::ops::{
     WatchSpec, WatchStartAnswer, WatchStartRequest,
 };
 
-const OP_TIMEOUT: Duration = Duration::from_secs(20);
+// Upper bounds, not expected durations: a submit took over 20 s on a loaded
+// gate host, so they leave the same room as the server's suite.
+const OP_TIMEOUT: Duration = Duration::from_secs(60);
 const LONG_OP_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_REQUEST_TIMEOUT: Duration = LONG_OP_TIMEOUT;
-const EXERCISE_TIMEOUT: Duration = Duration::from_secs(120);
+const EXERCISE_TIMEOUT: Duration = Duration::from_secs(300);
 const CLEANUP_REQUEST_TIMEOUT: Duration = LONG_OP_TIMEOUT;
 const CLEANUP_DEADLINE: Duration = Duration::from_secs(180);
-const CHILD_TIMEOUT: Duration = Duration::from_secs(360);
+// Covers the exercise and its cleanup.
+const CHILD_TIMEOUT: Duration = Duration::from_secs(600);
 const WATCH_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const TOKEN: &str = "x2-local-http-token";
 fn x4_fixture_path() -> PathBuf {
@@ -72,7 +75,7 @@ impl StorePaths {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-x2-local-remote-{}-{stamp}",
             std::process::id()
         ));
@@ -1075,7 +1078,7 @@ async fn run_isolated_child() {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-x2-local-remote-env-{}-{stamp}",
         std::process::id()
     ));

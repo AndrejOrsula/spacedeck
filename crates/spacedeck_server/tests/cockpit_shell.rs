@@ -31,7 +31,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
     let (config, inventory) = Inventory::from_toml("[hosts.h1]\naddr = \"h1.example\"\n").unwrap();
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-shell-{}-{name}-{serial}",
         std::process::id()
     ));

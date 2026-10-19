@@ -416,6 +416,7 @@ pub async fn submit(
         workflow_external_work: args.external_work,
         slots: 0,
         log_cap_bytes: spacedeck::launch::DEFAULT_LOG_CAP_BYTES,
+        memory_max_bytes: None,
         allow_degraded: false,
         max_tenants: Some(deck.config().limits.max_tenants),
         id: job_id,
@@ -424,7 +425,7 @@ pub async fn submit(
         .job_client()
         .submit(&host, &request)
         .await
-        .map_err(|error| ErrorData::from(crate::operations::coordinated_job_client_error(error)))?;
+        .map_err(|error| ErrorData::from(crate::state::coordinated_job_client_error(error)))?;
     deck.record(
         &AuditEntry::new(deck.face(), "workflow_submit")
             .on(&host.name)
@@ -1046,7 +1047,7 @@ addr = "h1.example"
         )
         .expect("workflow fixture inventory");
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-workflow-mcp-{}-{}",
             std::process::id(),
             serial
@@ -1186,7 +1187,7 @@ addr = "h1.example"
     #[test]
     fn local_workflow_copy_wraps_rsync_and_binds_parent_creation() {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-workflow-local-copy-{}-{serial}",
             std::process::id()
         ));
@@ -1263,7 +1264,7 @@ addr = "h1.example"
     #[test]
     fn remote_workflow_copy_replaces_profile_mkpath_wrapper_with_guard() {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-workflow-remote-copy-{}-{serial}",
             std::process::id()
         ));

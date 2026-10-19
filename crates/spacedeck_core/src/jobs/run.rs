@@ -2074,7 +2074,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     fn private_root(root_id: u64) -> std::path::PathBuf {
-        let base = std::env::temp_dir()
+        let base = spacedeck_test_support::scratch_root()
             .canonicalize()
             .expect("temporary directory must resolve without symlinks");
         let root = base.join(format!(
@@ -2270,7 +2270,7 @@ mod tests {
     }
 
     fn registration_race(ids: [&str; 2], root_id: u64) -> Vec<String> {
-        let base = std::env::temp_dir()
+        let base = spacedeck_test_support::scratch_root()
             .canonicalize()
             .expect("temporary directory must resolve without symlinks");
         let root = base.join(format!(

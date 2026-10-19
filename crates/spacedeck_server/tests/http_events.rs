@@ -28,7 +28,8 @@ addr = "h[1-3].example"
     // One plan store per server: the tests run in parallel, and a shared
     // directory let one test's cleanup delete another's plans.
     let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("spacedeck-ws-{}-{sequence}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-ws-{}-{sequence}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let deck = Spacedeck::new(
         config,
@@ -107,6 +108,36 @@ async fn the_event_stream_says_nothing_until_the_token_arrives() {
 }
 
 #[tokio::test]
+async fn invalid_first_frame_tokens_never_open_the_event_stream() {
+    for offered in [
+        "not-the-token".to_owned(),
+        String::new(),
+        "t".repeat(spacedeck_server::http::MAX_CLIENT_FRAME_BYTES + 1),
+    ] {
+        let (uri, server) = served().await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                offered.clone().into(),
+            ))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+            .await
+            .expect("invalid token was answered")
+            .expect("invalid token was closed")
+            .expect("close frame was readable");
+        match frame {
+            tokio_tungstenite::tungstenite::Message::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), 1008, "{offered:?}: {frame:?}");
+            }
+            other => panic!("invalid token opened an event stream: {other:?}"),
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn the_queue_of_sockets_waiting_to_authenticate_has_a_ceiling() {
     // The upgrade cannot be authenticated — a browser's `WebSocket` sends no
     // headers — so an accepted socket that has not yet proved anything is the
@@ -132,11 +163,18 @@ async fn the_queue_of_sockets_waiting_to_authenticate_has_a_ceiling() {
     // Letting one go gives its place back: the ceiling is a queue, not a quota
     // for the process's lifetime.
     drop(held.pop());
-    // The deadline is what releases a socket that says nothing, so wait for it.
-    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-    let (mut socket, _) = tokio_tungstenite::connect_async(&uri)
-        .await
-        .expect("a place was freed");
+    // The deadline is what releases a socket that says nothing. Poll the
+    // observable upgrade result so scheduling variance does not matter.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(7);
+    let mut socket = loop {
+        match tokio_tungstenite::connect_async(&uri).await {
+            Ok((socket, _)) => break socket,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("an authentication place was not freed: {error}"),
+        }
+    };
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(TOKEN.into()))
         .await

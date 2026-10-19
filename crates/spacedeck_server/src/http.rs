@@ -1846,7 +1846,7 @@ async fn logs(
             .into_response(),
             // Typed, like the lookup above: a read that timed out is a 503
             // with its host and retryability, not a bare 500.
-            Err(error) => crate::operations::coordinated_job_client_error(error).into_response(),
+            Err(error) => crate::state::coordinated_job_client_error(error).into_response(),
         };
     }
     FaceError::coded(
@@ -3995,7 +3995,8 @@ mod tests {
             spacedeck::Inventory::default(),
             spacedeck::ssh::SshTransport::from_user_config("nobody".to_owned()),
             spacedeck::plan::PlanStore::at(
-                std::env::temp_dir().join(format!("spacedeck-serve-test-{}", std::process::id())),
+                spacedeck_test_support::scratch_root()
+                    .join(format!("spacedeck-serve-test-{}", std::process::id())),
             ),
             None,
             None,

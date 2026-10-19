@@ -38,8 +38,8 @@ struct Sandbox {
 
 impl Sandbox {
     fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("spacedeck-lifecycle-{}-{name}", std::process::id()));
+        let home = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-lifecycle-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         Self { home }
@@ -55,6 +55,15 @@ impl Drop for Sandbox {
         // Best effort: a leaked job's supervisor may still hold the directory
         // open, and failing a passing test over that would be noise.
         let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+/// Releases a gated payload even when a fixture assertion fails.
+struct ReleaseOnDrop(PathBuf);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "release");
     }
 }
 
@@ -87,6 +96,44 @@ fn meta(id: &JobId, slots: Vec<String>) -> JobMeta {
 /// payload on stdin.
 fn run_wire(script: &str, stdin: &[u8]) -> (String, i32) {
     run_wire_with_path(script, stdin, None)
+}
+
+/// Runs a detached launch with a release-gated payload and bounds the launch
+/// wait. On timeout, release the payload before collecting output so a
+/// synchronous regression cannot strand a test process.
+fn run_wire_detached(script: &str, stdin: &[u8], release: &Path) -> (String, i32, Duration) {
+    let wire = WireCommand::default().render(script);
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(&wire)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(stdin).unwrap();
+    drop(child.stdin.take());
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(20);
+    while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let elapsed = started.elapsed();
+    let detached = child.try_wait().unwrap().is_some() && !release.exists();
+    if !detached {
+        std::fs::write(release, "release").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        detached,
+        "launch did not return within 20s while payload remained gated ({elapsed:?})"
+    );
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        out.status.code().unwrap_or(-1),
+        elapsed,
+    )
 }
 
 /// Runs the wire form, optionally with a directory prepended to `PATH`.
@@ -145,6 +192,82 @@ fn await_terminal(root: &StateRoot, id: &JobId, timeout: Duration) -> JobStatus 
         std::thread::sleep(Duration::from_millis(100));
     }
     last
+}
+
+/// Polls until a job reaches the requested status, or the deadline passes.
+fn await_status(
+    root: &StateRoot,
+    id: &JobId,
+    expected: &JobStatus,
+    timeout: Duration,
+) -> JobStatus {
+    let deadline = Instant::now() + timeout;
+    let mut last = JobStatus::Launching;
+    while Instant::now() < deadline {
+        let report = poll(root, std::slice::from_ref(id));
+        if let Some(observation) = report.jobs.iter().find(|j| &j.id == id) {
+            last = observation.reconcile(&report.boot_id);
+            if &last == expected {
+                return last;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    last
+}
+
+fn assert_running_release_gate(root: &StateRoot, id: &JobId, release: &Path) {
+    assert_eq!(
+        await_status(root, id, &JobStatus::Running, Duration::from_secs(30)),
+        JobStatus::Running
+    );
+    assert!(
+        !release.exists(),
+        "payload passed its release gate before launch returned"
+    );
+}
+
+fn assert_initial_journal(events: &Path, id: &JobId, secret: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let initial = loop {
+        let text = std::fs::read_to_string(events).unwrap_or_default();
+        if text.contains("payload_started") && text.contains("supervisor_started") {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detached journal never recorded startup"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(events).unwrap());
+    assert_eq!(mode & 0o777, 0o600, "lifecycle journal is not private");
+    assert!(
+        !initial.contains(secret),
+        "environment leaked into lifecycle journal"
+    );
+    for line in initial.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["schema"], "spacedeck/lifecycle-v1");
+        assert_eq!(value["job_id"], id.to_string());
+        assert!(
+            matches!(
+                value["event"].as_str(),
+                Some(
+                    "supervisor_started"
+                        | "payload_started"
+                        | "controller_ready"
+                        | "payload_drained"
+                )
+            ),
+            "unexpected detached lifecycle event: {line}"
+        );
+        assert!(
+            value.get("env").is_none(),
+            "journal record carried environment"
+        );
+    }
+    initial
 }
 
 fn read(dir: &Path, name: &str) -> String {
@@ -952,6 +1075,8 @@ fn a_job_runs_detached_and_records_its_own_outcome() {
     let sandbox = Sandbox::new("basic");
     let root = sandbox.state_root();
     let id = job_id('B');
+    let release = sandbox.home.join("release-basic");
+    let _release = ReleaseOnDrop(release.clone());
 
     let mut spec = LaunchSpec::new(
         root.clone(),
@@ -959,28 +1084,26 @@ fn a_job_runs_detached_and_records_its_own_outcome() {
         RenderedCommand::Argv(vec![
             "sh".to_owned(),
             "-c".to_owned(),
-            "echo starting; sleep 1; echo 'result: 0.42'; exit 7".to_owned(),
+            format!(
+                "echo starting; while [ ! -e '{}' ]; do sleep 0.01; done; echo 'result: 0.42'; exit 7",
+                release.display()
+            ),
         ]),
         meta(&id, Vec::new()),
     );
     spec.log_cap_bytes = 0;
 
     let rendered = launch(&spec).unwrap();
-    let started = Instant::now();
-    let (stdout, code) = run_wire(&rendered.script, &rendered.stdin);
-    let submit_time = started.elapsed();
+    let (stdout, code, submit_time) =
+        run_wire_detached(&rendered.script, &rendered.stdin, &release);
 
     assert_eq!(code, 0, "launch failed: {stdout}");
     assert_eq!(stdout.trim(), format!("job_id={id}"));
 
-    // The point of a detached job. The payload sleeps for a second; if the
-    // supervisor had not detached its descriptors, sshd would hold the channel
-    // open for that whole second and this would be a synchronous job runner
-    // with extra steps.
-    assert!(
-        submit_time < Duration::from_millis(700),
-        "submit blocked for {submit_time:?}, so the supervisor is not detached"
-    );
+    // The release file keeps the payload alive while proving launch returned.
+    assert!(submit_time < Duration::from_secs(5));
+    assert_running_release_gate(&root, &id, &release);
+    std::fs::write(&release, "release").unwrap();
 
     let status = await_terminal(&root, &id, Duration::from_secs(20));
     assert_eq!(status, JobStatus::Exited(7));
@@ -995,7 +1118,10 @@ fn a_job_runs_detached_and_records_its_own_outcome() {
     assert!(!read(&dir, "ended_at").is_empty());
     assert_eq!(
         read(&dir, "cmd"),
-        r#"["sh","-c","echo starting; sleep 1; echo 'result: 0.42'; exit 7"]"#
+        format!(
+            r#"["sh","-c","echo starting; while [ ! -e '{}' ]; do sleep 0.01; done; echo 'result: 0.42'; exit 7"]"#,
+            release.display()
+        )
     );
 
     // Terminal jobs leave the index, so a host with thousands of finished jobs
@@ -1008,12 +1134,21 @@ fn a_detached_job_journal_is_versioned_private_and_env_free() {
     let sandbox = Sandbox::new("detached-journal");
     let root = sandbox.state_root();
     let id = job_id('R');
+    let release = sandbox.home.join("release-journal");
+    let _release = ReleaseOnDrop(release.clone());
     let secret = "journal-only-secret-$(touch should-not-run)";
 
     let mut spec = LaunchSpec::new(
         root.clone(),
         id.clone(),
-        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), "sleep 1".to_owned()]),
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done",
+                release.display()
+            ),
+        ]),
         meta(&id, Vec::new()),
     );
     spec.log_cap_bytes = 0;
@@ -1021,58 +1156,15 @@ fn a_detached_job_journal_is_versioned_private_and_env_free() {
         .insert("JOURNAL_SECRET".to_owned(), secret.to_owned());
 
     let rendered = launch(&spec).unwrap();
-    let started = Instant::now();
-    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    let (out, code, _) = run_wire_detached(&rendered.script, &rendered.stdin, &release);
     assert_eq!(code, 0, "{out}");
-    assert!(
-        started.elapsed() < Duration::from_millis(700),
-        "detached launch blocked for {:?}",
-        started.elapsed()
-    );
 
     let dir = PathBuf::from(root.job_dir(&id));
+    assert_running_release_gate(&root, &id, &release);
     let events = dir.join("events.jsonl");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let initial = loop {
-        let text = std::fs::read_to_string(&events).unwrap_or_default();
-        if text.contains("payload_started") && text.contains("supervisor_started") {
-            break text;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "detached journal never recorded startup"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    assert_initial_journal(&events, &id, secret);
 
-    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&events).unwrap());
-    assert_eq!(mode & 0o777, 0o600, "lifecycle journal is not private");
-    assert!(
-        !initial.contains(secret),
-        "environment leaked into lifecycle journal"
-    );
-    for line in initial.lines() {
-        let value: serde_json::Value = serde_json::from_str(line).unwrap();
-        assert_eq!(value["schema"], "spacedeck/lifecycle-v1");
-        assert_eq!(value["job_id"], id.to_string());
-        assert!(
-            matches!(
-                value["event"].as_str(),
-                Some(
-                    "supervisor_started"
-                        | "payload_started"
-                        | "controller_ready"
-                        | "payload_drained"
-                )
-            ),
-            "unexpected detached lifecycle event: {line}"
-        );
-        assert!(
-            value.get("env").is_none(),
-            "journal record carried environment"
-        );
-    }
-
+    std::fs::write(&release, "release").unwrap();
     assert_eq!(
         await_terminal(&root, &id, Duration::from_secs(20)),
         JobStatus::Exited(0)
@@ -1117,19 +1209,24 @@ fn terminal_status_survives_a_detached_journal_write_failure() {
     let sandbox = Sandbox::new("detached-journal-failure");
     let root = sandbox.state_root();
     let id = job_id('S');
+    let release = sandbox.home.join("release-journal-failure");
+    let _release = ReleaseOnDrop(release.clone());
     let mut spec = LaunchSpec::new(
         root.clone(),
         id.clone(),
         RenderedCommand::Argv(vec![
             "sh".to_owned(),
             "-c".to_owned(),
-            "sleep 1; exit 7".to_owned(),
+            format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done; exit 7",
+                release.display()
+            ),
         ]),
         meta(&id, Vec::new()),
     );
     spec.log_cap_bytes = 0;
     let rendered = launch(&spec).unwrap();
-    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    let (out, code, _) = run_wire_detached(&rendered.script, &rendered.stdin, &release);
     assert_eq!(code, 0, "{out}");
 
     let dir = PathBuf::from(root.job_dir(&id));
@@ -1141,6 +1238,10 @@ fn terminal_status_survives_a_detached_journal_write_failure() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        !release.exists(),
+        "payload passed its release gate before journal fault"
+    );
 
     // A directory cannot accept the append redirection used by the journal.
     // The helper deliberately ignores that failure; terminal status remains
@@ -1149,6 +1250,7 @@ fn terminal_status_survives_a_detached_journal_write_failure() {
     let events = dir.join("events.jsonl");
     std::fs::remove_file(&events).unwrap();
     std::fs::create_dir(&events).unwrap();
+    std::fs::write(&release, "release").unwrap();
     assert_eq!(
         await_terminal(&root, &id, Duration::from_secs(20)),
         JobStatus::Exited(7),
@@ -1163,15 +1265,24 @@ fn detached_journal_retention_stays_bounded() {
     let sandbox = Sandbox::new("detached-journal-retention");
     let root = sandbox.state_root();
     let id = job_id('Z');
+    let release = sandbox.home.join("release-journal-retention");
+    let _release = ReleaseOnDrop(release.clone());
     let mut spec = LaunchSpec::new(
         root.clone(),
         id.clone(),
-        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), "sleep 2".to_owned()]),
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done",
+                release.display()
+            ),
+        ]),
         meta(&id, Vec::new()),
     );
     spec.log_cap_bytes = 0;
     let rendered = launch(&spec).unwrap();
-    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    let (out, code, _) = run_wire_detached(&rendered.script, &rendered.stdin, &release);
     assert_eq!(code, 0, "{out}");
 
     let dir = PathBuf::from(root.job_dir(&id));
@@ -1183,6 +1294,10 @@ fn detached_journal_retention_stays_bounded() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        !release.exists(),
+        "payload passed its release gate before retention fixture"
+    );
 
     let events = dir.join("events.jsonl");
     let record = format!(
@@ -1195,6 +1310,7 @@ fn detached_journal_retention_stays_bounded() {
     }
     std::fs::write(&events, oversized).unwrap();
 
+    std::fs::write(&release, "release").unwrap();
     assert_eq!(
         await_terminal(&root, &id, Duration::from_secs(20)),
         JobStatus::Exited(0)

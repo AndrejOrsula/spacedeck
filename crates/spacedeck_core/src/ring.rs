@@ -1852,8 +1852,8 @@ mod tests {
         // A clock stepped back leaves points dated after the present. They are
         // not inside the window ending now, and counting them kept an idle
         // reading eligible until the clock caught up with it.
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-ring-future-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-future-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 16);
         ring.record_at(&sample("queue1", true, 0.1, vec![gpu(0, 0)]), 10_000)
@@ -1870,7 +1870,8 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn the_ring_keeps_the_last_n_points_and_compacts_the_file() {
-        let dir = std::env::temp_dir().join(format!("spacedeck-ring-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 5);
         for n in 0..13u64 {
@@ -1908,8 +1909,8 @@ mod tests {
         // impossible: the compacting write goes to a temporary and arrives by
         // rename, so at every moment the host's file parses, and afterwards no
         // temporary is left behind for a reader to trip over.
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-ring-compact-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-compact-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 4);
         for n in 0..40_u64 {
@@ -1959,7 +1960,8 @@ mod tests {
         // Counting must then follow the appends rather than re-read the file
         // on each one, and the rows kept must be exactly what a full count
         // keeps: grow to 2 * keep, then compact back to the last keep.
-        let dir = std::env::temp_dir().join(format!("spacedeck-ring-tally-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-tally-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 4);
         let mut expected = 0;
@@ -1984,7 +1986,7 @@ mod tests {
         // Two rings with separate tallies share one file, as `serve`, the
         // cockpit and `status --watch` do. Each counts the other's appends
         // from the bytes it has not seen, and still compacts at 2 * keep.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-ring-tally-writers-{}",
             std::process::id()
         ));
@@ -2028,8 +2030,8 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn a_writer_label_and_process_details_are_bounded_and_backward_compatible() {
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-ring-provenance-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-provenance-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut sample = sample("queue1", true, 1.0, vec![gpu(0, 2)]);
         sample.processes = (0..12)
@@ -2074,8 +2076,8 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn byte_compaction_runs_before_append_and_keeps_the_reader_budget() {
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-ring-byte-budget-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-byte-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 4);
         let sample = sample("queue1", true, 1.0, vec![gpu(0, 2)]);
@@ -2126,8 +2128,8 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn diagnostic_history_refuses_silent_loss_during_interrupted_publication() {
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-ring-orphan-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-orphan-{}", std::process::id()));
         let ring = Ring::at(&dir, 4);
         let observed = sample("queue1", true, 1.0, Vec::new());
         ring.record_at(&observed, 1).unwrap();
@@ -2152,7 +2154,7 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn diagnostic_history_refuses_destructive_malformed_row_compaction() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-ring-malformed-budget-{}",
             std::process::id()
         ));
@@ -2178,7 +2180,8 @@ mod tests {
     fn a_damaged_point_is_counted_rather_than_only_dropped() {
         use std::io::Write as _;
 
-        let dir = std::env::temp_dir().join(format!("spacedeck-ring-torn-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-torn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 8);
         ring.record_at(&sample("queue1", true, 1.0, Vec::new()), 1)

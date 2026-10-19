@@ -8,13 +8,14 @@ members = [
     "crates/spacedeck_server", # The MCP face
     "crates/spacedeck_tui",    # The ratatui cockpit
     "crates/spacedeck_cockpit", # The same cockpit, for the browser
+    "crates/spacedeck_test_support", # test fixtures only; never published
 ]
 
 [workspace.package]
 version = "0.2.0"
 authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AndrejOrsula/spacedeck"
 readme = "README.md"
@@ -33,6 +34,10 @@ spacedeck_server = { path = "crates/spacedeck_server", version = "0.2.0" }
 # member cannot disable an inherited dependency's defaults, and the browser
 # build needs `native` gone.
 spacedeck_tui = { path = "crates/spacedeck_tui", version = "0.2.0", default-features = false }
+# Path only, and only ever a dev-dependency: Cargo strips a path-only
+# dev-dependency when it packages a crate, so the published crates never name
+# it. `deny.toml` allows exactly that wildcard (`allow-wildcard-paths`).
+spacedeck_test_support = { path = "crates/spacedeck_test_support" }
 
 axum = { version = "0.8", features = ["ws"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
@@ -62,6 +67,9 @@ ratatui = { version = "0.30", default-features = false }
 ratzilla = "0.3"
 # Display width for cutting table cells; already in ratatui's graph.
 unicode-width = "0.2"
+# Grapheme boundaries, so that cut never splits a flag or an emoji sequence;
+# already in ratatui's graph.
+unicode-segmentation = "1.13"
 # The cockpit's remote data source. Default features off because they pull a
 # native TLS stack that does not exist under wasm32, where the same code has to
 # compile against the browser's fetch instead.

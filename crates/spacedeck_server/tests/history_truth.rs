@@ -29,7 +29,7 @@ addr = "h[1-2].example"
 #[tokio::test]
 async fn history_counts_the_audit_lines_it_could_not_parse() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-history-truth-{}",
         std::process::id()
     ));

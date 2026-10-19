@@ -1077,7 +1077,7 @@ mod tests {
         // A zellij without `action list-clients`, or one that refused it,
         // printed nothing; `wc -l` still counted that as zero clients, which
         // overrode the listing's `(current)` and reported the session detached.
-        let bin = std::env::temp_dir().join(format!(
+        let bin = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-zellij-clients-fail-{}",
             std::process::id()
         ));
@@ -1376,7 +1376,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-attach-stub-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -1440,7 +1440,7 @@ mod tests {
             use std::sync::atomic::{AtomicUsize, Ordering};
 
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
+            let dir = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-session-tmux-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)

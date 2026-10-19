@@ -13,7 +13,7 @@ use spacedeck_core::plan::{self, Gate, GateError, Gated, PlanError, PlanStore, R
 use spacedeck_core::render::Script;
 
 fn store(name: &str) -> PlanStore {
-    let path = std::env::temp_dir().join(format!(
+    let path = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-approval-contract-{name}-{}",
         std::process::id()
     ));

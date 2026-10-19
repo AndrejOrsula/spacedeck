@@ -36,7 +36,7 @@ static FIXTURE_SERIAL: AtomicUsize = AtomicUsize::new(0);
 fn deck() -> Spacedeck {
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let (config, inventory) = Inventory::from_toml("[hosts.h1]\naddr = \"h1.example\"\n").unwrap();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-serve-bounds-{}-{serial}",
         std::process::id()
     ));
@@ -257,9 +257,12 @@ async fn loopback_peers_are_held_to_the_global_connection_cap() {
 
 #[tokio::test]
 async fn shutdown_stops_accepting_and_lets_an_in_flight_request_finish() {
+    let request_started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let handler_started = std::sync::Arc::clone(&request_started);
     let app = axum::Router::new().route(
         "/slow",
-        axum::routing::get(|| async {
+        axum::routing::get(move || async move {
+            handler_started.notify_one();
             tokio::time::sleep(Duration::from_millis(500)).await;
             "finished"
         }),
@@ -271,7 +274,9 @@ async fn shutdown_stops_accepting_and_lets_an_in_flight_request_finish() {
         .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(2), request_started.notified())
+        .await
+        .expect("the handler started before shutdown");
     stop.send(()).unwrap();
 
     let mut answer = String::new();

@@ -56,7 +56,7 @@ pub(crate) fn stored_log_job_configured(
 ) -> StoredLogJob {
     let root = loop {
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let candidate = std::env::temp_dir().join(format!(
+        let candidate = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-log-bounds-{}-{name}-{serial}",
             std::process::id()
         ));

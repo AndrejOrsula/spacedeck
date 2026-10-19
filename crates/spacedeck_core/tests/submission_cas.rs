@@ -99,8 +99,8 @@ fn private_fixture_root(label: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock")
         .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("spacedeck-{label}-{}-{nonce}", std::process::id()));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-{label}-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&root).expect("create exclusive fixture root");
     #[cfg(unix)]
     {
@@ -314,8 +314,8 @@ impl Transport for AdmissionBarrierTransport {
 
 #[tokio::test]
 async fn concurrent_progress_writers_have_one_cas_winner() {
-    let root =
-        std::env::temp_dir().join(format!("spacedeck-submission-cas-{}", std::process::id()));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-submission-cas-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let target = host("authority", &root);
     let inventory = vec![target];
@@ -411,7 +411,7 @@ async fn concurrent_progress_writers_have_one_cas_winner() {
 
 #[tokio::test]
 async fn concurrent_admissions_with_different_host_choices_have_one_cas_winner() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-submission-admission-cas-{}",
         std::process::id()
     ));

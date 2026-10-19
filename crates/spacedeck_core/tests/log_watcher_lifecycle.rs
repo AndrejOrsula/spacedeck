@@ -98,7 +98,7 @@ impl Packet {
             .duration_since(UNIX_EPOCH)
             .expect("clock before epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-log-watcher-lifecycle-{}-{nonce}",
             std::process::id()
         ));

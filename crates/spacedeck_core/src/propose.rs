@@ -443,7 +443,8 @@ Host queue1
     /// would reach it; a missing include is said, not silently dropped.
     #[test]
     fn an_included_host_is_proposed_and_a_broken_include_is_said() {
-        let dir = std::env::temp_dir().join(format!("spacedeck-propose-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-propose-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("config.d")).unwrap();
         std::fs::write(
             dir.join("config.d/extra"),
@@ -484,7 +485,7 @@ Host queue1
     /// bastion the include names, when given the loaded file.
     #[test]
     fn one_alias_is_found_and_tagged_through_an_include() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-propose-host-from-{}",
             std::process::id()
         ));

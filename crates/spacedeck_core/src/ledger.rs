@@ -366,7 +366,8 @@ mod tests {
 
     #[test]
     fn the_file_round_trips_and_the_window_applies() {
-        let dir = std::env::temp_dir().join(format!("spacedeck-ledger-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ledger-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ledger = Ledger::at(dir.join("ledger.jsonl"));
         let now = 100 * 86_400_000;
@@ -402,11 +403,13 @@ mod tests {
         // though the writer is making progress; retry only that expected
         // contention within a test-wide budget. Other I/O errors and a lock
         // that never makes progress still fail the test. The budget covers
-        // all 128 fsynced appends; 10 s expired on a host at load average 50.
+        // all 128 fsynced appends; 10 s expired on a host at load average 50,
+        // and 30 s on a gate host near 50 while a descheduled holder kept the
+        // lock past its 2 s bound.
         const THREADS: usize = 8;
         const APPENDS_PER_THREAD: u32 = 16;
-        const CONTENTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
-        let dir = std::env::temp_dir().join(format!(
+        const CONTENTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-ledger-concurrent-{}",
             std::process::id()
         ));
@@ -484,8 +487,8 @@ mod tests {
     fn a_line_that_does_not_parse_is_counted_rather_than_only_dropped() {
         use std::io::Write as _;
 
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-ledger-torn-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ledger-torn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.jsonl");

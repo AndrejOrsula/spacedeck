@@ -2240,7 +2240,7 @@ mod tests {
             eprintln!("skipping: setsid is not installed");
             return;
         }
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-controller-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2557,7 +2557,7 @@ mod tests {
     }
 
     fn private_tmp(label: &str) -> PrivateTmp {
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-render-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -3919,7 +3919,8 @@ mod tests {
     }
     #[test]
     fn a_body_runs_after_the_prologue_under_set_e_and_its_failure_is_the_exit_status() {
-        let dir = std::env::temp_dir().join(format!("spacedeck-body-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-body-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script =
             Script::from_body("printf '%s %s\n' \"$PWD\" \"$GREETING\"\nfalse\necho not reached")

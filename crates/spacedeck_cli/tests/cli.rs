@@ -10,6 +10,11 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+fn private_env() -> &'static spacedeck_test_support::PrivateEnv {
+    static ENV: OnceLock<spacedeck_test_support::PrivateEnv> = OnceLock::new();
+    ENV.get_or_init(|| spacedeck_test_support::PrivateEnv::new("cli-suite"))
+}
+
 const CONFIG: &str = r#"
 [defaults]
 max_concurrent = 4
@@ -46,7 +51,8 @@ work = ["edge", "ghost[1-2]"]
 fn config_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("spacedeck-cli-test-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-cli-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, CONFIG).unwrap();
@@ -65,20 +71,23 @@ fn config_path() -> &'static PathBuf {
 fn state_dir() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("spacedeck-cli-state-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-cli-state-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         dir
     })
 }
 
 fn spacedeck(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_spacedeck"))
-        .env("HOME", state_dir())
-        .env("TMPDIR", state_dir())
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+    private_env().apply(&mut command);
+    command
         .env("SPACEDECK_CONFIG", config_path())
-        .env("XDG_CONFIG_HOME", state_dir().join("config"))
-        .env("XDG_CACHE_HOME", state_dir().join("cache"))
-        .env("XDG_DATA_HOME", state_dir().join("data"))
         .env("XDG_STATE_HOME", state_dir())
         .args(args)
         .output()
@@ -91,7 +100,9 @@ fn spacedeck(args: &[&str]) -> Output {
 /// location is the operator's own `~/.local/state`. A test that let it find the
 /// real one would delete a real token on the machine running `cargo test`.
 fn spacedeck_with_state(dir: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+    private_env().apply(&mut command);
+    command
         .env("SPACEDECK_CONFIG", config_path())
         .env("XDG_STATE_HOME", dir)
         .args(args)
@@ -312,7 +323,8 @@ fn the_read_verbs_take_the_host_set_as_their_first_word_too() {
 
 #[test]
 fn a_script_file_is_sent_as_the_payload_and_the_plan_shows_it() {
-    let dir = std::env::temp_dir().join(format!("spacedeck-script-{}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-script-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("deploy.sh");
     std::fs::write(&path, "echo one\nfalse\necho never\n").unwrap();
@@ -629,7 +641,8 @@ fn a_json_failure_carries_its_class_beside_the_sentence() {
 /// A private configuration and home for `config check`: no `~/.ssh/config`
 /// to drift against, and only the hosts named here.
 fn check_fixture(name: &str, config: &str) -> (PathBuf, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("spacedeck-check-{}-{name}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-check-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
@@ -816,7 +829,7 @@ fn empty_config_and_xdg_values_fall_back_to_home() {
 #[test]
 fn config_init_never_imports_a_wildcard_as_a_grant() {
     // Its own directory, so it cannot collide with another test's fixture.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-init-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
@@ -840,7 +853,7 @@ fn plans_answers_when_no_plan_is_waiting() {
     // The MCP spec says a plan token "can be revoked". The store had `pending` and
     // `revoke` and no way to reach either, so the answer to "I do not like that
     // plan" was to wait out its TTL or go deleting files by hand.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-plans-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
@@ -864,7 +877,7 @@ fn plans_answers_when_no_plan_is_waiting() {
 
 #[test]
 fn revoking_a_token_that_does_not_exist_is_an_error_rather_than_a_shrug() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-revoke-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
@@ -884,8 +897,8 @@ fn revoking_a_token_that_does_not_exist_is_an_error_rather_than_a_shrug() {
 /// The shared fixture keeps counting off, so no other test in this file writes
 /// a usage line, and this one can assert exact counts.
 fn counting_fixture(name: &str) -> (PathBuf, PathBuf) {
-    let dir =
-        std::env::temp_dir().join(format!("spacedeck-cli-usage-{}-{name}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-cli-usage-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("config.toml");
@@ -904,7 +917,8 @@ fn spacedeck_counting(config: &std::path::Path, state: &std::path::Path, args: &
 
 #[test]
 fn usage_is_off_by_default_and_says_so_instead_of_counting_quietly() {
-    let dir = std::env::temp_dir().join(format!("spacedeck-cli-usage-off-{}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-cli-usage-off-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let out = spacedeck_with_state(&dir, &["config", "sets"]);
     assert_eq!(out.status.code(), Some(0));
@@ -1291,7 +1305,8 @@ fn a_sweep_that_reaches_nothing_still_leaves_a_summary_and_no_points_to_judge() 
 
 #[test]
 fn doctor_names_every_missing_thing_under_a_scratch_home() {
-    let home = std::env::temp_dir().join(format!("spacedeck-doctor-{}", std::process::id()));
+    let home = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-doctor-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
@@ -1649,7 +1664,7 @@ fn a_one_off_copy_plans_the_transfer_a_written_profile_would_have_made() {
 fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
     use std::time::{Duration, Instant};
 
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-sync-watch-plan-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
@@ -1731,7 +1746,7 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
 #[cfg(unix)]
 #[test]
 fn sync_plan_intersects_the_profile_hosts_and_does_not_execute() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-sync-plan-narrow-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
@@ -2139,8 +2154,8 @@ fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let home =
-        std::env::temp_dir().join(format!("spacedeck-ping-interrupt-{}", std::process::id()));
+    let home = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-ping-interrupt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     std::fs::write(
@@ -2301,7 +2316,8 @@ fn a_wait_interrupted_between_rounds_exits_four_with_the_last_round() {
 /// `history --prune` says what it would delete and deletes nothing.
 #[test]
 fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
-    let dir = std::env::temp_dir().join(format!("spacedeck-prune-cli-{}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-prune-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let state = dir.join("spacedeck");
     std::fs::create_dir_all(&state).unwrap();
@@ -2367,7 +2383,7 @@ fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
 fn an_oversized_trail_names_the_prune_and_the_prune_recovers_it() {
     use std::io::Write as _;
 
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-oversized-trail-cli-{}",
         std::process::id()
     ));
@@ -2679,7 +2695,8 @@ fn serve_refuses_an_environment_token_that_differs_from_its_flag_before_binding(
 
 /// A scratch directory of this test's own, removed first.
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("spacedeck-usab-{}-{name}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-usab-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -2789,7 +2806,8 @@ fn an_unknown_host_is_pointed_at_the_inventory_before_the_override() {
 #[test]
 fn refusals_carry_the_code_the_contract_names() {
     // (argv, exit, code): .
-    let missing = std::env::temp_dir().join("spacedeck-usab-no-such-manifest.toml");
+    let missing =
+        spacedeck_test_support::scratch_root().join("spacedeck-usab-no-such-manifest.toml");
     let cases: &[(&[&str], i32, &str)] = &[
         (&["--json", "sync", "nope", "--plan"], 2, "not_found"),
         (&["--json", "job", "nonsense"], 2, "invalid_arguments"),
@@ -2895,7 +2913,7 @@ fn copy_fetch_and_wake_take_the_set_as_a_flag_too() {
 
 #[test]
 fn a_copy_plan_names_a_local_source_that_is_not_there() {
-    let missing = std::env::temp_dir().join("spacedeck-usab-missing-source");
+    let missing = spacedeck_test_support::scratch_root().join("spacedeck-usab-missing-source");
     let out = spacedeck(&[
         "--json",
         "copy",

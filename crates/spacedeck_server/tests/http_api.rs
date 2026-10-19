@@ -34,7 +34,7 @@ const TOKEN: &str = "correct-horse-battery-staple";
 static FIXTURE_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 fn private_fixture_dir(name: &str) -> std::path::PathBuf {
-    let mut temp_root = std::env::temp_dir();
+    let mut temp_root = spacedeck_test_support::scratch_root();
     if !temp_root.is_absolute() {
         temp_root = std::env::current_dir().unwrap().join(temp_root);
     }
@@ -156,7 +156,7 @@ fn local_machine_id() -> String {
 fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     const JOB: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
     const OTHER: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3G";
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-journal-{}-{name}-{}",
         std::process::id(),
         FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed)
@@ -229,7 +229,7 @@ work = ["h[1-6]"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-expired-{}-{name}-{serial}",
         std::process::id()
     ));
@@ -258,7 +258,7 @@ tags = ["gpu"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-free-{}-{name}-{serial}",
         std::process::id()
     ));
@@ -300,7 +300,7 @@ work = ["h[1-6]"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-{}-{name}-{serial}",
         std::process::id()
     ));
@@ -932,7 +932,8 @@ into = "~/fleet/{host}"
 work = ["h[1-6]"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
-    let dir = std::env::temp_dir().join(format!("spacedeck-http-sync-{}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-http-sync-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let deck = Spacedeck::new(
         config,
@@ -981,7 +982,7 @@ to = "@work:/tmp/spacedeck-watch-route"
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-watch-route-{}-{serial}",
         std::process::id()
     ));
@@ -1253,8 +1254,8 @@ async fn an_http_local_sync_and_copy_plans_use_bare_paths_without_ssh() {
     );
     let make_deck = || {
         let (config, inventory) = Inventory::from_toml(&text).unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-http-local-sync-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-http-local-sync-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Spacedeck::new(
             config,
@@ -1463,7 +1464,7 @@ async fn the_audit_trail_a_test_writes_is_the_fixture_s_and_not_the_operator_s()
         .expect("the fixture injects a log")
         .to_path_buf();
     assert!(
-        path.starts_with(std::env::temp_dir()),
+        path.starts_with(spacedeck_test_support::scratch_root()),
         "a test must never be able to write to {}",
         path.display()
     );
@@ -1856,7 +1857,8 @@ async fn the_bundle_is_served_only_when_one_was_built() {
 
     // With one, they are there and public — a bundle is code, not fleet data,
     // and a page that cannot load its own script has nothing to ask a token for.
-    let dir = std::env::temp_dir().join(format!("spacedeck-bundle-{}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-bundle-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("cockpit.js"), "export default async () => {};").unwrap();
     std::fs::write(dir.join("cockpit_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
@@ -2132,7 +2134,7 @@ work = ["h[1-6]"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-usage-{}-{name}-{serial}",
         std::process::id()
     ));
@@ -2413,7 +2415,7 @@ pair = ["h1", "h2"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-sync-narrow-{}-{serial}",
         std::process::id()
     ));
@@ -2765,8 +2767,9 @@ async fn every_refusal_under_the_api_is_json_with_a_code() {
 #[tokio::test]
 async fn the_listener_refusals_carry_codes_and_the_shell_is_untouched() {
     // The read-only token on a mutation: 403 `refused`, the MCP face's word.
+    let (readonly_deck, dir) = deck_with_dir("refusal-readonly");
     let (status, body) = call_two_token(
-        deck("refusal-readonly"),
+        readonly_deck,
         Request::builder()
             .method("POST")
             .uri("/api/v1/run")
@@ -2778,6 +2781,18 @@ async fn the_listener_refusals_carry_codes_and_the_shell_is_untouched() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "refused", "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("read-only token")),
+        "{body}"
+    );
+    assert!(
+        !dir.join("audit.jsonl").exists(),
+        "refusal wrote an audit record"
+    );
+    assert!(!dir.exists(), "refusal created plan-store state");
 
     // Outside `/api/v1` nothing changes: the shell's 404 is not the API's.
     let response = router(deck("refusal-shell"), TOKEN.to_owned())

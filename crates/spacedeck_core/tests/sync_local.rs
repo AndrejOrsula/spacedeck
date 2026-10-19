@@ -26,7 +26,7 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-sync-local-{}-{sequence}-{nonce}",
             std::process::id()
         ));
@@ -165,7 +165,7 @@ addr = "remote.example"
 "#,
     )
     .unwrap();
-    let hosts = vec![
+    let hosts = [
         inventory.get("local").unwrap().clone(),
         inventory.get("remote").unwrap().clone(),
     ];

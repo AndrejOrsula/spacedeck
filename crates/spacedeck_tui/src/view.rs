@@ -12,7 +12,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Row, Table, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Tabs, Wrap};
 
 use crate::app::{
     App, Face, InputKind, Overlay, RunField, View, capacity_policy_summary,
@@ -723,15 +723,26 @@ fn ellipsis(text: &str, width: usize) -> String {
         return String::new();
     };
     let mut used = 0;
-    let mut out: String = text
-        .chars()
-        .take_while(|c| {
+    let fits = text
+        .char_indices()
+        .find(|(_, c)| {
             used += c.width().unwrap_or(0);
-            used <= room
+            used > room
         })
-        .collect();
+        .map_or(text.len(), |(at, _)| at);
+    let mut out = text[..grapheme_floor(text, fits)].to_owned();
     out.push('…');
     out
+}
+
+/// `at`, or the start of the grapheme cluster it falls inside, so that a cut
+/// keeps a flag, an emoji sequence or a base and its marks whole.
+fn grapheme_floor(text: &str, at: usize) -> usize {
+    let mut cursor = unicode_segmentation::GraphemeCursor::new(at, text.len(), true);
+    match cursor.is_boundary(text, 0) {
+        Ok(false) => cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0),
+        Ok(true) | Err(_) => at,
+    }
 }
 
 /// An unread view's sentence.
@@ -1794,10 +1805,17 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
         );
         return;
     }
-    let rows: Vec<Row> = app
-        .run_results
+    // Table's block and header consume three rows; only the remaining rows can
+    // reach the backend, and no output cell is wider than the pane. Bound row
+    // construction and output formatting by that window instead of
+    // walking every retained answer on every frame.
+    let visible_rows = usize::from(areas[3].height.saturating_sub(3));
+    let output_cols = usize::from(areas[3].width);
+    let window: Vec<_> =
+        visible_run_rows(&app.run_results, visible_rows, app.result_cursor).collect();
+    let rows: Vec<Row> = window
         .iter()
-        .enumerate()
+        .copied()
         .map(|(index, result)| {
             let style = if result.exit == Some(0) {
                 Style::default().fg(palette.good)
@@ -1819,11 +1837,17 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
                 (None, Some(outcome)) => crate::app::status_word(outcome.status).to_owned(),
                 (None, None) => "-".to_owned(),
             };
+            let spans = run_output_spans(&result.output, output_cols);
             let output = match outcome.and_then(|outcome| outcome.error.as_deref()) {
-                Some(error) if result.output.trim().is_empty() => error.to_owned(),
-                _ => result.output.trim_end().replace('\n', " ⏎ "),
+                Some(error) if spans.is_empty() => Cell::from(Line::from(error)),
+                _ => Cell::from(Line::from(spans)),
             };
-            let row = Row::new(vec![format!("{mark}{}", result.hosts), exit, output]).style(style);
+            let row = Row::new(vec![
+                Cell::from(format!("{mark}{}", result.hosts)),
+                Cell::from(exit),
+                output,
+            ])
+            .style(style);
             if index == app.result_cursor {
                 row.style(style.add_modifier(Modifier::REVERSED))
             } else {
@@ -1836,9 +1860,11 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
         [
             Constraint::Length(
                 u16::try_from(
-                    app.run_results
+                    window
                         .iter()
-                        .map(|row| row.hosts.chars().count() + 1)
+                        .map(|(_, row)| {
+                            unicode_width::UnicodeWidthStr::width(row.hosts.as_str()) + 1
+                        })
                         .max()
                         .unwrap_or(6)
                         .clamp(6, 24),
@@ -1858,6 +1884,90 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
             .title("Results — d: detail  o: open output  D: mark for diff  !: rerun"),
     );
     frame.render_widget(table, areas[3]);
+}
+
+/// The rows a results pane of `visible_rows` rows shows, with their indices:
+/// from the top until the cursor would fall below the pane, then scrolled so
+/// that the cursor row is the last one shown.
+fn visible_run_rows(
+    rows: &[crate::ops::RunRow],
+    visible_rows: usize,
+    cursor: usize,
+) -> impl Iterator<Item = (usize, &crate::ops::RunRow)> {
+    let offset = cursor.saturating_sub(visible_rows.saturating_sub(1));
+    rows.iter().enumerate().skip(offset).take(visible_rows)
+}
+
+/// At most `max_cols` terminal columns of run output on one line, newlines
+/// shown as the table's marker.
+///
+/// Counted in display columns, as [`ellipsis`] counts them: a wide character
+/// takes two, and the cut falls on a grapheme boundary, so a combining mark
+/// stays with its character and a flag stays whole.
+/// Whitespace is held back until something visible follows it, so trailing
+/// blank lines draw nothing without being scanned; whitespace that alone
+/// fills the rest of the pane is drawn and clipped, since nothing after it
+/// could show. The spans borrow the retained answer, and the walk stops at the
+/// pane's width, so a large answer costs no more than a small one.
+fn run_output_spans(output: &str, max_cols: usize) -> Vec<Span<'_>> {
+    use unicode_width::UnicodeWidthChar as _;
+    const MARKER: &str = " ⏎ ";
+    const MARKER_COLS: usize = 3;
+    let mut left = max_cols;
+    // Zero-width characters take no columns, so the walk is bounded in
+    // characters as well.
+    let mut visits = max_cols.saturating_mul(8).saturating_add(8);
+    // Where the held whitespace starts, and the columns it would take.
+    let mut held: Option<(usize, usize)> = None;
+    let mut end = output.len();
+    for (at, c) in output.char_indices() {
+        if visits == 0 {
+            end = at;
+            break;
+        }
+        visits -= 1;
+        let cols = if c == '\n' {
+            MARKER_COLS
+        } else {
+            c.width().unwrap_or(0)
+        };
+        if c.is_whitespace() {
+            let (_, held_cols) = held.get_or_insert((at, 0));
+            *held_cols += cols;
+            if *held_cols > left {
+                held = None;
+                end = at + c.len_utf8();
+                break;
+            }
+        } else {
+            if let Some((_, held_cols)) = held.take() {
+                left -= held_cols;
+            }
+            if cols > left {
+                end = at;
+                break;
+            }
+            left -= cols;
+        }
+    }
+    if let Some((from, _)) = held {
+        end = from;
+    }
+    let end = grapheme_floor(output, end);
+    let mut spans = Vec::new();
+    for (index, part) in output[..end].split('\n').enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(MARKER));
+        }
+        if !part.is_empty() {
+            spans.push(Span::raw(part));
+        }
+    }
+    spans
+}
+
+fn visible_diff_lines(text: &str, visible_lines: usize) -> impl Iterator<Item = &str> {
+    text.lines().take(visible_lines)
 }
 
 /// A marked answer as a unified diff: against the majority answer with one
@@ -1899,8 +2009,8 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     app.with_diff(from, to, |text, hunks| {
-        let lines: Vec<Line> = text
-            .lines()
+        let visible_lines = usize::from(area.height.saturating_sub(2));
+        let lines: Vec<Line> = visible_diff_lines(text, visible_lines)
             .map(|line| {
                 let style = match line.as_bytes().first() {
                     Some(b'+') => Style::default().fg(palette.good),
@@ -1908,7 +2018,7 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
                     Some(b'@') => Style::default().fg(palette.accent),
                     _ => Style::default(),
                 };
-                Line::from(Span::styled(line.to_owned(), style))
+                Line::from(Span::styled(line, style))
             })
             .collect();
         let title = if hunks == 0 {
@@ -2570,6 +2680,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn run_render_uses_only_visible_rows_and_borrows_retained_output() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Run;
+        app.run_results = (0..10_000)
+            .map(|index| RunRow {
+                hosts: format!("host{index}"),
+                exit: Some(0),
+                output: if index == 0 {
+                    "first\nsecond\n".to_owned()
+                } else {
+                    format!("retained output {index}: {}", "x".repeat(1024))
+                },
+            })
+            .collect();
+
+        let window = visible_run_rows(&app.run_results, 3, 0).collect::<Vec<_>>();
+        assert_eq!(
+            window.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        // The window follows the cursor once it passes the last visible row.
+        let window = visible_run_rows(&app.run_results, 3, 9_999).collect::<Vec<_>>();
+        assert_eq!(
+            window.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            [9_997, 9_998, 9_999]
+        );
+        let source = &app.run_results[0].output;
+        let first = source.split('\n').next().unwrap();
+        let borrowed = run_output_spans(source, 100);
+        assert!(borrowed.iter().any(|span| {
+            span.content.as_ref().as_ptr() == first.as_ptr()
+                && span.content.as_ref().len() == first.len()
+        }));
+        // Output is cut at the pane width, on a character boundary.
+        let long = format!("é{}", "x".repeat(1 << 20));
+        let cut = run_output_spans(&long, 5);
+        assert_eq!(
+            cut.iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "éxxxx"
+        );
+        let lines = "a\nb\nc".repeat(1 << 16);
+        assert!(run_output_spans(&lines, 8).len() <= 8);
+        // Cut by display columns: a wide character takes two, and a
+        // combining mark stays with its character.
+        let text = |spans: Vec<Span<'_>>| {
+            spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(text(run_output_spans("甲乙丙", 5)), "甲乙");
+        assert_eq!(text(run_output_spans("e\u{301}xyz", 1)), "e\u{301}");
+        // A cut inside a grapheme cluster backs off to its start.
+        assert_eq!(text(run_output_spans("x\u{1F1F1}\u{1F1FA}y", 2)), "x");
+        // Trailing whitespace draws nothing; inner whitespace stays.
+        assert_eq!(text(run_output_spans("a\n \n\n", 80)), "a");
+        assert_eq!(text(run_output_spans("a\n b", 80)), "a ⏎  b");
+        assert!(run_output_spans(" \n\t\n", 80).is_empty());
+        // Neither a whitespace tail nor a run of zero-width marks is walked
+        // past the pane.
+        let tail = format!("a{}", "\n".repeat(1 << 20));
+        assert!(run_output_spans(&tail, 8).len() <= 8);
+        let marks = format!("a{}", "\u{301}".repeat(1 << 20));
+        assert!(text(run_output_spans(&marks, 8)).chars().count() <= 8 * 8 + 8);
+        let diff_text = (0..10_000).map(|_| "line\n").collect::<String>();
+        assert_eq!(visible_diff_lines(&diff_text, 3).count(), 3);
+
+        let rendered = screen_sized(&app, 100, 12);
+        assert!(rendered.contains("first ⏎ second"), "{rendered}");
+        assert!(rendered.contains("host1"), "{rendered}");
+        assert!(!rendered.contains("host2"), "{rendered}");
+        app.result_cursor = 9_999;
+        let rendered = screen_sized(&app, 100, 12);
+        assert!(rendered.contains("host9999"), "{rendered}");
+        assert!(!rendered.contains("host1 "), "{rendered}");
+
+        let mut diff_app = App::new(Vec::new());
+        diff_app.view = View::Run;
+        diff_app.run_results = vec![
+            RunRow {
+                hosts: "before".to_owned(),
+                exit: Some(0),
+                output: "before line\nshared\n".to_owned(),
+            },
+            RunRow {
+                hosts: "after".to_owned(),
+                exit: Some(0),
+                output: "after line\nshared\n".to_owned(),
+            },
+        ];
+        diff_app.diff_marks = vec![0, 1];
+        let diff_rendered = screen_sized(&diff_app, 100, 16);
+        assert!(diff_rendered.contains("-before line"), "{diff_rendered}");
+        assert!(diff_rendered.contains("+after line"), "{diff_rendered}");
     }
 
     #[test]
@@ -4121,6 +4330,7 @@ mod tests {
         assert_eq!(ellipsis("甲乙丙", 4), "甲…");
         assert_eq!(ellipsis("甲乙丙", 6), "甲乙丙");
         assert_eq!(ellipsis("e\u{301}xyz", 3), "e\u{301}x…");
+        assert_eq!(ellipsis("a\u{1F1F1}\u{1F1FA}bc", 3), "a…");
         assert_eq!(ellipsis("node[1-8]", 7), "node[1…");
         assert_eq!(ellipsis("abc", 0), "");
     }

@@ -53,7 +53,7 @@ addr = "h1"
 "#
     );
     let (config, inventory) = Inventory::from_toml(&text).unwrap();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-ws-bounds-{}-{serial}",
         std::process::id()
     ));
@@ -102,6 +102,30 @@ async fn header_socket(
     tokio_tungstenite::connect_async(request).await
 }
 
+async fn header_socket_until_released(
+    uri: &str,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match header_socket(uri).await {
+            Ok(socket) => return Ok(socket),
+            Err(error) if tokio::time::Instant::now() < deadline => {
+                let _ = error;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[tokio::test]
 async fn authenticated_socket_limit_releases_after_disconnect() {
     let (uri, server) = served(1, "uptime=1\n").await;
@@ -116,8 +140,7 @@ async fn authenticated_socket_limit_releases_after_disconnect() {
     }
 
     first.close(None).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let (mut replacement, _) = header_socket(&uri)
+    let (mut replacement, _) = header_socket_until_released(&uri)
         .await
         .expect("the disconnected socket released its permit");
     replacement.close(None).await.unwrap();
@@ -162,19 +185,23 @@ async fn first_frame_auth_transfers_the_permit_and_reports_refusal() {
     }
 
     first.close(None).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let (mut replacement, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
-    replacement
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            TOKEN.to_owned().into(),
-        ))
-        .await
-        .unwrap();
-    let sample = tokio::time::timeout(Duration::from_secs(2), replacement.next())
-        .await
-        .expect("the first socket's permit returned")
-        .expect("replacement stayed open")
-        .expect("replacement event was readable");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (mut replacement, sample) = loop {
+        let (mut replacement, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
+        replacement
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                TOKEN.to_owned().into(),
+            ))
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_millis(100), replacement.next()).await {
+            Ok(Some(Ok(sample))) if sample.is_text() => break (replacement, sample),
+            _ if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => panic!("the first socket's permit was not returned: {result:?}"),
+        }
+    };
     assert!(sample.is_text(), "{sample:?}");
     replacement.close(None).await.unwrap();
     server.abort();

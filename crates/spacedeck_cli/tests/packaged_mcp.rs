@@ -52,7 +52,8 @@ const READONLY_HTTP_CASES: [&str; 4] = [
 const FULL_HTTP_CASES: [&str; 11] = FULL_STDIO_CASES;
 const TOKEN: &str = "packaged-mcp-full-grant-fixture-token";
 const READONLY_TOKEN: &str = "packaged-mcp-readonly-fixture-token";
-const CASE_TIMEOUT: Duration = Duration::from_secs(45);
+// An upper bound per SDK call; a submit took over 45 s on a loaded gate host.
+const CASE_TIMEOUT: Duration = Duration::from_secs(120);
 static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 static TRANSCRIPT: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
@@ -71,7 +72,7 @@ struct Fixture {
     target_state: PathBuf,
     config: PathBuf,
     ssh_calls: PathBuf,
-    sentinels: Vec<(PathBuf, Option<Vec<u8>>)>,
+    sentinels: spacedeck_test_support::Sentinels,
     stdio_pids: Mutex<Vec<u32>>,
 }
 
@@ -82,7 +83,7 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-packaged-mcp-{}-{stamp:x}-{}",
             std::process::id(),
             FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
@@ -183,6 +184,12 @@ namespace = "packaged-mcp"
             machine_id = toml_string(&machine_id),
         );
         std::fs::write(&config, config_text).expect("write fixture config");
+        // Every child runs with XDG_STATE_HOME set, so spacedeck's state must
+        // land there and never in HOME's default location. Watching that
+        // default proves the redirection without reading the account's real
+        // state, which other spacedeck users change; the opt-in test
+        // below checks the real state as well.
+        let sentinels = spacedeck_test_support::Sentinels::capture(&home.join(".local/state"));
         Self {
             root,
             binary,
@@ -198,7 +205,7 @@ namespace = "packaged-mcp"
             target_state,
             config,
             ssh_calls,
-            sentinels: operator_sentinels(),
+            sentinels,
             stdio_pids: Mutex::new(Vec::new()),
         }
     }
@@ -253,16 +260,7 @@ namespace = "packaged-mcp"
     }
 
     fn assert_preserved(&self) {
-        for (path, expected) in &self.sentinels {
-            assert_eq!(
-                expected.as_ref(),
-                path.exists()
-                    .then(|| std::fs::read(path).expect("read sentinel"))
-                    .as_ref(),
-                "operator state changed: {}",
-                path.display()
-            );
-        }
+        self.sentinels.assert_unchanged();
         assert!(
             std::fs::read_to_string(&self.ssh_calls)
                 .unwrap_or_default()
@@ -1348,32 +1346,6 @@ fn toml_string(value: &str) -> String {
     serde_json::to_string(value).expect("encode TOML basic string")
 }
 
-fn operator_sentinels() -> Vec<(PathBuf, Option<Vec<u8>>)> {
-    let mut bases = Vec::new();
-    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-        bases.push(PathBuf::from(path));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        bases.push(PathBuf::from(home).join(".local/state"));
-    }
-    bases.sort();
-    bases.dedup();
-    ["audit.jsonl", "usage.tsv", "ledger.jsonl"]
-        .into_iter()
-        .flat_map(|name| {
-            bases
-                .iter()
-                .map(move |base| base.join("spacedeck").join(name))
-        })
-        .map(|path| {
-            let bytes = path
-                .exists()
-                .then(|| std::fs::read(&path).expect("read operator sentinel"));
-            (path, bytes)
-        })
-        .collect()
-}
-
 fn active_job_markers(root: &Path) -> bool {
     !active_job_ids(root).is_empty()
 }
@@ -1475,8 +1447,27 @@ async fn packaged_mcp_child_builders_preserve_all_private_xdg_roots() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
 async fn official_sdk_acceptance_against_selected_cli_binary() {
+    sdk_acceptance().await;
+}
+
+/// The acceptance run checks only its fixtures' private state homes.
+/// This opt-in variant also proves that the running account's real spacedeck
+/// state stays untouched. Anyone using spacedeck under the same account
+/// changes those files, so run it alone with `--ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "reads the account's real spacedeck state; run alone with --ignored"]
+async fn official_sdk_acceptance_leaves_the_operator_state_alone() {
+    let operator = spacedeck_test_support::Sentinels::capture_operator();
+    sdk_acceptance().await;
+    operator.assert_unchanged();
+}
+
+#[allow(clippy::too_many_lines)]
+async fn sdk_acceptance() {
+    // One run at a time: the transcript and evidence files are shared.
+    static RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _run = RUN.lock().await;
     TRANSCRIPT.lock().expect("transcript lock").clear();
     let binary = selected_binary();
     assert!(

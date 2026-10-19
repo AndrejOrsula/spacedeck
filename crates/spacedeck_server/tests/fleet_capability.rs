@@ -181,7 +181,7 @@ impl FixtureRoot {
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(std::env::temp_dir().join(format!(
+        Self(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-fleet-capability-{}-{label}-{suffix}",
             std::process::id()
         )))

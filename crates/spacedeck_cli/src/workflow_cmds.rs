@@ -401,6 +401,7 @@ async fn submit(cli: &crate::Cli, args: &WorkflowSubmitArgs) -> Result<ExitCode,
         axes: BTreeMap::new(),
         slots: 0,
         log_cap_bytes: spacedeck::launch::DEFAULT_LOG_CAP_BYTES,
+        memory_max_bytes: None,
         allow_degraded: false,
         max_tenants: Some(config.limits.max_tenants),
         id: job_id,
@@ -1116,7 +1117,7 @@ mod tests {
 
     #[test]
     fn plan_only_gate_mints_without_a_transport() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-workflow-plan-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -1146,8 +1147,8 @@ mod tests {
 
     #[test]
     fn request_files_are_bounded_before_json_parse() {
-        let path =
-            std::env::temp_dir().join(format!("spacedeck-workflow-test-{}", std::process::id()));
+        let path = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-workflow-test-{}", std::process::id()));
         fs::write(&path, vec![b' '; CONTROL_FILE_BYTES + 1]).unwrap();
         let result = read_json_file::<serde_json::Value>(&path, "request");
         let _ = fs::remove_file(&path);

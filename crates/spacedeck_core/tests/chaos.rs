@@ -38,8 +38,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, slots: u32) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("spacedeck-chaos-{}-{name}", std::process::id()));
+        let root = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-chaos-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         Self {

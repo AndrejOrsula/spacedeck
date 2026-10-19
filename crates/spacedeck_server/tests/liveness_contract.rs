@@ -222,7 +222,7 @@ impl FixtureRoot {
     fn new(label: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(std::env::temp_dir().join(format!(
+        Self(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-d075-server-{label}-{}-{suffix}",
             std::process::id()
         )))

@@ -3538,6 +3538,7 @@ dependencies = [
  "sigpipe",
  "spacedeck",
  "spacedeck_server",
+ "spacedeck_test_support",
  "spacedeck_tui",
  "tokio",
  "toml",
@@ -3574,6 +3575,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "spacedeck_test_support",
  "thiserror",
  "tokio",
  "toml",
@@ -3592,6 +3594,7 @@ dependencies = [
  "spacedeck",
  "spacedeck_cli",
  "spacedeck_server",
+ "spacedeck_test_support",
  "syn 2.0.119",
  "thiserror",
  "toml",
@@ -3613,12 +3616,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "spacedeck",
+ "spacedeck_test_support",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tower",
  "tower-http 0.7.0",
 ]
+
+[[package]]
+name = "spacedeck_test_support"
+version = "0.2.0"
 
 [[package]]
 name = "spacedeck_tui"
@@ -3636,7 +3644,9 @@ dependencies = [
  "serde_json",
  "spacedeck",
  "spacedeck_server",
+ "spacedeck_test_support",
  "tokio",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

@@ -719,6 +719,57 @@ async fn recorded_success_matches_native_jobs_detail_and_log_rows() {
 }
 
 #[wasm_bindgen_test]
+async fn sessions_and_config_dom_rows_match_test_backend() {
+    capture_dom_batch(move || {
+        use spacedeck::inventory::Theme;
+        use spacedeck_tui::app::{Face, View};
+        use spacedeck_tui::ops::{ConfigHostRow, SessionRow};
+
+        let mut sessions = App::new(Vec::new());
+        sessions.face = Face::Browser;
+        sessions.theme = Theme::Mono;
+        sessions.view = View::Sessions;
+        sessions.absorb_sessions(vec![SessionRow {
+            host: "edge".to_owned(),
+            name: "main".to_owned(),
+            backend: "zellij".to_owned(),
+            exited: false,
+        }]);
+
+        let mut config = App::new(Vec::new());
+        config.face = Face::Browser;
+        config.theme = Theme::Mono;
+        config.view = View::Config;
+        config.config_hosts = vec![ConfigHostRow {
+            name: "queue1".to_owned(),
+            addr: "queue1.tail".to_owned(),
+            tags: vec!["gpu".to_owned()],
+            gpus: 1,
+            slots: 1,
+            no_exec: false,
+            probe: None,
+        }];
+
+        for (name, app, marker) in [
+            ("sessions", &sessions, "main"),
+            ("config", &config, "queue1"),
+        ] {
+            let dom_rows = render_dom(name, app);
+            assert_eq!(
+                dom_rows,
+                render_test_backend_sized(app, WIDTH, HEIGHT),
+                "{name}: DOM differs from TestBackend"
+            );
+            assert!(
+                dom_rows.contains(marker),
+                "{name}: missing {marker}\n{dom_rows}"
+            );
+        }
+    })
+    .await;
+}
+
+#[wasm_bindgen_test]
 async fn sync_confirmation_matches_native_rows_and_preserves_approval() {
     capture_dom_batch(move || {
         sync_confirmation::verify(|app| {

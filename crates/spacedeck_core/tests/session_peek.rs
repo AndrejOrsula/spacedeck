@@ -74,7 +74,7 @@ impl Fixture {
             .expect("clock before epoch")
             .as_nanos();
         let serial = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-session-peek-{}-{stamp}-{serial}",
             std::process::id()
         ));

@@ -346,8 +346,8 @@ mod tests {
 
     #[cfg(feature = "system")]
     fn scratch(name: &str) -> UsageCounter {
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-usage-{}-{name}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-usage-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         UsageCounter::at(dir.join("usage.tsv"))
     }

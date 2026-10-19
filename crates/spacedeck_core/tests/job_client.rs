@@ -26,8 +26,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, slots: u32) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("spacedeck-client-{}-{name}", std::process::id()));
+        let root = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-client-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         Self::at_root(root, slots)
@@ -1849,7 +1849,7 @@ impl ResumeCapFixture {
         use std::os::unix::fs::DirBuilderExt as _;
 
         let id = spacedeck_core::job::JobId::mint();
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-client-{}-{name}-{}",
             std::process::id(),
             id.as_str()

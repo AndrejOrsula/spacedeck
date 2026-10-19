@@ -34,9 +34,15 @@ use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
 
 const API_TOKEN: &str = "x2-local-success-token";
-const EXERCISE_TIMEOUT: Duration = Duration::from_secs(60);
-const OP_TIMEOUT: Duration = Duration::from_secs(20);
-const PAYLOAD_LIFETIME: Duration = Duration::from_secs(5);
+// Generous bounds: they only catch hangs, and on a loaded shared host a
+// tight one turns scheduling delay into a failure.
+const EXERCISE_TIMEOUT: Duration = Duration::from_secs(300);
+const OP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the cancel and gang payloads live unless a test stops them first.
+/// Every test that starts one stops it, so this bounds only the cleanup wait
+/// after a failure; it must outlast the operations a test runs while the
+/// payload is expected to be alive.
+const PAYLOAD_LIFETIME: Duration = Duration::from_secs(30);
 static FIXTURE_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
@@ -53,7 +59,7 @@ struct Fixture {
 impl Fixture {
     fn new(name: &str) -> Self {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-x2-local-success-{}-{name}-{serial}",
             std::process::id()
         ));
@@ -327,7 +333,7 @@ async fn run_isolated_child(test_name: &str) -> bool {
     if std::env::var_os("SPACEDECK_LOCAL_SUCCESS_CHILD").is_some() {
         return false;
     }
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-x2-local-success-env-{}-{test_name}",
         std::process::id()
     ));
@@ -599,13 +605,15 @@ fn queue_manifest(name: &str) -> String {
 
 fn cancel_manifest(name: &str) -> String {
     format!(
-        "[manifest]\nname = \"{name}\"\non = \"target\"\n\n[job]\ncommand = [\"sleep\", \"5\"]\n"
+        "[manifest]\nname = \"{name}\"\non = \"target\"\n\n[job]\ncommand = [\"sleep\", \"{}\"]\n",
+        PAYLOAD_LIFETIME.as_secs()
     )
 }
 
 fn gang_manifest(name: &str) -> String {
     format!(
-        "[manifest]\nname = \"{name}\"\nkind = \"gang\"\non = \"target\"\nworkers = 1\nslots_per_job = 0\ncoord_port = 29501\non_worker_exit = \"notify\"\n\n[job]\ncommand = [\"sh\", \"-c\", \"printf gang\\\\n; sleep 5\"]\n"
+        "[manifest]\nname = \"{name}\"\nkind = \"gang\"\non = \"target\"\nworkers = 1\nslots_per_job = 0\ncoord_port = 29501\non_worker_exit = \"notify\"\n\n[job]\ncommand = [\"sh\", \"-c\", \"printf gang\\\\n; sleep {}\"]\n",
+        PAYLOAD_LIFETIME.as_secs()
     )
 }
 

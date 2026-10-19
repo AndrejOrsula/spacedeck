@@ -142,6 +142,8 @@ pub struct LaunchSpec {
     pub base64_decode_flag: String,
     /// Log size cap in bytes; zero disables the check.
     pub log_cap_bytes: u64,
+    /// Optional payload memory limit in bytes.
+    pub memory_max_bytes: Option<u64>,
     /// `PATH` the payload runs under, when the inventory sets one.
     ///
     /// Jobs run under `sh -c`, which sources no rc file, so a payload inherits
@@ -166,6 +168,7 @@ impl std::fmt::Debug for LaunchSpec {
             .field("setsid_wait", &self.setsid_wait)
             .field("base64_decode_flag", &self.base64_decode_flag)
             .field("log_cap_bytes", &self.log_cap_bytes)
+            .field("memory_max_bytes", &self.memory_max_bytes)
             .field("path", &self.path)
             .finish()
     }
@@ -190,6 +193,7 @@ impl LaunchSpec {
             setsid_wait: true,
             base64_decode_flag: "-d".to_owned(),
             log_cap_bytes: DEFAULT_LOG_CAP_BYTES,
+            memory_max_bytes: None,
             path: None,
         }
     }
@@ -399,6 +403,20 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "SD_STATE={}", sh_quote(spec.state_root.path()));
     let _ = writeln!(s, "SD_JOB={}", sh_quote(spec.job_id.as_str()));
     let _ = writeln!(s, "SD_DIR={}", sh_quote(&dir));
+    if spec.memory_max_bytes.is_some() {
+        // Refuse synchronously, before creating the job directory or handing
+        // the process to the detached supervisor, so the caller can release
+        // its slot lease on a definite prelaunch failure. The tools are looked
+        // up on the inventory PATH, which is where the payload looks for them
+        // too (`memory_backend_selection`).
+        let path = spec.path.as_deref().map_or_else(String::new, |path| {
+            format!("export PATH={}; ", sh_quote(path))
+        });
+        let _ = writeln!(
+            s,
+            "if ({path}{SYSTEMD_SCOPE_PROBE} || command -v prlimit >/dev/null 2>&1); then :; else {MEMORY_LIMIT_REFUSAL}; fi"
+        );
+    }
     let _ = writeln!(
         s,
         "mkdir -p \"$SD_STATE/jobs\" \"$SD_STATE/{}\"",
@@ -887,6 +905,11 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     if let Some(path) = &spec.path {
         let _ = writeln!(s, "export PATH={}", sh_quote(path));
     }
+    if spec.memory_max_bytes.is_some() {
+        // Choose the bound before the job's environment can change PATH, so
+        // the payload uses the tool the launch-time probe found, by path.
+        let _ = writeln!(s, "{}", memory_backend_selection());
+    }
     let _ = writeln!(s, "if [ -s \"$SD_DIR/env\" ]; then");
     // Read the whole record and split it here, rather than letting `read` do it
     // with `IFS='='`. Field splitting drops a single trailing delimiter, and a
@@ -934,7 +957,7 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
         let _ = writeln!(
             s,
             "cd -- {} || {{ echo 'spacedeck: cwd does not exist' >&2; exit 127; }}",
-            sh_quote(cwd)
+            cd_target(cwd)
         );
     }
     // Backgrounding a command in a POSIX shell sets SIGINT and SIGQUIT to
@@ -965,6 +988,8 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
             text.clone()
         }
     };
+
+    let command = render_payload_command(spec.memory_max_bytes, &command);
 
     if spec.setsid_wait {
         match &spec.command {
@@ -1007,6 +1032,69 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
         let _ = writeln!(s, "exit \"$SD_CODE\"");
     }
     Ok(s)
+}
+
+/// A job's `cwd` as a `cd` operand on the target.
+///
+/// A leading `~` or `~/` means the target account's home, as every shipped
+/// manifest writes it (`cwd = "~/projects/trainer"`). Quoting the whole path would
+/// hand `cd` a directory literally named `~`, so the home part is left to the
+/// target shell's `$HOME` and only the rest is quoted. Any other path, `~user`
+/// included, is passed literally.
+fn cd_target(cwd: &str) -> String {
+    if cwd == "~" {
+        "\"$HOME\"".to_owned()
+    } else if let Some(rest) = cwd.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", sh_quote(rest))
+    } else {
+        sh_quote(cwd)
+    }
+}
+
+/// Preserves the original command byte-for-byte when no limit was requested.
+fn render_payload_command(memory_max_bytes: Option<u64>, command: &str) -> String {
+    memory_max_bytes.map_or_else(
+        || command.to_owned(),
+        |bytes| memory_limited_command(bytes, command),
+    )
+}
+
+/// Exit status of a launch or payload script that cannot apply `memory_max`
+/// (`EX_UNAVAILABLE`). With [`MEMORY_LIMIT_UNAVAILABLE_MARKER`] on stderr the
+/// client reports [`crate::jobs::JobClientError::MemoryLimitUnavailable`].
+pub const MEMORY_LIMIT_UNAVAILABLE_EXIT: i32 = 69;
+
+/// The stderr text that goes with [`MEMORY_LIMIT_UNAVAILABLE_EXIT`].
+pub const MEMORY_LIMIT_UNAVAILABLE_MARKER: &str = "spacedeck: memory_max unavailable";
+
+/// True when a transient systemd scope can carry `MemoryMax`: the tool exists
+/// and a user manager answers over this session.
+const SYSTEMD_SCOPE_PROBE: &str =
+    "command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1";
+
+/// The refusal both scripts print when neither bound is available.
+const MEMORY_LIMIT_REFUSAL: &str = "echo 'spacedeck: memory_max unavailable (need a responding systemd user manager or prlimit)' >&2; exit 69";
+
+/// Picks the payload's memory bound on the PATH in force where it runs, the
+/// inventory PATH, before the job's own environment is applied: the same
+/// lookup as the launch-time probe, so a job that sets `PATH` cannot make the
+/// payload disagree with it. The chosen tool is kept by absolute path; one
+/// found through a relative `PATH` entry is anchored to the directory the
+/// lookup ran in, since the payload changes to the job's `cwd` before it runs.
+fn memory_backend_selection() -> String {
+    format!(
+        "SD_MEM_SYSTEMD=; SD_MEM_PRLIMIT=\nif {SYSTEMD_SCOPE_PROBE}; then\n  SD_MEM_SYSTEMD=$(command -v systemd-run)\nelif command -v prlimit >/dev/null 2>&1; then\n  SD_MEM_PRLIMIT=$(command -v prlimit)\nfi\ncase $SD_MEM_SYSTEMD in ''|/*) ;; *) SD_MEM_SYSTEMD=$PWD/$SD_MEM_SYSTEMD ;; esac\ncase $SD_MEM_PRLIMIT in ''|/*) ;; *) SD_MEM_PRLIMIT=$PWD/$SD_MEM_PRLIMIT ;; esac"
+    )
+}
+
+/// Adds a target-side process limit while preserving the shell fragment as one
+/// argument. The fragment then runs in its own `sh -c`, which sees the job's
+/// exported environment. Runs the tool [`memory_backend_selection`] chose.
+fn memory_limited_command(bytes: u64, command: &str) -> String {
+    let command = sh_quote(command);
+    format!(
+        "if [ -n \"$SD_MEM_SYSTEMD\" ]; then\n  \"$SD_MEM_SYSTEMD\" --user --scope -p MemoryMax={bytes} -- sh -c {command}\nelif [ -n \"$SD_MEM_PRLIMIT\" ]; then\n  \"$SD_MEM_PRLIMIT\" --as={bytes} -- sh -c {command}\nelse\n  {MEMORY_LIMIT_REFUSAL}\nfi"
+    )
 }
 
 /// The supervisor script: session one, outlives the payload, writes the truth.
@@ -3493,7 +3581,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let temp_root = std::env::temp_dir()
+        let temp_root = spacedeck_test_support::scratch_root()
             .canonicalize()
             .expect("temporary directory must resolve without symlinks");
         let base = temp_root.join(format!(
@@ -3655,8 +3743,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_log_read_stops_at_the_size_it_reports() {
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-log-read-grows-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-log-read-grows-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
         let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
@@ -3691,8 +3779,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_log_read_waits_out_a_trim_in_progress() {
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-log-read-trim-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-log-read-trim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
         let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
@@ -3735,8 +3823,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_log_read_the_generation_moved_under_is_read_again() {
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-log-read-moved-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-log-read-moved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
         let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
@@ -3809,6 +3897,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_tilde_cwd_resolves_against_the_target_home() {
+        let home = spacedeck_test_support::scratch("cwd-home");
+        std::fs::create_dir_all(home.join("ws rs/it's")).unwrap();
+        let odd = "$HOME `false` \n $(false)";
+        std::fs::create_dir_all(home.join(odd)).unwrap();
+        let resolve = |cwd: &str| {
+            let output = Command::new("/bin/dash")
+                .arg("-c")
+                .arg(format!("cd -- {} && pwd -P", cd_target(cwd)))
+                .env("HOME", &home)
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8(output.stdout).unwrap().trim().to_owned(),
+            )
+        };
+        let real = home.canonicalize().unwrap();
+        assert_eq!(resolve("~"), (true, real.display().to_string()));
+        assert_eq!(resolve("~/"), (true, real.display().to_string()));
+        // Expansions, substitutions and newlines after `~/` stay data.
+        assert_eq!(
+            resolve(&format!("~/{odd}")),
+            (true, real.join(odd).display().to_string())
+        );
+        assert_eq!(
+            resolve("~/ws rs/it's"),
+            (true, real.join("ws rs/it's").display().to_string())
+        );
+        assert_eq!(
+            resolve(&home.join("ws rs").display().to_string()),
+            (true, real.join("ws rs").display().to_string())
+        );
+        // `~user` and a tilde that is not leading stay literal.
+        assert!(!resolve("~nobody-spacedeck").0);
+        assert!(!resolve("ws rs/~").0);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     fn spec() -> LaunchSpec {
         LaunchSpec::new(
             StateRoot::new("/home/user", "m1"),
@@ -3816,6 +3945,168 @@ mod tests {
             RenderedCommand::Argv(vec!["sleep".to_owned(), "1".to_owned()]),
             meta(),
         )
+    }
+
+    /// Writes an executable fake tool `name` into `dir`.
+    fn install_fake(dir: &std::path::Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let file = dir.join(name);
+        std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// The payload's own order: select on the inventory PATH, then let the
+    /// job's environment replace PATH and enter the job's cwd, then run the
+    /// bounded command.
+    fn memory_payload(job_path: Option<&std::path::Path>) -> String {
+        let job_path = job_path.map_or_else(String::new, |path| {
+            format!("export PATH={}\n", sh_quote(path.to_str().unwrap()))
+        });
+        format!(
+            "{}\n{job_path}cd /\n{}",
+            memory_backend_selection(),
+            render_payload_command(Some(1024 * 1024), "printf payload")
+        )
+    }
+
+    /// Fake tool directories under `root`: `systemd` (a user manager and
+    /// `systemd-run`), `fallback` (no user manager, `prlimit`) and `neither`.
+    /// The chosen fake records its arguments in `$PATH_MARKER` and runs the
+    /// wrapped `sh -c` with `/bin/sh` itself: the PATH it inherits holds only
+    /// the fakes.
+    fn memory_backends(root: &std::path::Path) -> [std::path::PathBuf; 3] {
+        let dirs = ["systemd", "fallback", "neither"].map(|name| root.join(name));
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let [systemd, fallback, _] = &dirs;
+        install_fake(systemd, "systemctl", "exit 0");
+        install_fake(
+            systemd,
+            "systemd-run",
+            "printf '%s\n' \"$*\" >\"$PATH_MARKER\"; shift 6; exec /bin/sh \"$@\"",
+        );
+        install_fake(systemd, "prlimit", "echo unexpected-prlimit >&2; exit 98");
+        install_fake(fallback, "systemctl", "exit 1");
+        install_fake(
+            fallback,
+            "systemd-run",
+            "echo unexpected-systemd >&2; exit 98",
+        );
+        install_fake(
+            fallback,
+            "prlimit",
+            "printf '%s\n' \"$*\" >\"$PATH_MARKER\"; shift 3; exec /bin/sh \"$@\"",
+        );
+        dirs
+    }
+
+    /// Runs `script` under dash with `path` as PATH from `cwd`; returns the
+    /// output and the arguments the chosen fake recorded.
+    fn run_memory_payload(
+        script: &str,
+        path: &std::ffi::OsStr,
+        cwd: &std::path::Path,
+        marker: &std::path::Path,
+    ) -> (std::process::Output, String) {
+        let _ = std::fs::remove_file(marker);
+        let output = Command::new("/bin/dash")
+            .arg("-c")
+            .arg(script)
+            .current_dir(cwd)
+            .env("PATH", path)
+            .env("PATH_MARKER", marker)
+            .output()
+            .unwrap();
+        let recorded = std::fs::read_to_string(marker).unwrap_or_default();
+        (output, recorded)
+    }
+
+    #[test]
+    fn memory_limit_launch_renders_both_backends_and_refuses_without_either() {
+        let root = spacedeck_test_support::scratch("memory-max-launch");
+        let [_, _, neither] = memory_backends(&root);
+        let mut launch_spec = spec();
+        launch_spec.state_root = StateRoot::under(root.to_str().unwrap(), "memory-test");
+        launch_spec.memory_max_bytes = Some(1024 * 1024);
+        let rendered = launch(&launch_spec).unwrap();
+        for expected in [
+            "systemctl --user show-environment",
+            "\"$SD_MEM_SYSTEMD\" --user --scope -p MemoryMax=1048576 --",
+            "\"$SD_MEM_PRLIMIT\" --as=1048576 --",
+            "exit 69",
+        ] {
+            assert!(rendered.script.contains(expected), "missing {expected}");
+        }
+
+        let marker = root.join("called");
+        let (refused, _) =
+            run_memory_payload(&rendered.script, neither.as_os_str(), &root, &marker);
+        assert!(MEMORY_LIMIT_REFUSAL.contains(MEMORY_LIMIT_UNAVAILABLE_MARKER));
+        assert!(MEMORY_LIMIT_REFUSAL.ends_with(&format!("exit {MEMORY_LIMIT_UNAVAILABLE_EXIT}")));
+        assert_eq!(
+            refused.status.code(),
+            Some(MEMORY_LIMIT_UNAVAILABLE_EXIT),
+            "{refused:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("spacedeck: memory_max unavailable")
+        );
+        assert!(!root.join("memory-test/jobs").exists());
+
+        let (payload_refused, _) =
+            run_memory_payload(&memory_payload(None), neither.as_os_str(), &root, &marker);
+        assert_eq!(
+            payload_refused.status.code(),
+            Some(69),
+            "{payload_refused:?}"
+        );
+        assert_eq!(
+            render_payload_command(None, "echo original"),
+            "echo original"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn memory_limit_payload_prefers_systemd_and_falls_back_to_prlimit() {
+        let root = spacedeck_test_support::scratch("memory-max-backends");
+        let [systemd, fallback, _] = memory_backends(&root);
+        let marker = root.join("called");
+        for (path, expected) in [(&systemd, "MemoryMax=1048576"), (&fallback, "--as=1048576")] {
+            let (output, recorded) =
+                run_memory_payload(&memory_payload(None), path.as_os_str(), &root, &marker);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"payload");
+            assert!(recorded.contains(expected), "{recorded}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn memory_limit_payload_keeps_the_tool_chosen_on_the_inventory_path() {
+        let root = spacedeck_test_support::scratch("memory-max-path");
+        let [_, fallback, _] = memory_backends(&root);
+        let marker = root.join("called");
+        let bare = root.join("bare");
+        std::fs::create_dir(&bare).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", bare.join("sh")).unwrap();
+        for (script, path) in [
+            // A job that replaces PATH keeps the bound chosen on the inventory
+            // PATH: the payload runs the chosen tool by absolute path rather
+            // than looking again where only `sh` exists.
+            (memory_payload(Some(&bare)), fallback.as_os_str()),
+            // A tool found through a relative PATH entry still runs after the
+            // payload has left the directory the lookup ran in.
+            (memory_payload(None), std::ffi::OsStr::new("fallback")),
+        ] {
+            let (output, recorded) = run_memory_payload(&script, path, &root, &marker);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"payload");
+            assert!(recorded.contains("--as=1048576"), "{recorded}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3836,7 +4127,7 @@ mod tests {
     /// id. A made-up large number can fail with `EINVAL`/`EOVERFLOW` rather
     /// than the positive `ESRCH` proof the reclaim protocol requires.
     fn dead_process_group() -> u32 {
-        let marker = std::env::temp_dir().join(format!(
+        let marker = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-dead-pgid-{}-{}-{}",
             std::process::id(),
             job_id().as_str(),
@@ -3976,7 +4267,8 @@ mod tests {
         // was scheduled onto blind. A listed process that ended before its
         // group was read is simply gone, though, and must not fail the probe
         // by being the loop's last test.
-        let base = std::env::temp_dir().join(format!("spacedeck-gpu-probe-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-gpu-probe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = StateRoot::under(base.to_str().unwrap(), "machine");
         let probe = |name: &str, nvidia_smi: &str| {
@@ -4136,7 +4428,7 @@ mod tests {
         use crate::render::WireCommand;
         use std::path::PathBuf;
 
-        let base = std::env::temp_dir().join(format!(
+        let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-outcome-events-tail-{}",
             std::process::id()
         ));
@@ -4200,7 +4492,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::path::PathBuf;
 
-        let base = std::env::temp_dir().join(format!(
+        let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-outcome-stderr-tail-{}",
             std::process::id()
         ));
@@ -4302,8 +4594,8 @@ mod tests {
         // the recovery path is checked against a real shell and filesystem.
         use std::path::PathBuf;
 
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-launch-failure-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-launch-failure-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let root = StateRoot::under(base.to_str().unwrap(), "machine");
@@ -4378,8 +4670,8 @@ mod tests {
         use std::path::PathBuf;
         use std::time::{Duration, Instant};
 
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-same-id-gpu-race-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-same-id-gpu-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = StateRoot::under(base.to_str().unwrap(), "machine");
         let id = job_id();
@@ -4626,8 +4918,8 @@ mod tests {
 
     #[test]
     fn reclaiming_a_lost_tenant_preserves_live_sibling_reservations() {
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-reclaim-tenant-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-reclaim-tenant-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = StateRoot::under(base.to_str().unwrap(), "machine");
         let tenants = std::path::Path::new(root.path()).join("tenants");
@@ -4656,8 +4948,8 @@ mod tests {
 
     #[test]
     fn reclaim_cannot_remove_a_new_owner_after_the_slot_parent_is_replaced() {
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-reclaim-replaced-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-reclaim-replaced-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = StateRoot::under(base.to_str().unwrap(), "machine");
         let slot = std::path::Path::new(root.path()).join("slots/0");
@@ -4700,7 +4992,8 @@ mod tests {
         // The end-to-end property: whatever goes into `env`, the payload's
         // process sees the same bytes. Newlines and `$(...)` included — the
         // latter must arrive as text, not as an executed command.
-        let dir = std::env::temp_dir().join(format!("spacedeck-env-test-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-env-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -4841,7 +5134,7 @@ mod tests {
         // failing and then with it succeeding.
         use std::path::PathBuf;
 
-        let base = std::env::temp_dir().join(format!(
+        let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-status-unpublished-{}",
             std::process::id()
         ));
@@ -5060,7 +5353,8 @@ mod tests {
         // `sh -n` proves the script parses; this proves it does the thing.
         use std::io::Write as _;
 
-        let home = std::env::temp_dir().join(format!("spacedeck-store-{}", std::process::id()));
+        let home = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let root = StateRoot::new(home.to_str().unwrap(), "m");
@@ -5120,7 +5414,7 @@ mod tests {
     fn a_manifest_store_refuses_nuls_in_frame_boundaries() {
         use std::io::Write as _;
 
-        let home = std::env::temp_dir().join(format!(
+        let home = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-manifest-nul-boundaries-{}",
             std::process::id()
         ));
@@ -5201,7 +5495,7 @@ mod tests {
     fn a_manifest_store_refuses_colliding_frame_and_body_temps() {
         use std::io::Write as _;
 
-        let home = std::env::temp_dir().join(format!(
+        let home = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-manifest-temp-collision-{}",
             std::process::id()
         ));
@@ -5307,7 +5601,7 @@ mod tests {
         use std::io::Write as _;
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-        let home = std::env::temp_dir().join(format!(
+        let home = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-manifest-owner-mismatch-{}",
             std::process::id()
         ));

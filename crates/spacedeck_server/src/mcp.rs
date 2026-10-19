@@ -380,7 +380,7 @@ impl Spacedeck {
                 .await
                 // Typed, like the lookup above: a read that timed out keeps
                 // its host and retryability instead of a bare internal error.
-                .map_err(|e| ErrorData::from(crate::operations::coordinated_job_client_error(e)))?;
+                .map_err(|e| ErrorData::from(crate::state::coordinated_job_client_error(e)))?;
             return Ok(Json(answers::JobLogs {
                 schema: answers::schema(),
                 job_id: id,
@@ -2911,7 +2911,7 @@ on = "gone"
 
     #[tokio::test]
     async fn partial_gang_resume_refuses_before_gate_or_workload_calls() {
-        let base = std::env::temp_dir().join(format!(
+        let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-mcp-resume-partial-{}",
             std::process::id()
         ));
@@ -2991,7 +2991,7 @@ on = "gone"
 
     #[tokio::test]
     async fn unreachable_inventory_host_refuses_gang_resume() {
-        let base = std::env::temp_dir().join(format!(
+        let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-mcp-resume-unreachable-{}",
             std::process::id()
         ));
@@ -3070,7 +3070,7 @@ on = "gone"
 
     #[tokio::test]
     async fn complete_gang_resume_is_a_zero_mutation_preview() {
-        let base = std::env::temp_dir().join(format!(
+        let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-mcp-resume-complete-{}",
             std::process::id()
         ));
@@ -3521,8 +3521,8 @@ slots_per_job = 1
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-mcp-{name}-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-mcp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         base
     }
@@ -4813,7 +4813,7 @@ mod answer_schema_tests {
     /// One host that runs commands on this machine and one that never
     /// answers, with an audit log so a run can be replayed.
     fn deck(name: &str) -> (super::Spacedeck, std::path::PathBuf) {
-        let base = std::env::temp_dir().join(format!(
+        let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-answer-schema-{name}-{}",
             std::process::id()
         ));

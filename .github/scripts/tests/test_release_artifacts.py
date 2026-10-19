@@ -1,0 +1,87 @@
+"""Pairing and digest tests for release archives and checksum files."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "check-release-artifacts.py"
+SPEC = importlib.util.spec_from_file_location("check_release_artifacts", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+check_release_artifacts = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = check_release_artifacts
+SPEC.loader.exec_module(check_release_artifacts)
+
+
+class ReleaseArtifactsTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="spacedeck-release-artifacts-")
+        self.directory = Path(self.temporary.name)
+        self.archives = {}
+        for name, contents in (
+            ("spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz", b"x86 archive"),
+            ("spacedeck-0.2.0-aarch64-unknown-linux-musl.tar.gz", b"arm archive"),
+        ):
+            archive = self.directory / name
+            archive.write_bytes(contents)
+            self.archives[name] = archive
+            checksum = self.directory / f"{name}.sha256"
+            checksum.write_text(
+                f"{hashlib.sha256(contents).hexdigest()}  {name}\n", encoding="ascii"
+            )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_accepts_two_correct_archive_checksum_pairs(self):
+        self.assertEqual(check_release_artifacts.check_artifacts(self.directory), 2)
+
+    def test_accepts_single_pair_for_matrix_build_job(self):
+        second = "spacedeck-0.2.0-aarch64-unknown-linux-musl.tar.gz"
+        (self.archives[second]).unlink()
+        (self.directory / f"{second}.sha256").unlink()
+        self.assertEqual(check_release_artifacts.check_artifacts(self.directory, 1), 1)
+
+    def test_rejects_missing_checksum_for_archive(self):
+        (self.directory / "spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz.sha256").unlink()
+        with self.assertRaisesRegex(check_release_artifacts.ArtifactError, "exactly 2 release checksums"):
+            check_release_artifacts.check_artifacts(self.directory)
+
+    def test_rejects_unpaired_checksum_even_when_counts_match(self):
+        (self.directory / "spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz.sha256").unlink()
+        (self.directory / "spacedeck-0.2.0-extra.tar.gz.sha256").write_text(
+            f"{'0' * 64}  spacedeck-0.2.0-extra.tar.gz\n", encoding="ascii"
+        )
+        with self.assertRaisesRegex(check_release_artifacts.ArtifactError, "unpaired checksum"):
+            check_release_artifacts.check_artifacts(self.directory)
+
+    def test_rejects_checksum_that_names_the_other_archive(self):
+        checksum = self.directory / "spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz.sha256"
+        other = self.archives["spacedeck-0.2.0-aarch64-unknown-linux-musl.tar.gz"]
+        checksum.write_text(
+            f"{hashlib.sha256(other.read_bytes()).hexdigest()}  {other.name}\n", encoding="ascii"
+        )
+        with self.assertRaisesRegex(check_release_artifacts.ArtifactError, "must contain one SHA-256 line naming"):
+            check_release_artifacts.check_artifacts(self.directory)
+
+    def test_rejects_digest_mismatch(self):
+        checksum = self.directory / "spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz.sha256"
+        checksum.write_text(f"{'0' * 64}  {checksum.name[:-7]}\n", encoding="ascii")
+        with self.assertRaisesRegex(check_release_artifacts.ArtifactError, "checksum does not match"):
+            check_release_artifacts.check_artifacts(self.directory)
+
+    def test_rejects_symlinked_archive(self):
+        archive = self.archives["spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz"]
+        payload = self.directory / "payload"
+        archive.rename(payload)
+        archive.symlink_to(payload)
+        with self.assertRaisesRegex(check_release_artifacts.ArtifactError, "not a regular file"):
+            check_release_artifacts.check_artifacts(self.directory)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1388,8 +1388,8 @@ mod tests {
     use super::*;
 
     fn store(name: &str) -> PlanStore {
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-plans-{}-{name}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-plans-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         PlanStore::at(dir)
     }
@@ -1541,7 +1541,8 @@ mod tests {
     #[test]
     fn a_store_that_was_never_written_lists_nothing_rather_than_failing() {
         let store = PlanStore::at(
-            std::env::temp_dir().join(format!("spacedeck-plans-absent-{}", std::process::id())),
+            spacedeck_test_support::scratch_root()
+                .join(format!("spacedeck-plans-absent-{}", std::process::id())),
         );
         assert!(store.pending(1).unwrap().is_empty());
     }

@@ -23,7 +23,7 @@ struct DecoderFixture {
 
 impl DecoderFixture {
     fn new() -> Self {
-        let directory = std::env::temp_dir().join(format!(
+        let directory = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-telemetry-wire-{}",
             ulid::Ulid::generate()
         ));

@@ -68,7 +68,7 @@ async fn rest_and_mcp_job_lookup_preserves_unavailable_host_evidence() {
         config,
         inventory,
         Arc::new(Unavailable),
-        spacedeck::plan::PlanStore::at(std::env::temp_dir().join(format!(
+        spacedeck::plan::PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-lookup-plan-unused-{}",
             std::process::id()
         ))),
@@ -263,7 +263,7 @@ async fn rest_cancel_of_a_job_whose_host_did_not_answer_is_unavailable() {
         config,
         inventory,
         Arc::new(Unavailable),
-        spacedeck::plan::PlanStore::at(std::env::temp_dir().join(format!(
+        spacedeck::plan::PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-cancel-plan-unused-{}",
             std::process::id()
         ))),
@@ -445,7 +445,7 @@ async fn a_stalled_host_is_unavailable_within_the_read_deadline_on_both_faces() 
         config,
         inventory,
         Arc::new(Stalled),
-        spacedeck::plan::PlanStore::at(std::env::temp_dir().join(format!(
+        spacedeck::plan::PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-stalled-plan-unused-{}",
             std::process::id()
         ))),
@@ -558,7 +558,7 @@ async fn a_gang_watch_over_a_stalled_host_is_unavailable_within_the_read_deadlin
         config,
         inventory,
         Arc::new(StalledAfterProbe::default()),
-        spacedeck::plan::PlanStore::at(std::env::temp_dir().join(format!(
+        spacedeck::plan::PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-stalled-gang-plan-unused-{}",
             std::process::id()
         ))),
@@ -631,7 +631,8 @@ fn offline_deck(name: &str) -> spacedeck_server::Spacedeck {
 
 /// As [`offline_deck`], over an inventory of the caller's choosing.
 fn offline_deck_over(name: &str, inventory: &str) -> spacedeck_server::Spacedeck {
-    let dir = std::env::temp_dir().join(format!("spacedeck-faces-{}-{name}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-faces-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (config, inventory) = spacedeck::Inventory::from_toml(inventory).unwrap();

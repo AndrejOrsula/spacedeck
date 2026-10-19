@@ -13,7 +13,7 @@ use spacedeck_core::sync::{
 use spacedeck_core::transport::OUTPUT_CEILING_BYTES;
 
 fn scratch(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
+    let path = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-sync-process-{}-{name}",
         std::process::id()
     ));

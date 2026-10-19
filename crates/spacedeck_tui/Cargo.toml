@@ -39,6 +39,7 @@ futures.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
 # The browser's wall clock, for a plan's remaining lifetime. A wasm32 build has
@@ -52,6 +53,7 @@ js-sys = { version = "0.3", optional = true }
 reqwest = { workspace = true, optional = true, features = ["rustls"] }
 
 [dev-dependencies]
+spacedeck_test_support.workspace = true
 axum.workspace = true
 spacedeck_server.workspace = true
 tokio = { workspace = true }

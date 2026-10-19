@@ -670,8 +670,8 @@ mod tests {
         let absent = from_ring(None, "target", None, None, 3_000, "server");
         assert_eq!(absent.read_by, "server");
         assert!(absent.error.as_deref().unwrap().contains("unavailable"));
-        let root =
-            std::env::temp_dir().join(format!("spacedeck-diagnostics-{}", std::process::id()));
+        let root = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-diagnostics-{}", std::process::id()));
         let ring = crate::ring::Ring::at(&root, 8);
         let empty = from_ring(
             Some(&ring),

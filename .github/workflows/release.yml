@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 env:
-  MSRV: "1.90"
+  MSRV: "1.92"
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Native and WASM commands use the checked-out workspace target. Each build
   # matrix target has a private cross-output directory below its job root.
@@ -201,6 +201,8 @@ jobs:
           tar czf "$archive" "$staging"
           sha256sum "$archive" > "${archive}.sha256"
 
+          python3 -B .github/scripts/check-release-artifacts.py . --expected-count 1
+
           native=()
           if [[ "$TARGET" == x86_64-unknown-linux-musl ]]; then
             native=(--run-native)
@@ -245,13 +247,7 @@ jobs:
       - name: verify downloaded archives before release creation
         run: |
           set -euo pipefail
-          mapfile -t archives < <(find artifacts -maxdepth 1 -type f -name 'spacedeck-*.tar.gz' -print)
-          test "${#archives[@]}" -eq 2
-          mapfile -t checksums < <(find artifacts -maxdepth 1 -type f -name 'spacedeck-*.tar.gz.sha256' -print)
-          test "${#checksums[@]}" -eq 2
-          for checksum in "${checksums[@]}"; do
-            (cd artifacts && sha256sum --check --strict "$(basename "$checksum")")
-          done
+          python3 -B .github/scripts/check-release-artifacts.py artifacts
 
       # The notes come from the hand-written changelog.  A draft is the last
       # review point before an operator publishes it.

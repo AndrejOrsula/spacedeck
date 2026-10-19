@@ -365,6 +365,45 @@ impl From<spacedeck::jobs::JobClientError> for FaceError {
     }
 }
 
+/// Preserve the typed classification and diagnostic while exposing the
+/// failure-origin host and retryability when the job client knows them.
+pub(crate) fn coordinated_job_client_error(error: spacedeck::jobs::JobClientError) -> FaceError {
+    let host = error.host().map(str::to_owned);
+    let (source_code, retryable) = match &error {
+        spacedeck::jobs::JobClientError::Transport(transport) => {
+            (None, Some(transport.is_retryable()))
+        }
+        // Neither is worth a retry: acknowledged progress must be reconciled
+        // first, and a target that answered with a failed command will answer
+        // the same again (the CLI says so too).
+        spacedeck::jobs::JobClientError::AcknowledgedRunProgress { .. }
+        | spacedeck::jobs::JobClientError::RemoteFailed { .. } => (None, Some(false)),
+        spacedeck::jobs::JobClientError::PartialGangLaunch { source, .. } => (
+            Some(FaceError::from(source.as_ref().clone()).code),
+            Some(false),
+        ),
+        _ => (None, None),
+    };
+    let mut face_error = FaceError::from(error);
+    if let Some(source_code) = source_code {
+        face_error.code = source_code;
+    }
+    if face_error.code == spacedeck::contract::ErrorCode::Unreachable {
+        face_error.kind = FaceErrorKind::Internal;
+    }
+    if host.is_some() || retryable.is_some() {
+        let mut data = serde_json::json!({"code": face_error.code});
+        if let Some(host) = host {
+            data["host"] = serde_json::json!(host);
+        }
+        if let Some(retryable) = retryable {
+            data["retryable"] = serde_json::json!(retryable);
+        }
+        face_error.data = Some(data);
+    }
+    face_error
+}
+
 /// What [`Spacedeck::resolve_cancel`] found, owned.
 ///
 /// The server's copy of [`spacedeck::jobs::CancelResolution`], with the hosts
@@ -1979,7 +2018,7 @@ addr = "10.254.0.3"
 "#,
         )
         .unwrap();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-state-trends-{}-{name}",
             std::process::id()
         ));
@@ -2065,7 +2104,7 @@ addr = "10.254.0.5"
 tags = ["gpu"]
 "#;
         let (config, inventory) = Inventory::from_toml(text).unwrap();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-state-tests-{}-{name}",
             std::process::id()
         ));
@@ -2101,7 +2140,7 @@ tags = ["gpu"]
 
     #[test]
     fn wake_approval_binds_target_mac_without_sending_packets() {
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-wake-approval-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2208,7 +2247,7 @@ tags = ["gpu"]
             )
         }
 
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-recovery-approval-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2239,7 +2278,7 @@ tags = ["gpu"]
     #[cfg(unix)]
     #[test]
     fn changing_local_backend_or_execution_path_invalidates_an_existing_approval() {
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-local-approval-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

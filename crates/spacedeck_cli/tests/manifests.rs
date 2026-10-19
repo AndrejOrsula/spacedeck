@@ -12,7 +12,7 @@ use std::time::Duration;
 static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn fixture_dir(kind: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-manifests-{kind}-{}-{}",
         std::process::id(),
         FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -114,7 +114,8 @@ mkpath = true
 fn config_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("spacedeck-manifests-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-manifests-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, CONFIG).unwrap();

@@ -473,6 +473,19 @@ pub struct SessionSample {
     pub idle: SessionIdle,
 }
 
+/// Space on the filesystem holding one path a placement needs.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskPathSample {
+    /// The path as the manifest or inventory names it (`~` is the target
+    /// account's home).
+    pub path: String,
+    /// Total size of its filesystem, in kibibytes.
+    pub total_kb: u64,
+    /// Free space on its filesystem, in kibibytes.
+    pub available_kb: u64,
+}
+
 /// One host's telemetry at one moment.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -499,6 +512,14 @@ pub struct HostSample {
     /// Free space on that filesystem, in kibibytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_available_kb: Option<u64>,
+    /// The filesystems a placement round measured for a manifest's job
+    /// working directory and the host's state root. Empty outside a
+    /// placement round that needs them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_paths: Vec<DiskPathSample>,
+    /// Required paths whose filesystem could not be measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_path_errors: Vec<String>,
     /// Account executing the probe; absent in legacy samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_user: Option<String>,
@@ -570,6 +591,23 @@ fn is_zero_u64(n: &u64) -> bool {
 }
 
 impl HostSample {
+    /// The least free space among the filesystems a placement needs.
+    ///
+    /// The per-path figures when the round measured them, else the HOME
+    /// filesystem's; `None` when a required path could not be measured or
+    /// nothing was.
+    #[must_use]
+    pub fn required_disk_available_kb(&self) -> Option<u64> {
+        if !self.disk_path_errors.is_empty() {
+            return None;
+        }
+        self.disk_paths
+            .iter()
+            .map(|disk| disk.available_kb)
+            .min()
+            .or(self.disk_available_kb)
+    }
+
     /// Parses the probe's output for one host.
     #[must_use]
     pub fn parse(host: &Host, stdout: &str) -> Self {
@@ -1429,8 +1467,8 @@ gpu_procs=0
     #[cfg(unix)]
     #[test]
     fn the_sweep_reports_a_gpu_inventory_that_failed() {
-        let base =
-            std::env::temp_dir().join(format!("spacedeck-gpu-inventory-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-gpu-inventory-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let bin = base.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1971,7 +2009,8 @@ mod session_policy_tests {
         // The idle age is the field before the PID in either form.
         // Synthetic rows preserve both forms and the parser cases.
         // reported the login time as a ten-hour idle.
-        let base = std::env::temp_dir().join(format!("spacedeck-who-{}", std::process::id()));
+        let base = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-who-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let bin = base.join("bin");
         std::fs::create_dir_all(&bin).unwrap();

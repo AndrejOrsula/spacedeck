@@ -1003,7 +1003,8 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn pruning_a_trail_keeps_every_newer_record_byte_for_byte() {
-        let dir = std::env::temp_dir().join(format!("spacedeck-prune-{}", std::process::id()));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-prune-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("audit.jsonl");
@@ -1234,7 +1235,7 @@ mod tests {
 
     #[cfg(feature = "system")]
     fn temp_log() -> AuditLog {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-audit-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

@@ -45,6 +45,7 @@ toml.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+spacedeck_test_support.workspace = true
 rmcp = { workspace = true, features = [
     "client",
     "transport-child-process",

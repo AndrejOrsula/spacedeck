@@ -3769,7 +3769,7 @@ Host *
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let path = std::env::temp_dir().join(format!(
+        let path = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-ssh-{name}-{}-{stamp}",
             std::process::id()
         ));
@@ -4404,7 +4404,7 @@ Host *
     fn timeout_marker_shell_ownership_is_exclusive_and_cleanup_is_narrow() {
         use std::process::Command;
 
-        let directory = std::env::temp_dir().join(format!(
+        let directory = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-timeout-marker-{}",
             crate::job::JobId::mint()
         ));

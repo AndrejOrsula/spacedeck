@@ -20,7 +20,7 @@ fn scratch_root() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-fish-completion-{}-{nanos}",
         std::process::id()
     ));

@@ -18,7 +18,7 @@ permissions:
 env:
   # Must agree with rust-toolchain.toml.  The shared gate uses that file for
   # Cargo, while this value lets the action install the same toolchain first.
-  MSRV: "1.90"
+  MSRV: "1.92"
   CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
 

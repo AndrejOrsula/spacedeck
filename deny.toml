@@ -126,6 +126,10 @@ license-files = [{ path = "LICENSE", hash = 0xbd0e_ed23 }]
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# A path-only dependency is a wildcard too. Allowed only where cargo-deny
+# allows it with this switch: in an unpublished crate, or as a dev-dependency,
+# which Cargo strips on packaging — the shape of `spacedeck_test_support`.
+allow-wildcard-paths = true
 # Nothing is banned outright yet. The list exists so that a decision to keep a
 # crate out — a TLS stack, a runtime — is recorded here rather than in somebody's
 # memory of a code review.

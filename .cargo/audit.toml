@@ -1,0 +1,17 @@
+# cargo-audit reads the whole lockfile, including entries cargo-deny's
+# feature-resolved graph never reaches, so it is the stricter of the two
+# advisory checks. The exceptions are exactly
+# deny.toml's, with the same reasons; anything else fails the native gate.
+[advisories]
+ignore = [
+    # RUSTSEC-2023-0071 (rsa, Marvin timing side channel): no fixed version
+    # exists. spacedeck is an SSH client that tries ed25519 first; the RSA
+    # fallback stays supported. Re-judge when russh drops rsa or rsa ships a
+    # constant-time release.
+    "RUSTSEC-2023-0071",
+    # RUSTSEC-2026-0253 (lru 0.16.4, unsound `pop()`): reached only through
+    # ratzilla -> beamterm in the wasm cockpit, which never calls `pop()`, and
+    # wasm aborts rather than unwinding. Re-judge when ratzilla or beamterm
+    # moves to lru 0.18.
+    "RUSTSEC-2026-0253",
+]

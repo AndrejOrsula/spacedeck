@@ -345,8 +345,8 @@ mod tests {
     }
 
     fn host(name: &str) -> crate::Host {
-        let root =
-            std::env::temp_dir().join(format!("spacedeck-listing-{}-{name}", std::process::id()));
+        let root = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-listing-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         crate::Host {

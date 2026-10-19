@@ -12,6 +12,8 @@ readonly SCRIPT_DIR
 ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 readonly ROOT
 readonly CARGO_DENY_VERSION="0.20.2"
+readonly CARGO_AUDIT_VERSION="0.22.2"
+readonly CARGO_MACHETE_VERSION="0.9.2"
 # Firefox archive hash from Mozilla's release SHA256SUMS for 155.0.1,
 # linux-x86_64/en-US; geckodriver hash from the official v0.37.1 GitHub
 # release asset digest.  Keep the URLs below paired with these values.
@@ -25,6 +27,7 @@ tool_root() {
 }
 
 use_local_tools() {
+    (( LOCAL_TOOLS_CONFIGURED == 0 )) || return 0
     local root
     root="$(tool_root)"
     mkdir -p "$root/bin"
@@ -32,6 +35,7 @@ use_local_tools() {
     if [[ -n "${GITHUB_PATH:-}" ]]; then
         printf '%s\n' "$root/bin" >> "$GITHUB_PATH"
     fi
+    LOCAL_TOOLS_CONFIGURED=1
 }
 
 cd "$ROOT"
@@ -95,11 +99,50 @@ ensure_cargo_deny() {
     printf 'cargo-deny: %s\n' "$CARGO_DENY_VERSION"
 }
 
+ensure_cargo_audit() {
+    use_local_tools
+    if ! tool_reports_version cargo-audit "$CARGO_AUDIT_VERSION"; then
+        cargo install cargo-audit --root "$(tool_root)" \
+            --version "$CARGO_AUDIT_VERSION" --locked --force
+    fi
+
+    if ! tool_reports_version cargo-audit "$CARGO_AUDIT_VERSION"; then
+        printf 'cargo-audit is not the pinned version (%s)\n' "$CARGO_AUDIT_VERSION" >&2
+        return 1
+    fi
+    printf 'cargo-audit: %s\n' "$CARGO_AUDIT_VERSION"
+}
+
+tool_reports_bare_version() {
+    local program="$1"
+    local expected="$2"
+    local actual
+
+    command -v "$program" >/dev/null 2>&1 || return 1
+    actual="$($program --version 2>/dev/null | awk 'NR == 1 { print; exit }')"
+    [[ "$actual" == "$expected" ]]
+}
+
+ensure_cargo_machete() {
+    use_local_tools
+    if ! tool_reports_bare_version cargo-machete "$CARGO_MACHETE_VERSION"; then
+        cargo install cargo-machete --root "$(tool_root)" \
+            --version "$CARGO_MACHETE_VERSION" --locked --force
+    fi
+
+    if ! tool_reports_bare_version cargo-machete "$CARGO_MACHETE_VERSION"; then
+        printf 'cargo-machete is not the pinned version (%s)\n' "$CARGO_MACHETE_VERSION" >&2
+        return 1
+    fi
+    printf 'cargo-machete: %s\n' "$CARGO_MACHETE_VERSION"
+}
+
 CI_ROOT=
 CI_TMPDIR=
 CI_MANAGED_ROOT=0
 CI_ROOT_CREATED=0
 CI_TMPDIR_CREATED=0
+LOCAL_TOOLS_CONFIGURED=0
 
 cleanup_ci_roots() {
     local status=$?
@@ -186,9 +229,10 @@ setup_ci_environment() {
         export NPM_CONFIG_CACHE="$CI_ROOT/npm-cache" COREPACK_HOME="$CI_ROOT/corepack"
         export SCCACHE_DIR="$CI_ROOT/sccache" CROSS_HOME="$CI_ROOT/cross"
         export SPACEDECK_CI_TOOLS="$CI_ROOT/tools"
-        # Ignore an inherited target cache; use the workspace target by default.
+        # Ignore an inherited target cache; keep Cargo output inside this
+        # invocation's private root so concurrent sessions cannot share it.
         # A caller may opt into another target explicitly with SPACEDECK_CI_TARGET_DIR.
-        export CARGO_TARGET_DIR="${SPACEDECK_CI_TARGET_DIR:-$ROOT/target}"
+        export CARGO_TARGET_DIR="${SPACEDECK_CI_TARGET_DIR:-$CI_ROOT/target}"
     fi
     export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
     export TMPDIR="$CI_TMPDIR" TMP="$CI_TMPDIR" TEMP="$CI_TMPDIR"
@@ -227,7 +271,22 @@ check_state_sentinels() {
     printf 'audit, usage and ledger state sentinels untouched\n'
 }
 
+check_worktree_unchanged() {
+    local before="$1"
+    local after
+    after="$(git status --porcelain --untracked-files=all)"
+    if [[ "$before" != "$after" ]]; then
+        printf 'worktree changed during native tests\n' >&2
+        printf '%s\n' '--- before tests ---' >&2
+        printf '%s\n' "$before" >&2
+        printf '%s\n' '--- after tests ---' >&2
+        printf '%s\n' "$after" >&2
+        return 1
+    fi
+}
+
 run_native_gate() {
+    local worktree_before
     python3 -B -m unittest discover -s .github/scripts/tests
     cargo fmt --all --check
     cargo test -p spacedeck_core --no-default-features --no-run --locked
@@ -242,17 +301,26 @@ run_native_gate() {
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
     plant_state_sentinels
+    worktree_before="$(git status --porcelain --untracked-files=all)"
     # Successful fixtures may diagnose unavailable prerequisites before returning.
     # Keep those diagnostics visible; a green aggregate is not runtime evidence
     # for a fixture whose prerequisite was absent.
     cargo test --workspace --all-features --locked -- --show-output
+    check_worktree_unchanged "$worktree_before"
     check_state_sentinels
 
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
     cargo dev generate-all --mode check
 
+    ensure_cargo_audit
+    ensure_cargo_machete
     ensure_cargo_deny
-    cargo deny --all-features check
+    cargo audit --deny warnings
+    cargo machete
+    # Every tracked file, committed or not: a bare `git diff --check` sees only
+    # unstaged edits and passes on the clean checkout CI starts from.
+    git diff --check "$(git hash-object -t tree /dev/null)"
+    cargo deny --locked --all-features check
 }
 
 download_verified() {
@@ -305,6 +373,11 @@ prepare_browser() {
     printf '{"moz:firefoxOptions":{"binary":"%s"}}\n' "$firefox_binary" > "$webdriver_json"
     export GECKODRIVER="$geckodriver_binary"
     export WASM_BINDGEN_TEST_WEBDRIVER_JSON="$webdriver_json"
+    # The runner allows a whole suite 20 s once its page has loaded. The
+    # cockpit's library suite waits on real retry timers and outgrew that on a
+    # loaded host, which the runner reports only as "might have timed out"; a
+    # stuck suite still ends.
+    export WASM_BINDGEN_TEST_TIMEOUT="${WASM_BINDGEN_TEST_TIMEOUT:-300}"
     printf 'browser: Firefox %s, geckodriver %s\n' "$FIREFOX_VERSION" "$GECKODRIVER_VERSION"
 }
 

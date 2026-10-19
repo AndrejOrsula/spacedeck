@@ -54,6 +54,9 @@ if (( workspace_test )); then
         exit 91
     fi
     printf 'owned-marker\n' > "$TMPDIR/fake-cargo-marker"
+    if [[ "${FAKE_CARGO_DIRTY_WORKTREE:-0}" == 1 ]]; then
+        printf 'test output\n' > "$PWD/test-output-from-cargo"
+    fi
     if [[ "${FAKE_CARGO_FAIL:-0}" == 1 ]]; then
         exit 37
     fi
@@ -67,6 +70,35 @@ FAKE_CARGO_DENY = r'''#!/usr/bin/env bash
 if [[ "${1-}" == "--version" ]]; then
     printf 'cargo-deny 0.20.2\n'
 fi
+'''
+
+
+FAKE_CARGO_AUDIT = r'''#!/usr/bin/env bash
+if [[ "${1-}" == "--version" ]]; then
+    printf 'cargo-audit 0.22.2\n'
+fi
+'''
+
+
+FAKE_CARGO_MACHETE = r'''#!/usr/bin/env bash
+if [[ "${1-}" == "--version" ]]; then
+    printf '0.9.2\n'
+fi
+'''
+
+
+FAKE_GIT = r'''#!/usr/bin/env bash
+printf 'git-call=%s\n' "$*" >> "$FAKE_CARGO_LOG"
+case "$*" in
+    "hash-object -t tree /dev/null") printf '4b825dc642cb6eb9a060e54bf8d69288fbee4904\n' ;;
+    "diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904") ;;
+    # The worktree check needs the fixture repository's real status.
+    "status --porcelain --untracked-files=all") exec "$FAKE_REAL_GIT" "$@" ;;
+    *)
+        printf 'unexpected git invocation: %s\n' "$*" >&2
+        exit 93
+        ;;
+esac
 '''
 
 
@@ -124,6 +156,14 @@ class CiGatesTests(unittest.TestCase):
                                for features in ("mcp", "http", "mcp,http", "mcp-http")]
                             + [prefix],
                         )
+                        self.assertIn("call=audit --deny warnings", calls)
+                        self.assertIn("call=machete", calls)
+                        self.assertIn("call=deny --locked --all-features check", calls)
+                        self.assertNotIn("call=deny --all-features check", calls)
+                        self.assertIn("git-call=diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904", calls)
+                        self.assertNotIn("git-call=diff --check", calls)
+                        self.assertIn("cargo-audit: 0.22.2", result.stdout)
+                        self.assertIn("cargo-machete: 0.9.2", result.stdout)
                 finally:
                     self.cleanup_fixture(temporary, root)
 
@@ -134,6 +174,11 @@ class CiGatesTests(unittest.TestCase):
         (root / ".github" / "scripts" / "tests").mkdir(parents=True)
         shutil.copy2(SCRIPT, script)
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        real_git = shutil.which("git")
+        if real_git is None:
+            self.fail("the worktree check needs git")
+        subprocess.run([real_git, "init", "--quiet"], cwd=root, check=True)
+        subprocess.run([real_git, "add", "--all"], cwd=root, check=True)
 
         fake_bin = root / "fake-bin"
         fake_bin.mkdir()
@@ -143,6 +188,15 @@ class CiGatesTests(unittest.TestCase):
         cargo_deny = fake_bin / "cargo-deny"
         cargo_deny.write_text(FAKE_CARGO_DENY, encoding="utf-8")
         cargo_deny.chmod(0o755)
+        cargo_audit = fake_bin / "cargo-audit"
+        cargo_audit.write_text(FAKE_CARGO_AUDIT, encoding="utf-8")
+        cargo_audit.chmod(0o755)
+        cargo_machete = fake_bin / "cargo-machete"
+        cargo_machete.write_text(FAKE_CARGO_MACHETE, encoding="utf-8")
+        cargo_machete.chmod(0o755)
+        git = fake_bin / "git"
+        git.write_text(FAKE_GIT, encoding="utf-8")
+        git.chmod(0o755)
         rustup = fake_bin / "rustup"
         rustup.write_text(FAKE_RUSTUP, encoding="utf-8")
         rustup.chmod(0o755)
@@ -198,6 +252,7 @@ class CiGatesTests(unittest.TestCase):
             {
                 "PATH": f"{fake_bin}:{environment['PATH']}",
                 "FAKE_CARGO_LOG": str(log),
+                "FAKE_REAL_GIT": real_git,
                 "FAKE_TOOLCHAIN_CARGO": str(cargo),
                 "FAKE_CARGO_FAIL": "0",
                 "FAKE_RM_LOG": str(rm_log),
@@ -206,7 +261,7 @@ class CiGatesTests(unittest.TestCase):
                 "RUSTC_WORKSPACE_WRAPPER": "inherited-workspace-wrapper",
                 "FAKE_MKTEMP_LOG": str(root / "created-roots.log"),
                 "RUNNER_TEMP": str(root / "runner-temp"),
-                "RUSTUP_TOOLCHAIN": "1.90",
+                "RUSTUP_TOOLCHAIN": "1.92",
                 "GITHUB_PATH": str(github_path),
                 **{name: str(path) for name, path in selected.items()},
                 **{name: str(path) for name, path in xdg_search.items()},
@@ -306,9 +361,57 @@ class CiGatesTests(unittest.TestCase):
                 "NPM_CONFIG_CACHE", "SCCACHE_DIR",
             ):
                 self.assertTrue(record[name].startswith(record["SPACEDECK_CI_ROOT"]), record)
-            self.assertEqual(record["CARGO_TARGET_DIR"], str(root / "target"))
+            self.assertTrue(record["CARGO_TARGET_DIR"].startswith(record["SPACEDECK_CI_ROOT"] + "/"))
+            self.assertEqual(
+                record["CARGO_TARGET_DIR"],
+                str(Path(record["SPACEDECK_CI_ROOT"]) / "target"),
+            )
             self.assertTrue(private_tmp.name.startswith("sdci."))
             self.assert_selected_roots_unchanged(environment)
+        finally:
+            self.cleanup_fixture(temporary, root)
+
+    def test_caller_target_override_is_preserved(self) -> None:
+        temporary, root, environment = self.fixture()
+        try:
+            override = root / "explicit-target"
+            environment["SPACEDECK_CI_TARGET_DIR"] = str(override)
+            result = self.run_gate(root, environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.workspace_record(environment)["CARGO_TARGET_DIR"], str(override))
+        finally:
+            self.cleanup_fixture(temporary, root)
+
+    def test_workflow_bootstrap_keeps_workflow_target_directory(self) -> None:
+        temporary, root, environment = self.fixture()
+        try:
+            ci_root = root / "workflow-ci-root"
+            ci_root.mkdir()
+            ci_tmp_temp = tempfile.TemporaryDirectory(prefix="spacedeck-workflow-tmp-", dir="/tmp")
+            ci_tmp = Path(ci_tmp_temp.name)
+            environment["SPACEDECK_CI_ROOT"] = str(ci_root)
+            environment["SPACEDECK_CI_TMPDIR"] = str(ci_tmp)
+            environment["TMPDIR"] = str(ci_tmp)
+            result = self.run_gate(root, environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                self.workspace_record(environment)["CARGO_TARGET_DIR"],
+                environment["CARGO_TARGET_DIR"],
+            )
+        finally:
+            ci_tmp_temp.cleanup()
+            self.cleanup_fixture(temporary, root)
+
+    def test_workspace_test_worktree_change_fails_with_both_statuses(self) -> None:
+        temporary, root, environment = self.fixture()
+        try:
+            environment["FAKE_CARGO_DIRTY_WORKTREE"] = "1"
+            result = self.run_gate(root, environment)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("worktree changed during native tests", result.stderr)
+            self.assertIn("--- before tests ---", result.stderr)
+            self.assertIn("--- after tests ---", result.stderr)
+            self.assertIn("?? test-output-from-cargo", result.stderr)
         finally:
             self.cleanup_fixture(temporary, root)
 

@@ -13,6 +13,9 @@ use crate::generated_doc::repo_root;
 
 /// This task's name, for fail-closed messages.
 const TASK: &str = "build-cockpit";
+/// What `wasm-bindgen --out-name cockpit` writes; `index.html` and release
+/// packaging both need the pair.
+const BUNDLE_OUTPUTS: [&str; 2] = ["cockpit.js", "cockpit_bg.wasm"];
 
 #[derive(Debug, serde::Deserialize)]
 struct CargoMetadata {
@@ -81,6 +84,16 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
     }
 
     std::fs::create_dir_all(&out).map_err(|io| Error::io(out.display().to_string(), io))?;
+    // A previous bundle's files would satisfy the output check below even if
+    // this wasm-bindgen run wrote nothing, so they go first.
+    for name in BUNDLE_OUTPUTS {
+        let output = out.join(name);
+        match std::fs::remove_file(&output) {
+            Ok(()) => {}
+            Err(io) if io.kind() == std::io::ErrorKind::NotFound => {}
+            Err(io) => return Err(Error::io(output.display().to_string(), io)),
+        }
+    }
     let out_arg = out.display().to_string();
     let artifact_arg = artifact.display().to_string();
     run(
@@ -99,6 +112,22 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
         ],
         root,
     )?;
+
+    for name in BUNDLE_OUTPUTS {
+        let output = out.join(name);
+        let metadata = std::fs::metadata(&output).map_err(|_| {
+            Error::unclassifiable(
+                TASK,
+                format!("{} was not produced by wasm-bindgen", output.display()),
+            )
+        })?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(Error::unclassifiable(
+                TASK,
+                format!("{} was not produced as a non-empty file", output.display()),
+            ));
+        }
+    }
 
     println!("cockpit: bundled into {}", out.display());
     println!(
@@ -195,6 +224,38 @@ mod tests {
         SucceedWithoutArtifact,
     }
 
+    #[derive(Clone, Copy)]
+    enum WasmOutputMode {
+        Both,
+        MissingJavaScript,
+        EmptyJavaScript,
+        MissingWasm,
+        EmptyWasm,
+    }
+
+    impl WasmOutputMode {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::MissingJavaScript => "missing-js",
+                Self::EmptyJavaScript => "empty-js",
+                Self::MissingWasm => "missing-wasm",
+                Self::EmptyWasm => "empty-wasm",
+                Self::Both => "both",
+            }
+        }
+    }
+
+    fn wasm_bindgen_script(log: &Path, marker: &Path, mode: WasmOutputMode) -> String {
+        format!(
+            "#!/bin/sh\nset -eu\nlog={}\nmarker={}\nprintf '%s\\n' \"$*\" >> \"$log\"\nout=\nartifact=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --out-dir) out=\"$2\"; shift 2 ;;\n    --target|--out-name) shift 2 ;;\n    --no-typescript) shift ;;\n    *) artifact=\"$1\"; shift ;;\n  esac\ndone\nmkdir -p \"$out\"\ncase {} in\n  missing-js) ;;\n  empty-js) : > \"$out/cockpit.js\" ;;\n  *) printf '%s' \"$artifact\" > \"$out/cockpit.js\" ;;\nesac\ncase {} in\n  missing-wasm) ;;\n  empty-wasm) : > \"$out/cockpit_bg.wasm\" ;;\n  *) printf '%s' wasm > \"$out/cockpit_bg.wasm\" ;;\nesac\nprintf '%s' invoked > {}\n",
+            sh_quote(log.to_string_lossy()),
+            sh_quote(marker.to_string_lossy()),
+            mode.as_str(),
+            mode.as_str(),
+            sh_quote(marker.to_string_lossy()),
+        )
+    }
+
     struct Fixture {
         root: PathBuf,
         cargo: PathBuf,
@@ -209,6 +270,22 @@ mod tests {
 
     impl Fixture {
         fn new(metadata: &str, metadata_status: u8, build_mode: BuildMode, stale: bool) -> Self {
+            Self::new_with_wasm_output(
+                metadata,
+                metadata_status,
+                build_mode,
+                stale,
+                WasmOutputMode::Both,
+            )
+        }
+
+        fn new_with_wasm_output(
+            metadata: &str,
+            metadata_status: u8,
+            build_mode: BuildMode,
+            stale: bool,
+            wasm_output_mode: WasmOutputMode,
+        ) -> Self {
             let root = new_fixture_root();
             let target = root.join("target path \\ with spaces");
             let artifact = target
@@ -283,12 +360,7 @@ mod tests {
             );
             write_executable(&cargo, &cargo_script);
 
-            let wasm_script = format!(
-                "#!/bin/sh\nset -eu\nlog={}\nmarker={}\nprintf '%s\\n' \"$*\" >> \"$log\"\nout=\nartifact=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --out-dir) out=\"$2\"; shift 2 ;;\n    --target|--out-name) shift 2 ;;\n    --no-typescript) shift ;;\n    *) artifact=\"$1\"; shift ;;\n  esac\ndone\nmkdir -p \"$out\"\nprintf '%s' \"$artifact\" > \"$out/cockpit.js\"\nprintf '%s' invoked > {}\n",
-                sh_quote(log.to_string_lossy()),
-                sh_quote(wasm_invoked.to_string_lossy()),
-                sh_quote(wasm_invoked.to_string_lossy()),
-            );
+            let wasm_script = wasm_bindgen_script(&log, &wasm_invoked, wasm_output_mode);
             write_executable(&wasm_bindgen, &wasm_script);
 
             Self {
@@ -318,8 +390,8 @@ mod tests {
     fn new_fixture_root() -> PathBuf {
         loop {
             let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-            let root =
-                std::env::temp_dir().join(format!("spacedeck-cockpit-{}-{id}", std::process::id()));
+            let root = spacedeck_test_support::scratch_root()
+                .join(format!("spacedeck-cockpit-{}-{id}", std::process::id()));
             match fs::create_dir(&root) {
                 Ok(()) => return root,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -395,6 +467,18 @@ mod tests {
             build_at(&fixture.root, out, &fixture.cargo, &fixture.wasm_bindgen)
                 .expect("valid metadata and locked build should bundle");
 
+            for name in ["cockpit.js", "cockpit_bg.wasm"] {
+                let output = expected_out.join(name);
+                assert!(output.is_file(), "{} is missing", output.display());
+                assert!(
+                    fs::metadata(&output)
+                        .expect("read bundle output metadata")
+                        .len()
+                        > 0,
+                    "{} is empty",
+                    output.display()
+                );
+            }
             let bundled_artifact =
                 fs::read_to_string(expected_out.join("cockpit.js")).expect("read bundle");
             let expected_artifact = fixture
@@ -407,6 +491,48 @@ mod tests {
             let commands = fixture.commands();
             assert!(commands.contains("metadata --locked"), "{commands}");
             assert!(commands.contains("build --locked"), "{commands}");
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_wasm_bindgen_outputs_fail_the_bundle() {
+        for (mode, output_name) in [
+            (WasmOutputMode::MissingJavaScript, "cockpit.js"),
+            (WasmOutputMode::EmptyJavaScript, "cockpit.js"),
+            (WasmOutputMode::MissingWasm, "cockpit_bg.wasm"),
+            (WasmOutputMode::EmptyWasm, "cockpit_bg.wasm"),
+        ] {
+            let fixture = Fixture::new_with_wasm_output(
+                "__VALID_METADATA__",
+                0,
+                BuildMode::CreateArtifact,
+                false,
+                mode,
+            );
+            let out = fixture.root.join("requested bundle");
+            fs::create_dir_all(&out).expect("create stale bundle directory");
+            for name in BUNDLE_OUTPUTS {
+                fs::write(out.join(name), "stale").expect("plant a stale bundle output");
+            }
+            let error = build_at(
+                &fixture.root,
+                Some(out.clone()),
+                &fixture.cargo,
+                &fixture.wasm_bindgen,
+            )
+            .expect_err("incomplete wasm-bindgen output must fail the bundle");
+            // The stale copies planted below were removed before wasm-bindgen
+            // ran, so they cannot stand in for the missing output.
+
+            assert!(
+                matches!(&error, Error::Unclassifiable { .. }),
+                "{output_name}: {error}"
+            );
+            assert!(
+                error.to_string().contains(output_name),
+                "{output_name}: {error}"
+            );
+            assert!(fixture.wasm_invoked.exists());
         }
     }
 

@@ -161,7 +161,7 @@ fn fixture(reply: PaneReply, label: &str) -> Fixture {
 
 fn fixture_with_session(reply: PaneReply, label: &str, session: &str) -> Fixture {
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-session-peek-{}-{label}-{serial}",
         std::process::id()
     ));

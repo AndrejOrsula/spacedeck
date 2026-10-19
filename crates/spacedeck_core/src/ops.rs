@@ -1559,8 +1559,8 @@ mod tests {
     use crate::transport::LocalTransport;
 
     fn host(name: &str, slots: u32) -> crate::Host {
-        let root =
-            std::env::temp_dir().join(format!("spacedeck-ops-{}-{name}", std::process::id()));
+        let root = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ops-{}-{name}", std::process::id()));
         let _ = std::fs::create_dir_all(&root);
         crate::Host {
             name: name.to_owned(),
@@ -3971,10 +3971,9 @@ fn coordinated_member_targets(
     snapshot
         .members
         .iter()
-        .cloned()
         .map(|member| {
             crate::job::JobId::parse(&member.job_id)
-                .map(|job_id| (member, job_id))
+                .map(|job_id| (member.clone(), job_id))
                 .map_err(|error| {
                     uncertain_membership(
                         &snapshot.manifest_id,

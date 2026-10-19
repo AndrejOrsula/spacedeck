@@ -58,7 +58,7 @@ impl Fixture {
     }
 
     fn new_with_hosts(name: &str, hosts: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-approval-roundtrip-{}-{name}",
             std::process::id()
         ));

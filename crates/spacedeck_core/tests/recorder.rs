@@ -33,7 +33,7 @@ async fn recorder_default_drain_does_not_discover_xdg_ledger() {
         return;
     }
 
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-recorder-regression-{}",
         std::process::id()
     ));
@@ -157,7 +157,7 @@ fn tree_entries(root: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn recorder_explicit_ledger_wraps_inner_observer() {
-    let root = std::env::temp_dir().join(format!(
+    let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-recorder-explicit-{}",
         std::process::id()
     ));

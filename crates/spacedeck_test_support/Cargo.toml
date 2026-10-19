@@ -1,0 +1,15 @@
+[package]
+name = "spacedeck_test_support"
+description = "Internal test fixtures shared by spacedeck's test suites: a validated scratch root, private child environments and state sentinels"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Test-only: every member reaches it as a path-only dev-dependency, which Cargo
+# strips when it packages a published crate, so nothing shipped depends on it.
+publish = false
+
+[lints]
+workspace = true

@@ -3934,7 +3934,7 @@ mod tests {
     #[test]
     fn inventory_creation_is_private_complete_and_never_overwrites() {
         use clap::Parser as _;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-config-publication-{}",
             std::process::id()
         ));
@@ -3972,7 +3972,7 @@ mod tests {
     fn inventory_creation_reports_persistence_failure_without_a_partial_file() {
         use clap::Parser as _;
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-config-publication-failure-{}",
             std::process::id()
         ));

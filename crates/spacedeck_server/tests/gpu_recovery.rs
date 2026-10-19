@@ -201,7 +201,7 @@ struct FixtureRoot(std::path::PathBuf);
 impl FixtureRoot {
     fn new(label: &str) -> Self {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        Self(std::env::temp_dir().join(format!(
+        Self(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-gpu-recovery-{}-{label}-{serial}",
             std::process::id(),
         )))

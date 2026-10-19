@@ -20,7 +20,7 @@ use spacedeck_core::statedir::{
 use spacedeck_core::usage::UsageCounter;
 
 fn scratch(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
+    spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-state-integrity-{name}-{}",
         std::process::id()
     ))

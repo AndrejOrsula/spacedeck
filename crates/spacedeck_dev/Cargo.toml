@@ -72,5 +72,8 @@ thiserror = { workspace = true }
 # source actually reads.
 toml = { workspace = true }
 
+[dev-dependencies]
+spacedeck_test_support.workspace = true
+
 [lints]
 workspace = true

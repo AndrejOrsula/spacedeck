@@ -85,7 +85,8 @@ fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
 /// A server over an inventory of the caller's choosing.
 fn deck_over(name: &str, toml: &str) -> (Spacedeck, std::path::PathBuf) {
     let (config, inventory) = Inventory::from_toml(toml).unwrap();
-    let dir = std::env::temp_dir().join(format!("spacedeck-mcp-{}-{name}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let audit = dir.join("audit.jsonl");
     let deck = Spacedeck::new(
@@ -104,8 +105,8 @@ fn deck_over(name: &str, toml: &str) -> (Spacedeck, std::path::PathBuf) {
 /// they did not count as a tool use.
 fn deck_with_usage(name: &str) -> (Spacedeck, std::path::PathBuf, std::path::PathBuf) {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    let dir =
-        std::env::temp_dir().join(format!("spacedeck-mcp-usage-{}-{name}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-usage-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let audit = dir.join("audit.jsonl");
     let usage = dir.join("usage.tsv");
@@ -1113,7 +1114,7 @@ fn local_machine_id() -> String {
 fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     const JOB: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
     const OTHER: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3G";
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-journal-{}-{name}-{}",
         std::process::id(),
         JOURNAL_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1357,7 +1358,8 @@ async fn job_logs_clamps_requested_bytes() {
 #[tokio::test]
 async fn a_ping_is_read_only_and_each_row_says_whether_to_retry() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    let dir = std::env::temp_dir().join(format!("spacedeck-mcp-{}-d064-ping", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-{}-d064-ping", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let deck = Spacedeck::new_with_transport(
         config,
@@ -1421,8 +1423,8 @@ async fn a_ping_is_read_only_and_each_row_says_whether_to_retry() {
 #[tokio::test]
 async fn job_status_listings_count_unreachable_hosts_within_their_published_schema() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    let dir =
-        std::env::temp_dir().join(format!("spacedeck-mcp-{}-d067-status", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-{}-d067-status", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let deck = Spacedeck::new_with_transport(
         config,
@@ -1587,7 +1589,7 @@ async fn a_log_read_and_a_peek_need_the_arguments_they_declare() {
 /// A server whose configuration names a token authority, so a confirming
 /// `submit` reaches the plan gate rather than refusing for want of one.
 fn deck_with_authority(name: &str) -> (Spacedeck, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-mcp-authority-{}-{name}",
         std::process::id()
     ));

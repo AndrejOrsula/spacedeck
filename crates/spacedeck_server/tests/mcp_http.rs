@@ -95,8 +95,8 @@ work = ["h[1-6]"]
 /// A server on a loopback port, with its own audit log and plan store.
 async fn served(name: &str) -> (String, std::path::PathBuf, tokio::task::JoinHandle<()>) {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    let dir =
-        std::env::temp_dir().join(format!("spacedeck-mcp-http-{}-{name}", std::process::id()));
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-http-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let audit = dir.join("audit.jsonl");
     let deck = Spacedeck::new(
@@ -125,7 +125,7 @@ async fn served(name: &str) -> (String, std::path::PathBuf, tokio::task::JoinHan
 
 fn counting_deck(name: &str) -> (Spacedeck, Arc<AtomicUsize>) {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-mcp-http-expired-{}-{name}",
         std::process::id()
     ));
@@ -242,15 +242,60 @@ async fn the_streamable_http_face_serves_the_same_catalog() {
 /// included — from being reachable by anything that can open the port.
 #[tokio::test]
 async fn the_mcp_endpoint_refuses_a_client_with_no_token() {
-    let (uri, _audit, server) = served("noauth").await;
-    assert!(
-        connect(&uri, None).await.is_err(),
-        "an unauthenticated client completed the handshake"
-    );
-    assert!(
-        connect(&uri, Some("wrong-token")).await.is_err(),
-        "a wrong token completed the handshake"
-    );
+    let (uri, audit, server) = served("noauth").await;
+    for token in [None, Some("wrong-token")] {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let address = uri
+            .strip_prefix("http://")
+            .and_then(|uri| uri.strip_suffix("/mcp"))
+            .expect("loopback MCP URL");
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("MCP listener");
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let body = "{}";
+        stream
+            .write_all(
+                format!(
+                    "POST /mcp HTTP/1.1\r\nHost: {address}\r\n{authorization}\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("send unauthorized MCP request");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read unauthorized MCP response");
+        let response = String::from_utf8(response).expect("HTTP response is UTF-8");
+        let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response body");
+        assert!(headers.starts_with("HTTP/1.1 401"), "{headers}");
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "refusal was not JSON: {headers}"
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_str(body).expect("JSON refusal envelope");
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        assert_eq!(envelope["code"], "unauthorized", "{envelope}");
+        assert!(
+            envelope["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{envelope}"
+        );
+        assert!(
+            !audit.exists(),
+            "an unauthorized handshake wrote audit state"
+        );
+    }
     server.abort();
 }
 
@@ -296,7 +341,7 @@ async fn a_wide_run_over_http_is_answered_with_a_plan_and_recorded_as_one() {
 #[tokio::test]
 async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-mcp-http-json-overflow-{}",
         std::process::id()
     ));

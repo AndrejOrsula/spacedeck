@@ -417,7 +417,7 @@ impl OwnedPrivateDirectory {
             .map_err(|error| format!("read clock for private gang config: {error}"))?
             .as_nanos();
         for serial in 0..100 {
-            let path = std::env::temp_dir().join(format!(
+            let path = spacedeck_test_support::scratch_root().join(format!(
                 "sd-live-gang-private-{}-{timestamp}-{serial}",
                 std::process::id()
             ));
@@ -1489,7 +1489,7 @@ fn bounded_process_child_fixture() {
 #[test]
 fn bounded_command_timeout_kills_and_reaps_the_child() {
     let started = Instant::now();
-    let pid_path = std::env::temp_dir().join(format!(
+    let pid_path = spacedeck_test_support::scratch_root().join(format!(
         "bounded-child-grandchild-{}.pid",
         std::process::id()
     ));
@@ -1550,7 +1550,7 @@ fn settled_process_state(pid: u32) -> Option<String> {
 #[cfg(target_os = "linux")]
 #[test]
 fn bounded_output_overflow_kills_and_reaps_the_owned_group() {
-    let pid_path = std::env::temp_dir().join(format!(
+    let pid_path = spacedeck_test_support::scratch_root().join(format!(
         "bounded-output-grandchild-{}.pid",
         std::process::id()
     ));
@@ -1596,7 +1596,7 @@ fn curl_probe_retries_http_failure_but_surfaces_spawn_failure() {
     let unavailable = run_bounded(Command::new("/bin/false"), Duration::from_secs(1)).unwrap();
     assert_eq!(probe_is_ready(Ok(unavailable)), Ok(false));
 
-    let missing = std::env::temp_dir().join(format!(
+    let missing = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-missing-curl-fixture-{}",
         std::process::id()
     ));

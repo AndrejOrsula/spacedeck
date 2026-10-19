@@ -86,7 +86,7 @@ impl Fixture {
 
     fn new_with_ledger(inject_ledger: bool) -> Self {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let mut root = std::env::temp_dir().join(format!(
+        let mut root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-submission-parity-{}-{serial}",
             std::process::id()
         ));
@@ -234,7 +234,7 @@ impl ResourceFixture {
     #[allow(clippy::too_many_lines)]
     fn new() -> Self {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir();
+        let base = spacedeck_test_support::scratch_root();
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("fixture clock")
@@ -1110,7 +1110,7 @@ async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
 
 #[cfg(target_os = "linux")]
 fn run_resource_projection_child() {
-    let base = std::env::temp_dir();
+    let base = spacedeck_test_support::scratch_root();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("child clock")
@@ -1215,7 +1215,7 @@ fn run_resource_projection_child() {
 #[tokio::test]
 async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
     if std::env::var_os("SPACEDECK_Z5_CHILD").is_none() {
-        let root = std::env::temp_dir().join(format!(
+        let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-submission-parity-ambient-{}",
             std::process::id()
         ));

@@ -2841,8 +2841,11 @@ mod watch_tests {
         // inotify reports each read, and a watcher that treats reads as changes
         // syncs forever. Measured before the filter: an idle watch on three
         // files ran a transfer about twice a second.
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-watch-{}-{}", std::process::id(), "loop"));
+        let dir = spacedeck_test_support::scratch_root().join(format!(
+            "spacedeck-watch-{}-{}",
+            std::process::id(),
+            "loop"
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["a.txt", "b.txt", "c.txt"] {
@@ -3180,7 +3183,7 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
 
     #[cfg(feature = "system")]
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-sync-{}-{}-{name}",
             std::process::id(),
             std::time::SystemTime::now()

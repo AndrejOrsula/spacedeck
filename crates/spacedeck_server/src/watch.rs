@@ -464,7 +464,8 @@ impl Operation {
             && now.saturating_duration_since(state.last_heartbeat) < HEARTBEAT_MIN_INTERVAL
         {
             Some(
-                (HEARTBEAT_MIN_INTERVAL - now.saturating_duration_since(state.last_heartbeat))
+                HEARTBEAT_MIN_INTERVAL
+                    .saturating_sub(now.saturating_duration_since(state.last_heartbeat))
                     .as_secs(),
             )
         } else {
@@ -575,7 +576,7 @@ impl Operation {
         }
         let since = now.saturating_duration_since(state.last_heartbeat);
         if since < HEARTBEAT_MIN_INTERVAL {
-            return HeartbeatDecision::TooSoon(HEARTBEAT_MIN_INTERVAL - since);
+            return HeartbeatDecision::TooSoon(HEARTBEAT_MIN_INTERVAL.saturating_sub(since));
         }
         state.last_heartbeat = now;
         state.lease_deadline = now + CLIENT_LEASE;
@@ -1720,7 +1721,7 @@ async fn prepare_gang(
                     client.measure_run_authority_pin(Some(&authority), deck.inventory().hosts()),
                 )
                 .await
-                .map_err(crate::operations::coordinated_job_client_error)?;
+                .map_err(crate::state::coordinated_job_client_error)?;
                 let binding = CoordinatedWatchBinding {
                     manifest_id: gang_id.to_owned(),
                     run_id: None,
@@ -1896,7 +1897,7 @@ async fn revalidate_coordinated_binding(
                 client.measure_run_authority_pin(Some(&authority), deck.inventory().hosts()),
             )
             .await
-            .map_err(crate::operations::coordinated_job_client_error)?;
+            .map_err(crate::state::coordinated_job_client_error)?;
             (
                 latest_pin != binding.authority_pin,
                 !binding.catalog_run_ids.is_empty(),
@@ -2045,7 +2046,7 @@ fn core_gang_error(error: spacedeck::ops::GangWatchError) -> FaceError {
         // The failing host and whether a retry can help travel with the code,
         // as they do for every other read that did not finish.
         spacedeck::ops::GangWatchError::Polling(error) => {
-            crate::operations::coordinated_job_client_error(error)
+            crate::state::coordinated_job_client_error(error)
         }
         other => FaceError::refused(other.to_string()),
     }
@@ -2259,7 +2260,7 @@ mod tests {
             .find_owned(&started.operation_id, "caller-one-000000")
             .unwrap();
         let reaper_sample = Instant::now() + CLIENT_LEASE;
-        tokio::time::advance(CLIENT_LEASE - Duration::from_millis(1)).await;
+        tokio::time::advance(CLIENT_LEASE.saturating_sub(Duration::from_millis(1))).await;
         assert!(matches!(operation.heartbeat(), HeartbeatDecision::Renewed));
 
         // The reaper's own sample predates the renewal: neither the check
