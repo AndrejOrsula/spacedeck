@@ -6,6 +6,7 @@ use super::*;
 use crate::manifest::{PlacementPolicy, Prefer};
 
 mod drain_loop;
+mod pick;
 mod resume;
 mod submit;
 
@@ -138,6 +139,60 @@ fn policy_admission_fails_closed_and_exempts_login_users() {
         check(&candidate, &policy).1[0].reason,
         "session telemetry unknown"
     );
+}
+
+/// A gang rank takes a reserved host only on its days or when its
+/// expression names the host, as gang admission and its plan judge it.
+#[test]
+fn a_gang_rank_takes_a_reserved_host_only_on_its_days_or_by_name() {
+    use std::collections::BTreeSet;
+
+    let gang = |on: &str| {
+        let text = format!(
+            "[manifest]\nname = 'g'\nkind = 'gang'\non = '{on}'\nworkers = 2\n\
+             coord_port = 5555\n[job]\ncommand = ['true']\nslots_per_job = 1\n"
+        );
+        crate::gang::GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap()
+    };
+    let mut open = host("a", &[], 1);
+    open.peer_addr = Some("10.254.0.2".to_owned());
+    let mut reserved = host("ops", &[], 1);
+    reserved.peer_addr = Some("10.254.0.3".to_owned());
+    reserved.reserve = Some(crate::inventory::Reservation {
+        tz: "Europe/Paris".to_owned(),
+        days: vec![
+            crate::inventory::Weekday::Sat,
+            crate::inventory::Weekday::Sun,
+        ],
+    });
+    let candidates = vec![(open, 1), (reserved, 1)];
+    let both: BTreeSet<String> = ["a".to_owned(), "ops".to_owned()].into();
+    let host_sets: BTreeMap<String, BTreeSet<String>> = [
+        ("@all".to_owned(), both.clone()),
+        ("a,ops".to_owned(), both),
+    ]
+    .into();
+    // 13:00 on Friday 2026-10-23 and on Saturday 2026-10-24 in Paris.
+    let friday: jiff::Timestamp = "2026-10-23T11:00Z".parse().unwrap();
+    let saturday: jiff::Timestamp = "2026-10-24T11:00Z".parse().unwrap();
+    let at = |now: jiff::Timestamp| {
+        let host_sets = host_sets.clone();
+        move |expression: &str, host: &Host| rank_may_use(&host_sets, expression, host, now)
+    };
+
+    let error = gang("@all").admit(&candidates, &at(friday)).unwrap_err();
+    assert!(
+        matches!(error, crate::gang::AdmissionFailure::BelowQuorum { .. }),
+        "{error}"
+    );
+    assert!(gang("@all").admit(&candidates, &at(saturday)).is_ok());
+    assert!(gang("a,ops").admit(&candidates, &at(friday)).is_ok());
+    assert!(!rank_may_use(
+        &host_sets,
+        "@nowhere",
+        &candidates[0].0,
+        saturday
+    ));
 }
 
 #[test]
@@ -492,6 +547,8 @@ fn host(name: &str, tags: &[&str], slots: u32) -> Host {
         path: None,
         state_root: None,
         mac: None,
+        reserve: None,
+        identity: None,
     }
 }
 

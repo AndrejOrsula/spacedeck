@@ -2807,6 +2807,7 @@ impl Transport for SshTransport {
             };
             let mut guard = cell.lock().await;
             if let Some(capabilities) = guard.as_ref() {
+                crate::capability::check_identity(host, capabilities)?;
                 return capabilities.wire_command_if_supported().ok_or_else(|| {
                     TransportError::ExecFailed {
                         host: host.name.clone(),
@@ -2817,11 +2818,15 @@ impl Transport for SshTransport {
 
             let capabilities = crate::capability::probe(self, host).await?;
             let wire = capabilities.wire_command_if_supported();
+            let identity = crate::capability::check_identity(host, &capabilities);
             // A successful probe that found no usable decoder is still a
             // measured capability result. Keep it so every operation reports
             // the same refusal without probing the host again; only transport
-            // failures above remain uncached and retryable.
+            // failures above remain uncached and retryable. The cache is keyed
+            // by target rather than inventory entry, so an identity refusal is
+            // judged per call and never cached.
             *guard = Some(capabilities);
+            identity?;
             wire.ok_or_else(|| TransportError::ExecFailed {
                 host: host.name.clone(),
                 message: "the host has no supported base64 decoder".to_owned(),
@@ -3952,6 +3957,8 @@ Host *
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 
@@ -4322,6 +4329,8 @@ Host *
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 
@@ -4741,6 +4750,8 @@ Host *
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
 
         let identity = transport.approval_identity(&host).unwrap();
@@ -4898,6 +4909,8 @@ Host *
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let wire = live_wire(&transport, &host)
             .await

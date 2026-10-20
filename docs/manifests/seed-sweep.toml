@@ -6,6 +6,7 @@ name = "seed-sweep"
 on = "%gpu"
 require = ["gpu"]
 slots_per_job = 1
+sync_before = ["upload-workspace"]
 
 sync_after = ["pull-logs"]
 

@@ -34,6 +34,9 @@ pub struct CliError {
     pub host: Option<String>,
     /// Whether the same call could succeed later, when the operation knows.
     pub retryable: Option<bool>,
+    /// The hosts a placement refusal set aside, each with its reason;
+    /// empty for every other failure.
+    pub excluded: Vec<spacedeck::schedule::Exclusion>,
 }
 
 impl CliError {
@@ -46,6 +49,7 @@ impl CliError {
             code: None,
             host: None,
             retryable: None,
+            excluded: Vec::new(),
         }
     }
 
@@ -67,6 +71,13 @@ impl CliError {
     #[must_use]
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = Some(retryable);
+        self
+    }
+
+    /// Carries the hosts a placement refusal set aside, for the envelope.
+    #[must_use]
+    pub fn with_excluded(mut self, excluded: Vec<spacedeck::schedule::Exclusion>) -> Self {
+        self.excluded = excluded;
         self
     }
 
@@ -129,8 +140,9 @@ impl From<TransportError> for CliError {
 ///
 /// The usage-class codes all describe a refusal before anything ran — a
 /// name that is not in the inventory, a manifest that does not parse, a plan
-/// token that was not accepted, a job or session that is not there — so they
-/// are exit 2. Everything else names something that went wrong after work
+/// token that was not accepted, a job or session that is not there, a set
+/// whose every host is reserved, a host that is not the machine its entry
+/// pins — so they are exit 2. Everything else names something that went wrong after work
 /// started, or on a host, and is exit 3.
 #[must_use]
 pub(crate) fn exit_for(code: ErrorCode) -> ExitCode {
@@ -143,6 +155,8 @@ pub(crate) fn exit_for(code: ErrorCode) -> ExitCode {
         | ErrorCode::MatchedNothing
         | ErrorCode::TooManyHosts
         | ErrorCode::NoExec
+        | ErrorCode::NoEligibleHost
+        | ErrorCode::IdentityMismatch
         | ErrorCode::PlanRequired
         | ErrorCode::PlanRefused
         | ErrorCode::NotFound => ExitCode::Usage,
@@ -206,6 +220,11 @@ impl From<JobClientError> for CliError {
                     // A target answered and the remote command failed. Keep
                     // its host and make the nonretryable outcome explicit.
                     JobClientError::RemoteFailed { host, .. } => (Some(host.clone()), Some(false)),
+                    // Asking again reaches the same machine: only an
+                    // inventory or SSH change can make this succeed.
+                    JobClientError::IdentityMismatch { host, .. } => {
+                        (Some(host.clone()), Some(false))
+                    }
                     _ => (None, None),
                 };
                 Self {
@@ -214,6 +233,7 @@ impl From<JobClientError> for CliError {
                     code: Some(code),
                     host,
                     retryable,
+                    excluded: Vec::new(),
                 }
             }
         }
@@ -540,6 +560,8 @@ mod tests {
             ErrorCode::MatchedNothing,
             ErrorCode::TooManyHosts,
             ErrorCode::NoExec,
+            ErrorCode::NoEligibleHost,
+            ErrorCode::IdentityMismatch,
             ErrorCode::PlanRequired,
             ErrorCode::PlanRefused,
             ErrorCode::NotFound,

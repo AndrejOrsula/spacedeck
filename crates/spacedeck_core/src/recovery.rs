@@ -1020,6 +1020,8 @@ mod folded_tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 

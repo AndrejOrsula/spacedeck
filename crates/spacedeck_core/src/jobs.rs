@@ -326,6 +326,27 @@ pub enum JobClientError {
         /// Inventory name of the host.
         host: String,
     },
+    /// The host is not the machine its inventory entry describes.
+    ///
+    /// The entry pins a `machine_id` or `hostname` and the capability probe
+    /// that precedes execution reported something else, or nothing. Job state
+    /// is keyed by the machine id, so work placed on the wrong machine would
+    /// read and write another machine's slots; it is refused before anything
+    /// runs there.
+    #[error(
+        "host {host} is not the machine the inventory describes: {field} expected {expected:?}, \
+         the host reports {probed:?}; nothing ran there"
+    )]
+    IdentityMismatch {
+        /// Inventory name of the host.
+        host: String,
+        /// `machine_id` or `hostname`.
+        field: &'static str,
+        /// What the inventory expects.
+        expected: String,
+        /// What the probe reported; empty when it reported nothing.
+        probed: String,
+    },
     /// The host cannot carry detached jobs at all.
     ///
     /// Not something to try harder at, and not something a flag opens: without
@@ -578,6 +599,7 @@ impl JobClientError {
             | Self::JobsUnsupported { host, .. }
             | Self::MemoryLimitUnavailable { host }
             | Self::NoMachineId { host }
+            | Self::IdentityMismatch { host, .. }
             | Self::TooManyTenants { host, .. }
             | Self::NoCapacity { host, .. }
             | Self::TenantLeaseIndeterminate { host, .. }

@@ -121,6 +121,60 @@ fn recorded_room<'a>(hosts: &'a [Host], missing: &str) -> Vec<schedule::Candidat
         .collect()
 }
 
+/// A host the placement read refused because its probe contradicted its
+/// pinned machine id is excluded with that reason rather than as a host with
+/// no telemetry sample.
+#[test]
+fn an_identity_refusal_names_the_mismatch_in_the_exclusions() {
+    let hosts: Vec<_> = RECORDED_DISK_GIB
+        .iter()
+        .map(|(name, _)| test_host(name))
+        .collect();
+    let room = recorded_room(&hosts, "queue7");
+    let manifest = Manifest::from_toml(
+        r#"
+[manifest]
+name = "identity"
+on = "@queues"
+min_disk_avail = "1G"
+[job]
+command = ["true"]
+"#,
+    )
+    .expect("policy manifest");
+    let planned = manifest.expand(8).expect("matrix expansion");
+    let refused = [schedule::IdentityRefusal {
+        host: "queue7".to_owned(),
+        mismatch: spacedeck::inventory::IdentityMismatch {
+            field: "machine_id",
+            expected: "aaaa".to_owned(),
+            probed: "bbbb".to_owned(),
+        },
+    }];
+    let evidence = policy_evidence(
+        &room,
+        &refused,
+        &manifest.manifest.policy(),
+        manifest.manifest.prefer,
+        &hosts,
+        &planned,
+        &BTreeMap::new(),
+        "2026-10-18T12:00Z".parse().unwrap(),
+    );
+    let excluded: Vec<(&str, &str)> = evidence
+        .excluded
+        .iter()
+        .map(|e| (e.host.as_str(), e.reason.as_str()))
+        .collect();
+    assert_eq!(
+        excluded,
+        [(
+            "queue7",
+            r#"not the machine the inventory describes: machine_id expected "aaaa", the host reports "bbbb""#
+        )]
+    );
+}
+
 /// The fixture covers a closed window, disk floor and idle policy. The plan lists excluded and eligible hosts.
 #[test]
 fn recorded_ten_host_plan_shows_each_exclusion() {
@@ -147,11 +201,13 @@ slots_per_job = 1
     let planned = manifest.expand(8).expect("matrix expansion");
     let evidence = policy_evidence(
         &room,
+        &[],
         &manifest.manifest.policy(),
         manifest.manifest.prefer,
         &hosts,
         &planned,
         &BTreeMap::new(),
+        "2026-10-18T12:00Z".parse().unwrap(),
     );
     let now: jiff::Timestamp = "2026-10-18T12:00Z".parse().unwrap();
 
@@ -175,6 +231,7 @@ slots_per_job = 1
             ("queue7", "no telemetry sample"),
         ]
     );
+
     let ranked: Vec<&str> = body["ranked_candidates"][0]["hosts"]
         .as_array()
         .unwrap()
@@ -246,11 +303,13 @@ slots_per_job = 1
     let planned = manifest.expand(8).expect("matrix expansion");
     let evidence = policy_evidence(
         &room,
+        &[],
         &manifest.manifest.policy(),
         manifest.manifest.prefer,
         &hosts,
         &planned,
         &BTreeMap::new(),
+        "2026-10-18T12:00Z".parse().unwrap(),
     );
     let now: jiff::Timestamp = "2026-10-18T12:00Z".parse().unwrap();
 
@@ -281,5 +340,93 @@ slots_per_job = 1
             == "  no room [0]: queue4 (0 free slot(s), the job needs 1), queue9 (lacks required \
                 tag \"aarch64\")"),
         "{text}"
+    );
+}
+
+/// A weekday reservation keeps a host out of a broad set on the
+/// other days, judged in the reservation's timezone, and names it among the
+/// job's hosts without room; naming the host exactly overrides it.
+#[test]
+fn a_reserved_host_ranks_only_on_its_days_or_by_name() {
+    let mut hosts: Vec<_> = RECORDED_DISK_GIB
+        .iter()
+        .map(|(name, _)| test_host(name))
+        .collect();
+    for host in &mut hosts {
+        host.tags = vec!["aarch64".to_owned()];
+        if host.name == "queue2" {
+            host.reserve = Some(spacedeck::inventory::Reservation {
+                tz: "Europe/Paris".to_owned(),
+                days: vec![
+                    spacedeck::inventory::Weekday::Sat,
+                    spacedeck::inventory::Weekday::Sun,
+                ],
+            });
+        }
+    }
+    let room = recorded_room(&hosts, "queue7");
+    let evidence_for = |on: &str, now: &str| {
+        let manifest = Manifest::from_toml(&format!(
+            "[manifest]\nname = \"recorded\"\non = \"{on}\"\nrequire = [\"aarch64\"]\n\
+             min_disk_avail = \"200G\"\nunattended = {{ idle_hours = 0 }}\n\
+             prefer = \"most-disk\"\n[job]\ncommand = [\"true\"]\nslots_per_job = 1\n"
+        ))
+        .expect("policy manifest");
+        let planned = manifest.expand(8).expect("matrix expansion");
+        let now: jiff::Timestamp = now.parse().unwrap();
+        let evidence = policy_evidence(
+            &room,
+            &[],
+            &manifest.manifest.policy(),
+            manifest.manifest.prefer,
+            &hosts,
+            &planned,
+            &BTreeMap::new(),
+            now,
+        );
+        (
+            policy_plan_json(&manifest, Some(&evidence), now),
+            policy_plan_text(&manifest, Some(&evidence), now),
+        )
+    };
+    let reason = "reserved for sat, sun (Europe/Paris); name the host to use it";
+
+    // Friday 23:30 in Paris: reserved, and named with its reason.
+    let (body, text) = evidence_for("@queues", "2026-10-23T21:30Z");
+    let ranking = &body["ranked_candidates"][0];
+    assert!(
+        ranking["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|host| host != "queue2"),
+        "{body}"
+    );
+    assert_eq!(
+        ranking["no_room"][0],
+        serde_json::json!({"host": "queue2", "reason": reason})
+    );
+    assert!(text.contains(&format!("queue2 ({reason})")), "{text}");
+
+    // Saturday 00:30 in Paris, still Friday in UTC: open.
+    let (body, _) = evidence_for("@queues", "2026-10-23T22:30Z");
+    assert!(
+        body["ranked_candidates"][0]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|host| host == "queue2"),
+        "{body}"
+    );
+
+    // Named exactly, it ranks on a weekday too.
+    let (body, _) = evidence_for("@queues,queue2", "2026-10-23T21:30Z");
+    assert!(
+        body["ranked_candidates"][0]["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|host| host == "queue2"),
+        "{body}"
     );
 }

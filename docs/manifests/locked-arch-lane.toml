@@ -1,0 +1,22 @@
+# Use a test inventory. Planning may probe selected hosts.
+# spacedeck submit docs/manifests/locked-arch-lane.toml --plan
+# Requires the project's scripts/with_exclusive_locks.sh and cargo/rustup.
+[manifest]
+name = "locked-arch-lane"
+on = "@queues!queue2!queue5"
+require = ["aarch64"]
+slots_per_job = 1
+window = { tz = "Europe/Paris", open = "22:00", close = "06:00" }
+min_disk_avail = "200G"
+unattended = { idle_hours = 8 }
+prefer = "most-disk"
+sync_before = ["upload-workspace"]
+sync_after = ["download-results"]
+
+[job]
+cwd = "~/src/example-project"
+tag = "arm64-workspace-tests"
+command = [
+  "scripts/with_exclusive_locks.sh", "--wait", "1800", "--",
+  "cargo", "test", "--locked", "--workspace",
+]

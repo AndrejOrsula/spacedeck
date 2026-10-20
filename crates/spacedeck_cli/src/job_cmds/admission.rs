@@ -213,41 +213,56 @@ pub(super) fn warn_about_unreachable(cli: &crate::Cli, unreachable: &[&str]) {
     );
 }
 
-/// Free capacity per host, and the hosts that could not be asked.
+/// Free capacity per host, the hosts that could not be asked, and the hosts
+/// that are not the machine their entry pins.
 ///
 /// An unreachable host contributes no capacity rather than failing the
 /// admission: it is simply not a candidate this round. Which is right, and is
 /// not the same thing as a host that answered and had no room — so the two are
 /// kept apart, because "only 0 of 2 ranks could be placed" read as a verdict on
-/// the gang when it was a verdict on the network.
+/// the gang when it was a verdict on the network. An identity mismatch is
+/// neither, and is no candidate at all.
 pub(super) async fn gang_candidates<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     concurrency: usize,
-) -> (Vec<(Host, u32)>, Vec<&'h str>, Vec<CapacityObservation>) {
+) -> (
+    Vec<(Host, u32)>,
+    Vec<&'h str>,
+    Vec<CapacityObservation>,
+    Vec<spacedeck::jobs::JobClientError>,
+) {
     let mut candidates = Vec::with_capacity(hosts.len());
     let mut unreachable = Vec::new();
     let mut capacity_policies = Vec::new();
+    let mut refused = Vec::new();
     let seen = for_each_host(hosts, concurrency, move |host| async move {
         client.occupancy(host).await
     })
     .await;
     for (host, occupancy) in hosts.iter().zip(seen) {
-        let free = if let Ok(occupancy) = occupancy {
-            if let Some(policy) = occupancy.capacity_policy.clone() {
-                capacity_policies.push(CapacityObservation {
-                    host: host.name.clone(),
-                    policy,
-                });
+        let free = match occupancy {
+            Ok(occupancy) => {
+                if let Some(policy) = occupancy.capacity_policy.clone() {
+                    capacity_policies.push(CapacityObservation {
+                        host: host.name.clone(),
+                        policy,
+                    });
+                }
+                occupancy.free()
             }
-            occupancy.free()
-        } else {
-            unreachable.push(host.name.as_str());
-            0
+            Err(error @ spacedeck::jobs::JobClientError::IdentityMismatch { .. }) => {
+                refused.push(error);
+                continue;
+            }
+            Err(_) => {
+                unreachable.push(host.name.as_str());
+                0
+            }
         };
         candidates.push((host.clone(), free));
     }
-    (candidates, unreachable, capacity_policies)
+    (candidates, unreachable, capacity_policies, refused)
 }
 
 #[cfg(test)]

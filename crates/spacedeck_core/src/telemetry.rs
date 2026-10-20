@@ -1176,6 +1176,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 
@@ -1965,6 +1967,8 @@ mod session_policy_tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let sample = HostSample::parse(
             &host,
@@ -2044,6 +2048,8 @@ EOF\n",
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let sample = HostSample::parse(&host, &stdout);
         let parsed: Vec<(&str, &str, &SessionIdle)> = sample

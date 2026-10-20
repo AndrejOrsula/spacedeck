@@ -1960,6 +1960,8 @@ mod local_attach_tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 

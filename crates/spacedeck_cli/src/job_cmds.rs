@@ -26,6 +26,7 @@ pub use list::list;
 pub use logs::logs;
 pub use resume::resume;
 pub use show::show;
+pub(crate) use submit::placement_sampler;
 pub use submit::submit;
 pub use transfer::{copy, fetch, sync};
 pub use watch::watch;

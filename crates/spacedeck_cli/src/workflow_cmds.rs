@@ -972,6 +972,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 

@@ -452,6 +452,48 @@ struct RunArgs {
     #[arg(long, value_name = "TOKEN", conflicts_with = "plan")]
     plan_token: Option<String>,
 
+    /// Run on one host chosen from the set instead of on all of them.
+    ///
+    /// The choice is a matrix job's placement for one slot. A weekday
+    /// reservation and a pinned identity come first, then `--window`,
+    /// `--min-disk-avail` and `--unattended-idle-hours`, then a free slot;
+    /// among the hosts left, the one with the fewest free slots wins,
+    /// `--prefer` breaking a tie and then the host name. The chosen host and
+    /// every excluded one are named on stderr, and under `--json` in the
+    /// envelope's `placement`. With no host admitted nothing runs, and the
+    /// refusal is `no_eligible_host` with the exclusions. `run` holds no slot
+    /// lease, so two picks at once can choose the same host; work that must
+    /// not share one belongs in a matrix `submit`.
+    #[arg(long, conflicts_with = "diff")]
+    pick: bool,
+
+    /// With `--pick`, a daily window the pick must fall in, as
+    /// `TZ,HH:MM,HH:MM`: `Europe/Paris,22:00,06:00` opens at 22:00 and
+    /// closes at 06:00 local time. Outside it every host is excluded and none
+    /// is contacted.
+    #[arg(long, value_name = "TZ,OPEN,CLOSE", requires = "pick")]
+    window: Option<String>,
+
+    /// With `--pick`, the free disk space a host needs where the command
+    /// runs (`--cwd`, else the home directory), as `200G` or `512M`.
+    #[arg(long, value_name = "SIZE", requires = "pick")]
+    min_disk_avail: Option<String>,
+
+    /// With `--pick`, exclude a host where another account's interactive
+    /// session has been idle for less than N hours; `0` excludes a host with
+    /// any such session.
+    #[arg(long, value_name = "N", requires = "pick")]
+    unattended_idle_hours: Option<u32>,
+
+    /// With `--pick`, which of equally free hosts to take.
+    #[arg(
+        long,
+        value_name = "PREFER",
+        requires = "pick",
+        value_parser = ["most-disk", "least-loaded", "coolest", "fewest-jobs"]
+    )]
+    prefer: Option<String>,
+
     /// Directory to enter on the target before running the command.
     ///
     /// Manifests have had this since the job engine landed; `run` did not, so
@@ -529,6 +571,60 @@ struct RunArgs {
 }
 
 impl RunArgs {
+    /// Whether an explicit `--` came before the command, after which no
+    /// trailing spacedeck flag is noted: that line already said the words are
+    /// the command's, and "put it before the command" would be wrong advice.
+    /// The note goes to stderr in both modes: `--json` callers are exactly the
+    /// callers the automation guide addresses, and stderr cannot corrupt the one
+    /// document on stdout.
+    fn is_separated(&self) -> bool {
+        self.separated || (self.on.is_none() && self.argv.get(1).is_some_and(|w| w == "--"))
+    }
+
+    /// The `--pick` options, or `None` without `--pick`. A malformed value is
+    /// `invalid_arguments`, refused before any host is contacted.
+    fn pick_options(&self) -> Result<Option<spacedeck::schedule::PickOptions>, CliError> {
+        use spacedeck::manifest::{PlacementPolicy, Prefer, Unattended};
+
+        if !self.pick {
+            return Ok(None);
+        }
+        let window = self
+            .window
+            .as_deref()
+            .map(parse_window)
+            .transpose()
+            .map_err(invalid_arguments)?;
+        let min_disk_kib = self
+            .min_disk_avail
+            .as_deref()
+            .map(|raw| {
+                spacedeck::manifest::parse_size_kib(raw).ok_or_else(|| {
+                    format!("--min-disk-avail {raw:?} is not a size such as 200G or 512M")
+                })
+            })
+            .transpose()
+            .map_err(invalid_arguments)?;
+        let prefer = self.prefer.as_deref().map(|raw| match raw {
+            "least-loaded" => Prefer::LeastLoaded,
+            "coolest" => Prefer::Coolest,
+            "fewest-jobs" => Prefer::FewestJobs,
+            // clap admits only the four names.
+            _ => Prefer::MostDisk,
+        });
+        Ok(Some(spacedeck::schedule::PickOptions {
+            window,
+            policy: PlacementPolicy {
+                min_disk_kib,
+                unattended: self
+                    .unattended_idle_hours
+                    .map(|idle_hours| Unattended { idle_hours }),
+            },
+            prefer,
+            cwd: self.cwd.clone(),
+        }))
+    }
+
     /// The host set and the command, however the line spelled them.
     fn target(&self) -> Result<(&str, &[String]), String> {
         if let Some(refusal) = &self.line_refusal {
@@ -1227,6 +1323,10 @@ fn json_failure(command: &str, error: &CliError) -> serde_json::Value {
     }
     if let Some(retryable) = error.retryable {
         body["retryable"] = serde_json::json!(retryable);
+    }
+    // Additive, and only on a placement refusal.
+    if !error.excluded.is_empty() {
+        body["excluded"] = serde_json::json!(error.excluded);
     }
     body
 }
@@ -2021,11 +2121,13 @@ fn transport(config: &spacedeck::Config, accept_new: bool) -> HostTransport {
 
 /// `run --plan`: what would run, where, and the exact wire command — then the
 /// record that says it was only planned.
+#[allow(clippy::too_many_arguments)]
 fn plan_run(
     cli: &Cli,
     args: &RunArgs,
     expression: &str,
     hosts: &[spacedeck::inventory::Host],
+    aside: &output::SetAside,
     script: &Script,
     wire: &WireCommand,
     recorded: &[String],
@@ -2033,7 +2135,14 @@ fn plan_run(
     let rendered = wire
         .render_script(script)
         .map_err(|e| format!("could not render the command: {e}"))?;
-    output::plan(cli.json, hosts, recorded, script.body.as_deref(), &rendered);
+    output::plan(
+        cli.json,
+        hosts,
+        aside,
+        recorded,
+        script.body.as_deref(),
+        &rendered,
+    );
     record(&run_entry(args, expression, hosts, recorded).plan_only());
     Ok(ExitCode::Success)
 }
@@ -2123,6 +2232,122 @@ fn run_entry(
         script: script.as_deref(),
         replay_of: args.replay_of.as_deref(),
     })
+    .picked(args.pick)
+}
+
+/// Sets aside the hosts a weekday reservation keeps out of a broad `run`:
+/// the rest run, the skipped ones are named on stderr — a plan
+/// lists them in its own output instead — and in the JSON, and a set with
+/// nothing left refuses with `no_eligible_host` rather than running nowhere.
+fn unreserved_hosts(
+    hosts: Vec<spacedeck::Host>,
+    expression: &str,
+    plan: bool,
+) -> Result<(Vec<spacedeck::Host>, output::SetAside), CliError> {
+    let (hosts, reserved) = spacedeck::schedule::split_by_reservation_now(hosts, expression);
+    if hosts.is_empty() {
+        return Err(CliError::classified(
+            spacedeck::schedule::reserved_refusal(expression, &reserved),
+            spacedeck::contract::ErrorCode::NoEligibleHost,
+        )
+        .with_excluded(reserved));
+    }
+    let aside = output::SetAside {
+        reserved,
+        placement: None,
+    };
+    if !plan {
+        for line in aside.lines() {
+            eprintln!("{line}");
+        }
+    }
+    Ok((hosts, aside))
+}
+
+/// The hosts a `run` executes on and what it set aside: the `--pick` choice,
+/// else the set less its weekday reservations.
+async fn run_targets(
+    config: &spacedeck::Config,
+    transport: &HostTransport,
+    hosts: Vec<spacedeck::Host>,
+    expression: &str,
+    args: &RunArgs,
+) -> Result<(Vec<spacedeck::Host>, output::SetAside), CliError> {
+    match args.pick_options()? {
+        Some(options) => {
+            picked_host(config, transport, hosts, expression, &options, args.plan).await
+        }
+        None => unreserved_hosts(hosts, expression, args.plan),
+    }
+}
+
+/// Chooses the one host a `run --pick` executes on, through the
+/// matrix placement path, and names it and every exclusion on stderr unless
+/// this is a plan, which lists them itself. With no host admitted nothing
+/// runs: the refusal is `no_eligible_host` with the exclusions.
+async fn picked_host(
+    config: &spacedeck::Config,
+    transport: &HostTransport,
+    hosts: Vec<spacedeck::Host>,
+    expression: &str,
+    options: &spacedeck::schedule::PickOptions,
+    plan: bool,
+) -> Result<(Vec<spacedeck::Host>, output::SetAside), CliError> {
+    let client = spacedeck::jobs::JobClient::new(transport);
+    let sampler = job_cmds::placement_sampler(config);
+    let pick = Box::pin(spacedeck::schedule::pick_host(
+        &client,
+        &hosts,
+        expression,
+        options,
+        Some(&sampler),
+        jiff::Timestamp::now(),
+    ))
+    .await;
+    let Some(chosen) = pick
+        .chosen
+        .as_deref()
+        .and_then(|name| hosts.into_iter().find(|host| host.name == name))
+    else {
+        return Err(CliError::classified(
+            pick.refusal(expression),
+            spacedeck::contract::ErrorCode::NoEligibleHost,
+        )
+        .with_excluded(pick.excluded));
+    };
+    if !plan {
+        eprintln!("picked {}", chosen.name);
+    }
+    let aside = output::SetAside {
+        reserved: Vec::new(),
+        placement: Some(pick),
+    };
+    if !plan {
+        for line in aside.lines() {
+            eprintln!("{line}");
+        }
+    }
+    Ok((vec![chosen], aside))
+}
+
+/// Reads `--window TZ,HH:MM,HH:MM` into the manifest's window, checked as a
+/// manifest's would be: a loadable timezone and distinct strict times.
+fn parse_window(raw: &str) -> Result<spacedeck::manifest::Window, String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    let [tz, open, close] = parts.as_slice() else {
+        return Err(format!(
+            "--window {raw:?} is not TZ,HH:MM,HH:MM, as in Europe/Paris,22:00,06:00"
+        ));
+    };
+    let window = spacedeck::manifest::Window {
+        tz: (*tz).to_owned(),
+        open: (*open).to_owned(),
+        close: (*close).to_owned(),
+    };
+    window
+        .contains(jiff::Timestamp::now())
+        .map_err(|error| format!("--window {raw:?}: {error}"))?;
+    Ok(window)
 }
 
 async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
@@ -2131,13 +2356,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
     let (expression, command) = args.target().map_err(|message| {
         CliError::usage(message).with_code(spacedeck::contract::ErrorCode::InvalidArguments)
     })?;
-    // On stderr in both modes: `--json` callers are exactly the ones automation
-    // tells about it, and stderr cannot corrupt the one document on stdout.
-    // Not after an explicit `--`: that line already said the words are the
-    // command's, and "put it before the command" would be wrong advice.
-    let separated =
-        args.separated || (args.on.is_none() && args.argv.get(1).is_some_and(|w| w == "--"));
-    if !separated {
+    if !args.is_separated() {
         note_trailing_spacedeck_flags(command);
     }
     let (config, inventory) = load(cli)?;
@@ -2154,9 +2373,15 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
     let script = run_script(args, command)?;
     let recorded = args.recorded_argv(command);
     let wire = WireCommand::default();
+    let transport = transport(&config, false);
+    // Every malformed flag is refused first, so a pick contacts no host for
+    // a line that could not run.
+    let (hosts, aside) = run_targets(&config, &transport, hosts, expression, args).await?;
 
     if args.plan {
-        return plan_run(cli, args, expression, &hosts, &script, &wire, &recorded);
+        return plan_run(
+            cli, args, expression, &hosts, &aside, &script, &wire, &recorded,
+        );
     }
 
     // The face's own overrides on top of the shared defaults, which is the
@@ -2170,7 +2395,6 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
         ..RunOptions::for_commands(&config.defaults)
     };
 
-    let transport = transport(&config, false);
     if let Some(token) = &args.plan_token {
         spend_plan_token(
             token, expression, &hosts, &config, &script, &options, &transport,
@@ -2252,7 +2476,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
     if args.diff {
         output::diff(cli.json, &results);
     } else {
-        report(cli, "run", results, args.no_fold);
+        report(cli, "run", results, args.no_fold, &aside);
     }
     Ok(code)
 }
@@ -3559,6 +3783,13 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
                 // A replay is not a confirmation: the token that authorised
                 // the original call was spent then and there.
                 plan_token: None,
+                // A picked record replays on the host it chose, which
+                // `replay_of` has already put in `on`.
+                pick: false,
+                window: None,
+                min_disk_avail: None,
+                unattended_idle_hours: None,
+                prefer: None,
                 cwd,
                 script,
                 env,
@@ -3800,10 +4031,25 @@ fn record(entry: &AuditEntry) {
     }
 }
 
-fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
+/// Prints `run`'s results, with the hosts a weekday reservation kept out
+/// as an additive `reserved` array in the envelope, and a `--pick`
+/// choice as an additive `placement` object — each absent when
+/// there is none, so every earlier document is unchanged. Prose has them on
+/// stderr already.
+fn report(
+    cli: &Cli,
+    command: &str,
+    results: Vec<HostResult>,
+    no_fold: bool,
+    aside: &output::SetAside,
+) {
     if cli.json {
         let envelope = Envelope::new(command, results);
-        match serde_json::to_string(&envelope) {
+        let text = serde_json::to_value(&envelope).and_then(|mut body| {
+            aside.annotate(&mut body);
+            serde_json::to_string(&body)
+        });
+        match text {
             Ok(text) => println!("{text}"),
             Err(e) => eprintln!("spacedeck: could not serialise the result: {e}"),
         }

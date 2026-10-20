@@ -165,6 +165,8 @@ fn make_host(name: &str) -> Host {
         path: None,
         state_root: None,
         mac: None,
+        reserve: None,
+        identity: None,
     }
 }
 

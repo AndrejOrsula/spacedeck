@@ -799,6 +799,34 @@ pub struct Run {
     pub folded: Vec<Fold>,
     /// The counts.
     pub summary: Summary,
+    /// The hosts a weekday reservation kept out of the set; absent
+    /// when there were none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserved: Vec<SkippedHost>,
+}
+
+/// A host left out of a `run` before anything was sent to it.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "SkippedHost")]
+pub struct SkippedHost {
+    /// Inventory host name.
+    pub host: String,
+    /// Why it was left out.
+    pub reason: String,
+}
+
+impl SkippedHost {
+    /// Every exclusion as the answer carries it.
+    #[must_use]
+    pub fn all(excluded: &[spacedeck::schedule::Exclusion]) -> Vec<Self> {
+        excluded
+            .iter()
+            .map(|e| Self {
+                host: e.host.clone(),
+                reason: e.reason.clone(),
+            })
+            .collect()
+    }
 }
 
 /// `replay` of a `run` record.
@@ -815,6 +843,10 @@ pub struct ReplayRun {
     pub folded: Vec<Fold>,
     /// The counts.
     pub summary: Summary,
+    /// The hosts a weekday reservation kept out of the set; absent
+    /// when there were none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserved: Vec<SkippedHost>,
 }
 
 /// One host's share of a transfer, after it ran.

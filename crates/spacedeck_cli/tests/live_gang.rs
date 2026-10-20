@@ -612,6 +612,15 @@ impl OwnedConfig {
                         path: host.path.clone(),
                         mac: host.mac.clone(),
                         state_root: Some(target_root.clone()),
+                        reserve: host.reserve.clone(),
+                        machine_id: host
+                            .identity
+                            .as_ref()
+                            .and_then(|identity| identity.machine_id.clone()),
+                        hostname: host
+                            .identity
+                            .as_ref()
+                            .and_then(|identity| identity.hostname.clone()),
                     },
                 )
             })

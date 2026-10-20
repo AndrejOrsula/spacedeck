@@ -256,13 +256,27 @@ async fn plan_submission(
         spacedeck::schedule::PreparedSubmission::Gang(prepared) => {
             let transport = crate::transport_for(cli)?;
             let client = JobClient::new(&transport);
-            let (candidates, unreachable, capacity_policies) =
+            let (candidates, unreachable, capacity_policies, refused) =
                 gang_candidates(&client, &prepared.hosts, config.defaults.max_concurrent).await;
-            let constrained = |expression: &str, host: &Host| {
-                prepared
+            // As admission does: a rank that can only land on a host
+            // that is not its pinned machine refuses; otherwise it is named.
+            for error in refused {
+                let host = error.host().unwrap_or_default().to_owned();
+                if prepared
                     .host_sets
-                    .get(expression)
-                    .is_some_and(|names| names.contains(&host.name))
+                    .values()
+                    .any(|names| names.len() == 1 && names.contains(&host))
+                {
+                    return Err(CliError::from(error));
+                }
+                if !cli.json {
+                    eprintln!("excluded {host}: {error}");
+                }
+            }
+            // The plan judges weekday reservations as admission does.
+            let now = jiff::Timestamp::now();
+            let constrained = |expression: &str, host: &Host| {
+                spacedeck::schedule::rank_may_use(&prepared.host_sets, expression, host, now)
             };
             let admission = prepared
                 .plan
@@ -738,16 +752,21 @@ pub(super) fn submit_options(
         concurrency: config.defaults.max_concurrent,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
-        sampler: Some(std::sync::Arc::new(
-            spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl)
-                .with_deadline(config.defaults.telemetry_timeout)
-                .with_ring(
-                    spacedeck::ring::Ring::discover(config.defaults.ring_samples)
-                        .map(|ring| ring.with_sampled_by("cli")),
-                )
-                .with_blocking_admission(crate::blocking_reads().clone()),
-        )),
+        sampler: Some(std::sync::Arc::new(placement_sampler(config))),
     }
+}
+
+/// The telemetry sampler placement reads with on this face: the deployment's
+/// TTL and deadline, the shared ring, and the CLI's blocking-read admission.
+/// `submit` drains and `run --pick` read through the same one.
+pub(crate) fn placement_sampler(config: &spacedeck::Config) -> spacedeck::telemetry::Sampler {
+    spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl)
+        .with_deadline(config.defaults.telemetry_timeout)
+        .with_ring(
+            spacedeck::ring::Ring::discover(config.defaults.ring_samples)
+                .map(|ring| ring.with_sampled_by("cli")),
+        )
+        .with_blocking_admission(crate::blocking_reads().clone())
 }
 
 /// The hosts a prune failed on, for the closing summary's `prune_failed` key.

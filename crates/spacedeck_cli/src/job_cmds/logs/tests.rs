@@ -36,6 +36,8 @@ fn a_log_generation_change_restarts_rendering_at_zero() {
         path: None,
         state_root: None,
         mac: None,
+        reserve: None,
+        identity: None,
     };
     let id = spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap();
     let view = super::LogView::new(&cli, &id, &host, false);

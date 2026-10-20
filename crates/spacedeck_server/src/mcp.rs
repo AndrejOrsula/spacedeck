@@ -463,7 +463,7 @@ impl Spacedeck {
         for (name, value) in args.env.iter() {
             script = script.with_secret_env(name, value);
         }
-        let hosts = self.exec_hosts(&args.hosts)?;
+        let (hosts, reserved) = self.run_hosts(&args.hosts)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
         let options = spacedeck::exec::RunOptions {
             max_concurrent: args
@@ -538,6 +538,7 @@ impl Spacedeck {
             ok: summary_counts.failed == 0 && summary_counts.unreachable == 0,
             folded: folded(&results, folds),
             summary: summary_counts,
+            reserved: answers::SkippedHost::all(&reserved),
         })))
     }
 

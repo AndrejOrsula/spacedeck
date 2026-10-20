@@ -521,6 +521,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let context = HostContext {
             capabilities: crate::capability::Capabilities::default(),
@@ -577,6 +579,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         // A state root at PATH_MAX, the one path the manifest does not pay for.
         let context = HostContext {
@@ -718,6 +722,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let context = HostContext {
             capabilities: crate::capability::Capabilities::default(),
@@ -814,6 +820,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(3),
@@ -858,6 +866,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let began = tokio::time::Instant::now();
         assert!(

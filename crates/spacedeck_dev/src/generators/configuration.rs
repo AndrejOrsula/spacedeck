@@ -33,7 +33,7 @@ const GENERATOR: &str = "configuration";
 /// Each is `(file, type name, the TOML table it parses)`. The table name is
 /// what somebody types, and it is not always the type name — `Defaults` parses
 /// `[defaults]`, and `HostSpec` parses `[hosts.<name>]`.
-const SECTIONS: [(&str, &str, &str); 9] = [
+const SECTIONS: [(&str, &str, &str); 10] = [
     (
         "crates/spacedeck_core/src/inventory.rs",
         "Defaults",
@@ -48,6 +48,11 @@ const SECTIONS: [(&str, &str, &str); 9] = [
         "crates/spacedeck_core/src/inventory.rs",
         "HostSpec",
         "[hosts.<name>]",
+    ),
+    (
+        "crates/spacedeck_core/src/inventory.rs",
+        "Reservation",
+        "[hosts.<name>].reserve",
     ),
     (
         "crates/spacedeck_core/src/sync.rs",

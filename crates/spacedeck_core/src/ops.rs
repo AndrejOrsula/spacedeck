@@ -1575,6 +1575,8 @@ mod tests {
             path: None,
             state_root: Some(root.to_string_lossy().into_owned()),
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 
@@ -5125,6 +5127,8 @@ mod watch_tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let alive: Vec<_> = ["first", "second"]
             .into_iter()
@@ -5494,6 +5498,8 @@ mod watch_tests {
                     path: None,
                     state_root: Some(target.to_string_lossy().into_owned()),
                     mac: None,
+                    reserve: None,
+                    identity: None,
                 },
             }
         }

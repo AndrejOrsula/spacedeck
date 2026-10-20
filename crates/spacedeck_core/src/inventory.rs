@@ -539,6 +539,203 @@ pub struct HostSpec {
     /// directories are shared. The machine ID is appended to this path.
     #[serde(default)]
     pub state_root: Option<String>,
+    /// The weekdays on which a broad request may place work here.
+    ///
+    /// `reserve = { tz = "Europe/Paris", days = ["sat", "sun"] }` keeps
+    /// the host out of `@group`, `%tag`, range and `@all` selections on every
+    /// other local weekday in `tz`, judged on this client's clock at each
+    /// placement. A host-set term that is exactly this host's name still
+    /// places work here on any day. Status, listings, logs and syncs ignore
+    /// it, and work already launched keeps running past midnight.
+    #[serde(default)]
+    pub reserve: Option<Reservation>,
+    /// The machine id this host must report before anything executes on it.
+    ///
+    /// Compared, ignoring case and surrounding whitespace, with the
+    /// `/etc/machine-id` value of a fresh capability probe, the same value
+    /// that keys the host's state root. A mismatch, or a probe that reports
+    /// none, refuses with `identity_mismatch`, so an address that now reaches
+    /// another machine runs nothing there. One machine has one identity: a
+    /// pattern naming several hosts cannot carry it.
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    /// The kernel hostname (`uname -n`) this host must report before
+    /// anything executes on it.
+    ///
+    /// Compared exactly, after trimming surrounding whitespace, with the
+    /// fresh capability probe; refused like `machine_id`. Useful where
+    /// evidence is keyed by hostname; `machine_id` is the stronger check.
+    #[serde(default)]
+    pub hostname: Option<String>,
+}
+
+/// A weekday reservation on an inventory host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reservation {
+    /// IANA timezone whose local weekday decides, independent of target
+    /// clocks.
+    pub tz: String,
+    /// The weekdays on which a broad request may place work on the host:
+    /// `mon` to `sun`, at least one, none twice.
+    pub days: Vec<Weekday>,
+}
+
+impl Reservation {
+    /// `sat, sun (Europe/Paris)`: the days and zone, as messages name
+    /// them.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let days: Vec<&str> = self.days.iter().map(|day| day.as_str()).collect();
+        format!("{} ({})", days.join(", "), self.tz)
+    }
+
+    /// Whether a broad request may place work at `now`: the local weekday in
+    /// [`Reservation::tz`] is one of [`Reservation::days`].
+    ///
+    /// # Errors
+    ///
+    /// Returns jiff's error when the system has no such timezone.
+    #[cfg(feature = "system")]
+    pub fn is_open_at(&self, now: jiff::Timestamp) -> Result<bool, jiff::Error> {
+        let local = now.to_zoned(jiff::tz::TimeZone::get(&self.tz)?);
+        let today = Weekday::from_civil(local.weekday());
+        Ok(self.days.contains(&today))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.tz.trim().is_empty() {
+            return Err("tz cannot be empty".to_owned());
+        }
+        #[cfg(feature = "system")]
+        if let Err(error) = jiff::tz::TimeZone::get(&self.tz) {
+            return Err(format!("tz {:?}: {error}", self.tz));
+        }
+        if self.days.is_empty() {
+            return Err("days names no weekday; name at least one".to_owned());
+        }
+        let mut seen = Vec::with_capacity(self.days.len());
+        for day in &self.days {
+            if seen.contains(day) {
+                return Err(format!("days names {} twice", day.as_str()));
+            }
+            seen.push(*day);
+        }
+        Ok(())
+    }
+}
+
+/// A day of the week, as a [`Reservation`] names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    /// Monday.
+    Mon,
+    /// Tuesday.
+    Tue,
+    /// Wednesday.
+    Wed,
+    /// Thursday.
+    Thu,
+    /// Friday.
+    Fri,
+    /// Saturday.
+    Sat,
+    /// Sunday.
+    Sun,
+}
+
+impl Weekday {
+    /// The inventory spelling: `mon` to `sun`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mon => "mon",
+            Self::Tue => "tue",
+            Self::Wed => "wed",
+            Self::Thu => "thu",
+            Self::Fri => "fri",
+            Self::Sat => "sat",
+            Self::Sun => "sun",
+        }
+    }
+
+    #[cfg(feature = "system")]
+    const fn from_civil(day: jiff::civil::Weekday) -> Self {
+        match day {
+            jiff::civil::Weekday::Monday => Self::Mon,
+            jiff::civil::Weekday::Tuesday => Self::Tue,
+            jiff::civil::Weekday::Wednesday => Self::Wed,
+            jiff::civil::Weekday::Thursday => Self::Thu,
+            jiff::civil::Weekday::Friday => Self::Fri,
+            jiff::civil::Weekday::Saturday => Self::Sat,
+            jiff::civil::Weekday::Sunday => Self::Sun,
+        }
+    }
+}
+
+/// What a host must report about itself before anything executes on it.
+/// At least one field is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExpectedIdentity {
+    /// The expected `/etc/machine-id`, compared ignoring case.
+    pub machine_id: Option<String>,
+    /// The expected `uname -n`, compared exactly.
+    pub hostname: Option<String>,
+}
+
+/// One expectation a probe contradicted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityMismatch {
+    /// `machine_id` or `hostname`.
+    pub field: &'static str,
+    /// What the inventory expects.
+    pub expected: String,
+    /// What the probe reported; empty when it reported nothing.
+    pub probed: String,
+}
+
+impl std::fmt::Display for IdentityMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} expected {:?}, the host reports {:?}",
+            self.field, self.expected, self.probed
+        )
+    }
+}
+
+impl ExpectedIdentity {
+    /// The first expectation that a probe reporting `machine_id` and
+    /// `hostname` contradicts, or `None` when it satisfies every one.
+    ///
+    /// Both sides are trimmed of ASCII whitespace; machine ids compare
+    /// ignoring ASCII case. A probe that reports nothing for an expected
+    /// field contradicts it: absence is not a match.
+    #[must_use]
+    pub fn mismatch(&self, machine_id: Option<&str>, hostname: &str) -> Option<IdentityMismatch> {
+        let probed_id = machine_id.map_or("", |id| id.trim_ascii());
+        if let Some(expected) = &self.machine_id
+            && (probed_id.is_empty() || !expected.trim_ascii().eq_ignore_ascii_case(probed_id))
+        {
+            return Some(IdentityMismatch {
+                field: "machine_id",
+                expected: expected.trim_ascii().to_owned(),
+                probed: probed_id.to_owned(),
+            });
+        }
+        let probed_name = hostname.trim_ascii();
+        if let Some(expected) = &self.hostname
+            && (probed_name.is_empty() || expected.trim_ascii() != probed_name)
+        {
+            return Some(IdentityMismatch {
+                field: "hostname",
+                expected: expected.trim_ascii().to_owned(),
+                probed: probed_name.to_owned(),
+            });
+        }
+        None
+    }
 }
 
 /// Non-probing identity of the account and kernel hosting a local backend.
@@ -582,6 +779,13 @@ pub struct Host {
     pub state_root: Option<String>,
     /// The MAC address `wake` sends to, when the host can be woken.
     pub mac: Option<String>,
+    /// The weekdays broad requests may place work here, when reserved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<Reservation>,
+    /// What the host must report about itself before anything executes on
+    /// it, when the inventory pins it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<ExpectedIdentity>,
 }
 
 impl Host {
@@ -808,6 +1012,37 @@ pub enum InventoryError {
         /// What was wrong with it.
         reason: String,
     },
+    /// A `reserve` with no day, a day named twice, or a timezone that is
+    /// empty or unknown to this system.
+    #[error("[hosts.{pattern:?}] reserve: {reason}")]
+    BadReserve {
+        /// The pattern.
+        pattern: String,
+        /// What was wrong with it.
+        reason: String,
+    },
+    /// A host pattern naming several hosts carries a `machine_id` or
+    /// `hostname`, which belongs to one machine.
+    #[error(
+        "[hosts.{pattern:?}] names {count} hosts and one {field}; one machine has one identity, \
+         so give each host its own block"
+    )]
+    IdentityOnPattern {
+        /// The pattern.
+        pattern: String,
+        /// `machine_id` or `hostname`.
+        field: &'static str,
+        /// How many hosts it names.
+        count: usize,
+    },
+    /// An empty `machine_id` or `hostname` expectation.
+    #[error("[hosts.{pattern:?}] {field} cannot be empty")]
+    EmptyIdentity {
+        /// The pattern.
+        pattern: String,
+        /// `machine_id` or `hostname`.
+        field: &'static str,
+    },
     /// The configured token authority is malformed, absent, or non-executable.
     #[error("invalid token authority: {message}")]
     InvalidTokenAuthority {
@@ -823,6 +1058,41 @@ pub enum InventoryError {
         /// The parser's message.
         message: String,
     },
+}
+
+/// The identity a `[hosts.*]` block pins, after refusing an empty value and
+/// a pattern that names several hosts.
+fn expected_identity(
+    pattern: &str,
+    spec: &HostSpec,
+    count: usize,
+) -> Result<Option<ExpectedIdentity>, InventoryError> {
+    for (field, value) in [
+        ("machine_id", spec.machine_id.as_deref()),
+        ("hostname", spec.hostname.as_deref()),
+    ] {
+        let Some(value) = value else { continue };
+        if value.trim_ascii().is_empty() {
+            return Err(InventoryError::EmptyIdentity {
+                pattern: pattern.to_owned(),
+                field,
+            });
+        }
+        if count > 1 {
+            return Err(InventoryError::IdentityOnPattern {
+                pattern: pattern.to_owned(),
+                field,
+                count,
+            });
+        }
+    }
+    if spec.machine_id.is_none() && spec.hostname.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ExpectedIdentity {
+        machine_id: spec.machine_id.clone(),
+        hostname: spec.hostname.clone(),
+    }))
 }
 
 impl Inventory {
@@ -858,6 +1128,15 @@ impl Inventory {
                     reason,
                 })?;
             }
+            if let Some(reserve) = &spec.reserve {
+                reserve
+                    .validate()
+                    .map_err(|reason| InventoryError::BadReserve {
+                        pattern: pattern.clone(),
+                        reason,
+                    })?;
+            }
+            let identity = expected_identity(pattern, spec, names.len())?;
             let addrs = expand_field(pattern, "addr", spec.addr.as_deref(), &names)?;
             let peers = match spec.peer_addr.as_deref() {
                 Some(p) => expand_field(pattern, "peer_addr", Some(p), &names)?
@@ -899,6 +1178,8 @@ impl Inventory {
                         .clone()
                         .or_else(|| config.defaults.state_root.clone()),
                     mac: spec.mac.clone(),
+                    reserve: spec.reserve.clone(),
+                    identity: identity.clone(),
                 });
             }
         }
@@ -1913,5 +2194,146 @@ mac = "not-a-mac"
             Inventory::from_toml(bad),
             Err(InventoryError::BadMac { .. })
         ));
+    }
+
+    #[test]
+    fn a_reservation_parses_and_refuses_what_it_cannot_honour() {
+        let good = r#"
+[hosts.queue1]
+addr = "queue1"
+reserve = { tz = "Europe/Paris", days = ["sat", "sun"] }
+"#;
+        let (_, inventory) = Inventory::from_toml(good).unwrap();
+        let reserve = inventory.get("queue1").unwrap().reserve.clone().unwrap();
+        assert_eq!(reserve.days, [Weekday::Sat, Weekday::Sun]);
+        assert_eq!(reserve.describe(), "sat, sun (Europe/Paris)");
+
+        for (days, tz, wanted) in [
+            ("[]", "Europe/Paris", "names no weekday"),
+            (r#"["sat", "sat"]"#, "Europe/Paris", "names sat twice"),
+            (r#"["sat"]"#, "", "tz cannot be empty"),
+            #[cfg(feature = "system")]
+            (r#"["sat"]"#, "Mars/Olympus_Mons", "Mars/Olympus_Mons"),
+        ] {
+            let text = format!(
+                "[hosts.queue1]\naddr = \"queue1\"\nreserve = {{ tz = \"{tz}\", days = {days} }}\n"
+            );
+            match Inventory::from_toml(&text) {
+                Err(error @ InventoryError::BadReserve { .. }) => {
+                    assert!(error.to_string().contains(wanted), "{error}");
+                }
+                other => panic!("{days} {tz:?}: {other:?}"),
+            }
+        }
+        // A misspelt day is the parser's refusal, not a silent no-day.
+        let misspelt = r#"
+[hosts.queue1]
+addr = "queue1"
+reserve = { tz = "UTC", days = ["saturday"] }
+"#;
+        assert!(Inventory::from_toml(misspelt).is_err());
+    }
+
+    /// 2026-10-23 is a Friday; Paris is two hours ahead until the 25th,
+    /// so 22:30 UTC is already Saturday there and 21:30 UTC is not.
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_reservation_opens_on_the_local_weekday_of_its_zone() {
+        let reserve = Reservation {
+            tz: "Europe/Paris".to_owned(),
+            days: vec![Weekday::Sat, Weekday::Sun],
+        };
+        let at = |text: &str| reserve.is_open_at(text.parse().unwrap()).unwrap();
+        assert!(!at("2026-10-23T21:30Z"));
+        assert!(at("2026-10-23T22:30Z"));
+        assert!(at("2026-10-25T22:59Z"));
+        // Sunday 23:59 local after the switch to UTC+1, then Monday.
+        assert!(!at("2026-10-25T23:00Z"));
+        let utc = Reservation {
+            tz: "UTC".to_owned(),
+            days: vec![Weekday::Fri],
+        };
+        assert!(
+            utc.is_open_at("2026-10-23T23:59Z".parse().unwrap())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn an_identity_belongs_to_one_host_and_cannot_be_empty() {
+        let one = r#"
+[hosts.queue1]
+addr = "queue1"
+machine_id = "0123abcd"
+hostname = "queue-a1b2"
+"#;
+        let (_, inventory) = Inventory::from_toml(one).unwrap();
+        let identity = inventory.get("queue1").unwrap().identity.clone().unwrap();
+        assert_eq!(identity.machine_id.as_deref(), Some("0123abcd"));
+        assert_eq!(identity.hostname.as_deref(), Some("queue-a1b2"));
+        let (_, plain) = Inventory::from_toml("[hosts.queue1]\naddr = \"queue1\"\n").unwrap();
+        assert_eq!(plain.get("queue1").unwrap().identity, None);
+
+        let many = r#"
+[hosts."queue[1-2]"]
+addr = "queue[1-2]"
+hostname = "queue"
+"#;
+        assert!(matches!(
+            Inventory::from_toml(many),
+            Err(InventoryError::IdentityOnPattern {
+                field: "hostname",
+                count: 2,
+                ..
+            })
+        ));
+        let empty = r#"
+[hosts.queue1]
+addr = "queue1"
+machine_id = "  "
+"#;
+        assert!(matches!(
+            Inventory::from_toml(empty),
+            Err(InventoryError::EmptyIdentity {
+                field: "machine_id",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_identity_compares_trimmed_with_machine_ids_ignoring_case() {
+        let identity = ExpectedIdentity {
+            machine_id: Some("ABCDEF01".to_owned()),
+            hostname: Some("queue-a1b2".to_owned()),
+        };
+        assert_eq!(identity.mismatch(Some("abcdef01\n"), " queue-a1b2\n"), None);
+        let wrong_id = identity.mismatch(Some("ffff"), "queue-a1b2").unwrap();
+        assert_eq!(
+            (
+                wrong_id.field,
+                wrong_id.expected.as_str(),
+                wrong_id.probed.as_str()
+            ),
+            ("machine_id", "ABCDEF01", "ffff")
+        );
+        assert_eq!(
+            wrong_id.to_string(),
+            r#"machine_id expected "ABCDEF01", the host reports "ffff""#
+        );
+        // Hostnames are exact.
+        let wrong_name = identity.mismatch(Some("abcdef01"), "Queue-A1B2").unwrap();
+        assert_eq!(wrong_name.field, "hostname");
+        // Nothing reported is a mismatch, never a pass.
+        assert_eq!(identity.mismatch(None, "queue-a1b2").unwrap().probed, "");
+        assert_eq!(
+            identity.mismatch(Some("abcdef01"), "").unwrap().field,
+            "hostname"
+        );
+        let name_only = ExpectedIdentity {
+            machine_id: None,
+            hostname: Some("queue-a1b2".to_owned()),
+        };
+        assert_eq!(name_only.mismatch(None, "queue-a1b2"), None);
     }
 }

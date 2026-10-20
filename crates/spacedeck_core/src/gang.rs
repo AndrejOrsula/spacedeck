@@ -316,6 +316,9 @@ pub struct GangPlan {
     pub on_worker_exit: OnWorkerExit,
     /// Every rank, in order.
     pub ranks: Vec<RankRequirement>,
+    /// The manifest's own host-set expression, which a rank without an `on`
+    /// is admitted against.
+    pub on: String,
 }
 
 /// One placed rank.
@@ -684,6 +687,7 @@ impl GangPlan {
             worker_port_base: manifest.manifest.worker_port_base,
             on_worker_exit,
             ranks,
+            on: manifest.manifest.on.clone(),
         })
     }
 
@@ -735,7 +739,9 @@ impl GangPlan {
     /// `candidates` are hosts with the slots each currently has free, in the
     /// order the `on` expression produced — which is what makes rank 0's
     /// default placement deterministic. `constrained` answers whether a host
-    /// satisfies a rank's hard `on` expression; the caller owns host-set
+    /// satisfies a rank's hard `on` expression, or the manifest's own for a
+    /// rank that set none, so a rule the caller holds for a whole set (a
+    /// weekday reservation) binds every rank; the caller owns host-set
     /// resolution, so this module stays free of it.
     ///
     /// # Errors
@@ -909,7 +915,8 @@ impl GangPlan {
                             .require
                             .iter()
                             .all(|tag| host.tags.iter().any(|host_tag| host_tag == tag));
-                        let constraint_ok = rank.on.as_ref().is_none_or(|on| constrained(on, host));
+                        let constraint_ok =
+                            constrained(rank.on.as_deref().unwrap_or(&self.on), host);
                         (tags_ok && constraint_ok).then_some(index)
                     })
                     .collect()
@@ -1472,6 +1479,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 

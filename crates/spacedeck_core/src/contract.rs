@@ -298,6 +298,13 @@ pub enum ErrorCode {
     TooManyHosts,
     /// A host in the set is tagged `no-exec` and the verb runs something.
     NoExec,
+    /// Nothing in the resolved set may take the work now: every host was kept
+    /// out by a weekday reservation or by placement, and nothing ran.
+    NoEligibleHost,
+    /// A host is not the machine its inventory entry describes: the probe
+    /// contradicted its `machine_id` or `hostname` expectation, and
+    /// nothing ran there.
+    IdentityMismatch,
     /// The host-set expression does not parse, or names a host outside the
     /// inventory that a job path cannot hold as one component.
     InvalidHostSet,
@@ -334,6 +341,8 @@ impl ErrorCode {
             Self::MatchedNothing => "matched_nothing",
             Self::TooManyHosts => "too_many_hosts",
             Self::NoExec => "no_exec",
+            Self::NoEligibleHost => "no_eligible_host",
+            Self::IdentityMismatch => "identity_mismatch",
             Self::InvalidHostSet => "invalid_host_set",
             Self::InvalidManifest => "invalid_manifest",
             Self::InvalidArguments => "invalid_arguments",
@@ -362,6 +371,8 @@ impl std::str::FromStr for ErrorCode {
             Self::MatchedNothing,
             Self::TooManyHosts,
             Self::NoExec,
+            Self::NoEligibleHost,
+            Self::IdentityMismatch,
             Self::InvalidHostSet,
             Self::InvalidManifest,
             Self::InvalidArguments,
@@ -397,7 +408,8 @@ impl From<&crate::hostset::HostSetError> for ErrorCode {
             | E::UnclosedBracket { .. }
             | E::InvalidRange { .. }
             | E::TooLarge { .. }
-            | E::PathUnsafeHost { .. } => Self::InvalidHostSet,
+            | E::PathUnsafeHost { .. }
+            | E::OptionLikeHost { .. } => Self::InvalidHostSet,
         }
     }
 }
@@ -523,6 +535,7 @@ impl From<&crate::jobs::JobClientError> for ErrorCode {
                 Self::from(source.as_ref())
             }
             E::NoSuchJob { .. } => Self::NotFound,
+            E::IdentityMismatch { .. } => Self::IdentityMismatch,
             E::Launch(crate::launch::LaunchError::Metadata { .. }) => Self::Internal,
             // Every launch refusal but metadata serialisation is about the
             // command or environment the caller sent, and nothing was started.
@@ -1450,6 +1463,19 @@ mod tests {
             ErrorCode::from(&crate::schedule::SubmitError::GangReservationRefused),
             ErrorCode::Internal
         );
+    }
+
+    /// The codes survive the HTTP face's text crossing.
+    #[test]
+    fn the_reservation_and_identity_codes_read_back_from_their_wire_form() {
+        for (code, wire) in [
+            (ErrorCode::NoEligibleHost, "no_eligible_host"),
+            (ErrorCode::IdentityMismatch, "identity_mismatch"),
+        ] {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(wire.parse::<ErrorCode>(), Ok(code));
+            assert_eq!(serde_json::to_value(code).unwrap(), wire);
+        }
     }
 
     #[cfg(feature = "system")]

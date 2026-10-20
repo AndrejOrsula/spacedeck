@@ -23,7 +23,7 @@
 //! constrains placement inside a manifest. A manifest wanting an arch lane
 //! writes the latter.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::inventory::{Host, Inventory, Limits};
 
@@ -158,6 +158,18 @@ pub enum HostSetError {
          component, because a host name cannot contain '/' or be '.' or '..'"
     )]
     PathUnsafeHost {
+        /// The host as named.
+        host: String,
+    },
+    /// A host outside the inventory, named under `--unsafe-any-host`, that
+    /// begins with a dash. Its name becomes its address, and an address
+    /// reaches `ssh` and `rsync` argv, where a leading dash is an option, so
+    /// the inventory refuses such an address for its own entries.
+    #[error(
+        "host {host:?} cannot be used outside the inventory: it begins with '-', which ssh and \
+         rsync would read as an option"
+    )]
+    OptionLikeHost {
         /// The host as named.
         host: String,
     },
@@ -519,11 +531,16 @@ pub enum Usage {
 /// Reachable only from the CLI's `--unsafe-any-host`. The name is used as the
 /// address because there is nowhere else to learn one from, and every other
 /// field takes the value an inventory entry with nothing but a name would get.
-/// A name the inventory would refuse as a path component is refused here
-/// too.
+/// A name the inventory would refuse as a path component, or as an address,
+/// is refused here too.
 fn fabricated(name: &str) -> Result<Host, HostSetError> {
     if !crate::inventory::path_safe_host_name(name) {
         return Err(HostSetError::PathUnsafeHost {
+            host: name.to_owned(),
+        });
+    }
+    if name.starts_with('-') {
+        return Err(HostSetError::OptionLikeHost {
             host: name.to_owned(),
         });
     }
@@ -540,6 +557,8 @@ fn fabricated(name: &str) -> Result<Host, HostSetError> {
         path: None,
         state_root: None,
         mac: None,
+        reserve: None,
+        identity: None,
     })
 }
 
@@ -615,6 +634,37 @@ impl IntoIterator for HostSet {
 enum Op {
     Union,
     Difference,
+}
+
+/// The hosts an expression names exactly: union terms that are one bare
+/// inventory name, with no `@group`, `@all`, `%tag` or range, less any such
+/// name a later `!name` subtracts.
+///
+/// This is the explicit request a weekday reservation yields to, so it is
+/// read from the expression's text alone: `queue1-ops` and `%gpu,queue1-ops`
+/// name `queue1-ops`; `queue[1-2]-ops`, `@weekend` and `%gpu` do not, and
+/// neither does `queue1-ops!queue1-ops,%gpu`, whose later `%gpu` brings the
+/// host back only broadly. A subtraction by group, tag or range is not
+/// resolved here; callers intersect with the resolved set, which already
+/// lacks whatever it removed.
+#[must_use]
+pub fn named_exactly(expression: &str) -> BTreeSet<String> {
+    let mut named = BTreeSet::new();
+    for (op, term) in split_terms(expression.trim()) {
+        let term = term.trim();
+        if term.is_empty() || term.starts_with(['@', '%']) || term.contains('[') {
+            continue;
+        }
+        match op {
+            Op::Union => {
+                named.insert(term.to_owned());
+            }
+            Op::Difference => {
+                named.remove(term);
+            }
+        }
+    }
+    named
 }
 
 /// Whether `name`, written after `@` or `%`, reaches the resolver as exactly
@@ -1411,6 +1461,24 @@ work = ["edge", "relay01"]
             }),
             crate::contract::ErrorCode::InvalidHostSet
         );
+
+        // The name becomes the address, which reaches `rsync`'s remote shell
+        // as an argument; a leading dash would make it an `ssh` option.
+        for name in ["-oProxyCommand=true", "-v"] {
+            assert_eq!(
+                resolve_hosts(name, &fleet(), Allowlist::Bypassed, &limits(8), Usage::Exec),
+                Err(HostSetError::OptionLikeHost {
+                    host: name.to_owned()
+                }),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            crate::contract::ErrorCode::from(&HostSetError::OptionLikeHost {
+                host: "-v".to_owned()
+            }),
+            crate::contract::ErrorCode::InvalidHostSet
+        );
     }
 
     /// An empty expression is still the parser's error, so the caller that
@@ -1421,5 +1489,22 @@ work = ["edge", "relay01"]
             resolve_hosts("", &fleet(), Allowlist::Enforced, &limits(8), Usage::Exec),
             Err(HostSetError::Empty)
         );
+    }
+
+    #[test]
+    fn only_a_bare_union_term_names_a_host_exactly() {
+        let named =
+            |expression: &str| -> Vec<String> { named_exactly(expression).into_iter().collect() };
+        assert_eq!(named("queue1-ops"), ["queue1-ops"]);
+        assert_eq!(named("%gpu,queue1-ops"), ["queue1-ops"]);
+        assert_eq!(named(" queue1-ops , %gpu "), ["queue1-ops"]);
+        for broad in ["queue[1-2]-ops", "@weekend", "%gpu", "@all", "%gpu!queue2"] {
+            assert!(named(broad).is_empty(), "{broad} names nothing exactly");
+        }
+        // A later subtraction cancels the naming; a broad term that brings
+        // the host back is not a request for it by name.
+        assert!(named("queue1-ops,%gpu!queue1-ops").is_empty());
+        assert!(named("queue1-ops!queue1-ops,%gpu").is_empty());
+        assert_eq!(named("queue1-ops!queue1-ops,queue1-ops"), ["queue1-ops"]);
     }
 }

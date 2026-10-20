@@ -303,13 +303,15 @@ impl JobClient<'_> {
     /// Reads placement evidence in one target interpreter after context
     /// warm-up. Missing authoritative evidence excludes the host.
     /// `disk_paths` are measured as well, with the host's state root.
+    /// A context that cannot be built is the error, so the caller can tell
+    /// an identity mismatch from an unreachable host.
     pub(crate) async fn placement_read(
         &self,
         host: &Host,
         sampler: Option<&crate::telemetry::Sampler>,
         disk_paths: &[String],
-    ) -> Option<crate::placement_read::Read> {
-        let context = self.context(host).await.ok()?;
-        Some(crate::placement_read::read(self.transport, host, &context, sampler, disk_paths).await)
+    ) -> Result<crate::placement_read::Read, JobClientError> {
+        let context = self.context(host).await?;
+        Ok(crate::placement_read::read(self.transport, host, &context, sampler, disk_paths).await)
     }
 }

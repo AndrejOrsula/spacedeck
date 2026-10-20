@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::inventory::Host;
-use crate::jobs::JobClient;
+use crate::inventory::{Host, IdentityMismatch};
+use crate::jobs::{JobClient, JobClientError};
 use crate::manifest::{PlacementPolicy, PlannedJob, Prefer};
 
 use super::{Candidate, Exclusion, PlacementScope};
@@ -100,6 +100,92 @@ fn admission_reason(
         }
     }
     None
+}
+
+/// Why a weekday reservation keeps `host` from work that `expression`
+/// reaches at `now`, or `None` when it may take that work.
+///
+/// A host without a reservation may; so may one the expression names
+/// exactly ([`crate::hostset::named_exactly`]) and one whose reserved days
+/// include the local weekday in its timezone. A timezone this system cannot
+/// load fails closed. The client clock decides, with no target read, so the
+/// same answer holds whether or not a placement policy is set.
+#[must_use]
+pub fn reservation_reason(host: &Host, expression: &str, now: jiff::Timestamp) -> Option<String> {
+    let reservation = host.reserve.as_ref()?;
+    if crate::hostset::named_exactly(expression).contains(&host.name) {
+        return None;
+    }
+    match reservation.is_open_at(now) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "reserved for {}; name the host to use it",
+            reservation.describe()
+        )),
+        Err(error) => Some(format!(
+            "reservation timezone {:?} unavailable: {error}",
+            reservation.tz
+        )),
+    }
+}
+
+/// Whether a gang rank placed on `expression` may use `host` at `now`: the
+/// expression reaches it and no weekday reservation keeps it out.
+/// Gang admission and its `--plan` share this as their constraint.
+#[must_use]
+pub fn rank_may_use(
+    host_sets: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    expression: &str,
+    host: &Host,
+    now: jiff::Timestamp,
+) -> bool {
+    host_sets
+        .get(expression)
+        .is_some_and(|names| names.contains(&host.name))
+        && reservation_reason(host, expression, now).is_none()
+}
+
+/// Splits `hosts`, resolved from `expression`, into the hosts that may take
+/// work at `now` and an exclusion for each one a weekday reservation keeps
+/// out, both in their original order.
+#[must_use]
+pub fn split_by_reservation(
+    hosts: Vec<Host>,
+    expression: &str,
+    now: jiff::Timestamp,
+) -> (Vec<Host>, Vec<Exclusion>) {
+    let mut kept = Vec::with_capacity(hosts.len());
+    let mut excluded = Vec::new();
+    for host in hosts {
+        match reservation_reason(&host, expression, now) {
+            Some(reason) => excluded.push(Exclusion {
+                host: host.name.clone(),
+                reason,
+            }),
+            None => kept.push(host),
+        }
+    }
+    (kept, excluded)
+}
+
+/// [`split_by_reservation`] on the client clock now, for a face that runs a
+/// command at once — `run` on every face.
+#[must_use]
+pub fn split_by_reservation_now(hosts: Vec<Host>, expression: &str) -> (Vec<Host>, Vec<Exclusion>) {
+    split_by_reservation(hosts, expression, jiff::Timestamp::now())
+}
+
+/// The refusal sentence when [`split_by_reservation`] left nothing of what
+/// `expression` reached: every face says the same thing, with the code
+/// `no_eligible_host`.
+#[must_use]
+pub fn reserved_refusal(expression: &str, excluded: &[Exclusion]) -> String {
+    let reasons = excluded
+        .iter()
+        .map(|e| format!("{}: {}", e.host, e.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("every host {expression:?} reaches is reserved now, so nothing ran ({reasons})")
 }
 
 /// Why [`choose`] cannot place `job` on an admitted candidate right now, or
@@ -250,32 +336,137 @@ pub async fn read_placement<'a>(
     sampler: Option<&crate::telemetry::Sampler>,
     disk_paths: &[String],
 ) -> Vec<Candidate<'a>> {
+    read_placement_checked(client, hosts, sampler, disk_paths)
+        .await
+        .0
+}
+
+/// A host placement left out because its capability probe contradicted the
+/// inventory's `machine_id` or `hostname` expectation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityRefusal {
+    /// Inventory host name.
+    pub host: String,
+    /// The expectation the probe contradicted.
+    pub mismatch: IdentityMismatch,
+}
+
+impl IdentityRefusal {
+    /// The exclusion `--plan` and a waiting drain report for the host.
+    #[must_use]
+    pub fn exclusion(&self) -> Exclusion {
+        Exclusion {
+            host: self.host.clone(),
+            reason: format!("not the machine the inventory describes: {}", self.mismatch),
+        }
+    }
+
+    /// The refusal for a request that resolves to this host alone.
+    #[must_use]
+    pub fn error(&self) -> JobClientError {
+        JobClientError::IdentityMismatch {
+            host: self.host.clone(),
+            field: self.mismatch.field,
+            expected: self.mismatch.expected.clone(),
+            probed: self.mismatch.probed.clone(),
+        }
+    }
+}
+
+/// [`read_placement`], also naming every host whose probe contradicted its
+/// identity expectation. Such a host is never a candidate; any other
+/// host that cannot be read sits out unnamed, as before.
+pub async fn read_placement_checked<'a>(
+    client: &JobClient<'_>,
+    hosts: &'a [Host],
+    sampler: Option<&crate::telemetry::Sampler>,
+    disk_paths: &[String],
+) -> (Vec<Candidate<'a>>, Vec<IdentityRefusal>) {
+    let round = read_placement_round(client, hosts, sampler, disk_paths).await;
+    (round.room, round.refused)
+}
+
+/// Everything one placement read found, host by host: the candidates, the
+/// identity refusals, and why each other host gave no free-slot reading.
+pub(super) struct PlacementRound<'a> {
+    /// Hosts that answered with a free-slot count.
+    pub(super) room: Vec<Candidate<'a>>,
+    /// Hosts whose probe contradicted their identity expectation.
+    pub(super) refused: Vec<IdentityRefusal>,
+    /// Every other host, with the reason it has no reading.
+    pub(super) unread: Vec<Exclusion>,
+}
+
+/// [`read_placement_checked`], keeping the reason each unread host sits out
+/// for a face that names every host it did not choose.
+pub(super) async fn read_placement_round<'a>(
+    client: &JobClient<'_>,
+    hosts: &'a [Host],
+    sampler: Option<&crate::telemetry::Sampler>,
+    disk_paths: &[String],
+) -> PlacementRound<'a> {
     let reads: Vec<_> = hosts
         .iter()
         .map(|host| client.placement_read(host, sampler, disk_paths))
         .collect();
     let reads = crate::fanout::buffered(reads, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
     let mut observations = Vec::new();
-    let mut room = Vec::with_capacity(hosts.len());
+    let mut round = PlacementRound {
+        room: Vec::with_capacity(hosts.len()),
+        refused: Vec::new(),
+        unread: Vec::new(),
+    };
     for (host, read) in hosts.iter().zip(reads) {
-        if let Some(crate::placement_read::Read { free, sample }) = read {
-            if let Some(sample) = &sample {
-                let mut observed = sample.clone();
-                observed.disk_paths.clear();
-                observed.disk_path_errors.clear();
-                observations.push(observed);
+        let read = match read {
+            Ok(read) => read,
+            Err(JobClientError::IdentityMismatch {
+                host,
+                field,
+                expected,
+                probed,
+            }) => {
+                round.refused.push(IdentityRefusal {
+                    host,
+                    mismatch: IdentityMismatch {
+                        field,
+                        expected,
+                        probed,
+                    },
+                });
+                continue;
             }
-            if let Some(free) = free {
-                let mut candidate = Candidate::new(host, free);
-                candidate.sample = sample;
-                room.push(candidate);
+            Err(error) => {
+                round.unread.push(Exclusion {
+                    host: host.name.clone(),
+                    reason: format!("no placement reading: {error}"),
+                });
+                continue;
             }
+        };
+        let crate::placement_read::Read { free, sample } = read;
+        if let Some(sample) = &sample {
+            let mut observed = sample.clone();
+            observed.disk_paths.clear();
+            observed.disk_path_errors.clear();
+            observations.push(observed);
+        }
+        if let Some(free) = free {
+            let mut candidate = Candidate::new(host, free);
+            candidate.sample = sample;
+            round.room.push(candidate);
+        } else {
+            round.unread.push(Exclusion {
+                host: host.name.clone(),
+                reason: "no free-slot reading: the host did not answer the placement read, \
+                         or its GPU occupancy was inconclusive"
+                    .to_owned(),
+            });
         }
     }
     if let Some(sampler) = sampler {
         sampler.record_summary(&observations).await;
     }
-    room
+    round
 }
 
 /// Resolves every job-level `on` in a planned set, and widens the pool to

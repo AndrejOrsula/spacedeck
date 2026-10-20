@@ -587,6 +587,33 @@ pub async fn probe(transport: &dyn Transport, host: &Host) -> Result<Capabilitie
     }
 }
 
+/// Refuses `host` when `capabilities` contradict its inventory `machine_id`
+/// or `hostname` expectation, before anything runs there.
+///
+/// The refusal is [`TransportError::ExecFailed`], the variant that proves no
+/// command started, so `run` reports the row as failed and not retryable.
+/// The job engine raises the typed `JobClientError::IdentityMismatch` from
+/// the same comparison.
+///
+/// # Errors
+///
+/// [`TransportError::ExecFailed`] naming the field, the expectation and what
+/// the probe reported.
+#[cfg(feature = "system")]
+pub fn check_identity(host: &Host, capabilities: &Capabilities) -> Result<(), TransportError> {
+    match host.identity.as_ref().and_then(|identity| {
+        identity.mismatch(capabilities.machine_id.as_deref(), &capabilities.hostname)
+    }) {
+        Some(mismatch) => Err(TransportError::ExecFailed {
+            host: host.name.clone(),
+            message: format!(
+                "not the machine the inventory describes: {mismatch}; nothing ran there"
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// One host's probe result, ready to report.
 #[derive(Debug, Clone, Serialize)]
@@ -1023,6 +1050,8 @@ home=/home/user
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let caps = probe(&LocalTransport::new(), &host).await.unwrap();
         assert!(!caps.uname.is_empty(), "the probe returned no uname");

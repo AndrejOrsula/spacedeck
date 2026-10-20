@@ -155,6 +155,10 @@ pub struct AuditEntry {
     /// The record this one re-ran, when it was a replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_of: Option<String>,
+    /// Whether `run --pick` chose `hosts` from `on`, so a replay runs
+    /// on the host it chose rather than on everything `on` reaches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picked: bool,
 }
 
 /// Everything a `run` has to record for `history --replay` to be lossless.
@@ -215,7 +219,15 @@ impl AuditEntry {
             script: None,
             digest: None,
             replay_of: None,
+            picked: false,
         }
+    }
+
+    /// Marks a `run` whose one host `--pick` chose.
+    #[must_use]
+    pub fn picked(mut self, picked: bool) -> Self {
+        self.picked = picked;
+        self
     }
 
     /// Builds the record a `run` leaves, with every field a replay needs.
@@ -829,10 +841,25 @@ pub fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
                     }
                 ));
             }
-            let on = entry
-                .on
-                .clone()
-                .ok_or_else(|| format!("record {} names no host set", entry.id))?;
+            let on = if entry.picked {
+                // The one host `--pick` chose, by name, and not the set it
+                // chose from: a replay re-runs what ran.
+                match entry.hosts.as_slice() {
+                    [host] => host.clone(),
+                    _ => {
+                        return Err(format!(
+                            "record {} was picked but names {} hosts, so which one ran is unknown",
+                            entry.id,
+                            entry.hosts.len()
+                        ));
+                    }
+                }
+            } else {
+                entry
+                    .on
+                    .clone()
+                    .ok_or_else(|| format!("record {} names no host set", entry.id))?
+            };
             let script = entry.script.clone().map(std::path::PathBuf::from);
             let argv = if script.is_some() {
                 Vec::new()
@@ -1137,6 +1164,39 @@ mod tests {
                 env: vec!["TOKEN".to_owned()],
                 script: None,
             }
+        );
+    }
+
+    /// A picked run replays on the one host it chose, by name, and never on
+    /// everything its set reaches; the flag is absent otherwise.
+    #[test]
+    fn a_picked_run_replays_on_the_host_it_chose() {
+        let entry = model_entry(Face::Cli, "run")
+            .on("@queues")
+            .hosts(["queue7"])
+            .argv(["uname", "-m"])
+            .picked(true);
+        let Replay::Run { on, .. } = replay_of(&entry).unwrap() else {
+            panic!("a run replays as a run");
+        };
+        assert_eq!(on, "queue7");
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["picked"], true);
+        assert_eq!(json["on"], "@queues");
+
+        let wide = entry.clone().hosts(["queue6", "queue7"]);
+        assert!(replay_of(&wide).unwrap_err().contains("names 2 hosts"));
+
+        let unpicked = entry.picked(false);
+        let Replay::Run { on, .. } = replay_of(&unpicked).unwrap() else {
+            panic!("a run replays as a run");
+        };
+        assert_eq!(on, "@queues");
+        assert!(
+            serde_json::to_value(&unpicked)
+                .unwrap()
+                .get("picked")
+                .is_none()
         );
     }
 

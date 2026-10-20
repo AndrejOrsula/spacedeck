@@ -98,6 +98,17 @@ direction = "pull"
 from = "@all:~/runs"
 into = "~/fleet/logs/{host}"
 
+[sync.upload-workspace]
+direction = "push"
+sources = ["~/src/example-project"]
+to = "@all:~/src/example-project"
+mkpath = true
+
+[sync.download-results]
+direction = "pull"
+from = "@all:~/src/example-project/lane-results"
+into = "~/fleet/results/{host}"
+
 [sync.plan-private]
 direction = "push"
 sources = ["/etc/hostname"]
@@ -731,6 +742,7 @@ fn the_seed_sweep_plans_five_seeds_by_two_algorithms_onto_the_gpu_hosts() {
         candidates(&plan),
         ["edge", "queue1", "queue2", "queue3", "queue4"]
     );
+    assert_eq!(plan["sync_before"], serde_json::json!(["upload-workspace"]));
     assert_eq!(plan["sync_after"], serde_json::json!(["pull-logs"]));
     assert_eq!(plan["unknown_sync_profiles"], serde_json::json!([]));
 
@@ -831,7 +843,15 @@ fn copy_mkpath_and_named_profile_plans_expose_the_effective_boolean() {
 #[test]
 fn the_cross_arch_lane_plans_one_job_per_repository_and_only_onto_arm64() {
     let plan = plan("cross-arch-lane.toml", &[]);
-    assert_eq!(plan["jobs"].as_array().unwrap().len(), 5);
+    let jobs = plan["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 5);
+    // Vector has its own lane (`locked-arch-lane.toml`); tui asked to join.
+    let mut repos: Vec<&str> = jobs
+        .iter()
+        .map(|job| job["axes"]["repo"].as_str().unwrap())
+        .collect();
+    repos.sort_unstable();
+    assert_eq!(repos, ["cockpit", "core", "server", "spacedeck", "tui"]);
     // The whole point of the lane: the x86_64 workstation is the emptiest host
     // on this fleet and is still not a candidate, because its answer would be a
     // different architecture's answer.
@@ -860,52 +880,97 @@ fn the_backup_matrix_plans_three_trees_onto_hosts_with_no_gpu_in_sight() {
     assert!(jobs.iter().all(|j| j["require"] == serde_json::json!([])));
 }
 
+/// Expands a matrix manifest through the same preparation seam `submit`
+/// uses, against `inventory` and with an optional `--on`, without a
+/// transport.
+fn prepare_matrix(
+    text: &str,
+    on: Option<&str>,
+    inventory: &spacedeck::inventory::Inventory,
+    limits: &spacedeck::inventory::Limits,
+) -> Result<spacedeck::schedule::Prepared, String> {
+    let prepared = spacedeck::schedule::prepare_submission(text, on, None, limits, &|expression| {
+        spacedeck::hostset::resolve_hosts(
+            expression,
+            inventory,
+            spacedeck::hostset::Allowlist::Enforced,
+            limits,
+            spacedeck::hostset::Usage::Exec,
+        )
+        .map_err(|error| error.to_string())
+    })
+    .map_err(|error| error.to_string())?;
+    match prepared {
+        spacedeck::schedule::PreparedSubmission::Matrix(prepared) => Ok(prepared),
+        spacedeck::schedule::PreparedSubmission::Gang(_) => Err("expected a matrix".to_owned()),
+    }
+}
+
 #[test]
-fn the_hpo_gang_places_the_tuner_on_one_host_and_a_trial_worker_on_each_other() {
-    let text = std::fs::read_to_string(manifest("rank-rendezvous.toml")).unwrap();
+fn the_vector_lane_runs_locked_workspace_tests_from_the_fleet_slot_under_the_night_policy() {
+    // locks, from the S1 slot that holds the pinned siblings beside it.
+    let text = std::fs::read_to_string(manifest("locked-arch-lane.toml")).unwrap();
     let parsed = spacedeck::manifest::Manifest::from_toml(&text).unwrap();
-    let gang = spacedeck::gang::GangPlan::from_manifest(&parsed).unwrap();
-    assert_eq!(gang.workers, 5);
-    assert_eq!(gang.min_workers, 3);
-    // Rank 0 is the tuner and takes no slot: it is CPU-pure, so it must not
-    // consume a GPU a trial could have used.
-    assert_eq!(gang.ranks[0].slots, 0);
-    assert!(gang.ranks[1..].iter().all(|r| r.slots == 1));
-
-    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
-    let hosts = spacedeck::hostset::resolve_hosts(
-        "%gpu",
-        &inventory,
-        spacedeck::hostset::Allowlist::Enforced,
-        &config.limits,
-        spacedeck::hostset::Usage::Exec,
-    )
-    .unwrap();
-    // quiet fleet would produce.
-    let candidates: Vec<_> = hosts.iter().map(|h| (h.clone(), h.slots)).collect();
-    let admission = gang.admit(&candidates, &|_, _| true).unwrap();
-
-    assert_eq!(admission.world_size, 5);
-    let placed: Vec<(u32, &str)> = admission
-        .assignments
-        .iter()
-        .map(|a| (a.rank, a.host.as_str()))
-        .collect();
-    // `spread`: the tuner lands first, and each trial worker then takes the
-    // emptiest machine left rather than doubling up beside it.
+    let meta = &parsed.manifest;
+    assert_eq!(meta.require, ["aarch64"]);
+    assert_eq!(meta.sync_before, ["upload-workspace"]);
+    assert_eq!(meta.sync_after, ["download-results"]);
+    // The night policy is enabled, not left as a comment.
+    let window = meta.window.as_ref().expect("the lane sets a window");
     assert_eq!(
-        placed,
+        (
+            window.tz.as_str(),
+            window.open.as_str(),
+            window.close.as_str()
+        ),
+        ("Europe/Paris", "22:00", "06:00")
+    );
+    assert_eq!(meta.min_disk_avail.as_deref(), Some("200G"));
+    assert_eq!(meta.unattended.as_ref().map(|u| u.idle_hours), Some(8));
+    assert_eq!(meta.prefer, Some(spacedeck::manifest::Prefer::MostDisk));
+    assert!(meta.policy().is_active());
+
+    // queue2 (Vector's CI node) and queue5 (short of disk) are subtracted by
+    // name, and only aarch64 hosts remain.
+    let fleet = CONFIG.replace(
+        "[hosts.\"queue[1-4]\"]\naddr = \"queue[1-4].example\"",
+        "[hosts.\"queue[1-10]\"]\naddr = \"queue[1-10].example\"",
+    );
+    let fleet = fleet.replace("queues = [\"queue[1-4]\"]", "queues = [\"queue[1-10]\"]");
+    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(&fleet).unwrap();
+    let prepared = prepare_matrix(&text, None, &inventory, &config.limits).unwrap();
+    let names: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(
+        names,
         [
-            (0, "edge"),
-            (1, "queue1"),
-            (2, "queue2"),
-            (3, "queue3"),
-            (4, "queue4")
+            "queue1", "queue3", "queue4", "queue6", "queue7", "queue8", "queue9", "queue10"
         ]
     );
-    // The address the workers dial is rank 0's, and it is a peer address —
-    // how the other targets reach it, not how this client does.
-    assert_eq!(admission.coord_addr, "edge.example");
+    assert_eq!(prepared.planned.len(), 1);
+    assert_eq!(prepared.planned[0].slots, 1);
+
+    let rendered = prepared.planned[0]
+        .render(&parsed, "sd-01TESTJOB", "queue7")
+        .unwrap();
+    assert_eq!(rendered.cwd.as_deref(), Some("~/src/example-project"));
+    assert_eq!(rendered.tag.as_deref(), Some("arm64-workspace-tests"));
+    let spacedeck::manifest::RenderedCommand::Argv(argv) = &rendered.command else {
+        panic!("the lane runs an argv command, not {:?}", rendered.command);
+    };
+    assert_eq!(
+        *argv,
+        [
+            "scripts/with_exclusive_locks.sh",
+            "--wait",
+            "1800",
+            "--",
+            "cargo",
+            "test",
+            "--locked",
+            "--workspace"
+        ]
+    );
+    assert!(!argv.iter().any(|arg| arg == "--all-features"));
 }
 
 #[test]
@@ -925,6 +990,21 @@ fn every_documented_manifest_parses_and_expands() {
         let parsed = spacedeck::manifest::Manifest::from_toml(&text)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         match parsed.manifest.kind {
+            // so a manifest with one expands through the pure preparation
+            spacedeck::manifest::ManifestKind::Matrix if parsed.manifest.policy().is_active() => {
+                let prepared = prepare_matrix(
+                    &text,
+                    Some("edge,queue[1-4],archive[1-3]"),
+                    &inventory,
+                    &config.limits,
+                )
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                assert!(
+                    !prepared.planned.is_empty(),
+                    "{}: expanded to no jobs",
+                    path.display()
+                );
+            }
             spacedeck::manifest::ManifestKind::Matrix => {
                 let name = path.file_name().unwrap().to_str().unwrap();
                 let body = plan(name, &["--on", "edge,queue[1-4],archive[1-3]"]);

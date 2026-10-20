@@ -1613,6 +1613,28 @@ impl Spacedeck {
         self.resolve(expression, spacedeck::hostset::Usage::Exec)
     }
 
+    /// Resolves a `run` set and sets aside every host a weekday reservation
+    /// keeps out of it now, as the command-line face does.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::exec_hosts`] refuses, and `no_eligible_host` when the
+    /// reservations leave nothing to run on.
+    pub fn run_hosts(
+        &self,
+        expression: &str,
+    ) -> Result<(Vec<Host>, Vec<spacedeck::schedule::Exclusion>), FaceError> {
+        let hosts = self.exec_hosts(expression)?;
+        let (hosts, reserved) = spacedeck::schedule::split_by_reservation_now(hosts, expression);
+        if hosts.is_empty() {
+            return Err(FaceError::coded(
+                ErrorCode::NoEligibleHost,
+                spacedeck::schedule::reserved_refusal(expression, &reserved),
+            ));
+        }
+        Ok((hosts, reserved))
+    }
+
     /// Resolves a sync profile's endpoint and an optional caller narrowing.
     ///
     /// A narrowing expression must select a nonempty subset of the profile's
@@ -2076,6 +2098,63 @@ addr = "10.254.0.3"
             deck.trend_ring_reads() > reads,
             "a changed ring must be read again"
         );
+    }
+
+    /// `run` on a served face skips a host reserved for other days, keeps it
+    /// for its own name, and refuses a set that leaves nothing.
+    #[test]
+    fn run_hosts_set_aside_reserved_hosts_and_refuse_when_none_remain() {
+        // Two days that are neither today nor tomorrow in UTC; 1970-01-01
+        // was a Thursday.
+        let days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 86_400;
+        let names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+        let today = usize::try_from((days + 3) % 7).unwrap();
+        let text = format!(
+            "[hosts.queue1]\naddr = \"10.254.0.2\"\nreserve = {{ tz = \"UTC\", days = [{:?}, {:?}] }}\n\n[hosts.queue2]\naddr = \"10.254.0.3\"\n",
+            names[(today + 2) % 7],
+            names[(today + 3) % 7],
+        );
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-state-reserve-{}", std::process::id()));
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(HostTransport::from(SshTransport::from_user_config(
+                "nobody".to_owned(),
+            ))),
+            PlanStore::at(dir.join("plans")),
+            None,
+            None,
+            None,
+        );
+        let (hosts, reserved) = deck.run_hosts("queue[1-2]").unwrap();
+        assert_eq!(
+            hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            ["queue2"]
+        );
+        assert_eq!(reserved.len(), 1);
+        assert_eq!(reserved[0].host, "queue1");
+        assert!(
+            reserved[0]
+                .reason
+                .contains("(UTC); name the host to use it")
+        );
+        let (hosts, reserved) = deck.run_hosts("queue1").unwrap();
+        assert_eq!(hosts[0].name, "queue1");
+        assert!(reserved.is_empty());
+        let refused = deck.run_hosts("queue[1-2]!queue2").unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NoEligibleHost);
+        assert!(
+            refused.message.contains("queue1: reserved for"),
+            "{}",
+            refused.message
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn deck(name: &str) -> Spacedeck {

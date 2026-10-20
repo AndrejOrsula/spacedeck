@@ -93,6 +93,8 @@ impl FixtureOwner {
                 path: None,
                 state_root: Some(state.to_string_lossy().into_owned()),
                 mac: None,
+                reserve: None,
+                identity: None,
             },
             cleanup_proven: false,
         }

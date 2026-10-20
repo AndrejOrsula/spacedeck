@@ -259,6 +259,8 @@ fn hosts() -> Vec<Host> {
             path: None,
             state_root: Some("/unused-private-fixture/state".to_owned()),
             mac: None,
+            reserve: None,
+            identity: None,
         })
         .collect()
 }

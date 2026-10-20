@@ -80,6 +80,8 @@ async fn a_read_lookup_uses_the_configured_host_concurrency() {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         })
         .collect();
     let client = spacedeck::jobs::JobClient::new(&transport);
@@ -149,6 +151,8 @@ fn an_incomplete_prefix_scan_cannot_authorize_a_cancel_from_one_visible_match() 
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         },
         spacedeck::Host {
             name: "answer".to_owned(),
@@ -163,6 +167,8 @@ fn an_incomplete_prefix_scan_cannot_authorize_a_cancel_from_one_visible_match() 
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         },
     ];
     let reports = vec![
@@ -205,6 +211,8 @@ fn complete_prefix_scans_keep_unique_resolution_and_ambiguity_refusal() {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         },
         spacedeck::Host {
             name: "second".to_owned(),
@@ -219,6 +227,8 @@ fn complete_prefix_scans_keep_unique_resolution_and_ambiguity_refusal() {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         },
     ];
 

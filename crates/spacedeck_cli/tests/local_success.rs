@@ -515,6 +515,8 @@ into = "~/pulled/{{host}}/"
             path: None,
             state_root: Some(self.target_root.to_string_lossy().into_owned()),
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let transport =
             spacedeck::local::HostTransport::from_ssh(spacedeck::ssh::SshTransport::new(
@@ -2392,4 +2394,318 @@ fn parse_json_text(text: &str, command: &str) -> Vec<Value> {
                 .unwrap_or_else(|error| panic!("malformed JSON from {command}: {error}: {line}"))
         })
         .collect()
+}
+
+/// `run --pick` runs on one host chosen from the set and names the rest:
+/// the envelope's `placement`, stderr, a plan that executes
+/// nothing, a refusal with the exclusions, a replay that stays on the
+/// chosen host, and policy flags that need `--pick`.
+#[test]
+fn local_cli_run_pick_runs_on_one_host_and_names_every_exclusion() {
+    let fixture = Fixture::new();
+    let names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .weekday()
+        .to_monday_zero_offset();
+    let today = usize::try_from(today).expect("weekday offset");
+    let days = format!(
+        "[{:?}, {:?}]",
+        names[(today + 2) % 7],
+        names[(today + 3) % 7]
+    );
+    let mut roots = Vec::new();
+    for name in ["second", "reserved"] {
+        let root = fixture.root.join(format!("{name}-pick-state"));
+        std::fs::create_dir(&root).expect("create private target root");
+        roots.push(toml_string(&root.display().to_string()));
+    }
+    let path = toml_string("/usr/bin:/bin");
+    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    write!(
+        config,
+        "\n[hosts.second]\nlocal = true\nslots = 1\npath = {path}\nstate_root = {}\n\
+         \n[hosts.reserved]\nlocal = true\nslots = 1\npath = {path}\nstate_root = {}\n\
+         reserve = {{ tz = \"UTC\", days = {days} }}\n",
+        roots[0], roots[1],
+    )
+    .expect("append pick hosts");
+    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+    let marker = fixture.root.join("pick-ran");
+    let touch = format!("touch {}", shell_quote(&marker));
+
+    // Equally free, so the name decides; the reserved host is excluded.
+    let picked = ["--json", "run", "--pick", "--on", "@all", "--", "true"];
+    let output = fixture.run(&picked);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let body = one_json(&output, &picked);
+    let ran: Vec<&str> = body["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|row| row["host"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(ran, ["local"], "{body}");
+    assert_eq!(body["placement"]["chosen"], "local", "{body}");
+    let excluded = body["placement"]["excluded"].as_array().expect("excluded");
+    assert_eq!(excluded.len(), 1, "{body}");
+    assert_eq!(excluded[0]["host"], "reserved", "{body}");
+    assert!(
+        excluded[0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("(UTC); name the host to use it"),
+        "{body}"
+    );
+    assert!(body.get("reserved").is_none(), "{body}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("picked local\n"), "{stderr}");
+    assert!(
+        stderr.contains("excluded reserved: reserved for "),
+        "{stderr}"
+    );
+
+    // A replay re-runs on the host the pick chose, not on the whole set.
+    let history = fixture.json(&["--json", "history"]);
+    let record = &history["records"][0];
+    assert_eq!(record["picked"], true, "{history}");
+    assert_eq!(record["on"], "@all", "{history}");
+    let id = record["id"].as_str().expect("record id");
+    let replay = fixture.json(&["--json", "history", "--replay", id, "--plan"]);
+    assert_eq!(
+        replay["plan"]["hosts"],
+        serde_json::json!(["local"]),
+        "{replay}"
+    );
+
+    let plan = [
+        "--json", "run", "--pick", "--plan", "--on", "@all", "--", "sh", "-c", &touch,
+    ];
+    let plan = fixture.json(&plan);
+    assert_eq!(
+        plan["plan"]["hosts"],
+        serde_json::json!(["local"]),
+        "{plan}"
+    );
+    assert_eq!(plan["plan"]["placement"]["chosen"], "local", "{plan}");
+    assert_eq!(
+        plan["plan"]["placement"]["excluded"][0]["host"], "reserved",
+        "{plan}"
+    );
+    let prose = fixture.assert_success(&["run", "--pick", "--plan", "--on", "@all", "--", "true"]);
+    let prose = String::from_utf8_lossy(&prose.stdout);
+    assert!(prose.contains("would run on 1 host(s):"), "{prose}");
+    assert!(
+        prose.contains("  excluded reserved: reserved for "),
+        "{prose}"
+    );
+
+    // No host clears the floor: nothing runs, and each exclusion is named.
+    let floor = [
+        "--json",
+        "run",
+        "--pick",
+        "--min-disk-avail",
+        "1000T",
+        "--on",
+        "@all",
+        "--",
+        "sh",
+        "-c",
+        &touch,
+    ];
+    let output = fixture.run(&floor);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let refused = one_json(&output, &floor);
+    assert_eq!(refused["code"], "no_eligible_host", "{refused}");
+    let excluded: Vec<&str> = refused["excluded"]
+        .as_array()
+        .expect("excluded")
+        .iter()
+        .map(|e| e["host"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(excluded, ["local", "reserved", "second"], "{refused}");
+    assert!(
+        refused["excluded"][0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("free disk "),
+        "{refused}"
+    );
+
+    // A closed window excludes every host before any is read.
+    let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+    let at = |hours: i64| {
+        now.checked_add(jiff::SignedDuration::from_hours(hours))
+            .expect("window edge")
+            .strftime("%H:%M")
+            .to_string()
+    };
+    let window = format!("UTC,{},{}", at(2), at(3));
+    let closed = [
+        "--json", "run", "--pick", "--window", &window, "--on", "@all", "--", "sh", "-c", &touch,
+    ];
+    let output = fixture.run(&closed);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let refused = one_json(&output, &closed);
+    assert_eq!(refused["code"], "no_eligible_host", "{refused}");
+    assert!(
+        refused["excluded"][0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("outside the placement window: closed — UTC "),
+        "{refused}"
+    );
+    assert!(
+        !marker.exists(),
+        "a refused or planned pick ran the command"
+    );
+
+    // Malformed values are invalid arguments; policy flags need `--pick`.
+    for bad in ["Nowhere/Zone,22:00,06:00", "UTC,22:00", "UTC,22:00,22:00"] {
+        let line = [
+            "--json", "run", "--pick", "--window", bad, "--on", "@all", "--", "true",
+        ];
+        let output = fixture.run(&line);
+        assert_eq!(output.status.code(), Some(2), "{bad}: {output:?}");
+        assert_eq!(
+            one_json(&output, &line)["code"],
+            "invalid_arguments",
+            "{bad}"
+        );
+    }
+    let bad_size = [
+        "--json",
+        "run",
+        "--pick",
+        "--min-disk-avail",
+        "lots",
+        "@all",
+        "true",
+    ];
+    let output = fixture.run(&bad_size);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(one_json(&output, &bad_size)["code"], "invalid_arguments");
+    for flag in [
+        ["--window", "UTC,22:00,06:00"],
+        ["--min-disk-avail", "1G"],
+        ["--unattended-idle-hours", "8"],
+        ["--prefer", "most-disk"],
+    ] {
+        let output = fixture.run(&["run", flag[0], flag[1], "--on", "@all", "--", "true"]);
+        assert_eq!(output.status.code(), Some(2), "{flag:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--pick"), "{flag:?}: {stderr}");
+    }
+    let output = fixture.run(&["run", "--pick", "--diff", "--on", "@all", "--", "true"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    fixture.assert_operator_untouched();
+}
+
+/// A broad set skips and names hosts reserved for other days. Exact-host
+/// selection cannot bypass reservations, and a machine-identity mismatch
+/// runs nothing. A set containing only reserved hosts is refused.
+#[test]
+fn local_cli_run_skips_reserved_hosts_and_refuses_an_impostor() {
+    let fixture = Fixture::new();
+    // Two days that are neither today nor tomorrow in UTC, so the host stays
+    // reserved even if the test crosses midnight.
+    let names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let today = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .weekday()
+        .to_monday_zero_offset();
+    let today = usize::try_from(today).expect("weekday offset");
+    let days = format!(
+        "[{:?}, {:?}]",
+        names[(today + 2) % 7],
+        names[(today + 3) % 7]
+    );
+    let mut roots = Vec::new();
+    for name in ["reserved", "impostor"] {
+        let root = fixture.root.join(format!("{name}-target-state"));
+        std::fs::create_dir(&root).expect("create private target root");
+        roots.push(toml_string(&root.display().to_string()));
+    }
+    let path = toml_string("/usr/bin:/bin");
+    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    write!(
+        config,
+        "\n[hosts.reserved]\nlocal = true\nslots = 1\npath = {path}\nstate_root = {}\nreserve = {{ tz = \"UTC\", days = {days} }}\n",
+        roots[0],
+    )
+    .expect("append reserved host");
+    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+
+    let broad = ["--json", "run", "--on", "@all", "--", "true"];
+    let output = fixture.run(&broad);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let body = one_json(&output, &broad);
+    let ran: Vec<&str> = body["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|row| row["host"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(ran, ["local"], "{body}");
+    assert_eq!(body["reserved"][0]["host"], "reserved", "{body}");
+    let reason = body["reserved"][0]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("(UTC); name the host to use it"),
+        "{reason}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("skipped reserved: reserved for "),
+        "{stderr}"
+    );
+
+    let plan = fixture.json(&["--json", "run", "--on", "@all", "--plan", "--", "true"]);
+    assert_eq!(
+        plan["plan"]["hosts"],
+        serde_json::json!(["local"]),
+        "{plan}"
+    );
+    assert_eq!(plan["plan"]["reserved"][0]["host"], "reserved", "{plan}");
+
+    let by_name = fixture.json(&["--json", "run", "--on", "reserved", "--", "true"]);
+    assert_eq!(by_name["results"][0]["host"], "reserved", "{by_name}");
+    assert!(by_name.get("reserved").is_none(), "{by_name}");
+
+    let only_reserved = ["--json", "run", "--on", "@all!local", "--", "true"];
+    let refused = fixture.run(&only_reserved);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let refused = one_json(&refused, &only_reserved);
+    assert_eq!(refused["code"], "no_eligible_host", "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("reserved now, so nothing ran"),
+        "{refused}"
+    );
+
+    write!(
+        config,
+        "\n[hosts.impostor]\nlocal = true\nslots = 1\npath = {path}\nstate_root = {}\nmachine_id = \"00000000000000000000000000000000\"\n",
+        roots[1],
+    )
+    .expect("append impostor host");
+    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+    let marker = fixture.root.join("impostor-ran");
+    let touch = format!("touch {}", shell_quote(&marker));
+    let impostor = [
+        "--json", "run", "--on", "impostor", "--", "sh", "-c", &touch,
+    ];
+    let output = fixture.run(&impostor);
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+    let body = one_json(&output, &impostor);
+    let error = body["results"][0]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("not the machine the inventory describes: machine_id expected"),
+        "{body}"
+    );
+    assert_eq!(body["results"][0]["retryable"], false, "{body}");
+    assert!(!marker.exists(), "the impostor ran the command");
+    fixture.assert_operator_untouched();
 }

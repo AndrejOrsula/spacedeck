@@ -1897,8 +1897,8 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     for (name, value) in body.env.iter() {
         script = script.with_secret_env(name, value);
     }
-    let hosts = match api.deck.exec_hosts(&body.hosts) {
-        Ok(hosts) => hosts,
+    let (hosts, reserved) = match api.deck.run_hosts(&body.hosts) {
+        Ok(split) => split,
         Err(error) => return error.into_response(),
     };
     let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
@@ -1974,7 +1974,29 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
             .env(body.env.names().map(str::to_owned))
             .summary(spacedeck::contract::Summary::of(&results)),
     );
-    Json(spacedeck::contract::Envelope::new("run", results)).into_response()
+    run_response(
+        spacedeck::contract::Envelope::new("run", results),
+        &reserved,
+    )
+}
+
+/// The run envelope, with the hosts a weekday reservation kept out as an
+/// additive `reserved` array, as on the command line. An envelope
+/// without skipped hosts is byte-for-byte what it was.
+fn run_response(
+    envelope: spacedeck::contract::Envelope,
+    reserved: &[spacedeck::schedule::Exclusion],
+) -> Response {
+    if reserved.is_empty() {
+        return Json(envelope).into_response();
+    }
+    match serde_json::to_value(&envelope) {
+        Ok(mut body) => {
+            body["reserved"] = json!(reserved);
+            Json(body).into_response()
+        }
+        Err(error) => FaceError::internal(error.to_string()).into_response(),
+    }
 }
 
 /// Runs a shared typed operation as an HTTP route.

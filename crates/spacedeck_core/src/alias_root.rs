@@ -168,6 +168,8 @@ mod tests {
             path: None,
             state_root: state_root.map(str::to_owned),
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 

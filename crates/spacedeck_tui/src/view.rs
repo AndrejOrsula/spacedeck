@@ -2399,6 +2399,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         let mut sample = HostSample::unreachable(&inventory_host, "down".to_owned());
         sample.reachable = reachable;

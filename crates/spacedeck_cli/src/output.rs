@@ -666,14 +666,61 @@ pub fn stream_event(event: &StreamEvent) {
     }
 }
 
+/// The hosts a `run` set aside before it executed: the weekday reservations
+/// a broad set skipped, or the `--pick` choice with every host it
+/// did not choose.
+#[derive(Debug, Default)]
+pub struct SetAside {
+    /// Hosts a reservation kept out of a broad set, without `--pick`.
+    pub reserved: Vec<spacedeck::schedule::Exclusion>,
+    /// The `--pick` choice and its exclusions.
+    pub placement: Option<spacedeck::schedule::Pick>,
+}
+
+impl SetAside {
+    /// Adds the additive keys to a run envelope or plan: `reserved` when a
+    /// host was skipped, `placement` when one was picked; neither otherwise.
+    pub fn annotate(&self, body: &mut serde_json::Value) {
+        if !self.reserved.is_empty() {
+            body["reserved"] = serde_json::json!(self.reserved);
+        }
+        if let Some(placement) = &self.placement {
+            body["placement"] = serde_json::json!(placement);
+        }
+    }
+
+    /// One line per host set aside, as `run` names them on stderr and a
+    /// plan lists them under its hosts.
+    pub fn lines(&self) -> Vec<String> {
+        let skipped = self
+            .reserved
+            .iter()
+            .map(|e| format!("skipped {}: {}", e.host, e.reason));
+        let excluded = self
+            .placement
+            .iter()
+            .flat_map(|pick| &pick.excluded)
+            .map(|e| format!("excluded {}: {}", e.host, e.reason));
+        skipped.chain(excluded).collect()
+    }
+}
+
 /// Prints what a run would do, without doing it.
-pub fn plan(json: bool, hosts: &[Host], argv: &[String], script: Option<&str>, rendered: &str) {
+pub fn plan(
+    json: bool,
+    hosts: &[Host],
+    aside: &SetAside,
+    argv: &[String],
+    script: Option<&str>,
+    rendered: &str,
+) {
     if json {
         let mut plan = serde_json::json!({
             "hosts": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
             "argv": argv,
             "wire_command": rendered,
         });
+        aside.annotate(&mut plan);
         if let Some(script) = script {
             plan["script"] = serde_json::json!({
                 "lines": script.lines().count(),
@@ -693,6 +740,9 @@ pub fn plan(json: bool, hosts: &[Host], argv: &[String], script: Option<&str>, r
     println!("would run on {} host(s):", hosts.len());
     for h in hosts {
         println!("  {} ({})", h.name, h.addr);
+    }
+    for line in aside.lines() {
+        println!("  {line}");
     }
     if let Some(script) = script {
         let source = argv
@@ -2241,6 +2291,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 

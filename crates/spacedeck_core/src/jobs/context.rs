@@ -174,12 +174,27 @@ impl<'a> JobClient<'a> {
     ///
     /// # Errors
     ///
-    /// [`JobClientError::Transport`] when the host cannot be reached.
+    /// [`JobClientError::Transport`] when the host cannot be reached, and
+    /// [`JobClientError::IdentityMismatch`] when the probe contradicts the
+    /// host's `machine_id` or `hostname` expectation.
     pub async fn context(&self, host: &Host) -> Result<Arc<HostContext>, JobClientError> {
         let entry = self.context_entry(host).await;
         let capabilities = self
             .capabilities_for_entry(Arc::clone(&entry), host)
             .await?;
+        // Checked on every call, cached probe or not: the cache entry belongs
+        // to this exact host configuration, so the comparison is cheap and an
+        // expectation can never be skipped by a context built before it.
+        if let Some(mismatch) = host.identity.as_ref().and_then(|identity| {
+            identity.mismatch(capabilities.machine_id.as_deref(), &capabilities.hostname)
+        }) {
+            return Err(JobClientError::IdentityMismatch {
+                host: host.name.clone(),
+                field: mismatch.field,
+                expected: mismatch.expected,
+                probed: mismatch.probed,
+            });
+        }
 
         let mut value = entry.value.lock().await;
         if let Some(cached) = value.context.as_ref() {

@@ -7,7 +7,6 @@ use crate::inventory::Host;
 use crate::jobs::{JobClient, JobClientError};
 
 use super::drain_loop::{drain_with_clock_and_submission_id, resumption_prior_jobs};
-use super::placement::read_capacity;
 use super::record::{
     effective_submission_fingerprint, gang_from_token_admission, initial_run_record,
     load_or_create_run_submission_record, owner_display, store_run_submission_progress,
@@ -662,15 +661,33 @@ where
                         }
                     })?
                 } else {
-                    let candidates: Vec<(Host, u32)> = read_capacity(client, &submission_hosts)
-                        .await
+                    // Boxed: the read's future is large, and holding it inline
+                    // pushed every gang submission future past Clippy's bound.
+                    let (room, refused) = Box::pin(super::placement::read_placement_checked(
+                        client,
+                        &submission_hosts,
+                        None,
+                        &[],
+                    ))
+                    .await;
+                    // A rank that can only land on a host that is not the
+                    // machine its entry pins refuses rather than waiting.
+                    if let Some(refusal) = refused.iter().find(|refusal| {
+                        gang.host_sets
+                            .values()
+                            .any(|names| names.len() == 1 && names.contains(refusal.host.as_str()))
+                    }) {
+                        return Err(SubmitError::Client(refusal.error()));
+                    }
+                    let candidates: Vec<(Host, u32)> = room
                         .into_iter()
                         .map(|candidate| (candidate.host.clone(), candidate.free))
                         .collect();
+                    // A weekday reservation keeps a host from every rank
+                    // whose expression does not name it.
+                    let now = jiff::Timestamp::now();
                     let constrained = |expression: &str, host: &Host| {
-                        gang.host_sets
-                            .get(expression)
-                            .is_some_and(|names| names.contains(&host.name))
+                        super::placement::rank_may_use(&gang.host_sets, expression, host, now)
                     };
                     let mut limits = gang.limits.clone();
                     if let Some(max_tenants) = options.max_tenants {

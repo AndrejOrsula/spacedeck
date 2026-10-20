@@ -1377,6 +1377,8 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
         path: None,
         state_root: Some(root.to_string_lossy().into_owned()),
         mac: None,
+        reserve: None,
+        identity: None,
     };
     let transport = crate::transport::LocalTransport::new();
     let external = JobClient::new(&transport);
@@ -1670,4 +1672,204 @@ fn a_drain_report_counts_success_and_failure_separately() {
     };
     assert_eq!(report.succeeded(), 1);
     assert_eq!(report.failed(), 3);
+}
+
+#[derive(Default)]
+struct Reasons(std::sync::Mutex<Vec<String>>);
+
+impl DrainObserver for Reasons {
+    fn waiting(&self, _index: usize, reason: &str) {
+        self.0.lock().unwrap().push(reason.to_owned());
+    }
+}
+
+impl Reasons {
+    fn any(&self, needle: &str) -> bool {
+        self.0.lock().unwrap().iter().any(|r| r.contains(needle))
+    }
+}
+
+/// One local host in its own scratch state root, for the drains.
+fn scratch_host(name: &str, label: &str) -> (Host, std::path::PathBuf) {
+    let root =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-{label}-{}", JobId::mint()));
+    std::fs::create_dir(&root).unwrap();
+    let mut target = host(name, &[], 1);
+    target.state_root = Some(root.to_string_lossy().into_owned());
+    (target, root)
+}
+
+/// A weekday reservation keeps a broad drain off the host on other days,
+/// says why, and yields to the day itself and to the host's own name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
+    fn friday() -> jiff::Timestamp {
+        // 23:30 on Friday in Paris.
+        "2026-10-23T21:30Z".parse().unwrap()
+    }
+    fn saturday() -> jiff::Timestamp {
+        // 00:30 on Saturday in Paris.
+        "2026-10-23T22:30Z".parse().unwrap()
+    }
+    let (mut target, root) = scratch_host("w1", "reserve");
+    target.reserve = Some(crate::inventory::Reservation {
+        tz: "Europe/Paris".to_owned(),
+        days: vec![
+            crate::inventory::Weekday::Sat,
+            crate::inventory::Weekday::Sun,
+        ],
+    });
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let broad =
+        Manifest::from_toml("[manifest]\nname = 'reserve'\non = '@all'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = broad.expand(256).unwrap();
+    let mut options = DrainOptions {
+        wall_clock: Some(friday),
+        wait_for_completion: false,
+        poll_interval: std::time::Duration::from_millis(5),
+        log_cap_bytes: 0,
+        ..DrainOptions::default()
+    };
+    let events = Reasons::default();
+    let report = drain(
+        &client,
+        std::slice::from_ref(&target),
+        &broad,
+        &planned,
+        &options,
+        &events,
+    )
+    .await
+    .unwrap();
+    assert!(
+        report.running.is_empty() && report.finished.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        events.any("w1: reserved for sat, sun (Europe/Paris); name the host to use it"),
+        "{:?}",
+        events.0
+    );
+
+    options.wait_for_completion = true;
+    for (clock, manifest) in [
+        (saturday as fn() -> jiff::Timestamp, broad.clone()),
+        (
+            friday,
+            Manifest::from_toml(
+                "[manifest]\nname = 'reserve'\non = 'w1'\n[job]\ncommand = ['true']",
+            )
+            .unwrap(),
+        ),
+    ] {
+        options.wall_clock = Some(clock);
+        let planned = manifest.expand(256).unwrap();
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            drain(
+                &client,
+                std::slice::from_ref(&target),
+                &manifest,
+                &planned,
+                &options,
+                &Reasons::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.finished.len(), 1, "{report:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A host whose probe contradicts its pinned identity is excluded with the
+/// reason, the drain places elsewhere, and a job that can only land on that
+/// host refuses instead of waiting for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let (mut impostor, impostor_root) = scratch_host("w1", "identity-a");
+    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+        machine_id: Some("00000000000000000000000000000000".to_owned()),
+        hostname: None,
+    });
+    let (honest, honest_root) = scratch_host("w2", "identity-b");
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'identity'\non = '@all'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        poll_interval: std::time::Duration::from_millis(5),
+        log_cap_bytes: 0,
+        ..DrainOptions::default()
+    };
+
+    let error = drain(
+        &client,
+        std::slice::from_ref(&impostor),
+        &manifest,
+        &planned,
+        &options,
+        &Reasons::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, JobClientError::IdentityMismatch { host, field: "machine_id", .. } if host == "w1"),
+        "{error:?}"
+    );
+    assert_eq!(
+        crate::contract::ErrorCode::from(&error),
+        crate::contract::ErrorCode::IdentityMismatch
+    );
+
+    let events = Reasons::default();
+    let both = [impostor.clone(), honest.clone()];
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        drain(&client, &both, &manifest, &planned, &options, &events),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    assert_eq!(report.finished[0].host, "w2");
+    assert!(
+        events.any("w1: not the machine the inventory describes: machine_id expected"),
+        "{:?}",
+        events.0
+    );
+
+    // The probed values themselves pass.
+    let probed = crate::capability::probe(&transport, &honest).await.unwrap();
+    let mut pinned = honest.clone();
+    pinned.identity = Some(crate::inventory::ExpectedIdentity {
+        machine_id: probed.machine_id.clone().map(|id| id.to_uppercase()),
+        hostname: Some(probed.hostname.clone()),
+    });
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        drain(
+            &client,
+            std::slice::from_ref(&pinned),
+            &manifest,
+            &planned,
+            &options,
+            &Reasons::default(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    for root in [impostor_root, honest_root] {
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

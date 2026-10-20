@@ -8,7 +8,7 @@ use crate::job::{JobId, JobStatus};
 use crate::jobs::{JobClient, JobClientError, SubmitRequest};
 use crate::manifest::{Manifest, PlannedJob};
 
-use super::placement::{admit, choose, read_placement};
+use super::placement::{admit, choose, read_placement_checked, reservation_reason};
 use super::resume::axes_key;
 use super::{
     BARREN_ROUNDS_BEFORE_GIVING_UP, Candidate, DrainObserver, DrainOptions, DrainReport,
@@ -478,16 +478,27 @@ async fn place_round(
     if let Some(sampler) = sampler {
         sampler.invalidate();
     }
-    let mut room = read_placement(
+    // Boxed so the read's large future is not held inline in every drain's.
+    let (mut room, refused) = Box::pin(read_placement_checked(
         client,
         hosts,
         sampler.map(std::convert::AsRef::as_ref),
         &manifest.placement_disk_paths(),
-    )
+    ))
     .await;
     let seen = Some(room.len());
     let mut placed = 0usize;
-    let mut exclusions = Vec::new();
+    // A host that is not the machine its entry pins is out whatever the
+    // policy says, and says why rather than reading as unreachable.
+    let mut exclusions: Vec<Exclusion> = refused
+        .iter()
+        .map(super::placement::IdentityRefusal::exclusion)
+        .collect();
+    // Weekday reservations are judged on this round's clock, for
+    // each job's own expression, whether or not a policy is set.
+    let now = options
+        .wall_clock
+        .map_or_else(jiff::Timestamp::now, |clock| clock());
     if policy.is_active() {
         if options.sampler.is_none() {
             exclusions = hosts
@@ -500,7 +511,9 @@ async fn place_round(
             room.clear();
         } else {
             for host in hosts {
-                if !room.iter().any(|c| c.host.name == host.name) {
+                if !room.iter().any(|c| c.host.name == host.name)
+                    && !refused.iter().any(|r| r.host == host.name)
+                {
                     exclusions.push(Exclusion {
                         host: host.name.clone(),
                         reason: "no telemetry sample".to_owned(),
@@ -533,7 +546,22 @@ async fn place_round(
         let pinned_host = admission
             .as_ref()
             .and_then(|driver| driver.pinned_host(&member_id));
-        let eligible: Vec<Candidate<'_>> = match options.host_sets.get(&job.on) {
+        // A job that can only ever land on one host, and that host is not the
+        // machine its entry pins, would wait forever: refuse it.
+        let only = pinned_host
+            .clone()
+            .or_else(|| match options.host_sets.get(&job.on) {
+                Some(names) if names.len() == 1 => names.iter().next().cloned(),
+                Some(_) => None,
+                None => (hosts.len() == 1).then(|| hosts[0].name.clone()),
+            });
+        if let Some(refusal) = only
+            .as_deref()
+            .and_then(|only| refused.iter().find(|r| r.host == only))
+        {
+            return (placed, seen, true, Some(refusal.error()));
+        }
+        let in_set: Vec<Candidate<'_>> = match options.host_sets.get(&job.on) {
             Some(names) => room
                 .iter()
                 .filter(|candidate| {
@@ -554,9 +582,21 @@ async fn place_round(
                 .cloned()
                 .collect(),
         };
-        if !exclusions.is_empty() {
+        let mut reserved_out = Vec::new();
+        let mut eligible = Vec::with_capacity(in_set.len());
+        for candidate in in_set {
+            match reservation_reason(candidate.host, &job.on, now) {
+                Some(reason) => reserved_out.push(Exclusion {
+                    host: candidate.host.name.clone(),
+                    reason,
+                }),
+                None => eligible.push(candidate),
+            }
+        }
+        if !exclusions.is_empty() || !reserved_out.is_empty() {
             let reasons = exclusions
                 .iter()
+                .chain(&reserved_out)
                 .map(|e| format!("{}: {}", e.host, e.reason))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -565,7 +605,9 @@ async fn place_round(
         let Some(host) = choose(job, &eligible, &mut state.cursor, manifest.manifest.prefer) else {
             observer.waiting(
                 job.index,
-                if eligible.is_empty() && !room.is_empty() {
+                if eligible.is_empty() && !reserved_out.is_empty() {
+                    "every host in this job's own `on` set with a free slot is reserved now"
+                } else if eligible.is_empty() && !room.is_empty() {
                     "no host in this job's own `on` set is reachable"
                 } else {
                     "no host with a free slot and the required tags"

@@ -177,7 +177,16 @@ impl Transport for HostTransport {
         host: &'a Host,
         wire: &'a crate::render::WireCommand,
     ) -> BoxFuture<'a, Result<crate::render::WireCommand, TransportError>> {
-        if host.local {
+        if host.local && host.identity.is_some() {
+            // A local entry that pins an identity is probed before it runs
+            // anything; one without keeps the probe-free path.
+            let wire = wire.clone();
+            Box::pin(async move {
+                let capabilities = crate::capability::probe(self, host).await?;
+                crate::capability::check_identity(host, &capabilities)?;
+                Ok(wire)
+            })
+        } else if host.local {
             let wire = wire.clone();
             Box::pin(async move { Ok(wire) })
         } else {
@@ -416,6 +425,8 @@ mod tests {
             path: path.map(str::to_owned),
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 

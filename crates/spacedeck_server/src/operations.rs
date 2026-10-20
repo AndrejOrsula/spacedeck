@@ -106,6 +106,7 @@ struct ReplayRunRequest<'a> {
 
 struct PreparedReplayRun {
     hosts: Vec<spacedeck::Host>,
+    reserved: Vec<spacedeck::schedule::Exclusion>,
     names: Vec<String>,
     script_argv: Vec<String>,
     script_body: Option<String>,
@@ -2537,7 +2538,7 @@ impl Spacedeck {
         &self,
         request: &ReplayRunRequest<'_>,
     ) -> Result<PreparedReplayRun, FaceError> {
-        let hosts = self.exec_hosts(request.expression)?;
+        let (hosts, reserved) = self.run_hosts(request.expression)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
         let script_argv;
         let mut script_body = None;
@@ -2588,6 +2589,7 @@ impl Spacedeck {
         let options = spacedeck::exec::RunOptions::for_commands(&self.config().defaults);
         Ok(PreparedReplayRun {
             hosts,
+            reserved,
             names,
             script_argv,
             script_body,
@@ -2609,6 +2611,7 @@ impl Spacedeck {
     ) -> Result<answers::Gated<answers::ReplayRun>, FaceError> {
         let PreparedReplayRun {
             hosts,
+            reserved,
             names,
             script_argv,
             script_body,
@@ -2680,6 +2683,7 @@ impl Spacedeck {
             replay_of: request.entry.id.clone(),
             folded: folded(&results, folds),
             summary: summary_counts,
+            reserved: answers::SkippedHost::all(&reserved),
         }))
     }
 }

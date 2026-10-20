@@ -333,6 +333,8 @@ mod tests {
             path: None,
             state_root: None,
             mac: mac.map(str::to_owned),
+            reserve: None,
+            identity: None,
         }
     }
 

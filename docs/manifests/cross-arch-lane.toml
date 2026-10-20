@@ -9,7 +9,7 @@ slots_per_job = 1
 sync_before = ["push-code"]
 
 [matrix]
-repo = ["core", "vector", "cockpit", "server", "spacedeck"]
+repo = ["core", "cockpit", "server", "spacedeck", "tui"]
 
 [job]
 cwd = "~/src/example-project/{repo}"

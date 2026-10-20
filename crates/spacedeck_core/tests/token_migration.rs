@@ -106,6 +106,8 @@ fn host(name: &str) -> Host {
         path: None,
         state_root: Some("/tmp/spacedeck-token-migration".to_owned()),
         mac: None,
+        reserve: None,
+        identity: None,
     }
 }
 

@@ -41,6 +41,8 @@ fn host(name: &str, root: &Path) -> Host {
         path: None,
         state_root: Some(root.to_string_lossy().into_owned()),
         mac: None,
+        reserve: None,
+        identity: None,
     }
 }
 

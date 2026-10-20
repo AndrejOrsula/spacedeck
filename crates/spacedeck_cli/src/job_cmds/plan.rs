@@ -44,7 +44,7 @@ pub(super) async fn matrix_policy_plan(
     config: &spacedeck::Config,
 ) -> MatrixPolicyPlan {
     let options = submit_options(config, None, false, false);
-    let room = schedule::read_placement(
+    let (room, refused) = schedule::read_placement_checked(
         client,
         &prepared.hosts,
         options.sampler.as_deref(),
@@ -53,25 +53,57 @@ pub(super) async fn matrix_policy_plan(
     .await;
     policy_evidence(
         &room,
+        &refused,
         &prepared.manifest.manifest.policy(),
         prepared.manifest.manifest.prefer,
         &prepared.hosts,
         &prepared.planned,
         &prepared.host_sets,
+        jiff::Timestamp::now(),
     )
 }
 
+/// The hosts a weekday reservation keeps from every planned job at `now`,
+/// with the reason. A host reserved for only some jobs' expressions
+/// is named in those jobs' rankings instead.
+fn reserved_for_all(
+    hosts: &[Host],
+    planned: &[spacedeck::PlannedJob],
+    now: jiff::Timestamp,
+) -> Vec<schedule::Exclusion> {
+    hosts
+        .iter()
+        .filter_map(|host| {
+            let mut reasons = planned
+                .iter()
+                .map(|job| schedule::reservation_reason(host, &job.on, now));
+            let first = reasons.next()??;
+            reasons
+                .all(|reason| reason.is_some())
+                .then(|| schedule::Exclusion {
+                    host: host.name.clone(),
+                    reason: first,
+                })
+        })
+        .collect()
+}
+
 /// The policy evidence one placement room supports: admission's exclusions,
-/// then each candidate host the room has no entry for, then every job's
-/// ranking among the admitted hosts and the admitted hosts it has no room on.
+/// then each candidate host the room has no entry for — with its identity
+/// mismatch when the probe contradicted its entry — then every job's
+/// ranking among the admitted hosts and the admitted hosts it has no room on,
+/// a weekday reservation judged at `now` among the reasons.
 /// Pure, so a recorded room exercises it without a transport.
+#[allow(clippy::too_many_arguments)]
 fn policy_evidence(
     room: &[schedule::Candidate<'_>],
+    refused: &[schedule::IdentityRefusal],
     policy: &PlacementPolicy,
     prefer: Option<Prefer>,
     hosts: &[Host],
     planned: &[spacedeck::PlannedJob],
     host_sets: &BTreeMap<String, BTreeSet<String>>,
+    now: jiff::Timestamp,
 ) -> MatrixPolicyPlan {
     let (admitted, mut excluded) = schedule::admit(room, policy, |_| None);
     for host in hosts {
@@ -79,21 +111,42 @@ fn policy_evidence(
             .iter()
             .any(|candidate| candidate.host.name == host.name)
         {
-            excluded.push(schedule::Exclusion {
-                host: host.name.clone(),
-                reason: "no telemetry sample".to_owned(),
-            });
+            excluded.push(
+                refused
+                    .iter()
+                    .find(|refusal| refusal.host == host.name)
+                    .map_or_else(
+                        || schedule::Exclusion {
+                            host: host.name.clone(),
+                            reason: "no telemetry sample".to_owned(),
+                        },
+                        schedule::IdentityRefusal::exclusion,
+                    ),
+            );
         }
     }
     let rankings = planned
         .iter()
         .map(|job| {
+            let mut reserved = Vec::new();
             let mut remaining: Vec<_> = admitted
                 .iter()
                 .filter(|candidate| {
                     host_sets
                         .get(&job.on)
                         .is_none_or(|names| names.contains(&candidate.host.name))
+                })
+                .filter(|candidate| {
+                    match schedule::reservation_reason(candidate.host, &job.on, now) {
+                        Some(reason) => {
+                            reserved.push(schedule::Exclusion {
+                                host: candidate.host.name.clone(),
+                                reason,
+                            });
+                            false
+                        }
+                        None => true,
+                    }
                 })
                 .cloned()
                 .collect();
@@ -103,15 +156,15 @@ fn policy_evidence(
                 remaining.retain(|candidate| candidate.host.name != host.name);
             }
             // `choose` stops only when no remaining host fits, so each one
-            // left has a reason.
-            let no_room = remaining
-                .iter()
-                .filter_map(|candidate| {
+            // left has a reason; a reserved host has its reservation.
+            let no_room = reserved
+                .into_iter()
+                .chain(remaining.iter().filter_map(|candidate| {
                     schedule::no_room(job, candidate).map(|reason| schedule::Exclusion {
                         host: candidate.host.name.clone(),
                         reason,
                     })
-                })
+                }))
                 .collect();
             JobRanking {
                 index: job.index,
@@ -253,6 +306,7 @@ fn policy_plan_text(
 fn plan_json(
     manifest: &Manifest,
     previews: &[spacedeck::manifest::JobPreview],
+    planned: &[spacedeck::PlannedJob],
     hosts: &[Host],
     expression: &str,
     shell_form: bool,
@@ -280,6 +334,18 @@ fn plan_json(
         "unknown_sync_profiles": unknown,
         "jobs": jobs,
     });
+    let reserved = reserved_for_all(hosts, planned, jiff::Timestamp::now());
+    if let (Some(body), false) = (body.as_object_mut(), reserved.is_empty()) {
+        body.insert(
+            "reserved".to_owned(),
+            serde_json::json!(
+                reserved
+                    .iter()
+                    .map(|e| serde_json::json!({"host": e.host, "reason": e.reason}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
     if let (Some(body), Some(policy)) = (
         body.as_object_mut(),
         policy_plan_json(manifest, policy_plan, jiff::Timestamp::now()).as_object(),
@@ -322,6 +388,7 @@ pub(super) fn plan(
         plan_json(
             manifest,
             &previews,
+            planned,
             hosts,
             expression,
             shell_form,
@@ -402,6 +469,9 @@ pub(super) fn plan(
     println!("  candidates: {}", eligible.join(", "));
     if eligible.is_empty() {
         println!("  nothing matches the required tags, so nothing would be placed");
+    }
+    for reserved in reserved_for_all(hosts, planned, jiff::Timestamp::now()) {
+        println!("  reserved {}: {}", reserved.host, reserved.reason);
     }
     print!(
         "{}",

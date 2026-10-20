@@ -22,6 +22,8 @@ fn host(name: &str, tags: &[&str], peer_addr: &str, slots: u32) -> Host {
         path: None,
         state_root: None,
         mac: None,
+        reserve: None,
+        identity: None,
     }
 }
 

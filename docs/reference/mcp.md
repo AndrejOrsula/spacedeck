@@ -708,6 +708,7 @@ Answers one of these shapes:
 |-------|------|---------------|
 | `folded` | `array of object` | The answers, folded. |
 | `ok` | `boolean` | Whether every host ran it and none failed. |
+| `reserved` | `array of object` | The hosts a weekday reservation kept out of the set; absent when there were none. |
 | `schema` | `string` | The contract version. |
 | `summary` | `object` | The counts. |
 

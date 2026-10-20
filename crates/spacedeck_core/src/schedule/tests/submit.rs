@@ -1002,42 +1002,45 @@ async fn assert_post_ack_progress_failure(
 #[cfg(all(feature = "system", target_os = "linux"))]
 #[tokio::test]
 async fn matrix_acknowledged_progress_failure_keeps_exact_target_evidence() {
-    assert_post_ack_progress_failure(
+    // Boxed: the fixture's future sits just past Clippy's size bound.
+    Box::pin(assert_post_ack_progress_failure(
         crate::manifest::ManifestKind::Matrix,
         AckProgressFault::RunSidecarCas,
         ExpectedAckProgressSource::RunSidecar,
         "matrix:0",
         0,
         crate::run::RunPermitState::Reserved,
-    )
+    ))
     .await;
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 #[tokio::test]
 async fn gang_acknowledged_rank_progress_failure_keeps_exact_target_evidence() {
-    assert_post_ack_progress_failure(
+    // Boxed: the fixture's future sits just past Clippy's size bound.
+    Box::pin(assert_post_ack_progress_failure(
         crate::manifest::ManifestKind::Gang,
         AckProgressFault::RunSidecarCas,
         ExpectedAckProgressSource::RunSidecar,
         "gang-rank:0",
         0,
         crate::run::RunPermitState::Reserved,
-    )
+    ))
     .await;
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 #[tokio::test]
 async fn gang_acknowledged_tail_progress_failure_keeps_exact_target_evidence() {
-    assert_post_ack_progress_failure(
+    // Boxed: the fixture's future sits just past Clippy's size bound.
+    Box::pin(assert_post_ack_progress_failure(
         crate::manifest::ManifestKind::Gang,
         AckProgressFault::SubmissionRecordCas,
         ExpectedAckProgressSource::SubmissionRecord,
         "gang-rank:0",
         1,
         crate::run::RunPermitState::Submitted,
-    )
+    ))
     .await;
 }
 

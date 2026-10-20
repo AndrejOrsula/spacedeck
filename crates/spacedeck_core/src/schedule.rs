@@ -28,6 +28,7 @@ use crate::jobs::{JobClient, JobClientError};
 use crate::manifest::{Manifest, PlannedJob};
 
 mod drain_loop;
+mod pick;
 mod placement;
 mod prepare;
 mod record;
@@ -37,7 +38,12 @@ mod run_admission;
 mod submit;
 
 pub use drain_loop::{drain, drain_with_clock};
-pub use placement::{admit, choose, no_room, read_capacity, read_placement, resolve_job_host_sets};
+pub use pick::{Pick, PickOptions, pick_host};
+pub use placement::{
+    IdentityRefusal, admit, choose, no_room, rank_may_use, read_capacity, read_placement,
+    read_placement_checked, reservation_reason, reserved_refusal, resolve_job_host_sets,
+    split_by_reservation, split_by_reservation_now,
+};
 pub use prepare::{
     prepare_submission, prepare_submission_with, prepare_submit, prepare_submit_with,
 };
@@ -133,7 +139,7 @@ pub struct Candidate<'a> {
 }
 
 /// A host refused by the manifest's placement policy for this round.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Exclusion {
     /// Inventory host name.
     pub host: String,

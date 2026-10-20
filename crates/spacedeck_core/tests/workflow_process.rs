@@ -49,6 +49,8 @@ impl Scratch {
             path: None,
             state_root: Some(self.0.join("state").to_string_lossy().into_owned()),
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 }

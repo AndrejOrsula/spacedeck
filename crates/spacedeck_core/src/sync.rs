@@ -3428,6 +3428,8 @@ exclude = ["__pycache__/", ".git/"]
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         };
         for local in [false, true] {
             host.local = local;

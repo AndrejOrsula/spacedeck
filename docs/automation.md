@@ -58,6 +58,9 @@ No host answering is `unreachable`; confirmed absence is `not_found`. A query
 can succeed while the job it describes failed. `run` folds equivalent outcomes;
 `--no-fold` exposes individual rows and `--diff` compares against the majority.
 For example, `run --diff @work -- cat /etc/os-release` compares fleet OS versions.
+`run --pick @queues -- ./trial` runs on one host chosen under the placement
+flags instead of on all of them: read `placement.chosen` and
+`placement.excluded`, or, on a `no_eligible_host` refusal, `excluded`.
 
 MCP argument validation returns `isError:true` text beginning with its code;
 other refusals use JSON-RPC `data.code`. Job/session listings with no responding

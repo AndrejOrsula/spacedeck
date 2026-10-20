@@ -3070,6 +3070,8 @@ safe_file=_reject_catalog_snapshot_read"#,
             path: None,
             state_root: None,
             mac: None,
+            reserve: None,
+            identity: None,
         }
     }
 

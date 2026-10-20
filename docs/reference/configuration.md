@@ -128,6 +128,21 @@ Parsed by `HostSpec` (`crates/spacedeck_core/src/inventory.rs`).
 | `path` | `String` | no | PATH for payloads, which run under `sh` and so source no rc file. |
 | `mac` | `String` | no | The MAC address `wake` sends the magic packet to, when the host can be woken over the LAN.<br><br>Six hex pairs, `02:aa:bb:12:34:56`. One NIC per host, so a pattern naming several hosts cannot carry one; give each host its own block. Enabling wake-on-LAN on the NIC (`ethtool -s <if> wol g`) needs `sudo` on the target and is the operator's, not spacedeck's. |
 | `state_root` | `String` | no | Base directory for this host's job state, overriding `~/.local/state`.<br><br>The machine ID keeps each host's state separate, even when home directories are shared. The machine ID is appended to this path. |
+| `reserve` | `Reservation` | no | The weekdays on which a broad request may place work here.<br><br>`reserve = { tz = "Europe/Paris", days = ["sat", "sun"] }` keeps the host out of `@group`, `%tag`, range and `@all` selections on every other local weekday in `tz`, judged on this client's clock at each placement. A host-set term that is exactly this host's name still places work here on any day. Status, listings, logs and syncs ignore it, and work already launched keeps running past midnight. |
+| `machine_id` | `String` | no | The machine id this host must report before anything executes on it.<br><br>Compared, ignoring case and surrounding whitespace, with the `/etc/machine-id` value of a fresh capability probe, the same value that keys the host's state root. A mismatch, or a probe that reports none, refuses with `identity_mismatch`, so an address that now reaches another machine runs nothing there. One machine has one identity: a pattern naming several hosts cannot carry it. |
+| `hostname` | `String` | no | The kernel hostname (`uname -n`) this host must report before anything executes on it.<br><br>Compared exactly, after trimming surrounding whitespace, with the fresh capability probe; refused like `machine_id`. Useful where evidence is keyed by hostname; `machine_id` is the stronger check. |
+
+
+## `[hosts.<name>].reserve`
+
+A weekday reservation on an inventory host.
+
+Parsed by `Reservation` (`crates/spacedeck_core/src/inventory.rs`).
+
+| Key | Type | Required | What it does |
+|-----|------|----------|--------------|
+| `tz` | `String` | yes | IANA timezone whose local weekday decides, independent of target clocks. |
+| `days` | `Vec<Weekday>` | yes | The weekdays on which a broad request may place work on the host: `mon` to `sun`, at least one, none twice. |
 
 
 ## `[sync.<name>]`
