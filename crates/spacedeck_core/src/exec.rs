@@ -176,10 +176,10 @@ impl EventSink {
 
     /// Queues a non-terminal event while leaving one slot for the summary.
     fn send(&self, event: StreamEvent) {
-        let _guard = self
-            .send_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(_guard) = self.send_lock.lock() else {
+            self.dropped();
+            return;
+        };
         if self.observer_lost.load(Ordering::Acquire) {
             self.events_dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -201,10 +201,10 @@ impl EventSink {
 
     /// Queues the terminal summary without applying the reserved-slot rule.
     fn send_terminal(&self, event: StreamEvent) {
-        let _guard = self
-            .send_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(_guard) = self.send_lock.lock() else {
+            self.dropped();
+            return;
+        };
         match self.sender.try_send(event) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
@@ -265,12 +265,14 @@ impl OutputBudget {
     }
 
     fn reserve(self: &Arc<Self>, index: usize) -> OutputLease {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let reserved = state.remaining.min(HOST_OUTPUT_CEILING_BYTES);
-        state.remaining -= reserved;
+        let reserved = match self.state.lock() {
+            Ok(mut state) => {
+                let reserved = state.remaining.min(HOST_OUTPUT_CEILING_BYTES);
+                state.remaining -= reserved;
+                reserved
+            }
+            Err(_) => 0,
+        };
         OutputLease {
             budget: Arc::clone(self),
             index,
@@ -280,10 +282,9 @@ impl OutputBudget {
     }
 
     fn complete(&self, index: usize, reserved: usize, retained: usize) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         state
             .pending
             .insert(index, (reserved, retained.min(reserved)));
@@ -299,11 +300,7 @@ impl OutputBudget {
     }
 
     fn has_remaining(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remaining
-            > 0
+        self.state.lock().is_ok_and(|state| state.remaining > 0)
     }
 }
 
@@ -1357,6 +1354,65 @@ mod tests {
     use super::*;
     use crate::contract::{ExitCode, fold_results};
     use crate::transport::LocalTransport;
+
+    #[test]
+    fn poisoned_event_sink_reports_observer_loss_without_sending() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let sink = EventSink::new(sender);
+        let lock = Arc::clone(&sink.send_lock);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = lock.lock().expect("fresh event lock");
+            panic!("poison event lock");
+        })
+        .join();
+        assert!(poisoned.is_err());
+
+        let summary = StreamEvent::summary(Summary::default());
+        sink.send(summary.clone());
+        sink.send_terminal(summary);
+
+        assert!(receiver.try_recv().is_err());
+        let stats = sink.stats();
+        assert!(stats.observer_lost);
+        assert_eq!(stats.events_dropped, 2);
+    }
+
+    #[test]
+    fn poisoned_output_budget_grants_no_capacity_and_lease_cleanup_is_safe() {
+        let budget = Arc::new(OutputBudget::new(32));
+        let lock_budget = Arc::clone(&budget);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = lock_budget.state.lock().expect("fresh budget lock");
+            panic!("poison output budget");
+        })
+        .join();
+        assert!(poisoned.is_err());
+
+        let lease = budget.reserve(0);
+        assert_eq!(lease.reserved, 0);
+        assert!(!budget.has_remaining());
+        lease.finish(32);
+        drop(budget.reserve(1));
+        assert!(!budget.has_remaining());
+    }
+
+    #[test]
+    fn dropping_reserved_lease_after_poison_does_not_restore_guessed_capacity() {
+        let budget = Arc::new(OutputBudget::new(32));
+        let lease = budget.reserve(0);
+        assert_eq!(lease.reserved, 32);
+        let lock_budget = Arc::clone(&budget);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = lock_budget.state.lock().expect("fresh budget lock");
+            panic!("poison output budget");
+        })
+        .join();
+        assert!(poisoned.is_err());
+
+        drop(lease);
+        assert_eq!(budget.reserve(1).reserved, 0);
+        assert!(!budget.has_remaining());
+    }
 
     fn hosts(names: &[&str]) -> Vec<Host> {
         names

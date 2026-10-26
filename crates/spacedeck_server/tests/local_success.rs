@@ -120,8 +120,13 @@ impl Fixture {
         );
         let target_path = format!("{}:/usr/bin:/bin", bin.display());
 
+        // `telemetry_timeout` bounds each host's read in a job lookup; the
+        // production 2 s gave up on the local target at load averages near
+        // 100 (`MCP job_status failed: ... did not finish within its 2000 ms
+        // deadline`). Generous for the reason the bounds above are, and still
+        // well inside `OP_TIMEOUT`.
         let config_text = format!(
-            "[defaults]\nmax_concurrent = 2\nconnect_timeout = \"2s\"\nhandshake_timeout = \"2s\"\ntelemetry_timeout = \"2s\"\nsampler_ttl = \"1s\"\nring_samples = 16\njob_retention_days = 7\n\n[limits]\nmax_hosts_per_op = 4\nmax_jobs_per_manifest = 16\nmax_running_per_manifest = 16\nmax_tenants = 4\nautoconfirm_max_hosts = 2\nmax_watch_operations = 4\n\n[hosts.target]\nlocal = true\npeer_addr = \"127.0.0.1\"\npath = {:?}\nstate_root = {:?}\nslots = 1\n\n[groups]\nwork = [\"target\"]\n\n[sync.push-local]\ndirection = \"push\"\nsources = [{:?}]\nto = \"target:{}/pushed/\"\nmkpath = true\n\n[sync.pull-local]\ndirection = \"pull\"\nfrom = \"target:{}/pushed/\"\ninto = {:?}\nverify = [\"/bin/sh\", \"-c\", \"printf served-sync-verified > served-sync-verify.txt\"]\n",
+            "[defaults]\nmax_concurrent = 2\nconnect_timeout = \"2s\"\nhandshake_timeout = \"2s\"\ntelemetry_timeout = \"20s\"\nsampler_ttl = \"1s\"\nring_samples = 16\njob_retention_days = 7\n\n[limits]\nmax_hosts_per_op = 4\nmax_jobs_per_manifest = 16\nmax_running_per_manifest = 16\nmax_tenants = 4\nautoconfirm_max_hosts = 2\nmax_watch_operations = 4\n\n[hosts.target]\nlocal = true\npeer_addr = \"127.0.0.1\"\npath = {:?}\nstate_root = {:?}\nslots = 1\n\n[groups]\nwork = [\"target\"]\n\n[sync.push-local]\ndirection = \"push\"\nsources = [{:?}]\nto = \"target:{}/pushed/\"\nmkpath = true\n\n[sync.pull-local]\ndirection = \"pull\"\nfrom = \"target:{}/pushed/\"\ninto = {:?}\nverify = [\"/bin/sh\", \"-c\", \"printf served-sync-verified > served-sync-verify.txt\"]\n",
             target_path,
             target_root.display().to_string(),
             format!("{}/", source_root.display()),
@@ -346,6 +351,7 @@ async fn run_isolated_child(test_name: &str) -> bool {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
         .expect("restrict isolated child root");
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let result_marker = root.join("child-result");
     let mut child =
         std::process::Command::new(std::env::current_exe().expect("local success test executable"))
             .args(["--exact", test_name, "--nocapture"])
@@ -357,6 +363,7 @@ async fn run_isolated_child(test_name: &str) -> bool {
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("TMPDIR", root.join("tmp"))
+            .env("SPACEDECK_LOCAL_SUCCESS_MARKER", &result_marker)
             .spawn()
             .expect("spawn isolated local success child");
     let deadline = Instant::now() + EXERCISE_TIMEOUT;
@@ -366,10 +373,15 @@ async fn run_isolated_child(test_name: &str) -> bool {
                 if !status.success() {
                     tokio::time::sleep(PAYLOAD_LIFETIME + Duration::from_secs(1)).await;
                 }
+                let result = std::fs::read_to_string(&result_marker).unwrap_or_default();
                 let _ = std::fs::remove_dir_all(&root);
                 assert!(
                     status.success(),
                     "isolated local success child failed: {status}"
+                );
+                assert!(
+                    result == "assertions-passed\n" || result.starts_with("capability-skip: "),
+                    "isolated local success child reported no exercised result: {result:?}"
                 );
                 return true;
             }
@@ -382,6 +394,12 @@ async fn run_isolated_child(test_name: &str) -> bool {
             }
             None => tokio::time::sleep(Duration::from_millis(50)).await,
         }
+    }
+}
+
+fn record_isolated_child_result(result: &str) {
+    if let Some(marker) = std::env::var_os("SPACEDECK_LOCAL_SUCCESS_MARKER") {
+        std::fs::write(marker, result).expect("write isolated local success result marker");
     }
 }
 
@@ -686,6 +704,7 @@ async fn rest_local_success_paths_use_real_target_state() {
     }
     let fixture = Fixture::new("rest");
     if !fixture.require_supported_jobs().await {
+        record_isolated_child_result("capability-skip: target does not support detached jobs\n");
         return;
     }
     let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
@@ -904,6 +923,7 @@ async fn rest_local_success_paths_use_real_target_state() {
     let _ = wait_rest_terminal(&app, &second_queue_id).await;
     fixture.assert_quiescent().await;
     fixture.assert_store_sentinels(&["run", "submit", "job_cancel", "resume"]);
+    record_isolated_child_result("assertions-passed\n");
 }
 
 #[tokio::test]
@@ -1171,6 +1191,7 @@ async fn rest_local_transfers_and_sync_watch_use_real_paths() {
     assert_eq!(body["finished"].as_array().map(Vec::len), Some(1), "{body}");
     fixture.assert_quiescent().await;
     fixture.assert_store_sentinels(&["sync", "copy", "fetch", "submit"]);
+    record_isolated_child_result("assertions-passed\n");
 }
 
 #[tokio::test]
@@ -1180,6 +1201,7 @@ async fn mcp_stdio_local_success_paths_use_real_target_state() {
     }
     let fixture = Fixture::new("mcp");
     if !fixture.require_supported_jobs().await {
+        record_isolated_child_result("capability-skip: target does not support detached jobs\n");
         return;
     }
     let session = McpSession::start(fixture.deck.clone()).await;
@@ -1366,6 +1388,7 @@ async fn mcp_stdio_local_success_paths_use_real_target_state() {
     session.close().await;
     fixture.assert_quiescent().await;
     fixture.assert_store_sentinels(&["run", "submit", "job_cancel", "resume"]);
+    record_isolated_child_result("assertions-passed\n");
 }
 
 #[tokio::test]
@@ -1616,6 +1639,7 @@ async fn mcp_local_transfers_and_sync_watch_use_real_paths() {
     session.close().await;
     fixture.assert_quiescent().await;
     fixture.assert_store_sentinels(&["sync", "copy", "fetch", "submit"]);
+    record_isolated_child_result("assertions-passed\n");
 }
 
 async fn wait_mcp_terminal(session: &McpSession, job_id: &str) -> serde_json::Value {
@@ -1706,6 +1730,7 @@ async fn gang_watch_cross_face_stop_leaves_rank_alive_for_explicit_cleanup() {
     }
     let fixture = Fixture::new("gang-watch");
     if !fixture.require_supported_jobs().await {
+        record_isolated_child_result("capability-skip: target does not support detached jobs\n");
         return;
     }
     let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
@@ -1858,4 +1883,5 @@ async fn gang_watch_cross_face_stop_leaves_rank_alive_for_explicit_cleanup() {
     session.close().await;
     fixture.assert_quiescent().await;
     fixture.assert_store_sentinels(&["submit", "job_cancel"]);
+    record_isolated_child_result("assertions-passed\n");
 }

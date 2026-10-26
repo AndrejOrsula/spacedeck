@@ -277,9 +277,8 @@ impl Drop for TurnstileLease {
             TurnstileKind::Jobs => &self.inner.job_turnstiles,
             TurnstileKind::Logs => &self.inner.log_turnstiles,
         };
-        let mut entries = match entries.lock() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
+        let Ok(mut entries) = entries.lock() else {
+            return;
         };
         if entries.get(&self.key).is_some_and(|current| {
             Arc::ptr_eq(current, &self.turnstile) && current.users.load(Ordering::Acquire) == 0
@@ -502,7 +501,7 @@ impl ResourcePoller {
             scope: scope.clone(),
             host: host.name.clone(),
         };
-        let turnstile = self.job_turnstile(&turnstile_key);
+        let turnstile = self.job_turnstile(&turnstile_key)?;
         // Create the lease before awaiting the lock. If this caller is
         // cancelled while queued behind another host read, its registry entry
         // still gets the same cleanup path as an in-flight caller.
@@ -556,7 +555,7 @@ impl ResourcePoller {
             scope: scope.clone(),
             host: request.host.name.clone(),
         };
-        let turnstile = self.log_turnstile(&turnstile_key);
+        let turnstile = self.log_turnstile(&turnstile_key)?;
         // Keep the lease alive while lock acquisition is pending so dropping
         // a disconnected watcher cannot strand the per-host registry entry.
         let mut lease = TurnstileLease {
@@ -599,9 +598,8 @@ impl ResourcePoller {
     }
 
     fn cached_job(&self, key: &JobCacheKey) -> Option<PollReport> {
-        let entries = match self.inner.jobs.lock() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
+        let Ok(entries) = self.inner.jobs.lock() else {
+            return None;
         };
         entries.get(key).and_then(|cached| {
             (cached.at.elapsed() <= self.inner.ttl).then(|| cached.value.clone())
@@ -609,9 +607,8 @@ impl ResourcePoller {
     }
 
     fn cached_log(&self, key: &LogCacheKey) -> Option<LogMetadata> {
-        let entries = match self.inner.logs.lock() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
+        let Ok(entries) = self.inner.logs.lock() else {
+            return None;
         };
         entries
             .get(key)
@@ -619,9 +616,8 @@ impl ResourcePoller {
     }
 
     fn store_job(&self, key: JobCacheKey, value: PollReport) {
-        let mut entries = match self.inner.jobs.lock() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
+        let Ok(mut entries) = self.inner.jobs.lock() else {
+            return;
         };
         bounded_insert(
             &mut entries,
@@ -635,9 +631,8 @@ impl ResourcePoller {
     }
 
     fn store_log(&self, key: LogCacheKey, value: LogMetadata) {
-        let mut entries = match self.inner.logs.lock() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
+        let Ok(mut entries) = self.inner.logs.lock() else {
+            return;
         };
         bounded_insert(
             &mut entries,
@@ -650,11 +645,13 @@ impl ResourcePoller {
         );
     }
 
-    fn job_turnstile(&self, key: &HostTurnstileKey) -> Arc<Turnstile> {
-        let mut entries = match self.inner.job_turnstiles.lock() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    fn job_turnstile(&self, key: &HostTurnstileKey) -> Result<Arc<Turnstile>, JobClientError> {
+        let mut entries = self.inner.job_turnstiles.lock().map_err(|_| {
+            unavailable_error(
+                &key.host,
+                "resource poller job turnstile registry unavailable",
+            )
+        })?;
         let turnstile = entries.entry(key.clone()).or_insert_with(|| {
             Arc::new(Turnstile {
                 lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -662,14 +659,16 @@ impl ResourcePoller {
             })
         });
         turnstile.users.fetch_add(1, Ordering::AcqRel);
-        Arc::clone(turnstile)
+        Ok(Arc::clone(turnstile))
     }
 
-    fn log_turnstile(&self, key: &HostTurnstileKey) -> Arc<Turnstile> {
-        let mut entries = match self.inner.log_turnstiles.lock() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    fn log_turnstile(&self, key: &HostTurnstileKey) -> Result<Arc<Turnstile>, JobClientError> {
+        let mut entries = self.inner.log_turnstiles.lock().map_err(|_| {
+            unavailable_error(
+                &key.host,
+                "resource poller log turnstile registry unavailable",
+            )
+        })?;
         let turnstile = entries.entry(key.clone()).or_insert_with(|| {
             Arc::new(Turnstile {
                 lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -677,8 +676,15 @@ impl ResourcePoller {
             })
         });
         turnstile.users.fetch_add(1, Ordering::AcqRel);
-        Arc::clone(turnstile)
+        Ok(Arc::clone(turnstile))
     }
+}
+
+fn unavailable_error(host: &str, message: &str) -> JobClientError {
+    JobClientError::Transport(spacedeck::transport::TransportError::ExecFailed {
+        host: host.to_owned(),
+        message: message.to_owned(),
+    })
 }
 
 /// Drives borrowed futures with a bounded number of active operations.
@@ -1194,6 +1200,159 @@ impl Spacedeck {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn poison<T: Send>(lock: &Mutex<T>) {
+        let joined = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = lock.lock().expect("lock starts healthy");
+                    panic!("poison resource state for test");
+                })
+                .join()
+        });
+        assert!(joined.is_err(), "poisoning thread must have panicked");
+    }
+
+    fn host(name: &str) -> Host {
+        Host {
+            name: name.to_owned(),
+            addr: name.to_owned(),
+            local: false,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: false,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+            reserve: None,
+            identity: None,
+        }
+    }
+
+    fn turnstile_key() -> HostTurnstileKey {
+        HostTurnstileKey {
+            scope: ResourceScope::default(),
+            host: "host".to_owned(),
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingSource {
+        calls: AtomicUsize,
+    }
+
+    impl ResourceSource for CountingSource {
+        fn poll_jobs(&self, _host: Host) -> ResourceFuture<'_, Result<PollReport, JobClientError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(PollReport::default()) })
+        }
+
+        fn log_metadata(
+            &self,
+            _host: Host,
+            _id: JobId,
+            _stderr: bool,
+        ) -> ResourceFuture<'_, Result<LogSlice, JobClientError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(LogSlice {
+                    data: Vec::new(),
+                    next_offset: 0,
+                    size: 0,
+                    generation: 0,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn poisoned_optional_caches_are_skipped() {
+        let poller = ResourcePoller::default();
+        let job_key = JobCacheKey {
+            scope: ResourceScope::default(),
+            host: "host".to_owned(),
+        };
+        let log_key = LogCacheKey {
+            scope: ResourceScope::default(),
+            host: "host".to_owned(),
+            id: JobId::parse("sd-00000000000000000000000000").expect("valid fixture id"),
+            stderr: false,
+        };
+
+        poller.store_job(job_key.clone(), PollReport::default());
+        poller.store_log(
+            log_key.clone(),
+            LogMetadata {
+                size: 1,
+                generation: 1,
+            },
+        );
+        assert!(poller.cached_job(&job_key).is_some());
+        assert!(poller.cached_log(&log_key).is_some());
+        poison(&poller.inner.jobs);
+        poison(&poller.inner.logs);
+
+        assert!(poller.cached_job(&job_key).is_none());
+        poller.store_job(job_key, PollReport::default());
+        assert!(poller.cached_log(&log_key).is_none());
+        poller.store_log(
+            log_key,
+            LogMetadata {
+                size: 1,
+                generation: 1,
+            },
+        );
+        assert_eq!(poller.stats().job_cache_entries, 0);
+        assert_eq!(poller.stats().log_cache_entries, 0);
+    }
+
+    #[tokio::test]
+    async fn poisoned_turnstile_registries_reject_reads_without_probing() {
+        let poller = ResourcePoller::default();
+        poison(&poller.inner.job_turnstiles);
+        poison(&poller.inner.log_turnstiles);
+        let source = CountingSource::default();
+        let scope = ResourceScope::default();
+
+        let jobs = poller.poll_jobs(&source, &scope, &[host("host")], 1).await;
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].result.is_err());
+        let logs = poller
+            .poll_logs(
+                &source,
+                &scope,
+                &[LogRequest {
+                    host: host("host"),
+                    id: JobId::parse("sd-00000000000000000000000000").expect("valid fixture id"),
+                    stderr: false,
+                }],
+                1,
+            )
+            .await;
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].result.is_err());
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn turnstile_lease_drop_skips_a_poisoned_registry() {
+        let poller = ResourcePoller::default();
+        let key = turnstile_key();
+        let turnstile = poller.job_turnstile(&key).expect("healthy registry");
+        let lease = TurnstileLease {
+            inner: Arc::clone(&poller.inner),
+            kind: TurnstileKind::Jobs,
+            key,
+            turnstile,
+            guard: None,
+        };
+
+        poison(&poller.inner.job_turnstiles);
+        drop(lease);
+    }
 
     #[test]
     fn a_log_uri_names_its_job_and_nothing_else_parses_as_one() {

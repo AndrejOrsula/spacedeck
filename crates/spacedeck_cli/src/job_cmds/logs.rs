@@ -1,8 +1,6 @@
 //! `spacedeck logs` and `tail`: reading and following a job's log.
 
 use super::LogArgs;
-use super::classify::classify_fleet;
-use super::lookup::{locate, lookup_unavailable, resolve_job_id};
 use crate::error::CliError;
 use spacedeck::Host;
 use spacedeck::contract::{ExitCode, Stream, Summary};
@@ -12,10 +10,6 @@ use spacedeck::jobs::{JobClient, JobClientError, LogFollowEnd, LogFollowRecord, 
 /// How much of a log one call reads.
 const LOG_CHUNK_BYTES: u64 = spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES;
 
-/// `spacedeck logs` and `spacedeck tail`.
-///
-/// # Errors
-///
 /// Whether a following reader needs to ask the target how the job is doing.
 ///
 /// `--follow` used to issue two execs a tick: one for the log and one for the
@@ -564,11 +558,11 @@ pub async fn logs(
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
-    let id = resolve_job_id(cli, &client, hosts, &args.id, &args.on, bounds)
+    let id = super::lookup::resolve_job_id(cli, &client, hosts, &args.id, &args.on, bounds)
         .await
-        .map_err(classify_fleet)?;
+        .map_err(super::classify::classify_fleet)?;
 
-    let (host, status) = match locate(&client, hosts, &id, bounds).await {
+    let (host, status) = match super::lookup::locate(&client, hosts, &id, bounds).await {
         spacedeck::ops::JobLookup::Found { location, .. } => (location.host, location.status),
         spacedeck::ops::JobLookup::NotFound { .. } => {
             return Err(CliError::not_found(format!(
@@ -577,7 +571,7 @@ pub async fn logs(
             )));
         }
         spacedeck::ops::JobLookup::Unavailable { evidence } => {
-            return Ok(lookup_unavailable(cli, &id, &evidence));
+            return Ok(super::lookup::lookup_unavailable(cli, &id, &evidence));
         }
     };
 

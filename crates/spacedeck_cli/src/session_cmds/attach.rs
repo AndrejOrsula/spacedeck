@@ -1,0 +1,136 @@
+//! Attach command and argument types.
+
+use clap::Args;
+use spacedeck::contract::ExitCode;
+use spacedeck::inventory::Host;
+use spacedeck::jobs::JobClient;
+use spacedeck::session::{self, Session};
+
+use super::shared::{exec_replacing, exec_replacing_local, not_in_host_set};
+use crate::error::CliError;
+
+/// Arguments for `attach`.
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// The session, as `<host>` or `<host>/<session>`.
+    #[arg(value_name = "HOST[/SESSION]")]
+    pub target: String,
+
+    /// Run the printed command instead of printing it.
+    #[arg(long)]
+    pub exec: bool,
+}
+
+/// `spacedeck attach`.
+///
+/// Prints the command rather than performing it. Attaching hands a terminal to
+/// an interactive client, which is the one thing spacedeck does not own end to
+/// end: the printed line works whether or not this process has a TTY, it
+/// can be copied into a different terminal, and it does not pretend a fleet
+/// tool can multiplex a TTY it was never given. `--exec` spawns it for the
+/// common case where the caller does have one.
+///
+/// # Errors
+///
+/// A malformed target, an unknown session, or a transport failure.
+pub async fn attach(
+    cli: &crate::Cli,
+    args: &AttachArgs,
+    hosts: &[Host],
+) -> Result<ExitCode, CliError> {
+    let (config, _) = crate::load(cli)?;
+    let transport = crate::transport(&config, false);
+    let client = JobClient::new(&transport);
+
+    // `<host>` alone means "whatever is there", which is the ordinary way a
+    // person reaches for a machine they left something running on.
+    let (host_name, wanted) = match args.target.split_once('/') {
+        Some((host, session)) => (host, Some(session)),
+        None => (args.target.as_str(), None),
+    };
+    let host = hosts
+        .iter()
+        .find(|h| h.name == host_name)
+        .ok_or_else(|| not_in_host_set(host_name))?;
+
+    // Bounded as `sessions` bounds each host: a wedged multiplexer is a typed
+    // timeout rather than an attach that never prints its command.
+    let sessions = spacedeck::transport::within(
+        host_name,
+        config.defaults.telemetry_timeout,
+        client.sessions(host),
+    )
+    .await?;
+    // An exited session is not somewhere to attach; offering it would produce a
+    // command that fails for a reason the listing already knew.
+    let attachable: Vec<&Session> = sessions.iter().filter(|s| !s.exited).collect();
+    let chosen = match wanted {
+        Some(name) => attachable.iter().find(|s| s.name == name).copied(),
+        None => attachable.first().copied(),
+    };
+    let Some(target) = chosen else {
+        // The host answered and has no such session: `not_found`, naming the
+        // host. Nothing ran, so it is the caller's error — exit 2.
+        return Err(match wanted {
+            Some(name) => CliError::from(session::SessionError::NoSuchSession {
+                name: name.to_owned(),
+                host: host_name.to_owned(),
+            }),
+            None => {
+                CliError::not_found(format!("no live session on {host_name}")).with_host(host_name)
+            }
+        });
+    };
+
+    // The user spacedeck itself would connect as, stated when `ssh` would not
+    // arrive at the same one. Without this the printed line logs in as whoever
+    // pastes it, whose $HOME holds none of the sessions just listed.
+    let line = if host.local {
+        session::local_attach_argv(&transport, host, target.backend, &target.name).await?
+    } else {
+        let ssh = transport.ssh();
+        let resolved = ssh.resolve(host);
+        let local = std::env::var("USER").unwrap_or_default();
+        let user = (resolved.user != local).then(|| resolved.user.clone());
+        session::attach_command(target.backend, &host.addr, &target.name, user.as_deref())?
+    };
+    if cli.json && !args.exec {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "attach",
+                "host": host_name,
+                "session": target.name,
+                "backend": target.backend.as_str(),
+                "argv": line,
+                "executed": args.exec,
+            })
+        );
+    } else if !args.exec {
+        // Rendered so it can be pasted into the person's own shell, which may
+        // be fish rather than sh: the remote element carries quotes and, for
+        // some names, backslashes, exactly where the two grammars differ.
+        println!("{}", session::attach_display(&line));
+    }
+
+    if args.exec {
+        // Replaces this process, so the interactive client owns the terminal
+        // outright. Anything less — a child, a pipe — is how an attach ends up
+        // with a mangled TTY on exit.
+        let error = if host.local {
+            match exec_replacing_local(&transport, host, &line) {
+                Ok(error) => error,
+                Err(error) => return Err(CliError::from(error)),
+            }
+        } else {
+            exec_replacing(&line)
+        };
+        return Err(CliError::total_failure(format!(
+            "could not run {}: {error}",
+            session::attach_display(&line)
+        )));
+    }
+    Ok(ExitCode::Success)
+}

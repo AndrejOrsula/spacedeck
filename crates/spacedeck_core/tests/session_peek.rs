@@ -285,7 +285,7 @@ fn private_file(path: &Path, contents: &[u8]) {
 fn private_executable(path: &Path, contents: &[u8]) {
     let _exclusive = EXEC_WRITE
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .expect("fake executable write lock poisoned");
     private_file(path, contents);
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("make file executable");
 }
@@ -348,7 +348,7 @@ fn bounded_output(mut command: Command) -> Run {
     let mut child = {
         let _shared = EXEC_WRITE
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .expect("fake executable write lock poisoned");
         command.spawn().expect("spawn generated peek script")
     };
     let deadline = Instant::now() + COMMAND_BOUND;

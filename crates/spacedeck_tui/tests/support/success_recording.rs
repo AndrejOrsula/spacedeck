@@ -408,9 +408,13 @@ fn log_app(id: &str, log: &Log, stderr: bool) -> App {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::Terminal;
+#[cfg(not(target_arch = "wasm32"))]
+use ratatui::backend::TestBackend;
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{Terminal, backend::TestBackend};
+use ratzilla::ratatui::Terminal;
+#[cfg(target_arch = "wasm32")]
+use ratzilla::ratatui::backend::TestBackend;
 
 fn render(app: &App) -> String {
     let backend = TestBackend::new(110, 20);

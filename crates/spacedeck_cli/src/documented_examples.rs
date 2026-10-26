@@ -2,7 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use super::{Command, RunArgs, parse_from};
+use crate::args::{Command, RunArgs};
 
 const AGENT_SCRIPT_EXAMPLE: &str = "$ spacedeck run --script - --on @queues";
 
@@ -12,7 +12,7 @@ fn run_args<const N: usize>(words: [&str; N]) -> RunArgs {
     argv.extend(words);
     // The binary's own parser, which lifts `run` flags written after the set;
     // `Cli::try_parse_from` alone would not.
-    let cli = parse_from(argv).expect("documented run command should parse");
+    let cli = super::parse_from(argv).expect("documented run command should parse");
     match cli.command {
         Some(Command::Run(parsed)) => parsed,
         other => panic!("expected run command, got {other:?}"),
@@ -75,11 +75,12 @@ fn every_documented_run_example_keeps_spacedeck_flags_out_of_the_command() {
         include_str!("../../../docs/reference/cli.md"),
     ];
     let mut checked = 0;
-    for line in sources.iter().flat_map(|text| text.lines()) {
-        for (index, _) in line
+    let source_lines = sources.iter().flat_map(|text| text.lines());
+    for line in source_lines {
+        let run_examples = line
             .match_indices("run @")
-            .chain(line.match_indices("run --"))
-        {
+            .chain(line.match_indices("run --"));
+        for (index, _) in run_examples {
             let rest = &line[index..];
             let example: String = rest
                 .chars()
@@ -90,8 +91,8 @@ fn every_documented_run_example_keeps_spacedeck_flags_out_of_the_command() {
             if words.len() < 3 || words.iter().any(|w| w.contains('<') || w.contains('…')) {
                 continue;
             }
-            let Ok(cli) = parse_from(std::iter::once("spacedeck").chain(words.iter().copied()))
-            else {
+            let argument_vector = std::iter::once("spacedeck").chain(words.iter().copied());
+            let Ok(cli) = super::parse_from(argument_vector) else {
                 continue;
             };
             let Some(Command::Run(args)) = cli.command else {

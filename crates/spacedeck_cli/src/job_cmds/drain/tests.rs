@@ -1,6 +1,7 @@
 //! Tests for drain exit codes and closing summaries.
 
-use super::*;
+use spacedeck::contract::ExitCode;
+use spacedeck::schedule;
 
 fn empty_report() -> schedule::DrainReport {
     schedule::DrainReport {
@@ -49,22 +50,34 @@ fn a_drain_where_everything_failed_is_a_total_failure() {
     // failed". A drain answered 1 whatever happened, so a submit whose
     // every job failed — or whose every job went unplaced because the fleet
     // was unreachable — told an agent that something had worked.
-    assert_eq!(drain_exit_code(&report(0, 3, 0, 0)), ExitCode::TotalFailure);
-    assert_eq!(drain_exit_code(&report(0, 0, 0, 3)), ExitCode::TotalFailure);
     assert_eq!(
-        drain_exit_code(&report(1, 2, 0, 0)),
+        super::drain_exit_code(&report(0, 3, 0, 0)),
+        ExitCode::TotalFailure
+    );
+    assert_eq!(
+        super::drain_exit_code(&report(0, 0, 0, 3)),
+        ExitCode::TotalFailure
+    );
+    assert_eq!(
+        super::drain_exit_code(&report(1, 2, 0, 0)),
         ExitCode::PartialFailure
     );
-    assert_eq!(drain_exit_code(&report(3, 0, 0, 0)), ExitCode::Success);
+    assert_eq!(
+        super::drain_exit_code(&report(3, 0, 0, 0)),
+        ExitCode::Success
+    );
 }
 
 #[test]
 fn a_job_still_running_is_not_a_failure() {
     // `submit` without `--drain` returns with the queue live, and that is
     // its success case rather than a fleet that ate the work.
-    assert_eq!(drain_exit_code(&report(0, 0, 3, 0)), ExitCode::Success);
     assert_eq!(
-        drain_exit_code(&report(0, 1, 2, 0)),
+        super::drain_exit_code(&report(0, 0, 3, 0)),
+        ExitCode::Success
+    );
+    assert_eq!(
+        super::drain_exit_code(&report(0, 1, 2, 0)),
         ExitCode::PartialFailure
     );
 }
@@ -74,11 +87,11 @@ fn a_drain_closes_under_the_verb_that_ran_it() {
     // The closer hardcoded "submit" whatever had called it, so `resume`
     // finished by filing its own result under a different command.
     let run_id = "d".repeat(64);
-    let resume = summary_body("resume", &empty_report(), 0, &[], Some(&run_id));
+    let resume = super::summary_body("resume", &empty_report(), 0, &[], Some(&run_id));
     assert_eq!(resume["command"], "resume");
     assert_eq!(resume["run_id"], run_id);
     assert_eq!(
-        summary_body("submit", &empty_report(), 0, &[], None)["command"],
+        super::summary_body("submit", &empty_report(), 0, &[], None)["command"],
         "submit"
     );
 }
@@ -90,7 +103,7 @@ fn a_drain_closes_with_a_typed_summary() {
     // line did not, so the one line a reader waits for was the one that did
     // not answer to the rule.
     assert_eq!(
-        summary_body("submit", &empty_report(), 0, &[], None)["type"],
+        super::summary_body("submit", &empty_report(), 0, &[], None)["type"],
         "summary"
     );
 }

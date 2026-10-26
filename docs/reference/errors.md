@@ -112,6 +112,7 @@ Declared in `spacedeck_server::watch` (`crates/spacedeck_server/src/watch.rs`).
 | `ControlConflict` | `watch control identity already owns a different operation` | A control identity already owns another effective operation. |
 | `NotFound` | `watch operation was not found` | The operation does not exist in active or retained terminal state. |
 | `NotOwner` | `watch operation is owned by another caller` | The control identity did not own the operation. |
+| `Unavailable` | `watch state is unavailable` | A watch mutex was poisoned and its contents are unavailable. |
 | `TooSoon { retry_after_ms }` | `heartbeat arrived too soon; retry in {retry_after_ms} ms` | Heartbeat arrived before the minimum interval. |
 
 ## `SecretEnvironmentError`
@@ -413,7 +414,7 @@ Declared in `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
 
 Errors from the sync layer.
 
-Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync.rs`).
+Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -503,7 +504,7 @@ Declared in `spacedeck_core::transport` (`crates/spacedeck_core/src/transport.rs
 
 Errors from a client-side job operation.
 
-Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
+Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -530,7 +531,7 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
 | `RunRecordConflict { host, expected_revision, expected_digest, actual_revision, actual_digest }` | `coordinated run sidecar on {host} changed concurrently (expected revision {expected_revision}/{expected_digest}, found {actual_revision}/{actual_digest}); reread before retrying` | A concurrent writer advanced the run record after this caller read it. |
 | `RunCapacityFull { run_id, cap }` | `coordinated run {run_id} is at its max_parallel cap of {cap}; member remains queued` | The run-wide permit cap is currently full; the member remains queued. |
 | `JobsDegraded { host, reason }` | `host {host} runs detached jobs with a weaker guarantee ({reason}); pass --allow-degraded to accept it` | The host carries jobs with a weaker guarantee, and the caller did not opt in.<br><br>`setsid` without `--wait`: the supervisor cannot be told when the payload has started, so it waits on the payload's own readiness signal instead. A host without `python3` cannot answer the process-group liveness probe while a job is running. `--allow-degraded` accepts either trade knowingly. |
-| `NoMachineId { host }` | `host {host} reports no stable machine id (/etc/machine-id, the D-Bus copy and `uname -n` all came back empty), so its job state root cannot be scoped to it. Two hosts sharing a $HOME would then share one slot tree. Run, ping, status and sync still work here` | The host has no stable machine id, so its state root cannot be scoped to it.<br><br>Keys the job state root on the machine id precisely because the reference inventory contains hosts with a shared `$HOME`: without it, five machines collapse into one slot tree and every remote job is declared `lost`. Falling back to a constant — which is what `unwrap_or("unknown")` did — recreates that collision for exactly the hosts that cannot supply an id, silently, under a name that reads like a placeholder rather than like a shared root.<br><br>The probe tries `/etc/machine-id`, then D-Bus's copy, then `uname -n`, so reaching this means all three failed. Read-only verbs are unaffected: this refusal is only for the ones that keep state. |
+| `NoMachineId { host }` | `host {host} reports no stable machine id (/etc/machine-id, the D-Bus copy and `uname -n` all came back empty), so its job state root cannot be scoped to it. Run, ping, status and sync still work here` | The host has no stable machine id, so its state root cannot be scoped to it.<br><br>Shared home directories can merge host state. The probe checks `/etc/machine-id`, the D-Bus copy, then `uname -n`; read-only verbs remain available. |
 | `IdentityMismatch { host, field, expected, probed }` | `host {host} is not the machine the inventory describes: {field} expected {expected:?}, the host reports {probed:?}; nothing ran there` | The host is not the machine its inventory entry describes.<br><br>The entry pins a `machine_id` or `hostname` and the capability probe that precedes execution reported something else, or nothing. Job state is keyed by the machine id, so work placed on the wrong machine would read and write another machine's slots; it is refused before anything runs there. |
 | `JobsUnsupported { host, reason }` | `host {host} cannot run detached jobs ({reason}). --allow-degraded does not cover this: without a second session a cancel would destroy the job's own status writer. ping, status and sync still work here` | The host cannot carry detached jobs at all.<br><br>Not something to try harder at, and not something a flag opens: without a second session the supervisor shares the payload's process group, so an escalated cancel destroys the status writer and the job is pinned `running` forever. Opting in would be opting into a confirmed defect, which is why `--allow-degraded` does not reach this case — it said it did for a while, and following that advice produced the identical refusal a second time.<br><br>The message does not promise `run`: when the missing piece is `setsid`, a supervised run is refused too, and the same text covers that host. |
 | `MemoryLimitUnavailable { host }` | `host {host} cannot apply memory_max: no systemd user manager answers and prlimit is missing; nothing was started` | The manifest set `memory_max`, and the host has neither a systemd user manager that answers over this session nor `prlimit`.<br><br>The launch script refused before creating the job directory and the claimed slots were returned, so nothing was started. |
@@ -554,7 +555,7 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
 
 Why a cancel could not be resolved.
 
-Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
+Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -567,7 +568,7 @@ Errors from preparing a manifest for submission.
 
 Three stages, kept apart because a face prefixes them differently: the CLI says which file failed to parse, and the MCP face is holding the text rather than a path.
 
-Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`).
+Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -579,7 +580,7 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`)
 
 Errors from a submit that has passed preparation.
 
-Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`).
+Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -603,7 +604,7 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`)
 
 Errors from finding a manifest to resume.
 
-Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`).
+Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -616,14 +617,14 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`)
 | `Hosts(…)` | `{0}` | A host-set expression did not resolve. |
 | `NarrowedAway { name, on, narrowing }` | `cannot resume manifest {name:?}: narrowing {narrowing:?} leaves no host for the jobs on {on:?}; a resume narrowing only selects among the hosts the manifest already names` | The caller's narrowing leaves a job still to place with no host at all.<br><br>A narrowing intersects each remaining job's own host set (the stored manifest's `on`, or the job's `on`) and never replaces it: a narrowing that replaced it sent a plain `resume` of an `on = "@queues"` sweep to every exec host, and `hosts = "queue9"` placed entirely outside the stored set. An empty intersection is refused rather than widened. |
 | `Client(…)` | *(the wrapped error's own message)* | The transport or the job engine failed. |
-| `Unreachable { name, hosts, source, retryable }` | `cannot resume manifest {name:?}: hosts {hosts:?} could not be read: {source}` | Some host could not be read, so what is left to place is not known.<br><br>A legacy resume reads the retained jobs completely or refuses: a matrix point still running on a host that did not answer would otherwise be placed again beside itself, and a stored manifest not found while a host did not answer may well be on that host. Coordinated resumes load the immutable snapshot from authority, but an unreachable job host still leaves target state uncertain and its run permits held. Narrowing the host set to leave out a machine known to be gone is the operator's explicit choice, and the hosts it leaves out are named in `Resumption::unread_excluded`; there is no flag that makes the omission silent.<br><br>Build it with `ResumeError::unreachable`, which works out `retryable` from every host's error rather than the first one's. |
+| `Unreachable { name, hosts, source, retryable }` | `cannot resume manifest {name:?}: hosts {hosts:?} could not be read: {source}` | Some host could not be read, so what is left to place is not known.<br><br>A legacy resume reads the retained jobs completely or refuses: a matrix point still running on a host that did not answer would otherwise be placed again beside itself, and a stored manifest not found while a host did not answer may well be on that host. Coordinated resumes load the immutable snapshot from authority, but an unreachable job host still leaves target state uncertain and its run permits held. Narrowing the host set to leave out a machine known to be gone is the operator's explicit choice, and the hosts it leaves out are named in `crate::schedule::Resumption::unread_excluded`; there is no flag that makes the omission silent.<br><br>Build it with `ResumeError::unreachable`, which works out `retryable` from every host's error rather than the first one's. |
 | `UnreadableRecord { name, host, job_id, path, detail, records }` | `cannot resume manifest {name:?}: job {job_id} on {host} has no readable meta.json in {path} ({detail}), so whether it is a point of this manifest is not known; if a launch was in progress there, resume again once it has settled, and if nothing is running under that directory, remove it on {host} and resume again` | A host answered, but a retained job on it has no readable `meta.json`, so whether it is a point of this manifest is not known.<br><br>Not `ResumeError::Unreachable`: the host is up, and waiting will not repair a broken record, so calling it unreachable sent operators to look at a network that was fine. Still a refusal, for the same reason — the record may be a point that already ran. Only records whose poll line does not name another manifest can cause this. `spacedeck cancel` is not the advice: it refuses a directory whose metadata is unreadable, because it cannot tell an ordinary job from a workflow one. |
 
 ## `CoordinatedResumeError`
 
 Errors after a coordinated run has been selected for placement.
 
-Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`).
+Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -651,7 +652,7 @@ Declared in `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
 
 Why workflow ownership could not be established or used.
 
-Declared in `spacedeck_core::workflow` (`crates/spacedeck_core/src/workflow.rs`).
+Declared in `spacedeck_core::workflow` (`crates/spacedeck_core/src/workflow/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|

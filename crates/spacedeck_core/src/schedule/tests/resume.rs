@@ -1,8 +1,10 @@
 //! Recovery and coordinated rediscovery tests.
 
-use super::*;
-use crate::schedule::resume::{revalidate_coordinated_selection, validate_run_target_evidence};
-use crate::schedule::run_admission::reconcile_reserved_submission_progress;
+use super::{await_quiescent_job, host};
+use crate::jobs::JobClient;
+use crate::schedule::model::{JobOutcome, PreparedSubmission, SubmitOptions, SubmittedSubmission};
+use crate::schedule::observer::{DrainObserver, SilentObserver};
+use crate::schedule::state::RunMatrixAdmission;
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 #[tokio::test]
@@ -64,7 +66,7 @@ command = ["true"]
 [matrix]
 seed = ["zero", "one"]
 "#;
-    let prepared = prepare_submit(
+    let prepared = crate::schedule::prepare::prepare_submit(
         manifest_text,
         None,
         Some(1),
@@ -79,7 +81,7 @@ seed = ["zero", "one"]
         ..SubmitOptions::default()
     };
     let hook_calls = AtomicUsize::new(0);
-    let submitted = submit_prepared_with_run_authority_and_hook(
+    let submitted = crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
         &client,
         &PreparedSubmission::Matrix(prepared.clone()),
         &options,
@@ -94,7 +96,7 @@ seed = ["zero", "one"]
     .await
     .unwrap();
     let run_id = submitted.run_id;
-    let selected = select_coordinated_run(
+    let selected = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -146,7 +148,7 @@ seed = ["zero", "one"]
         placed: AtomicUsize::new(0),
         finished: AtomicUsize::new(0),
     };
-    let submitted = submit_prepared_with_run_authority_and_hook(
+    let submitted = crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
         &client,
         &PreparedSubmission::Matrix(prepared.clone()),
         &options,
@@ -194,7 +196,7 @@ seed = ["zero", "one"]
         1,
         "the completed hook must not replay"
     );
-    let after_retry = select_coordinated_run(
+    let after_retry = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -242,7 +244,7 @@ seed = ["zero", "one"]
     };
     let ids = [first_id, second_id];
 
-    let before_resume = select_coordinated_run(
+    let before_resume = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -252,7 +254,7 @@ seed = ["zero", "one"]
     .await
     .unwrap();
     assert!(
-        validate_run_target_evidence(&before_resume.record, &[]).is_err(),
+        crate::schedule::resume::validate_run_target_evidence(&before_resume.record, &[]).is_err(),
         "a missing target record must not release a submitted permit"
     );
     let mut diagnostic = second_quiescent.1.clone();
@@ -276,7 +278,7 @@ seed = ["zero", "one"]
             Err(format!("unexpected expression {expression:?}"))
         }
     };
-    let mut coordinated = find_coordinated_resumption(
+    let mut coordinated = crate::schedule::resume::find_coordinated_resumption(
         &client,
         &authority,
         &inventory,
@@ -375,7 +377,7 @@ seed = ["zero", "one"]
         submission_owner: Some(&submission_owner),
         caller_cap,
     };
-    reconcile_reserved_submission_progress(
+    crate::schedule::run_admission::reconcile_reserved_submission_progress(
         &mut stale_released_admission,
         &coordinated.inner.existing,
     )
@@ -404,7 +406,7 @@ seed = ["zero", "one"]
         submission_owner: Some(&submission_owner),
         caller_cap,
     };
-    reconcile_reserved_submission_progress(
+    crate::schedule::run_admission::reconcile_reserved_submission_progress(
         &mut stale_submitted_admission,
         &coordinated.inner.existing,
     )
@@ -415,7 +417,7 @@ seed = ["zero", "one"]
         "conflict rereads of Released and Submitted permits must repair token progress"
     );
 
-    let resumed = resume_coordinated_manifest(
+    let resumed = crate::schedule::resume::resume_coordinated_manifest(
         &client,
         &coordinated,
         &options,
@@ -427,7 +429,7 @@ seed = ["zero", "one"]
     .unwrap();
     assert!(resumed.report.running.is_empty());
     assert!(resumed.report.finished.is_empty());
-    let after_empty_resume = select_coordinated_run(
+    let after_empty_resume = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -445,7 +447,7 @@ seed = ["zero", "one"]
         "an empty-queue resume must release all quiescent submitted permits"
     );
 
-    let submitted = submit_prepared_with_run_authority_and_hook(
+    let submitted = crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
         &client,
         &PreparedSubmission::Matrix(prepared.clone()),
         &options,
@@ -488,7 +490,7 @@ seed = ["zero", "one"]
             .unwrap(),
         ids.len()
     );
-    let after_prune = find_coordinated_resumption(
+    let after_prune = crate::schedule::resume::find_coordinated_resumption(
         &client,
         &authority,
         &inventory,
@@ -504,7 +506,7 @@ seed = ["zero", "one"]
     .unwrap();
     assert!(after_prune.inner.existing.is_empty());
     assert!(after_prune.inner.remaining.is_empty());
-    let pruned_resume = resume_coordinated_manifest(
+    let pruned_resume = crate::schedule::resume::resume_coordinated_manifest(
         &client,
         &after_prune,
         &options,
@@ -579,10 +581,11 @@ async fn coordinated_rediscovery_keeps_configured_limits_above_defaults() {
     let manifest_text = format!(
         "[manifest]\nname = \"wide-limits\"\non = \"authority\"\n\n[job]\ncommand = [\"true\"]\n\n[matrix]\nseed = [{seeds}]\n"
     );
-    let prepared = prepare_submit(&manifest_text, None, Some(cap), &limits, &|_| {
-        Ok(inventory.clone())
-    })
-    .unwrap();
+    let prepared =
+        crate::schedule::prepare::prepare_submit(&manifest_text, None, Some(cap), &limits, &|_| {
+            Ok(inventory.clone())
+        })
+        .unwrap();
     assert_eq!(prepared.planned.len(), points);
     assert_eq!(prepared.max_parallel, cap);
     let options = SubmitOptions {
@@ -591,7 +594,7 @@ async fn coordinated_rediscovery_keeps_configured_limits_above_defaults() {
         concurrency: 1,
         ..SubmitOptions::default()
     };
-    let submitted = submit_prepared_with_run_authority_and_hook(
+    let submitted = crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
         &client,
         &PreparedSubmission::Matrix(prepared),
         &options,
@@ -625,7 +628,7 @@ async fn coordinated_rediscovery_keeps_configured_limits_above_defaults() {
             Err(format!("unexpected expression {expression:?}"))
         }
     };
-    let coordinated = find_coordinated_resumption(
+    let coordinated = crate::schedule::resume::find_coordinated_resumption(
         &client,
         &authority,
         &inventory,
@@ -646,7 +649,7 @@ async fn coordinated_rediscovery_keeps_configured_limits_above_defaults() {
         run_id: Some(run_id.clone()),
         ..options.clone()
     };
-    let fresh = revalidate_coordinated_selection(
+    let fresh = crate::schedule::resume::revalidate_coordinated_selection(
         &client,
         &coordinated,
         &resume_options,

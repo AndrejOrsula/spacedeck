@@ -5,7 +5,7 @@
 name = "distributed-service"
 kind = "gang"
 workers = 2
-on = "@queues"
+on = "@queues!queue2!queue5"
 require = ["gpu"]
 placement = "spread"
 coord_port = 6379

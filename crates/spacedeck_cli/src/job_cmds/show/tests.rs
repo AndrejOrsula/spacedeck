@@ -1,7 +1,9 @@
 //! Tests for the `job` detail view.
 
-use super::*;
+use super::{JobDetailView, LIFECYCLE_ROWS};
 use crate::job_cmds::test_support::{FOLLOW_JOB_ID, test_host};
+use spacedeck::job::{JobId, JobStatus};
+use spacedeck::jobs::JobClient;
 
 /// A job directory on a local state root holding `events.jsonl`, read
 /// back through the same `outcome` call `job <id>` makes.
@@ -221,7 +223,7 @@ fn a_long_journal_shows_its_last_twelve_events() {
             .collect(),
         skipped: 0,
     };
-    let lines = lifecycle_lines(&journal);
+    let lines = super::lifecycle_lines(&journal);
     assert_eq!(
         lines[0],
         format!(
@@ -244,7 +246,7 @@ fn a_long_journal_shows_its_last_twelve_events() {
         skipped: 0,
     };
     assert_eq!(
-        lifecycle_lines(&foreign),
+        super::lifecycle_lines(&foreign),
         [
             "events      1 recorded",
             "  killed (spacedeck/lifecycle-v9)"

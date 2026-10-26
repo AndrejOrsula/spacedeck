@@ -6,22 +6,6 @@ use std::future::Future;
 use crate::inventory::Host;
 use crate::jobs::{JobClient, JobClientError};
 
-use super::drain_loop::{drain_with_clock_and_submission_id, resumption_prior_jobs};
-use super::record::{
-    effective_submission_fingerprint, gang_from_token_admission, initial_run_record,
-    load_or_create_run_submission_record, owner_display, store_run_submission_progress,
-    submission_identity, token_admission_from_gang,
-    validate_existing_coordinated_submission_record,
-};
-use super::resume::{
-    exclude_reserved_pins_outside_selection, find_coordinated_resumption, selected_run_candidates,
-};
-use super::retry::{
-    preflight_partial_gang_retry, validate_coordinated_retry, validate_gang_admission_selection,
-};
-use super::run_admission::{
-    reconcile_reserved_submission_progress, reconcile_submission_progress_from_run,
-};
 use super::{
     ACTIVE_POLL_INTERVAL, Claimed, DrainObserver, DrainOptions, DrainReport,
     EXTERNAL_CAPACITY_REFRESH_INTERVAL, EarlierJob, GangSubmitReport, InitialRunIdentity,
@@ -29,6 +13,7 @@ use super::{
     RunGangAcknowledgementSink, RunMatrixAdmission, SubmitError, SubmitOptions, SubmitReport,
     Submitted, SubmittedCoordinated, SubmittedSubmission,
 };
+use super::{drain_loop, record, resume, retry, run_admission};
 
 /// Resolves the run identity that a submit plan and approval must bind.
 ///
@@ -46,7 +31,7 @@ pub fn submission_run_id(
 ) -> Result<crate::run::RunId, SubmitError> {
     let manifest = prepared.manifest();
     let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
-    let fingerprint = effective_submission_fingerprint(
+    let fingerprint = record::effective_submission_fingerprint(
         manifest,
         options,
         prepared.kind(),
@@ -54,7 +39,7 @@ pub fn submission_run_id(
     )?;
     let token = options.token.as_deref().filter(|token| !token.is_empty());
     if let Some(token) = token {
-        let id = crate::run::RunId::parse(submission_identity(
+        let id = crate::run::RunId::parse(record::submission_identity(
             &manifest.manifest.name,
             prepared.kind(),
             token,
@@ -334,7 +319,7 @@ where
     let mut run_options = options.clone();
     run_options.run_id = Some(run_id.clone());
     let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
-    let fingerprint = effective_submission_fingerprint(
+    let fingerprint = record::effective_submission_fingerprint(
         prepared.manifest(),
         options,
         prepared.kind(),
@@ -392,7 +377,7 @@ where
         crate::token::AuthorityClaim::Conflict { existing, .. } => {
             return Err(SubmitError::TokenConflict {
                 token: raw_token,
-                owner: owner_display(&existing)?,
+                owner: record::owner_display(&existing)?,
             });
         }
     };
@@ -404,7 +389,7 @@ where
                 owner: run_id.as_str().to_owned(),
                 detail: "the authority token claim has no creation timestamp".to_owned(),
             })?;
-    let (proposed, identity) = initial_run_record(
+    let (proposed, identity) = record::initial_run_record(
         client,
         prepared,
         options,
@@ -421,7 +406,7 @@ where
     // Inspect the durable submission record before creating the new run
     // sidecar. A recognized v3 record is valid for inspection only and must
     // stop this retry before it writes coordinated authority state.
-    validate_existing_coordinated_submission_record(
+    record::validate_existing_coordinated_submission_record(
         client, &proposed, &identity, authority, inventory,
     )
     .await?;
@@ -431,7 +416,7 @@ where
         .await
     {
         Ok(existing) => {
-            validate_coordinated_retry(
+            retry::validate_coordinated_retry(
                 &existing.record,
                 &proposed,
                 &existing.snapshot,
@@ -461,7 +446,7 @@ where
                         )
                         .await
                         .map_err(|_| SubmitError::Client(create_error))?;
-                    validate_coordinated_retry(
+                    retry::validate_coordinated_retry(
                         &raced.record,
                         &proposed,
                         &raced.snapshot,
@@ -476,7 +461,8 @@ where
     };
 
     let (mut submission, owner) =
-        load_or_create_run_submission_record(client, &run, &identity, authority, inventory).await?;
+        record::load_or_create_run_submission_record(client, &run, &identity, authority, inventory)
+            .await?;
 
     match submission.progress.hook {
         crate::token::SubmissionHookPhase::Pending => {
@@ -487,7 +473,7 @@ where
                     message: error.to_string(),
                 })
             })?;
-            store_run_submission_progress(
+            record::store_run_submission_progress(
                 client,
                 authority,
                 inventory,
@@ -505,7 +491,7 @@ where
                     message: error.to_string(),
                 })
             })?;
-            store_run_submission_progress(
+            record::store_run_submission_progress(
                 client,
                 authority,
                 inventory,
@@ -525,7 +511,7 @@ where
         crate::token::SubmissionHookPhase::Completed => {}
     }
 
-    reconcile_submission_progress_from_run(
+    run_admission::reconcile_submission_progress_from_run(
         client,
         authority,
         inventory,
@@ -539,7 +525,7 @@ where
     let prune_hosts = prepared.hosts().to_vec();
     let mut outcome = if submission.is_completed() {
         SubmittedSubmission::AlreadyDone {
-            owner: owner_display(&owner)?,
+            owner: record::owner_display(&owner)?,
         }
     } else {
         match prepared {
@@ -564,7 +550,7 @@ where
                         .cloned()
                         .collect())
                 };
-                let selected = find_coordinated_resumption(
+                let selected = resume::find_coordinated_resumption(
                     client,
                     authority,
                     inventory,
@@ -585,13 +571,14 @@ where
                 })?;
                 run = selected.record;
                 let resumption = selected.inner;
-                let earlier = resumption_prior_jobs(&resumption, Some(&run));
-                let (remaining, excluded_reserved_pins) = exclude_reserved_pins_outside_selection(
-                    &resumption.remaining,
-                    &resumption.host_sets,
-                    &resumption.existing,
-                    &run,
-                );
+                let earlier = drain_loop::resumption_prior_jobs(&resumption, Some(&run));
+                let (remaining, excluded_reserved_pins) =
+                    resume::exclude_reserved_pins_outside_selection(
+                        &resumption.remaining,
+                        &resumption.host_sets,
+                        &resumption.existing,
+                        &run,
+                    );
                 let prepared_matrix = Prepared {
                     manifest: resumption.manifest.clone(),
                     planned: remaining,
@@ -613,9 +600,12 @@ where
                     submission_owner: Some(&owner),
                     caller_cap: matrix.max_parallel,
                 };
-                reconcile_reserved_submission_progress(&mut admission, &resumption.existing)
-                    .await
-                    .map_err(SubmitError::Client)?;
+                run_admission::reconcile_reserved_submission_progress(
+                    &mut admission,
+                    &resumption.existing,
+                )
+                .await
+                .map_err(SubmitError::Client)?;
                 let mut report = drain_prepared_with_earlier(
                     client,
                     &prepared_matrix,
@@ -645,7 +635,8 @@ where
                         requested: gang.max_parallel,
                     });
                 }
-                let original_hosts = selected_run_candidates(client, inventory, &run, None).await?;
+                let original_hosts =
+                    resume::selected_run_candidates(client, inventory, &run, None).await?;
                 let selected_names: std::collections::BTreeSet<&str> =
                     gang.hosts.iter().map(|host| host.name.as_str()).collect();
                 let submission_hosts: Vec<Host> = original_hosts
@@ -653,8 +644,8 @@ where
                     .filter(|host| selected_names.contains(host.name.as_str()))
                     .collect();
                 let admission = if let Some(token_admission) = submission.admission.as_ref() {
-                    validate_gang_admission_selection(&submission, gang)?;
-                    gang_from_token_admission(token_admission).map_err(|detail| {
+                    retry::validate_gang_admission_selection(&submission, gang)?;
+                    record::gang_from_token_admission(token_admission).map_err(|detail| {
                         SubmitError::RunProgressUnknown {
                             run_id: run_id.clone(),
                             detail,
@@ -702,7 +693,7 @@ where
                             Some(gang.max_parallel.min(run.options.max_parallel)),
                         )
                         .map_err(|error| SubmitError::GangAdmission(error.to_string()))?;
-                    let token_admission = token_admission_from_gang(&admission)?;
+                    let token_admission = record::token_admission_from_gang(&admission)?;
                     let expected = submission.clone();
                     submission
                         .mark_launch_ready(token_admission)
@@ -712,7 +703,7 @@ where
                                 message: error.to_string(),
                             })
                         })?;
-                    store_run_submission_progress(
+                    record::store_run_submission_progress(
                         client,
                         authority,
                         inventory,
@@ -733,7 +724,7 @@ where
                         gang.max_parallel.min(run.options.max_parallel)
                     )));
                 }
-                preflight_partial_gang_retry(
+                retry::preflight_partial_gang_retry(
                     client,
                     &submission_hosts,
                     &run,
@@ -944,7 +935,7 @@ pub(super) async fn drain_prepared_with_earlier(
     observation_hosts: &[Host],
     report_earlier: bool,
 ) -> Result<DrainReport, JobClientError> {
-    Box::pin(drain_with_clock_and_submission_id(
+    Box::pin(drain_loop::drain_with_clock_and_submission_id(
         client,
         &prepared.hosts,
         &prepared.manifest,

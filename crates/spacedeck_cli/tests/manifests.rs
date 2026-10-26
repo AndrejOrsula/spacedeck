@@ -54,9 +54,10 @@ fn private_cli_command(kind: &str) -> (PathBuf, Command) {
     (dir, command)
 }
 
-/// A fleet with the three shapes the manifests ask for: a GPU workstation, four
+/// A fleet with the three shapes the manifests ask for: a GPU workstation, ten
 /// aarch64 accelerators, and three archive machines with no GPU anywhere near
-/// them.
+/// them. Ten, because the Queue manifests subtract `queue2` and `queue5` by
+/// name, and a name the inventory does not define is an error.
 ///
 /// Addresses are `.example`, which is reserved and resolves nowhere, and are
 /// dotted so that `peer_address` accepts them — a bare `edge` is refused as a
@@ -74,8 +75,8 @@ addr = "edge.example"
 tags = ["gpu", "work"]
 gpus = 2
 
-[hosts."queue[1-4]"]
-addr = "queue[1-4].example"
+[hosts."queue[1-10]"]
+addr = "queue[1-10].example"
 tags = ["gpu", "aarch64"]
 gpus = 1
 
@@ -85,7 +86,7 @@ tags = ["archive"]
 slots = 1
 
 [groups]
-queues = ["queue[1-4]"]
+queues = ["queue[1-10]"]
 
 [sync.push-code]
 direction = "push"
@@ -134,6 +135,34 @@ fn config_path() -> &'static PathBuf {
     })
 }
 
+/// fleet the inventory tags `release-gate`. `edge` keeps its `gpu` tag and
+/// two cards, so a test that places nothing there proves the tag decided it.
+const RELEASE_GATE_HOST: &str = r#"
+[hosts.qualification]
+addr = "qualification.example"
+tags = ["gpu", "release-gate"]
+gpus = 1
+"#;
+
+/// [`CONFIG`] with [`RELEASE_GATE_HOST`] added.
+fn release_gate_config_text() -> String {
+    format!("{CONFIG}{RELEASE_GATE_HOST}")
+}
+
+fn release_gate_config_path() -> &'static PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = spacedeck_test_support::scratch_root().join(format!(
+            "spacedeck-manifests-release-gate-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, release_gate_config_text()).unwrap();
+        path
+    })
+}
+
 /// The repository's own `docs/manifests/`, whatever directory the tests run in.
 fn manifest(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -145,7 +174,13 @@ fn manifest(name: &str) -> PathBuf {
 /// Plans a manifest with `--json`, against the fixture fleet and a disposable
 /// state directory.
 fn plan(name: &str, extra: &[&str]) -> serde_json::Value {
+    plan_against(config_path(), name, extra)
+}
+
+/// disposable state directory, whatever it exits with.
+fn plan_output(config: &Path, name: &str, extra: &[&str]) -> Output {
     let (dir, mut command) = private_cli_command("state");
+    command.env("SPACEDECK_CONFIG", config);
     let path = manifest(name);
     let mut args = vec!["--json", "submit", "--plan", path.to_str().unwrap()];
     args.extend_from_slice(extra);
@@ -153,15 +188,19 @@ fn plan(name: &str, extra: &[&str]) -> serde_json::Value {
         .args(&args)
         .output()
         .expect("failed to run the spacedeck binary");
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+fn plan_against(config: &Path, name: &str, extra: &[&str]) -> serde_json::Value {
+    let out = plan_output(config, name, extra);
     assert_eq!(
         out.status.code(),
         Some(0),
         "planning {name} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let body = serde_json::from_slice(&out.stdout).expect("the plan is not JSON");
-    let _ = std::fs::remove_dir_all(&dir);
-    body
+    serde_json::from_slice(&out.stdout).expect("the plan is not JSON")
 }
 
 fn transfer_plan(args: &[&str], paths: &[String]) -> serde_json::Value {
@@ -197,6 +236,13 @@ fn assert_queue_inference_recipe(
     admission: &spacedeck::gang::Admission,
 ) {
     assert_eq!(prepared.plan.workers, 2);
+    let hosts: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(
+        hosts,
+        [
+            "queue1", "queue3", "queue4", "queue6", "queue7", "queue8", "queue9", "queue10"
+        ]
+    );
     assert!(prepared.plan.ranks.iter().all(|rank| rank.slots == 1));
     assert!(
         prepared
@@ -740,7 +786,10 @@ fn the_seed_sweep_plans_five_seeds_by_two_algorithms_onto_the_gpu_hosts() {
     assert!(jobs.iter().all(|j| j["slots"] == 1));
     assert_eq!(
         candidates(&plan),
-        ["edge", "queue1", "queue2", "queue3", "queue4"]
+        [
+            "edge", "queue1", "queue2", "queue3", "queue4", "queue5", "queue6", "queue7", "queue8",
+            "queue9", "queue10"
+        ]
     );
     assert_eq!(plan["sync_before"], serde_json::json!(["upload-workspace"]));
     assert_eq!(plan["sync_after"], serde_json::json!(["pull-logs"]));
@@ -854,20 +903,92 @@ fn the_cross_arch_lane_plans_one_job_per_repository_and_only_onto_arm64() {
     assert_eq!(repos, ["cockpit", "core", "server", "spacedeck", "tui"]);
     // The whole point of the lane: the x86_64 workstation is the emptiest host
     // on this fleet and is still not a candidate, because its answer would be a
-    // different architecture's answer.
-    assert_eq!(candidates(&plan), ["queue1", "queue2", "queue3", "queue4"]);
+    // different architecture's answer. `queue2` (the CI node) and `queue5`
+    assert_eq!(
+        candidates(&plan),
+        [
+            "queue1", "queue3", "queue4", "queue6", "queue7", "queue8", "queue9", "queue10"
+        ]
+    );
+    // Every job still requires the tag, so a `--on` that widens the set past
+    // the Queues cannot place one on the workstation either.
+    assert!(
+        jobs.iter()
+            .all(|job| job["require"] == serde_json::json!(["aarch64"]))
+    );
     assert_eq!(plan["sync_before"], serde_json::json!(["push-code"]));
 }
 
 #[test]
 fn the_release_gate_plans_both_suites_between_a_push_and_a_pull() {
-    let plan = plan("release-gate.toml", &[]);
-    assert_eq!(plan["jobs"].as_array().unwrap().len(), 2);
+    let plan = plan_against(release_gate_config_path(), "release-gate.toml", &[]);
+    let jobs = plan["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
     assert_eq!(plan["sync_before"], serde_json::json!(["push-code"]));
     assert_eq!(plan["sync_after"], serde_json::json!(["pull-logs"]));
     // A gate that names a profile this configuration does not define would stop
     // to say.
     assert_eq!(plan["unknown_sync_profiles"], serde_json::json!([]));
+    // Both suites stay, and the qualification host is the only candidate:
+    let suites: Vec<&str> = jobs
+        .iter()
+        .map(|job| job["axes"]["suite"].as_str().unwrap())
+        .collect();
+    assert_eq!(suites, ["smoke", "integration"]);
+    assert_eq!(candidates(&plan), ["qualification"]);
+    assert!(
+        jobs.iter()
+            .all(|job| job["require"] == serde_json::json!(["gpu", "release-gate"]))
+    );
+}
+
+#[test]
+fn the_release_gate_places_both_suites_on_the_qualification_host_and_none_on_edge() {
+    // Even when `--on` widens the set to the GPU workstation, the requirement
+    // keeps every suite off it: placement runs each job through `choose` with
+    // free slots everywhere, as a drain round would see them.
+    let (config, inventory) =
+        spacedeck::inventory::Inventory::from_toml(&release_gate_config_text()).unwrap();
+    let text = std::fs::read_to_string(manifest("release-gate.toml")).unwrap();
+    let prepared = prepare_matrix(
+        &text,
+        Some("edge,qualification"),
+        &inventory,
+        &config.limits,
+    )
+    .unwrap();
+    assert_eq!(prepared.planned.len(), 2);
+    let hosts: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(hosts, ["edge", "qualification"]);
+    let pool: Vec<spacedeck::schedule::Candidate<'_>> = prepared
+        .hosts
+        .iter()
+        .map(|host| spacedeck::schedule::Candidate {
+            host,
+            free: 2,
+            sample: None,
+        })
+        .collect();
+    let mut cursor = 0;
+    for job in &prepared.planned {
+        let chosen = spacedeck::schedule::choose(job, &pool, &mut cursor, None)
+            .unwrap_or_else(|| panic!("suite {:?} placed nowhere", job.axes));
+        assert_eq!(chosen.name, "qualification", "suite {:?}", job.axes);
+        assert_eq!(
+            spacedeck::schedule::no_room(job, &pool[0]).as_deref(),
+            Some("lacks required tag \"release-gate\"")
+        );
+    }
+
+    // whichever GPU it has.
+    let refused = plan_output(config_path(), "release-gate.toml", &[]);
+    assert_eq!(refused.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(body["code"], "matched_nothing");
+    assert_eq!(
+        body["error"],
+        "%release-gate matched no hosts in the inventory"
+    );
 }
 
 #[test]
@@ -932,12 +1053,7 @@ fn the_vector_lane_runs_locked_workspace_tests_from_the_fleet_slot_under_the_nig
 
     // queue2 (Vector's CI node) and queue5 (short of disk) are subtracted by
     // name, and only aarch64 hosts remain.
-    let fleet = CONFIG.replace(
-        "[hosts.\"queue[1-4]\"]\naddr = \"queue[1-4].example\"",
-        "[hosts.\"queue[1-10]\"]\naddr = \"queue[1-10].example\"",
-    );
-    let fleet = fleet.replace("queues = [\"queue[1-4]\"]", "queues = [\"queue[1-10]\"]");
-    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(&fleet).unwrap();
+    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
     let prepared = prepare_matrix(&text, None, &inventory, &config.limits).unwrap();
     let names: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(

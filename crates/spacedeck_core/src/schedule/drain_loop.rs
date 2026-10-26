@@ -8,13 +8,12 @@ use crate::job::{JobId, JobStatus};
 use crate::jobs::{JobClient, JobClientError, SubmitRequest};
 use crate::manifest::{Manifest, PlannedJob};
 
-use super::placement::{admit, choose, read_placement_checked, reservation_reason};
-use super::resume::axes_key;
 use super::{
     BARREN_ROUNDS_BEFORE_GIVING_UP, Candidate, DrainObserver, DrainOptions, DrainReport,
     DrainState, EarlierJob, Exclusion, IDLE_POLL_INTERVAL, JobOutcome, MatrixAdmission,
     PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP, Release, Resumption, SILENT_ROUNDS_BEFORE_GIVING_UP,
 };
+use super::{placement, resume};
 
 pub(super) fn resumption_prior_jobs(
     resumption: &Resumption,
@@ -24,7 +23,9 @@ pub(super) fn resumption_prior_jobs(
     // the first planned job with a key wins, as the scan's `find` did.
     let mut planned_by_axes = BTreeMap::new();
     for job in &resumption.planned {
-        planned_by_axes.entry(axes_key(&job.axes)).or_insert(job);
+        planned_by_axes
+            .entry(resume::axes_key(&job.axes))
+            .or_insert(job);
     }
     let unreleased: std::collections::BTreeSet<&str> = coordinated_run
         .map(|run| {
@@ -39,7 +40,7 @@ pub(super) fn resumption_prior_jobs(
         .existing
         .iter()
         .map(|(host, meta, status)| {
-            let planned = planned_by_axes.get(&axes_key(&meta.axes)).copied();
+            let planned = planned_by_axes.get(&resume::axes_key(&meta.axes)).copied();
             EarlierJob {
                 outcome: JobOutcome {
                     index: planned.map_or(usize::MAX, |job| job.index),
@@ -101,7 +102,7 @@ pub async fn drain(
     options: &DrainOptions,
     observer: &dyn DrainObserver,
 ) -> Result<DrainReport, JobClientError> {
-    drain_with_clock(
+    super::drain_with_clock(
         client,
         hosts,
         manifest,
@@ -479,7 +480,7 @@ async fn place_round(
         sampler.invalidate();
     }
     // Boxed so the read's large future is not held inline in every drain's.
-    let (mut room, refused) = Box::pin(read_placement_checked(
+    let (mut room, refused) = Box::pin(placement::read_placement_checked(
         client,
         hosts,
         sampler.map(std::convert::AsRef::as_ref),
@@ -522,7 +523,7 @@ async fn place_round(
             }
             // Host carries no separate user; probe_user is the resolved login
             // account, including SSH configuration and deployment defaults.
-            let (admitted, rejected) = admit(&room, &policy, |_| None);
+            let (admitted, rejected) = placement::admit(&room, &policy, |_| None);
             room = admitted;
             exclusions.extend(rejected);
         }
@@ -585,7 +586,7 @@ async fn place_round(
         let mut reserved_out = Vec::new();
         let mut eligible = Vec::with_capacity(in_set.len());
         for candidate in in_set {
-            match reservation_reason(candidate.host, &job.on, now) {
+            match placement::reservation_reason(candidate.host, &job.on, now) {
                 Some(reason) => reserved_out.push(Exclusion {
                     host: candidate.host.name.clone(),
                     reason,
@@ -602,7 +603,8 @@ async fn place_round(
                 .join("\n");
             observer.waiting(job.index, &reasons);
         }
-        let Some(host) = choose(job, &eligible, &mut state.cursor, manifest.manifest.prefer) else {
+        let Some(host) = super::choose(job, &eligible, &mut state.cursor, manifest.manifest.prefer)
+        else {
             observer.waiting(
                 job.index,
                 if eligible.is_empty() && !reserved_out.is_empty() {

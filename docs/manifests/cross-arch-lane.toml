@@ -2,7 +2,7 @@
 # spacedeck submit docs/manifests/cross-arch-lane.toml --plan
 [manifest]
 name = "cross-arch-lane"
-on = "%aarch64"
+on = "@queues!queue2!queue5"
 require = ["aarch64"]
 slots_per_job = 1
 

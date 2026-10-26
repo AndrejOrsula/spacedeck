@@ -101,6 +101,77 @@ impl Grant {
     }
 }
 
+/// The `pick` keys of a `run` request on either face, borrowed from
+/// the request so the MCP tool and the REST route read them one way.
+#[derive(Debug, Clone, Copy)]
+pub struct PickKeys<'a> {
+    /// Whether to run on one chosen host.
+    pub pick: Option<bool>,
+    /// The daily window, in its manifest spelling.
+    pub window: Option<&'a spacedeck::manifest::Window>,
+    /// The free-disk floor, as a size such as `200G`.
+    pub min_disk_avail: Option<&'a str>,
+    /// The foreign-session rule.
+    pub unattended: Option<&'a spacedeck::manifest::Unattended>,
+    /// Which of equally free hosts to take.
+    pub prefer: Option<spacedeck::manifest::Prefer>,
+    /// Where the command runs, which the disk floor measures.
+    pub cwd: Option<&'a str>,
+}
+
+impl PickKeys<'_> {
+    /// The effective pick, or `None` without `pick: true`.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_arguments`, before any host is contacted, for a policy key
+    /// without `pick: true` and for a window or size that does not parse.
+    pub fn options(&self) -> Result<Option<spacedeck::schedule::PickOptions>, FaceError> {
+        if !self.pick.unwrap_or(false) {
+            let given: Vec<&str> = [
+                ("window", self.window.is_some()),
+                ("min_disk_avail", self.min_disk_avail.is_some()),
+                ("unattended", self.unattended.is_some()),
+                ("prefer", self.prefer.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(key, given)| given.then_some(key))
+            .collect();
+            if given.is_empty() {
+                return Ok(None);
+            }
+            return Err(FaceError::refused(format!(
+                "{} {} only with `pick: true`, which chooses one host to run on",
+                given.join(", "),
+                if given.len() == 1 { "applies" } else { "apply" },
+            )));
+        }
+        spacedeck::schedule::PickOptions::from_keys(
+            self.window.cloned(),
+            self.min_disk_avail,
+            self.unattended.cloned(),
+            self.prefer,
+            self.cwd.map(str::to_owned),
+        )
+        .map(Some)
+        .map_err(FaceError::refused)
+    }
+}
+
+/// The hosts a `run` executes on, and what it left out of the set.
+#[derive(Debug)]
+pub struct RunTargets {
+    /// The hosts the command is sent to.
+    pub hosts: Vec<Host>,
+    /// The hosts a weekday reservation kept out of an unpicked run.
+    pub reserved: Vec<spacedeck::schedule::Exclusion>,
+    /// The effective pick policy the approval binds; `None` without
+    /// a pick.
+    pub pick: Option<spacedeck::schedule::PickOptions>,
+    /// A pick's choice and exclusions; `None` without a pick.
+    pub placement: Option<spacedeck::schedule::Pick>,
+}
+
 /// What a face says when it will not do something.
 ///
 /// Carries a machine-readable [`ErrorCode`] beside the sentence: an agent
@@ -433,6 +504,17 @@ struct WatcherEntry {
     abort: tokio::task::AbortHandle,
 }
 
+/// Failure to register or remove a legacy watcher without guessing at state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyWatcherError {
+    /// The registry could not be inspected.
+    Unavailable,
+    /// The bounded legacy watcher registry has no free entry.
+    Capacity,
+    /// The monotonic generation counter cannot allocate another generation.
+    GenerationExhausted,
+}
+
 /// Maximum hosts whose derived trend series one server retains.
 ///
 /// The inventory normally bounds this far lower; the cap keeps a server whose
@@ -558,11 +640,7 @@ impl TrendCache {
         let before = RingFingerprint::take(ring.dir());
         let mut trends = std::collections::BTreeMap::new();
         let mut misses = Vec::new();
-        {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache_usable = if let Ok(state) = self.state.lock() {
             let current = before.is_some() && state.fingerprint == before;
             for host in hosts {
                 match state.series.get(&host.name).filter(|_| current) {
@@ -572,7 +650,11 @@ impl TrendCache {
                     None => misses.push(host.name),
                 }
             }
-        }
+            true
+        } else {
+            misses.extend(hosts.into_iter().map(|host| host.name));
+            false
+        };
         if misses.is_empty() {
             return Ok(trends);
         }
@@ -591,13 +673,11 @@ impl TrendCache {
             fresh.push((name.clone(), series.clone()));
             trends.insert(name, series);
         }
-        if let Some(before) = before
+        if cache_usable
+            && let Some(before) = before
             && RingFingerprint::take(ring.dir()).as_ref() == Some(&before)
+            && let Ok(mut state) = self.state.lock()
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.fingerprint.as_ref() != Some(&before) {
                 state.series.clear();
                 state.fingerprint = Some(before);
@@ -685,6 +765,17 @@ pub struct Spacedeck {
     /// there is no listener and no token, so this stays `false` and every tool
     /// is open, which is what a process the operator started themselves has.
     over_http: bool,
+}
+
+/// Poisons the legacy watcher registry from a joined thread for adapter tests.
+#[cfg(test)]
+pub(crate) fn poison_legacy_watcher_registry(deck: &Spacedeck) {
+    let inner = Arc::clone(&deck.inner);
+    let poison = std::thread::spawn(move || {
+        let _guard = inner.watchers.lock().unwrap();
+        panic!("poison legacy watcher registry");
+    });
+    assert!(poison.join().is_err(), "the poisoning panic must be joined");
 }
 
 impl std::fmt::Debug for Spacedeck {
@@ -889,6 +980,8 @@ impl Spacedeck {
     /// The returned generation belongs to this registration. A reaper waits
     /// for the worker, including a panic, and removes only this generation;
     /// an old worker can therefore never remove a reconnect's replacement.
+    /// This compatibility wrapper returns `None` for either unavailable state
+    /// or a full registry; request handlers use the checked method.
     #[must_use]
     pub fn try_add_watcher(
         &self,
@@ -896,17 +989,40 @@ impl Spacedeck {
         uri: String,
         handle: tokio::task::JoinHandle<()>,
     ) -> Option<u64> {
+        self.try_add_watcher_checked(session, uri, handle).ok()
+    }
+
+    /// Keeps a legacy watcher, reporting unavailable state and capacity.
+    ///
+    /// Refused workers are aborted and reaped. A poisoned registry is never
+    /// opened to inspect or repair its contents.
+    pub(crate) fn try_add_watcher_checked(
+        &self,
+        session: usize,
+        uri: String,
+        handle: tokio::task::JoinHandle<()>,
+    ) -> Result<u64, LegacyWatcherError> {
         let abort = handle.abort_handle();
         let key = (session, uri.clone());
         let (generation, replaced) = {
             let mut watchers = match self.inner.watchers.lock() {
                 Ok(watchers) => watchers,
-                Err(poisoned) => poisoned.into_inner(),
+                Err(poisoned) => {
+                    drop(poisoned);
+                    abort.abort();
+                    tokio::spawn(async move {
+                        let _ = handle.await;
+                    });
+                    return Err(LegacyWatcherError::Unavailable);
+                }
             };
             if watchers.len() >= MAX_LEGACY_WATCHERS && !watchers.contains_key(&key) {
                 drop(watchers);
-                handle.abort();
-                return None;
+                abort.abort();
+                tokio::spawn(async move {
+                    let _ = handle.await;
+                });
+                return Err(LegacyWatcherError::Capacity);
             }
             let Ok(previous) = self.inner.next_watcher_generation.fetch_update(
                 Ordering::Relaxed,
@@ -914,8 +1030,11 @@ impl Spacedeck {
                 |generation| generation.checked_add(1),
             ) else {
                 drop(watchers);
-                handle.abort();
-                return None;
+                abort.abort();
+                tokio::spawn(async move {
+                    let _ = handle.await;
+                });
+                return Err(LegacyWatcherError::GenerationExhausted);
             };
             let generation = previous + 1;
             let replaced = watchers.insert(key, WatcherEntry { generation, abort });
@@ -927,21 +1046,20 @@ impl Spacedeck {
 
         // Keep ownership of the join handle outside the registry. This task
         // observes both normal completion and panic (`JoinError`) and is the
-        // only path that performs generation-checked cleanup. If the registry
-        // mutex was poisoned above, the worker is still awaited and reaped.
+        // only path that performs generation-checked cleanup. Refused workers
+        // also get a reaper above after being aborted.
         let deck = self.clone();
         tokio::spawn(async move {
             let _ = handle.await;
             deck.remove_watcher_if(session, &uri, generation);
         });
-        Some(generation)
+        Ok(generation)
     }
 
-    /// Keeps a legacy watcher, dropping it when the bounded registry is full.
+    /// Keeps a legacy watcher, dropping it when registration is refused.
     ///
-    /// New callers should use [`Self::try_add_watcher`] to report a full
-    /// registry. The infallible wrapper remains for the small internal test
-    /// seam and older callers; zero means that the handle was refused.
+    /// The infallible wrapper remains for the small internal test seam and
+    /// older callers; zero means that the handle was refused.
     #[must_use]
     pub fn add_watcher(
         &self,
@@ -952,15 +1070,29 @@ impl Spacedeck {
         self.try_add_watcher(session, uri, handle).unwrap_or(0)
     }
 
-    /// Aborts and removes the current watcher for an owner and URI.
+    /// Aborts and removes the current watcher for an owner and URI when the
+    /// registry is available. Request handlers use the checked method.
     pub fn remove_watcher(&self, session: usize, uri: &str) {
+        let _ = self.try_remove_watcher_checked(session, uri);
+    }
+
+    /// Removes the current watcher, reporting when registry state is unknown.
+    pub(crate) fn try_remove_watcher_checked(
+        &self,
+        session: usize,
+        uri: &str,
+    ) -> Result<(), crate::watch::WatchError> {
         let entry = match self.inner.watchers.lock() {
             Ok(mut watchers) => watchers.remove(&(session, uri.to_owned())),
-            Err(_) => None,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(crate::watch::WatchError::Unavailable);
+            }
         };
         if let Some(entry) = entry {
             entry.abort.abort();
         }
+        Ok(())
     }
 
     /// Removes a watcher only when the registration still has `generation`.
@@ -991,6 +1123,10 @@ impl Spacedeck {
     }
 
     /// Number of legacy watchers currently registered.
+    ///
+    /// Returns zero when the registry is unavailable. This diagnostic count is
+    /// not proof that workers have stopped; admission and cleanup use the
+    /// registry directly and refuse to infer ownership from a failed lock.
     #[must_use]
     pub fn watcher_count(&self) -> usize {
         self.inner
@@ -1635,6 +1771,84 @@ impl Spacedeck {
         Ok((hosts, reserved))
     }
 
+    /// The fan-out options a `run` request asks for over the shared command
+    /// defaults: its `max_concurrent`, which may lower the configured cap and
+    /// never raise it, and its `timeout_secs`. Both faces read them so.
+    #[must_use]
+    pub fn run_options(
+        &self,
+        max_concurrent: Option<usize>,
+        timeout_secs: Option<u64>,
+    ) -> spacedeck::exec::RunOptions {
+        let defaults = &self.config().defaults;
+        spacedeck::exec::RunOptions {
+            max_concurrent: max_concurrent
+                .unwrap_or(defaults.max_concurrent)
+                .min(defaults.max_concurrent)
+                .max(1),
+            timeout: timeout_secs.map_or(defaults.command_timeout, std::time::Duration::from_secs),
+            ..spacedeck::exec::RunOptions::for_commands(defaults)
+        }
+    }
+
+    /// The hosts a `run` executes on and what it left out, as the command
+    /// line decides them: with a pick, the one host the matrix placement
+    /// path chooses with this process's sampler; without, the set
+    /// less its weekday reservations. Every malformed pick key is
+    /// refused first, so a pick contacts no host for a call that could not
+    /// run.
+    ///
+    /// # Errors
+    ///
+    /// What [`PickKeys::options`] and [`Self::run_hosts`] refuse, and for a
+    /// pick that admitted nothing `no_eligible_host` with every exclusion as
+    /// `excluded` in its data, so nothing runs.
+    pub async fn run_targets(
+        &self,
+        expression: &str,
+        keys: PickKeys<'_>,
+    ) -> Result<RunTargets, FaceError> {
+        let Some(options) = keys.options()? else {
+            let (hosts, reserved) = self.run_hosts(expression)?;
+            return Ok(RunTargets {
+                hosts,
+                reserved,
+                pick: None,
+                placement: None,
+            });
+        };
+        let hosts = self.exec_hosts(expression)?;
+        let client = spacedeck::jobs::JobClient::new(self.transport());
+        let sampler = self.sampler();
+        let pick = spacedeck::schedule::pick_host_now(
+            &client,
+            &hosts,
+            expression,
+            &options,
+            Some(&sampler),
+        )
+        .await;
+        let Some(chosen) = pick
+            .chosen
+            .as_deref()
+            .and_then(|name| hosts.iter().find(|host| host.name == name))
+        else {
+            return Err(FaceError::refused_with_data(
+                pick.refusal(expression),
+                Some(serde_json::json!({
+                    "code": ErrorCode::NoEligibleHost,
+                    "excluded": pick.excluded,
+                })),
+            ));
+        };
+        Ok(RunTargets {
+            hosts: vec![chosen.clone()],
+            reserved: Vec::new(),
+            pick: Some(options),
+            placement: Some(pick),
+        })
+    }
+
     /// Resolves a sync profile's endpoint and an optional caller narrowing.
     ///
     /// A narrowing expression must select a nonempty subset of the profile's
@@ -1790,15 +2004,18 @@ impl Spacedeck {
             }
             other => FaceError::coded(ErrorCode::from(&other), other.to_string()),
         })?;
+        // A picked run's plan and confirmation are marked as its execution
+        // is; only a picked run's payload carries `pick`.
+        let picked = request.action == "run" && request.payload.get("pick").is_some();
         match decided {
             plan::Gated::Proceed { entry } => {
                 if let Some(entry) = entry {
-                    self.record(&entry);
+                    self.record(&entry.picked(picked));
                 }
                 Ok(None)
             }
             plan::Gated::Confirm { entry, plan } => {
-                self.record(&entry);
+                self.record(&entry.picked(picked));
                 Ok(Some(crate::answers::PlanRequired {
                     confirmation_required: true,
                     plan_token: plan.token,
@@ -1813,6 +2030,7 @@ impl Spacedeck {
                     ),
                     liveness_errors: Vec::new(),
                     jobs: Vec::new(),
+                    placement: None,
                 }))
             }
         }
@@ -1958,6 +2176,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poisoned_watcher_registry_refuses_and_reaps_worker() {
+        struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let deck = deck("watcher-poison");
+        let watchers = Arc::clone(&deck.inner);
+        let poison = std::thread::spawn(move || {
+            let _guard = watchers.watchers.lock().unwrap();
+            panic!("poison watcher registry");
+        });
+        assert!(poison.join().is_err(), "the poisoning panic must be joined");
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_dropped = Dropped(Arc::clone(&dropped));
+        let handle = tokio::spawn(async move {
+            let _dropped = worker_dropped;
+            std::future::pending::<()>().await;
+        });
+        assert!(
+            deck.try_add_watcher(1, "spacedeck://jobs".to_owned(), handle)
+                .is_none()
+        );
+        for _ in 0..32 {
+            if dropped.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "the refused worker must be aborted and reaped"
+        );
+    }
+
+    #[tokio::test]
     async fn exhausted_watcher_generations_preserve_the_existing_registration() {
         let deck = deck("watcher-generation-exhaustion");
         let original = tokio::spawn(std::future::pending::<()>());
@@ -2097,6 +2354,31 @@ addr = "10.254.0.3"
         assert!(
             deck.trend_ring_reads() > reads,
             "a changed ring must be read again"
+        );
+    }
+
+    #[tokio::test]
+    async fn poisoned_trend_cache_is_bypassed() {
+        let (deck, ring, hosts) = deck_with_ring("cache-poison");
+        for host in &hosts {
+            ring.record_at(&sample(&host.name), 1_000).unwrap();
+        }
+        let cache = Arc::clone(&deck.inner.trend_cache);
+        let poison = std::thread::spawn(move || {
+            let _guard = cache.state.lock().unwrap();
+            panic!("poison trend cache");
+        });
+        assert!(poison.join().is_err(), "the poisoning panic must be joined");
+
+        let first = deck.trends_bounded(&hosts).await.unwrap();
+        assert_eq!(first["queue1"].len(), 1);
+        assert_eq!(deck.trend_ring_reads(), hosts.len() as u64);
+        let second = deck.trends_bounded(&hosts).await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            deck.trend_ring_reads(),
+            (hosts.len() * 2) as u64,
+            "a poisoned cache must be bypassed on every request"
         );
     }
 

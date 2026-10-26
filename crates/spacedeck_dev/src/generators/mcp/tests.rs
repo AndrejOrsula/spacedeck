@@ -1,0 +1,159 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::{McpReference, first_sentence, named_type_of, type_of};
+use crate::generated_doc::GeneratedDoc;
+
+#[test]
+fn a_named_string_enum_answer_field_is_a_string() {
+    let document = serde_json::json!({
+        "$defs": {"ErrorCode": {"type": "string", "enum": ["unreachable"]},
+                  "Status": {"oneOf": [{"const": "ok"}, {"const": "failed"}]}},
+    });
+    let document = document.as_object().expect("schema document is an object");
+    let optional = serde_json::json!({"anyOf": [{"$ref": "#/$defs/ErrorCode"}, {"type": "null"}]});
+    assert_eq!(named_type_of(document, &optional), "string");
+    let bare = serde_json::json!({"$ref": "#/$defs/Status"});
+    assert_eq!(named_type_of(document, &bare), "string");
+}
+
+#[test]
+fn every_tool_and_argument_is_documented() {
+    // The generator fails closed on a tool or argument without prose, so
+    // rendering at all is the assertion. The names are checked too: this
+    // page exists because the MCP spec's hand-written table had drifted from them.
+    let page = McpReference.render().unwrap();
+    for tool in [
+        "fleet_status",
+        "free_slots",
+        "job_cancel",
+        "job_logs",
+        "job_status",
+        "list_sessions",
+        "peek_session",
+        "run",
+        "submit",
+        "sync",
+        "sync_plan",
+    ] {
+        assert!(page.contains(&format!("### `{tool}`")), "{tool} is missing");
+    }
+}
+
+#[test]
+fn the_schema_resource_is_on_the_page() {
+    let page = McpReference.render().unwrap();
+    assert!(
+        page.contains("| `spacedeck://schema` | `application/json` |"),
+        "{page}"
+    );
+    assert!(page.contains("| `spacedeck://jobs` |"), "{page}");
+    assert!(
+        page.contains("| `spacedeck://jobs/{id}/log` | `text/plain` |"),
+        "{page}"
+    );
+}
+
+#[test]
+fn an_argument_the_schema_requires_is_marked_required() {
+    let page = McpReference.render().unwrap();
+    // `submit` requires an idempotency token by design: a retry has
+    // to be able to say it is the same submission.
+    assert!(
+        page.contains("| `idempotency_token` | `string` | yes |"),
+        "{page}"
+    );
+    // And `run` takes its timeout as `timeout_secs`, which is the name 05
+    // did not have.
+    assert!(page.contains("| `timeout_secs` |"), "{page}");
+}
+
+#[test]
+fn a_named_string_enum_argument_is_a_string() {
+    // `run`'s `prefer` is an `Option` of a named enum. Its row said
+    // `object`, so a client following the page would send a nested shape
+    // and be refused; the named structs beside it stay `object`.
+    let page = McpReference.render().unwrap();
+    let run = page
+        .split("### `run`")
+        .nth(1)
+        .and_then(|rest| rest.split("\n### ").next())
+        .expect("run is on the page");
+    let prefer = run
+        .lines()
+        .find(|line| line.starts_with("| `prefer` |"))
+        .expect("prefer is a run argument");
+    assert!(
+        prefer.starts_with("| `prefer` | `string` | no |"),
+        "{prefer}"
+    );
+    // Every value `Prefer` accepts, each named on the row.
+    for value in ["most-disk", "least-loaded", "coolest", "fewest-jobs"] {
+        serde_json::from_value::<spacedeck::manifest::Prefer>(serde_json::json!(value)).unwrap();
+        assert!(prefer.contains(&format!("`{value}`")), "{value}: {prefer}");
+    }
+    assert!(run.contains("| `window` | `object` | no |"), "{run}");
+    assert!(run.contains("| `unattended` | `object` | no |"), "{run}");
+}
+
+#[test]
+fn a_mutating_tool_is_not_advertised_as_read_only() {
+    let page = McpReference.render().unwrap();
+    for line in page.lines() {
+        if line.starts_with("| [`run`]") || line.starts_with("| [`submit`]") {
+            assert!(line.contains("mutating"), "{line}");
+        }
+        if line.starts_with("| [`watch_heartbeat`]") || line.starts_with("| [`watch_stop`]") {
+            assert!(line.contains("mutating"), "{line}");
+            assert!(!line.contains("plan then confirm"), "{line}");
+        }
+        if line.starts_with("| [`fleet_status`]") {
+            assert!(line.contains("read-only"), "{line}");
+        }
+    }
+}
+
+#[test]
+fn an_explicit_resume_run_id_is_documented_as_always_selecting_that_run() {
+    // `run_id`, when given, selects exactly that run whatever else the
+    // manifest name matches; it is *required* only when the name is
+    // ambiguous. "Selects ... when the manifest name has multiple runs"
+    // read as if it were ignored otherwise.
+    let page = McpReference.render().unwrap();
+    let resume = page
+        .split("### `resume`")
+        .nth(1)
+        .and_then(|rest| rest.split("\n### ").next())
+        .expect("resume is on the page");
+    assert!(
+        !resume.contains("when the manifest name has multiple runs"),
+        "{resume}"
+    );
+    assert!(resume.contains("selects exactly that run"), "{resume}");
+}
+
+#[test]
+fn an_index_row_is_one_line() {
+    // A doc comment is wrapped for source width, and a table row that kept
+    // those breaks would end the table at the first one.
+    let page = McpReference.render().unwrap();
+    let rows = page.lines().filter(|line| line.starts_with("| [`")).count();
+    // The original 23 tools, four watch controls, four workflow tools,
+    // and the read-only `ping`. Each catalog addition must remain
+    // a complete row rather than being hidden by a multiline description.
+    assert_eq!(rows, 32, "one row per tool, each on its own line:\n{page}");
+    assert_eq!(
+        first_sentence("Placement candidates.\nNamed for capacity. Because."),
+        "Placement candidates."
+    );
+}
+
+#[test]
+fn an_optional_argument_is_typed_by_what_it_holds() {
+    // `schemars` renders `Option<u32>` as a union with null. Printing
+    // `integer or null` in the type column would answer the Required
+    // column's question a second time, in different words.
+    let optional = serde_json::json!({"type": ["integer", "null"]});
+    assert_eq!(type_of(&optional), "integer");
+    let list = serde_json::json!({"type": "array", "items": {"type": "string"}});
+    assert_eq!(type_of(&list), "array of string");
+}

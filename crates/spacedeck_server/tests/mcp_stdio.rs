@@ -1881,3 +1881,362 @@ fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
+
+/// Seconds into the current UTC day, and today's weekday with Monday zero.
+fn utc_now() -> (u64, usize) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // 1970-01-01 was a Thursday.
+    (
+        secs % 86_400,
+        usize::try_from((secs / 86_400 + 3) % 7).unwrap(),
+    )
+}
+
+/// A UTC `{tz, open, close}` window that opens `from` hours from now and
+/// closes `to` hours from now: `(-1, 1)` is open, `(2, 3)` is closed.
+fn utc_window(from: i64, to: i64) -> serde_json::Value {
+    let minute = i64::try_from(utc_now().0 / 60).unwrap();
+    let at = |hours: i64| {
+        let minute = (minute + hours * 60).rem_euclid(24 * 60);
+        format!("{:02}:{:02}", minute / 60, minute % 60)
+    };
+    serde_json::json!({"tz": "UTC", "open": at(from), "close": at(to)})
+}
+
+/// A scratch directory of the test's own.
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Three hosts that run here, each with a scratch state root, so a pick's
+/// placement read never looks at the operator's: `p1` and `p2` are equally
+/// free, so the name decides, and `p3` is reserved today. With
+/// `reserve_p1`, `p1` is reserved as well and the same pick chooses `p2`.
+/// The plan store and the audit log are the directory's, so two decks over
+/// one directory share them.
+fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
+    use std::fmt::Write as _;
+
+    // A reservation names the days the host is open to a broad set, so two
+    // days that are not today keep it out now, as the command line's test does.
+    let days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let today = utc_now().1;
+    let reserve = format!(
+        "reserve = {{ tz = \"UTC\", days = [{:?}, {:?}] }}\n",
+        days[(today + 2) % 7],
+        days[(today + 3) % 7]
+    );
+    let mut text = String::new();
+    for name in ["p1", "p2", "p3"] {
+        let root = dir.join(format!("{name}-state"));
+        std::fs::create_dir_all(&root).unwrap();
+        write!(
+            text,
+            "[hosts.{name}]\naddr = \"{name}.example\"\nslots = 1\nstate_root = {:?}\n",
+            root.display().to_string()
+        )
+        .unwrap();
+        if name == "p3" || (reserve_p1 && name == "p1") {
+            text.push_str(&reserve);
+        }
+        text.push('\n');
+    }
+    let (config, inventory) = Inventory::from_toml(&text).unwrap();
+    Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(LocalTransport::new()),
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+        None,
+    )
+    .with_schema(serde_json::json!({"schema": "spacedeck/v1"}))
+}
+
+/// The JSON-RPC refusal a call ends in.
+async fn refusal(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> rmcp::model::ErrorData {
+    let params = CallToolRequestParams::new(tool.to_owned())
+        .with_arguments(arguments.as_object().unwrap().clone());
+    match client.call_tool(params).await {
+        Err(rmcp::ServiceError::McpError(error)) => error,
+        other => panic!("expected a refusal: {other:?}"),
+    }
+}
+
+/// `run` with `pick`: one host is chosen and named with every
+/// exclusion in `placement`, the plan carries the same choice, and its token
+/// confirms only the same policy and the same chosen host.
+#[tokio::test]
+async fn a_picked_run_names_its_choice_and_binds_policy_and_host_to_its_plan() {
+    let dir = scratch("pick-run");
+    let audit = dir.join("audit.jsonl");
+    let client = connect(pick_deck(&dir, false), ProtocolVersion::LATEST, &[]).await;
+    let listed = client.list_tools(None).await.unwrap();
+    let tool = listed.tools.iter().find(|t| t.name == "run").unwrap();
+    let schema = serde_json::Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
+
+    let body = call_json(
+        &client,
+        "run",
+        serde_json::json!({"hosts": "@all", "command": ["printf", "picked"], "pick": true}),
+    )
+    .await;
+    assert!(
+        schema_validation::mismatch(&schema, &schema, &body, "$").is_none(),
+        "a picked run answered something its own schema refuses: {body}"
+    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["folded"][0]["hosts"], "p1", "{body}");
+    assert_eq!(body["folded"][0]["stdout"], "picked", "{body}");
+    assert_eq!(body["placement"]["chosen"], "p1", "{body}");
+    let excluded = body["placement"]["excluded"].as_array().unwrap();
+    assert_eq!(excluded.len(), 1, "{body}");
+    assert_eq!(excluded[0]["host"], "p3", "{body}");
+    assert!(
+        excluded[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("name the host to use it"),
+        "{body}"
+    );
+    assert!(body.get("reserved").is_none(), "{body}");
+    let ran = records(&audit);
+    let ran = ran.last().unwrap();
+    assert_eq!(ran["action"], "run", "{ran}");
+    assert_eq!(ran["picked"], true, "{ran}");
+    assert_eq!(ran["hosts"], serde_json::json!(["p1"]), "{ran}");
+
+    let plan_args = serde_json::json!({
+        "hosts": "@all", "command": ["true"], "pick": true, "plan": true,
+    });
+    let confirm = |token: &str| {
+        serde_json::json!({
+            "hosts": "@all", "command": ["true"], "pick": true, "plan_token": token,
+        })
+    };
+
+    // A changed policy does not match the token.
+    let plan = call_json(&client, "run", plan_args.clone()).await;
+    assert_eq!(plan["confirmation_required"], true, "{plan}");
+    assert_eq!(plan["hosts"], serde_json::json!(["p1"]), "{plan}");
+    assert_eq!(plan["placement"]["chosen"], "p1", "{plan}");
+    assert_eq!(plan["placement"]["excluded"][0]["host"], "p3", "{plan}");
+    let planned = records(&audit);
+    assert_eq!(planned.last().unwrap()["picked"], true, "{planned:?}");
+    let mut changed = confirm(plan["plan_token"].as_str().unwrap());
+    changed["window"] = utc_window(-1, 1);
+    let error = refusal(&client, "run", changed).await;
+    assert_eq!(
+        error.data.unwrap()["code"],
+        "plan_refused",
+        "{}",
+        error.message
+    );
+
+    // A fresh pick that chose another host does not match it either: the
+    // same call, after the operator reserved `p1` for today.
+    let plan = call_json(&client, "run", plan_args.clone()).await;
+    let token = plan["plan_token"].as_str().unwrap().to_owned();
+    let reserved = connect(pick_deck(&dir, true), ProtocolVersion::LATEST, &[]).await;
+    let elsewhere = call_json(&reserved, "run", plan_args.clone()).await;
+    assert_eq!(elsewhere["placement"]["chosen"], "p2", "{elsewhere}");
+    let error = refusal(&reserved, "run", confirm(&token)).await;
+    assert_eq!(
+        error.data.unwrap()["code"],
+        "plan_refused",
+        "{}",
+        error.message
+    );
+    reserved.cancel().await.unwrap();
+
+    // The same policy and the same choice confirm.
+    let plan = call_json(&client, "run", plan_args).await;
+    let done = call_json(
+        &client,
+        "run",
+        confirm(plan["plan_token"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["placement"]["chosen"], "p1", "{done}");
+    // Every record of these picked calls says so: plans, confirmations and
+    // executions alike.
+    let trail = records(&audit);
+    assert!(
+        trail
+            .iter()
+            .filter(|record| record["action"] == "run")
+            .count()
+            >= 5,
+        "{trail:?}"
+    );
+    assert!(
+        trail
+            .iter()
+            .filter(|record| record["action"] == "run")
+            .all(|record| record["picked"] == true),
+        "{trail:?}"
+    );
+    client.cancel().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A transport that answers every call with nothing and counts the calls.
+#[derive(Clone, Default)]
+struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+impl spacedeck::transport::Transport for Counting {
+    fn exec<'a>(
+        &'a self,
+        _host: &'a spacedeck::Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> spacedeck::transport::BoxFuture<
+        'a,
+        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
+    > {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Ok(spacedeck::transport::ExecOutcome {
+                exit: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            })
+        })
+    }
+}
+
+/// A pick's malformed keys, and a policy key without `pick`, are refused as
+/// `invalid_arguments`; a closed window excludes every host; neither
+/// contacts a host, plans or runs anything.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_pick_refuses_bad_keys_and_a_closed_window_without_contacting_a_host() {
+    let dir = scratch("pick-refusals");
+    let audit = dir.join("audit.jsonl");
+    let counting = Counting::default();
+    let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(counting.clone()),
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(audit.clone())),
+        None,
+        None,
+    )
+    .with_schema(serde_json::json!({"schema": "spacedeck/v1"}));
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let run = |keys: serde_json::Value| {
+        let mut arguments = serde_json::json!({"hosts": "@work", "command": ["true"]});
+        for (key, value) in keys.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments
+    };
+
+    for (keys, sentence) in [
+        (
+            serde_json::json!({"window": utc_window(-1, 1)}),
+            "window applies only with `pick: true`",
+        ),
+        (
+            serde_json::json!({"pick": false, "min_disk_avail": "1G", "prefer": "coolest"}),
+            "min_disk_avail, prefer apply only with `pick: true`",
+        ),
+        (
+            serde_json::json!({"pick": true, "min_disk_avail": "200 GB"}),
+            "min_disk_avail \"200 GB\" is not a size such as 200G or 512M",
+        ),
+        (
+            serde_json::json!({"pick": true, "window": {
+                "tz": "Mars/Olympus_Mons", "open": "22:00", "close": "06:00",
+            }}),
+            "window:",
+        ),
+        (
+            serde_json::json!({"pick": true, "window": {
+                "tz": "UTC", "open": "22:00", "close": "22:00",
+            }}),
+            "distinct",
+        ),
+    ] {
+        let error = refusal(&client, "run", run(keys.clone())).await;
+        assert_eq!(
+            error.data.as_ref().unwrap()["code"],
+            "invalid_arguments",
+            "{keys}: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains(sentence),
+            "{keys}: {}",
+            error.message
+        );
+    }
+    // The schema lists the four preferences, and an unlisted one is refused
+    // where every malformed argument is.
+    let text = call(
+        &client,
+        "run",
+        run(serde_json::json!({"pick": true, "prefer": "fastest"})),
+    )
+    .await;
+    assert!(
+        text.contains(
+            "invalid_arguments: failed to deserialize parameters: unknown variant `fastest`"
+        ),
+        "{text}"
+    );
+
+    let error = refusal(
+        &client,
+        "run",
+        run(serde_json::json!({"pick": true, "window": utc_window(2, 3)})),
+    )
+    .await;
+    assert!(error.message.contains("nothing ran"), "{}", error.message);
+    let data = error.data.unwrap();
+    assert_eq!(data["code"], "no_eligible_host", "{data}");
+    let excluded = data["excluded"].as_array().unwrap();
+    let hosts: Vec<&str> = excluded
+        .iter()
+        .map(|row| row["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(hosts, ["h1", "h2", "h3", "h4", "h5", "h6"], "{data}");
+    assert!(
+        excluded.iter().all(|row| row["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("outside the placement window")),
+        "{data}"
+    );
+
+    assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        records(&audit)
+            .iter()
+            .all(|record| record["action"] != "run"),
+        "{:?}",
+        records(&audit)
+    );
+    assert!(
+        std::fs::read_dir(dir.join("plans")).map_or(true, |mut entries| entries.next().is_none()),
+        "a refused pick left a plan"
+    );
+    client.cancel().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

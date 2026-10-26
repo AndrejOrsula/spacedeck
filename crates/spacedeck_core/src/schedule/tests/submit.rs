@@ -1,32 +1,34 @@
 //! Preparation, submission, retry and prune tests.
 
-use super::*;
-use crate::jobs::SubmitRequest;
-use crate::schedule::record::{
-    capture_submission_host_identities, submission_candidate_hosts,
-    submission_candidate_identities_match, submission_local_identity,
+use std::collections::BTreeMap;
+
+use super::{await_quiescent_job, host};
+use crate::inventory::Host;
+use crate::job::{JobId, JobStatus};
+use crate::jobs::{JobClient, JobClientError, SubmitRequest};
+use crate::manifest::{Manifest, PlannedJob};
+use crate::schedule::error::{PrepareError, SubmitError};
+use crate::schedule::model::{
+    JobOutcome, Prepared, PreparedSubmission, SubmitOptions, SubmittedSubmission,
 };
-use crate::schedule::retry::{
-    coordinated_members_match, manifest_store_error, narrow_matrix_retry, retry_submission_hosts,
-};
-use crate::schedule::run_admission::run_reservation_matches_candidate;
+use crate::schedule::observer::{DrainObserver, SilentObserver};
 
 #[test]
 fn coordinated_retry_accepts_only_a_resolved_member_host() {
     let proposed = crate::token::SubmissionMember::new("matrix:0", 0);
     let pinned = crate::token::SubmissionMember::on_host("matrix:0", 0, "alpha");
-    assert!(coordinated_members_match(
+    assert!(crate::schedule::retry::coordinated_members_match(
         std::slice::from_ref(&pinned),
         std::slice::from_ref(&proposed)
     ));
 
     let another_host = crate::token::SubmissionMember::on_host("matrix:0", 0, "beta");
-    assert!(!coordinated_members_match(
+    assert!(!crate::schedule::retry::coordinated_members_match(
         std::slice::from_ref(&another_host),
         std::slice::from_ref(&pinned)
     ));
     let changed_ordinal = crate::token::SubmissionMember::new("matrix:0", 1);
-    assert!(!coordinated_members_match(
+    assert!(!crate::schedule::retry::coordinated_members_match(
         std::slice::from_ref(&pinned),
         std::slice::from_ref(&changed_ordinal)
     ));
@@ -44,17 +46,19 @@ fn run_admission_never_replays_a_stale_host_after_another_writer_wins() {
         permit: permit.clone(),
     };
 
-    assert!(run_reservation_matches_candidate(&winning, "alpha"));
-    assert!(!run_reservation_matches_candidate(&winning, "beta"));
-    assert!(!run_reservation_matches_candidate(
-        &crate::run::RunReserveResult::ExistingIdentical {
-            permit: crate::run::RunPermit {
-                state: crate::run::RunPermitState::Released,
-                ..permit
+    assert!(crate::schedule::run_admission::run_reservation_matches_candidate(&winning, "alpha"));
+    assert!(!crate::schedule::run_admission::run_reservation_matches_candidate(&winning, "beta"));
+    assert!(
+        !crate::schedule::run_admission::run_reservation_matches_candidate(
+            &crate::run::RunReserveResult::ExistingIdentical {
+                permit: crate::run::RunPermit {
+                    state: crate::run::RunPermitState::Released,
+                    ..permit
+                },
             },
-        },
-        "alpha"
-    ));
+            "alpha"
+        )
+    );
 }
 
 fn submission_options() -> crate::token::SubmissionOptions {
@@ -72,7 +76,7 @@ fn submission_options() -> crate::token::SubmissionOptions {
 #[test]
 fn manifest_store_outcomes_are_typed_before_placement() {
     let target = host("authority", &[], 1);
-    let definite = manifest_store_error(
+    let definite = crate::schedule::retry::manifest_store_error(
         &target,
         "sweep",
         JobClientError::RemoteFailed {
@@ -85,7 +89,7 @@ fn manifest_store_outcomes_are_typed_before_placement() {
     assert!(matches!(definite, SubmitError::ManifestStore { .. }));
     assert!(definite.to_string().contains("no jobs were launched"));
 
-    let timed_out = manifest_store_error(
+    let timed_out = crate::schedule::retry::manifest_store_error(
         &target,
         "sweep",
         JobClientError::Transport(crate::transport::TransportError::TimedOut {
@@ -99,7 +103,7 @@ fn manifest_store_outcomes_are_typed_before_placement() {
     ));
     assert!(timed_out.to_string().contains("remains in place"));
 
-    let lost_status = manifest_store_error(
+    let lost_status = crate::schedule::retry::manifest_store_error(
         &target,
         "sweep",
         JobClientError::RemoteFailed {
@@ -114,7 +118,7 @@ fn manifest_store_outcomes_are_typed_before_placement() {
         SubmitError::ManifestStoreIndeterminate { .. }
     ));
 
-    let missing_ack = manifest_store_error(
+    let missing_ack = crate::schedule::retry::manifest_store_error(
         &target,
         "sweep",
         JobClientError::RemoteFailed {
@@ -153,7 +157,7 @@ fn two_hosts() -> Vec<Host> {
 /// so the plan names one host and the job runs on another.
 #[test]
 fn an_override_reaches_the_manifest_before_expansion() {
-    let prepared = prepare_submit(
+    let prepared = crate::schedule::prepare::prepare_submit(
         MANIFEST,
         Some("relay01"),
         None,
@@ -180,7 +184,7 @@ fn an_override_reaches_the_manifest_before_expansion() {
 
     // Nothing overridden, nothing rewritten: the bytes that were read are
     // the bytes that are stored, comments included.
-    let untouched = prepare_submit(
+    let untouched = crate::schedule::prepare::prepare_submit(
         MANIFEST,
         None,
         None,
@@ -200,16 +204,24 @@ fn a_manifest_cannot_raise_the_configured_parallelism_cap() {
         ..crate::inventory::Limits::default()
     };
     let text = MANIFEST.replace("[job]", "max_parallel = 64\n\n[job]");
-    let prepared = prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts())).unwrap();
+    let prepared =
+        crate::schedule::prepare::prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts()))
+            .unwrap();
     assert_eq!(prepared.max_parallel, 2);
 
     // And the caller's own request is capped the same way.
-    let prepared = prepare_submit(MANIFEST, None, Some(99), &limits, &|_| Ok(two_hosts())).unwrap();
+    let prepared =
+        crate::schedule::prepare::prepare_submit(MANIFEST, None, Some(99), &limits, &|_| {
+            Ok(two_hosts())
+        })
+        .unwrap();
     assert_eq!(prepared.max_parallel, 2);
 
     // Lowering works, which is the half that has to keep working.
     let text = MANIFEST.replace("[job]", "max_parallel = 1\n\n[job]");
-    let prepared = prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts())).unwrap();
+    let prepared =
+        crate::schedule::prepare::prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts()))
+            .unwrap();
     assert_eq!(prepared.max_parallel, 1);
 }
 
@@ -220,8 +232,15 @@ fn a_narrowed_submit_stores_the_manifest_that_ran_and_not_the_one_it_came_from()
         "seed".to_owned(),
         vec![crate::manifest::AxisValue::Str("2".to_owned())],
     )];
-    let prepared =
-        prepare_submit_with(MANIFEST, None, &axes, None, &limits, &|_| Ok(two_hosts())).unwrap();
+    let prepared = crate::schedule::prepare::prepare_submit_with(
+        MANIFEST,
+        None,
+        &axes,
+        None,
+        &limits,
+        &|_| Ok(two_hosts()),
+    )
+    .unwrap();
     assert_eq!(prepared.planned.len(), 1);
 
     // The stored copy is what `resume` reads from a target. If it
@@ -232,8 +251,15 @@ fn a_narrowed_submit_stores_the_manifest_that_ran_and_not_the_one_it_came_from()
 
     // An axis this manifest does not have is refused rather than added.
     let bogus = vec![("seeds".to_owned(), vec![crate::manifest::AxisValue::Int(2)])];
-    let error = prepare_submit_with(MANIFEST, None, &bogus, None, &limits, &|_| Ok(two_hosts()))
-        .unwrap_err();
+    let error = crate::schedule::prepare::prepare_submit_with(
+        MANIFEST,
+        None,
+        &bogus,
+        None,
+        &limits,
+        &|_| Ok(two_hosts()),
+    )
+    .unwrap_err();
     assert!(format!("{error}").contains("no axis \"seeds\""), "{error}");
 }
 
@@ -252,7 +278,8 @@ fn retry_candidates_preserve_the_original_order_and_current_intersection() {
     .unwrap();
     let original = vec![host("b", &[], 1), host("a", &[], 1)];
     let current = vec![host("a", &[], 1), host("b", &[], 1)];
-    let retry = retry_submission_hosts(&record, original, &current, true).unwrap();
+    let retry =
+        crate::schedule::retry::retry_submission_hosts(&record, original, &current, true).unwrap();
     assert_eq!(
         retry
             .iter()
@@ -263,7 +290,7 @@ fn retry_candidates_preserve_the_original_order_and_current_intersection() {
     );
 
     let disjoint = vec![host("c", &[], 1)];
-    let error = retry_submission_hosts(
+    let error = crate::schedule::retry::retry_submission_hosts(
         &record,
         vec![host("b", &[], 1), host("a", &[], 1)],
         &disjoint,
@@ -295,29 +322,39 @@ fn submission_snapshot_backend_changes_refuse_before_retry_side_effects() {
         })
         .unwrap();
 
-    assert!(submission_candidate_identities_match(
-        std::slice::from_ref(&ssh),
-        std::slice::from_ref(&ssh)
-    ));
-    assert!(!submission_candidate_identities_match(
-        std::slice::from_ref(&ssh),
-        std::slice::from_ref(&local)
-    ));
-    assert!(!submission_candidate_identities_match(
-        std::slice::from_ref(&local),
-        std::slice::from_ref(&ssh)
-    ));
-    assert!(!submission_candidate_identities_match(
-        &[],
-        std::slice::from_ref(&local)
-    ));
+    assert!(
+        crate::schedule::record::submission_candidate_identities_match(
+            std::slice::from_ref(&ssh),
+            std::slice::from_ref(&ssh)
+        )
+    );
+    assert!(
+        !crate::schedule::record::submission_candidate_identities_match(
+            std::slice::from_ref(&ssh),
+            std::slice::from_ref(&local)
+        )
+    );
+    assert!(
+        !crate::schedule::record::submission_candidate_identities_match(
+            std::slice::from_ref(&local),
+            std::slice::from_ref(&ssh)
+        )
+    );
+    assert!(
+        !crate::schedule::record::submission_candidate_identities_match(
+            &[],
+            std::slice::from_ref(&local)
+        )
+    );
 
     let mut changed_endpoint = ssh.clone();
     changed_endpoint.addr = "replacement.example.test".to_owned();
-    assert!(!submission_candidate_identities_match(
-        std::slice::from_ref(&ssh),
-        std::slice::from_ref(&changed_endpoint)
-    ));
+    assert!(
+        !crate::schedule::record::submission_candidate_identities_match(
+            std::slice::from_ref(&ssh),
+            std::slice::from_ref(&changed_endpoint)
+        )
+    );
 }
 
 #[cfg(feature = "system")]
@@ -327,7 +364,7 @@ fn local_snapshot_rejects_a_fixture_transport_without_approval_identity() {
     host.local = true;
     let transport = crate::transport::LocalTransport::new();
     let client = JobClient::new(&transport);
-    let error = submission_local_identity(&client, &host).unwrap_err();
+    let error = crate::schedule::record::submission_local_identity(&client, &host).unwrap_err();
     assert!(
         error
             .to_string()
@@ -384,7 +421,8 @@ command = ["true"]
         limits: crate::inventory::Limits::default(),
     };
     let (remaining, unplaced) =
-        narrow_matrix_retry(&record, &prepared, prepared.planned.clone()).unwrap();
+        crate::schedule::retry::narrow_matrix_retry(&record, &prepared, prepared.planned.clone())
+            .unwrap();
     assert!(remaining.is_empty());
     assert_eq!(unplaced.len(), 1);
     assert_eq!(unplaced[0].0, 0);
@@ -397,7 +435,8 @@ command = ["true"]
     let mut launched = record;
     launched.mark_member_launched("matrix:0").unwrap();
     let (remaining, unplaced) =
-        narrow_matrix_retry(&launched, &prepared, prepared.planned.clone()).unwrap();
+        crate::schedule::retry::narrow_matrix_retry(&launched, &prepared, prepared.planned.clone())
+            .unwrap();
     assert!(remaining.is_empty());
     assert!(unplaced.is_empty());
 }
@@ -416,9 +455,10 @@ async fn an_inventory_alias_remap_is_refused_during_retry_probe() {
     original.state_root = Some(root.to_string_lossy().into_owned());
     let transport = crate::transport::LocalTransport::new();
     let client = crate::jobs::JobClient::new(&transport);
-    let identities = capture_submission_host_identities(&client, &[original.clone()])
-        .await
-        .unwrap();
+    let identities =
+        crate::schedule::record::capture_submission_host_identities(&client, &[original.clone()])
+            .await
+            .unwrap();
     let record = crate::token::SubmissionRecord::new_with_candidates_and_identities(
         "a".repeat(64),
         "sweep",
@@ -433,9 +473,10 @@ async fn an_inventory_alias_remap_is_refused_during_retry_probe() {
     .unwrap();
     let mut replacement = original;
     replacement.addr = "replacement.example.test".to_owned();
-    let error = submission_candidate_hosts(&client, &record, &[replacement])
-        .await
-        .unwrap_err();
+    let error =
+        crate::schedule::record::submission_candidate_hosts(&client, &record, &[replacement])
+            .await
+            .unwrap_err();
     assert!(
         error.to_string().contains("different target identity"),
         "{error}"
@@ -591,7 +632,7 @@ command = ["true"]
 [matrix]
 seed = ["zero", "one", "two"]
 "#;
-    let prepared = prepare_submit(
+    let prepared = crate::schedule::prepare::prepare_submit(
         manifest_text,
         None,
         Some(3),
@@ -605,7 +646,7 @@ seed = ["zero", "one", "two"]
         concurrency: 3,
         ..SubmitOptions::default()
     };
-    let submitted = submit_prepared_with_run_authority(
+    let submitted = crate::schedule::submit::submit_prepared_with_run_authority(
         &client,
         &PreparedSubmission::Matrix(prepared),
         &options,
@@ -616,7 +657,7 @@ seed = ["zero", "one", "two"]
     .await
     .unwrap();
     let run_id = submitted.run_id;
-    let before = select_coordinated_run(
+    let before = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -885,7 +926,7 @@ async fn assert_post_ack_progress_failure(
             target.name
         ),
     };
-    let prepared = prepare_submission(
+    let prepared = crate::schedule::prepare::prepare_submission(
         &command,
         None,
         Some(1),
@@ -899,9 +940,9 @@ async fn assert_post_ack_progress_failure(
         concurrency: 1,
         ..SubmitOptions::default()
     };
-    let expected_run_id = submission_run_id(&prepared, &options).unwrap();
+    let expected_run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
     let observer = Events(AtomicUsize::new(0));
-    let error = submit_prepared_with_run_authority(
+    let error = crate::schedule::submit::submit_prepared_with_run_authority(
         &client, &prepared, &options, &authority, &inventory, &observer,
     )
     .await
@@ -921,7 +962,7 @@ async fn assert_post_ack_progress_failure(
         expected_observer_placements,
         "observer count records only callbacks already emitted before failure"
     );
-    let selected = select_coordinated_run(
+    let selected = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1144,7 +1185,7 @@ async fn assert_unrecorded_gang_rank_retry(state: UnrecordedRankState, workers: 
         "[manifest]\nname = {manifest_id:?}\nkind = \"gang\"\non = {:?}\nworkers = {workers}\nmin_workers = {workers}\non_worker_exit = \"ignore\"\n\n[job]\ncommand = {command}\nslots_per_job = 1\n",
         target.name
     );
-    let prepared = prepare_submission(
+    let prepared = crate::schedule::prepare::prepare_submission(
         &text,
         None,
         Some(workers),
@@ -1158,8 +1199,8 @@ async fn assert_unrecorded_gang_rank_retry(state: UnrecordedRankState, workers: 
         concurrency: 1,
         ..SubmitOptions::default()
     };
-    let expected_run_id = submission_run_id(&prepared, &options).unwrap();
-    let first = submit_prepared_with_run_authority(
+    let expected_run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
+    let first = crate::schedule::submit::submit_prepared_with_run_authority(
         &client, &prepared, &options, &authority, &inventory, &Quiet,
     )
     .await
@@ -1174,7 +1215,7 @@ async fn assert_unrecorded_gang_rank_retry(state: UnrecordedRankState, workers: 
         ),
         "rank zero's lost acknowledgement must keep its target evidence: {first}"
     );
-    let before = select_coordinated_run(
+    let before = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1198,7 +1239,7 @@ async fn assert_unrecorded_gang_rank_retry(state: UnrecordedRankState, workers: 
         UnrecordedRankState::Live => await_live_job(&client, &target, &rank_zero_job).await,
     }
 
-    let retry = submit_prepared_with_run_authority(
+    let retry = crate::schedule::submit::submit_prepared_with_run_authority(
         &client, &prepared, &options, &authority, &inventory, &Quiet,
     )
     .await;
@@ -1212,7 +1253,7 @@ async fn assert_unrecorded_gang_rank_retry(state: UnrecordedRankState, workers: 
         .collect::<Vec<_>>();
     on_target.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     on_target.dedup();
-    let after = select_coordinated_run(
+    let after = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1383,7 +1424,7 @@ async fn strict_submit_prunes_only_after_recording_run_tombstone() {
     backdate_ended(&state_root, &legacy_id);
     let legacy_dir = state_root.join("jobs").join(legacy_id.as_str());
 
-    let prepared = prepare_submit(
+    let prepared = crate::schedule::prepare::prepare_submit(
         r#"
 [manifest]
 name = "strict-retention"
@@ -1413,7 +1454,7 @@ seed = ["only"]
         finished: AtomicUsize::new(0),
     };
     let hook_calls = AtomicUsize::new(0);
-    let initial = submit_prepared_with_run_authority_and_hook(
+    let initial = crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
         &client,
         &PreparedSubmission::Matrix(prepared.clone()),
         &options,
@@ -1436,7 +1477,7 @@ seed = ["only"]
         !legacy_dir.exists(),
         "strict submit did not prune old legacy work"
     );
-    let selected = select_coordinated_run(
+    let selected = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1449,7 +1490,7 @@ seed = ["only"]
         crate::token::stable_job_id(run_id.as_str(), "matrix:0", selected.record.created_at_ms);
     let coordinated_observation = await_quiescent_job(&client, &target, &job_id).await;
     assert_eq!(coordinated_observation.run_id.as_ref(), Some(&run_id));
-    let held = select_coordinated_run(
+    let held = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1473,7 +1514,7 @@ seed = ["only"]
         "the held permit must still have attributable target evidence before retry"
     );
 
-    let retry = submit_prepared_with_run_authority_and_hook(
+    let retry = crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
         &client,
         &PreparedSubmission::Matrix(prepared.clone()),
         &options,
@@ -1491,7 +1532,7 @@ seed = ["only"]
     let SubmittedSubmission::AlreadyDone { .. } = retry.outcome else {
         panic!("same-token retry did not return the durable completed state");
     };
-    let tombstone = select_coordinated_run(
+    let tombstone = crate::schedule::resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1524,7 +1565,7 @@ seed = ["only"]
 /// of them and would send the reader to the wrong place for the third.
 #[test]
 fn a_preparation_failure_says_which_stage_failed() {
-    let error = prepare_submit(
+    let error = crate::schedule::prepare::prepare_submit(
         "not a manifest",
         None,
         None,
@@ -1534,7 +1575,7 @@ fn a_preparation_failure_says_which_stage_failed() {
     .unwrap_err();
     assert!(matches!(error, PrepareError::Parse(_)), "{error}");
 
-    let error = prepare_submit(
+    let error = crate::schedule::prepare::prepare_submit(
         MANIFEST,
         None,
         None,
@@ -1548,6 +1589,9 @@ fn a_preparation_failure_says_which_stage_failed() {
         max_jobs_per_manifest: 2,
         ..crate::inventory::Limits::default()
     };
-    let error = prepare_submit(MANIFEST, None, None, &limits, &|_| Ok(two_hosts())).unwrap_err();
+    let error = crate::schedule::prepare::prepare_submit(MANIFEST, None, None, &limits, &|_| {
+        Ok(two_hosts())
+    })
+    .unwrap_err();
     assert!(matches!(error, PrepareError::Expand(_)), "{error}");
 }

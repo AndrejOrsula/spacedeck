@@ -8,17 +8,14 @@ use crate::job::JobStatus;
 use crate::jobs::{JobClient, JobClientError};
 use crate::manifest::{Manifest, PlannedJob};
 
-use super::drain_loop::{drain_with_clock_and_submission_id, resumption_prior_jobs};
+use super::drain_loop::resumption_prior_jobs;
 use super::placement::resolve_job_host_sets;
 use super::prepare::bounded_parallelism;
-use super::record::{
-    capture_submission_host_identities, effective_submission_fingerprint, submission_identity,
-    validate_submission_record,
-};
+use super::record::{capture_submission_host_identities, validate_submission_record};
 use super::run_admission::{
     reconcile_reserved_submission_progress, reconcile_submission_progress_from_run,
 };
-use super::submit::{drain_options, drain_prepared_with_earlier};
+use super::submit::drain_prepared_with_earlier;
 use super::{
     CoordinatedDrainReport, CoordinatedResumeError, CoordinatedResumption, DrainObserver,
     DrainReport, Prepared, ResumeError, Resumption, RunMatrixAdmission, SelectedCoordinatedRun,
@@ -896,57 +893,7 @@ pub async fn resume_manifest(
     observer: &dyn DrainObserver,
 ) -> Result<DrainReport, JobClientError> {
     let _ = (client, resumption, options, observer);
-    return Err(JobClientError::RunAuthorityRequired);
-    #[allow(unreachable_code)]
-    {
-        let prepared = Prepared {
-            manifest: resumption.manifest.clone(),
-            planned: resumption.remaining.clone(),
-            hosts: resumption.hosts.clone(),
-            host_sets: resumption.host_sets.clone(),
-            expression: resumption.manifest.manifest.on.clone(),
-            max_parallel: resumption.max_parallel,
-            text: String::new(),
-            // Unreachable legacy path: a bare `Resumption` carries no limits,
-            // and this block never reaches a drain or a rediscovery.
-            limits: crate::inventory::Limits::default(),
-        };
-        // Capture passthrough values once for the whole recovery operation. The
-        // same snapshot determines the retry identity and every job request; a
-        // client environment change between those steps must not fork recovery.
-        let effective_environment =
-            crate::env::CapturedEnvironment::capture(&options.env_passthrough);
-        let fingerprint = effective_submission_fingerprint(
-            &resumption.manifest,
-            options,
-            crate::manifest::ManifestKind::Matrix,
-            &effective_environment,
-        )
-        .unwrap_or_else(|_| resumption.manifest.manifest.name.clone());
-        let submission_id = submission_identity(
-            &resumption.manifest.manifest.name,
-            crate::manifest::ManifestKind::Matrix,
-            options.token.as_deref().unwrap_or_default(),
-            &fingerprint,
-        );
-        drain_with_clock_and_submission_id(
-            client,
-            &resumption.hosts,
-            &resumption.manifest,
-            &resumption.remaining,
-            &drain_options(&prepared, options),
-            observer,
-            Some(&submission_id),
-            None,
-            &effective_environment,
-            None,
-            resumption_prior_jobs(resumption, None),
-            &resumption.observation_hosts,
-            false,
-            &std::time::Instant::now,
-        )
-        .await
-    }
+    Err(JobClientError::RunAuthorityRequired)
 }
 
 /// The planned jobs a resume still has to place.

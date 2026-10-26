@@ -1,8 +1,11 @@
 //! Tests for reading and following logs.
 
-use super::*;
+use super::{LogCursor, LogSink, LogView};
 use crate::job_cmds::test_support::{FOLLOW_JOB_ID, RefusingTransport, test_host};
-use spacedeck::contract::ErrorCode;
+use spacedeck::Host;
+use spacedeck::contract::{ErrorCode, ExitCode, Stream};
+use spacedeck::job::{JobId, JobStatus};
+use spacedeck::jobs::JobClient;
 
 #[test]
 fn a_log_that_is_still_arriving_is_its_own_proof_the_job_is_running() {
@@ -10,8 +13,8 @@ fn a_log_that_is_still_arriving_is_its_own_proof_the_job_is_running() {
     // second, per follower. Bytes arriving are evidence the job is alive;
     // the status is worth asking for once they stop, which is also when the
     // loop has to decide whether to stop.
-    assert!(!status_worth_reading(true));
-    assert!(status_worth_reading(false));
+    assert!(!super::status_worth_reading(true));
+    assert!(super::status_worth_reading(false));
 }
 
 #[test]
@@ -39,9 +42,9 @@ fn a_log_generation_change_restarts_rendering_at_zero() {
         reserve: None,
         identity: None,
     };
-    let id = spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap();
-    let view = super::LogView::new(&cli, &id, &host, false);
-    let mut cursor = super::LogCursor::new(9, false);
+    let id = JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap();
+    let view = LogView::new(&cli, &id, &host, false);
+    let mut cursor = LogCursor::new(9, false);
     let record = |generation, data: &[u8], next_offset, size| spacedeck::jobs::LogFollowRecord {
         slice: spacedeck::job::LogSlice {
             data: data.to_vec(),
@@ -69,7 +72,7 @@ struct CapturedLogSink {
     diagnostics: std::sync::Mutex<Vec<String>>,
 }
 
-impl super::LogSink for CapturedLogSink {
+impl LogSink for CapturedLogSink {
     fn event(&self, event: &crate::output::LogEvent) {
         self.events
             .lock()
@@ -192,19 +195,15 @@ async fn a_log_follow_reconnects_by_cursor_without_duplicate_bytes() {
     let host = test_host("edge");
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
     let sink = CapturedLogSink::default();
-    let view = super::LogView::with_sink(&cli, &id, &host, false, &sink);
+    let view = LogView::with_sink(&cli, &id, &host, false, &sink);
     let transport = ReconnectingLogTransport {
         calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
     };
     let client = spacedeck::jobs::JobClient::new(&transport);
 
-    let result = super::follow_logs_stream(
-        &view,
-        &client,
-        JobStatus::Running,
-        super::LogCursor::new(0, true),
-    )
-    .await;
+    let result =
+        super::follow_logs_stream(&view, &client, JobStatus::Running, LogCursor::new(0, true))
+            .await;
     assert_eq!(result, Ok(ExitCode::Success));
     assert_eq!(
         *transport.calls.lock().expect("reconnecting log calls lock"),
@@ -281,7 +280,7 @@ async fn a_log_read_that_cannot_reach_its_host_is_a_transport_failure_not_a_usag
     let view = LogView::with_sink(&cli, &id, &host, false, &sink);
 
     // The cursor a plain `logs` read starts from: nothing emitted yet.
-    let error = read_logs(&view, &client, JobStatus::Running, LogCursor::new(0, false))
+    let error = super::read_logs(&view, &client, JobStatus::Running, LogCursor::new(0, false))
         .await
         .expect_err("no byte was read, so the failure is the error itself");
 

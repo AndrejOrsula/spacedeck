@@ -1,8 +1,9 @@
 //! Tests for the `jobs` listing.
 
-use super::*;
 use crate::job_cmds::test_support::{FOLLOW_JOB_ID, test_host};
 use clap::Parser as _;
+use spacedeck::Host;
+use spacedeck::jobs::JobClient;
 
 #[test]
 fn jobs_default_to_configured_retention() {

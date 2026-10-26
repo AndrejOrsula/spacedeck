@@ -61,6 +61,10 @@ async fn recorder_default_drain_does_not_discover_xdg_ledger() {
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_CACHE_HOME", &cache)
         .env("TMPDIR", &tmp)
+        .env(
+            "SPACEDECK_RECORDER_CHILD_MARKER",
+            root.join("child-completed"),
+        )
         .output()
         .unwrap();
 
@@ -70,6 +74,11 @@ async fn recorder_default_drain_does_not_discover_xdg_ledger() {
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read(root.join("child-completed")).unwrap(),
+        b"recorder-drain-assertions-passed\n",
+        "child recorder assertions did not run"
     );
     let leftovers = tree_entries(&state);
     assert!(
@@ -134,6 +143,11 @@ command = ["true"]
     assert!(report.running.is_empty(), "{report:?}");
     assert!(report.unplaced.is_empty(), "{report:?}");
     assert_eq!(face.0.load(Ordering::Relaxed), 1);
+    std::fs::write(
+        std::env::var_os("SPACEDECK_RECORDER_CHILD_MARKER").unwrap(),
+        b"recorder-drain-assertions-passed\n",
+    )
+    .unwrap();
     std::fs::remove_dir_all(target_root).unwrap();
 }
 

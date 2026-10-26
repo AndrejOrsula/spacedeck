@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::inventory::Host;
 use crate::manifest::Manifest;
 
-use super::placement::resolve_job_host_sets;
+use super::placement;
 use super::{PrepareError, Prepared, PreparedGang, PreparedSubmission};
 
 /// Reads, overrides, expands and resolves a manifest, and decides nothing else.
@@ -87,7 +87,7 @@ pub fn prepare_submit_with(
         .map_err(|e| PrepareError::Expand(e.to_string()))?;
     let manifest_hosts = hosts_for(&expression).map_err(PrepareError::Hosts)?;
     let (hosts, host_sets) =
-        resolve_job_host_sets(&planned, &manifest_hosts, &expression, hosts_for)
+        placement::resolve_job_host_sets(&planned, &manifest_hosts, &expression, hosts_for)
             .map_err(PrepareError::Hosts)?;
     Ok(Prepared {
         max_parallel: bounded_parallelism(max_parallel, &manifest, limits),

@@ -1029,6 +1029,8 @@ async fn run_isolated_child() {
         .env("LANG", "C.UTF-8");
     env.apply(&mut command);
     command.env("SPACEDECK_TUI_NATIVE_LOCAL_CHILD", "1");
+    let child_marker = env.root().join("child-completed");
+    command.env("SPACEDECK_TUI_NATIVE_LOCAL_MARKER", &child_marker);
     let mut child = tokio::process::Command::from(command)
         .spawn()
         .expect("spawn isolated native TUI test");
@@ -1054,6 +1056,11 @@ async fn run_isolated_child() {
         status.success(),
         "native local child failed: {status:?}; root retained at {}",
         env.root().display()
+    );
+    assert_eq!(
+        std::fs::read(&child_marker).unwrap_or_default(),
+        b"native-local-assertions-passed\n",
+        "native local child assertions did not run"
     );
     std::fs::remove_dir_all(env.root()).expect("remove isolated child root");
 }
@@ -1165,6 +1172,11 @@ async fn local_native_success_paths() {
             if let Err(error) = cleanup_result {
                 panic!("native local cleanup failed: {error}");
             }
+            std::fs::write(
+                std::env::var_os("SPACEDECK_TUI_NATIVE_LOCAL_MARKER").unwrap(),
+                b"native-local-assertions-passed\n",
+            )
+            .expect("write native local child completion marker");
         }
         Ok(Err(payload)) => {
             if let Err(error) = cleanup_result {

@@ -1,7 +1,6 @@
 //! Server-issued plans: which ones the browser holds, spends and revokes.
 
 use std::cell::RefCell;
-use std::rc::Rc;
 
 use spacedeck_tui::App;
 
@@ -376,7 +375,7 @@ fn plan_is_live(expires_at: u64) -> bool {
 }
 
 pub(super) fn take_run_plan(
-    pending: &Rc<RefCell<PendingPlans>>,
+    pending: &RefCell<PendingPlans>,
     host_set: &str,
     command: &[String],
     cwd: Option<&str>,
@@ -412,7 +411,7 @@ pub(super) fn take_run_plan(
 }
 
 pub(super) fn take_sync_plan(
-    pending: &Rc<RefCell<PendingPlans>>,
+    pending: &RefCell<PendingPlans>,
     request: &spacedeck_tui::ops::SyncRequest,
     selection: &SelectionSnapshot,
 ) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
@@ -437,7 +436,7 @@ pub(super) fn take_sync_plan(
 }
 
 pub(super) fn take_submit_plan(
-    pending: &Rc<RefCell<PendingPlans>>,
+    pending: &RefCell<PendingPlans>,
     request: &mut spacedeck_tui::ops::SubmitRequest,
     selection: &SelectionSnapshot,
 ) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
@@ -476,7 +475,7 @@ pub(super) fn take_submit_plan(
 }
 
 pub(super) fn take_resume_plan(
-    pending: &Rc<RefCell<PendingPlans>>,
+    pending: &RefCell<PendingPlans>,
     request: &spacedeck_tui::ops::ResumeRequest,
     selection: &SelectionSnapshot,
 ) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
@@ -502,7 +501,7 @@ pub(super) fn take_resume_plan(
 }
 
 pub(super) fn take_cancel_plan(
-    pending: &Rc<RefCell<PendingPlans>>,
+    pending: &RefCell<PendingPlans>,
     request: &spacedeck_tui::ops::CancelRequest,
     selection: &SelectionSnapshot,
 ) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
@@ -526,7 +525,7 @@ pub(super) fn take_cancel_plan(
 }
 
 pub(super) fn take_wake_plan(
-    pending: &Rc<RefCell<PendingPlans>>,
+    pending: &RefCell<PendingPlans>,
     request: &spacedeck_tui::ops::WakeRequest,
     selection: &SelectionSnapshot,
 ) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
@@ -569,7 +568,7 @@ fn plan_selection_matches(planned: &SelectionSnapshot, current: &SelectionSnapsh
 }
 
 pub(super) fn take_watch_plan(
-    pending: &Rc<RefCell<PendingPlans>>,
+    pending: &RefCell<PendingPlans>,
     request: &spacedeck_tui::ops::WatchStartRequest,
     selection: &SelectionSnapshot,
 ) -> Result<Option<spacedeck_tui::ops::WatchStartRequest>, spacedeck_tui::ops::OpsError> {

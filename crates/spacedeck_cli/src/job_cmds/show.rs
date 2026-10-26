@@ -1,8 +1,6 @@
 //! `spacedeck job`: one job's detail, lifecycle journal and telemetry context.
 
 use super::JobArgs;
-use super::classify::classify_fleet;
-use super::lookup::{locate, lookup_unavailable, resolve_job_id};
 use crate::error::CliError;
 use spacedeck::Host;
 use spacedeck::contract::ExitCode;
@@ -23,24 +21,25 @@ pub async fn show(
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
-    let id = resolve_job_id(cli, &client, hosts, &args.id, &args.on, bounds)
+    let id = super::lookup::resolve_job_id(cli, &client, hosts, &args.id, &args.on, bounds)
         .await
-        .map_err(classify_fleet)?;
+        .map_err(super::classify::classify_fleet)?;
 
-    let (host, status, liveness_error) = match locate(&client, hosts, &id, bounds).await {
-        spacedeck::ops::JobLookup::Found { location, .. } => {
-            (location.host, location.status, location.liveness_error)
-        }
-        spacedeck::ops::JobLookup::NotFound { .. } => {
-            return Err(CliError::not_found(format!(
-                "no job {id} on any host matching {}",
-                args.on
-            )));
-        }
-        spacedeck::ops::JobLookup::Unavailable { evidence } => {
-            return Ok(lookup_unavailable(cli, &id, &evidence));
-        }
-    };
+    let (host, status, liveness_error) =
+        match super::lookup::locate(&client, hosts, &id, bounds).await {
+            spacedeck::ops::JobLookup::Found { location, .. } => {
+                (location.host, location.status, location.liveness_error)
+            }
+            spacedeck::ops::JobLookup::NotFound { .. } => {
+                return Err(CliError::not_found(format!(
+                    "no job {id} on any host matching {}",
+                    args.on
+                )));
+            }
+            spacedeck::ops::JobLookup::Unavailable { evidence } => {
+                return Ok(super::lookup::lookup_unavailable(cli, &id, &evidence));
+            }
+        };
     // The record and the result line share the lookup's deadline: a
     // host that answered the poll and then stalled is reported unreachable
     // rather than holding the command. Within the deadline a record that

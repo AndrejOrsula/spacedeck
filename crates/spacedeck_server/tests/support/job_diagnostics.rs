@@ -1,6 +1,7 @@
 //! Shared deterministic history and stderr evidence for served job detail.
 
-use std::{fmt::Write as _, path::Path};
+use std::fmt::Write as _;
+use std::path::Path;
 
 /// Writes a private outcome and a sparse ring with mixed writer provenance.
 pub fn record(root: &Path, job_dir: &Path, host: &spacedeck::Host) -> spacedeck::ring::Ring {

@@ -1,9 +1,16 @@
 //! Scheduler tests: shared fixtures, placement and the recorder. Drain-loop,
 //! submission and resumption tests live in the submodules.
 
-use super::drain_loop::capacity_worth_reading;
-use super::*;
-use crate::manifest::{PlacementPolicy, Prefer};
+use std::collections::BTreeMap;
+
+use crate::inventory::Host;
+use crate::job::{JobId, JobStatus};
+use crate::jobs::JobClient;
+use crate::manifest::{Manifest, PlacementPolicy, PlannedJob, Prefer};
+use crate::schedule::drain_loop as schedule_drain_loop;
+use crate::schedule::model::{Candidate, Exclusion, JobOutcome};
+use crate::schedule::placement;
+use crate::schedule::{DrainObserver, Recorder};
 
 mod drain_loop;
 mod pick;
@@ -46,7 +53,7 @@ fn policy_admission_fails_closed_and_exempts_login_users() {
         candidate: &Candidate<'a>,
         policy: &PlacementPolicy,
     ) -> (Vec<Candidate<'a>>, Vec<Exclusion>) {
-        admit(std::slice::from_ref(candidate), policy, |_| {
+        placement::admit(std::slice::from_ref(candidate), policy, |_| {
             Some("configured")
         })
     }
@@ -177,7 +184,9 @@ fn a_gang_rank_takes_a_reserved_host_only_on_its_days_or_by_name() {
     let saturday: jiff::Timestamp = "2026-10-24T11:00Z".parse().unwrap();
     let at = |now: jiff::Timestamp| {
         let host_sets = host_sets.clone();
-        move |expression: &str, host: &Host| rank_may_use(&host_sets, expression, host, now)
+        move |expression: &str, host: &Host| {
+            placement::rank_may_use(&host_sets, expression, host, now)
+        }
     };
 
     let error = gang("@all").admit(&candidates, &at(friday)).unwrap_err();
@@ -187,7 +196,7 @@ fn a_gang_rank_takes_a_reserved_host_only_on_its_days_or_by_name() {
     );
     assert!(gang("@all").admit(&candidates, &at(saturday)).is_ok());
     assert!(gang("a,ops").admit(&candidates, &at(friday)).is_ok());
-    assert!(!rank_may_use(
+    assert!(!placement::rank_may_use(
         &host_sets,
         "@nowhere",
         &candidates[0].0,
@@ -208,21 +217,21 @@ fn most_disk_prefers_largest_known_figure_but_fill_first_wins() {
     room[0].sample.as_mut().unwrap().disk_available_kb = Some(100);
     room[1].sample.as_mut().unwrap().disk_available_kb = Some(200);
     assert_eq!(
-        choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
+        placement::choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
             .unwrap()
             .name,
         "b"
     );
     room[0].sample.as_mut().unwrap().disk_available_kb = None;
     assert_eq!(
-        choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
+        placement::choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
             .unwrap()
             .name,
         "b"
     );
     room[2].free = 1;
     assert_eq!(
-        choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
+        placement::choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
             .unwrap()
             .name,
         "c"
@@ -268,16 +277,17 @@ fn recorded_fleet_reproduces_2026_10_18_snapshot() {
             sample.disk_available_kb = Some(disk_gib * 1024 * 1024);
             sample.probe_user = Some("probe".to_owned());
             match index {
-                0 => sample.sessions.push(old("ardan", 4)),
+                0 => sample.sessions.push(old("tenant", 4)),
                 4 => {
-                    // §7.5 omits queue5's terminal names; these fixture
-                    // labels represent its seven aatiyaa and one goodwin sessions.
+                    // §7.5 omits queue5's terminal names and its users'
+                    // names; these labels stand for its seven sessions of one
+                    // user and one of another.
                     sample
                         .sessions
-                        .extend((1..=7).map(|line| old("aatiyaa", line)));
-                    sample.sessions.push(old("goodwin", 8));
+                        .extend((1..=7).map(|line| old("visitor", line)));
+                    sample.sessions.push(old("lodger", 8));
                 }
-                7 => sample.sessions.push(old("ardan", 2)),
+                7 => sample.sessions.push(old("tenant", 2)),
                 _ => {}
             }
             candidate
@@ -287,17 +297,18 @@ fn recorded_fleet_reproduces_2026_10_18_snapshot() {
         min_disk_kib: Some(200 * 1024 * 1024),
         unattended: Some(crate::manifest::Unattended { idle_hours: 8 }),
     };
-    let (mut admitted, exclusions) = admit(&candidates, &policy, |_| None);
+    let (mut admitted, exclusions) = placement::admit(&candidates, &policy, |_| None);
     assert_eq!(exclusions.len(), 1);
     assert_eq!(exclusions[0].host, "queue5");
 
     let mut cursor = 0;
     let mut ranking = Vec::new();
     while !admitted.is_empty() {
-        let selected = choose(&job(1, &[]), &admitted, &mut cursor, Some(Prefer::MostDisk))
-            .unwrap()
-            .name
-            .clone();
+        let selected =
+            placement::choose(&job(1, &[]), &admitted, &mut cursor, Some(Prefer::MostDisk))
+                .unwrap()
+                .name
+                .clone();
         ranking.push(selected.clone());
         let index = admitted
             .iter()
@@ -317,7 +328,7 @@ fn recorded_fleet_reproduces_2026_10_18_snapshot() {
         unattended: Some(crate::manifest::Unattended { idle_hours: 0 }),
         ..policy
     };
-    let (_, zero_idle_exclusions) = admit(&candidates, &zero_idle_policy, |_| None);
+    let (_, zero_idle_exclusions) = placement::admit(&candidates, &zero_idle_policy, |_| None);
     assert_eq!(
         zero_idle_exclusions
             .iter()
@@ -331,15 +342,15 @@ fn recorded_fleet_reproduces_2026_10_18_snapshot() {
 fn the_capacity_read_stops_asking_a_full_fleet_the_same_question() {
     // While jobs run and nothing moves, the answer cannot have changed by
     // anything this drain did.
-    assert!(!capacity_worth_reading(0, 0, false));
+    assert!(!schedule_drain_loop::capacity_worth_reading(0, 0, false));
     // A placement means there was room, so there may be more.
-    assert!(capacity_worth_reading(1, 0, false));
+    assert!(schedule_drain_loop::capacity_worth_reading(1, 0, false));
     // A finish is the event that frees a slot.
-    assert!(capacity_worth_reading(0, 1, false));
+    assert!(schedule_drain_loop::capacity_worth_reading(0, 1, false));
     // Nothing in flight: nothing will finish, only another operator can
     // change the answer — and skipping here would spin the loop, because
     // the round that sleeps is the one that has something to observe.
-    assert!(capacity_worth_reading(0, 0, true));
+    assert!(schedule_drain_loop::capacity_worth_reading(0, 0, true));
 }
 
 #[test]
@@ -354,7 +365,7 @@ fn a_preference_breaks_a_tie_and_nothing_else() {
     ];
     let mut cursor = 0;
     assert_eq!(
-        choose(
+        placement::choose(
             &job(1, &[]),
             &candidates,
             &mut cursor,
@@ -366,7 +377,7 @@ fn a_preference_breaks_a_tie_and_nothing_else() {
     );
     let mut cursor = 0;
     assert_eq!(
-        choose(&job(1, &[]), &candidates, &mut cursor, None)
+        placement::choose(&job(1, &[]), &candidates, &mut cursor, None)
             .unwrap()
             .name,
         "a"
@@ -381,7 +392,7 @@ fn a_preference_breaks_a_tie_and_nothing_else() {
     ];
     let mut cursor = 0;
     assert_eq!(
-        choose(
+        placement::choose(
             &job(1, &[]),
             &with_tighter,
             &mut cursor,
@@ -409,7 +420,7 @@ fn a_card_without_a_temperature_is_never_the_coolest() {
     let candidates = vec![blind, sampled(&warm, 2, 0.5, Some(60))];
     let mut cursor = 0;
     assert_eq!(
-        choose(
+        placement::choose(
             &job(1, &[]),
             &candidates,
             &mut cursor,
@@ -436,7 +447,7 @@ fn coolest_on_a_gpu_less_pair_is_least_loaded() {
     let candidates = vec![sampled(&busy, 2, 3.0, None), sampled(&idle, 2, 0.1, None)];
     let mut cursor = 0;
     assert_eq!(
-        choose(
+        placement::choose(
             &job(1, &[]),
             &candidates,
             &mut cursor,
@@ -448,7 +459,7 @@ fn coolest_on_a_gpu_less_pair_is_least_loaded() {
     );
     let mut cursor = 0;
     assert_eq!(
-        choose(
+        placement::choose(
             &job(1, &[]),
             &candidates,
             &mut cursor,
@@ -469,7 +480,7 @@ fn fewest_jobs_reads_the_leases_and_needs_no_sample() {
     let candidates = vec![Candidate::new(&big, 2), Candidate::new(&small, 2)];
     let mut cursor = 0;
     assert_eq!(
-        choose(
+        placement::choose(
             &job(1, &[]),
             &candidates,
             &mut cursor,
@@ -483,7 +494,7 @@ fn fewest_jobs_reads_the_leases_and_needs_no_sample() {
     let mut cursor = 0;
     let mixed = vec![Candidate::new(&big, 2), sampled(&small, 2, 5.0, None)];
     assert_eq!(
-        choose(&job(1, &[]), &mixed, &mut cursor, Some(Prefer::LeastLoaded))
+        placement::choose(&job(1, &[]), &mixed, &mut cursor, Some(Prefer::LeastLoaded))
             .unwrap()
             .name,
         "b"
@@ -518,7 +529,7 @@ fn a_job_s_own_host_set_narrows_the_candidates() {
         .collect();
     let mut cursor = 0;
     assert_eq!(
-        choose(&job, &eligible, &mut cursor, None).map(|h| h.name.as_str()),
+        placement::choose(&job, &eligible, &mut cursor, None).map(|h| h.name.as_str()),
         Some("b"),
         "the job went outside its own host set"
     );
@@ -530,7 +541,7 @@ fn a_job_s_own_host_set_narrows_the_candidates() {
         .filter(|c| c.host.name == "nowhere")
         .cloned()
         .collect();
-    assert!(choose(&job, &none, &mut cursor, None).is_none());
+    assert!(placement::choose(&job, &none, &mut cursor, None).is_none());
 }
 
 fn host(name: &str, tags: &[&str], slots: u32) -> Host {
@@ -571,7 +582,7 @@ fn placement_fills_the_tightest_host_that_still_fits() {
     // Fill-first: `b` has one slot left and the job needs one, so it goes
     // there and `a` stays whole for a job that needs more.
     assert_eq!(
-        choose(&job(1, &[]), &candidates, &mut cursor, None)
+        placement::choose(&job(1, &[]), &candidates, &mut cursor, None)
             .unwrap()
             .name,
         "b"
@@ -585,7 +596,7 @@ fn a_job_that_does_not_fit_the_tightest_host_goes_to_the_next() {
     let candidates = vec![Candidate::new(&a, 4), Candidate::new(&b, 1)];
     let mut cursor = 0;
     assert_eq!(
-        choose(&job(2, &[]), &candidates, &mut cursor, None)
+        placement::choose(&job(2, &[]), &candidates, &mut cursor, None)
             .unwrap()
             .name,
         "a"
@@ -605,7 +616,7 @@ fn ties_rotate_so_an_empty_fleet_does_not_pile_onto_one_host() {
     let mut cursor = 0;
     let picks: Vec<String> = (0..4)
         .map(|_| {
-            choose(&job(1, &[]), &candidates, &mut cursor, None)
+            placement::choose(&job(1, &[]), &candidates, &mut cursor, None)
                 .unwrap()
                 .name
                 .clone()
@@ -621,12 +632,12 @@ fn tag_constraints_exclude_hosts_that_lack_them() {
     let candidates = vec![Candidate::new(&cpu, 4), Candidate::new(&gpu, 4)];
     let mut cursor = 0;
     assert_eq!(
-        choose(&job(1, &["gpu"]), &candidates, &mut cursor, None)
+        placement::choose(&job(1, &["gpu"]), &candidates, &mut cursor, None)
             .unwrap()
             .name,
         "gpu"
     );
-    assert!(choose(&job(1, &["aarch64"]), &candidates, &mut cursor, None).is_none());
+    assert!(placement::choose(&job(1, &["aarch64"]), &candidates, &mut cursor, None).is_none());
 }
 
 #[test]
@@ -634,7 +645,7 @@ fn a_full_fleet_places_nothing_rather_than_overcommitting() {
     let a = host("a", &[], 1);
     let candidates = vec![Candidate::new(&a, 0)];
     let mut cursor = 0;
-    assert!(choose(&job(1, &[]), &candidates, &mut cursor, None).is_none());
+    assert!(placement::choose(&job(1, &[]), &candidates, &mut cursor, None).is_none());
 }
 
 #[test]
@@ -645,7 +656,7 @@ fn a_zero_slot_tenant_fits_a_full_host() {
     let candidates = vec![Candidate::new(&a, 0)];
     let mut cursor = 0;
     assert_eq!(
-        choose(&job(0, &[]), &candidates, &mut cursor, None)
+        placement::choose(&job(0, &[]), &candidates, &mut cursor, None)
             .unwrap()
             .name,
         "a"
@@ -662,8 +673,10 @@ fn the_order_does_not_depend_on_inventory_iteration_order() {
     let mut one = 0;
     let mut two = 0;
     assert_eq!(
-        choose(&job(1, &[]), &forward, &mut one, None).unwrap().name,
-        choose(&job(1, &[]), &backward, &mut two, None)
+        placement::choose(&job(1, &[]), &forward, &mut one, None)
+            .unwrap()
+            .name,
+        placement::choose(&job(1, &[]), &backward, &mut two, None)
             .unwrap()
             .name
     );

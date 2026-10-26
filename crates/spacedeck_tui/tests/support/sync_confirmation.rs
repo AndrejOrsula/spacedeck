@@ -9,9 +9,13 @@ use spacedeck_tui::ops::SyncRequest;
 use spacedeck_tui::{App, View};
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::Terminal;
+#[cfg(not(target_arch = "wasm32"))]
+use ratatui::backend::TestBackend;
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{Terminal, backend::TestBackend};
+use ratzilla::ratatui::Terminal;
+#[cfg(target_arch = "wasm32")]
+use ratzilla::ratatui::backend::TestBackend;
 
 const PRIVATE_OPTION: &str = "private-option-must-not-be-previewed";
 

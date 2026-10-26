@@ -17,8 +17,7 @@
 //!   maintained and documents nothing.
 
 use crate::error::{Error, Result};
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One generated documentation region.
 ///
@@ -26,10 +25,12 @@ use std::path::PathBuf;
 /// [`generators`](crate::generate_all::generators).
 pub trait GeneratedDoc {
     /// Where the output lives, relative to the repository root.
+    #[must_use]
     fn path(&self) -> &'static str;
 
     /// The pragma label. Output is written between
     /// `<!-- Begin auto-generated {label} -->` and `<!-- End … -->`.
+    #[must_use]
     fn label(&self) -> &'static str;
 
     /// The content between the pragmas.
@@ -69,6 +70,7 @@ pub enum Outcome {
 /// Not the current directory: `cargo dev` can be run from anywhere in the tree,
 /// and a generator that resolved paths against the shell's cwd would write the
 /// pages into whichever subdirectory happened to be current.
+#[must_use]
 pub fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest
@@ -284,233 +286,5 @@ fn first_difference(existing: &str, wanted: &str) -> String {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    /// A page whose region holds `body`, verbatim between the pragmas.
-    #[derive(Debug)]
-    struct Fake(&'static str);
-
-    impl GeneratedDoc for Fake {
-        fn path(&self) -> &'static str {
-            "docs/reference/fake.md"
-        }
-        fn label(&self) -> &'static str {
-            "fake"
-        }
-        fn render(&self) -> Result<String> {
-            Ok(self.0.to_owned())
-        }
-    }
-
-    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
-
-    fn fixture_root() -> PathBuf {
-        loop {
-            let number = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-            let root = spacedeck_test_support::scratch_root().join(format!(
-                "spacedeck-dev-generated-doc-{}-{number}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&root) {
-                Ok(()) => return root,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("cannot create test fixture root {root:?}: {error}"),
-            }
-        }
-    }
-
-    struct Fixture {
-        root: PathBuf,
-        page: PathBuf,
-    }
-
-    impl Fixture {
-        fn with_page(contents: &str) -> Self {
-            let root = fixture_root();
-            let page = root.join("docs/reference/fake.md");
-            std::fs::create_dir_all(page.parent().unwrap()).unwrap();
-            std::fs::write(&page, contents).unwrap();
-            Self { root, page }
-        }
-
-        fn without_page() -> Self {
-            let root = fixture_root();
-            let page = root.join("docs/reference/fake.md");
-            std::fs::create_dir_all(page.parent().unwrap()).unwrap();
-            Self { root, page }
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
-    const PAGE: &str = "\
-# Title
-
-Prose above.
-
-<!-- Begin auto-generated fake -->
-
-old body
-
-<!-- End auto-generated fake -->
-
-Prose below.
-";
-
-    #[test]
-    fn splice_replaces_the_region_and_leaves_every_other_byte_alone() {
-        let out = splice(&Fake("new body"), PAGE, "new body").unwrap();
-        assert!(out.contains("Prose above."));
-        assert!(out.contains("Prose below."));
-        assert!(out.contains("new body"));
-        assert!(!out.contains("old body"));
-    }
-
-    #[test]
-    fn splicing_twice_produces_the_same_bytes() {
-        let once = splice(&Fake("body"), PAGE, "body").unwrap();
-        let twice = splice(&Fake("body"), &once, "body").unwrap();
-        assert_eq!(once, twice, "the splice must be idempotent");
-    }
-
-    #[test]
-    fn a_heading_first_in_the_region_still_renders_as_a_heading() {
-        let out = splice(&Fake("## Heading"), PAGE, "## Heading").unwrap();
-        assert!(
-            out.contains("<!-- Begin auto-generated fake -->\n\n## Heading"),
-            "a heading must not sit on the line straight after the pragma: {out}"
-        );
-    }
-
-    #[test]
-    fn splice_refuses_a_page_without_pragmas() {
-        let error = splice(&Fake("body"), "# Title\n\nNothing here.\n", "body").unwrap_err();
-        assert!(
-            matches!(error, Error::Pragma { .. }),
-            "expected a pragma error, got {error:?}"
-        );
-    }
-
-    #[test]
-    fn splice_refuses_a_doubled_pragma() {
-        let doubled = format!("{PAGE}\n<!-- Begin auto-generated fake -->\n");
-        let error = splice(&Fake("body"), &doubled, "body").unwrap_err();
-        assert!(
-            matches!(error, Error::Pragma { .. }),
-            "expected a pragma error, got {error:?}"
-        );
-    }
-
-    #[test]
-    fn splice_refuses_a_pragma_sharing_its_line_with_prose() {
-        let inline = "# Title\n\ntext <!-- Begin auto-generated fake --> more\n\
-                      <!-- End auto-generated fake -->\n";
-        let error = splice(&Fake("body"), inline, "body").unwrap_err();
-        match error {
-            Error::Pragma { detail, .. } => assert!(detail.contains("shares its line")),
-            other => panic!("expected a pragma error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn splice_refuses_pragmas_in_the_wrong_order() {
-        let reversed = "<!-- End auto-generated fake -->\n\n\
-                        <!-- Begin auto-generated fake -->\n";
-        let error = splice(&Fake("body"), reversed, "body").unwrap_err();
-        match error {
-            Error::Pragma { detail, .. } => assert!(detail.contains("before the `Begin`")),
-            other => panic!("expected a pragma error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_generator_that_emits_its_own_pragma_is_refused() {
-        let hostile = Fake("body\n<!-- End auto-generated fake -->\nsmuggled");
-        let error = guard_no_pragma(&hostile, hostile.0).unwrap_err();
-        assert!(
-            matches!(error, Error::Pragma { .. }),
-            "expected a pragma error, got {error:?}"
-        );
-    }
-
-    #[test]
-    fn dry_run_validates_the_page_without_writing_it() {
-        let fixture = Fixture::with_page(PAGE);
-        let before = std::fs::read_to_string(&fixture.page).unwrap();
-        let outcome = run_one_at(&Fake("new body"), Mode::DryRun, &fixture.root).unwrap();
-        assert_eq!(outcome, Outcome::Printed);
-        assert_eq!(std::fs::read_to_string(&fixture.page).unwrap(), before);
-    }
-
-    #[test]
-    fn every_mode_refuses_a_missing_page() {
-        let fixture = Fixture::without_page();
-        for mode in [Mode::DryRun, Mode::Check, Mode::Write] {
-            let error = run_one_at(&Fake("body"), mode, &fixture.root).unwrap_err();
-            match error {
-                Error::Io { path, .. } => assert_eq!(path, "docs/reference/fake.md"),
-                other => panic!("expected page I/O error in {mode:?}, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn every_mode_refuses_missing_duplicate_reversed_and_malformed_pragmas() {
-        let pages = [
-            ("missing", "# Title\n"),
-            (
-                "duplicate",
-                "<!-- Begin auto-generated fake -->\n\nbody\n\n<!-- End auto-generated fake -->\n\n<!-- End auto-generated fake -->\n",
-            ),
-            (
-                "reversed",
-                "<!-- End auto-generated fake -->\n\n<!-- Begin auto-generated fake -->\n",
-            ),
-            (
-                "malformed",
-                "text <!-- Begin auto-generated fake -->\n<!-- End auto-generated fake -->\n",
-            ),
-            (
-                "embedded duplicate begin",
-                "<!-- Begin auto-generated fake -->\n\nbody\n\n<!-- End auto-generated fake -->\ntext <!-- Begin auto-generated fake --> more\n",
-            ),
-            (
-                "embedded duplicate end",
-                "<!-- Begin auto-generated fake -->\n\nbody\n\n<!-- End auto-generated fake -->\ntext <!-- End auto-generated fake --> more\n",
-            ),
-        ];
-
-        for (name, page) in pages {
-            let fixture = Fixture::with_page(page);
-            for mode in [Mode::DryRun, Mode::Check, Mode::Write] {
-                let error = run_one_at(&Fake("body"), mode, &fixture.root).unwrap_err();
-                assert!(
-                    matches!(error, Error::Pragma { .. }),
-                    "{name} page should fail in {mode:?}, got {error:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_reported_difference_names_the_first_differing_line() {
-        let report = first_difference("a\nb\nc\n", "a\nB\nc\n");
-        assert!(report.contains("line 2"), "{report}");
-        assert!(report.contains("on disk:   b"), "{report}");
-        assert!(report.contains("generated: B"), "{report}");
-    }
-
-    #[test]
-    fn the_repository_root_is_the_directory_holding_the_workspace_manifest() {
-        assert!(
-            repo_root().join("Cargo.toml").is_file(),
-            "repo_root() must point at the workspace, not at this crate"
-        );
-    }
-}
+#[path = "generated_doc_tests.rs"]
+mod tests;

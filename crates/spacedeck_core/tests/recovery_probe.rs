@@ -378,7 +378,9 @@ async fn duplicate_csv_identity_is_unknown() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
-    use spacedeck_core::{jobs::JobClient, schedule::read_placement, telemetry::Sampler};
+    use spacedeck_core::jobs::JobClient;
+    use spacedeck_core::schedule::read_placement;
+    use spacedeck_core::telemetry::Sampler;
 
     // Both paths execute the same private vendor shim through /bin/sh.
     // This exercises mawk-compatible field selection and the fallback gates,
@@ -425,7 +427,9 @@ async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserved() {
-    use spacedeck_core::{jobs::JobClient, schedule::read_placement, telemetry::Sampler};
+    use spacedeck_core::jobs::JobClient;
+    use spacedeck_core::schedule::read_placement;
+    use spacedeck_core::telemetry::Sampler;
 
     for numeric_timeout in [false, true] {
         let fixture = Fixture::new("bounded-folded");
@@ -464,7 +468,9 @@ async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserv
 
 #[tokio::test(flavor = "current_thread")]
 async fn folded_reads_probe_recovery_only_for_configured_or_measured_cards() {
-    use spacedeck_core::{jobs::JobClient, schedule::read_placement, telemetry::Sampler};
+    use spacedeck_core::jobs::JobClient;
+    use spacedeck_core::schedule::read_placement;
+    use spacedeck_core::telemetry::Sampler;
 
     for discovered in [false, true] {
         let fixture = Fixture::new("no-cards-in-capabilities");

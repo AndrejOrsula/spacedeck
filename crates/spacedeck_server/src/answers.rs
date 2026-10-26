@@ -29,12 +29,15 @@ use serde::Serialize;
 
 use spacedeck::audit::AuditEntry;
 use spacedeck::capability::HostCapabilities;
-use spacedeck::contract::{SCHEMA, Summary};
+use spacedeck::contract::{ErrorCode, HostStatus, SCHEMA, Summary};
 use spacedeck::doctor::{Check, Verdict};
 use spacedeck::job::{JobId, JobMeta, LifecycleEvent};
 use spacedeck::ledger::TallyRow;
+use spacedeck::manifest::JobPreview;
+use spacedeck::ops::{FleetErrorKind, PingReport};
 use spacedeck::recovery::CapacityPolicy;
 use spacedeck::ring::IdleHost;
+use spacedeck::schedule::Pick;
 use spacedeck::telemetry::HostSample;
 
 /// The contract version every answer carries.
@@ -119,8 +122,8 @@ pub struct Ping {
     pub error: Option<String>,
 }
 
-impl From<spacedeck::ops::PingReport> for Ping {
-    fn from(report: spacedeck::ops::PingReport) -> Self {
+impl From<PingReport> for Ping {
+    fn from(report: PingReport) -> Self {
         Self {
             schema: schema(),
             host: report.host,
@@ -136,8 +139,7 @@ impl From<spacedeck::ops::PingReport> for Ping {
 
 /// A `FleetErrorKind` as its wire word: the `snake_case` name it serialises
 /// to, so the ping row and the error envelope agree on the spelling.
-fn kind_name(kind: spacedeck::ops::FleetErrorKind) -> &'static str {
-    use spacedeck::ops::FleetErrorKind;
+fn kind_name(kind: FleetErrorKind) -> &'static str {
     match kind {
         FleetErrorKind::Unsupported => "unsupported",
         FleetErrorKind::Refused => "refused",
@@ -209,7 +211,43 @@ pub struct PlanRequired {
     /// projection excludes environment values, working directories and raw
     /// manifest text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub jobs: Vec<spacedeck::manifest::JobPreview>,
+    pub jobs: Vec<JobPreview>,
+    /// A picked run's choice and exclusions; absent for every other
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+}
+
+impl PlanRequired {
+    /// The plan with a picked run's choice; unchanged without one.
+    #[must_use]
+    pub fn placed(mut self, pick: Option<&Pick>) -> Self {
+        self.placement = pick.and_then(Placement::of);
+        self
+    }
+}
+
+/// The host a `run` with `pick` chose and every host it did not choose, in
+/// inventory order: the command line's `placement`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "Placement")]
+pub struct Placement {
+    /// The chosen host's inventory name.
+    pub chosen: String,
+    /// Each host that was not admitted, with why.
+    pub excluded: Vec<SkippedHost>,
+}
+
+impl Placement {
+    /// A pick that chose a host, as the answer carries it; `None` for one
+    /// that chose none, which is a refusal rather than an answer.
+    #[must_use]
+    pub fn of(pick: &Pick) -> Option<Self> {
+        Some(Self {
+            chosen: pick.chosen.clone()?,
+            excluded: SkippedHost::all(&pick.excluded),
+        })
+    }
 }
 
 /// Safe public projection of a pending approval.
@@ -418,7 +456,7 @@ pub struct Sessions {
     /// `unreachable` when the listing reached no host; absent otherwise. With
     /// it the tool result is `isError`, and the listing fields stay beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<spacedeck::contract::ErrorCode>,
+    pub code: Option<ErrorCode>,
     /// Why the listing is not an answer, when `code` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -653,7 +691,7 @@ pub struct ActiveJobs {
     /// `unreachable` when the listing reached no host; absent otherwise. With
     /// it the tool result is `isError`, and the listing fields stay beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<spacedeck::contract::ErrorCode>,
+    pub code: Option<ErrorCode>,
     /// Why the listing is not an answer, when `code` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -758,7 +796,7 @@ pub struct Fold {
     pub hosts: String,
     /// How the hosts' participation ended: `ok`, `failed`, `unreachable` or
     /// `cancelled`, the word the CLI and REST rows use.
-    pub status: spacedeck::contract::HostStatus,
+    pub status: HostStatus,
     /// The exit code they shared. Absent (`null`) when the command never ran.
     pub exit: Option<i32>,
     /// The standard output they shared.
@@ -803,6 +841,10 @@ pub struct Run {
     /// when there were none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserved: Vec<SkippedHost>,
+    /// With `pick`, the chosen host and every excluded one; absent
+    /// without a pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
 }
 
 /// A host left out of a `run` before anything was sent to it.
@@ -858,7 +900,7 @@ pub struct TransferResult {
     /// Whether `rsync` and any verification both succeeded.
     pub ok: bool,
     /// `ok`, `failed` or `unreachable`, the word `run` rows use.
-    pub status: spacedeck::contract::HostStatus,
+    pub status: HostStatus,
     /// Why the transfer failed: ssh's own line for an unreachable host, else
     /// rsync's error output or the verify hook's exit. Absent on success.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -901,7 +943,7 @@ pub struct SyncResult {
     /// Whether `rsync` and any verification both succeeded.
     pub ok: bool,
     /// `ok`, `failed` or `unreachable`, the word `run` rows use.
-    pub status: spacedeck::contract::HostStatus,
+    pub status: HostStatus,
     /// Why the transfer failed: ssh's own line for an unreachable host, else
     /// rsync's error output or the verify hook's exit. Absent on success.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1206,7 +1248,7 @@ pub struct ResumePreview {
     pub liveness_errors: Vec<ResumeLivenessError>,
     /// Safe command-only previews for jobs still selected for resume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub jobs: Vec<spacedeck::manifest::JobPreview>,
+    pub jobs: Vec<JobPreview>,
 }
 
 /// `resume`, which either shows the queue or places from it.

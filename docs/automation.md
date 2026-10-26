@@ -41,8 +41,11 @@ reason to bypass the safety rail.
 Terminating operations return an envelope; streams return typed NDJSON ending
 in `summary`. `run --stream` and `status --watch` select NDJSON directly;
 other streaming verbs use `--json`. Submit/resume can return either shape:
-inspect `type` on the first object. A failed stream's final summary carries
-`ok:false` and the available error classification.
+inspect `type` on the first object. A verb that fails after its stream began
+closes it with one `summary` carrying `ok:false`, the sentence as `error`, and
+`code`, `host` and `retryable` when known, as its error envelope would. Each
+host's outcome in `run --stream` is on its `host_done` (`status`, `error`,
+`retryable`), which the summary counts.
 
 `schema` returns its raw schema; utility/session-attachment commands have
 command-specific output. Parser failures can print usage even with `--json`.
@@ -60,7 +63,10 @@ can succeed while the job it describes failed. `run` folds equivalent outcomes;
 For example, `run --diff @work -- cat /etc/os-release` compares fleet OS versions.
 `run --pick @queues -- ./trial` runs on one host chosen under the placement
 flags instead of on all of them: read `placement.chosen` and
-`placement.excluded`, or, on a `no_eligible_host` refusal, `excluded`.
+`placement.excluded`, or, on a `no_eligible_host` refusal, `excluded`. The MCP
+`run` tool and `POST /api/v1/run` take `pick: true` with `window`,
+`min_disk_avail`, `unattended` and `prefer` in their manifest spelling and
+answer the same way; `run --stream --pick` writes a `placement` object first.
 
 MCP argument validation returns `isError:true` text beginning with its code;
 other refusals use JSON-RPC `data.code`. Job/session listings with no responding
@@ -73,6 +79,11 @@ Use `--plan` before a CLI mutation. MCP/HTTP use the shared plan gate according
 to configured policy: inspect the plan, then repeat the same arguments with its
 one-shot `plan_token`. Changed effective inputs invalidate approval. Plan tokens
 expire and can be revoked; they are distinct from submission idempotency tokens.
+
+For sync, `spacedeck sync PROFILE --plan` previews the rsync transfer. Sync
+resolves the named profile and runs the transfer directly; scheduler-manifest
+window, unattended and disk-floor admission does not apply automatically.
+Separately satisfy the required host and workload preflight before running it.
 
 Matrix and gang submissions, and any resume that can place work, require a
 configured `[token_authority]`. Configure an explicit absolute effective

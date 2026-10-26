@@ -147,13 +147,17 @@ impl Fixture {
             "Linux fixture requires machine identity"
         );
         let config = root.join("config.toml");
+        // `telemetry_timeout` bounds each host's read in a job lookup; 2 s gave
+        // up on `local` at load averages near 100 ("read on local did not
+        // finish within its 2000 ms deadline"). 20 s stays inside
+        // `CASE_TIMEOUT`, and `offline` fails at once on its address.
         let config_text = format!(
             r#"[defaults]
 max_concurrent = 2
 connect_timeout = "300ms"
 handshake_timeout = "300ms"
 command_timeout = "8s"
-telemetry_timeout = "2s"
+telemetry_timeout = "20s"
 sampler_ttl = "1s"
 
 [limits]

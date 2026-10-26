@@ -57,12 +57,11 @@ pub fn magic_packet(mac: [u8; 6]) -> Vec<u8> {
 #[must_use]
 pub fn packet_hex(packet: &[u8]) -> String {
     use std::fmt::Write as _;
-    packet
-        .iter()
-        .fold(String::with_capacity(packet.len() * 2), |mut hex, b| {
-            let _ = write!(hex, "{b:02x}");
-            hex
-        })
+    let mut hex = String::with_capacity(packet.len() * 2);
+    for byte in packet {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// The payload a peer runs to send the packet on its own LAN.

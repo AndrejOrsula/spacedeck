@@ -1,8 +1,14 @@
 //! Tests for `resume`.
 
-use super::*;
+use super::gang;
+use crate::error::CliError;
 use crate::job_cmds::test_support::{FOLLOW_JOB_ID, test_host};
 use clap::Parser as _;
+use spacedeck::Host;
+use spacedeck::contract::{ErrorCode, ExitCode};
+use spacedeck::job::{JobId, JobStatus};
+use spacedeck::jobs::JobClient;
+use spacedeck::manifest::Manifest;
 
 #[test]
 fn resume_run_id_is_optional_and_requires_canonical_lowercase_hex() {
@@ -82,7 +88,8 @@ fn a_gang_resume_that_could_not_read_a_host_refuses_without_advising_a_new_token
         unreachable: vec![unreachable("queue2"), unreachable("queue1")],
         ..spacedeck::jobs::ManifestJobs::default()
     };
-    let error = retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
+    let error =
+        gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
     assert_eq!(error.exit, ExitCode::TotalFailure);
     assert_eq!(error.code, Some(ErrorCode::Unreachable));
     assert_eq!(error.host, None, "two hosts, so no one host");
@@ -97,12 +104,13 @@ fn a_gang_resume_that_could_not_read_a_host_refuses_without_advising_a_new_token
         unreachable: vec![unreachable("queue1")],
         ..spacedeck::jobs::ManifestJobs::default()
     };
-    let error = retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
+    let error =
+        gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
     assert_eq!(error.host.as_deref(), Some("queue1"));
 
     // Every host answered and none holds a rank: the caller's error, and
     // only now is a fresh submission the advice.
-    let error = retained_gang_ranks(
+    let error = gang::retained_gang_ranks(
         "llm",
         "@queues",
         spacedeck::jobs::ManifestJobs::default(),
@@ -175,7 +183,7 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
         .expect("rank placed on b");
 
     let search = vec![a.clone()];
-    let read = read_gang_ranks(
+    let read = gang::read_gang_ranks(
         &client,
         "g",
         &manifest,
@@ -199,7 +207,7 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
     let down = spacedeck::transport::LocalTransport::new().with_unreachable("b");
     let down_client = JobClient::new(&down);
     for narrowing in [None, Some("a,b")] {
-        let Err(error) = read_gang_ranks(
+        let Err(error) = gang::read_gang_ranks(
             &down_client,
             "g",
             &manifest,
@@ -220,7 +228,7 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
     }
     // `--on a` leaves `b` out: named, and with no rank read it is still
     // not the fresh-submission advice.
-    let Err(error) = read_gang_ranks(
+    let Err(error) = gang::read_gang_ranks(
         &down_client,
         "g",
         &manifest,
@@ -240,7 +248,7 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
         error.message.contains('b') && !error.message.contains("--token"),
         "{error}"
     );
-    let (ranks, excluded) = retained_gang_ranks(
+    let (ranks, excluded) = gang::retained_gang_ranks(
         "g",
         "a",
         spacedeck::jobs::ManifestJobs {
@@ -269,7 +277,7 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
     // The stored `on` no longer resolves: refused, not read on less.
     let gone =
         Manifest::from_toml(&text.replace("on = \"a,b\"", "on = \"a,c\"")).expect("gang manifest");
-    let Err(error) = read_gang_ranks(
+    let Err(error) = gang::read_gang_ranks(
         &client,
         "g",
         &gone,
@@ -323,7 +331,7 @@ fn a_resume_json_head_carries_unread_excluded() {
         panic!("expected resume command");
     };
     let run_id = "a".repeat(64);
-    let head = resume_head_json(&args, &found, true, Some(&run_id)).expect("resume preview");
+    let head = super::resume_head_json(&args, &found, true, Some(&run_id)).expect("resume preview");
     assert_eq!(head["unread_excluded"], serde_json::json!(["b"]));
     assert_eq!(head["run_id"], run_id);
     assert_eq!(head["candidates"], serde_json::json!(["a"]));
@@ -345,7 +353,7 @@ fn a_resume_json_head_carries_unread_excluded() {
         unread_excluded: Vec::new(),
         ..found
     };
-    let head = resume_head_json(&args, &found, false, None).expect("resume preview");
+    let head = super::resume_head_json(&args, &found, false, None).expect("resume preview");
     assert_eq!(head["unread_excluded"], serde_json::json!([]));
     assert!(head.get("type").is_none());
 }
@@ -370,7 +378,8 @@ fn a_gang_resume_is_retryable_only_when_every_unread_host_is() {
         unreachable: vec![("queue2".to_owned(), refused), ("queue1".to_owned(), down)],
         ..spacedeck::jobs::ManifestJobs::default()
     };
-    let error = retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
+    let error =
+        gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
     assert_eq!(error.code, Some(ErrorCode::Unreachable));
     assert_eq!(error.retryable, Some(false), "{error}");
 }
@@ -391,7 +400,8 @@ fn a_resume_refusal_of_unknown_retryability_is_not_retryable() {
         )],
         ..spacedeck::jobs::ManifestJobs::default()
     };
-    let error = retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
+    let error =
+        gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
     assert_eq!(error.code, Some(ErrorCode::Unreachable));
     assert_eq!(error.retryable, Some(false), "{error}");
 }
@@ -415,7 +425,8 @@ fn a_gang_resume_over_an_unreadable_record_names_the_directory() {
         }],
         ..spacedeck::jobs::ManifestJobs::default()
     };
-    let error = retained_gang_ranks("llm", "@queues", read, None).expect_err("unreadable record");
+    let error =
+        gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("unreadable record");
     assert_eq!(error.exit, ExitCode::TotalFailure);
     assert_eq!(error.code, Some(ErrorCode::Internal));
     assert_eq!(error.retryable, Some(false));
@@ -462,7 +473,7 @@ fn a_gang_resume_carries_the_manifest_liveness_sidecar_to_its_rows() {
     };
 
     let (rows, excluded) =
-        super::retained_gang_ranks("llm", "@all", read, None).expect("complete retained read");
+        gang::retained_gang_ranks("llm", "@all", read, None).expect("complete retained read");
     assert!(excluded.is_empty());
     assert_eq!(rows[0].0, "queue1");
     assert_eq!(rows[0].1.job_id, id);

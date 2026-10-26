@@ -1,7 +1,9 @@
 //! Tests for `watch` and its gang events.
 
-use super::*;
+use super::{GangWatchEvent, GangWatchSummary, WatchEnd};
+use crate::error::CliError;
 use clap::Parser as _;
+use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::gang::OnWorkerExit;
 
 #[test]
@@ -30,7 +32,7 @@ fn watch_run_id_is_optional_and_uses_the_same_canonical_selector() {
 
 #[test]
 fn gang_watch_typed_records_preserve_the_existing_json_fields() {
-    let worker = super::GangWatchEvent::WorkerExited {
+    let worker = GangWatchEvent::WorkerExited {
         schema: spacedeck::contract::SCHEMA.to_owned(),
         gang_id: "gang".to_owned(),
         job_id: "worker".to_owned(),
@@ -47,12 +49,16 @@ fn gang_watch_typed_records_preserve_the_existing_json_fields() {
             "host": "node", "rank": "0", "status": "finished(0)", "policy": "Kill"
         })
     );
-    let summary = super::GangWatchEvent::Summary {
+    let summary = GangWatchEvent::Summary {
         schema: spacedeck::contract::SCHEMA.to_owned(),
         ok: false,
         gang_id: "gang".to_owned(),
         outcome: "cancelled".to_owned(),
-        summary: super::GangWatchSummary { total: 2 },
+        summary: GangWatchSummary { total: 2 },
+        error: None,
+        code: None,
+        host: None,
+        retryable: None,
     };
     assert_eq!(
         serde_json::to_value(summary).unwrap(),
@@ -64,17 +70,55 @@ fn gang_watch_typed_records_preserve_the_existing_json_fields() {
     );
 }
 
+/// A watch whose polling failed closed with `outcome: polling_failed` and
+/// nothing else: the sentence went to stderr and the class nowhere. The
+/// summary now carries both as the error envelope would, and a
+/// close without a failure is the record it always was.
+#[test]
+fn a_failed_gang_watch_closes_with_its_class() {
+    let failure = CliError::total_failure("gang watch polling failed: node: connection refused")
+        .with_code(ErrorCode::Unreachable)
+        .with_host("node")
+        .with_retryable(true);
+    assert_eq!(
+        super::gang_summary_body(
+            "gang",
+            2,
+            "polling_failed",
+            false,
+            Some("r1"),
+            Some(&failure)
+        ),
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary", "ok": false, "gang_id": "gang",
+            "outcome": "polling_failed", "summary": { "total": 2 },
+            "error": "gang watch polling failed: node: connection refused",
+            "code": "unreachable", "host": "node", "retryable": true,
+            "run_id": "r1"
+        })
+    );
+    assert_eq!(
+        super::gang_summary_body("gang", 2, "complete", true, None, None),
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary", "ok": true, "gang_id": "gang",
+            "outcome": "complete", "summary": { "total": 2 }
+        })
+    );
+}
+
 // A gang where every rank exited zero used to announce "killing the gang"
 // once per rank, and then say it was complete.
 #[test]
 fn a_gang_with_nobody_left_to_kill_does_not_announce_a_kill() {
-    assert_eq!(death_event(OnWorkerExit::Kill, 0), "worker_exited");
+    assert_eq!(super::death_event(OnWorkerExit::Kill, 0), "worker_exited");
 }
 
 #[test]
 fn a_worker_dying_while_others_run_still_announces_the_kill() {
     assert_eq!(
-        death_event(OnWorkerExit::Kill, 1),
+        super::death_event(OnWorkerExit::Kill, 1),
         "worker_exited (killing the gang)"
     );
 }
@@ -82,11 +126,94 @@ fn a_worker_dying_while_others_run_still_announces_the_kill() {
 #[test]
 fn the_other_policies_say_what_they_do() {
     assert_eq!(
-        death_event(OnWorkerExit::Notify, 2),
+        super::death_event(OnWorkerExit::Notify, 2),
         "worker_exited (survivors left running)"
     );
     assert_eq!(
-        death_event(OnWorkerExit::Ignore, 2),
+        super::death_event(OnWorkerExit::Ignore, 2),
         "worker_exited (ignored)"
     );
+}
+
+#[test]
+fn only_a_settled_watch_end_allows_sync_after() {
+    use spacedeck::ops::WatchLifecycle;
+
+    let cases = [
+        (
+            Some(WatchLifecycle::Completed),
+            false,
+            false,
+            "complete",
+            ExitCode::Success,
+            true,
+        ),
+        (
+            Some(WatchLifecycle::Detached),
+            false,
+            false,
+            "cancelled",
+            ExitCode::Cancelled,
+            false,
+        ),
+        (
+            Some(WatchLifecycle::Cancelled),
+            true,
+            true,
+            "cancelled",
+            ExitCode::Cancelled,
+            false,
+        ),
+        (
+            Some(WatchLifecycle::Failed),
+            true,
+            true,
+            "cancellation_incomplete",
+            ExitCode::PartialFailure,
+            false,
+        ),
+        (
+            Some(WatchLifecycle::Failed),
+            false,
+            true,
+            "cancellation_completed",
+            ExitCode::PartialFailure,
+            true,
+        ),
+        (
+            Some(WatchLifecycle::Failed),
+            false,
+            false,
+            "finished_with_failures",
+            ExitCode::PartialFailure,
+            true,
+        ),
+        (
+            None,
+            false,
+            false,
+            "polling_failed",
+            ExitCode::PartialFailure,
+            false,
+        ),
+        (
+            None,
+            true,
+            true,
+            "polling_failed",
+            ExitCode::PartialFailure,
+            false,
+        ),
+    ];
+    for (lifecycle, uncertain, requested, outcome, exit, settled) in cases {
+        assert_eq!(
+            super::watch_end(lifecycle, uncertain, requested),
+            WatchEnd {
+                outcome,
+                exit,
+                settled
+            },
+            "{lifecycle:?} uncertain={uncertain} requested={requested}"
+        );
+    }
 }

@@ -1,19 +1,11 @@
 //! `spacedeck submit`: matrix and gang submission, their failure reports and gang supervision.
 
-use super::admission::{
-    admission_failure, gang_candidates, show_admission, warn_about_unreachable,
-};
-use super::classify::{
-    classify_prepare, classify_submit, drain_failure, failure_summary, prepare_message,
-    submission_error_is_indeterminate,
-};
-use super::drain::{
-    attach_run_id, drain_exit_code, drain_until_interrupted, interrupted, recorder, summarise,
-    warn_to_stderr,
-};
-use super::plan::{matrix_policy_plan, plan};
-use super::transfer::run_sync_hooks;
-use super::watch::watch_selected;
+use super::admission;
+use super::classify;
+use super::drain;
+use super::plan;
+use super::transfer;
+use super::watch;
 use super::{DEFAULT_GANG_WATCH_INTERVAL_SECS, Placement, Printer, SubmitArgs, WatchArgs};
 use crate::error::CliError;
 use spacedeck::Host;
@@ -109,7 +101,9 @@ fn parse_axis_overrides(
 /// Whether a shared submit error leaves target state unknown.
 fn submit_error_is_indeterminate(error: &spacedeck::schedule::SubmitError) -> bool {
     match error {
-        spacedeck::schedule::SubmitError::Client(error) => submission_error_is_indeterminate(error),
+        spacedeck::schedule::SubmitError::Client(error) => {
+            classify::submission_error_is_indeterminate(error)
+        }
         spacedeck::schedule::SubmitError::ManifestStoreIndeterminate { .. }
         | spacedeck::schedule::SubmitError::TokenExecutionUnknown { .. }
         | spacedeck::schedule::SubmitError::PreLaunchHook { .. }
@@ -174,17 +168,17 @@ pub async fn submit(
             if message.contains(&original.message) && original.code.is_some() =>
         {
             CliError {
-                message: prepare_message(&args.manifest, &e),
+                message: classify::prepare_message(&args.manifest, &e),
                 ..original
             }
         }
-        _ => classify_prepare(&args.manifest, &e),
+        _ => classify::classify_prepare(&args.manifest, &e),
     })?;
 
     let placement = Placement::of(prepared.manifest().manifest.on.as_str(), prepared.hosts());
     let mut options = submit_options(config, args.token.clone(), args.allow_degraded, args.drain);
     let run_id = spacedeck::schedule::submission_run_id(&prepared, &options)
-        .map_err(|error| classify_submit(&error))?;
+        .map_err(|error| classify::classify_submit(&error))?;
     options.run_id = Some(run_id.clone());
     if args.plan {
         plan_submission(cli, &prepared, config, &run_id).await?;
@@ -192,7 +186,7 @@ pub async fn submit(
     }
 
     let authority = config.token_authority.as_ref().ok_or_else(|| {
-        classify_submit(&spacedeck::schedule::SubmitError::RunCoordinationRequired)
+        classify::classify_submit(&spacedeck::schedule::SubmitError::RunCoordinationRequired)
     })?;
 
     let transport = crate::transport_for(cli)?;
@@ -238,11 +232,11 @@ async fn plan_submission(
             let policy_plan = if prepared.manifest.manifest.policy().is_active() {
                 let transport = crate::transport_for(cli)?;
                 let client = JobClient::new(&transport);
-                Some(matrix_policy_plan(&client, prepared, config).await)
+                Some(plan::matrix_policy_plan(&client, prepared, config).await)
             } else {
                 None
             };
-            plan(
+            plan::plan(
                 cli.json,
                 &prepared.manifest,
                 &prepared.planned,
@@ -256,8 +250,12 @@ async fn plan_submission(
         spacedeck::schedule::PreparedSubmission::Gang(prepared) => {
             let transport = crate::transport_for(cli)?;
             let client = JobClient::new(&transport);
-            let (candidates, unreachable, capacity_policies, refused) =
-                gang_candidates(&client, &prepared.hosts, config.defaults.max_concurrent).await;
+            let (candidates, unreachable, capacity_policies, refused) = admission::gang_candidates(
+                &client,
+                &prepared.hosts,
+                config.defaults.max_concurrent,
+            )
+            .await;
             // As admission does: a rank that can only land on a host
             // that is not its pinned machine refuses; otherwise it is named.
             for error in refused {
@@ -287,10 +285,14 @@ async fn plan_submission(
                     Some(prepared.max_parallel),
                 )
                 .map_err(|error| {
-                    admission_failure(&error.to_string(), &unreachable, prepared.hosts.len())
+                    admission::admission_failure(
+                        &error.to_string(),
+                        &unreachable,
+                        prepared.hosts.len(),
+                    )
                 })?;
-            warn_about_unreachable(cli, &unreachable);
-            show_admission(
+            admission::warn_about_unreachable(cli, &unreachable);
+            admission::show_admission(
                 cli,
                 &prepared.manifest,
                 &prepared.plan,
@@ -343,14 +345,14 @@ async fn submit_matrix(
         run_id: Some(run_id.as_str().to_owned()),
         placed: std::sync::atomic::AtomicUsize::new(0),
     };
-    let observer = recorder(
+    let observer = drain::recorder(
         &printer,
         context.ledger.clone(),
         &prepared.manifest.manifest.name,
         context.config,
-        &warn_to_stderr,
+        &drain::warn_to_stderr,
     );
-    let submitted = Box::pin(drain_until_interrupted(
+    let submitted = Box::pin(drain::drain_until_interrupted(
         spacedeck::schedule::submit_prepared_with_run_authority_and_hook(
             client,
             submission,
@@ -359,7 +361,7 @@ async fn submit_matrix(
             context.inventory,
             &observer,
             || async {
-                run_sync_hooks(
+                transfer::run_sync_hooks(
                     context.cli,
                     context.config,
                     context.hosts_for,
@@ -376,7 +378,7 @@ async fn submit_matrix(
     ))
     .await;
     let code = match submitted {
-        None => interrupted(
+        None => drain::interrupted(
             context.cli,
             "submit",
             &printer,
@@ -385,10 +387,12 @@ async fn submit_matrix(
         Some(Err(error)) => report_matrix_submit_failure(context.cli, &printer, &error),
         Some(Ok(submitted)) => {
             if submitted.run_id != *run_id {
-                return Err(CliError::total_failure(
+                let code = report_uninterpretable_result(
+                    context.cli,
+                    &printer,
                     "coordinated submit returned a different run identity than its plan",
-                )
-                .with_code(ErrorCode::Internal));
+                );
+                return Ok((code, Placement::of(&prepared.expression, &prepared.hosts)));
             }
             match submitted.outcome {
                 spacedeck::schedule::SubmittedSubmission::AlreadyDone { owner } => {
@@ -406,7 +410,7 @@ async fn submit_matrix(
                         report.stored_on.as_deref(),
                         &report.prune_failed,
                     );
-                    summarise(
+                    drain::summarise(
                         context.cli.json,
                         "submit",
                         &report.report,
@@ -415,18 +419,38 @@ async fn submit_matrix(
                         Some(submitted.run_id.as_str()),
                     );
                     after_the_drain(context, prepared, context.args.drain).await;
-                    drain_exit_code(&report.report)
+                    drain::drain_exit_code(&report.report)
                 }
-                spacedeck::schedule::SubmittedSubmission::Gang(_) => {
-                    return Err(CliError::total_failure(
-                        "core returned a gang result for a matrix manifest; refusing to interpret it",
-                    )
-                    .with_code(ErrorCode::Internal));
-                }
+                spacedeck::schedule::SubmittedSubmission::Gang(_) => report_uninterpretable_result(
+                    context.cli,
+                    &printer,
+                    "core returned a gang result for a matrix manifest; refusing to interpret it",
+                ),
             }
         }
     };
     Ok((code, Placement::of(&prepared.expression, &prepared.hosts)))
+}
+
+/// Closes a matrix submit on a core result this client cannot interpret.
+///
+/// Placement records may already be written, so the close is the failed
+/// `summary` every drain failure gets; it used to be the bare error
+/// envelope, and the stream did not end in a `summary`. What the targets
+/// hold is unknown, so the failure is indeterminate and total.
+fn report_uninterpretable_result(cli: &crate::Cli, printer: &Printer, message: &str) -> ExitCode {
+    let error = CliError::total_failure(message).with_code(ErrorCode::Internal);
+    if cli.json {
+        let mut body = classify::failure_summary("submit", &error, printer.anything_placed(), true);
+        drain::attach_run_id(&mut body, printer.run_id.as_deref());
+        println!("{body}");
+    } else {
+        if let Some(run_id) = printer.run_id.as_deref() {
+            eprintln!("run {run_id}");
+        }
+        eprintln!("spacedeck: {message}");
+    }
+    ExitCode::TotalFailure
 }
 
 fn report_matrix_submit_failure(
@@ -435,18 +459,18 @@ fn report_matrix_submit_failure(
     error: &spacedeck::schedule::SubmitError,
 ) -> ExitCode {
     if let spacedeck::schedule::SubmitError::Client(error) = error {
-        return drain_failure(cli, "submit", printer, error, true);
+        return classify::drain_failure(cli, "submit", printer, error, true);
     }
     let indeterminate = submit_error_is_indeterminate(error);
-    let classified = classify_submit(error);
+    let classified = classify::classify_submit(error);
     if cli.json {
-        let mut body = failure_summary(
+        let mut body = classify::failure_summary(
             "submit",
             &classified,
             printer.anything_placed(),
             indeterminate,
         );
-        attach_run_id(&mut body, printer.run_id.as_deref());
+        drain::attach_run_id(&mut body, printer.run_id.as_deref());
         println!("{body}");
     } else {
         if let Some(run_id) = printer.run_id.as_deref() {
@@ -481,7 +505,7 @@ async fn after_the_drain(
         // usage error: by this point the jobs have run, and 2 is reserved for
         // "nothing was executed". A `sync_after` that could not fetch
         // results leaves the drain's own outcome as the exit code.
-        if let Err(error) = run_sync_hooks(
+        if let Err(error) = transfer::run_sync_hooks(
             context.cli,
             context.config,
             context.hosts_for,
@@ -578,7 +602,7 @@ async fn gang_before_launch(
     context: &SubmitContext<'_>,
     prepared: &spacedeck::schedule::PreparedGang,
 ) -> Result<(), spacedeck::schedule::SubmitError> {
-    run_sync_hooks(
+    transfer::run_sync_hooks(
         context.cli,
         context.config,
         context.hosts_for,
@@ -602,7 +626,7 @@ fn report_gang_failure(
 ) -> (ExitCode, Placement) {
     let indeterminate = submit_error_is_indeterminate(error);
     let placed = observer.anything_placed();
-    let classified = classify_submit(error);
+    let classified = classify::classify_submit(error);
     let code = if indeterminate || placed {
         // A gang is all-or-nothing: a rank that was placed is unwound by the
         // core before this reports, so a failure with ranks placed is total.
@@ -613,7 +637,7 @@ fn report_gang_failure(
         classified.exit
     };
     if context.cli.json {
-        let mut body = failure_summary("submit", &classified, placed, indeterminate);
+        let mut body = classify::failure_summary("submit", &classified, placed, indeterminate);
         if let Some(map) = body.as_object_mut() {
             map.insert("kind".to_owned(), serde_json::json!("gang"));
             map.insert("run_id".to_owned(), serde_json::json!(run_id));
@@ -639,7 +663,7 @@ async fn finish_gang_submission(
     authority: &spacedeck::token::TokenAuthority,
     run_id: &spacedeck::run::RunId,
 ) -> Result<(ExitCode, Placement), CliError> {
-    show_admission(
+    admission::show_admission(
         context.cli,
         &prepared.manifest,
         &prepared.plan,
@@ -785,7 +809,7 @@ fn report_idempotent(cli: &crate::Cli, token: &str, owner: &str, run_id: Option<
             "token": token,
             "owner": owner,
         });
-        attach_run_id(&mut body, run_id);
+        drain::attach_run_id(&mut body, run_id);
         println!("{body}");
     } else {
         if let Some(run_id) = run_id {
@@ -821,7 +845,8 @@ fn core_resolver(
     move |expression| hosts_for(expression).map_err(|error| error.message)
 }
 
-/// Supervises a launched gang until it settles, then runs its `sync_after`.
+/// Supervises a launched gang until it settles, then runs its `sync_after`
+/// if it did.
 ///
 /// `--drain` used to return having done nothing but launch, while reporting
 /// `"supervised": true` and — worse — suppressing the unsupervised warning,
@@ -845,41 +870,49 @@ async fn supervise_gang(
             .unwrap_or_else(|| manifest.manifest.on.clone()),
         interval: DEFAULT_GANG_WATCH_INTERVAL_SECS,
     };
-    let transport = crate::transport_for(context.cli)?;
-    let client = JobClient::with_authority(&transport, authority.clone());
-    let code = watch_selected(
-        context.cli,
-        &watch_args,
-        &client,
-        authority,
-        context.inventory,
-        selected_hosts,
-        run_id,
-        spacedeck::ops::ReadBounds::of(context.config),
-    )
-    .await?;
-
-    // The last rank has reached a terminal state, which is where `sync_after`
-    // is documented to fire. Not fatal: the ranks have run and their results
-    // are on the fleet whether or not collecting them worked.
-    // Reported, not fatal, and specifically never a usage error: by this point
-    // the jobs have run, and 2 is reserved for "nothing was executed". A
-    // `sync_after` that could not fetch results leaves the drain's own outcome
-    // as the exit code.
-    if let Err(error) = run_sync_hooks(
+    // The gang's records are already written, so a failure to supervise it
+    // closes the stream rather than leaving through the error envelope.
+    let supervised = async {
+        let transport = crate::transport_for(context.cli)?;
+        let client = JobClient::with_authority(&transport, authority.clone());
+        watch::watch_selected(
+            context.cli,
+            &watch_args,
+            &client,
+            authority,
+            context.inventory,
+            selected_hosts,
+            run_id,
+            spacedeck::ops::ReadBounds::of(context.config),
+        )
+        .await
+    }
+    .await;
+    let end = match supervised {
+        Ok(end) => end,
+        // The ranks were launched, so the exit is 1, as for a watch whose
+        // polling failed, and never the error's own: its 2 would say that
+        // nothing was executed.
+        Err(error) => {
+            watch::close_failed_supervision(
+                context.cli,
+                &watch_args.gang_id,
+                run_id.as_str(),
+                &error,
+            );
+            watch::note_skipped_sync_after(&manifest.manifest.sync_after, "polling_failed");
+            return Ok(ExitCode::PartialFailure);
+        }
+    };
+    watch::gang_sync_after(
         context.cli,
         context.config,
         context.hosts_for,
         &manifest.manifest.sync_after,
-        "sync_after",
-        false,
+        end,
     )
-    .await
-    {
-        eprintln!("spacedeck: sync_after: {error}");
-    }
-
-    Ok(code)
+    .await;
+    Ok(end.exit)
 }
 
 #[cfg(test)]

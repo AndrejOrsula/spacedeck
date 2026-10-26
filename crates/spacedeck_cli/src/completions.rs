@@ -5,7 +5,8 @@
 //! Inventory values are read at completion time because they belong to the
 //! user's configuration, not to the binary.
 
-use std::{fmt::Write as _, io};
+use std::fmt::Write as _;
+use std::io;
 
 /// Writes the completion script for the requested shell to stdout.
 pub fn emit(command: &mut clap::Command, shell: clap_complete::Shell) {

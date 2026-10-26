@@ -643,7 +643,7 @@ fn cli_watch_session_first_read_failures_close_once_with_typed_metadata() {
         let fixture = Fixture::new();
         fixture.set_mode(mode);
         let output = fixture.run(&["--json", "watch-session", "local/peek-session"]);
-        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+        assert_eq!(output.status.code(), Some(3), "{mode}: {output:?}");
 
         let lines = json_lines(&output);
         assert_eq!(lines.len(), 1, "{mode}: expected one closing record");
@@ -659,7 +659,7 @@ fn cli_watch_session_pane_then_error_closes_once_without_an_envelope() {
         let fixture = Fixture::new();
         fixture.set_mode(mode);
         let output = fixture.run(&["--json", "watch-session", "local/peek-session"]);
-        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+        assert_eq!(output.status.code(), Some(3), "{mode}: {output:?}");
 
         let lines = json_lines(&output);
         assert_eq!(lines.len(), 2, "{mode}: expected pane and close records");

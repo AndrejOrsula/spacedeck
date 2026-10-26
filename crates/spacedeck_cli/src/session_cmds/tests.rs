@@ -1,0 +1,172 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::WatchSessionEvent;
+use super::list::sessions_exit_code;
+use super::shared::backend_hint;
+use crate::error::CliError;
+use spacedeck::contract::ExitCode;
+use spacedeck::jobs::JobClientError;
+use spacedeck::session::Backend;
+use spacedeck::transport::TransportError;
+
+/// And the `jobs` rule: only a listing that reached no host failed.
+/// A host that answered with nothing is an answer, even beside one that
+/// could not be asked.
+#[test]
+fn a_sessions_listing_fails_only_when_it_reached_no_host() {
+    assert_eq!(sessions_exit_code(2, 2), ExitCode::TotalFailure);
+    assert_eq!(sessions_exit_code(1, 1), ExitCode::TotalFailure);
+    // One host answered "no sessions", one was down: partial, still 0,
+    // with the down host counted in `summary.unreachable`.
+    assert_eq!(sessions_exit_code(2, 1), ExitCode::Success);
+    assert_eq!(sessions_exit_code(2, 0), ExitCode::Success);
+    assert_eq!(sessions_exit_code(0, 0), ExitCode::Success);
+}
+
+/// The hint is optional, and a name that is not a backend is refused rather
+/// than ignored: a typo that silently meant "look everywhere" would peek at
+/// the wrong multiplexer and report the session missing.
+#[test]
+fn a_backend_hint_is_optional_and_a_typo_is_refused() {
+    assert_eq!(backend_hint(None).unwrap(), None);
+    assert_eq!(backend_hint(Some("tmux")).unwrap(), Some(Backend::Tmux));
+    assert_eq!(backend_hint(Some("zellij")).unwrap(), Some(Backend::Zellij));
+    let error = backend_hint(Some("screeen")).unwrap_err();
+    assert!(error.contains("screeen"), "{error}");
+    assert!(error.contains("not a known session backend"), "{error}");
+}
+
+#[test]
+fn pane_event_preserves_the_existing_wire_fields_and_bytes_as_text() {
+    let event = WatchSessionEvent::pane("edge", "dev", Backend::Zellij, b"ok\n\xff");
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "pane",
+            "host": "edge",
+            "session": "dev",
+            "backend": "zellij",
+            "text": "ok\n�",
+        })
+    );
+
+    let wire = serde_json::to_string(&event).unwrap();
+    assert!(!wire.contains('\n'), "pane events are one NDJSON record");
+    assert_eq!(
+        serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
+        event
+    );
+}
+
+#[test]
+fn read_error_summary_preserves_error_without_a_synthetic_counts_object() {
+    let event = WatchSessionEvent::error(CliError::usage("session ended"));
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary",
+            "ok": false,
+            "error": "session ended",
+        })
+    );
+    assert!(value.get("summary").is_none());
+    let wire = serde_json::to_string(&event).unwrap();
+    assert!(
+        !wire.contains('\n'),
+        "error summaries are one NDJSON record"
+    );
+    assert_eq!(
+        serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
+        event
+    );
+}
+
+#[test]
+fn read_error_summary_preserves_transport_host_and_source_retryability() {
+    for (source, retryable) in [
+        (
+            TransportError::Unreachable {
+                host: "edge".to_owned(),
+                message: "offline".to_owned(),
+            },
+            true,
+        ),
+        (
+            TransportError::AuthFailed {
+                host: "edge".to_owned(),
+                message: "refused".to_owned(),
+            },
+            false,
+        ),
+    ] {
+        let message = source.to_string();
+        let event = WatchSessionEvent::error(CliError::from(JobClientError::Transport(source)));
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "summary",
+                "ok": false,
+                "error": message,
+                "code": "unreachable",
+                "host": "edge",
+                "retryable": retryable,
+            })
+        );
+        let wire = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
+            event
+        );
+    }
+}
+
+#[test]
+fn legacy_watch_summaries_decode_without_inventing_error_metadata() {
+    for value in [
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary",
+            "ok": false,
+            "error": "session ended",
+        }),
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary",
+            "ok": false,
+            "summary": { "total": 1, "cancelled": 1 },
+        }),
+    ] {
+        let event = serde_json::from_value::<WatchSessionEvent>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), value);
+    }
+}
+
+#[test]
+fn cancellation_summary_preserves_the_existing_counts_object() {
+    let event = WatchSessionEvent::cancelled();
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary",
+            "ok": false,
+            "summary": { "total": 1, "cancelled": 1 },
+        })
+    );
+    assert!(value.get("error").is_none());
+    let wire = serde_json::to_string(&event).unwrap();
+    assert!(
+        !wire.contains('\n'),
+        "cancellation summaries are one NDJSON record"
+    );
+    assert_eq!(
+        serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
+        event
+    );
+}

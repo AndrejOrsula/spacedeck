@@ -1,7 +1,13 @@
 //! Log read and log-follow tests.
 
-use super::*;
+use base64::Engine as _;
 
+use crate::inventory::Host;
+use crate::job::{JobId, JobStatus, StateRoot};
+use crate::jobs::{
+    JobClient, JobClientError, LOG_FOLLOW_CHUNK_BYTES, LogFollowEnd, LogFollowReport,
+};
+use crate::transport::{Transport, TransportError};
 use tokio::sync::mpsc;
 
 use crate::transport::Chunk;
@@ -21,7 +27,7 @@ impl Transport for FollowTransport {
         _stdin: Option<&'a [u8]>,
     ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
     {
-        let probe = follow_probe();
+        let probe = super::follow_probe();
         Box::pin(async move { Ok(probe) })
     }
 
@@ -59,7 +65,7 @@ impl Transport for CountingFollowTransport {
     ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
     {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async move { Ok(follow_probe()) })
+        Box::pin(async move { Ok(super::follow_probe()) })
     }
 
     fn exec_streaming<'a>(
@@ -71,7 +77,7 @@ impl Transport for CountingFollowTransport {
     ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
     {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async move { Ok(follow_probe()) })
+        Box::pin(async move { Ok(super::follow_probe()) })
     }
 }
 
@@ -84,7 +90,7 @@ async fn zero_byte_log_follow_is_rejected_before_transport() {
     let (sender, _receiver) = mpsc::channel(1);
     let result = client
         .log_follow(
-            &follow_host(),
+            &super::follow_host(),
             &JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
             false,
             0,
@@ -140,7 +146,7 @@ async fn log_follow_decodes_split_frames_and_returns_terminal_summary() {
     let (sender, mut receiver) = mpsc::channel(2);
     let report = client
         .log_follow(
-            &follow_host(),
+            &super::follow_host(),
             &JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
             false,
             0,
@@ -176,7 +182,7 @@ impl Transport for LongLivedFollowTransport {
         _stdin: Option<&'a [u8]>,
     ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
     {
-        Box::pin(async move { Ok(follow_probe()) })
+        Box::pin(async move { Ok(super::follow_probe()) })
     }
 
     fn exec_streaming<'a>(
@@ -216,7 +222,7 @@ async fn log_follow_delivers_records_before_the_long_lived_channel_ends() {
     };
     let client = JobClient::new(&transport);
     let (sender, mut receiver) = mpsc::channel(1);
-    let host = follow_host();
+    let host = super::follow_host();
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
     let mut follow =
         Box::pin(client.log_follow(&host, &id, false, 0, LOG_FOLLOW_CHUNK_BYTES, sender));
@@ -251,7 +257,7 @@ async fn log_follow_reports_disconnect_with_resume_cursor() {
     let (sender, mut receiver) = mpsc::channel(2);
     let report = client
         .log_follow(
-            &follow_host(),
+            &super::follow_host(),
             &JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
             false,
             0,
@@ -289,7 +295,7 @@ async fn log_follow_rejects_a_truncated_final_frame() {
     let (sender, mut receiver) = mpsc::channel(2);
     let error = client
         .log_follow(
-            &follow_host(),
+            &super::follow_host(),
             &JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
             false,
             0,
@@ -319,7 +325,7 @@ impl Transport for ResumeTransport {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::pin(async move {
             if call == 0 {
-                return Ok(follow_probe());
+                return Ok(super::follow_probe());
             }
             let encoded = base64::engine::general_purpose::STANDARD.encode(" world");
             Ok(crate::transport::ExecOutcome {
@@ -367,7 +373,7 @@ async fn log_follow_disconnect_resumes_with_the_reported_offset() {
     let (sender, mut receiver) = mpsc::channel(2);
     let report = client
         .log_follow(
-            &follow_host(),
+            &super::follow_host(),
             &id,
             false,
             0,
@@ -381,7 +387,7 @@ async fn log_follow_disconnect_resumes_with_the_reported_offset() {
 
     let resumed = client
         .log(
-            &follow_host(),
+            &super::follow_host(),
             &id,
             false,
             report.next_offset,
@@ -412,7 +418,7 @@ impl Transport for DropAwareFollowTransport {
         _stdin: Option<&'a [u8]>,
     ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
     {
-        Box::pin(async move { Ok(follow_probe()) })
+        Box::pin(async move { Ok(super::follow_probe()) })
     }
 
     fn exec_streaming<'a>(
@@ -456,7 +462,7 @@ async fn log_follow_drops_the_transport_when_the_consumer_closes() {
     drop(receiver);
     let report = client
         .log_follow(
-            &follow_host(),
+            &super::follow_host(),
             &JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
             false,
             0,

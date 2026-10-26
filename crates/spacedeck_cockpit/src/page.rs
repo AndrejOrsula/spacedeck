@@ -138,7 +138,10 @@ pub(super) fn page_credentials() -> PageCredentials {
         let _ = history.replace_state_with_url(
             &wasm_bindgen::JsValue::NULL,
             "",
-            Some(&format!("{pathname}{kept}")),
+            Some(&format!(
+                "{pathname}{kept}{}",
+                location.hash().unwrap_or_default()
+            )),
         );
     }
     match from_url.or(handed) {

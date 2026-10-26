@@ -1,7 +1,11 @@
 //! Tests for the `--plan` command previews and policy evidence.
 
 use super::super::test_support::test_host;
-use super::*;
+use std::collections::BTreeMap;
+
+use spacedeck::Host;
+use spacedeck::manifest::Manifest;
+use spacedeck::schedule;
 use spacedeck::telemetry::{HostSample, SessionIdle, SessionSample};
 
 #[test]
@@ -23,7 +27,7 @@ command = "run --algo {algo} --id {job_id} --host {host}"
     let planned = manifest.expand(8).expect("matrix expansion");
     let previews =
         spacedeck::manifest::preview_matrix(&manifest, &planned).expect("command preview");
-    let body = preview_json(&previews[0]);
+    let body = super::preview_json(&previews[0]);
 
     assert_eq!(body["axes"]["algo"], "ppo");
     assert_eq!(
@@ -53,7 +57,7 @@ command = ["train", "{rank}", "{role}", "{host}", "{job_id}", "{coord}", "{{.ID}
     .expect("gang manifest");
     let plan = spacedeck::gang::GangPlan::from_manifest(&manifest).expect("gang plan");
     let previews = plan.command_previews().expect("gang previews");
-    let body = preview_json(&previews[1]);
+    let body = super::preview_json(&previews[1]);
 
     assert_eq!(body["rank"], 1);
     assert_eq!(body["require"], serde_json::json!(["gpu"]));
@@ -102,14 +106,14 @@ fn recorded_room<'a>(hosts: &'a [Host], missing: &str) -> Vec<schedule::Candidat
                 ..HostSample::default()
             };
             match host.name.as_str() {
-                "queue1" => sample.sessions.push(old("ardan", 4)),
+                "queue1" => sample.sessions.push(old("tenant", 4)),
                 "queue5" => {
                     sample
                         .sessions
-                        .extend((1..=7).map(|line| old("aatiyaa", line)));
-                    sample.sessions.push(old("goodwin", 8));
+                        .extend((1..=7).map(|line| old("visitor", line)));
+                    sample.sessions.push(old("lodger", 8));
                 }
-                "queue8" => sample.sessions.push(old("ardan", 2)),
+                "queue8" => sample.sessions.push(old("tenant", 2)),
                 _ => {}
             }
             schedule::Candidate {
@@ -151,7 +155,7 @@ command = ["true"]
             probed: "bbbb".to_owned(),
         },
     }];
-    let evidence = policy_evidence(
+    let evidence = super::policy_evidence(
         &room,
         &refused,
         &manifest.manifest.policy(),
@@ -199,7 +203,7 @@ slots_per_job = 1
     )
     .expect("policy manifest");
     let planned = manifest.expand(8).expect("matrix expansion");
-    let evidence = policy_evidence(
+    let evidence = super::policy_evidence(
         &room,
         &[],
         &manifest.manifest.policy(),
@@ -211,7 +215,7 @@ slots_per_job = 1
     );
     let now: jiff::Timestamp = "2026-10-18T12:00Z".parse().unwrap();
 
-    let body = policy_plan_json(&manifest, Some(&evidence), now);
+    let body = super::policy_plan_json(&manifest, Some(&evidence), now);
     assert_eq!(body["window"]["is_open"], false);
     let verdict = body["window"]["verdict"].as_str().unwrap();
     assert!(verdict.contains("Europe/Paris"), "{verdict}");
@@ -225,9 +229,9 @@ slots_per_job = 1
     assert_eq!(
         excluded,
         [
-            ("queue1", "session ardan on pts/4 idle old"),
+            ("queue1", "session tenant on pts/4 idle old"),
             ("queue5", "free disk 207618048 KiB below 209715200 KiB"),
-            ("queue8", "session ardan on pts/2 idle old"),
+            ("queue8", "session tenant on pts/2 idle old"),
             ("queue7", "no telemetry sample"),
         ]
     );
@@ -249,7 +253,7 @@ slots_per_job = 1
             .all(|host| excluded.iter().all(|(out, _)| out != host))
     );
 
-    let text = policy_plan_text(&manifest, Some(&evidence), now);
+    let text = super::policy_plan_text(&manifest, Some(&evidence), now);
     assert!(
         text.lines()
             .any(|line| line == format!("  window: {verdict}")),
@@ -301,7 +305,7 @@ slots_per_job = 1
     )
     .expect("policy manifest");
     let planned = manifest.expand(8).expect("matrix expansion");
-    let evidence = policy_evidence(
+    let evidence = super::policy_evidence(
         &room,
         &[],
         &manifest.manifest.policy(),
@@ -313,7 +317,7 @@ slots_per_job = 1
     );
     let now: jiff::Timestamp = "2026-10-18T12:00Z".parse().unwrap();
 
-    let body = policy_plan_json(&manifest, Some(&evidence), now);
+    let body = super::policy_plan_json(&manifest, Some(&evidence), now);
     let ranking = &body["ranked_candidates"][0];
     assert_eq!(
         ranking["hosts"],
@@ -334,7 +338,7 @@ slots_per_job = 1
         .collect();
     assert_eq!(excluded, ["queue1", "queue5", "queue8", "queue7"]);
 
-    let text = policy_plan_text(&manifest, Some(&evidence), now);
+    let text = super::policy_plan_text(&manifest, Some(&evidence), now);
     assert!(
         text.lines().any(|line| line
             == "  no room [0]: queue4 (0 free slot(s), the job needs 1), queue9 (lacks required \
@@ -374,7 +378,7 @@ fn a_reserved_host_ranks_only_on_its_days_or_by_name() {
         .expect("policy manifest");
         let planned = manifest.expand(8).expect("matrix expansion");
         let now: jiff::Timestamp = now.parse().unwrap();
-        let evidence = policy_evidence(
+        let evidence = super::policy_evidence(
             &room,
             &[],
             &manifest.manifest.policy(),
@@ -385,8 +389,8 @@ fn a_reserved_host_ranks_only_on_its_days_or_by_name() {
             now,
         );
         (
-            policy_plan_json(&manifest, Some(&evidence), now),
-            policy_plan_text(&manifest, Some(&evidence), now),
+            super::policy_plan_json(&manifest, Some(&evidence), now),
+            super::policy_plan_text(&manifest, Some(&evidence), now),
         )
     };
     let reason = "reserved for sat, sun (Europe/Paris); name the host to use it";

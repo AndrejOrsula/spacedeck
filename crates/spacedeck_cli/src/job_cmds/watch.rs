@@ -2,12 +2,12 @@
 
 use super::classify::{classify_gang_watch, classify_resume, classify_submit};
 use super::drain::attach_run_id;
+use super::transfer::run_sync_hooks;
 use super::{GangWatchEvent, GangWatchSummary, WatchArgs};
 use crate::error::CliError;
 use spacedeck::Host;
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::jobs::JobClient;
-use spacedeck::ops::run_gang_watch;
 
 /// The `summary` that closes a `watch`.
 ///
@@ -22,20 +22,70 @@ fn close_gang_stream(
     outcome: &str,
     ok: bool,
     run_id: Option<&str>,
+    failure: Option<&CliError>,
 ) {
     if !cli.json {
         return;
     }
+    println!(
+        "{}",
+        gang_summary_body(gang_id, total, outcome, ok, run_id, failure)
+    );
+}
+
+/// The closing `summary` record of a gang stream. A failure travels with
+/// its class, as the verb's error envelope would carry it; the
+/// record had only `outcome: polling_failed` and the sentence went to
+/// stderr alone.
+fn gang_summary_body(
+    gang_id: &str,
+    total: usize,
+    outcome: &str,
+    ok: bool,
+    run_id: Option<&str>,
+    failure: Option<&CliError>,
+) -> serde_json::Value {
     let event = GangWatchEvent::Summary {
         schema: spacedeck::contract::SCHEMA.to_owned(),
         ok,
         gang_id: gang_id.to_owned(),
         outcome: outcome.to_owned(),
         summary: GangWatchSummary { total },
+        error: failure.map(|error| error.message.clone()),
+        code: failure.and_then(|error| error.code),
+        host: failure.and_then(|error| error.host.clone()),
+        retryable: failure.and_then(|error| error.retryable),
     };
     let mut body = serde_json::json!(event);
     attach_run_id(&mut body, run_id);
-    println!("{body}");
+    body
+}
+
+/// Closes a gang stream whose supervision failed after the stream had
+/// begun: `submit --drain` and `resume` have already written the gang's
+/// records when the watch's first read fails.
+///
+/// The close is the one a failed poll gets, `outcome: polling_failed` with
+/// the failure's class, and the sentence also goes to stderr. The failure
+/// used to leave through the error envelope, which is not a `summary`, so
+/// the stream did not end in one. The caller chooses the exit, because
+/// only it knows whether this run launched anything.
+pub(super) fn close_failed_supervision(
+    cli: &crate::Cli,
+    gang_id: &str,
+    run_id: &str,
+    error: &CliError,
+) {
+    eprintln!("spacedeck: {}", error.message);
+    close_gang_stream(
+        cli,
+        gang_id,
+        0,
+        "polling_failed",
+        false,
+        Some(run_id),
+        Some(error),
+    );
 }
 
 /// The label a worker's exit is announced under.
@@ -149,7 +199,9 @@ pub async fn watch(
                 spacedeck::ops::snapshot_gang_watch(&client, selected_hosts, &spec, bounds)
                     .await
                     .map_err(classify_gang_watch)?;
-            return watch_snapshot(cli, args, selected_hosts, &client, snapshot).await;
+            return watch_snapshot(cli, args, selected_hosts, &client, snapshot)
+                .await
+                .map(|end| end.exit);
         }
         Err(error) => return Err(classify_resume(error, &args.on)),
     };
@@ -173,6 +225,84 @@ pub async fn watch(
         bounds,
     )
     .await
+    .map(|end| end.exit)
+}
+
+/// How a supervised gang watch ended, for a caller with work after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WatchEnd {
+    /// The closing summary's `outcome`.
+    pub(super) outcome: &'static str,
+    /// The exit the watch alone would return.
+    pub(super) exit: ExitCode,
+    /// Every rank is known to have reached a terminal state, which is where
+    /// a manifest's `sync_after` is documented to run. A detached,
+    /// uncertainly cancelled or unpolled gang may still be running.
+    pub(super) settled: bool,
+}
+
+/// Runs a supervised gang's `sync_after` once its watch has ended.
+///
+/// Only a settled gang has reached the point the hook is documented for. A
+/// Ctrl-C detaches from ranks that keep running, and an uncertain cancellation
+/// or a watch that stopped polling leaves them unknown, so collecting results
+/// then would copy a run that may still be writing them. Not fatal
+/// either way: the ranks were launched, and 2 is reserved for "nothing was
+/// executed", so the watch's own exit stands.
+pub(super) async fn gang_sync_after(
+    cli: &crate::Cli,
+    config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, CliError>,
+    hooks: &[String],
+    end: WatchEnd,
+) {
+    if !end.settled {
+        note_skipped_sync_after(hooks, end.outcome);
+        return;
+    }
+    if let Err(error) = run_sync_hooks(cli, config, hosts_for, hooks, "sync_after", false).await {
+        eprintln!("spacedeck: sync_after: {error}");
+    }
+}
+
+/// Says on stderr that a gang's `sync_after` did not run because its watch
+/// ended with `outcome` before every rank was known to be terminal.
+pub(super) fn note_skipped_sync_after(hooks: &[String], outcome: &str) {
+    if !hooks.is_empty() {
+        eprintln!(
+            "spacedeck: sync_after ({}) skipped: the gang watch ended {outcome}; run `spacedeck sync <profile>` once its ranks finish",
+            hooks.join(", ")
+        );
+    }
+}
+
+/// Maps a watch's lifecycle, or its polling failure as `None`, to its end.
+fn watch_end(
+    lifecycle: Option<spacedeck::ops::WatchLifecycle>,
+    uncertain_cancellation: bool,
+    requested_cancellation: bool,
+) -> WatchEnd {
+    use spacedeck::ops::WatchLifecycle;
+
+    let (outcome, exit, settled) = match lifecycle {
+        Some(WatchLifecycle::Completed) => ("complete", ExitCode::Success, true),
+        Some(WatchLifecycle::Detached | WatchLifecycle::Cancelled) => {
+            ("cancelled", ExitCode::Cancelled, false)
+        }
+        Some(_) if uncertain_cancellation => {
+            ("cancellation_incomplete", ExitCode::PartialFailure, false)
+        }
+        Some(_) if requested_cancellation => {
+            ("cancellation_completed", ExitCode::PartialFailure, true)
+        }
+        Some(_) => ("finished_with_failures", ExitCode::PartialFailure, true),
+        None => ("polling_failed", ExitCode::PartialFailure, false),
+    };
+    WatchEnd {
+        outcome,
+        exit,
+        settled,
+    }
 }
 
 /// Starts supervision from one selected coordinated run.
@@ -186,7 +316,7 @@ pub(super) async fn watch_selected(
     selected_hosts: &[Host],
     run_id: &spacedeck::run::RunId,
     bounds: spacedeck::ops::ReadBounds,
-) -> Result<ExitCode, CliError> {
+) -> Result<WatchEnd, CliError> {
     let spec = spacedeck::ops::GangWatchSpec {
         gang_id: args.gang_id.clone(),
         run_id: Some(run_id.clone()),
@@ -214,9 +344,7 @@ async fn watch_snapshot(
     hosts: &[Host],
     client: &JobClient<'_>,
     snapshot: spacedeck::ops::GangWatchSnapshot,
-) -> Result<ExitCode, CliError> {
-    use spacedeck::ops::WatchLifecycle;
-
+) -> Result<WatchEnd, CliError> {
     // Keep output identity independent of the snapshot moved into the watch
     // future. The closure needs this stable borrow for its full polling life.
     let selected_run_id = snapshot.run_id.clone();
@@ -227,7 +355,7 @@ async fn watch_snapshot(
     let mut requested_cancellation = false;
     let mut uncertain_cancellation = false;
     let result = {
-        let operation = run_gang_watch(
+        let operation = spacedeck::ops::run_gang_watch(
             client,
             hosts.to_vec(),
             snapshot,
@@ -256,30 +384,31 @@ async fn watch_snapshot(
             }
         }
     };
-    let (outcome, code) = match result {
-        Ok(result) => match result.lifecycle {
-            WatchLifecycle::Completed => ("complete", ExitCode::Success),
-            WatchLifecycle::Detached | WatchLifecycle::Cancelled => {
-                ("cancelled", ExitCode::Cancelled)
-            }
-            _ if uncertain_cancellation => ("cancellation_incomplete", ExitCode::PartialFailure),
-            _ if requested_cancellation => ("cancellation_completed", ExitCode::PartialFailure),
-            _ => ("finished_with_failures", ExitCode::PartialFailure),
-        },
+    let mut failure = None;
+    let lifecycle = match result {
+        Ok(result) => Some(result.lifecycle),
         Err(error) => {
-            eprintln!("spacedeck: {error}");
-            ("polling_failed", ExitCode::PartialFailure)
+            // The sentence keeps its "gang watch polling failed" context;
+            // the class is the inner failure's.
+            let sentence = error.to_string();
+            let mut error = classify_gang_watch(error);
+            error.message = sentence;
+            eprintln!("spacedeck: {}", error.message);
+            failure = Some(error);
+            None
         }
     };
+    let end = watch_end(lifecycle, uncertain_cancellation, requested_cancellation);
     close_gang_stream(
         cli,
         &args.gang_id,
         total,
-        outcome,
-        code == ExitCode::Success,
+        end.outcome,
+        end.exit == ExitCode::Success,
         run_id,
+        failure.as_ref(),
     );
-    Ok(code)
+    Ok(end)
 }
 
 #[cfg(test)]

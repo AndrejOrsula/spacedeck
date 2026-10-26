@@ -3,8 +3,8 @@
 # Requires the project's ./release-gate.sh entry point.
 [manifest]
 name = "release-gate"
-on = "%gpu"
-require = ["gpu"]
+on = "%release-gate"
+require = ["gpu", "release-gate"]
 slots_per_job = 1
 
 max_parallel = 1

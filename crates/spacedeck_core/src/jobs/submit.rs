@@ -1,16 +1,15 @@
 //! Job submission: workflow guards, leases, deterministic reconciliation and launch.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::capability::{Capabilities, JobSupport};
 use crate::inventory::Host;
 use crate::job::{JobId, JobMeta, StateRoot};
-use crate::launch::{self, LaunchSpec, claim_slots_script, launch};
+use crate::launch::{self, LaunchSpec};
 use crate::manifest::RenderedCommand;
 use crate::transport::TransportError;
 
-use super::clock::now_rfc3339;
-use super::meta::existing_job_probe_script;
 use super::{
     ExistingJobState, HostContext, JobClient, JobClientError, SubmitOrigin, SubmitRequest,
 };
@@ -199,11 +198,14 @@ impl JobClient<'_> {
         host: &Host,
         request: &SubmitRequest,
     ) -> Result<(JobId, SubmitOrigin), JobClientError> {
-        let guarded_command = prepare_workflow_command(host, request)?;
-        let mut effective_request = request.clone();
-        if let Some(command) = guarded_command {
-            effective_request.command = command;
-        }
+        let effective_request = match prepare_workflow_command(host, request)? {
+            Some(command) => {
+                let mut request = request.clone();
+                request.command = command;
+                Cow::Owned(request)
+            }
+            None => Cow::Borrowed(request),
+        };
         let context = self.context(host).await?;
         check_current_workflow_context(host, &context, &effective_request)?;
         Self::check_job_support(host, &context, &effective_request)?;
@@ -287,7 +289,7 @@ impl JobClient<'_> {
         context: &HostContext,
         id: &JobId,
     ) -> Result<ExistingJobState, JobClientError> {
-        let script = existing_job_probe_script(&context.state_root, id);
+        let script = super::meta::existing_job_probe_script(&context.state_root, id);
         let out = match self
             .exec(host, context, "job identity probe", &script, None)
             .await
@@ -555,7 +557,7 @@ impl JobClient<'_> {
                 host,
                 context,
                 "slot claim",
-                &claim_slots_script(&context.state_root, id, request.slots, capacity),
+                &launch::claim_slots_script(&context.state_root, id, request.slots, capacity),
                 None,
             )
             .await
@@ -605,7 +607,7 @@ impl JobClient<'_> {
                 tag: request.tag.clone(),
                 host: host.name.clone(),
                 owner: std::env::var("USER").unwrap_or_default(),
-                submitted_at: now_rfc3339(),
+                submitted_at: super::clock::now_rfc3339(),
                 slots,
                 log_cap_bytes: request.log_cap_bytes,
                 axes: request.axes.clone(),
@@ -640,7 +642,7 @@ impl JobClient<'_> {
         slots: &[String],
         spec: &LaunchSpec,
     ) -> Result<(JobId, SubmitOrigin), JobClientError> {
-        let rendered = match launch(spec) {
+        let rendered = match launch::launch(spec) {
             Ok(rendered) => rendered,
             Err(error) => {
                 // No remote command was sent. The lease owner is ours and can
@@ -981,7 +983,7 @@ fn reconciliation_scripts(
 ) -> Result<(String, String), String> {
     let mut comparison = expected.clone();
     comparison.meta.slots = slots.to_vec();
-    let rendered = launch(&comparison).map_err(|error| error.to_string())?;
+    let rendered = launch::launch(&comparison).map_err(|error| error.to_string())?;
     let terminator = format!("SPACEDECK_EOF_{}", &comparison.job_id.as_str()[3..]);
     let payload =
         extract_launch_heredoc(&rendered.script, "cat >\"$SD_DIR/payload.sh\"", &terminator)
@@ -1092,6 +1094,19 @@ fn tenant_claim_script(state_root: &StateRoot, id: &JobId, cap: usize) -> String
     let _ = writeln!(s, "SD_CAP={cap}");
     let _ = writeln!(s, "SD_LOCK=\"$SD_TROOT/.lock\"");
     let _ = writeln!(s, "SD_LEASE=\"$SD_TROOT/$SD_JOB\"");
+    let _ = writeln!(s, "SD_LOCK_OWNED=0");
+    let _ = writeln!(s, "sd_cleanup() {{");
+    let _ = writeln!(s, "  trap - 0 1 2 3 15");
+    let _ = writeln!(s, "  if [ \"$SD_LOCK_OWNED\" -eq 1 ]; then");
+    let _ = writeln!(s, "    SD_LOCK_OWNED=0");
+    let _ = writeln!(s, "    rmdir \"$SD_LOCK\" 2>/dev/null || :");
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "trap 'sd_cleanup' 0");
+    let _ = writeln!(s, "trap 'exit 129' 1");
+    let _ = writeln!(s, "trap 'exit 130' 2");
+    let _ = writeln!(s, "trap 'exit 131' 3");
+    let _ = writeln!(s, "trap 'exit 143' 15");
     let _ = writeln!(
         s,
         "sd_indeterminate() {{ printf 'result=indeterminate\\n'; exit 0; }}"
@@ -1113,8 +1128,8 @@ fn tenant_claim_script(state_root: &StateRoot, id: &JobId, cap: usize) -> String
     let _ = writeln!(s, "  [ \"$SD_TRIES\" -lt 6 ] || sd_indeterminate");
     let _ = writeln!(s, "  sleep 1");
     let _ = writeln!(s, "done");
+    let _ = writeln!(s, "SD_LOCK_OWNED=1");
     let _ = writeln!(s, "chmod 700 \"$SD_LOCK\" 2>/dev/null || sd_indeterminate");
-    let _ = writeln!(s, "trap 'rmdir \"$SD_LOCK\" 2>/dev/null || :' 0 1 2 3 15");
     // Re-submitting an already admitted id is idempotent and does not consume a
     // second tenant slot.
     let _ = writeln!(

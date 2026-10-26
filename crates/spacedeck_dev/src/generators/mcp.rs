@@ -253,6 +253,8 @@ fn render_tool(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
         return Ok(());
     };
 
+    // An argument may name a definition in the schema's own `$defs`.
+    let document = tool.input_schema.as_ref();
     let _ = writeln!(out, "| Argument | Type | Required | What it does |");
     let _ = writeln!(out, "|----------|------|----------|--------------|");
     for (name, schema) in properties {
@@ -272,7 +274,7 @@ fn render_tool(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
         let _ = writeln!(
             out,
             "| `{name}` | `{}` | {} | {} |",
-            escape(&type_of(schema)),
+            escape(&named_type_of(document, schema)),
             if required.contains(&name.as_str()) {
                 "yes"
             } else {
@@ -307,44 +309,44 @@ fn render_answer(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
             ),
         ));
     };
-    let schema = serde_json::Value::Object(schema.clone());
-    let shapes: Vec<&serde_json::Value> = schema
+    let shapes = schema
         .get("anyOf")
         .and_then(serde_json::Value::as_array)
-        .map_or_else(|| vec![&schema], |list| list.iter().collect());
+        .map(|list| list.iter().collect::<Vec<_>>());
 
     let mut rendered = 0usize;
     let mut body = String::new();
-    for shape in shapes {
-        // An `anyOf` variant is a `$ref` into `$defs`, because that is how
-        // `schemars` renders a named type inside an untagged enum. Following it
-        // is the difference between "one of two shapes" and naming them.
-        let resolved = resolve(&schema, shape);
-        let Some(properties) = resolved
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
-        else {
-            continue;
+    if let Some(shapes) = shapes {
+        for shape in shapes {
+            // An `anyOf` variant is a `$ref` into `$defs`, because that is how
+            // `schemars` renders a named type inside an untagged enum. Following it
+            // is the difference between "one of two shapes" and naming them.
+            let resolved = resolve(schema, shape);
+            let Some(properties) = resolved
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+            else {
+                continue;
+            };
+            rendered += render_answer_fields(&mut body, schema, properties);
+        }
+    } else {
+        let referenced = schema
+            .get("$ref")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|reference| resolve_reference(schema, reference));
+        let properties = if let Some(resolved) = referenced {
+            resolved
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+        } else {
+            schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
         };
-        if properties.is_empty() {
-            continue;
+        if let Some(properties) = properties {
+            rendered += render_answer_fields(&mut body, schema, properties);
         }
-        rendered += 1;
-        let _ = writeln!(body, "| Field | Type | What it holds |");
-        let _ = writeln!(body, "|-------|------|---------------|");
-        for (name, property) in properties {
-            let doc = property
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            let _ = writeln!(
-                body,
-                "| `{name}` | `{}` | {} |",
-                escape(&answer_type_of(&schema, property)),
-                escape(&doc.split_whitespace().collect::<Vec<_>>().join(" ")),
-            );
-        }
-        body.push('\n');
     }
     if rendered == 0 {
         return Err(Error::unclassifiable(
@@ -362,6 +364,33 @@ fn render_answer(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
     }
     out.push_str(&body);
     Ok(())
+}
+
+/// Writes one answer shape's documented fields and returns whether it rendered.
+fn render_answer_fields(
+    out: &mut String,
+    document: &serde_json::Map<String, serde_json::Value>,
+    properties: &serde_json::Map<String, serde_json::Value>,
+) -> usize {
+    if properties.is_empty() {
+        return 0;
+    }
+    let _ = writeln!(out, "| Field | Type | What it holds |");
+    let _ = writeln!(out, "|-------|------|---------------|");
+    for (name, property) in properties {
+        let doc = property
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "| `{name}` | `{}` | {} |",
+            escape(&named_type_of(document, property)),
+            escape(&doc.split_whitespace().collect::<Vec<_>>().join(" ")),
+        );
+    }
+    out.push('\n');
+    1
 }
 
 /// Whether the tool declares itself read-only.
@@ -419,14 +448,18 @@ fn type_of(schema: &serde_json::Value) -> String {
     }
 }
 
-/// [`type_of`] for an answer field, which may name a definition.
+/// [`type_of`] for an argument or an answer field, which may name a
+/// definition.
 ///
 /// An `Option` of a named enum is `anyOf: [{$ref}, {type: null}]`, and a
 /// plain named enum is a bare `$ref`; both rendered as `object`, so a string
 /// code read as a nested shape. The reference is followed one level into the
 /// document's `$defs`, and a definition that is a set of string constants is
 /// a `string`.
-fn answer_type_of(document: &serde_json::Value, property: &serde_json::Value) -> String {
+fn named_type_of(
+    document: &serde_json::Map<String, serde_json::Value>,
+    property: &serde_json::Value,
+) -> String {
     let target = property
         .get("anyOf")
         .and_then(serde_json::Value::as_array)
@@ -482,19 +515,22 @@ fn with_items(schema: &serde_json::Value, name: &str) -> String {
 /// enum. A reference that names nothing resolves to itself, so the caller sees
 /// a shape with no fields rather than a panic.
 fn resolve<'a>(
-    document: &'a serde_json::Value,
+    document: &'a serde_json::Map<String, serde_json::Value>,
     shape: &'a serde_json::Value,
 ) -> &'a serde_json::Value {
     let Some(reference) = shape.get("$ref").and_then(serde_json::Value::as_str) else {
         return shape;
     };
-    let Some(name) = reference.strip_prefix("#/$defs/") else {
-        return shape;
-    };
-    document
-        .get("$defs")
-        .and_then(|defs| defs.get(name))
-        .unwrap_or(shape)
+    resolve_reference(document, reference).unwrap_or(shape)
+}
+
+/// Resolves a `$defs` reference without constructing an owned schema document.
+fn resolve_reference<'a>(
+    document: &'a serde_json::Map<String, serde_json::Value>,
+    reference: &str,
+) -> Option<&'a serde_json::Value> {
+    let name = reference.strip_prefix("#/$defs/")?;
+    document.get("$defs").and_then(|defs| defs.get(name))
 }
 
 /// Escapes what a Markdown table cell cannot hold literally.
@@ -503,134 +539,4 @@ fn escape(text: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_named_string_enum_answer_field_is_a_string() {
-        let document = serde_json::json!({
-            "$defs": {"ErrorCode": {"type": "string", "enum": ["unreachable"]},
-                      "Status": {"oneOf": [{"const": "ok"}, {"const": "failed"}]}},
-        });
-        let optional =
-            serde_json::json!({"anyOf": [{"$ref": "#/$defs/ErrorCode"}, {"type": "null"}]});
-        assert_eq!(answer_type_of(&document, &optional), "string");
-        let bare = serde_json::json!({"$ref": "#/$defs/Status"});
-        assert_eq!(answer_type_of(&document, &bare), "string");
-    }
-
-    #[test]
-    fn every_tool_and_argument_is_documented() {
-        // The generator fails closed on a tool or argument without prose, so
-        // rendering at all is the assertion. The names are checked too: this
-        // page exists because the MCP spec's hand-written table had drifted from them.
-        let page = McpReference.render().unwrap();
-        for tool in [
-            "fleet_status",
-            "free_slots",
-            "job_cancel",
-            "job_logs",
-            "job_status",
-            "list_sessions",
-            "peek_session",
-            "run",
-            "submit",
-            "sync",
-            "sync_plan",
-        ] {
-            assert!(page.contains(&format!("### `{tool}`")), "{tool} is missing");
-        }
-    }
-
-    #[test]
-    fn the_schema_resource_is_on_the_page() {
-        let page = McpReference.render().unwrap();
-        assert!(
-            page.contains("| `spacedeck://schema` | `application/json` |"),
-            "{page}"
-        );
-        assert!(page.contains("| `spacedeck://jobs` |"), "{page}");
-        assert!(
-            page.contains("| `spacedeck://jobs/{id}/log` | `text/plain` |"),
-            "{page}"
-        );
-    }
-
-    #[test]
-    fn an_argument_the_schema_requires_is_marked_required() {
-        let page = McpReference.render().unwrap();
-        // `submit` requires an idempotency token by design: a retry has
-        // to be able to say it is the same submission.
-        assert!(
-            page.contains("| `idempotency_token` | `string` | yes |"),
-            "{page}"
-        );
-        // And `run` takes its timeout as `timeout_secs`, which is the name 05
-        // did not have.
-        assert!(page.contains("| `timeout_secs` |"), "{page}");
-    }
-
-    #[test]
-    fn a_mutating_tool_is_not_advertised_as_read_only() {
-        let page = McpReference.render().unwrap();
-        for line in page.lines() {
-            if line.starts_with("| [`run`]") || line.starts_with("| [`submit`]") {
-                assert!(line.contains("mutating"), "{line}");
-            }
-            if line.starts_with("| [`watch_heartbeat`]") || line.starts_with("| [`watch_stop`]") {
-                assert!(line.contains("mutating"), "{line}");
-                assert!(!line.contains("plan then confirm"), "{line}");
-            }
-            if line.starts_with("| [`fleet_status`]") {
-                assert!(line.contains("read-only"), "{line}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_explicit_resume_run_id_is_documented_as_always_selecting_that_run() {
-        // `run_id`, when given, selects exactly that run whatever else the
-        // manifest name matches; it is *required* only when the name is
-        // ambiguous. "Selects ... when the manifest name has multiple runs"
-        // read as if it were ignored otherwise.
-        let page = McpReference.render().unwrap();
-        let resume = page
-            .split("### `resume`")
-            .nth(1)
-            .and_then(|rest| rest.split("\n### ").next())
-            .expect("resume is on the page");
-        assert!(
-            !resume.contains("when the manifest name has multiple runs"),
-            "{resume}"
-        );
-        assert!(resume.contains("selects exactly that run"), "{resume}");
-    }
-
-    #[test]
-    fn an_index_row_is_one_line() {
-        // A doc comment is wrapped for source width, and a table row that kept
-        // those breaks would end the table at the first one.
-        let page = McpReference.render().unwrap();
-        let rows = page.lines().filter(|line| line.starts_with("| [`")).count();
-        // The original 23 tools, four watch controls, four workflow tools,
-        // and the read-only `ping`. Each catalog addition must remain
-        // a complete row rather than being hidden by a multiline description.
-        assert_eq!(rows, 32, "one row per tool, each on its own line:\n{page}");
-        assert_eq!(
-            first_sentence("Placement candidates.\nNamed for capacity. Because."),
-            "Placement candidates."
-        );
-    }
-
-    #[test]
-    fn an_optional_argument_is_typed_by_what_it_holds() {
-        // `schemars` renders `Option<u32>` as a union with null. Printing
-        // `integer or null` in the type column would answer the Required
-        // column's question a second time, in different words.
-        let optional = serde_json::json!({"type": ["integer", "null"]});
-        assert_eq!(type_of(&optional), "integer");
-        let list = serde_json::json!({"type": "array", "items": {"type": "string"}});
-        assert_eq!(type_of(&list), "array of string");
-    }
-}
+mod tests;

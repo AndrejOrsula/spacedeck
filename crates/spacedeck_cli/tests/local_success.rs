@@ -2500,6 +2500,56 @@ fn local_cli_run_pick_runs_on_one_host_and_names_every_exclusion() {
         "{prose}"
     );
 
+    // Streamed, the choice is the first object, before any line event, and
+    // the stream still ends in exactly one summary; an unpicked stream
+    // carries no placement.
+    let streamed = [
+        "run",
+        "--stream",
+        "--pick",
+        "--on",
+        "@all",
+        "--",
+        "sh",
+        "-c",
+        "echo one; echo two",
+    ];
+    let output = fixture.run(&streamed);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let events = parse_json_lines(&output, &streamed);
+    assert_eq!(events[0]["type"], "placement", "{events:?}");
+    assert_eq!(events[0]["schema"], "spacedeck/v1", "{events:?}");
+    assert_eq!(events[0]["chosen"], "local", "{events:?}");
+    assert_eq!(
+        events[0]["excluded"], body["placement"]["excluded"],
+        "{events:?}"
+    );
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        types,
+        ["placement", "line", "line", "host_done", "summary"],
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "line")
+            .all(|event| event["host"] == "local"),
+        "{events:?}"
+    );
+    let unpicked = ["run", "--stream", "--on", "local", "--", "true"];
+    let output = fixture.run(&unpicked);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let events = parse_json_lines(&output, &unpicked);
+    assert!(
+        events.iter().all(|event| event["type"] != "placement"),
+        "{events:?}"
+    );
+    assert_eq!(events.last().unwrap()["type"], "summary", "{events:?}");
+
     // No host clears the floor: nothing runs, and each exclusion is named.
     let floor = [
         "--json",
@@ -2600,6 +2650,70 @@ fn local_cli_run_pick_runs_on_one_host_and_names_every_exclusion() {
     let output = fixture.run(&["run", "--pick", "--diff", "--on", "@all", "--", "true"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     fixture.assert_operator_untouched();
+}
+
+/// A pick the render then refuses. Once `placement` is written the
+/// stream has begun, so under `--stream` and `--json --stream` alike it stays
+/// typed NDJSON and closes with exactly one failed `summary`, which carries
+/// the refusal's sentence and class as the unpicked error envelope does;
+/// the exit is the refusal's 2 and the payload never runs. Without
+/// `--pick` nothing precedes the refusal, which answers as it always has.
+#[test]
+fn local_cli_run_stream_pick_closes_a_refused_render_with_one_failed_summary() {
+    let fixture = Fixture::new();
+    let marker = fixture.root.join("oversized-ran");
+    // Past the wire's one-argument ceiling once rendered and encoded, and
+    // still under the kernel's limit for the one argument that carries it here.
+    let script = format!(
+        "touch {}\n# {}",
+        shell_quote(&marker),
+        "x".repeat(120 * 1024)
+    );
+    let mut picked_retryable = None;
+    for json in [false, true] {
+        let mut args = Vec::new();
+        if json {
+            args.push("--json");
+        }
+        args.extend([
+            "run", "--stream", "--pick", "--on", "local", "--", "sh", "-c", &script,
+        ]);
+        let output = fixture.run(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "json={json}: {stderr}");
+        let events = parse_json_lines(&output, &args);
+        let types: Vec<&str> = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(types, ["placement", "summary"], "json={json}: {events:?}");
+        assert_eq!(events[0]["chosen"], "local", "{events:?}");
+        assert_eq!(events[1]["schema"], "spacedeck/v1", "{events:?}");
+        assert_eq!(events[1]["ok"], false, "{events:?}");
+        assert_eq!(events[1]["summary"]["total"], 1, "{events:?}");
+        assert_eq!(events[1]["summary"]["ok"], 0, "{events:?}");
+        assert_eq!(events[1]["code"], "invalid_arguments", "{events:?}");
+        let error = events[1]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("the rendered script encodes to"),
+            "json={json}: {events:?}"
+        );
+        assert!(stderr.contains(error), "json={json}: {stderr}");
+        picked_retryable = events[1].get("retryable").cloned();
+        assert!(!marker.exists(), "json={json}: the refused payload ran");
+    }
+
+    let unpicked = [
+        "--json", "run", "--stream", "--on", "local", "--", "sh", "-c", &script,
+    ];
+    let output = fixture.run(&unpicked);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let body = one_json(&output, &unpicked);
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert!(body.get("type").is_none(), "{body}");
+    // The picked stream's summary and this envelope classify alike.
+    assert_eq!(body.get("retryable"), picked_retryable.as_ref(), "{body}");
+    assert!(!marker.exists(), "the refused payload ran");
 }
 
 /// A broad set skips and names hosts reserved for other days. Exact-host
@@ -2707,5 +2821,157 @@ fn local_cli_run_skips_reserved_hosts_and_refuses_an_impostor() {
     );
     assert_eq!(body["results"][0]["retryable"], false, "{body}");
     assert!(!marker.exists(), "the impostor ran the command");
+    fixture.assert_operator_untouched();
+}
+
+/// Writes a one-rank gang manifest on `local` that pushes before and pulls
+/// after, giving the fixture host the peer address gang admission needs.
+fn write_gang_drain_manifest(fixture: &Fixture, name: &str, port: u16, script: &str) -> PathBuf {
+    let config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let config = config.replacen(
+        "[hosts.local]\nlocal = true\n",
+        "[hosts.local]\nlocal = true\npeer_addr = \"127.0.0.1\"\n",
+        1,
+    );
+    assert!(config.contains("peer_addr"), "fixture config changed shape");
+    std::fs::write(&fixture.config, config).expect("write private fixture config");
+    let manifest = fixture.root.join(format!("{name}.toml"));
+    std::fs::write(
+        &manifest,
+        format!(
+            r#"[manifest]
+name = "{name}"
+kind = "gang"
+workers = 1
+on = "local"
+coord_port = {port}
+sync_before = ["push-local"]
+sync_after = ["pull-local"]
+
+[job]
+command = ["sh", "-c", {}]
+"#,
+            toml_string(script)
+        ),
+    )
+    .expect("write gang manifest");
+    manifest
+}
+
+/// A gang `submit --drain` whose rank finishes runs `sync_after` after the
+/// closing summary, once the last rank is terminal.
+#[test]
+fn local_cli_settled_gang_drain_runs_sync_after() {
+    let fixture = Fixture::new();
+    let manifest = write_gang_drain_manifest(&fixture, "settled-gang", 47392, "true");
+    let path = manifest.to_str().expect("gang manifest path utf8");
+    let output = fixture.run_owned(&["--json", "submit", "--drain", path].map(str::to_owned));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let events = parse_json_lines(&output, &["--json", "submit"]);
+    let summary = events
+        .iter()
+        .position(|event| event["type"] == "summary")
+        .unwrap_or_else(|| panic!("no closing summary: {events:?}"));
+    assert_eq!(events[summary]["outcome"], "complete", "{events:?}");
+    let pulled = events
+        .iter()
+        .position(|event| event["command"] == "sync" && event["profile"] == "pull-local")
+        .unwrap_or_else(|| panic!("sync_after did not run: {events:?}"));
+    assert!(
+        summary < pulled,
+        "sync_after ran before the gang settled: {events:?}"
+    );
+    assert_eq!(events[pulled]["ok"], true, "{events:?}");
+    assert!(fixture.home.join("pulled").exists(), "nothing was pulled");
+    fixture.assert_operator_untouched();
+}
+
+/// A gang `submit --drain` interrupted while its rank still runs.
+/// The watch detaches and the rank keeps running, so the manifest's
+/// `sync_after`, which runs once the last rank is terminal, must not run.
+/// It used to: Ctrl-C started the pull of results that did not exist yet.
+#[test]
+fn local_cli_interrupted_gang_drain_skips_sync_after() {
+    let fixture = Fixture::new();
+    let marker = fixture.root.join("gang-rank-started");
+    let manifest = write_gang_drain_manifest(
+        &fixture,
+        "interrupted-gang",
+        47391,
+        &format!("touch {}; sleep 60", shell_quote(&marker)),
+    );
+    let path = manifest.to_str().expect("gang manifest path utf8");
+    let args = ["--json", "submit", "--drain", path].map(str::to_owned);
+    let mut submit = fixture.spawn_captured(&args);
+    // Both waits end as soon as the rank starts or the drain exits; the
+    // bound is the settled test's, because a loaded workspace run can take
+    // longer than `WATCH_TIMEOUT` to start a gang.
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    while !marker.is_file() {
+        let exited = submit.child.try_wait().expect("poll the gang drain");
+        if exited.is_some() || Instant::now() >= deadline {
+            let _ = submit.child.kill();
+            panic!(
+                "the gang rank never started ({exited:?})\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&read_child_file(&submit.stdout_path)),
+                String::from_utf8_lossy(&read_child_file(&submit.stderr_path)),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The rank runs; give the watch time to attach before interrupting it.
+    std::thread::sleep(Duration::from_secs(3));
+    let kill = if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "/bin/kill"
+    };
+    let signal = Command::new(kill)
+        .args(["-INT", &submit.child.id().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("interrupt the gang drain");
+    assert_eq!(signal.code(), Some(0), "kill of the gang drain failed");
+    let output = wait_captured(submit, COMMAND_TIMEOUT, "gang submit --drain");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stderr}");
+    let events = parse_json_lines(&output, &["--json", "submit"]);
+    let job_id = events
+        .iter()
+        .find_map(|event| event["launched"][0]["job_id"].as_str())
+        .unwrap_or_else(|| panic!("no launch record: {events:?}"))
+        .to_owned();
+    let summary = events
+        .iter()
+        .find(|event| event["type"] == "summary")
+        .unwrap_or_else(|| panic!("no closing summary: {events:?}"));
+    assert_eq!(summary["outcome"], "cancelled", "{events:?}");
+    let pulled = fixture.home.join("pulled");
+    let ran = pulled.exists()
+        || events
+            .iter()
+            .any(|event| event["command"] == "sync" && event["profile"] == "pull-local");
+
+    let cancel = [
+        "--json", "cancel", &job_id, "--on", "local", "--grace", "1s",
+    ]
+    .map(str::to_owned);
+    let cancelled = fixture.run_owned(&cancel);
+    assert!(
+        matches!(cancelled.status.code(), Some(0 | 4)),
+        "cancel failed: {cancelled:?}"
+    );
+    fixture.wait_for_no_active_jobs();
+    assert!(
+        !ran,
+        "sync_after ran although the gang had not settled: {events:?}"
+    );
+    assert_eq!(
+        events.last().map(|event| &event["type"]),
+        Some(&Value::from("summary")),
+        "the summary closes the stream"
+    );
     fixture.assert_operator_untouched();
 }

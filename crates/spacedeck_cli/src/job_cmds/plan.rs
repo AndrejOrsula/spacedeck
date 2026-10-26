@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::submit::submit_options;
 use crate::error::CliError;
 use spacedeck::Host;
 use spacedeck::contract::ErrorCode;
@@ -43,7 +42,7 @@ pub(super) async fn matrix_policy_plan(
     prepared: &schedule::Prepared,
     config: &spacedeck::Config,
 ) -> MatrixPolicyPlan {
-    let options = submit_options(config, None, false, false);
+    let options = super::submit::submit_options(config, None, false, false);
     let (room, refused) = schedule::read_placement_checked(
         client,
         &prepared.hosts,
@@ -310,7 +309,7 @@ fn plan_json(
     hosts: &[Host],
     expression: &str,
     shell_form: bool,
-    unknown: &[&String],
+    unknown: &[&str],
     run_id: &str,
     policy_plan: Option<&MatrixPolicyPlan>,
 ) {
@@ -377,12 +376,13 @@ pub(super) fn plan(
     // it is reached, so a plan that lists it as though it would run promises
     // something that cannot happen. `--plan` is the one output whose whole
     // value is that it is exactly what would occur.
-    let unknown: Vec<&String> = manifest
+    let unknown: Vec<&str> = manifest
         .manifest
         .sync_before
         .iter()
         .chain(&manifest.manifest.sync_after)
         .filter(|name| spacedeck::sync::lookup(&config.sync, name).is_err())
+        .map(String::as_str)
         .collect();
     if json {
         plan_json(
@@ -423,11 +423,10 @@ pub(super) fn plan(
         );
     }
     if !unknown.is_empty() {
-        let names: Vec<&str> = unknown.iter().map(|n| n.as_str()).collect();
         println!(
             "  but this configuration defines no sync profile named {}, so the submit stops \
              when it reaches that hook",
-            names.join(", ")
+            unknown.join(", ")
         );
     }
     if shell_form {

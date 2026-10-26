@@ -55,10 +55,10 @@ TARGETS = {
     "x86_64-unknown-linux-musl": ("x86_64", 62),
     "aarch64-unknown-linux-musl": ("aarch64", 183),
 }
-# The lockfile's dependency license is pinned to webpki-root-certs 1.0.9.
+# The lockfile's dependency license is pinned to webpki-root-certs 1.0.10.
 # Digest provenance: SHA-256 of that installed crate's LICENSE file.
-CDLA_LICENSE_VERSION = "1.0.9"
-CDLA_CRATE_SHA256 = "b96554aa2acc8ccdb7e1c9a58a7a68dd5d13bccc69cd124cb09406db612a1c9b"
+CDLA_LICENSE_VERSION = "1.0.10"
+CDLA_CRATE_SHA256 = "58ec80e73fd8baf57bf0d9615554c75348bda990d6d5bbeab964dd068319fecb"
 CDLA_LICENSE_SHA256 = "e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8"
 MAX_SMOKE_CLEANUP_SECONDS = 3
 

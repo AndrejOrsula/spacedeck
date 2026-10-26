@@ -62,12 +62,21 @@ fn run_fault_worker(path: &std::path::Path, injection: &str) -> std::process::Ou
             &format!("inject={injection}"),
         ])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "atomic_replace_fault_worker"])
+        .args(["--exact", "atomic_replace_fault_worker", "--nocapture"])
         .env("SPACEDECK_ATOMIC_REPLACE_FAULT_PATH", path)
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn assert_fault_worker_marker(output: &std::process::Output, marker: &str) {
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(marker),
+        "fault worker did not report {marker}: stdout={:?}, stderr={:?}",
+        output.stdout,
+        output.stderr
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -605,6 +614,7 @@ fn injected_file_sync_failure_preserves_the_previous_atomic_value() {
 
     let child = run_fault_worker(&path, "fsync:error=EIO:when=1");
     assert!(child.status.success(), "fault worker failed: {child:?}");
+    assert_fault_worker_marker(&child, "STATE_FAULT_WORKER_ASSERTIONS_PASSED");
     assert_eq!(std::fs::read(&path).unwrap(), b"old");
     assert_no_owned_temps(&dir);
     clean(&dir);
@@ -625,6 +635,7 @@ fn injected_directory_sync_failure_reports_indeterminate_publication() {
 
     let child = run_fault_worker(&path, "fsync:error=EIO:when=2");
     assert!(child.status.success(), "fault worker failed: {child:?}");
+    assert_fault_worker_marker(&child, "STATE_FAULT_WORKER_ASSERTIONS_PASSED");
     // The rename happened before the directory sync. The caller receives an
     // error and must reconcile, while the complete new value is visible.
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
@@ -651,6 +662,7 @@ fn injected_rename_crash_keeps_the_previous_value_and_complete_temporary() {
         Some(9),
         "fault worker was not killed"
     );
+    assert_fault_worker_marker(&child, "STATE_FAULT_WORKER_READY");
     assert_eq!(std::fs::read(&path).unwrap(), b"old");
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -681,6 +693,7 @@ fn injected_post_rename_crash_leaves_the_new_value_without_a_temporary() {
         Some(9),
         "fault worker was not killed"
     );
+    assert_fault_worker_marker(&child, "STATE_FAULT_WORKER_READY");
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
     assert_no_owned_temps(&dir);
     clean(&dir);
@@ -701,6 +714,7 @@ fn injected_rename_failure_preserves_the_previous_atomic_value() {
 
     let child = run_fault_worker(&path, "rename:error=EXDEV:when=1");
     assert!(child.status.success(), "fault worker failed: {child:?}");
+    assert_fault_worker_marker(&child, "STATE_FAULT_WORKER_ASSERTIONS_PASSED");
     assert_eq!(std::fs::read(&path).unwrap(), b"old");
     assert_no_owned_temps(&dir);
     clean(&dir);
@@ -1283,8 +1297,11 @@ fn atomic_replace_fault_worker() {
     let Ok(path) = std::env::var("SPACEDECK_ATOMIC_REPLACE_FAULT_PATH") else {
         return;
     };
+    println!("STATE_FAULT_WORKER_READY");
+    std::io::stdout().flush().unwrap();
     let result = replace_atomically(std::path::Path::new(&path), b"new", None);
     assert!(result.is_err(), "fault injection did not reach publication");
+    println!("STATE_FAULT_WORKER_ASSERTIONS_PASSED");
 }
 
 #[cfg(target_os = "linux")]

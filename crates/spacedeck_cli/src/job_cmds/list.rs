@@ -1,6 +1,6 @@
 //! `spacedeck jobs`: the fleet-wide job listing.
 
-use super::{JobsArgs, for_each_host};
+use super::JobsArgs;
 use crate::error::CliError;
 use spacedeck::Host;
 use spacedeck::contract::ExitCode;
@@ -25,7 +25,7 @@ async fn foreign_rows(
     if !wanted {
         return (foreign, denied);
     }
-    let found = for_each_host(hosts, concurrency, move |host| async move {
+    let found = super::for_each_host(hosts, concurrency, move |host| async move {
         spacedeck::transport::within(&host.name, deadline, client.foreign_jobs(host)).await
     })
     .await;

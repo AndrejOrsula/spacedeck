@@ -1,6 +1,11 @@
 //! Metadata read and legacy prune tests.
 
-use super::*;
+use base64::Engine as _;
+
+use crate::inventory::Host;
+use crate::job::{JobId, StateRoot};
+use crate::jobs::{JobClient, JobClientError};
+use crate::transport::{Transport, TransportError};
 
 use std::fmt::Write as _;
 
@@ -26,7 +31,7 @@ impl Transport for CorruptLegacyPruneTransport {
         let id = self.id.clone();
         Box::pin(async move {
             let stdout = match call {
-                0 => follow_probe().stdout,
+                0 => super::follow_probe().stdout,
                 1 => format!("prune-candidates-v1\ncandidate\t{id}\tlegacy\ncount\t1\ncomplete\n"),
                 // The batched metadata read: one record, whole but
                 // damaged past the first line the target's `sed` checks.
@@ -60,7 +65,7 @@ async fn prune_preserves_corrupt_legacy_json_before_selected_deletion() {
         id,
     };
     let client = JobClient::new(&transport);
-    let error = client.prune(&follow_host(), 7).await.unwrap_err();
+    let error = client.prune(&super::follow_host(), 7).await.unwrap_err();
     assert!(matches!(error, JobClientError::CorruptMetadata { .. }));
     assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
@@ -68,7 +73,7 @@ async fn prune_preserves_corrupt_legacy_json_before_selected_deletion() {
 fn meta_frame(records: &[&str]) -> String {
     let mut frame = "meta-batch-v1\n".to_owned();
     for id in records {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(legacy_meta_json(id));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(super::legacy_meta_json(id));
         let _ = writeln!(frame, "record\t{id}\tpresent\t{encoded}");
     }
     let _ = write!(frame, "count\t{}\ncomplete\n", records.len());
@@ -93,7 +98,7 @@ impl Transport for PartialBatchPruneTransport {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let [a, b, c] = self.ids.each_ref().map(JobId::as_str);
         let stdout = match call {
-            0 => follow_probe().stdout,
+            0 => super::follow_probe().stdout,
             1 => format!(
                 "prune-candidates-v1\ncandidate\t{a}\tlegacy\ncandidate\t{b}\tlegacy\ncandidate\t{c}\tlegacy\ncount\t3\ncomplete\n"
             ),
@@ -127,7 +132,7 @@ async fn legacy_prune_resumes_a_metadata_batch_where_the_target_stopped() {
         ],
     };
     let client = JobClient::new(&transport);
-    assert_eq!(client.prune(&follow_host(), 7).await.unwrap(), 3);
+    assert_eq!(client.prune(&super::follow_host(), 7).await.unwrap(), 3);
     assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
@@ -166,10 +171,19 @@ fn a_meta_batch_frame_must_be_complete_ordered_and_counted() {
 fn a_meta_record_for_another_job_is_corrupt() {
     let asked = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap();
     let other = "sd-01JTESTTESTTESTTESTTESTTEB";
-    let meta =
-        parse_meta_record(&follow_host(), &asked, &legacy_meta_json(asked.as_str())).unwrap();
+    let meta = parse_meta_record(
+        &super::follow_host(),
+        &asked,
+        &super::legacy_meta_json(asked.as_str()),
+    )
+    .unwrap();
     assert_eq!(meta.job_id, asked);
-    let error = parse_meta_record(&follow_host(), &asked, &legacy_meta_json(other)).unwrap_err();
+    let error = parse_meta_record(
+        &super::follow_host(),
+        &asked,
+        &super::legacy_meta_json(other),
+    )
+    .unwrap_err();
     assert!(
         matches!(&error, JobClientError::CorruptMetadata { message, .. }
             if message.contains(other) && message.contains(asked.as_str())),
@@ -199,7 +213,7 @@ fn a_meta_record_that_is_not_a_regular_file_is_unreadable_unopened() {
         .unwrap();
     assert!(made.success());
     let target = root.join("elsewhere.json");
-    std::fs::write(&target, legacy_meta_json(link.as_str())).unwrap();
+    std::fs::write(&target, super::legacy_meta_json(link.as_str())).unwrap();
     std::os::unix::fs::symlink(&target, dir(&link).join("meta.json")).unwrap();
 
     let run = |script: String| {
@@ -617,7 +631,7 @@ impl Transport for FixedMetaTransport {
     {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let outcome = if call == 0 {
-            follow_probe()
+            super::follow_probe()
         } else {
             self.answer.clone()
         };
@@ -649,12 +663,12 @@ async fn an_empty_meta_answer_is_not_a_missing_job() {
             },
         };
         let client = JobClient::new(&transport);
-        let error = client.meta(&follow_host(), &id).await.unwrap_err();
+        let error = client.meta(&super::follow_host(), &id).await.unwrap_err();
         assert!(
             !matches!(error, JobClientError::NoSuchJob { .. }),
             "exit {exit:?} with empty stdout became `NoSuchJob`"
         );
-        let reclaim = client.reclaim_lost(&follow_host(), &id).await;
+        let reclaim = client.reclaim_lost(&super::follow_host(), &id).await;
         assert!(
             reclaim.is_err(),
             "exit {exit:?} with empty stdout became a successful reclaim: {reclaim:?}"
@@ -681,7 +695,11 @@ async fn meta_absence_is_out_of_band_and_needs_both_halves() {
             },
         };
         let id = id.clone();
-        async move { JobClient::new(&transport).meta(&follow_host(), &id).await }
+        async move {
+            JobClient::new(&transport)
+                .meta(&super::follow_host(), &id)
+                .await
+        }
     };
 
     let in_band = read(0, format!("{META_ABSENT_MARKER}\n"), String::new()).await;

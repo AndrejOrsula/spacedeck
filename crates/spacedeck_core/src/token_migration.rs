@@ -7,7 +7,6 @@
 //! authority when one cannot be read.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use crate::inventory::Host;
 use crate::job::StateRoot;
@@ -318,6 +317,8 @@ async fn scan_authority(
 }
 
 fn legacy_scan_script(state_root: &StateRoot) -> String {
+    use std::fmt::Write as _;
+
     let mut script = String::new();
     let root = format!("{}/tokens", state_root.path());
     let _ = writeln!(script, "set -u");

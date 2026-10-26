@@ -174,6 +174,12 @@ fn decoded_wire_script(command: &str) -> Option<Vec<u8>> {
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()
 }
 
+fn is_submission_record_store(command: &str) -> bool {
+    decoded_wire_script(command).is_some_and(|script| {
+        String::from_utf8_lossy(&script).contains("SD_LOCK=\"$SD_T/.submission.lock\"")
+    })
+}
+
 fn is_launch_script(command: &str) -> bool {
     decoded_wire_script(command)
         .is_some_and(|script| String::from_utf8_lossy(&script).contains("if ! mkdir \"$SD_DIR\""))
@@ -314,6 +320,39 @@ impl Transport for AdmissionBarrierTransport {
     }
 }
 
+struct SignalSubmissionTransport {
+    inner: LocalTransport,
+    private_bin: std::path::PathBuf,
+    outcomes: Arc<std::sync::Mutex<Vec<ExecOutcome>>>,
+}
+
+impl Transport for SignalSubmissionTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let submission_store = is_submission_record_store(command);
+        let outcomes = Arc::clone(&self.outcomes);
+        let command = if submission_store {
+            format!("PATH='{}':$PATH {command}", self.private_bin.display())
+        } else {
+            command.to_owned()
+        };
+        Box::pin(async move {
+            let outcome = self.inner.exec(host, &command, stdin).await;
+            if submission_store && let Ok(outcome) = &outcome {
+                outcomes
+                    .lock()
+                    .expect("submission signal result log")
+                    .push(outcome.clone());
+            }
+            outcome
+        })
+    }
+}
+
 #[tokio::test]
 async fn concurrent_progress_writers_have_one_cas_winner() {
     let root = spacedeck_test_support::scratch_root()
@@ -409,6 +448,205 @@ async fn concurrent_progress_writers_have_one_cas_winner() {
         .expect("winner record");
     assert_eq!(stored.progress.hook, running.progress.hook);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn submission_record_timeout_preserves_lock_owned_by_another_writer() {
+    let root = private_fixture_root("submission-lock-timeout");
+    let target = host("authority", &root);
+    let inventory = vec![target.clone()];
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .expect("machine id")
+        .trim()
+        .to_owned();
+    let authority =
+        TokenAuthority::new("authority", machine_id, "submission-lock-timeout").unwrap();
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let submission_id = "e".repeat(64);
+    let fingerprint = "f".repeat(64);
+    let claim = client
+        .claim_token_with_authority(
+            &authority,
+            &inventory,
+            "submission-lock-timeout-token",
+            &submission_id,
+            &fingerprint,
+        )
+        .await
+        .expect("claim token");
+    let owner = match claim {
+        AuthorityClaim::Won(owner) => owner,
+        other => panic!("unexpected claim: {other:?}"),
+    };
+    let record = SubmissionRecord::new_with_candidates(
+        &submission_id,
+        "submission-lock-timeout-manifest",
+        ManifestKind::Matrix,
+        &fingerprint,
+        owner.created_at_ms.expect("claim timestamp"),
+        options(),
+        vec!["authority".to_owned()],
+        vec![SubmissionMember::new("matrix:0", 0)],
+    )
+    .unwrap();
+    let context = client.context(&target).await.expect("target context");
+    let identity = authority.token("submission-lock-timeout-token").unwrap();
+    let token_dir = Path::new(context.state_root.path())
+        .join("tokens")
+        .join(&identity.digest);
+    let lock = token_dir.join(".submission.lock");
+    std::fs::create_dir(&lock).expect("create competing writer lock");
+    let owner_marker = token_dir.join(".submission.lock.owner");
+    std::fs::write(&owner_marker, b"held by competing writer\n")
+        .expect("write adjacent lock owner marker");
+
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        client.store_submission_record(
+            &authority,
+            &inventory,
+            "submission-lock-timeout-token",
+            &owner,
+            &record,
+        ),
+    )
+    .await
+    .expect("bounded target lock retries");
+    assert!(
+        matches!(
+            result,
+            Err(JobClientError::SubmissionRecordUnavailable { .. })
+        ),
+        "held submission lock must report unavailable: {result:?}"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(4),
+        "test did not reach the production lock timeout: {:?}",
+        started.elapsed()
+    );
+    let lock_remains_empty =
+        lock.is_dir() && std::fs::read_dir(&lock).is_ok_and(|mut entries| entries.next().is_none());
+    let owner_marker_contents = std::fs::read(&owner_marker);
+    std::fs::remove_dir_all(root).expect("remove private fixture root");
+    assert!(
+        lock_remains_empty,
+        "timeout cleanup removed or altered another writer's empty lock"
+    );
+    assert_eq!(
+        owner_marker_contents.expect("competing writer marker survives"),
+        b"held by competing writer\n"
+    );
+}
+
+#[tokio::test]
+async fn submission_record_signal_exits_before_reporting_stored() {
+    let root = private_fixture_root("submission-lock-signal");
+    let private_bin = root.join("bin");
+    std::fs::create_dir(&private_bin).expect("create private command directory");
+    let real_python = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|path| path.join("python3"))
+        .find(|path| path.is_file())
+        .expect("find target Python helper");
+    let fake_python = private_bin.join("python3");
+    std::fs::write(
+        &fake_python,
+        format!(
+            "#!/bin/sh\nif [ \"${{3-}}\" = publish ]; then kill -TERM \"$PPID\"; fi\nexec '{}' \"$@\"\n",
+            real_python.display()
+        ),
+    )
+    .expect("write scoped Python signaler");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_python, std::fs::Permissions::from_mode(0o700))
+            .expect("make scoped Python executable");
+    }
+
+    let target = host("authority", &root);
+    let inventory = vec![target.clone()];
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .expect("machine id")
+        .trim()
+        .to_owned();
+    let authority = TokenAuthority::new("authority", machine_id, "submission-lock-signal").unwrap();
+    let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let transport = SignalSubmissionTransport {
+        inner: LocalTransport::new(),
+        private_bin,
+        outcomes: Arc::clone(&outcomes),
+    };
+    let client = JobClient::new(&transport);
+    let submission_id = "a".repeat(64);
+    let fingerprint = "b".repeat(64);
+    let claim = client
+        .claim_token_with_authority(
+            &authority,
+            &inventory,
+            "submission-lock-signal-token",
+            &submission_id,
+            &fingerprint,
+        )
+        .await
+        .expect("claim token");
+    let owner = match claim {
+        AuthorityClaim::Won(owner) => owner,
+        other => panic!("unexpected claim: {other:?}"),
+    };
+    let record = SubmissionRecord::new_with_candidates(
+        &submission_id,
+        "submission-lock-signal-manifest",
+        ManifestKind::Matrix,
+        &fingerprint,
+        owner.created_at_ms.expect("claim timestamp"),
+        options(),
+        vec!["authority".to_owned()],
+        vec![SubmissionMember::new("matrix:0", 0)],
+    )
+    .unwrap();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.store_submission_record(
+            &authority,
+            &inventory,
+            "submission-lock-signal-token",
+            &owner,
+            &record,
+        ),
+    )
+    .await
+    .expect("signalled submission store returned promptly");
+    let outcomes = outcomes
+        .lock()
+        .expect("submission signal result log")
+        .clone();
+    assert_eq!(outcomes.len(), 1, "submission store script was exercised");
+    assert!(
+        !outcomes[0].truncated,
+        "submission store output was truncated: {:?}",
+        outcomes[0]
+    );
+    let reported_stored = outcomes[0].exit == Some(0)
+        && outcomes[0]
+            .stdout
+            .lines()
+            .any(|line| line == "result=stored");
+    assert!(
+        !reported_stored,
+        "SIGTERM handler returned to the protected submission store script: {:?}",
+        outcomes[0]
+    );
+    assert!(
+        matches!(
+            result,
+            Err(JobClientError::SubmissionRecordUnavailable { .. })
+        ),
+        "submission store reported success after SIGTERM: {result:?}"
+    );
+    std::fs::remove_dir_all(root).expect("remove private submission signal fixture");
 }
 
 #[tokio::test]

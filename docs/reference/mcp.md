@@ -163,6 +163,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -226,6 +227,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -366,6 +368,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -475,7 +478,7 @@ a record of observed work rather than of every job ever placed.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `by` | `object` | no | What to total by: `manifest`, `actor` or `host`. Defaults to `manifest`. |
+| `by` | `string` | no | What to total by: `manifest`, `actor` or `host`. Defaults to `manifest`. |
 | `days` | `integer` | no | How many days back to total. Defaults to 30. |
 
 Answers:
@@ -526,7 +529,7 @@ read-only.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `backend` | `object` | no | Which multiplexer, `tmux` or `zellij`, when one name exists in both. Usually unnecessary. |
+| `backend` | `string` | no | Which multiplexer, `tmux` or `zellij`, when one name exists in both. Usually unnecessary. |
 | `host` | `string` | yes | The host the session is on. |
 | `lines` | `integer` | no | How many lines of the pane to return. Defaults to 200. |
 | `session` | `string` | yes | The session name, as `list_sessions` reported it. |
@@ -637,6 +640,7 @@ Answers:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -669,6 +673,7 @@ Answers:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -684,10 +689,15 @@ Run one command across a host set and fold identical answers together.
 | `env` | `object` | no | Explicit secret environment values delivered on stdin. The server does not look up these names in its own environment. |
 | `hosts` | `string` | yes | Host-set expression. |
 | `max_concurrent` | `integer` | no | Hosts to operate on at once. May lower the configured cap, never raise. |
+| `min_disk_avail` | `string` | no | With `pick`, the free disk space a host needs where the command runs (`cwd`, else the home directory), as `200G` or `512M`. |
+| `pick` | `boolean` | no | Run on one host chosen from the set instead of on all of them, as `spacedeck run --pick` does. A weekday reservation and a pinned identity come first, then `window`, `min_disk_avail` and `unattended`, then a free slot; among the hosts left the one with the fewest free slots wins, `prefer` breaking a tie and then the host name. The answer names the choice and every excluded host in `placement`; with no host admitted nothing runs, and the refusal is `no_eligible_host` with the exclusions as `excluded`. A run holds no slot lease, so two picks at once can choose the same host. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without running anything. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
+| `prefer` | `string` | no | With `pick`, which of equally free hosts to take: `most-disk`, `least-loaded`, `coolest` or `fewest-jobs`. |
 | `script` | `string` | no | A shell script to run instead of a command: the body itself, not a path. It runs under `sh` with `set -e`, so the first failing line ends it and is the host's exit status. At most 65536 bytes. One of `command` and `script`, never both. |
 | `timeout_secs` | `integer` | no | Seconds before a host is given up on. Zero means no limit. |
+| `unattended` | `object` | no | With `pick`, exclude a host where another account's interactive session has been idle for less than `idle_hours`; `0` excludes a host with any such session. |
+| `window` | `object` | no | With `pick`, a daily local-time window the pick must fall in, as a manifest writes it: `{"tz": "Europe/Paris", "open": "22:00", "close": "06:00"}`. Outside it every host is excluded and none is contacted. |
 
 Answers one of these shapes:
 
@@ -700,6 +710,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -708,6 +719,7 @@ Answers one of these shapes:
 |-------|------|---------------|
 | `folded` | `array of object` | The answers, folded. |
 | `ok` | `boolean` | Whether every host ran it and none failed. |
+| `placement` | `object` | With `pick`, the chosen host and every excluded one; absent without a pick. |
 | `reserved` | `array of object` | The hosts a weekday reservation kept out of the set; absent when there were none. |
 | `schema` | `string` | The contract version. |
 | `summary` | `object` | The counts. |
@@ -740,6 +752,7 @@ Answers:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -766,6 +779,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -830,6 +844,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -880,8 +895,8 @@ Start an owned, bounded sync or gang watch.
 | `grace_secs` | `integer` | no | Gang cancellation grace, captured before approval. |
 | `hosts` | `string` | no | Optional host narrowing. |
 | `interval_secs` | `integer` | no | Gang polling interval. Values below one second are normalised. |
-| `kind` | `object` | yes | Operation kind. |
-| `on_worker_exit` | `object` | no | Gang worker-exit policy, captured before approval. |
+| `kind` | `string` | yes | Operation kind. |
+| `on_worker_exit` | `string` | no | Gang worker-exit policy, captured before approval. |
 | `plan` | `boolean` | no | Explicit plan-only request. |
 | `plan_token` | `string` | no | One-shot approval token. |
 | `profile` | `string` | no | Configured push profile for a sync watch. |
@@ -899,6 +914,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -978,7 +994,7 @@ Acquire, renew, fence or release one target-owned workflow lease.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `acquire` | `object` | no | Private acquisition inputs. Required only for `acquire`; its `token_digest` is never copied into a public answer or summary. |
-| `action` | `object` | yes | Lifecycle operation to perform. |
+| `action` | `string` | yes | Lifecycle operation to perform. |
 | `context` | `object` | no | Public ownership context. Required for renew, fence and release. |
 | `host` | `string` | yes | Exact inventory host name. Groups and rangesets are refused. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without contacting the target. |
@@ -996,6 +1012,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -1032,6 +1049,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
@@ -1093,6 +1111,7 @@ Answers one of these shapes:
 | `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
+| `placement` | `object` | A picked run's choice and exclusions; absent for every other plan. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
 | `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |

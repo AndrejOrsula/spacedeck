@@ -1,6 +1,6 @@
 //! Tests for `copy`, `fetch` and transfer plans.
 
-use super::*;
+use super::safe_transfer_argv;
 use clap::Parser as _;
 
 #[test]

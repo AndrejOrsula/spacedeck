@@ -1,7 +1,5 @@
 //! Job lookup: finding the host that holds a job, and resolving ids and id prefixes.
 
-use super::classify::attach_class;
-use super::for_each_host;
 use crate::error::CliError;
 use spacedeck::Host;
 use spacedeck::contract::ExitCode;
@@ -63,7 +61,7 @@ fn lookup_unavailable_body(
         "error": classified.message,
         "lookup": evidence,
     });
-    attach_class(&mut body, &classified);
+    super::classify::attach_class(&mut body, &classified);
     body
 }
 
@@ -169,7 +167,7 @@ pub(super) async fn resolve_job_id(
         return parse_id(raw);
     };
 
-    let reports = for_each_host(hosts, bounds.concurrency, move |host| async move {
+    let reports = super::for_each_host(hosts, bounds.concurrency, move |host| async move {
         spacedeck::transport::within(
             &host.name,
             bounds.deadline,
@@ -214,18 +212,19 @@ fn resolve_prefix_matches(
                 continue;
             }
         };
-        for observation in &report.jobs {
+        for observation in report.jobs {
             let body = observation
                 .id
                 .as_str()
                 .strip_prefix(JOB_ID_PREFIX)
                 .unwrap_or_default();
             if body.starts_with(prefix) {
+                let status = observation.reconcile(&report.boot_id);
                 matches.push((
                     host.name.clone(),
-                    observation.id.clone(),
-                    observation.reconcile(&report.boot_id),
-                    observation.liveness_error.clone(),
+                    observation.id,
+                    status,
+                    observation.liveness_error,
                 ));
             }
         }

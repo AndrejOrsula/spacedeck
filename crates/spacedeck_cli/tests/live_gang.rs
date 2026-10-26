@@ -978,7 +978,7 @@ addr = "b.example"
 "#;
     let manifest_source = std::fs::read_to_string(manifest())
         .unwrap()
-        .replace("on = \"@queues\"", "on = \"a,b\"");
+        .replace("on = \"@queues!queue2!queue5\"", "on = \"a,b\"");
     let (isolated, selected, target_root) =
         OwnedConfig::isolated_contents(source, &manifest_source, "a,b", "owned-id").unwrap();
     let (config, inventory) = spacedeck::Inventory::from_toml(&isolated).unwrap();

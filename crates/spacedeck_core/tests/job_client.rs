@@ -1161,6 +1161,172 @@ async fn coordinated_prune_still_requires_fresh_diagnostics_for_released_permits
     assert!(!root.exists(), "released-prune fixture remained");
 }
 
+/// Adds a field to the approval identity on demand, the way an operator's
+/// `connect_timeout` edit changes an SSH transport's, so the authority pin
+/// changes while the authority store stays the same.
+struct ApprovalPolicyFlip {
+    inner: std::sync::Arc<dyn spacedeck_core::transport::Transport>,
+    changed: std::sync::atomic::AtomicBool,
+}
+
+impl spacedeck_core::transport::Transport for ApprovalPolicyFlip {
+    fn approval_identity(
+        &self,
+        host: &Host,
+    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
+        let mut identity =
+            spacedeck_core::transport::Transport::approval_identity(self.inner.as_ref(), host)?;
+        if self.changed.load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(object) = identity.as_object_mut()
+        {
+            object.insert("fixture_policy".to_owned(), serde_json::json!("changed"));
+        }
+        Ok(identity)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a spacedeck_core::render::WireCommand,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
+    > {
+        spacedeck_core::transport::Transport::wire_command_for(self.inner.as_ref(), host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        spacedeck_core::transport::Transport::exec(self.inner.as_ref(), host, command, stdin)
+    }
+}
+
+/// Retention read every candidate's run through the exact pin check, so
+/// after an operator's transport edit no job directory of an earlier run ever
+/// aged out. A released member of such a run is pruned; a member that still
+/// needs a release CAS is refused and retained until the transport matches.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the fixture orders the released prune, the refused CAS, and the matching-transport release"
+)]
+#[tokio::test]
+async fn coordinated_prune_ages_out_released_members_of_a_run_pinned_to_an_earlier_transport() {
+    let mut fixture_owner = ResumeCapFixture::new("prune-earlier-transport", 2);
+    fixture_owner.fixture_mut().host.name = "alpha".to_owned();
+    fixture_owner.fixture_mut().host.addr = "alpha".to_owned();
+    fixture_owner.fixture_mut().host.local = true;
+    let fixture = fixture_owner.fixture();
+    let env_root = fixture.root.join("isolated-environment");
+    create_prune_environment(&env_root);
+    let (alpha_poll_tx, _alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
+    let poll_transport = std::sync::Arc::new(ResumeCapPollTrace {
+        inner: explicit_local_host_transport(),
+        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
+        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_poll: alpha_poll_tx,
+        continue_poll: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+    });
+    let flip = std::sync::Arc::new(ApprovalPolicyFlip {
+        inner: poll_transport,
+        changed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let transport = IsolatedPruneLocal {
+        inner: flip.clone(),
+        root: env_root,
+        authority_locator: fixture.host.name.clone(),
+        authority_contacts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let client = JobClient::new(&transport);
+    let hosts = vec![fixture.host.clone()];
+    let authority = explicit_run_authority(&client, &fixture.host, "prune-transport-test").await;
+    let (released_run, released_job) =
+        submit_held_prune_member(&client, &authority, &hosts, &fixture.host, "prune-released")
+            .await;
+    let (held_run, held_job) =
+        submit_held_prune_member(&client, &authority, &hosts, &fixture.host, "prune-held").await;
+    release_prune_member(
+        &client,
+        &authority,
+        &hosts,
+        "prune-released",
+        &released_run,
+        &released_job,
+    )
+    .await;
+    let released_dir = fixture.job_dir(&released_job);
+    let held_dir = fixture.job_dir(&held_job);
+    age_prune_job(&released_dir);
+
+    flip.changed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let fenced = client
+        .read_run_with_authority(Some(&authority), &hosts, "prune-released", &released_run)
+        .await;
+    assert!(
+        matches!(&fenced, Err(JobClientError::RunSidecarUnavailable { message, .. })
+            if message.contains("transport changed")),
+        "the fixture did not change the authority pin: {fenced:?}"
+    );
+    assert_eq!(
+        client
+            .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
+            .await
+            .expect("a released member of an earlier-transport run was not pruned"),
+        1
+    );
+    assert!(
+        !released_dir.exists(),
+        "released earlier-transport job was retained"
+    );
+    assert!(held_dir.is_dir(), "the unaged held job was pruned");
+
+    age_prune_job(&held_dir);
+    let refused = client
+        .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
+        .await;
+    assert!(
+        matches!(&refused, Err(JobClientError::RunSidecarUnavailable { message, .. })
+            if message.contains("transport changed")),
+        "a release CAS under the changed transport was not refused: {refused:?}"
+    );
+    assert!(held_dir.is_dir(), "a refused release deleted the held job");
+
+    flip.changed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        read_prune_permit(
+            &client,
+            &authority,
+            &hosts,
+            "prune-held",
+            &held_run,
+            &held_job
+        )
+        .await,
+        spacedeck_core::run::RunPermitState::Submitted,
+        "the refused CAS changed the held permit"
+    );
+    assert_eq!(
+        client
+            .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
+            .await
+            .expect("matching-transport prune of the held member"),
+        1
+    );
+    assert!(!held_dir.exists(), "proven held job was not pruned");
+    let root = fixture.root.clone();
+    fixture_owner.cleanup_proven();
+    drop(fixture_owner);
+    assert!(!root.exists(), "earlier-transport prune fixture remained");
+}
+
 #[tokio::test]
 async fn a_full_host_refuses_the_next_job_rather_than_overcommitting() {
     let fixture = Fixture::new("full", 1);

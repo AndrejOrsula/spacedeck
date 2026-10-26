@@ -2,16 +2,19 @@
 
 use crate::error::Result;
 use crate::generated_doc::{GeneratedDoc, Mode, Outcome, run_one};
-use crate::generators::{
-    cli::CliReference, configuration::ConfigurationReference, environment::EnvironmentReference,
-    errors::ErrorCatalog, http::HttpReference, mcp::McpReference,
-};
+use crate::generators::cli::CliReference;
+use crate::generators::configuration::ConfigurationReference;
+use crate::generators::environment::EnvironmentReference;
+use crate::generators::errors::ErrorCatalog;
+use crate::generators::http::HttpReference;
+use crate::generators::mcp::McpReference;
 
 /// Every generated page, in the order they appear under `docs/reference/`.
 ///
 /// This list is the registry: a generator that is not here does not run, and a
 /// page it would have written stays stale without anything noticing. Adding one
 /// is one line.
+#[must_use]
 pub fn generators() -> Vec<Box<dyn GeneratedDoc>> {
     vec![
         Box::new(CliReference),

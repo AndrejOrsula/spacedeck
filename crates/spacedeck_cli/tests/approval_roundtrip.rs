@@ -97,7 +97,9 @@ user = "fixture"
 connect_timeout = "20ms"
 handshake_timeout = "20ms"
 command_timeout = "50ms"
-{hosts}"#,
+{}"#,
+                // A host entry can name a path under the fixture root.
+                hosts.replace("@ROOT@", &root.display().to_string()),
             ),
         )
         .unwrap();
@@ -575,5 +577,84 @@ fn a_wide_mcp_plan_is_consumed_by_the_cli_and_repeated_confirmation_is_refused()
     let retry_body: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
     assert_eq!(retry_body["ok"], false);
     assert!(retry_body["error"].as_str().unwrap().contains("plan"));
+    assert_eq!(fixture.pending_connections(), 0);
+}
+
+/// A picked run's approval binds its policy on every face: a token an
+/// MCP pick minted is spent by the same `run --pick` on the command line, and
+/// refused for a line without `--pick`, for one with another policy, and the
+/// other way round for an unpicked token. The host runs here, with its
+/// state under the fixture root, so the pick reads a real free slot.
+#[test]
+fn an_mcp_pick_approval_is_spent_only_by_the_same_cli_pick() {
+    let fixture = Fixture::new_with_hosts(
+        "pick",
+        "[hosts.node]\nlocal = true\nslots = 1\nstate_root = \"@ROOT@/target-state\"\n",
+    );
+    let state = fixture.root.join("target-state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // An explicit timeout on both faces, so a loaded machine cannot turn the
+    // fixture's 50 ms default into a failed run.
+    let mint = |pick: bool| {
+        let response = fixture.call_tool(
+            "run",
+            serde_json::json!({
+                "hosts": "node", "command": ["true"], "timeout_secs": 30,
+                "plan": true, "pick": pick,
+            }),
+            &[],
+        );
+        let plan = Fixture::plan(&response);
+        if pick {
+            assert_eq!(plan["placement"]["chosen"], "node", "{plan}");
+        }
+        plan["plan_token"].as_str().unwrap().to_owned()
+    };
+    let window = {
+        let minute = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 60;
+        let at = |offset: u64| {
+            let minute = (minute + offset) % (24 * 60);
+            format!("{:02}:{:02}", minute / 60, minute % 60)
+        };
+        // Open from an hour ago until an hour from now.
+        format!("UTC,{},{}", at(23 * 60), at(60))
+    };
+
+    let token = mint(true);
+    let output = fixture.confirm(&token, &["--timeout", "30s", "--pick"], None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["placement"]["chosen"], "node", "{body}");
+
+    for (pick, options) in [
+        (true, &["--timeout", "30s"][..]),
+        (
+            true,
+            &["--timeout", "30s", "--pick", "--window", &window][..],
+        ),
+        (false, &["--timeout", "30s", "--pick"][..]),
+    ] {
+        let token = mint(pick);
+        let output = fixture.confirm(&token, options, None);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{options:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["code"], "plan_refused", "{options:?}: {value}");
+    }
     assert_eq!(fixture.pending_connections(), 0);
 }

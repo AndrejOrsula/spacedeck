@@ -11,14 +11,15 @@ use spacedeck::jobs::{CancelOutcome, JobClient};
 
 /// Whether an error returned while asking a target to cancel is ambiguous.
 ///
-/// A timeout or a target-side non-zero response can happen after the controller
-/// received SIGTERM. The process group may therefore be stopping even though
-/// this client has no result line. Transport failures that prove the command
-/// never started remain ordinary errors.
+/// A timeout, post-spawn transport failure or target-side non-zero response
+/// can happen after the controller received SIGTERM. The process group may
+/// therefore be stopping even though this client has no result line. Transport
+/// failures that prove the command never started remain ordinary errors.
 fn cancel_error_is_indeterminate(error: &spacedeck::jobs::JobClientError) -> bool {
     match error {
         spacedeck::jobs::JobClientError::Transport(
-            spacedeck::transport::TransportError::TimedOut { .. },
+            spacedeck::transport::TransportError::TimedOut { .. }
+            | spacedeck::transport::TransportError::PostSpawnFailed { .. },
         ) => true,
         spacedeck::jobs::JobClientError::RemoteFailed { operation, .. }
             if operation == "cancel" =>

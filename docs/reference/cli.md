@@ -905,7 +905,7 @@ $ spacedeck attach [OPTIONS] <HOST[/SESSION]>
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
-Human streams: stdout = `answer`; stderr = `narration`. With `--exec`, this command hands stdout and stderr to its interactive client.
+Human streams: stdout = `answer`; stderr = `narration`. On successful `--exec`, this command replaces itself with its interactive client, which owns stdout and stderr; if replacement fails under `--json`, the CLI emits one normal error envelope.
 
 ```console
 $ spacedeck attach <host> --json

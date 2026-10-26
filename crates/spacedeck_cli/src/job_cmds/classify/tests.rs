@@ -1,13 +1,14 @@
 //! Tests for failure classification.
 
-use super::*;
+use crate::error::CliError;
 use crate::job_cmds::test_support::FOLLOW_JOB_ID;
+use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::jobs::JobClientError;
 
 #[test]
 fn coordinated_resume_selector_failures_keep_typed_cli_classes() {
     let id = spacedeck::run::RunId::parse("a".repeat(64)).expect("canonical run id");
-    let ambiguous = classify_resume(
+    let ambiguous = super::classify_resume(
         spacedeck::schedule::ResumeError::AmbiguousRuns {
             name: "sweep".to_owned(),
             run_ids: vec![
@@ -24,7 +25,7 @@ fn coordinated_resume_selector_failures_keep_typed_cli_classes() {
     );
     assert!(ambiguous.message.contains("--run-id"));
 
-    let unknown = classify_resume(
+    let unknown = super::classify_resume(
         spacedeck::schedule::ResumeError::UnknownRun {
             name: "sweep".to_owned(),
             run_id: id,
@@ -34,7 +35,7 @@ fn coordinated_resume_selector_failures_keep_typed_cli_classes() {
     assert_eq!(unknown.exit, spacedeck::contract::ExitCode::Usage);
     assert_eq!(unknown.code, Some(spacedeck::contract::ErrorCode::NotFound));
 
-    let legacy = classify_resume(
+    let legacy = super::classify_resume(
         spacedeck::schedule::ResumeError::LegacyPlacementRefused {
             name: "sweep".to_owned(),
         },
@@ -49,7 +50,7 @@ fn coordinated_resume_selector_failures_keep_typed_cli_classes() {
 
 #[test]
 fn submit_run_selection_errors_use_core_error_codes() {
-    let error = classify_submit(&spacedeck::schedule::SubmitError::RunSelection(Box::new(
+    let error = super::classify_submit(&spacedeck::schedule::SubmitError::RunSelection(Box::new(
         spacedeck::schedule::ResumeError::UnknownRun {
             name: "sweep".to_owned(),
             run_id: spacedeck::run::RunId::parse("a".repeat(64)).expect("canonical run id"),
@@ -63,7 +64,7 @@ fn submit_run_selection_errors_use_core_error_codes() {
 /// served faces send; one another client is claiming stays retryable.
 #[test]
 fn submit_token_errors_carry_the_shared_classification() {
-    let conflict = classify_submit(&spacedeck::schedule::SubmitError::TokenConflict {
+    let conflict = super::classify_submit(&spacedeck::schedule::SubmitError::TokenConflict {
         token: "t".to_owned(),
         owner: "o".to_owned(),
     });
@@ -73,7 +74,7 @@ fn submit_token_errors_carry_the_shared_classification() {
         Some(spacedeck::contract::ErrorCode::InvalidArguments)
     );
 
-    let pending = classify_submit(&spacedeck::schedule::SubmitError::TokenPending {
+    let pending = super::classify_submit(&spacedeck::schedule::SubmitError::TokenPending {
         token: "t".to_owned(),
     });
     assert_eq!(pending.exit, spacedeck::contract::ExitCode::Usage);
@@ -91,7 +92,7 @@ fn unreachable_edge() -> JobClientError {
 fn a_failure_summary_carries_the_error_class_when_it_is_known() {
     // The closing `summary` of a drain that failed says what the error
     // envelope of a non-streaming verb would: code, host, retryability.
-    let body = failure_summary("submit", &CliError::from(unreachable_edge()), false, false);
+    let body = super::failure_summary("submit", &CliError::from(unreachable_edge()), false, false);
     assert_eq!(body["type"], "summary");
     assert_eq!(body["ok"], false);
     assert_eq!(body["command"], "submit");
@@ -101,7 +102,7 @@ fn a_failure_summary_carries_the_error_class_when_it_is_known() {
     assert_eq!(body["placed_before_failure"], false);
 
     // Unknown is absent, never null.
-    let plain = failure_summary("resume", &CliError::usage("no class"), true, false);
+    let plain = super::failure_summary("resume", &CliError::usage("no class"), true, false);
     assert!(plain.get("code").is_none(), "{plain}");
     assert!(plain.get("host").is_none(), "{plain}");
     assert!(plain.get("retryable").is_none(), "{plain}");
@@ -203,7 +204,7 @@ fn a_job_that_is_not_there_is_not_found_with_its_code() {
 
     // The seam `watch` reads its snapshot through, and the same
     // `From<JobClientError>` every reader and the cancel loop use.
-    let error = classify_gang_watch(spacedeck::ops::GangWatchError::Polling(missing));
+    let error = super::classify_gang_watch(spacedeck::ops::GangWatchError::Polling(missing));
 
     // Amended a job that is not there is the caller's error, exit 2
     // with the `not_found` code that says why.
@@ -215,7 +216,7 @@ fn a_job_that_is_not_there_is_not_found_with_its_code() {
 
 #[test]
 fn an_incomplete_prefix_scan_is_a_fleet_failure_with_its_host_and_never_exits_two() {
-    let error = classify_fleet(
+    let error = super::classify_fleet(
         spacedeck::ops::FleetError::transport("cannot safely resolve job prefix", true)
             .on_host("down"),
     );
@@ -224,12 +225,12 @@ fn an_incomplete_prefix_scan_is_a_fleet_failure_with_its_host_and_never_exits_tw
     assert_eq!(error.host.as_deref(), Some("down"));
     assert_eq!(error.retryable, Some(true));
 
-    let refused = classify_fleet(spacedeck::ops::FleetError::refused("ambiguous"));
+    let refused = super::classify_fleet(spacedeck::ops::FleetError::refused("ambiguous"));
     assert_eq!(refused.exit, ExitCode::Usage);
     // Every refusal carries a code, and malformed input is this one.
     assert_eq!(refused.code, Some(ErrorCode::InvalidArguments));
 
-    let missing = classify_fleet(spacedeck::ops::FleetError::not_found("no job"));
+    let missing = super::classify_fleet(spacedeck::ops::FleetError::not_found("no job"));
     assert_eq!(missing.exit, ExitCode::Usage);
     assert_eq!(missing.code, Some(ErrorCode::NotFound));
 }
@@ -237,7 +238,7 @@ fn an_incomplete_prefix_scan_is_a_fleet_failure_with_its_host_and_never_exits_tw
 #[test]
 fn a_manifest_that_cannot_be_prepared_is_a_usage_error_with_its_code() {
     let path = std::path::Path::new("train.toml");
-    let parse = classify_prepare(
+    let parse = super::classify_prepare(
         path,
         &spacedeck::schedule::PrepareError::Parse("bad toml".to_owned()),
     );
@@ -245,13 +246,13 @@ fn a_manifest_that_cannot_be_prepared_is_a_usage_error_with_its_code() {
     assert_eq!(parse.code, Some(ErrorCode::InvalidManifest));
     assert_eq!(
         parse.message,
-        prepare_message(
+        super::prepare_message(
             path,
             &spacedeck::schedule::PrepareError::Parse("bad toml".to_owned())
         )
     );
 
-    let hosts = classify_prepare(
+    let hosts = super::classify_prepare(
         path,
         &spacedeck::schedule::PrepareError::Hosts("unknown host".to_owned()),
     );

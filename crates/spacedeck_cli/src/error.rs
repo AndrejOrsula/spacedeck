@@ -22,6 +22,7 @@ use spacedeck::wake::WakeError;
 use spacedeck::workflow::WorkflowError;
 
 /// A command-line failure with its class.
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliError {
     /// The sentence a person reads; also the envelope's `error` field.
@@ -41,7 +42,6 @@ pub struct CliError {
 
 impl CliError {
     /// A usage or configuration error: nothing was executed (exit 2).
-    #[must_use]
     pub fn usage(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -54,42 +54,36 @@ impl CliError {
     }
 
     /// Attaches a machine-readable classification.
-    #[must_use]
     pub fn with_code(mut self, code: ErrorCode) -> Self {
         self.code = Some(code);
         self
     }
 
     /// Names the one host the failure is about.
-    #[must_use]
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
         self.host = Some(host.into());
         self
     }
 
     /// Records whether a retry could help.
-    #[must_use]
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = Some(retryable);
         self
     }
 
     /// Carries the hosts a placement refusal set aside, for the envelope.
-    #[must_use]
     pub fn with_excluded(mut self, excluded: Vec<spacedeck::schedule::Exclusion>) -> Self {
         self.excluded = excluded;
         self
     }
 
     /// Sets the exit class.
-    #[must_use]
     pub fn with_exit(mut self, exit: ExitCode) -> Self {
         self.exit = exit;
         self
     }
 
     /// A failure after work started on every target it was asked about (exit 3).
-    #[must_use]
     pub fn total_failure(message: impl Into<String>) -> Self {
         Self::usage(message).with_exit(ExitCode::TotalFailure)
     }
@@ -99,7 +93,6 @@ impl CliError {
     /// A job, manifest, profile or session that does not exist is the
     /// caller's error, the way the MCP `invalid_params` and HTTP 404 faces
     /// already classify it; nothing ran on its behalf.
-    #[must_use]
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::usage(message).with_code(ErrorCode::NotFound)
     }
@@ -166,7 +159,6 @@ pub(crate) fn exit_for(code: ErrorCode) -> ExitCode {
 
 impl CliError {
     /// A failure classified by its code alone: the exit follows [`exit_for`].
-    #[must_use]
     pub(crate) fn classified(message: impl Into<String>, code: ErrorCode) -> Self {
         Self::usage(message)
             .with_exit(exit_for(code))
@@ -438,248 +430,5 @@ impl From<MigrationError> for CliError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_workflow_refusal_is_internal_only_when_the_target_reports_its_own_fault() {
-        let refused = |code: &str| {
-            CliError::from(WorkflowError::Refused {
-                code: code.to_owned(),
-                message: "m".to_owned(),
-            })
-        };
-        let busy = refused("busy");
-        assert_eq!(busy.exit, ExitCode::TotalFailure);
-        assert_eq!(busy.code, Some(ErrorCode::InvalidArguments));
-        let unknown = refused("a_code_from_the_future");
-        assert_eq!(unknown.code, Some(ErrorCode::InvalidArguments));
-        for code in [
-            "corrupt_state",
-            "state_io",
-            "unsupported_platform",
-            "uncertain",
-        ] {
-            let fault = refused(code);
-            assert_eq!(fault.exit, ExitCode::TotalFailure, "{code}");
-            assert_eq!(fault.code, Some(ErrorCode::Internal), "{code}");
-            assert!(fault.to_string().contains(code), "{code}");
-        }
-    }
-
-    #[test]
-    fn a_plain_message_is_a_usage_error_with_no_classification() {
-        let e = CliError::from("bad flag".to_owned());
-        assert_eq!(e.exit, ExitCode::Usage);
-        assert_eq!(e.code, None);
-        assert_eq!(e.to_string(), "bad flag");
-    }
-
-    #[test]
-    fn a_transport_failure_never_claims_nothing_was_executed() {
-        let e = CliError::from(TransportError::Unreachable {
-            host: "edge".into(),
-            message: "connection refused".into(),
-        });
-        assert_eq!(e.exit, ExitCode::TotalFailure);
-        assert_eq!(e.code, Some(ErrorCode::Unreachable));
-        assert_eq!(e.host.as_deref(), Some("edge"));
-        assert_eq!(e.retryable, Some(true));
-    }
-
-    #[test]
-    fn a_job_client_failure_exits_by_its_code() {
-        let e = CliError::from(JobClientError::NoSuchJob {
-            host: "edge".into(),
-            id: "j-nosuch".into(),
-            message: "no such job".into(),
-        });
-        assert_eq!(
-            e.exit,
-            ExitCode::Usage,
-            "a job that is not there is the caller's error"
-        );
-        assert_eq!(e.code, Some(ErrorCode::NotFound));
-        assert_eq!(e.host, None);
-        assert_eq!(e.retryable, None);
-
-        let e = CliError::from(JobClientError::Transport(TransportError::TimedOut {
-            host: "edge".into(),
-            timeout_ms: 1000,
-        }));
-        assert_eq!(e.exit, ExitCode::TotalFailure);
-        assert_eq!(e.code, Some(ErrorCode::Unreachable));
-        assert_eq!(e.host.as_deref(), Some("edge"));
-        assert_eq!(e.retryable, Some(false));
-    }
-
-    #[test]
-    fn partial_gang_launch_preserves_source_class_and_failure_host_without_retry() {
-        let error = JobClientError::PartialGangLaunch {
-            submission_id: "submission-a".to_owned(),
-            acknowledged: vec![spacedeck::jobs::GangRankAcknowledgement {
-                rank: 0,
-                host: "alpha".to_owned(),
-                job_id: spacedeck::job::JobId::mint(),
-                origin: spacedeck::jobs::SubmitOrigin::Created,
-            }],
-            source: Box::new(JobClientError::RemoteFailed {
-                operation: "launch gang rank".to_owned(),
-                host: "beta".to_owned(),
-                exit: 23,
-                stderr: "rank launch refused".to_owned(),
-            }),
-        };
-
-        let classified = CliError::from(error.clone());
-        assert_eq!(classified.exit, ExitCode::TotalFailure);
-        assert_eq!(classified.code, Some(ErrorCode::Internal));
-        assert_eq!(classified.host.as_deref(), Some("beta"));
-        assert_eq!(classified.retryable, Some(false));
-        assert!(classified.message.contains("submission-a"));
-        assert!(classified.message.contains("rank launch refused"));
-    }
-
-    #[test]
-    fn a_host_set_mistake_is_exit_two_with_its_code() {
-        let e = CliError::from(HostSetError::Empty);
-        assert_eq!(e.exit, ExitCode::Usage);
-        assert_eq!(e.code, Some(ErrorCode::InvalidHostSet));
-    }
-
-    /// Every code, so moving one between the classes fails here: the exit
-    /// status is part of the CLI contract agents branch on.
-    #[test]
-    fn usage_codes_exit_two_and_the_rest_exit_three() {
-        let usage = [
-            ErrorCode::InvalidArguments,
-            ErrorCode::InvalidManifest,
-            ErrorCode::InvalidHostSet,
-            ErrorCode::UnknownHost,
-            ErrorCode::UnknownGroup,
-            ErrorCode::MatchedNothing,
-            ErrorCode::TooManyHosts,
-            ErrorCode::NoExec,
-            ErrorCode::NoEligibleHost,
-            ErrorCode::IdentityMismatch,
-            ErrorCode::PlanRequired,
-            ErrorCode::PlanRefused,
-            ErrorCode::NotFound,
-        ];
-        for code in usage {
-            assert_eq!(exit_for(code), ExitCode::Usage, "{code:?}");
-        }
-        for code in [ErrorCode::Unreachable, ErrorCode::Internal] {
-            assert_eq!(exit_for(code), ExitCode::TotalFailure, "{code:?}");
-        }
-    }
-
-    #[test]
-    fn not_found_is_the_callers_error_and_says_so() {
-        // As amended: what is not there was never run, so exit 2, and
-        // the code tells an agent it was the name and not the fleet.
-        let e = CliError::not_found("no such thing");
-        assert_eq!(e.exit, ExitCode::Usage);
-        assert_eq!(e.code, Some(ErrorCode::NotFound));
-        assert_eq!(
-            CliError::classified("gone", ErrorCode::NotFound).exit,
-            ExitCode::Usage
-        );
-
-        let e = CliError::from(SessionError::NoSuchSession {
-            name: "train".into(),
-            host: "edge".into(),
-        });
-        assert_eq!(e.exit, ExitCode::Usage);
-        assert_eq!(e.code, Some(ErrorCode::NotFound));
-        assert_eq!(e.host.as_deref(), Some("edge"));
-    }
-
-    fn assert_session_error_class(
-        error: SessionError,
-        code: ErrorCode,
-        exit: ExitCode,
-        host: Option<&str>,
-        retryable: Option<bool>,
-    ) {
-        let direct = CliError::from(error.clone());
-        let wrapped = CliError::from(JobClientError::Session(error));
-        for classified in [&direct, &wrapped] {
-            assert_eq!(classified.code, Some(code));
-            assert_eq!(classified.exit, exit);
-            assert_eq!(classified.host.as_deref(), host);
-            assert_eq!(classified.retryable, retryable);
-        }
-        assert_eq!(direct.code, wrapped.code);
-        assert_eq!(direct.exit, wrapped.exit);
-        assert_eq!(direct.host, wrapped.host);
-        assert_eq!(direct.retryable, wrapped.retryable);
-    }
-
-    #[test]
-    fn direct_and_job_client_peek_errors_preserve_the_session_cause() {
-        assert_session_error_class(
-            SessionError::MalformedPeek {
-                host: "local".to_owned(),
-                reason: "invalid base64".to_owned(),
-            },
-            ErrorCode::Internal,
-            ExitCode::TotalFailure,
-            Some("local"),
-            Some(false),
-        );
-
-        assert_session_error_class(
-            SessionError::NoSuchSession {
-                name: "missing".to_owned(),
-                host: "local".to_owned(),
-            },
-            ErrorCode::NotFound,
-            ExitCode::Usage,
-            Some("local"),
-            None,
-        );
-
-        assert_session_error_class(
-            SessionError::MalformedName {
-                name: "bad\nname".to_owned(),
-            },
-            ErrorCode::InvalidArguments,
-            ExitCode::Usage,
-            None,
-            None,
-        );
-    }
-
-    #[test]
-    fn session_peek_transport_keeps_the_source_host_and_retryability_when_wrapped() {
-        assert_session_error_class(
-            SessionError::Transport {
-                host: "alias".to_owned(),
-                name: "peek-session".to_owned(),
-                source: TransportError::TimedOut {
-                    host: "sourcehost".to_owned(),
-                    timeout_ms: 1000,
-                },
-            },
-            ErrorCode::Unreachable,
-            ExitCode::TotalFailure,
-            Some("sourcehost"),
-            Some(false),
-        );
-    }
-
-    #[test]
-    fn peek_remote_failure_retains_its_host_in_the_cli_error() {
-        let error = CliError::from(JobClientError::RemoteFailed {
-            operation: "peek".to_owned(),
-            host: "local".to_owned(),
-            exit: 70,
-            stderr: "dump failed".to_owned(),
-        });
-        assert_eq!(error.code, Some(ErrorCode::Internal));
-        assert_eq!(error.exit, ExitCode::TotalFailure);
-        assert_eq!(error.host.as_deref(), Some("local"));
-        assert_eq!(error.retryable, Some(false));
-    }
-}
+#[path = "error/tests.rs"]
+mod tests;

@@ -326,10 +326,45 @@ scope = "developer"
 origin = "read"
 summary = "Selects the isolated child of the recorder regression; its real drain must leave private XDG state empty without an injected ledger."
 
+[vars.SPACEDECK_RECORDER_CHILD_MARKER]
+scope = "developer"
+origin = "read"
+summary = "Private temporary completion-marker path for the recorder subprocess regression, proving its child assertions ran."
+
 [vars.SPACEDECK_Z5_CHILD]
 scope = "developer"
 origin = "read"
 summary = "Selects the isolated server submission regression child with private HOME/XDG/TMPDIR and no injected ledger."
+
+[vars.SPACEDECK_Z5_CHILD_MARKER]
+scope = "developer"
+origin = "read"
+summary = "Private temporary completion-marker path for isolated server submission parity regressions, proving child assertions ran."
+
+[vars.SPACEDECK_SCRATCH_LABEL_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the child branch of the scratch path-label regression under its private temporary root."
+
+[vars.SPACEDECK_SCRATCH_CLEANUP_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the isolated child of the scratch cleanup regression under its private TMPDIR."
+
+[vars.SPACEDECK_LOCAL_SUCCESS_MARKER]
+scope = "developer"
+origin = "read"
+summary = "Private temporary result-marker path for isolated server local-success regressions; records whether child assertions passed or skipped for a fixture capability."
+
+[vars.SPACEDECK_LOCAL_REMOTE_MARKER]
+scope = "developer"
+origin = "read"
+summary = "Private temporary result-marker path for the isolated remote-TUI success regression; records whether child assertions passed or skipped for a fixture capability."
+
+[vars.SPACEDECK_TUI_NATIVE_LOCAL_MARKER]
+scope = "developer"
+origin = "read"
+summary = "Private temporary completion-marker path for the isolated native TUI local-success regression, proving child assertions ran."
 
 [vars.TMPDIR]
 scope = "user"

@@ -2,6 +2,7 @@
 
 use crate::absorb::absorb_browser_answer;
 use crate::execute::{BrowserAnswer, browser_manifest};
+use crate::executor::{EffectExecutor, RefreshMode};
 use crate::frame::EinkThrottle;
 use crate::plans::{
     PendingPlan, PendingPlans, take_cancel_plan, take_resume_plan, take_run_plan, take_submit_plan,
@@ -17,6 +18,29 @@ use spacedeck_tui::ops::{
 use spacedeck_tui::{App, Effect, ExecTarget, FleetOps, Key, Placement, View};
 use std::cell::RefCell;
 use std::rc::Rc;
+
+#[test]
+fn refresh_mode_controls_deadline_rescheduling() {
+    let mut initial = App::new(Vec::new());
+    initial.view = View::Config;
+    let app = Rc::new(RefCell::new(initial));
+    let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+    let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+
+    runtime.refresh_due_at(RefreshMode::IfDue, Some(10_000));
+    let scheduled = app
+        .borrow()
+        .refresh_deadline_ms
+        .expect("a due refresh schedules the next deadline");
+    runtime.refresh_due_at(RefreshMode::IfDue, Some(10_001));
+    assert_eq!(app.borrow().refresh_deadline_ms, Some(scheduled));
+
+    runtime.refresh_due_at(RefreshMode::Force, Some(10_001));
+    assert!(
+        app.borrow().refresh_deadline_ms.unwrap() > scheduled,
+        "a forced refresh reschedules from its current time"
+    );
+}
 
 #[test]
 fn selection_change_rejects_an_answer_for_the_old_row() {

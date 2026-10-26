@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use spacedeck::env::SecretEnvironment;
+use spacedeck::manifest::{Prefer, Unattended, Window};
+
 /// Lists `on` beside `hosts` in a read tool's published input schema.
 ///
 /// `on` is the command line's spelling and REST's query alias, and the read
@@ -233,12 +236,52 @@ pub struct RunArgs {
     /// Explicit secret environment values delivered on stdin. The server does
     /// not look up these names in its own environment.
     #[serde(default)]
-    pub env: spacedeck::env::SecretEnvironment,
+    pub env: SecretEnvironment,
     /// Preview and mint a confirmation token without running anything.
     #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
+    /// Run on one host chosen from the set instead of on all of them, as
+    /// `spacedeck run --pick` does. A weekday reservation and a
+    /// pinned identity come first, then `window`, `min_disk_avail` and
+    /// `unattended`, then a free slot; among the hosts left the one with the
+    /// fewest free slots wins, `prefer` breaking a tie and then the host
+    /// name. The answer names the choice and every excluded host in
+    /// `placement`; with no host admitted nothing runs, and the refusal is
+    /// `no_eligible_host` with the exclusions as `excluded`. A run holds no
+    /// slot lease, so two picks at once can choose the same host.
+    pub pick: Option<bool>,
+    /// With `pick`, a daily local-time window the pick must fall in, as a
+    /// manifest writes it: `{"tz": "Europe/Paris", "open": "22:00",
+    /// "close": "06:00"}`. Outside it every host is excluded and none is
+    /// contacted.
+    pub window: Option<Window>,
+    /// With `pick`, the free disk space a host needs where the command runs
+    /// (`cwd`, else the home directory), as `200G` or `512M`.
+    pub min_disk_avail: Option<String>,
+    /// With `pick`, exclude a host where another account's interactive
+    /// session has been idle for less than `idle_hours`; `0` excludes a host
+    /// with any such session.
+    pub unattended: Option<Unattended>,
+    /// With `pick`, which of equally free hosts to take: `most-disk`,
+    /// `least-loaded`, `coolest` or `fewest-jobs`.
+    pub prefer: Option<Prefer>,
+}
+
+impl RunArgs {
+    /// The `pick` keys, as the shared run path reads them.
+    #[must_use]
+    pub fn pick_keys(&self) -> crate::state::PickKeys<'_> {
+        crate::state::PickKeys {
+            pick: self.pick,
+            window: self.window.as_ref(),
+            min_disk_avail: self.min_disk_avail.as_deref(),
+            unattended: self.unattended.as_ref(),
+            prefer: self.prefer,
+            cwd: self.cwd.as_deref(),
+        }
+    }
 }
 
 /// Arguments for `submit`.

@@ -766,7 +766,7 @@ impl HostSample {
 #[derive(Debug)]
 pub struct Sampler {
     ttl: Duration,
-    cache: Mutex<HashMap<String, (Host, Instant, HostSample)>>,
+    cache: Mutex<CacheState>,
     /// Where fresh samples are kept after they have been served, when a ring
     /// was attached. A cached answer is not recorded again: the ring is a
     /// record of probes, not of reads.
@@ -791,13 +791,29 @@ pub struct Sampler {
 }
 
 #[cfg(feature = "system")]
+#[derive(Debug)]
+pub(crate) struct CacheGeneration {
+    _identity: u8,
+}
+
+#[cfg(feature = "system")]
+#[derive(Debug)]
+struct CacheState {
+    generation: Arc<CacheGeneration>,
+    entries: HashMap<String, (Host, Instant, HostSample)>,
+}
+
+#[cfg(feature = "system")]
 impl Sampler {
     /// Creates a sampler with the given cache lifetime.
     #[must_use]
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(CacheState {
+                generation: Arc::new(CacheGeneration { _identity: 0 }),
+                entries: HashMap::new(),
+            }),
             ring: None,
             in_flight: Mutex::new(HashMap::new()),
             blocking: BlockingAdmission::new(DEFAULT_BLOCKING_READS),
@@ -846,15 +862,31 @@ impl Sampler {
     pub(crate) async fn prepare_placement(
         &self,
         host: &Host,
-    ) -> (Option<tokio::sync::OwnedMutexGuard<()>>, Option<HostSample>) {
+    ) -> (
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+        Option<HostSample>,
+        Option<Arc<CacheGeneration>>,
+    ) {
         if let Some(sample) = self.cached(host) {
-            return (None, Some(sample));
+            return (None, Some(sample), None);
         }
-        let guard = self.turnstile(&host.name).lock_owned().await;
-        if let Some(sample) = self.cached(host) {
-            return (None, Some(sample));
+        let turnstile = match self.turnstile(&host.name) {
+            Ok(turnstile) => turnstile,
+            Err(error) => {
+                return (
+                    None,
+                    Some(HostSample::unreachable(host, error.to_owned())),
+                    None,
+                );
+            }
+        };
+        let guard = turnstile.lock_owned().await;
+        let (sample, generation) = self.cached_and_generation(host);
+        if sample.is_some() {
+            (None, sample, None)
+        } else {
+            (Some(guard), None, generation)
         }
-        (Some(guard), None)
     }
 
     pub(crate) fn store_placement(
@@ -862,11 +894,12 @@ impl Sampler {
         host: &Host,
         sample: &HostSample,
         guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        generation: Option<&Arc<CacheGeneration>>,
     ) {
         if guard.is_none() {
             return;
         }
-        self.store(host, sample);
+        self.store(host, sample, generation);
         drop(guard);
     }
 
@@ -940,19 +973,25 @@ impl Sampler {
                 // ordinary probe rather than repeating it. Recovery remains
                 // per returned sample and can run again once that cache entry
                 // exists.
-                let turnstile = self.turnstile(&host.name);
                 let mut sample = if let Some(sample) = self.cached(host) {
                     sample
                 } else {
+                    let turnstile = match self.turnstile(&host.name) {
+                        Ok(turnstile) => turnstile,
+                        Err(error) => {
+                            return (index, HostSample::unreachable(host, error.to_owned()));
+                        }
+                    };
                     let turn = turnstile.lock().await;
-                    if let Some(sample) = self.cached(host) {
+                    let (sample, generation) = self.cached_and_generation(host);
+                    if let Some(sample) = sample {
                         drop(turn);
                         sample
                     } else {
                         fresh_telemetry = true;
                         let _permit = permits.acquire().await;
                         let probed = self.probe_ordinary(transport, host, &command).await;
-                        self.store(host, &probed);
+                        self.store(host, &probed, generation.as_ref());
                         // Do not serialize this host's fresh recovery reads
                         // behind another ordinary caller. The turnstile only
                         // protects the cache fill.
@@ -1069,19 +1108,17 @@ impl Sampler {
     ///
     /// Keyed by name and never removed: the key set is the inventory, which is
     /// bounded by the file the operator wrote.
-    fn turnstile(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut in_flight = match self.in_flight.lock() {
-            Ok(map) => map,
-            // A poisoned turnstile map is not a reason to refuse to sample:
-            // the worst case is one duplicated probe.
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        Arc::clone(in_flight.entry(host.to_owned()).or_default())
+    fn turnstile(&self, host: &str) -> Result<Arc<tokio::sync::Mutex<()>>, &'static str> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .map_err(|_| "telemetry single-flight map is poisoned")?;
+        Ok(Arc::clone(in_flight.entry(host.to_owned()).or_default()))
     }
 
     fn cached(&self, host: &Host) -> Option<HostSample> {
         let cache = self.cache.lock().ok()?;
-        let (sampled_host, at, sample) = cache.get(&host.name)?;
+        let (sampled_host, at, sample) = cache.entries.get(&host.name)?;
         let age = at.elapsed();
         if sampled_host != host || age > self.ttl {
             return None;
@@ -1091,9 +1128,35 @@ impl Sampler {
         Some(sample)
     }
 
-    fn store(&self, host: &Host, sample: &HostSample) {
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(
+    /// Rechecks the cache and captures the token that authorizes a fill while
+    /// holding the same mutex as invalidation.
+    fn cached_and_generation(
+        &self,
+        host: &Host,
+    ) -> (Option<HostSample>, Option<Arc<CacheGeneration>>) {
+        let Ok(cache) = self.cache.lock() else {
+            return (None, None);
+        };
+        let sample = cache
+            .entries
+            .get(&host.name)
+            .and_then(|(sampled_host, at, sample)| {
+                let age = at.elapsed();
+                if sampled_host != host || age > self.ttl {
+                    return None;
+                }
+                let mut sample = sample.clone();
+                sample.age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                Some(sample)
+            });
+        (sample, Some(Arc::clone(&cache.generation)))
+    }
+
+    fn store(&self, host: &Host, sample: &HostSample, generation: Option<&Arc<CacheGeneration>>) {
+        if let (Ok(mut cache), Some(generation)) = (self.cache.lock(), generation)
+            && Arc::ptr_eq(&cache.generation, generation)
+        {
+            cache.entries.insert(
                 sample.host.clone(),
                 (host.clone(), Instant::now(), sample.clone()),
             );
@@ -1103,7 +1166,8 @@ impl Sampler {
     /// Drops every cached entry, so the next sample is a fresh probe.
     pub fn invalidate(&self) {
         if let Ok(mut cache) = self.cache.lock() {
-            cache.clear();
+            cache.generation = Arc::new(CacheGeneration { _identity: 0 });
+            cache.entries.clear();
         }
     }
 }
@@ -1161,6 +1225,9 @@ mod tests {
     use super::*;
     #[cfg(feature = "system")]
     use crate::transport::LocalTransport;
+
+    #[cfg(feature = "system")]
+    mod poison_tests;
 
     fn host(name: &str, slots: u32, gpus: u32) -> Host {
         Host {
@@ -1635,6 +1702,48 @@ gpu_procs=0
         }
     }
 
+    /// Holds ordinary probes until the test releases them, and tags each
+    /// answer with its call number so a stale refill is directly observable.
+    #[cfg(feature = "system")]
+    #[derive(Debug)]
+    struct HeldTransport {
+        started: tokio::sync::mpsc::UnboundedSender<usize>,
+        release: tokio::sync::Semaphore,
+        probes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "system")]
+    impl crate::transport::Transport for HeldTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            Box::pin(async move {
+                let call = self
+                    .probes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                self.started.send(call).expect("test receiver remains open");
+                self.release
+                    .acquire()
+                    .await
+                    .expect("test semaphore remains open")
+                    .forget();
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: format!("uptime={call}\n"),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
     /// A transport whose probe of the host named `stalled` never answers, the
     /// way `nvidia-smi` does on a GPU whose driver has faulted, while every
     /// other host answers at once.
@@ -1799,6 +1908,109 @@ gpu_procs=0
             transport.probes.load(std::sync::atomic::Ordering::SeqCst),
             2,
             "two hosts, two probes, however many faces asked"
+        );
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn invalidation_during_an_ordinary_probe_fences_its_cache_fill() {
+        let sampler = Arc::new(Sampler::new(Duration::from_secs(60)));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let transport = Arc::new(HeldTransport {
+            started: started_tx,
+            release: tokio::sync::Semaphore::new(0),
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let target = host("alpha", 1, 0);
+        let old_sample = {
+            let sampler = Arc::clone(&sampler);
+            let transport = Arc::clone(&transport);
+            let target = target.clone();
+            tokio::spawn(async move { sampler.sample(&*transport, &[target], 1).await })
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .expect("initial ordinary probe starts"),
+            Some(1)
+        );
+        sampler.invalidate();
+
+        // Poll both post-invalidation callers together while the earlier probe
+        // still owns the host turnstile.
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let next_samples = {
+            let sampler = Arc::clone(&sampler);
+            let transport = Arc::clone(&transport);
+            let target = target.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                let first = {
+                    let sampler = Arc::clone(&sampler);
+                    let transport = Arc::clone(&transport);
+                    let target = target.clone();
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        sampler.sample(&*transport, &[target], 1).await
+                    })
+                };
+                let second = {
+                    let sampler = Arc::clone(&sampler);
+                    let transport = Arc::clone(&transport);
+                    let barrier = Arc::clone(&barrier);
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        sampler.sample(&*transport, &[target], 1).await
+                    })
+                };
+                barrier.wait().await;
+                (first, second)
+            })
+        };
+        let (first_next, second_next) = tokio::time::timeout(Duration::from_secs(2), next_samples)
+            .await
+            .expect("post-invalidation callers start")
+            .expect("caller task completes");
+        transport.release.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), old_sample)
+                .await
+                .expect("old probe finishes")
+                .expect("old caller completes")[0]
+                .uptime_s,
+            Some(1)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .expect("post-invalidation caller starts a fresh probe"),
+            Some(2)
+        );
+        transport.release.add_permits(1);
+        let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(first_next, second_next)
+        })
+        .await
+        .expect("post-invalidation callers finish");
+        let first = first.expect("first caller completes");
+        let second = second.expect("second caller completes");
+        assert_eq!(
+            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(first[0].uptime_s, Some(2));
+        assert_eq!(second[0].uptime_s, Some(2));
+        let cached = tokio::time::timeout(
+            Duration::from_secs(2),
+            sampler.sample(&*transport, std::slice::from_ref(&target), 1),
+        )
+        .await
+        .expect("in-TTL sample read completes");
+        assert_eq!(cached[0].uptime_s, Some(2));
+        assert_eq!(
+            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
+            2
         );
     }
 

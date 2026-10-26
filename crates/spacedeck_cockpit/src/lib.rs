@@ -48,25 +48,26 @@ use ratzilla::{DomBackend, WebRenderer};
 use spacedeck_tui::{App, Effect, FleetOps, HttpOps};
 use wasm_bindgen::prelude::wasm_bindgen;
 
+#[cfg(test)]
+use crate::absorb::{absorb_browser_answer, absorb_watch_status, plan_text};
+#[cfg(test)]
+use crate::execute::BrowserAnswer;
+#[cfg(all(test, target_arch = "wasm32"))]
+use crate::execute::{EffectContext, browser_environment, wake_request};
 use crate::executor::EffectExecutor;
+#[cfg(test)]
+use crate::frame::EINK_REPAINT_MS;
+#[cfg(all(test, target_arch = "wasm32"))]
+use crate::frame::wall_clock_ms;
 use crate::frame::{EinkThrottle, FramePacing, Painter, cockpit_box, run_frames};
 use crate::keys::{install_document_key_listener, install_key_guard, translate};
 use crate::page::{
     browser_storage_problem, browser_watch_control_id, eink_requested, page_credentials,
 };
 #[cfg(test)]
-use crate::{
-    absorb::{absorb_browser_answer, absorb_watch_status, plan_text},
-    execute::BrowserAnswer,
-    frame::EINK_REPAINT_MS,
-    plans::{PendingPlan, remember_watch_plan, take_resume_plan, take_watch_plan},
-};
+use crate::plans::{PendingPlan, remember_watch_plan, take_resume_plan, take_watch_plan};
 #[cfg(all(test, target_arch = "wasm32"))]
-use crate::{
-    execute::{EffectContext, browser_environment, wake_request},
-    frame::wall_clock_ms,
-    requests::RequestSlot,
-};
+use crate::requests::RequestSlot;
 
 /// Where the token is kept between visits.
 const TOKEN_KEY: &str = "spacedeck.token";

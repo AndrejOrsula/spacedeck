@@ -148,6 +148,138 @@ fn run_approval_binds_script_options_and_target_identity() {
     assert_ne!(baseline, run_payload(&script, &options, &changed_target));
 }
 
+/// A picked run binds its effective policy: each key changes the
+/// payload, the keys arrive in their manifest spelling, and a run without a
+/// pick keeps its payload byte for byte.
+#[test]
+fn a_picked_run_binds_its_policy_and_an_unpicked_run_is_unchanged() {
+    use spacedeck_core::manifest::{Prefer, Unattended, Window};
+    use spacedeck_core::schedule::PickOptions;
+
+    let script = Script::new(["nproc"]);
+    let options = RunOptions::for_commands(&Defaults::default());
+    let identities = vec![serde_json::json!({"name": "queue1", "endpoint": "queue1:22"})];
+    let limits = Limits::default();
+    let unpicked = run_payload(&script, &options, &identities);
+    let none = RunApproval::new(&script, &options, &limits, &identities)
+        .with_pick(None)
+        .payload();
+    assert_eq!(
+        serde_json::to_vec(&unpicked).unwrap(),
+        serde_json::to_vec(&none).unwrap()
+    );
+    assert!(unpicked.get("pick").is_none(), "{unpicked}");
+
+    let picked = |pick: &PickOptions| {
+        RunApproval::new(&script, &options, &limits, &identities)
+            .with_pick(Some(pick))
+            .payload()
+    };
+    let night = Window {
+        tz: "Europe/Paris".to_owned(),
+        open: "22:00".to_owned(),
+        close: "06:00".to_owned(),
+    };
+    let policy = PickOptions::from_keys(
+        Some(night.clone()),
+        Some("200G"),
+        Some(Unattended { idle_hours: 2 }),
+        Some(Prefer::MostDisk),
+        None,
+    )
+    .unwrap();
+    let baseline = picked(&policy);
+    assert_eq!(
+        baseline["pick"],
+        serde_json::json!({
+            "window": {"tz": "Europe/Paris", "open": "22:00", "close": "06:00"},
+            "min_disk_kib": 200 * 1024 * 1024,
+            "unattended_idle_hours": 2,
+            "prefer": "most-disk",
+        })
+    );
+    assert_ne!(baseline, unpicked);
+    assert_ne!(picked(&PickOptions::default()), unpicked);
+
+    let mut later = night;
+    later.open = "23:00".to_owned();
+    let changes = [
+        PickOptions {
+            window: Some(later),
+            ..policy.clone()
+        },
+        PickOptions {
+            window: None,
+            ..policy.clone()
+        },
+        PickOptions::from_keys(
+            policy.window.clone(),
+            Some("201G"),
+            Some(Unattended { idle_hours: 2 }),
+            Some(Prefer::MostDisk),
+            None,
+        )
+        .unwrap(),
+        PickOptions::from_keys(
+            policy.window.clone(),
+            Some("200G"),
+            Some(Unattended { idle_hours: 0 }),
+            Some(Prefer::MostDisk),
+            None,
+        )
+        .unwrap(),
+        PickOptions {
+            prefer: Some(Prefer::Coolest),
+            ..policy.clone()
+        },
+        PickOptions {
+            prefer: None,
+            ..policy.clone()
+        },
+    ];
+    for changed in &changes {
+        assert_ne!(baseline, picked(changed), "{changed:?}");
+    }
+}
+
+/// The face-spelled pick keys are checked as a manifest's are: a window
+/// whose timezone does not load or whose times are not distinct, and a size
+/// that does not parse, are refused before any host is contacted.
+#[test]
+fn malformed_pick_keys_are_refused_with_the_key_named() {
+    use spacedeck_core::manifest::Window;
+    use spacedeck_core::schedule::PickOptions;
+
+    for (window, size, refusal) in [
+        (
+            Some(Window {
+                tz: "Mars/Olympus_Mons".to_owned(),
+                open: "22:00".to_owned(),
+                close: "06:00".to_owned(),
+            }),
+            None,
+            "window:",
+        ),
+        (
+            Some(Window {
+                tz: "UTC".to_owned(),
+                open: "22:00".to_owned(),
+                close: "22:00".to_owned(),
+            }),
+            None,
+            "window:",
+        ),
+        (
+            None,
+            Some("200 GB"),
+            "min_disk_avail \"200 GB\" is not a size",
+        ),
+    ] {
+        let error = PickOptions::from_keys(window, size, None, None, None).unwrap_err();
+        assert!(error.starts_with(refusal), "{error}");
+    }
+}
+
 #[test]
 fn structurally_equivalent_run_defaults_have_one_payload() {
     let defaults = Defaults::default();
@@ -477,7 +609,7 @@ fn plan_consume_worker() {
         Ok(Gated::Proceed { entry: Some(_) })
     );
     println!(
-        "{}",
+        "{} APPROVAL_PLAN_WORKER_ASSERTIONS_PASSED",
         if won {
             "APPROVAL_PLAN_WIN"
         } else {
@@ -513,13 +645,22 @@ fn separate_process_confirmations_have_one_winner() {
     }
 
     let mut winners = 0;
+    let mut completed = 0;
     for child in children {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        winners += String::from_utf8_lossy(&output.stdout)
-            .matches("APPROVAL_PLAN_WIN")
-            .count();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout
+                .matches("APPROVAL_PLAN_WORKER_ASSERTIONS_PASSED")
+                .count(),
+            1,
+            "approval child did not execute its check: {stdout:?}"
+        );
+        completed += 1;
+        winners += stdout.matches("APPROVAL_PLAN_WIN").count();
     }
+    assert_eq!(completed, 4, "not all approval workers executed");
     assert_eq!(winners, 1);
 }
 
@@ -648,7 +789,7 @@ fn a_fifo_plan_record_cannot_pin_a_state_reader() {
         .args(["--exact", "plan_consume_worker", "--nocapture"])
         .env("SPACEDECK_APPROVAL_STORE", store.path())
         .env("SPACEDECK_APPROVAL_TOKEN", token)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
@@ -664,8 +805,14 @@ fn a_fifo_plan_record_cannot_pin_a_state_reader() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    let output = child.wait_with_output().unwrap();
     std::fs::remove_file(path).unwrap();
     assert!(completed, "a plan reader blocked opening a FIFO record");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("APPROVAL_PLAN_WORKER_ASSERTIONS_PASSED"),
+        "FIFO child did not execute its plan read: {:?}",
+        output.stdout
+    );
 }
 
 #[test]

@@ -1,13 +1,11 @@
 //! Durable submission and run records: identities, fingerprints, members and
 //! the checks that bind a retry to them.
 
-use std::fmt::Write as _;
-
 use crate::inventory::Host;
 use crate::jobs::{JobClient, JobClientError};
 use crate::manifest::{Manifest, PlannedJob};
 
-use super::retry::coordinated_members_match;
+use super::retry;
 use super::{
     InitialRunIdentity, PreparedSubmission, SubmissionRecordValidation, SubmitError, SubmitOptions,
 };
@@ -450,7 +448,7 @@ pub(super) fn validate_submission_record(
         || validation.record.kind != validation.kind
         || validation.record.fingerprint != validation.fingerprint
         || validation.record.options != *validation.options
-        || !coordinated_members_match(validation.members, &validation.record.member_ids)
+        || !retry::coordinated_members_match(validation.members, &validation.record.member_ids)
         || validation.record.created_at_ms != validation.owner.created_at_ms.unwrap_or_default()
     {
         return Err(SubmitError::TokenExecutionUnknown {
@@ -474,6 +472,8 @@ pub(super) fn submission_candidate_identities_match(
 }
 
 fn admission_fingerprint(admission: &crate::gang::Admission) -> String {
+    use std::fmt::Write as _;
+
     let mut material = format!(
         "{}\0{}\0{}\0",
         admission.world_size, admission.coord_addr, admission.coord_port

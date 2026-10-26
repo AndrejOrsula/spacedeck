@@ -3,8 +3,17 @@
 use base64::Engine as _;
 
 use crate::capability::JobSupport;
-use crate::job::PollReport;
+use crate::inventory::Host;
+use crate::job::{JobId, JobMeta, PollReport, StateRoot};
 use crate::launch::LaunchSpec;
+use crate::manifest::RenderedCommand;
+use crate::render::WireCommand;
+use crate::transport::{Transport, TransportError};
+
+use super::{
+    CancelError, CancelOutcome, CancelSelector, HostContext, JobClient, JobClientError, Occupancy,
+    SubmitRequest,
+};
 
 use super::cancel::controller_cancel_script;
 use super::clock::{civil_from_days, now_rfc3339};
@@ -22,8 +31,6 @@ mod meta;
 /// guess about which the caller meant.
 #[test]
 fn a_cancel_names_exactly_one_thing() {
-    use super::{CancelError, CancelSelector};
-
     assert_eq!(
         CancelSelector::from_parts(None, None, None, false).unwrap_err(),
         CancelError::Selector
@@ -61,8 +68,6 @@ fn a_cancel_names_exactly_one_thing() {
 /// Every face puts this into a sentence, so each form has to read as one.
 #[test]
 fn a_selector_describes_itself() {
-    use super::CancelSelector;
-
     assert_eq!(
         CancelSelector::Manifest("sweep".to_owned()).describe(),
         "manifest sweep"
@@ -99,7 +104,7 @@ async fn cancel_manifest_and_gang_selectors_match_normalized_poll_labels() {
 
     let manifest = CancelSelector::Manifest("manifest ".to_owned());
     assert_eq!(manifest.describe(), "manifest manifest ");
-    let resolution = resolve_cancel(
+    let resolution = super::resolve_cancel(
         &client,
         std::slice::from_ref(&host),
         &manifest,
@@ -112,7 +117,7 @@ async fn cancel_manifest_and_gang_selectors_match_normalized_poll_labels() {
 
     let gang = CancelSelector::Gang("gang ".to_owned());
     assert_eq!(gang.describe(), "gang gang ");
-    let resolution = resolve_cancel(
+    let resolution = super::resolve_cancel(
         &client,
         std::slice::from_ref(&host),
         &gang,
@@ -390,8 +395,6 @@ impl Transport for NormalizedSelectorTransport {
         })
     }
 }
-
-use super::*;
 
 /// Only a failure raised before the command was started proves a
 /// non-launch. A failure after the child exists must take the

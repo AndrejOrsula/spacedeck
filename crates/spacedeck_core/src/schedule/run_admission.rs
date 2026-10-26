@@ -10,7 +10,7 @@ use crate::jobs::{
     GangAcknowledgementSink, GangRankAcknowledgement, JobClient, JobClientError, SubmitOrigin,
 };
 
-use super::record::{store_run_submission_progress, validate_submission_record};
+use super::record;
 use super::{
     JobOutcome, MatrixAdmission, RunGangAcknowledgementSink, RunMatrixAdmission,
     SubmissionRecordValidation, SubmitError,
@@ -71,7 +71,7 @@ impl GangAcknowledgementSink for RunGangAcknowledgementSink<'_, '_, '_, '_> {
                     }),
                 });
             }
-            if let Err(error) = store_run_submission_progress(
+            if let Err(error) = record::store_run_submission_progress(
                 self.client,
                 self.authority,
                 self.inventory,
@@ -177,7 +177,7 @@ impl RunMatrixAdmission<'_, '_, '_> {
                             message: "submission record disappeared during admission CAS"
                                 .to_owned(),
                         })?;
-                    validate_submission_record(&SubmissionRecordValidation {
+                    record::validate_submission_record(&SubmissionRecordValidation {
                         record: &fresh,
                         submission_id: &self.record.run_id.to_string(),
                         manifest_id: &self.record.manifest_id,
@@ -254,7 +254,7 @@ impl RunMatrixAdmission<'_, '_, '_> {
                             host: self.authority.locator.clone(),
                             message: "submission record disappeared during launch CAS".to_owned(),
                         })?;
-                    validate_submission_record(&SubmissionRecordValidation {
+                    record::validate_submission_record(&SubmissionRecordValidation {
                         record: &fresh,
                         submission_id: &self.record.run_id.to_string(),
                         manifest_id: &self.record.manifest_id,

@@ -1109,7 +1109,7 @@ async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
 }
 
 #[cfg(target_os = "linux")]
-fn run_resource_projection_child() {
+fn resource_projection_child_root() -> (PathBuf, PathBuf) {
     let base = spacedeck_test_support::scratch_root();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1132,7 +1132,12 @@ fn run_resource_projection_child() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("child outer sentinel mode");
     }
+    (root, outer)
+}
 
+#[cfg(target_os = "linux")]
+fn run_resource_projection_child() {
+    let (root, outer) = resource_projection_child_root();
     let mut child = std::process::Command::new(
         std::env::current_exe().expect("submission parity test executable"),
     )
@@ -1143,6 +1148,7 @@ fn run_resource_projection_child() {
     ])
     .env_clear()
     .env("SPACEDECK_Z5_CHILD", "1")
+    .env("SPACEDECK_Z5_CHILD_MARKER", root.join("child-completed"))
     .env("HOME", root.join("home"))
     .env("XDG_STATE_HOME", root.join("state"))
     .env("XDG_CONFIG_HOME", root.join("config"))
@@ -1208,8 +1214,13 @@ fn run_resource_projection_child() {
         "child retained live target state under {}",
         root.display()
     );
+    let child_marker = std::fs::read(root.join("child-completed")).unwrap_or_default();
     std::fs::remove_dir_all(&root).expect("child root cleanup");
     assert!(status.success(), "isolated resource regression failed");
+    assert_eq!(
+        child_marker, b"resource-projection-assertions-passed\n",
+        "resource child assertions did not run"
+    );
 }
 
 #[tokio::test]
@@ -1236,6 +1247,7 @@ async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
             "--nocapture",
         ])
         .env("SPACEDECK_Z5_CHILD", "1")
+        .env("SPACEDECK_Z5_CHILD_MARKER", root.join("child-completed"))
         .env("HOME", root.join("home"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -1244,6 +1256,11 @@ async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
         .status()
         .expect("run isolated no-ledger regression");
         assert!(status.success(), "isolated no-ledger regression failed");
+        assert_eq!(
+            std::fs::read(root.join("child-completed")).unwrap_or_default(),
+            b"no-ledger-assertions-passed\n",
+            "isolated no-ledger child assertions did not run"
+        );
         let _ = std::fs::remove_dir_all(root);
         return;
     }
@@ -1275,6 +1292,11 @@ async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
             .is_none(),
         "a no-ledger submit created ambient XDG state"
     );
+    std::fs::write(
+        std::env::var_os("SPACEDECK_Z5_CHILD_MARKER").unwrap(),
+        b"no-ledger-assertions-passed\n",
+    )
+    .unwrap();
 }
 
 #[tokio::test]
@@ -2148,6 +2170,11 @@ async fn rest_mcp_resource_managed_secret_projection() {
     fixture.assert_outer_sentinels();
     client.cancel().await.expect("MCP client close");
     server.stop().await;
+    std::fs::write(
+        std::env::var_os("SPACEDECK_Z5_CHILD_MARKER").unwrap(),
+        b"resource-projection-assertions-passed\n",
+    )
+    .unwrap();
 }
 
 #[cfg(target_os = "linux")]

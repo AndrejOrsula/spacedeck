@@ -1,11 +1,15 @@
 //! Tests for `submit`: drain failure codes, `--on` overrides and fixture-backed replays.
 
-use super::*;
+use super::{GangObserver, Printer, SubmitArgs, SubmitContext, classify};
+use crate::error::CliError;
 use crate::job_cmds::test_support::test_host;
+use spacedeck::Host;
+use spacedeck::contract::{ErrorCode, ExitCode};
+use spacedeck::manifest::Manifest;
 use spacedeck::schedule::resolve_job_host_sets;
 
-fn printer() -> super::Printer {
-    super::Printer {
+fn printer() -> Printer {
+    Printer {
         json: false,
         run_id: None,
         placed: std::sync::atomic::AtomicUsize::new(0),
@@ -78,9 +82,9 @@ fn coordinated_prelaunch_errors_keep_claim_and_uncertainty_reporting() {
     };
 
     for error in errors {
-        let classified = classify_submit(&error);
+        let classified = classify::classify_submit(&error);
         let indeterminate = super::submit_error_is_indeterminate(&error);
-        let body = failure_summary("submit", &classified, false, indeterminate);
+        let body = classify::failure_summary("submit", &classified, false, indeterminate);
         assert_eq!(classified.exit, ExitCode::TotalFailure, "{error}");
         assert_eq!(
             super::report_matrix_submit_failure(&cli, &printer(), &error),
@@ -119,8 +123,8 @@ fn partial_gang_failure_keeps_acknowledged_observer_count_and_is_not_retryable()
             stderr: "rank launch refused".to_owned(),
         }),
     };
-    let classified = super::CliError::from(error.clone());
-    let observer = super::GangObserver::default();
+    let classified = CliError::from(error.clone());
+    let observer = GangObserver::default();
     observer.placed(&spacedeck::schedule::JobOutcome {
         index: 0,
         id: spacedeck::job::JobId::mint(),
@@ -131,8 +135,8 @@ fn partial_gang_failure_keeps_acknowledged_observer_count_and_is_not_retryable()
         placed_at_unix_ms: 0,
     });
 
-    let indeterminate = super::submission_error_is_indeterminate(&error);
-    let summary = super::failure_summary(
+    let indeterminate = classify::submission_error_is_indeterminate(&error);
+    let summary = classify::failure_summary(
         "submit",
         &classified,
         observer.anything_placed(),
@@ -475,7 +479,7 @@ async fn an_authority_matrix_replay_runs_the_hook_and_job_once() {
         None,
         None,
         &config.limits,
-        &core_resolver(&hosts_for),
+        &super::core_resolver(&hosts_for),
     )
     .expect("prepared matrix")
     {
@@ -532,7 +536,7 @@ async fn an_authority_matrix_replay_runs_the_hook_and_job_once() {
     assert_local_fixture_identity(&transport, &target);
     let client = spacedeck::jobs::JobClient::with_authority(&transport, authority.clone());
 
-    let first = Box::pin(submit_matrix(
+    let first = Box::pin(super::submit_matrix(
         &context,
         &prepared,
         &submission,
@@ -545,7 +549,7 @@ async fn an_authority_matrix_replay_runs_the_hook_and_job_once() {
     .expect("first authority-backed submit");
     assert_eq!(first.0, ExitCode::Success);
 
-    let second = Box::pin(submit_matrix(
+    let second = Box::pin(super::submit_matrix(
         &context,
         &prepared,
         &submission,
@@ -672,7 +676,7 @@ async fn a_matrix_whose_hook_fails_after_the_claim_exits_three_and_places_nothin
         None,
         None,
         &config.limits,
-        &core_resolver(&hosts_for),
+        &super::core_resolver(&hosts_for),
     )
     .expect("prepared matrix")
     {
@@ -708,7 +712,7 @@ async fn a_matrix_whose_hook_fails_after_the_claim_exits_three_and_places_nothin
         ledger: Some(spacedeck::ledger::Ledger::at(root.join("ledger.jsonl"))),
     };
     let submission = spacedeck::schedule::PreparedSubmission::Matrix(prepared.clone());
-    let mut options = submit_options(&config, args.token.clone(), false, true);
+    let mut options = super::submit_options(&config, args.token.clone(), false, true);
     let run_id = spacedeck::schedule::submission_run_id(&submission, &options)
         .expect("independent coordinated run id");
     options.run_id = Some(run_id.clone());
@@ -719,7 +723,7 @@ async fn a_matrix_whose_hook_fails_after_the_claim_exits_three_and_places_nothin
     assert_local_fixture_identity(&transport, &target);
     let client = spacedeck::jobs::JobClient::with_authority(&transport, authority.clone());
 
-    let (code, _) = Box::pin(submit_matrix(
+    let (code, _) = Box::pin(super::submit_matrix(
         &context,
         &prepared,
         &submission,
@@ -803,7 +807,7 @@ async fn a_cli_gang_retry_with_one_token_launches_each_rank_once() {
         None,
         None,
         &config.limits,
-        &core_resolver(&hosts_for),
+        &super::core_resolver(&hosts_for),
     )
     .expect("prepared gang")
     {
@@ -860,7 +864,7 @@ async fn a_cli_gang_retry_with_one_token_launches_each_rank_once() {
     assert_local_fixture_identity(&transport, &target);
     let client = spacedeck::jobs::JobClient::with_authority(&transport, authority.clone());
 
-    let first = submit_gang_shared(
+    let first = super::submit_gang_shared(
         &context,
         &prepared,
         &submission,

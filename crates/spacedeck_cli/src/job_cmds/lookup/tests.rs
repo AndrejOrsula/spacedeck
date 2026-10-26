@@ -1,7 +1,9 @@
 //! Tests for job lookup and id-prefix resolution.
 
-use super::*;
 use crate::job_cmds::test_support::{FOLLOW_JOB_ID, test_host};
+use spacedeck::Host;
+use spacedeck::job::JobId;
+use spacedeck::jobs::JobClient;
 
 /// A transport that records the largest number of concurrent host calls.
 ///
@@ -272,7 +274,7 @@ fn an_unavailable_lookup_names_its_host_only_when_it_has_one() {
         }],
         omitted_failures: 0,
     };
-    let body = lookup_unavailable_body("job", &id, &one);
+    let body = super::lookup_unavailable_body("job", &id, &one);
     assert_eq!(body["ok"], false);
     assert_eq!(body["code"], "unreachable");
     assert_eq!(body["kind"], "transport");
@@ -287,7 +289,7 @@ fn an_unavailable_lookup_names_its_host_only_when_it_has_one() {
         failures: Vec::new(),
         omitted_failures: 2,
     };
-    let body = lookup_unavailable_body("logs", &id, &none);
+    let body = super::lookup_unavailable_body("logs", &id, &none);
     assert_eq!(body["code"], "unreachable");
     assert!(body.get("host").is_none(), "{body}");
     assert_eq!(body["retryable"], false);

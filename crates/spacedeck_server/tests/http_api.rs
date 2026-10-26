@@ -3047,3 +3047,290 @@ fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
+
+/// Seconds into the current UTC day, and today's weekday with Monday zero.
+fn utc_now() -> (u64, usize) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // 1970-01-01 was a Thursday.
+    (
+        secs % 86_400,
+        usize::try_from((secs / 86_400 + 3) % 7).unwrap(),
+    )
+}
+
+/// A UTC `{tz, open, close}` window that opens `from` hours from now and
+/// closes `to` hours from now: `(-1, 1)` is open, `(2, 3)` is closed.
+fn utc_window(from: i64, to: i64) -> serde_json::Value {
+    let minute = i64::try_from(utc_now().0 / 60).unwrap();
+    let at = |hours: i64| {
+        let minute = (minute + hours * 60).rem_euclid(24 * 60);
+        format!("{:02}:{:02}", minute / 60, minute % 60)
+    };
+    serde_json::json!({"tz": "UTC", "open": at(from), "close": at(to)})
+}
+
+/// Three hosts that run here, each with a scratch state root, so a pick's
+/// placement read never looks at the operator's: `p1` and `p2` are equally
+/// free, so the name decides, and `p3` is reserved today. With
+/// `reserve_p1`, `p1` is reserved as well and the same pick chooses `p2`.
+/// Two decks over one directory share its plan store and audit log.
+fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
+    use std::fmt::Write as _;
+
+    // A reservation names the days the host is open to a broad set, so two
+    // days that are not today keep it out now, as the command line's test does.
+    let days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let today = utc_now().1;
+    let reserve = format!(
+        "reserve = {{ tz = \"UTC\", days = [{:?}, {:?}] }}\n",
+        days[(today + 2) % 7],
+        days[(today + 3) % 7]
+    );
+    let mut text = String::new();
+    for name in ["p1", "p2", "p3"] {
+        let root = dir.join(format!("{name}-state"));
+        std::fs::create_dir_all(&root).unwrap();
+        write!(
+            text,
+            "[hosts.{name}]\naddr = \"{name}.example\"\nslots = 1\nstate_root = {:?}\n",
+            root.display().to_string()
+        )
+        .unwrap();
+        if name == "p3" || (reserve_p1 && name == "p1") {
+            text.push_str(&reserve);
+        }
+        text.push('\n');
+    }
+    let (config, inventory) = Inventory::from_toml(&text).unwrap();
+    Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(spacedeck::transport::LocalTransport::new()),
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+        None,
+    )
+}
+
+/// The audit records under `dir`, oldest first.
+fn audit_records(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(dir.join("audit.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// `POST /api/v1/run` with `pick`: the envelope carries `placement`
+/// as the command line's does, the plan carries the same choice, and its
+/// token confirms only the same policy and the same chosen host.
+#[tokio::test]
+async fn an_http_picked_run_names_its_choice_and_binds_policy_and_host_to_its_plan() {
+    let dir = private_fixture_dir("pick-run");
+    let deck = pick_deck(&dir, false);
+
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/run",
+            &serde_json::json!({"hosts": "@all", "command": ["printf", "picked"], "pick": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let ran: Vec<&str> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(ran, ["p1"], "{body}");
+    assert_eq!(body["results"][0]["stdout"], "picked", "{body}");
+    assert_eq!(body["placement"]["chosen"], "p1", "{body}");
+    let excluded = body["placement"]["excluded"].as_array().unwrap();
+    assert_eq!(excluded.len(), 1, "{body}");
+    assert_eq!(excluded[0]["host"], "p3", "{body}");
+    assert!(
+        excluded[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("name the host to use it"),
+        "{body}"
+    );
+    assert!(body.get("reserved").is_none(), "{body}");
+    let records = audit_records(&dir);
+    let last = records.last().unwrap();
+    assert_eq!(last["action"], "run", "{last}");
+    assert_eq!(last["picked"], true, "{last}");
+    assert_eq!(last["hosts"], serde_json::json!(["p1"]), "{last}");
+
+    let plan_body = serde_json::json!({
+        "hosts": "@all", "command": ["true"], "pick": true, "plan": true,
+    });
+    let confirm = |token: &str| {
+        serde_json::json!({
+            "hosts": "@all", "command": ["true"], "pick": true, "plan_token": token,
+        })
+    };
+
+    // A changed policy does not match the token.
+    let (status, plan) = call(deck.clone(), post("/api/v1/run", &plan_body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{plan}");
+    assert_eq!(plan["hosts"], serde_json::json!(["p1"]), "{plan}");
+    assert_eq!(plan["placement"]["chosen"], "p1", "{plan}");
+    assert_eq!(plan["placement"]["excluded"][0]["host"], "p3", "{plan}");
+    assert_eq!(audit_records(&dir).last().unwrap()["picked"], true);
+    let mut changed = confirm(plan["plan_token"].as_str().unwrap());
+    changed["window"] = utc_window(-1, 1);
+    let (status, refused) = call(deck.clone(), post("/api/v1/run", &changed)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["code"], "plan_refused", "{refused}");
+
+    // A fresh pick that chose another host does not match it either: the
+    // same request, after the operator reserved `p1` for today.
+    let (_, plan) = call(deck.clone(), post("/api/v1/run", &plan_body)).await;
+    let token = plan["plan_token"].as_str().unwrap().to_owned();
+    let reserved = pick_deck(&dir, true);
+    let (_, elsewhere) = call(reserved.clone(), post("/api/v1/run", &plan_body)).await;
+    assert_eq!(elsewhere["placement"]["chosen"], "p2", "{elsewhere}");
+    let (status, refused) = call(reserved, post("/api/v1/run", &confirm(&token))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["code"], "plan_refused", "{refused}");
+
+    // The same policy and the same choice confirm.
+    let (_, plan) = call(deck.clone(), post("/api/v1/run", &plan_body)).await;
+    let token = plan["plan_token"].as_str().unwrap().to_owned();
+    let (status, done) = call(deck, post("/api/v1/run", &confirm(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["placement"]["chosen"], "p1", "{done}");
+    // Every record of these picked requests says so: plans, confirmations
+    // and executions alike.
+    let trail = audit_records(&dir);
+    assert!(
+        trail
+            .iter()
+            .filter(|record| record["action"] == "run")
+            .count()
+            >= 5,
+        "{trail:?}"
+    );
+    assert!(
+        trail
+            .iter()
+            .filter(|record| record["action"] == "run")
+            .all(|record| record["picked"] == true),
+        "{trail:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pick's malformed keys, and a policy key without `pick`, are refused as
+/// `invalid_arguments`; a closed window excludes every host and the refusal
+/// carries them as `excluded`; neither contacts a host, plans or runs
+/// anything.
+#[tokio::test]
+async fn an_http_pick_refuses_bad_keys_and_a_closed_window_without_contacting_a_host() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (deck, dir) = deck_counting_usage(
+        "pick-refusals",
+        Arc::new(CountingTransport {
+            calls: Arc::clone(&calls),
+        }),
+    );
+    let run = |keys: serde_json::Value| {
+        let mut body = serde_json::json!({"hosts": "@work", "command": ["true"]});
+        for (key, value) in keys.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        post("/api/v1/run", &body)
+    };
+
+    for (keys, status, sentence) in [
+        (
+            serde_json::json!({"window": utc_window(-1, 1)}),
+            StatusCode::BAD_REQUEST,
+            "window applies only with `pick: true`",
+        ),
+        (
+            serde_json::json!({"pick": false, "unattended": {"idle_hours": 2}}),
+            StatusCode::BAD_REQUEST,
+            "unattended applies only with `pick: true`",
+        ),
+        (
+            serde_json::json!({"pick": true, "min_disk_avail": "lots"}),
+            StatusCode::BAD_REQUEST,
+            "min_disk_avail \"lots\" is not a size such as 200G or 512M",
+        ),
+        (
+            serde_json::json!({"pick": true, "window": {
+                "tz": "Mars/Olympus_Mons", "open": "22:00", "close": "06:00",
+            }}),
+            StatusCode::BAD_REQUEST,
+            "window:",
+        ),
+        (
+            serde_json::json!({"pick": true, "prefer": "fastest"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown variant `fastest`",
+        ),
+        (
+            serde_json::json!({"pick": true, "window": {
+                "tz": "UTC", "open": "22:00", "close": "06:00", "days": ["sat"],
+            }}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown field `days`",
+        ),
+    ] {
+        let (got, body) = call(deck.clone(), run(keys.clone())).await;
+        assert_eq!(got, status, "{keys}: {body}");
+        assert_eq!(body["code"], "invalid_arguments", "{keys}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains(sentence),
+            "{keys}: {body}"
+        );
+    }
+
+    let (status, body) = call(
+        deck.clone(),
+        run(serde_json::json!({"pick": true, "window": utc_window(2, 3)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "no_eligible_host", "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("nothing ran"),
+        "{body}"
+    );
+    let excluded = body["excluded"].as_array().unwrap();
+    let hosts: Vec<&str> = excluded
+        .iter()
+        .map(|row| row["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(hosts, ["h1", "h2", "h3", "h4", "h5", "h6"], "{body}");
+    assert!(
+        excluded.iter().all(|row| row["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("outside the placement window")),
+        "{body}"
+    );
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        audit_records(&dir)
+            .iter()
+            .all(|record| record["action"] != "run"),
+        "{:?}",
+        audit_records(&dir)
+    );
+    assert!(
+        std::fs::read_dir(dir.join("plans")).map_or(true, |mut entries| entries.next().is_none()),
+        "a refused pick left a plan"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2,31 +2,36 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::fmt::Write as _;
-
 use spacedeck::inventory::Theme;
-use spacedeck::job::JobStatus;
-use spacedeck::job_diagnostics::summarize;
+use spacedeck::job::{JobStatus, LifecycleEvent};
+use spacedeck::job_diagnostics::{self, TelemetryContext};
 use spacedeck::ring::{GpuPoint, Point};
 use spacedeck::telemetry::GpuProcess;
+use spacedeck_tui::app::Face;
 use spacedeck_tui::ops::{JobDetail, JobRow};
 use spacedeck_tui::{App, Key, View};
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::Terminal;
+#[cfg(not(target_arch = "wasm32"))]
+use ratatui::backend::TestBackend;
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{Terminal, backend::TestBackend};
+use ratzilla::ratatui::Terminal;
+#[cfg(target_arch = "wasm32")]
+use ratzilla::ratatui::backend::TestBackend;
 
 const JOB_ID: &str = "sd-01JDIAGNOSTIC0000000000000";
 const HOST: &str = "target";
 
 /// A completed job with a long context and bounded stderr tail.
 pub fn detail() -> App {
+    use std::fmt::Write as _;
+
     let mut app = App::new(Vec::new());
     app.view = View::Jobs;
     app.now_ms = Some(1_700_000_000_000);
     app.theme = Theme::Mono;
-    app.face = spacedeck_tui::app::Face::Browser;
+    app.face = Face::Browser;
     app.absorb_jobs(vec![JobRow {
         id: JOB_ID.to_owned(),
         run_id: None,
@@ -51,7 +56,7 @@ pub fn detail() -> App {
         exit: Some(17),
         result_line: Some("result: diagnostic".to_owned()),
         events: (0..15)
-            .map(|index| spacedeck::job::LifecycleEvent {
+            .map(|index| LifecycleEvent {
                 event: format!("event_{index}"),
                 schema: spacedeck::job::LIFECYCLE_EVENT_SCHEMA.to_owned(),
             })
@@ -65,7 +70,7 @@ pub fn detail() -> App {
     app
 }
 
-fn context() -> spacedeck::job_diagnostics::TelemetryContext {
+fn context() -> TelemetryContext {
     let points = (1..=20_u64)
         .map(|second| Point {
             at: second * 1_000,
@@ -101,7 +106,7 @@ fn context() -> spacedeck::job_diagnostics::TelemetryContext {
             ),
         })
         .collect::<Vec<_>>();
-    summarize(
+    job_diagnostics::summarize(
         &points,
         Some("1970-01-01T00:00:01Z"),
         Some("1970-01-01T00:00:20Z"),

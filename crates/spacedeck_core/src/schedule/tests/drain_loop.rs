@@ -1,11 +1,16 @@
 //! Drain-loop tests: earlier-job capacity, placement and observation rounds,
 //! windows and the transports that fail mid-drain.
 
-use super::*;
-use crate::jobs::SubmitRequest;
-use crate::schedule::drain_loop::{
-    append_earlier_report, drain_with_clock_and_submission_id, observe_round,
-};
+use std::collections::BTreeMap;
+
+use super::{host, job};
+use crate::inventory::Host;
+use crate::job::{JobId, JobStatus};
+use crate::jobs::{JobClient, JobClientError, SubmitRequest};
+use crate::manifest::Manifest;
+use crate::schedule::model::{DrainOptions, DrainReport, JobOutcome, Release};
+use crate::schedule::state::{DrainState, EarlierJob};
+use crate::schedule::{DrainObserver, RELEASE_POLLS_BEFORE_HOLDING, Recorder, SilentObserver};
 
 fn earlier_job(status: JobStatus, liveness_uncertain: bool) -> EarlierJob {
     EarlierJob {
@@ -134,7 +139,7 @@ fn unavailable_prior_observation_retains_capacity_and_diagnostic_terminal_does_n
     assert!(terminal.needs_observation());
     assert_eq!(terminal.outcome.status, JobStatus::Running);
     let mut diagnostic_report = DrainReport::default();
-    append_earlier_report(&mut diagnostic_report, [terminal.clone()]);
+    crate::schedule::drain_loop::append_earlier_report(&mut diagnostic_report, [terminal.clone()]);
     assert!(diagnostic_report.finished.is_empty());
     assert_eq!(diagnostic_report.running[0].status, JobStatus::Running);
 
@@ -211,7 +216,7 @@ async fn zero_queue_reports_initial_terminal_uncertainty_without_replaying_work(
     )
     .unwrap();
     let hooks = Hooks(std::sync::atomic::AtomicUsize::new(0));
-    let report = drain_with_clock_and_submission_id(
+    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
         &client,
         std::slice::from_ref(&target),
         &manifest,
@@ -300,7 +305,7 @@ async fn policy_round_requires_sampler_and_reports_each_exclusion() {
         ..DrainOptions::default()
     };
     let events = Waiting::default();
-    let report = drain(
+    let report = crate::schedule::drain_loop::drain(
         &client,
         std::slice::from_ref(&target),
         &manifest,
@@ -323,7 +328,7 @@ async fn policy_round_requires_sampler_and_reports_each_exclusion() {
     options.sampler = Some(std::sync::Arc::new(crate::telemetry::Sampler::new(
         std::time::Duration::ZERO,
     )));
-    let report = drain(
+    let report = crate::schedule::drain_loop::drain(
         &client,
         std::slice::from_ref(&target),
         &manifest,
@@ -386,7 +391,7 @@ async fn window_holds_once_without_contact_and_open_window_places() {
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_secs(46),
-            drain(
+            crate::schedule::drain_loop::drain(
                 &client,
                 std::slice::from_ref(&target),
                 &manifest,
@@ -408,7 +413,7 @@ async fn window_holds_once_without_contact_and_open_window_places() {
     options.wall_clock = Some(inside);
     let report = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        drain(
+        crate::schedule::drain_loop::drain(
             &client,
             std::slice::from_ref(&target),
             &manifest,
@@ -487,7 +492,7 @@ async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
     let client = JobClient::new(&transport);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        drain(
+        crate::schedule::drain_loop::drain(
             &client,
             std::slice::from_ref(&target),
             &manifest,
@@ -717,7 +722,7 @@ seed = ["running", "queued"]
     };
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        drain_with_clock(
+        crate::schedule::drain_loop::drain_with_clock(
             &client,
             std::slice::from_ref(&target),
             &manifest,
@@ -935,7 +940,7 @@ command = ["true"]
         .reporting_to(&warn);
     let report = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        drain_with_clock(
+        crate::schedule::drain_loop::drain_with_clock(
             &client,
             std::slice::from_ref(&target),
             &manifest,
@@ -1039,7 +1044,7 @@ async fn existing_origin_respects_plain_drain_report_policy() {
     }
     let mut target = host("existing-origin", &[], 1);
     target.state_root = Some(root.to_string_lossy().into_owned());
-    let prepared = prepare_submit(
+    let prepared = crate::schedule::prepare::prepare_submit(
         r#"
 [manifest]
 name = "existing-origin-report"
@@ -1105,7 +1110,7 @@ seed = ["only"]
         ..DrainOptions::default()
     };
     let environment = crate::env::CapturedEnvironment::capture(&[]);
-    let report = drain_with_clock_and_submission_id(
+    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
         &client,
         &prepared.hosts,
         &prepared.manifest,
@@ -1170,7 +1175,7 @@ async fn a_capacity_read_costs_one_slow_host_and_not_all_of_them() {
     let hosts: Vec<Host> = (0..8).map(|n| host(&format!("h{n}"), &[], 1)).collect();
 
     let started = std::time::Instant::now();
-    let candidates = read_capacity(&client, &hosts).await;
+    let candidates = crate::schedule::placement::read_capacity(&client, &hosts).await;
     let elapsed = started.elapsed();
 
     // Nothing answered, so nothing is a candidate — an unreachable host is
@@ -1271,7 +1276,7 @@ async fn a_strict_gpu_host_whose_probe_fails_is_not_a_candidate() {
             fails,
         };
         let client = JobClient::new(&transport);
-        let candidates = read_capacity(&client, &hosts).await;
+        let candidates = crate::schedule::placement::read_capacity(&client, &hosts).await;
         assert_eq!(
             candidates.first().map(|candidate| candidate.free),
             expected,
@@ -1438,7 +1443,11 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
 
             let capacity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                let capacity = read_capacity(&client, std::slice::from_ref(&release_host)).await;
+                let capacity = crate::schedule::placement::read_capacity(
+                    &client,
+                    std::slice::from_ref(&release_host),
+                )
+                .await;
                 if capacity.iter().any(|candidate| candidate.free >= 1) {
                     break;
                 }
@@ -1540,7 +1549,7 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; while
     let client = JobClient::new(&transport);
     let report = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        drain_with_clock(
+        crate::schedule::drain_loop::drain_with_clock(
             &client,
             std::slice::from_ref(&host),
             &manifest,
@@ -1636,7 +1645,7 @@ async fn observation_batches_owned_and_earlier_jobs_once_per_host() {
     };
 
     let mut admission = None;
-    let (_, polled, unavailable) = observe_round(
+    let (_, polled, unavailable) = crate::schedule::drain_loop::observe_round(
         &client,
         &options,
         &SilentObserver,
@@ -1734,7 +1743,7 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
         ..DrainOptions::default()
     };
     let events = Reasons::default();
-    let report = drain(
+    let report = crate::schedule::drain_loop::drain(
         &client,
         std::slice::from_ref(&target),
         &broad,
@@ -1769,7 +1778,7 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
         let planned = manifest.expand(256).unwrap();
         let report = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            drain(
+            crate::schedule::drain_loop::drain(
                 &client,
                 std::slice::from_ref(&target),
                 &manifest,
@@ -1811,7 +1820,7 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
         ..DrainOptions::default()
     };
 
-    let error = drain(
+    let error = crate::schedule::drain_loop::drain(
         &client,
         std::slice::from_ref(&impostor),
         &manifest,
@@ -1834,7 +1843,7 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
     let both = [impostor.clone(), honest.clone()];
     let report = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        drain(&client, &both, &manifest, &planned, &options, &events),
+        crate::schedule::drain_loop::drain(&client, &both, &manifest, &planned, &options, &events),
     )
     .await
     .unwrap()
@@ -1856,7 +1865,7 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
     });
     let report = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        drain(
+        crate::schedule::drain_loop::drain(
             &client,
             std::slice::from_ref(&pinned),
             &manifest,

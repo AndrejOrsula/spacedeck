@@ -1087,6 +1087,7 @@ async fn run_isolated_child() {
     let config = root.join("config");
     let cache = root.join("cache");
     let tmp = root.join("tmp");
+    let child_marker = root.join("child-result");
     for directory in [&home, &state, &config, &cache, &tmp] {
         std::fs::create_dir_all(directory).expect("create isolated child directory");
         #[cfg(unix)]
@@ -1122,6 +1123,7 @@ async fn run_isolated_child() {
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_CACHE_HOME", &cache)
         .env("TMPDIR", &tmp);
+    command.env("SPACEDECK_LOCAL_REMOTE_MARKER", &child_marker);
     if let Some(update) = std::env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE") {
         command.env("SPACEDECK_LOCAL_SUCCESS_UPDATE", update);
     }
@@ -1153,7 +1155,19 @@ async fn run_isolated_child() {
         "isolated local remote TUI child failed: status={status:?}; root retained at {}",
         root.display()
     );
+    let child_result = std::fs::read_to_string(&child_marker)
+        .expect("isolated local remote TUI child result marker");
+    assert!(
+        child_result == "assertions-passed\n" || child_result.starts_with("capability-skip: "),
+        "isolated local remote TUI child reported no exercised result: {child_result:?}"
+    );
     std::fs::remove_dir_all(&root).expect("remove isolated child root");
+}
+
+fn record_isolated_child_result(result: &str) {
+    if let Some(marker) = std::env::var_os("SPACEDECK_LOCAL_REMOTE_MARKER") {
+        std::fs::write(marker, result).expect("write isolated local remote TUI result marker");
+    }
 }
 
 #[tokio::test]
@@ -1196,18 +1210,22 @@ async fn local_http_remote_tui_covers_successful_operations() {
             .or_else(|| capabilities.warnings().into_iter().next())
             .unwrap_or_else(|| format!("job support is {support:?}"));
         eprintln!("skipping local remote TUI: target job capability {support:?}: {reason}");
+        record_isolated_child_result("capability-skip: target job support unavailable\n");
         return;
     }
     let Some(machine_id) = capabilities.machine_id.clone() else {
         eprintln!("skipping local remote TUI: target has no machine id");
+        record_isolated_child_result("capability-skip: target machine id unavailable\n");
         return;
     };
     if capabilities.boot_id.is_none() {
         eprintln!("skipping local remote TUI: target has no boot id");
+        record_isolated_child_result("capability-skip: target boot id unavailable\n");
         return;
     }
     if capabilities.base64_decode_flag.is_none() {
         eprintln!("skipping local remote TUI: target has no base64 decoder");
+        record_isolated_child_result("capability-skip: target base64 decoder unavailable\n");
         return;
     }
 
@@ -1263,6 +1281,7 @@ async fn local_http_remote_tui_covers_successful_operations() {
             if let Some(error) = server_failure {
                 panic!("local remote TUI server cleanup failed: {error}");
             }
+            record_isolated_child_result("assertions-passed\n");
         }
         Ok(Err(payload)) => {
             if let Err(error) = cleanup_result {

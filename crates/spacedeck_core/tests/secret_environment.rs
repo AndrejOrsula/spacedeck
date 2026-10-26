@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use spacedeck_core::env::*;
+use spacedeck_core::env::{MAX_SECRET_ENV_BYTES, MAX_SECRET_ENV_ENTRIES, SecretEnvironment};
 
 #[test]
 fn private_wire_roundtrip_preserves_newlines_while_debug_exposes_only_names() {

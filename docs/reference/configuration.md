@@ -149,7 +149,7 @@ Parsed by `Reservation` (`crates/spacedeck_core/src/inventory.rs`).
 
 One `[sync.<name>]` block.
 
-Parsed by `SyncProfile` (`crates/spacedeck_core/src/sync.rs`).
+Parsed by `SyncProfile` (`crates/spacedeck_core/src/sync/profile.rs`).
 
 | Key | Type | Required | What it does |
 |-----|------|----------|--------------|

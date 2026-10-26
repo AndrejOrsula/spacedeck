@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 
 use crate::inventory::Host;
 use crate::jobs::JobClient;
-use crate::manifest::{PlacementPolicy, PlannedJob, Prefer, Window};
+use crate::manifest::{PlacementPolicy, PlannedJob, Prefer, Unattended, Window};
 
-use super::placement::{IdentityRefusal, read_placement_round};
-use super::{Candidate, Exclusion, admit, choose, no_room, reservation_reason};
+use super::placement::{self, IdentityRefusal};
+use super::{Candidate, Exclusion};
 
 /// What a pick weighs beyond the host set: the admission keys a
 /// manifest would carry, and the directory the command runs in.
@@ -27,6 +27,58 @@ pub struct PickOptions {
 }
 
 impl PickOptions {
+    /// The manifest options accepted by the MCP `run` tool and
+    /// `POST /api/v1/run`: the window is
+    /// checked as a manifest's is, a loadable timezone and two distinct
+    /// strict times, and the floor is a size such as `200G`.
+    ///
+    /// # Errors
+    ///
+    /// The sentence a face refuses with as `invalid_arguments`, before any
+    /// host is contacted.
+    pub fn from_keys(
+        window: Option<Window>,
+        min_disk_avail: Option<&str>,
+        unattended: Option<Unattended>,
+        prefer: Option<Prefer>,
+        cwd: Option<String>,
+    ) -> Result<Self, String> {
+        if let Some(window) = &window {
+            window
+                .contains(jiff::Timestamp::now())
+                .map_err(|error| error.to_string())?;
+        }
+        let min_disk_kib = min_disk_avail
+            .map(|raw| {
+                crate::manifest::parse_size_kib(raw).ok_or_else(|| {
+                    format!("min_disk_avail {raw:?} is not a size such as 200G or 512M")
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            window,
+            policy: PlacementPolicy {
+                min_disk_kib,
+                unattended,
+            },
+            prefer,
+            cwd,
+        })
+    }
+
+    /// The effective policy as a run approval binds it, so a
+    /// confirmation whose policy changed does not match its token. The
+    /// working directory is left out: the run payload's script carries it.
+    #[must_use]
+    pub fn approval(&self) -> serde_json::Value {
+        serde_json::json!({
+            "window": self.window,
+            "min_disk_kib": self.policy.min_disk_kib,
+            "unattended_idle_hours": self.policy.unattended.as_ref().map(|u| u.idle_hours),
+            "prefer": self.prefer.map(|prefer| prefer.to_string()),
+        })
+    }
+
     /// Whether the pick needs target telemetry: an admission key or a
     /// preference, as a drain round decides.
     fn needs_telemetry(&self) -> bool {
@@ -77,7 +129,8 @@ impl Pick {
 /// contacting one; one placement read per remaining host, with telemetry
 /// only when the policy or a preference needs it, where an identity
 /// mismatch and a host with no free-slot reading are excluded;
-/// admission; a free slot. Among the rest [`choose`] decides as it does for a
+/// admission; a free slot. Among the rest [`choose`](crate::schedule::choose)
+/// decides as it does for a
 /// matrix job: fewest free slots, then `prefer`, then the host name, so the
 /// same fleet gives the same answer. `run` takes no slot lease, so the
 /// reading is advisory and two picks at once can choose the same host.
@@ -97,7 +150,7 @@ pub async fn pick_host(
     if let Some(sampler) = sampler {
         sampler.invalidate();
     }
-    let round = Box::pin(read_placement_round(
+    let round = Box::pin(placement::read_placement_round(
         client,
         &open,
         sampler,
@@ -111,6 +164,26 @@ pub async fn pick_host(
     in_order(hosts, chosen, excluded)
 }
 
+/// [`pick_host`] on the client clock now, for a face that runs the command
+/// at once: the MCP `run` tool and `POST /api/v1/run`.
+pub async fn pick_host_now(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    expression: &str,
+    options: &PickOptions,
+    sampler: Option<&crate::telemetry::Sampler>,
+) -> Pick {
+    Box::pin(pick_host(
+        client,
+        hosts,
+        expression,
+        options,
+        sampler,
+        jiff::Timestamp::now(),
+    ))
+    .await
+}
+
 /// The hosts a pick may contact at `now`, and an exclusion for each one a
 /// reservation keeps out or, when the window is closed, for every host.
 pub(super) fn open_hosts(
@@ -122,7 +195,7 @@ pub(super) fn open_hosts(
     let mut open = Vec::with_capacity(hosts.len());
     let mut excluded = Vec::new();
     for host in hosts {
-        match reservation_reason(host, expression, now) {
+        match placement::reservation_reason(host, expression, now) {
             Some(reason) => excluded.push(Exclusion {
                 host: host.name.clone(),
                 reason,
@@ -163,7 +236,7 @@ pub(super) fn choose_one(
     let admitted = if !options.policy.is_active() {
         room.to_vec()
     } else if sampled {
-        let (admitted, rejected) = admit(room, &options.policy, |_| None);
+        let (admitted, rejected) = placement::admit(room, &options.policy, |_| None);
         excluded.extend(rejected);
         admitted
     } else {
@@ -181,12 +254,13 @@ pub(super) fn choose_one(
         on: expression.to_owned(),
     };
     excluded.extend(admitted.iter().filter_map(|candidate| {
-        no_room(&job, candidate).map(|reason| Exclusion {
+        placement::no_room(&job, candidate).map(|reason| Exclusion {
             host: candidate.host.name.clone(),
             reason,
         })
     }));
-    let chosen = choose(&job, &admitted, &mut 0, options.prefer).map(|host| host.name.clone());
+    let chosen =
+        super::choose(&job, &admitted, &mut 0, options.prefer).map(|host| host.name.clone());
     (chosen, excluded)
 }
 

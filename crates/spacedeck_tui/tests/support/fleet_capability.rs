@@ -8,9 +8,13 @@ use spacedeck::telemetry::HostSample;
 use spacedeck_tui::{App, View};
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::Terminal;
+#[cfg(not(target_arch = "wasm32"))]
+use ratatui::backend::TestBackend;
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{Terminal, backend::TestBackend};
+use ratzilla::ratatui::Terminal;
+#[cfg(target_arch = "wasm32")]
+use ratzilla::ratatui::backend::TestBackend;
 
 /// Equal telemetry must not collapse different measured job support.
 pub fn fixture() -> App {

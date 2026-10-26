@@ -4,10 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use spacedeck_core::gang::GangPlan;
@@ -86,6 +84,12 @@ struct TenantRaceTransport {
     claims: Arc<Mutex<Vec<TenantClaimAttempt>>>,
 }
 
+struct SignalTenantTransport {
+    inner: LocalTransport,
+    private_bin: PathBuf,
+    claims: Arc<Mutex<Vec<ExecOutcome>>>,
+}
+
 fn is_tenant_claim(command: &str) -> bool {
     decoded_wire_script(command).is_some_and(|script| script.contains("SD_LOCK="))
 }
@@ -110,6 +114,33 @@ impl Transport for TenantRaceTransport {
                         elapsed: started.elapsed(),
                         outcome: outcome.clone(),
                     });
+            }
+            outcome
+        })
+    }
+}
+
+impl Transport for SignalTenantTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let tenant_claim = is_tenant_claim(command);
+        let claims = Arc::clone(&self.claims);
+        let command = if tenant_claim {
+            format!("PATH='{}':$PATH {command}", self.private_bin.display())
+        } else {
+            command.to_owned()
+        };
+        Box::pin(async move {
+            let outcome = self.inner.exec(host, &command, stdin).await;
+            if tenant_claim && let Ok(outcome) = &outcome {
+                claims
+                    .lock()
+                    .expect("tenant signal claim log")
+                    .push(outcome.clone());
             }
             outcome
         })
@@ -618,7 +649,10 @@ async fn manifest_secrets_never_reach_the_decoded_wire_script_or_command() {
         frame.contains(secret),
         "stdin frame must carry the manifest"
     );
-    assert!(frame.contains(&toml));
+    assert!(
+        frame.contains(&toml),
+        "encoded launch frame must retain the serialized manifest"
+    );
     drop(calls);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1121,6 +1155,213 @@ async fn coordinated_submit_refuses_missing_or_mismatched_authority_before_hooks
     for mismatch in [false, true] {
         assert_authority_refusal_before_side_effects(mismatch).await;
     }
+}
+
+/// Changes the transport approval identity on demand, the way an operator's
+/// `connect_timeout` edit changes an SSH transport's.
+struct ApprovalPolicyFlip {
+    inner: Arc<HostTransport>,
+    changed: AtomicBool,
+}
+
+impl Transport for ApprovalPolicyFlip {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        let mut identity = self.inner.approval_identity(host)?;
+        if self.changed.load(Ordering::SeqCst)
+            && let Some(object) = identity.as_object_mut()
+        {
+            object.insert("fixture_policy".to_owned(), serde_json::json!("changed"));
+        }
+        Ok(identity)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.inner.exec(host, command, stdin)
+    }
+}
+
+/// A nightly batch's first submit after the operator raised
+/// `connect_timeout` failed with "configured authority identity, endpoint,
+/// state root, execution UID, or transport changed", because the run catalog
+/// checked every stored run's pin, including runs that had finished under the
+/// old transport. A new submission must not depend on old runs' pins, while
+/// continuing the old run under the changed transport stays refused.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the fixture keeps the earlier run, the transport change, the new run and the fenced retry in order"
+)]
+#[tokio::test]
+async fn a_run_pinned_to_an_earlier_transport_does_not_block_a_new_submission() {
+    use spacedeck_core::schedule::{
+        PreparedSubmission, SilentObserver, SubmitOptions, SubmittedCoordinated,
+        SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
+    };
+
+    let root = spacedeck_test_support::scratch_root().join(format!(
+        "spacedeck-run-transport-change-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    let mut root_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    root_builder
+        .create(&root)
+        .expect("exclusive private transport-change root");
+    let state = root.join("target");
+    let mut target = host("authority", &state);
+    target.local = true;
+    let inventory = vec![target.clone()];
+    let manifest_text = r#"
+[manifest]
+name = "transport-change"
+on = "authority"
+
+[matrix]
+seed = ["one"]
+
+[job]
+command = ["true"]
+"#;
+    let prepared = prepare_submission(
+        manifest_text,
+        None,
+        None,
+        &spacedeck_core::inventory::Limits::default(),
+        &|_| Ok(inventory.clone()),
+    )
+    .expect("prepared coordinated manifest");
+    let PreparedSubmission::Matrix(_) = &prepared else {
+        panic!("matrix fixture prepared with the wrong manifest kind");
+    };
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .expect("machine id")
+        .trim()
+        .to_owned();
+    let authority =
+        TokenAuthority::new("authority", machine_id, "transport-change").expect("token authority");
+    let transport = ApprovalPolicyFlip {
+        inner: explicit_local_transport(),
+        changed: AtomicBool::new(false),
+    };
+    let client = JobClient::new(&transport);
+    let submit = |token: &str| SubmitOptions {
+        token: Some(token.to_owned()),
+        concurrency: 1,
+        ..SubmitOptions::default()
+    };
+    let member_ids = |outcome: &SubmittedSubmission| match outcome {
+        SubmittedSubmission::Matrix(matrix) => matrix
+            .report
+            .finished
+            .iter()
+            .chain(&matrix.report.running)
+            .map(|job| job.id.clone())
+            .collect::<Vec<_>>(),
+        other => panic!("matrix submission returned {other:?}"),
+    };
+
+    let SubmittedCoordinated {
+        run_id: earlier_run,
+        outcome: earlier,
+    } = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &submit("earlier"),
+        &authority,
+        &inventory,
+        &SilentObserver,
+    )
+    .await
+    .expect("submission under the earlier transport");
+    let earlier_jobs = member_ids(&earlier);
+    assert_eq!(earlier_jobs.len(), 1, "earlier run placed {earlier:?}");
+    wait_for_terminal_quiescence(&client, &target, &earlier_jobs[0]).await;
+
+    transport.changed.store(true, Ordering::SeqCst);
+    let later = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &submit("later"),
+        &authority,
+        &inventory,
+        &SilentObserver,
+    )
+    .await
+    .expect("a run pinned to the earlier transport blocked a new submission");
+    assert_ne!(
+        later.run_id, earlier_run,
+        "the new submission reused the earlier run"
+    );
+    let later_jobs = member_ids(&later.outcome);
+    assert_eq!(later_jobs.len(), 1, "later run placed {:?}", later.outcome);
+    wait_for_terminal_quiescence(&client, &target, &later_jobs[0]).await;
+
+    let catalog = client
+        .list_runs_with_authority(Some(&authority), &inventory, "transport-change")
+        .await
+        .expect("the run catalog lists runs whatever pin they carry");
+    let mut listed = catalog
+        .iter()
+        .map(|record| record.run_id.clone())
+        .collect::<Vec<_>>();
+    listed.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    let mut expected = vec![earlier_run.clone(), later.run_id.clone()];
+    expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    assert_eq!(listed, expected);
+    assert_ne!(
+        catalog[0].authority, catalog[1].authority,
+        "the two runs must carry different authority pins"
+    );
+
+    let fenced = client
+        .read_run_with_authority(
+            Some(&authority),
+            &inventory,
+            "transport-change",
+            &earlier_run,
+        )
+        .await;
+    assert!(
+        matches!(
+            &fenced,
+            Err(JobClientError::RunSidecarUnavailable { message, .. })
+                if message.contains("transport changed")
+        ),
+        "reading the earlier run under the changed transport was not refused: {fenced:?}"
+    );
+    let retry = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &submit("earlier"),
+        &authority,
+        &inventory,
+        &SilentObserver,
+    )
+    .await;
+    assert!(
+        matches!(
+            &retry,
+            Err(spacedeck_core::schedule::SubmitError::Client(
+                JobClientError::RunSidecarUnavailable { message, .. }
+            )) if message.contains("transport changed")
+        ),
+        "a same-token retry was not refused for the earlier run's changed pin: {retry:?}"
+    );
+
+    assert!(
+        wait_for_no_active_jobs(&state, Duration::from_secs(5)),
+        "transport-change target retained active jobs before fixture cleanup"
+    );
+    std::fs::remove_dir_all(root).expect("remove transport-change private root");
 }
 
 fn poll_identity_jobs(root: &Path, run_a: &str, run_b: &str) -> (StateRoot, PathBuf, PathBuf) {
@@ -2091,6 +2332,86 @@ async fn concurrent_clients_racing_a_zero_slot_tenant_cap_admit_exactly_one() {
 
     let _ = client_a.cancel(&target, &winner, 2).await;
     cleanup.finish();
+}
+
+#[tokio::test]
+async fn tenant_claim_signal_exits_before_reporting_claimed() {
+    let root = spacedeck_test_support::scratch_root().join(format!(
+        "spacedeck-tenant-signal-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos()
+    ));
+    let mut root_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    root_builder.create(&root).expect("tenant signal root");
+    let private_bin = root.join("bin");
+    std::fs::create_dir(&private_bin).expect("private command directory");
+    let fake_sync = private_bin.join("sync");
+    std::fs::write(&fake_sync, "#!/bin/sh\nkill -TERM \"$PPID\"\nexit 0\n")
+        .expect("write scoped sync signaler");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_sync, std::fs::Permissions::from_mode(0o700))
+            .expect("make scoped sync executable");
+    }
+
+    let target = host("tenant-signal", &root);
+    let claims = Arc::new(Mutex::new(Vec::new()));
+    let transport = SignalTenantTransport {
+        inner: LocalTransport::new(),
+        private_bin,
+        claims: Arc::clone(&claims),
+    };
+    let client = JobClient::new(&transport);
+    let request = SubmitRequest {
+        command: RenderedCommand::Argv(vec!["true".to_owned()]),
+        slots: 0,
+        max_tenants: Some(1),
+        log_cap_bytes: 0,
+        ..SubmitRequest::default()
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), client.submit(&target, &request))
+        .await
+        .expect("signalled tenant claim returned promptly");
+    let outcomes = claims.lock().expect("tenant signal claim log").clone();
+    let quiesced = wait_for_no_active_jobs(&root, Duration::from_secs(5));
+    if quiesced {
+        std::fs::remove_dir_all(&root).expect("remove quiescent tenant signal fixture");
+    } else {
+        eprintln!(
+            "tenant signal fixture retained because active job state remains at {}",
+            root.display()
+        );
+    }
+    assert_eq!(outcomes.len(), 1, "tenant claim script was exercised");
+    assert!(
+        quiesced,
+        "tenant signal fixture did not prove active jobs quiescent"
+    );
+    assert!(
+        !outcomes[0].truncated,
+        "tenant claim output was truncated: {:?}",
+        outcomes[0]
+    );
+    let reported_claimed = outcomes[0].exit == Some(0)
+        && outcomes[0]
+            .stdout
+            .lines()
+            .any(|line| line == "result=claimed");
+    assert!(
+        !reported_claimed,
+        "SIGTERM handler returned to the protected tenant claim script: {:?}",
+        outcomes[0]
+    );
+    assert!(
+        result.is_err(),
+        "submit continued after the tenant claim process received SIGTERM: {result:?}"
+    );
 }
 
 /// Restricts every directory from `leaf` up to `root` to 0700, so the fixture

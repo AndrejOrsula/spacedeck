@@ -449,7 +449,7 @@ async fn execute_wake(
 
 /// The wake request `W` or its confirming `y` sends.
 pub(super) fn wake_request(
-    pending: &Rc<RefCell<PendingPlans>>,
+    pending: &RefCell<PendingPlans>,
     host: String,
     selection: &SelectionSnapshot,
 ) -> Result<spacedeck_tui::ops::WakeRequest, spacedeck_tui::ops::OpsError> {

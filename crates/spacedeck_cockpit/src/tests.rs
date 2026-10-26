@@ -1,5 +1,6 @@
 //! The cockpit's browser tests: storage, the token, keys, frames and answers.
 
+use super::executor::RefreshMode;
 use super::{
     MAX_QUEUED_REVOKES, NO_TOKEN_STATUS, PENDING_TOKEN_ATTRIBUTE, REVOKE_QUEUE_DROPPED, TOKEN_KEY,
     WATCH_CONTROL_ATTRIBUTE,
@@ -25,10 +26,12 @@ use spacedeck_tui::ops::{
 use spacedeck_tui::{App, Effect, FleetOps, Key, View};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use wasm_bindgen::{JsCast as _, closure::Closure};
+use wasm_bindgen::JsCast as _;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
 mod plans;
+mod remote_timeout;
 
 wasm_bindgen_test_configure!(run_in_browser);
 
@@ -817,8 +820,8 @@ fn without_a_token_the_status_keeps_naming_the_token_field() {
     app.borrow_mut().status = status;
     // Two refresh ticks and a keypress that wants the server: the sentence
     // used to become a pointer to a login control that does not exist.
-    runtime.refresh_due(false);
-    runtime.refresh_due(true);
+    runtime.refresh_due(RefreshMode::IfDue);
+    runtime.refresh_due(RefreshMode::Force);
     runtime.key(Key::Char('r'));
     let app = app.borrow();
     assert_eq!(app.status, NO_TOKEN_STATUS);
@@ -857,7 +860,7 @@ async fn the_config_view_is_not_busy_after_its_reads_answer() {
     runtime.dispatch(Effect::RefreshFleet);
     runtime.key(Key::Char('7'));
     settle().await;
-    runtime.refresh_due(true);
+    runtime.refresh_due(RefreshMode::Force);
     settle().await;
     let app = app.borrow();
     assert_eq!(app.view, spacedeck_tui::View::Config);
@@ -884,7 +887,7 @@ async fn hidden_refresh_completion_waits_for_one_visible_recovery() {
 
     runtime.visibility_changed_at(true, Some(10_000));
     for now in [10_000, 15_000, 20_000] {
-        runtime.refresh_due_at(false, Some(now));
+        runtime.refresh_due_at(RefreshMode::IfDue, Some(now));
     }
     assert_eq!(ops.fleet_calls.get(), 1, "hidden ticks start no reads");
 
@@ -899,7 +902,7 @@ async fn hidden_refresh_completion_waits_for_one_visible_recovery() {
     );
 
     for now in [25_000, 30_000] {
-        runtime.refresh_due_at(false, Some(now));
+        runtime.refresh_due_at(RefreshMode::IfDue, Some(now));
     }
     assert_eq!(
         ops.fleet_calls.get(),

@@ -382,7 +382,7 @@ impl JobClient<'_> {
         let candidates: Vec<_> = report
             .jobs
             .iter()
-            .filter(|observation| may_be_of_manifest(observation, label.as_ref()))
+            .filter(|observation| may_be_of_manifest(observation, label.as_deref()))
             .collect();
         // One framed read per batch rather than one exec per job: a sweep of
         // hundreds of points was as many round trips per host. Each answer is
@@ -541,10 +541,10 @@ impl JobClient<'_> {
 /// still be another manifest (`"sweep "` and `"sweep"` share one), and a job
 /// with no label predates the field or stopped before writing it; the
 /// metadata read settles both.
-fn may_be_of_manifest(observation: &crate::job::JobObservation, label: Option<&String>) -> bool {
+fn may_be_of_manifest(observation: &crate::job::JobObservation, label: Option<&str>) -> bool {
     observation
         .manifest
-        .as_ref()
+        .as_deref()
         .is_none_or(|manifest| Some(manifest) == label)
 }
 

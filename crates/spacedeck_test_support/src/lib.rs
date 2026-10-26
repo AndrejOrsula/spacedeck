@@ -41,6 +41,8 @@ pub const PRIVATE_VARS: [(&str, &str); 9] = [
     ("XDG_RUNTIME_DIR", "runtime"),
 ];
 
+static SCRATCH_NEXT: AtomicU64 = AtomicU64::new(0);
+
 /// The repository this crate was built in: two levels above its manifest.
 fn workspace_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -114,13 +116,29 @@ fn create_private(dir: &Path) {
 ///
 /// # Panics
 ///
-/// When [`scratch_root`] does, or the directory cannot be created.
+/// When `label` is empty, `.` or `..`, contains a path separator, [`scratch_root`]
+/// refuses the temporary directory, or a stale directory cannot be removed or
+/// the new directory cannot be created.
 #[must_use]
 pub fn scratch(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        !label.is_empty()
+            && label != "."
+            && label != ".."
+            && !label.bytes().any(|byte| matches!(byte, b'/' | b'\\')),
+        "scratch label must be a non-empty path component: {label:?}"
+    );
+
+    let n = SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = scratch_root().join(format!("spacedeck-{label}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!(
+            "cannot clear stale scratch directory {}: {error}",
+            dir.display()
+        ),
+    }
     create_private(&dir);
     dir
 }
@@ -348,6 +366,144 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(a);
         let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn scratch_rejects_path_labels_before_cleanup() {
+        if std::env::var_os("SPACEDECK_SCRATCH_LABEL_CHILD").is_some() {
+            // The first malicious label resolves to this sentinel inside the
+            // child process's private TMPDIR. It is outside the intended
+            // `spacedeck-target` subdirectory, but cannot escape the fixture.
+            std::fs::create_dir(scratch_root().join("spacedeck-target")).unwrap();
+            let sentinel = scratch_root().join(format!("sentinel-{}-0", std::process::id()));
+            std::fs::create_dir(&sentinel).unwrap();
+            std::fs::write(sentinel.join("keep"), b"private fixture sentinel").unwrap();
+
+            let rejected = std::panic::catch_unwind(|| scratch("target/../sentinel"));
+            assert!(rejected.is_err(), "path traversal label must be rejected");
+            assert_eq!(
+                std::fs::read(sentinel.join("keep")).unwrap(),
+                b"private fixture sentinel",
+                "validation must happen before cleanup"
+            );
+
+            for label in ["nested/label", "..", "/absolute/path"] {
+                assert!(
+                    std::panic::catch_unwind(|| scratch(label)).is_err(),
+                    "path label {label:?} must be rejected"
+                );
+            }
+
+            let ordinary = scratch("ordinary-label");
+            assert!(ordinary.starts_with(scratch_root()));
+            assert!(
+                ordinary
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("spacedeck-ordinary-label-")
+            );
+            let _ = std::fs::remove_dir_all(ordinary);
+            std::fs::write(scratch_root().join("child-completed"), b"completed").unwrap();
+            return;
+        }
+
+        let fixture = scratch("scratch-label-validation");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::scratch_rejects_path_labels_before_cleanup",
+                "--nocapture",
+            ])
+            .env("SPACEDECK_SCRATCH_LABEL_CHILD", "1")
+            .env("TMP", &fixture)
+            .env("TEMP", &fixture)
+            .env("TMPDIR", &fixture)
+            .status()
+            .unwrap();
+        let completion = std::fs::read(fixture.join("child-completed")).ok();
+        let _ = std::fs::remove_dir_all(&fixture);
+        assert_eq!(completion.as_deref(), Some(&b"completed"[..]));
+        assert!(status.success(), "isolated scratch label check failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_fails_closed_when_stale_contents_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("SPACEDECK_SCRATCH_CLEANUP_CHILD").is_some() {
+            let root = scratch_root();
+
+            // Confirm this process cannot remove a directory without search
+            // permission. Root and privileged containers can, so that case is
+            // reported as an explicit skip rather than a false regression pass.
+            let probe = root.join("cleanup-permission-probe");
+            let probe_child = probe.join("locked");
+            std::fs::create_dir_all(&probe_child).unwrap();
+            std::fs::set_permissions(&probe_child, std::fs::Permissions::from_mode(0o0)).unwrap();
+            let blocked = std::fs::remove_dir_all(&probe).is_err();
+            if blocked {
+                std::fs::set_permissions(&probe_child, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                std::fs::remove_dir_all(&probe).expect("permission probe cleanup must succeed");
+            }
+            if !blocked {
+                eprintln!(
+                    "skipping mode-000 cleanup regression: process can remove protected directory"
+                );
+                assert!(
+                    !probe.exists(),
+                    "privileged process must have removed the permission probe"
+                );
+                std::fs::write(root.join("cleanup-result"), b"skipped-root").unwrap();
+                return;
+            }
+
+            let stale = root.join(format!("spacedeck-cleanup-stale-{}-0", std::process::id()));
+            let locked = stale.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(locked.join("keep"), b"stale contents").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+
+            let result = std::panic::catch_unwind(|| scratch("cleanup-stale"));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                result.is_err(),
+                "scratch must reject failed stale-directory cleanup"
+            );
+            assert_eq!(
+                std::fs::read(locked.join("keep")).unwrap(),
+                b"stale contents",
+                "failed cleanup must not return a path that reuses stale contents"
+            );
+            std::fs::remove_dir_all(&stale).expect("stale fixture cleanup must succeed");
+            std::fs::write(root.join("cleanup-result"), b"verified").unwrap();
+            eprintln!("verified stale scratch cleanup rejection marker");
+            return;
+        }
+
+        let fixture = scratch("scratch-cleanup-regression");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::scratch_fails_closed_when_stale_contents_cannot_be_removed",
+                "--nocapture",
+            ])
+            .env("SPACEDECK_SCRATCH_CLEANUP_CHILD", "1")
+            .env("TMP", &fixture)
+            .env("TEMP", &fixture)
+            .env("TMPDIR", &fixture)
+            .status()
+            .unwrap();
+        let result = std::fs::read(fixture.join("cleanup-result")).ok();
+        std::fs::remove_dir_all(&fixture).expect("scratch cleanup fixture removal must succeed");
+        assert!(status.success(), "isolated scratch cleanup check failed");
+        assert!(
+            result.as_deref() == Some(&b"verified"[..])
+                || result.as_deref() == Some(&b"skipped-root"[..]),
+            "child must verify cleanup failure or report the privileged-process skip"
+        );
     }
 
     #[test]

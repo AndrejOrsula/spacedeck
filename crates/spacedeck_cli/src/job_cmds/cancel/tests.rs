@@ -1,7 +1,11 @@
 //! Tests for `cancel`.
 
-use super::*;
+use super::{CancelArgs, CancelResult, UnansweredHost};
 use crate::job_cmds::test_support::{FOLLOW_JOB_ID, RefusingTransport, test_host};
+use spacedeck::Host;
+use spacedeck::contract::{ErrorCode, ExitCode};
+use spacedeck::job::JobId;
+use spacedeck::jobs::{CancelOutcome, JobClient};
 
 #[test]
 fn an_indeterminate_cancel_is_reported_as_unconfirmed() {
@@ -58,7 +62,7 @@ fn a_selector_reads_as_a_sentence_whichever_form_it_took() {
     ] {
         let sentence = format!(
             "nothing to cancel: {} matched no running job on {}",
-            selector_description(&args, None),
+            super::selector_description(&args, None),
             args.on
         );
         assert!(sentence.contains(expected), "{sentence}");
@@ -77,11 +81,11 @@ fn a_selector_reads_as_a_sentence_whichever_form_it_took() {
     };
     let resolved = spacedeck::job::JobId::parse("sd-01M1EGR1YHKYJP90VW9KK3DS2K").unwrap();
     assert_eq!(
-        selector_description(&typed, Some(&resolved)),
+        super::selector_description(&typed, Some(&resolved)),
         "job sd-01M1EGR1YHKYJP90VW9KK3DS2K"
     );
     // And with nothing resolved it still says what was asked for.
-    assert_eq!(selector_description(&typed, None), "job 01M1EGR1");
+    assert_eq!(super::selector_description(&typed, None), "job 01M1EGR1");
 }
 
 #[tokio::test]
@@ -91,7 +95,7 @@ async fn a_cancel_that_cannot_reach_its_host_names_it_and_never_exits_two() {
     let host = test_host("edge");
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
 
-    let results = cancel_targets(&client, &[(&host, id)], 5, 4)
+    let results = super::cancel_targets(&client, &[(&host, id)], 5, 4)
         .await
         .expect("a failed target is a row, not the end of the loop");
     assert_eq!(results.len(), 1);
@@ -106,7 +110,7 @@ async fn a_cancel_that_cannot_reach_its_host_names_it_and_never_exits_two() {
     assert_eq!(error.host.as_deref(), Some("edge"));
     assert_eq!(error.retryable, Some(true));
     assert!(error.message.contains("connection refused"), "{error}");
-    assert_eq!(cancel_exit_code(&results, 0), ExitCode::TotalFailure);
+    assert_eq!(super::cancel_exit_code(&results, 0), ExitCode::TotalFailure);
 }
 
 /// Answers `up` like an idle target whose job directory is gone, and
@@ -174,6 +178,119 @@ impl spacedeck::transport::Transport for SplitCancelTransport {
     }
 }
 
+/// Answers the cancellation preparation reads, then loses the response after
+/// the cancel script has started on `uncertain`.
+struct PostSpawnCancelTransport {
+    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+/// Checks for a script marker on the encoded wire without adding a decoder
+/// dependency. One three-byte window starts on a base64 group boundary.
+fn wire_command_contains_script_marker(command: &str, marker: &str) -> bool {
+    marker.as_bytes().windows(3).any(|window| {
+        let fragment = std::str::from_utf8(window).expect("script marker is ASCII");
+        let wire = spacedeck::WireCommand::default().render(fragment);
+        let encoded = wire
+            .split_once("SPACEDECK_SCRIPT_B64=")
+            .and_then(|(_, rest)| rest.split_once(" sh -c '").map(|(encoded, _)| encoded));
+        encoded.is_some_and(|encoded| command.contains(encoded))
+    })
+}
+
+impl spacedeck::transport::Transport for PostSpawnCancelTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> spacedeck::transport::BoxFuture<
+        'a,
+        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
+    > {
+        let call = {
+            let mut calls = self.calls.lock().expect("post-spawn transport lock");
+            let count = calls.entry(host.name.clone()).or_default();
+            *count += 1;
+            *count
+        };
+        Box::pin(async move {
+            if host.name == "uncertain" && wire_command_contains_script_marker(command, "SD_ACK") {
+                return Err(spacedeck::transport::TransportError::PostSpawnFailed {
+                    host: host.name.clone(),
+                    message: "wait failed after the cancel command started".to_owned(),
+                });
+            }
+            if call == 2 {
+                return Ok(spacedeck::transport::ExecOutcome {
+                    exit: Some(72),
+                    stdout: String::new(),
+                    stderr: "spacedeck-meta=absent\n".to_owned(),
+                    truncated: false,
+                });
+            }
+            let stdout = match call {
+                1 => format!(
+                    "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
+                    host.name
+                ),
+                3 => "result=absent\n".to_owned(),
+                _ => "result=already_gone\n".to_owned(),
+            };
+            Ok(spacedeck::transport::ExecOutcome {
+                exit: Some(0),
+                stdout,
+                stderr: String::new(),
+                truncated: false,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_post_spawn_cancel_failure_is_indeterminate_beside_a_known_outcome() {
+    let transport = PostSpawnCancelTransport {
+        calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+    };
+    let client = JobClient::new(&transport);
+    let known = test_host("known");
+    let uncertain = test_host("uncertain");
+    let first = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
+    let second = JobId::mint();
+
+    let results = super::cancel_targets(&client, &[(&known, first), (&uncertain, second)], 5, 4)
+        .await
+        .expect("both actual cancellation requests produce rows");
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].host, "known");
+    assert_eq!(results[0].outcome, Some(CancelOutcome::AlreadyGone));
+    assert!(results[0].stopped());
+
+    assert_eq!(results[1].host, "uncertain");
+    let error = results[1]
+        .error
+        .as_ref()
+        .expect("post-spawn failure metadata is retained");
+    assert_eq!(error.exit, ExitCode::TotalFailure);
+    assert_eq!(error.code, Some(ErrorCode::Unreachable));
+    assert_eq!(error.host.as_deref(), Some("uncertain"));
+    assert_eq!(error.retryable, Some(false));
+    assert!(error.message.contains("command started"), "{error}");
+
+    let row = super::cancel_result_row(&results[1]);
+    assert_eq!(row["ok"], false, "{row}");
+    assert_eq!(row["host"], "uncertain", "{row}");
+    assert_eq!(row["result"], "indeterminate", "{row}");
+    assert_eq!(row["indeterminate"], true, "{row}");
+    assert_eq!(row["code"], "unreachable", "{row}");
+    assert_eq!(row["retryable"], false, "{row}");
+    assert_eq!(
+        super::cancel_exit_code(&results, 0),
+        ExitCode::PartialFailure,
+        "one confirmed outcome plus an uncertain cancellation is partial"
+    );
+}
+
 #[tokio::test]
 async fn a_cancel_that_fails_on_its_second_target_keeps_the_first_row_and_is_partial() {
     let transport = SplitCancelTransport {
@@ -186,7 +303,7 @@ async fn a_cancel_that_fails_on_its_second_target_keeps_the_first_row_and_is_par
     let first = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
     let second = JobId::mint();
 
-    let results = cancel_targets(&client, &[(&up, first), (&down, second)], 5, 4)
+    let results = super::cancel_targets(&client, &[(&up, first), (&down, second)], 5, 4)
         .await
         .expect("every target is asked and answered as a row");
 
@@ -203,7 +320,10 @@ async fn a_cancel_that_fails_on_its_second_target_keeps_the_first_row_and_is_par
     assert_eq!(error.code, Some(ErrorCode::Unreachable));
     assert_eq!(error.host.as_deref(), Some("down"));
     assert_eq!(results[1].describe().0, "failed");
-    assert_eq!(cancel_exit_code(&results, 0), ExitCode::PartialFailure);
+    assert_eq!(
+        super::cancel_exit_code(&results, 0),
+        ExitCode::PartialFailure
+    );
 }
 
 // A cancel waits out its grace on the target, so a series over the fleet
@@ -224,7 +344,7 @@ async fn a_multi_host_cancel_asks_the_hosts_at_once_and_keeps_the_rows_in_order(
 
     let results = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        cancel_targets(&client, &[(&first, a.clone()), (&second, b.clone())], 5, 4),
+        super::cancel_targets(&client, &[(&first, a.clone()), (&second, b.clone())], 5, 4),
     )
     .await
     .expect("both hosts were asked at once")
@@ -250,11 +370,11 @@ async fn a_cancel_that_stopped_every_reached_job_is_partial_while_a_host_went_un
     let down = test_host("down");
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
 
-    let results = cancel_targets(&client, &[(&up, id)], 5, 4)
+    let results = super::cancel_targets(&client, &[(&up, id)], 5, 4)
         .await
         .expect("the reached target answers");
     assert!(results[0].stopped(), "{:?}", results[0].outcome);
-    assert_eq!(cancel_exit_code(&results, 0), ExitCode::Cancelled);
+    assert_eq!(super::cancel_exit_code(&results, 0), ExitCode::Cancelled);
 
     let unanswered = vec![UnansweredHost::new(
         &down,
@@ -266,11 +386,11 @@ async fn a_cancel_that_stopped_every_reached_job_is_partial_while_a_host_went_un
         ),
     )];
     assert_eq!(
-        cancel_exit_code(&results, unanswered.len()),
+        super::cancel_exit_code(&results, unanswered.len()),
         ExitCode::PartialFailure
     );
 
-    let row = unanswered_cancel_row(&unanswered[0]);
+    let row = super::unanswered_cancel_row(&unanswered[0]);
     assert_eq!(row["ok"], false, "{row}");
     assert_eq!(row["command"], "cancel", "{row}");
     assert_eq!(row["host"], "down", "{row}");
@@ -289,7 +409,7 @@ async fn a_cancel_that_stopped_every_reached_job_is_partial_while_a_host_went_un
 
     // Nothing reached at all: the refusal is `unreachable`, never
     // `not_found`, and names its one host.
-    let refusal = unreachable_cancel_error("manifest \"sweep\"", &unanswered);
+    let refusal = super::unreachable_cancel_error("manifest \"sweep\"", &unanswered);
     assert_eq!(refusal.exit, ExitCode::TotalFailure);
     assert_eq!(refusal.code, Some(ErrorCode::Unreachable));
     assert_eq!(refusal.host.as_deref(), Some("down"));
@@ -320,8 +440,8 @@ fn every_cancel_row_is_ok_exactly_when_the_exit_code_counts_it_stopped() {
             outcome: Some(outcome),
             error: None,
         }];
-        let row = cancel_result_row(&results[0]);
-        let clean = cancel_exit_code(&results, 0) == ExitCode::Cancelled;
+        let row = super::cancel_result_row(&results[0]);
+        let clean = super::cancel_exit_code(&results, 0) == ExitCode::Cancelled;
         assert_eq!(row["ok"], clean, "{outcome:?}: {row}");
     }
     let unanswered = CancelResult {
@@ -330,7 +450,7 @@ fn every_cancel_row_is_ok_exactly_when_the_exit_code_counts_it_stopped() {
         outcome: None,
         error: None,
     };
-    assert_eq!(cancel_result_row(&unanswered)["ok"], false);
+    assert_eq!(super::cancel_result_row(&unanswered)["ok"], false);
 }
 
 /// Retryable only when every unanswered host's failure is, and always a
@@ -363,14 +483,14 @@ fn unanswered_hosts_are_retryable_only_when_every_one_is() {
     // The first host (by name) is retryable and the second is not: the
     // first host's flag alone said "retry".
     let mixed = vec![refused("a-down"), denied("b-locked")];
-    let error = unreachable_cancel_error("manifest \"sweep\"", &mixed);
+    let error = super::unreachable_cancel_error("manifest \"sweep\"", &mixed);
     assert_eq!(error.retryable, Some(false));
     assert_eq!(error.host, None);
-    assert_eq!(unanswered_plan_row(&mixed[0])["retryable"], true);
-    assert_eq!(unanswered_plan_row(&mixed[1])["retryable"], false);
+    assert_eq!(super::unanswered_plan_row(&mixed[0])["retryable"], true);
+    assert_eq!(super::unanswered_plan_row(&mixed[1])["retryable"], false);
 
     let every = vec![refused("a-down"), refused("b-down")];
-    let error = unreachable_cancel_error("manifest \"sweep\"", &every);
+    let error = super::unreachable_cancel_error("manifest \"sweep\"", &every);
     assert_eq!(error.retryable, Some(true));
 
     // A failure whose retryability is unknown is not retryable, and the
@@ -383,8 +503,8 @@ fn unanswered_hosts_are_retryable_only_when_every_one_is() {
             message: "no job directory on this host".to_owned(),
         },
     );
-    let row = unanswered_plan_row(&unknown);
+    let row = super::unanswered_plan_row(&unknown);
     assert_eq!(row["retryable"], false, "{row}");
-    let error = unreachable_cancel_error("manifest \"sweep\"", &[refused("a"), unknown]);
+    let error = super::unreachable_cancel_error("manifest \"sweep\"", &[refused("a"), unknown]);
     assert_eq!(error.retryable, Some(false));
 }

@@ -4,6 +4,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use spacedeck_tui::adapter::Freshness;
+use spacedeck_tui::app::RevokeRetries;
 use spacedeck_tui::{App, Effect, FleetOps, HttpOps, Key, View};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -28,6 +30,12 @@ use crate::requests::{
     request_kind, shared_request_kind,
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum RefreshMode {
+    Force,
+    IfDue,
+}
+
 /// The browser's effect executor. It owns no terminal and no filesystem; all
 /// data comes through the `FleetOps` seam or explicit DOM input.
 #[derive(Clone)]
@@ -42,7 +50,7 @@ pub(super) struct EffectExecutor {
     /// behind it nor is lost when a source swap or logout cancels it.
     in_flight_revoke: Rc<RefCell<Option<(u64, String)>>>,
     /// Revocations that failed retryably and wait on a browser timer.
-    pub(super) revoke_retries: Rc<RefCell<spacedeck_tui::app::RevokeRetries>>,
+    pub(super) revoke_retries: Rc<RefCell<RevokeRetries>>,
     epoch: Rc<Cell<u64>>,
     /// A typed or URL token the server has not yet accepted.
     ///
@@ -66,7 +74,7 @@ pub(super) struct EffectExecutor {
     pub(super) dirty: Rc<Cell<bool>>,
     /// When each view last had a good answer, for the age a failed refresh
     /// reports.
-    fresh: Rc<RefCell<spacedeck_tui::adapter::Freshness>>,
+    fresh: Rc<RefCell<Freshness>>,
     #[cfg(all(test, target_arch = "wasm32"))]
     test_completion: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
 }
@@ -82,14 +90,14 @@ impl EffectExecutor {
             queued_revokes: Rc::new(RefCell::new(VecDeque::new())),
             revoke_queue_dropped: Rc::new(Cell::new(false)),
             in_flight_revoke: Rc::new(RefCell::new(None)),
-            revoke_retries: Rc::new(RefCell::new(spacedeck_tui::app::RevokeRetries::default())),
+            revoke_retries: Rc::new(RefCell::new(RevokeRetries::default())),
             epoch: Rc::new(Cell::new(0)),
             unsaved_token: Rc::new(RefCell::new(None)),
             saved_token: Rc::new(RefCell::new(String::new())),
             base: Rc::new(RefCell::new(String::new())),
             storage_warning: Rc::new(RefCell::new(None)),
             dirty: Rc::new(Cell::new(true)),
-            fresh: Rc::new(RefCell::new(spacedeck_tui::adapter::Freshness::default())),
+            fresh: Rc::new(RefCell::new(Freshness::default())),
             #[cfg(all(test, target_arch = "wasm32"))]
             test_completion: Rc::new(RefCell::new(None)),
         }
@@ -1033,11 +1041,11 @@ impl EffectExecutor {
     }
 
     fn refresh_tick(&self) {
-        self.refresh_due(false);
+        self.refresh_due(RefreshMode::IfDue);
     }
 
     fn refresh_now(&self) {
-        self.refresh_due(true);
+        self.refresh_due(RefreshMode::Force);
     }
 
     pub(super) fn schedule_refresh_clock(&self) {
@@ -1065,15 +1073,15 @@ impl EffectExecutor {
             !was_visible && book.visible
         };
         if became_visible {
-            self.refresh_due_at(true, now);
+            self.refresh_due_at(RefreshMode::Force, now);
         }
     }
 
-    pub(super) fn refresh_due(&self, force: bool) {
-        self.refresh_due_at(force, wall_clock_ms());
+    pub(super) fn refresh_due(&self, mode: RefreshMode) {
+        self.refresh_due_at(mode, wall_clock_ms());
     }
 
-    pub(super) fn refresh_due_at(&self, force: bool, now: Option<u64>) {
+    pub(super) fn refresh_due_at(&self, mode: RefreshMode, now: Option<u64>) {
         // The interval and a tab becoming visible both arrive here.
         self.mark_dirty();
         // Nothing to refresh from, and nothing to say beyond the no-token
@@ -1081,17 +1089,22 @@ impl EffectExecutor {
         if self.ops.borrow().is_none() {
             return;
         }
-        if force {
-            self.schedule_refresh_clock_at(now);
-        } else if let Some(now) = now {
-            let due = self.app.borrow().refresh_deadline_ms;
-            if due.is_some_and(|deadline| now < deadline) {
-                return;
+        match mode {
+            RefreshMode::Force => self.schedule_refresh_clock_at(now),
+            RefreshMode::IfDue => {
+                if let Some(now) = now {
+                    let due = self.app.borrow().refresh_deadline_ms;
+                    if due.is_some_and(|deadline| now < deadline) {
+                        return;
+                    }
+                    self.app.borrow_mut().schedule_refresh(
+                        now,
+                        std::time::Duration::from_millis(
+                            u64::try_from(REFRESH_INTERVAL_MS).unwrap_or(0),
+                        ),
+                    );
+                }
             }
-            self.app.borrow_mut().schedule_refresh(
-                now,
-                std::time::Duration::from_millis(u64::try_from(REFRESH_INTERVAL_MS).unwrap_or(0)),
-            );
         }
         let Some(effect) = self.refresh_effect() else {
             return;

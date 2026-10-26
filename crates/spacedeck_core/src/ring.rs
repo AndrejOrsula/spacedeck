@@ -920,11 +920,10 @@ impl Ring {
             return Ok(());
         }
         #[cfg(test)]
-        if tallied.is_none() {
-            self.tallies
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .full_counts += 1;
+        if tallied.is_none()
+            && let Ok(mut tallies) = self.tallies.lock()
+        {
+            tallies.full_counts += 1;
         }
         let text =
             crate::statedir::read_to_string_bounded(path, crate::statedir::MAX_STATE_READ_BYTES)?;
@@ -965,13 +964,10 @@ impl Ring {
     fn tallied_lines(&self, path: &std::path::Path) -> std::io::Result<Option<usize>> {
         use std::io::{Read as _, Seek as _};
 
-        let tally = self
-            .tallies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .files
-            .get(path)
-            .cloned();
+        let tally = match self.tallies.lock() {
+            Ok(tallies) => tallies.files.get(path).cloned(),
+            Err(_) => return Ok(None),
+        };
         let Some(tally) = tally else {
             return Ok(None);
         };
@@ -996,11 +992,9 @@ impl Ring {
         }
         let next = tally.extended(&bytes[tally.tail.len()..]);
         let lines = next.lines();
-        self.tallies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .files
-            .insert(path.to_path_buf(), next);
+        if let Ok(mut tallies) = self.tallies.lock() {
+            tallies.files.insert(path.to_path_buf(), next);
+        }
         Ok(Some(lines))
     }
 
@@ -1009,11 +1003,11 @@ impl Ring {
         let metadata = std::fs::metadata(path)?;
         match file_identity(&metadata) {
             Some(identity) if metadata.is_file() && metadata.len() == bytes.len() as u64 => {
-                self.tallies
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .files
-                    .insert(path.to_path_buf(), LineTally::of(identity, bytes));
+                if let Ok(mut tallies) = self.tallies.lock() {
+                    tallies
+                        .files
+                        .insert(path.to_path_buf(), LineTally::of(identity, bytes));
+                }
             }
             _ => self.forget_lines(path),
         }
@@ -1021,11 +1015,9 @@ impl Ring {
     }
 
     fn forget_lines(&self, path: &std::path::Path) {
-        self.tallies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .files
-            .remove(path);
+        if let Ok(mut tallies) = self.tallies.lock() {
+            tallies.files.remove(path);
+        }
     }
 
     /// Appends one sample's point, stamped now.
@@ -1949,7 +1941,7 @@ mod tests {
 
     #[cfg(feature = "system")]
     fn full_counts(ring: &Ring) -> usize {
-        ring.tallies.lock().unwrap().full_counts
+        ring.tallies.lock().map_or(0, |tallies| tallies.full_counts)
     }
 
     #[cfg(feature = "system")]
@@ -1976,6 +1968,67 @@ mod tests {
         assert_eq!(
             points.iter().map(|point| point.at).collect::<Vec<_>>(),
             (56..60).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn poisoned_line_tallies_are_bypassed_during_compaction() {
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-poison-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = Ring::at(&dir, 2);
+        let healthy = Ring::at(&dir, 2);
+        ring.record_at(&sample("queue1", true, 0.0, vec![gpu(0, 2)]), 0)
+            .unwrap();
+        healthy
+            .record_at(&sample("queue2", true, 0.0, vec![gpu(0, 2)]), 0)
+            .unwrap();
+
+        let tallies = std::sync::Arc::clone(&ring.tallies);
+        let joined = std::thread::spawn(move || {
+            let _guard = tallies.lock().unwrap();
+            panic!("poison the optional line-tally cache");
+        })
+        .join();
+        assert!(joined.is_err(), "the cache-poisoning thread must panic");
+
+        for at in 1..12_u64 {
+            ring.record_at(&sample("queue1", true, at as f64, vec![gpu(0, 2)]), at)
+                .unwrap();
+            healthy
+                .record_at(&sample("queue2", true, at as f64, vec![gpu(0, 2)]), at)
+                .unwrap();
+        }
+
+        let report = ring.read_report("queue1").unwrap();
+        assert_eq!(report.skipped, 0);
+        assert_eq!(
+            report
+                .points
+                .iter()
+                .map(|point| point.at)
+                .collect::<Vec<_>>(),
+            [10, 11]
+        );
+        let path = ring.read_path_locked("queue1").unwrap().unwrap();
+        let healthy_path = healthy.read_path_locked("queue2").unwrap().unwrap();
+        let poisoned_text = std::fs::read_to_string(path).unwrap();
+        let healthy_text = std::fs::read_to_string(healthy_path).unwrap();
+        assert_eq!(poisoned_text, healthy_text);
+        assert_eq!(
+            poisoned_text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Point>(line).ok())
+                .map(|point| point.at)
+                .collect::<Vec<_>>(),
+            [9, 10, 11],
+            "appends after compaction may grow the physical file past keep"
+        );
+        assert!(
+            std::fs::metadata(ring.file("queue1")).unwrap().len()
+                <= crate::statedir::MAX_STATE_READ_BYTES
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

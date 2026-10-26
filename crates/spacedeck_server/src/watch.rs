@@ -311,17 +311,8 @@ pub type WatchFuture = Pin<Box<dyn Future<Output = WatchRunOutcome> + Send + 'st
 /// Work factory installed after a watch has passed admission and approval.
 pub type WatchRunner = Box<dyn FnOnce(WatchContext) -> WatchFuture + Send + 'static>;
 
-/// Takes a watch-state lock after recovering a poisoned guard.
-///
-/// A runner may panic after changing only part of its operation state. The
-/// server keeps the registry available so callers can still observe, stop or
-/// expire that operation; recovering the guard is safer than aborting the
-/// whole server on a mutex poison event.
-fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, WatchError> {
+    mutex.lock().map_err(|_| WatchError::Unavailable)
 }
 
 /// Context passed to a runner.  Emitting an event never waits on the registry
@@ -453,8 +444,8 @@ impl Operation {
         }
     }
 
-    fn status(&self, after: u64, now: Instant) -> WatchStatus {
-        let state = lock_recover(&self.state);
+    fn status(&self, after: u64, now: Instant) -> Result<WatchStatus, WatchError> {
+        let state = lock(&self.state)?;
         let lease_remaining_secs = if state.state.attached() && now < state.lease_deadline {
             Some(state.lease_deadline.duration_since(now).as_secs())
         } else {
@@ -471,7 +462,7 @@ impl Operation {
         } else {
             None
         };
-        WatchStatus {
+        Ok(WatchStatus {
             schema: spacedeck::contract::SCHEMA,
             ok: true,
             operation_id: self.id.clone(),
@@ -492,15 +483,16 @@ impl Operation {
             summary: self.summary.clone(),
             error: state.error.clone(),
             snapshot: self.snapshot.clone(),
-        }
+        })
     }
 
-    fn mark_running(&self, runner_started: bool) {
-        let mut state = lock_recover(&self.state);
+    fn mark_running(&self, runner_started: bool) -> Result<(), WatchError> {
+        let mut state = lock(&self.state)?;
         if state.state == WatchState::Starting {
             state.state = WatchState::Running;
         }
         state.runner_started = runner_started;
+        Ok(())
     }
 
     /// Detaches the watch when its client lease has run out at `now`, deciding
@@ -513,13 +505,13 @@ impl Operation {
     /// Re-reading the deadline under the same lock that detaches makes
     /// the two orders the only outcomes: renewed and attached, or expired and
     /// refused to the late heartbeat.
-    fn mark_detached_if_expired(&self, now: Instant) -> bool {
-        let mut state = lock_recover(&self.state);
+    fn mark_detached_if_expired(&self, now: Instant) -> Result<bool, WatchError> {
+        let mut state = lock(&self.state)?;
         if state.state.is_terminal() || !state.state.attached() || now < state.lease_deadline {
-            return false;
+            return Ok(false);
         }
         self.detach_locked(&mut state, now);
-        true
+        Ok(true)
     }
 
     /// Ends supervision of an attached watch whose lease has run out. The
@@ -534,10 +526,10 @@ impl Operation {
         self.cancellation.detach();
     }
 
-    fn request_stop(&self) -> StopDecision {
-        let mut state = lock_recover(&self.state);
+    fn request_stop(&self) -> Result<StopDecision, WatchError> {
+        let mut state = lock(&self.state)?;
         if state.state.is_terminal() {
-            return StopDecision::AlreadyTerminal;
+            return Ok(StopDecision::AlreadyTerminal);
         }
         if self.kind == WatchKind::Gang {
             // Stopping a gang watch detaches supervision. Ranks remain under
@@ -547,46 +539,48 @@ impl Operation {
             if state.runner_started {
                 state.state = WatchState::Detached;
                 state.finished_at = Some(Instant::now());
-                return StopDecision::DetachedRunner;
+                return Ok(StopDecision::DetachedRunner);
             }
             state.state = WatchState::Detached;
             state.finished_at = Some(Instant::now());
-            return StopDecision::DetachedFinished;
+            return Ok(StopDecision::DetachedFinished);
         }
         self.cancellation.cancel();
         if state.runner_started {
             state.state = WatchState::Stopping;
-            StopDecision::Runner
+            Ok(StopDecision::Runner)
         } else {
             state.state = WatchState::Cancelled;
             state.finished_at = Some(Instant::now());
-            StopDecision::Finished
+            Ok(StopDecision::Finished)
         }
     }
 
-    fn heartbeat(&self) -> HeartbeatDecision {
+    fn heartbeat(&self) -> Result<HeartbeatDecision, WatchError> {
         let now = Instant::now();
-        let mut state = lock_recover(&self.state);
+        let mut state = lock(&self.state)?;
         if state.state.is_terminal() || !state.state.attached() {
-            return HeartbeatDecision::NotAttached;
+            return Ok(HeartbeatDecision::NotAttached);
         }
         if now >= state.lease_deadline {
             self.detach_locked(&mut state, now);
-            return HeartbeatDecision::Expired;
+            return Ok(HeartbeatDecision::Expired);
         }
         let since = now.saturating_duration_since(state.last_heartbeat);
         if since < HEARTBEAT_MIN_INTERVAL {
-            return HeartbeatDecision::TooSoon(HEARTBEAT_MIN_INTERVAL.saturating_sub(since));
+            return Ok(HeartbeatDecision::TooSoon(
+                HEARTBEAT_MIN_INTERVAL.saturating_sub(since),
+            ));
         }
         state.last_heartbeat = now;
         state.lease_deadline = now + CLIENT_LEASE;
-        HeartbeatDecision::Renewed
+        Ok(HeartbeatDecision::Renewed)
     }
 
-    fn finish(&self, outcome: WatchRunOutcome) {
-        let mut state = lock_recover(&self.state);
+    fn finish(&self, outcome: WatchRunOutcome) -> Result<(), WatchError> {
+        let mut state = lock(&self.state)?;
         if state.state.is_terminal() {
-            return;
+            return Ok(());
         }
         match outcome {
             WatchRunOutcome::Completed { summary } => {
@@ -597,7 +591,7 @@ impl Operation {
                     // identity. Progress/failure detail belongs in an event.
                     drop(state);
                     self.emit("completed".to_owned(), summary);
-                    return;
+                    return Ok(());
                 }
             }
             WatchRunOutcome::Failed { error } => {
@@ -610,11 +604,12 @@ impl Operation {
                 if !summary.is_empty() {
                     drop(state);
                     self.emit("cancelled".to_owned(), summary);
-                    return;
+                    return Ok(());
                 }
             }
         }
         state.finished_at = Some(Instant::now());
+        Ok(())
     }
 
     fn emit(&self, kind: String, text: String) {
@@ -637,7 +632,9 @@ impl Operation {
             (String::new(), !text.is_empty())
         };
         let truncated = source_truncated || text_truncated;
-        let mut state = lock_recover(&self.state);
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         let sequence = state.next_sequence;
         state.next_sequence = state.next_sequence.saturating_add(1);
         let event = WatchEvent {
@@ -711,7 +708,9 @@ impl RegistryInner {
         worker_exit: Option<spacedeck::ops::WatchWorkerExit>,
         survivor_cancellation: Option<spacedeck::ops::WatchSurvivorCancellation>,
     ) {
-        let state = lock_recover(&self.state);
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
         let operation = state.active.get(id).cloned().or_else(|| {
             state
                 .terminal
@@ -731,11 +730,26 @@ impl RegistryInner {
     }
 
     fn finish(&self, id: &str, outcome: WatchRunOutcome) {
-        let Some(operation) = lock_recover(&self.state).active.remove(id) else {
+        let Ok(state) = self.state.lock() else {
             return;
         };
-        operation.finish(outcome);
-        let mut state = lock_recover(&self.state);
+        let Some(operation) = state.active.get(id).cloned() else {
+            return;
+        };
+        drop(state);
+        if operation.finish(outcome).is_err() {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if !state
+            .active
+            .remove(id)
+            .is_some_and(|active| Arc::ptr_eq(&active, &operation))
+        {
+            return;
+        }
         state.terminal.push_back(operation);
         while state.terminal.len() > MAX_TERMINAL_HISTORY {
             if let Some(old) = state.terminal.pop_front() {
@@ -745,9 +759,13 @@ impl RegistryInner {
     }
 
     fn reap(&self, now: Instant) {
-        let active: Vec<_> = lock_recover(&self.state).active.values().cloned().collect();
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        let active: Vec<_> = state.active.values().cloned().collect();
+        drop(state);
         for operation in active {
-            if operation.mark_detached_if_expired(now) {
+            if operation.mark_detached_if_expired(now).unwrap_or(false) {
                 operation.emit(
                     "detached".to_owned(),
                     "client lease expired; supervision is detached".to_owned(),
@@ -755,13 +773,21 @@ impl RegistryInner {
             }
         }
 
-        let mut state = lock_recover(&self.state);
-        while let Some(operation) = state.terminal.front() {
-            let old = lock_recover(&operation.state)
-                .finished_at
-                .is_some_and(|finished| {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        loop {
+            let old = {
+                let Some(operation) = state.terminal.front() else {
+                    break;
+                };
+                let Ok(operation_state) = operation.state.lock() else {
+                    break;
+                };
+                operation_state.finished_at.is_some_and(|finished| {
                     now.saturating_duration_since(finished) >= TERMINAL_RETENTION
-                });
+                })
+            };
             if !old {
                 break;
             }
@@ -789,7 +815,13 @@ pub struct WatchRegistry {
 
 impl std::fmt::Debug for WatchRegistry {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = lock_recover(&self.inner.state);
+        let Ok(state) = self.inner.state.lock() else {
+            return formatter
+                .debug_struct("WatchRegistry")
+                .field("limit", &self.inner.limit)
+                .field("state", &"unavailable")
+                .finish();
+        };
         formatter
             .debug_struct("WatchRegistry")
             .field("limit", &self.inner.limit)
@@ -826,6 +858,9 @@ pub enum WatchError {
     /// The control identity did not own the operation.
     #[error("watch operation is owned by another caller")]
     NotOwner,
+    /// A watch mutex was poisoned and its contents are unavailable.
+    #[error("watch state is unavailable")]
+    Unavailable,
     /// Heartbeat arrived before the minimum interval.
     #[error("heartbeat arrived too soon; retry in {retry_after_ms} ms")]
     TooSoon {
@@ -888,7 +923,8 @@ impl WatchRegistry {
     /// Returns [`WatchError::InvalidControl`] for an invalid caller identity,
     /// [`WatchError::Capacity`] when the active limit is full,
     /// [`WatchError::ControlConflict`] when the identity retries different
-    /// inputs, or [`WatchError::NotFound`] when a retained retry target vanished.
+    /// inputs, [`WatchError::NotFound`] when a retained retry target vanished,
+    /// or [`WatchError::Unavailable`] when registry state is poisoned.
     pub fn start(
         &self,
         control_id: String,
@@ -900,7 +936,7 @@ impl WatchRegistry {
     ) -> Result<StartResult, WatchError> {
         validate_control(&control_id)?;
         let (operation, runner) = {
-            let mut state = lock_recover(&self.inner.state);
+            let mut state = lock(&self.inner.state)?;
             if let Some(existing_id) = state.by_control.get(&control_id).cloned() {
                 let existing = state
                     .active
@@ -917,7 +953,7 @@ impl WatchRegistry {
                 if existing.kind != kind || existing.fingerprint != fingerprint {
                     return Err(WatchError::ControlConflict);
                 }
-                let started = started_view(&existing, true);
+                let started = started_view(&existing, true)?;
                 return Ok(StartResult {
                     started,
                     newly_admitted: false,
@@ -955,7 +991,7 @@ impl WatchRegistry {
                     registry: Arc::downgrade(&self.inner),
                 },
             };
-            operation.mark_running(true);
+            operation.mark_running(true)?;
             let weak = Arc::downgrade(&self.inner);
             let id = operation.id.clone();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -968,7 +1004,7 @@ impl WatchRegistry {
             } else {
                 operation.finish(WatchRunOutcome::Failed {
                     error: "watch runner requires a Tokio runtime".to_owned(),
-                });
+                })?;
                 self.inner.finish(
                     &operation.id,
                     WatchRunOutcome::Failed {
@@ -977,10 +1013,10 @@ impl WatchRegistry {
                 );
             }
         } else {
-            operation.mark_running(false);
+            operation.mark_running(false)?;
         }
         Ok(StartResult {
-            started: started_view(&operation, false),
+            started: started_view(&operation, false)?,
             newly_admitted: true,
         })
     }
@@ -996,7 +1032,8 @@ impl WatchRegistry {
     ///
     /// Returns [`WatchError::InvalidControl`] for an invalid caller identity,
     /// [`WatchError::ControlConflict`] for different effective inputs, or
-    /// [`WatchError::NotFound`] when the retained operation vanished.
+    /// [`WatchError::NotFound`] when the retained operation vanished, or
+    /// [`WatchError::Unavailable`] when registry or operation state is poisoned.
     pub fn existing(
         &self,
         control_id: &str,
@@ -1004,7 +1041,7 @@ impl WatchRegistry {
         fingerprint: &serde_json::Value,
     ) -> Result<Option<StartResult>, WatchError> {
         validate_control(control_id)?;
-        let state = lock_recover(&self.inner.state);
+        let state = lock(&self.inner.state)?;
         let Some(existing_id) = state.by_control.get(control_id) else {
             return Ok(None);
         };
@@ -1024,7 +1061,7 @@ impl WatchRegistry {
             return Err(WatchError::ControlConflict);
         }
         Ok(Some(StartResult {
-            started: started_view(&operation, true),
+            started: started_view(&operation, true)?,
             newly_admitted: false,
         }))
     }
@@ -1035,17 +1072,18 @@ impl WatchRegistry {
     ///
     /// Returns [`WatchError::InvalidControl`] or [`WatchError::NotFound`] for
     /// invalid ownership credentials, [`WatchError::NotOwner`] for another
-    /// caller's operation, or [`WatchError::TooSoon`] before the renewal floor.
+    /// caller's operation, [`WatchError::TooSoon`] before the renewal floor,
+    /// or [`WatchError::Unavailable`] when watch state is poisoned.
     pub fn heartbeat(
         &self,
         operation_id: &str,
         control_id: &str,
     ) -> Result<WatchStatus, WatchError> {
         let operation = self.find_owned(operation_id, control_id)?;
-        match operation.heartbeat() {
+        match operation.heartbeat()? {
             HeartbeatDecision::Renewed
             | HeartbeatDecision::Expired
-            | HeartbeatDecision::NotAttached => Ok(operation.status(0, Instant::now())),
+            | HeartbeatDecision::NotAttached => operation.status(0, Instant::now()),
             HeartbeatDecision::TooSoon(duration) => Err(WatchError::TooSoon {
                 retry_after_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
             }),
@@ -1057,8 +1095,9 @@ impl WatchRegistry {
     /// # Errors
     ///
     /// Returns [`WatchError::InvalidControl`] or [`WatchError::NotFound`] for
-    /// invalid ownership credentials, or [`WatchError::NotOwner`] for another
-    /// caller's operation.
+    /// invalid ownership credentials, [`WatchError::NotOwner`] for another
+    /// caller's operation, or [`WatchError::Unavailable`] when watch state is
+    /// poisoned.
     pub fn status(
         &self,
         operation_id: &str,
@@ -1066,7 +1105,7 @@ impl WatchRegistry {
         after: u64,
     ) -> Result<WatchStatus, WatchError> {
         let operation = self.find_owned(operation_id, control_id)?;
-        Ok(operation.status(after, Instant::now()))
+        operation.status(after, Instant::now())
     }
 
     /// Requests an owned operation to stop.  A terminal operation returns its
@@ -1075,11 +1114,12 @@ impl WatchRegistry {
     /// # Errors
     ///
     /// Returns [`WatchError::InvalidControl`] or [`WatchError::NotFound`] for
-    /// invalid ownership credentials, or [`WatchError::NotOwner`] for another
-    /// caller's operation.
+    /// invalid ownership credentials, [`WatchError::NotOwner`] for another
+    /// caller's operation, or [`WatchError::Unavailable`] when watch state is
+    /// poisoned.
     pub fn stop(&self, operation_id: &str, control_id: &str) -> Result<WatchStatus, WatchError> {
         let operation = self.find_owned(operation_id, control_id)?;
-        match operation.request_stop() {
+        match operation.request_stop()? {
             StopDecision::AlreadyTerminal => {}
             StopDecision::Runner => operation.emit(
                 "stopping".to_owned(),
@@ -1111,7 +1151,7 @@ impl WatchRegistry {
                 );
             }
         }
-        Ok(operation.status(0, Instant::now()))
+        operation.status(0, Instant::now())
     }
 
     fn find_owned(
@@ -1120,7 +1160,7 @@ impl WatchRegistry {
         control_id: &str,
     ) -> Result<Arc<Operation>, WatchError> {
         validate_control(control_id)?;
-        let state = lock_recover(&self.inner.state);
+        let state = lock(&self.inner.state)?;
         let operation = state
             .active
             .get(operation_id)
@@ -1146,9 +1186,9 @@ fn validate_control(control_id: &str) -> Result<(), WatchError> {
         .map_err(|_| WatchError::InvalidControl)
 }
 
-fn started_view(operation: &Operation, idempotent: bool) -> WatchStarted {
-    let state = lock_recover(&operation.state).state;
-    WatchStarted {
+fn started_view(operation: &Operation, idempotent: bool) -> Result<WatchStarted, WatchError> {
+    let state = lock(&operation.state)?.state;
+    Ok(WatchStarted {
         schema: spacedeck::contract::SCHEMA,
         ok: true,
         operation_id: operation.id.clone(),
@@ -1159,7 +1199,7 @@ fn started_view(operation: &Operation, idempotent: bool) -> WatchStarted {
         summary: operation.summary.clone(),
         idempotent,
         snapshot: operation.snapshot.clone(),
-    }
+    })
 }
 
 /// Truncates one event while preserving valid UTF-8 and makes the truncation
@@ -1341,6 +1381,7 @@ pub fn registry_error(error: WatchError) -> FaceError {
         | WatchError::ControlConflict
         | WatchError::NotOwner
         | WatchError::TooSoon { .. }) => FaceError::refused(other.to_string()),
+        other @ WatchError::Unavailable => FaceError::internal(other.to_string()),
     }
 }
 
@@ -2261,12 +2302,15 @@ mod tests {
             .unwrap();
         let reaper_sample = Instant::now() + CLIENT_LEASE;
         tokio::time::advance(CLIENT_LEASE.saturating_sub(Duration::from_millis(1))).await;
-        assert!(matches!(operation.heartbeat(), HeartbeatDecision::Renewed));
+        assert!(matches!(
+            operation.heartbeat().unwrap(),
+            HeartbeatDecision::Renewed
+        ));
 
         // The reaper's own sample predates the renewal: neither the check
         // nor the reaper that makes it may detach the renewed watch. There is
         // no unconditional detach left for a reaper to call.
-        assert!(!operation.mark_detached_if_expired(reaper_sample));
+        assert!(!operation.mark_detached_if_expired(reaper_sample).unwrap());
         registry.inner.reap(reaper_sample);
         let status = registry
             .status(&started.operation_id, "caller-one-000000", 0)
@@ -2289,7 +2333,105 @@ mod tests {
             status.events.iter().any(|event| event.kind == "detached"),
             "{status:?}"
         );
-        assert!(!operation.mark_detached_if_expired(Instant::now()));
+        assert!(!operation.mark_detached_if_expired(Instant::now()).unwrap());
+    }
+
+    #[test]
+    fn poisoned_registry_fails_admission_and_observation_closed() {
+        let registry = WatchRegistry::new(1);
+        let inner = Arc::clone(&registry.inner);
+        let poisoned = std::thread::spawn(move || {
+            let _state = inner.state.lock().unwrap();
+            panic!("poison registry lock");
+        })
+        .join();
+        assert!(poisoned.is_err());
+
+        assert!(matches!(
+            registry.start(
+                "caller-one-000000".to_owned(),
+                WatchKind::Sync,
+                fingerprint("one"),
+                "one".to_owned(),
+                None,
+                None,
+            ),
+            Err(WatchError::Unavailable)
+        ));
+        assert!(matches!(
+            registry.existing("caller-one-000000", WatchKind::Sync, &fingerprint("one")),
+            Err(WatchError::Unavailable)
+        ));
+        registry.inner.reap(Instant::now());
+        registry.inner.finish(
+            "unknown",
+            WatchRunOutcome::Completed {
+                summary: String::new(),
+            },
+        );
+        assert!(format!("{registry:?}").contains("unavailable"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poisoned_operation_state_is_unavailable_and_cleanup_keeps_ownership() {
+        let registry = WatchRegistry::new(1);
+        let started = registry
+            .start(
+                "caller-one-000000".to_owned(),
+                WatchKind::Sync,
+                fingerprint("one"),
+                "one".to_owned(),
+                None,
+                None,
+            )
+            .unwrap()
+            .started;
+        let operation = registry
+            .find_owned(&started.operation_id, "caller-one-000000")
+            .unwrap();
+        let poisoned_operation = Arc::clone(&operation);
+        assert!(
+            std::thread::spawn(move || {
+                let _state = poisoned_operation.state.lock().unwrap();
+                panic!("poison operation lock");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert!(matches!(
+            registry.status(&started.operation_id, "caller-one-000000", 0),
+            Err(WatchError::Unavailable)
+        ));
+        assert!(matches!(
+            registry.stop(&started.operation_id, "caller-one-000000"),
+            Err(WatchError::Unavailable)
+        ));
+        assert!(matches!(
+            operation.heartbeat(),
+            Err(WatchError::Unavailable)
+        ));
+        assert_eq!(
+            operation.finish(WatchRunOutcome::Completed {
+                summary: String::new(),
+            }),
+            Err(WatchError::Unavailable)
+        );
+        assert_eq!(
+            operation.mark_detached_if_expired(Instant::now()),
+            Err(WatchError::Unavailable)
+        );
+
+        registry.inner.reap(Instant::now());
+        registry.inner.finish(
+            &started.operation_id,
+            WatchRunOutcome::Completed {
+                summary: String::new(),
+            },
+        );
+        let state = registry.inner.state.lock().unwrap();
+        assert!(state.active.contains_key(&started.operation_id));
+        assert!(state.terminal.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
