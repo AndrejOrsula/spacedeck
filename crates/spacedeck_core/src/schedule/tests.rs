@@ -204,6 +204,143 @@ fn a_gang_rank_takes_a_reserved_host_only_on_its_days_or_by_name() {
     ));
 }
 
+/// The night window the operator set on the shared workstations.
+fn night_window() -> crate::manifest::Window {
+    crate::manifest::Window {
+        tz: "Europe/Paris".to_owned(),
+        open: "22:00".to_owned(),
+        close: "06:00".to_owned(),
+    }
+}
+
+/// A host window binds every expression, the host's exact name included,
+/// opens at its inclusive opening and closes at its exclusive closing in
+/// local time on either side of a DST change, and fails closed when it
+/// cannot be judged.
+#[test]
+fn a_host_window_keeps_new_work_off_the_host_whatever_names_it() {
+    let open = host("a", &[], 1);
+    let mut windowed = host("lab03", &[], 1);
+    windowed.window = Some(night_window());
+    let at = |text: &str| -> jiff::Timestamp { text.parse().unwrap() };
+
+    // CET (UTC+1) after 2026-10-25: 16:00, 21:59, 22:00, 05:59 and 06:00.
+    let afternoon = at("2026-10-29T15:00Z");
+    for (now, closed) in [
+        (afternoon, true),
+        (at("2026-10-29T20:59Z"), true),
+        (at("2026-10-29T21:00Z"), false),
+        (at("2026-10-30T04:59Z"), false),
+        (at("2026-10-30T05:00Z"), true),
+        // CEST (UTC+2) in summer: 21:59 and 22:00.
+        (at("2026-07-01T19:59Z"), true),
+        (at("2026-07-01T20:00Z"), false),
+    ] {
+        for expression in ["lab03", "@all", "a,lab03", "%gpu,lab03"] {
+            assert_eq!(
+                placement::reservation_reason(&windowed, expression, now).is_some(),
+                closed,
+                "{now} {expression}"
+            );
+        }
+        assert_eq!(
+            placement::window_reason(&windowed, now).is_some(),
+            closed,
+            "{now}"
+        );
+    }
+    assert_eq!(
+        placement::window_reason(&windowed, afternoon).unwrap(),
+        "host window closed — Europe/Paris 16:00, opens 22:00 (2026-10-29T22:00+01:00); \
+         nothing new starts here until it opens"
+    );
+    assert_eq!(placement::window_reason(&open, afternoon), None);
+
+    let (kept, excluded) =
+        placement::split_by_reservation(vec![open.clone(), windowed.clone()], "a,lab03", afternoon);
+    assert_eq!(kept, std::slice::from_ref(&open));
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0].host, "lab03");
+    assert!(
+        excluded[0].reason.starts_with("host window closed"),
+        "{excluded:?}"
+    );
+    let (kept, excluded) = placement::split_by_reservation(
+        vec![open.clone(), windowed.clone()],
+        "a,lab03",
+        at("2026-10-29T21:00Z"),
+    );
+    assert_eq!((kept.len(), excluded.len()), (2, 0));
+
+    let refusal = placement::window_refusal(&[open.clone(), windowed.clone()], afternoon).unwrap();
+    assert!(
+        refusal
+            .starts_with("outside the host window now, so nothing ran (lab03: host window closed"),
+        "{refusal}"
+    );
+    assert_eq!(
+        placement::window_refusal(std::slice::from_ref(&open), afternoon),
+        None
+    );
+    assert_eq!(
+        placement::window_refusal(std::slice::from_ref(&windowed), at("2026-10-29T23:00Z")),
+        None
+    );
+
+    // An exact name lifts a weekday reservation, never the window: on a
+    // Thursday night the reserved host takes work by name, by day it does not.
+    windowed.reserve = Some(crate::inventory::Reservation {
+        tz: "Europe/Paris".to_owned(),
+        days: vec![crate::inventory::Weekday::Sat],
+    });
+    let night = at("2026-10-29T23:00Z");
+    assert_eq!(
+        placement::reservation_reason(&windowed, "lab03", night),
+        None
+    );
+    assert!(
+        placement::reservation_reason(&windowed, "@all", night)
+            .unwrap()
+            .starts_with("reserved for sat")
+    );
+    assert!(
+        placement::reservation_reason(&windowed, "lab03", afternoon)
+            .unwrap()
+            .starts_with("host window closed")
+    );
+
+    // A zone this system cannot load closes the host rather than opening it.
+    let mut unknown = host("x", &[], 1);
+    unknown.window = Some(crate::manifest::Window {
+        tz: "Mars/Olympus_Mons".to_owned(),
+        ..night_window()
+    });
+    assert!(
+        placement::window_reason(&unknown, night)
+            .unwrap()
+            .starts_with("host window unusable, so the host is closed")
+    );
+}
+
+/// A gang rank cannot reach a host outside its window even by name.
+#[test]
+fn a_gang_rank_takes_no_host_outside_its_window() {
+    use std::collections::BTreeSet;
+
+    let mut windowed = host("lab03", &[], 1);
+    windowed.window = Some(night_window());
+    let host_sets: BTreeMap<String, BTreeSet<String>> =
+        [("lab03".to_owned(), ["lab03".to_owned()].into())].into();
+    let day: jiff::Timestamp = "2026-10-29T15:00Z".parse().unwrap();
+    let night: jiff::Timestamp = "2026-10-29T23:00Z".parse().unwrap();
+    assert!(!placement::rank_may_use(
+        &host_sets, "lab03", &windowed, day
+    ));
+    assert!(placement::rank_may_use(
+        &host_sets, "lab03", &windowed, night
+    ));
+}
+
 #[test]
 fn most_disk_prefers_largest_known_figure_but_fill_first_wins() {
     let a = host("a", &[], 2);
@@ -559,6 +696,7 @@ fn host(name: &str, tags: &[&str], slots: u32) -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

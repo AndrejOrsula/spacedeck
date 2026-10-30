@@ -74,6 +74,7 @@ fn sample(host: &str, reachable: bool) -> HostSample {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let mut sample = HostSample::unreachable(&inventory_host, "down".to_owned());

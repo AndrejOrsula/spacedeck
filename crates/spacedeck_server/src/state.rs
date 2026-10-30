@@ -256,6 +256,18 @@ impl FaceError {
     }
 }
 
+/// A transfer the core would not build: a push to a host outside its window
+/// is `no_eligible_host`, as `run` answers it; anything else is the
+/// refusal it always was.
+pub(crate) fn transfer_error(error: &spacedeck::sync::SyncError) -> FaceError {
+    match error {
+        spacedeck::sync::SyncError::HostWindowClosed { .. } => {
+            FaceError::coded(ErrorCode::NoEligibleHost, error.to_string())
+        }
+        _ => FaceError::refused_with_data(error.to_string(), None),
+    }
+}
+
 /// The error a resume failure carries, classified from the core's own error.
 ///
 /// This shared projection is also used by native gang watch, which is built
@@ -2435,6 +2447,143 @@ addr = "10.254.0.3"
             refused.message.contains("queue1: reserved for"),
             "{}",
             refused.message
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `run` on a served face sets aside a host outside its own window and
+    /// refuses it even by its exact name.
+    #[test]
+    fn run_hosts_refuse_a_host_outside_its_window_even_by_name() {
+        // A UTC window opening two hours from now and closing an hour later.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let edge = |hours: u64| {
+            let minute = ((now / 60) + hours * 60) % (24 * 60);
+            format!("{:02}:{:02}", minute / 60, minute % 60)
+        };
+        let text = format!(
+            "[hosts.lab03]\naddr = \"10.254.0.2\"\nwindow = {{ tz = \"UTC\", open = {:?}, close = {:?} }}\n\n[hosts.relay01]\naddr = \"10.254.0.3\"\n",
+            edge(2),
+            edge(3),
+        );
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-state-window-{}", std::process::id()));
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(HostTransport::from(SshTransport::from_user_config(
+                "nobody".to_owned(),
+            ))),
+            PlanStore::at(dir.join("plans")),
+            None,
+            None,
+            None,
+        );
+        let (hosts, reserved) = deck.run_hosts("lab03,relay01").unwrap();
+        assert_eq!(
+            hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            ["relay01"]
+        );
+        assert_eq!(reserved.len(), 1);
+        assert_eq!(reserved[0].host, "lab03");
+        assert!(reserved[0].reason.starts_with("host window closed — UTC "));
+        let refused = deck.run_hosts("lab03").unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NoEligibleHost);
+        assert!(
+            refused.message.contains("lab03: host window closed"),
+            "{}",
+            refused.message
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A served push, a wake of a host and a wake through it all refuse a
+    /// host outside its window with `no_eligible_host`, plans included and
+    /// before any transport, while a pull still plans.
+    #[tokio::test]
+    async fn pushes_and_wakes_refuse_a_host_outside_its_window_before_any_plan() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let edge = |hours: u64| {
+            let minute = ((now / 60) + hours * 60) % (24 * 60);
+            format!("{:02}:{:02}", minute / 60, minute % 60)
+        };
+        let text = format!(
+            "[hosts.lab03]\naddr = \"10.254.0.2\"\nmac = \"02:aa:bb:12:34:55\"\nwindow = {{ tz = \"UTC\", open = {:?}, close = {:?} }}\n\n[hosts.relay01]\naddr = \"10.254.0.3\"\nmac = \"02:aa:bb:12:34:56\"\n",
+            edge(2),
+            edge(3),
+        );
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        let dir = spacedeck_test_support::scratch_root().join(format!(
+            "spacedeck-state-window-reach-{}",
+            std::process::id()
+        ));
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(HostTransport::from(SshTransport::from_user_config(
+                "nobody".to_owned(),
+            ))),
+            PlanStore::at(dir.join("plans")),
+            None,
+            None,
+            None,
+        );
+        let copy = |hosts: &str| {
+            serde_json::from_value::<crate::requests::CopyArgs>(serde_json::json!({
+                "hosts": hosts,
+                "sources": ["/tmp/spacedeck-window-source"],
+                "destination": "/tmp/spacedeck-window-destination/",
+                "plan": true,
+            }))
+            .unwrap()
+        };
+        let wake = |hosts: &str, via: Option<&str>| {
+            serde_json::from_value::<crate::requests::WakeArgs>(serde_json::json!({
+                "hosts": hosts,
+                "via": via,
+                "plan": true,
+            }))
+            .unwrap()
+        };
+        let refusals = [
+            deck.copy_operation(copy("lab03")).await.err(),
+            deck.wake_operation(wake("lab03", None)).await.err(),
+            deck.wake_operation(wake("relay01", Some("lab03")))
+                .await
+                .err(),
+        ];
+        for refused in refusals {
+            let refused = refused.expect("a host outside its window refuses");
+            assert_eq!(
+                refused.code,
+                ErrorCode::NoEligibleHost,
+                "{}",
+                refused.message
+            );
+            assert!(
+                refused.message.contains("lab03") && refused.message.contains("host window closed"),
+                "{}",
+                refused.message
+            );
+        }
+        assert!(deck.copy_operation(copy("relay01")).await.is_ok());
+        let fetch = serde_json::from_value::<crate::requests::FetchArgs>(serde_json::json!({
+            "hosts": "lab03",
+            "remote": "/tmp/spacedeck-window-results",
+            "into": "/tmp/spacedeck-window-fetched/{host}/",
+            "plan": true,
+        }))
+        .unwrap();
+        assert!(
+            deck.fetch_operation(fetch).await.is_ok(),
+            "a pull still plans"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

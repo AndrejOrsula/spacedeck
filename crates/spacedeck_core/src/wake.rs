@@ -140,6 +140,10 @@ pub enum WakeError {
     /// The relayed run itself failed.
     #[error("{0}")]
     Relay(String),
+    /// A target or relay is outside its inventory `window`; every
+    /// such host is named, and nothing was sent.
+    #[error("{0}")]
+    WindowClosed(String),
 }
 
 /// One host's magic packet.
@@ -155,10 +159,17 @@ pub type Packet = (String, Vec<u8>);
 /// remains valid because it belongs to the peer set and is not included in
 /// `hosts`.
 ///
+/// A target outside its inventory `window` refuses the whole wake.
+///
 /// # Errors
 ///
-/// A local target, a host without a `mac`, or a host with an invalid MAC.
+/// A local target, a target outside its window, a host without a `mac`, or a
+/// host with an invalid MAC.
 pub fn packets_for(hosts: &[crate::Host]) -> Result<Vec<Packet>, WakeError> {
+    #[cfg(feature = "system")]
+    if let Some(refusal) = crate::schedule::window_refusal_now(hosts) {
+        return Err(WakeError::WindowClosed(refusal));
+    }
     let local: Vec<&str> = hosts
         .iter()
         .filter(|host| host.local)
@@ -247,15 +258,22 @@ pub struct CheckedRelays<'a> {
 /// does): a relay that accepts the connection and then hangs in the probe is
 /// unreachable for this purpose.
 ///
+/// A relay outside its inventory `window` refuses the wake before
+/// any relay is probed.
+///
 /// # Errors
 ///
-/// The first peer that could not be probed or has no sender.
+/// A peer outside its window, or the first peer that could not be probed or
+/// has no sender.
 #[cfg(feature = "system")]
 pub async fn check_relays<'a>(
     transport: &dyn crate::transport::Transport,
     peers: &'a [crate::Host],
     options: &crate::exec::RunOptions,
 ) -> Result<CheckedRelays<'a>, WakeError> {
+    if let Some(refusal) = crate::schedule::window_refusal_now(peers) {
+        return Err(WakeError::WindowClosed(refusal));
+    }
     for peer in peers {
         let probe = crate::capability::probe(transport, peer);
         let probed = if options.timeout.is_zero() {
@@ -333,6 +351,7 @@ mod tests {
             state_root: None,
             mac: mac.map(str::to_owned),
             reserve: None,
+            window: None,
             identity: None,
         }
     }
@@ -435,6 +454,38 @@ mod tests {
         assert_eq!(script.argv[0], "python3");
         assert_eq!(script.argv[3].len(), 204);
         assert_eq!(script.argv[4], "9");
+    }
+
+    /// A target or a relay outside its host window refuses the whole wake
+    /// before a packet is built or a relay probed, naming the closed host;
+    /// an open host still wakes.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_host_outside_its_window_is_neither_woken_nor_a_relay() {
+        let mut closed = host("closed", false, Some("02:aa:bb:12:34:56"));
+        closed.window = Some(crate::manifest::Window::closed_now());
+        let open = host("open", false, Some("02:aa:bb:12:34:57"));
+        let error = packets_for(&[open.clone(), closed.clone()]).unwrap_err();
+        assert!(
+            matches!(&error, WakeError::WindowClosed(text) if text.contains("closed: host window closed — UTC")),
+            "{error}"
+        );
+        assert_eq!(packets_for(std::slice::from_ref(&open)).unwrap().len(), 1);
+        // The hanging relay would never answer a probe; the refusal comes first.
+        let checked = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            check_relays(
+                &HangingRelay,
+                std::slice::from_ref(&closed),
+                &crate::exec::RunOptions::default(),
+            ),
+        )
+        .await
+        .expect("a closed relay is refused without a probe");
+        assert!(
+            matches!(&checked, Err(WakeError::WindowClosed(text)) if text.contains("closed: host window closed")),
+            "a closed relay was probed"
+        );
     }
 
     #[test]

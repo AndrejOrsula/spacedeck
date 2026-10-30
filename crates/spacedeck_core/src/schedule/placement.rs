@@ -102,16 +102,70 @@ fn admission_reason(
     None
 }
 
-/// Why a weekday reservation keeps `host` from work that `expression`
-/// reaches at `now`, or `None` when it may take that work.
+/// Why the host's own `window` keeps new work off `host` at `now`, or `None`
+/// when it has none or the window is open.
 ///
-/// A host without a reservation may; so may one the expression names
+/// No host-set expression overrides it, an exact name included. A window
+/// this system cannot judge, such as one in a timezone it cannot load,
+/// fails closed. The client clock decides, with no target read.
+#[must_use]
+pub fn window_reason(host: &Host, now: jiff::Timestamp) -> Option<String> {
+    let window = host.window.as_ref()?;
+    match window.contains(now) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "host window {}; nothing new starts here until it opens",
+            window
+                .verdict(now)
+                .unwrap_or_else(|error| error.to_string())
+        )),
+        Err(error) => Some(format!(
+            "host window unusable, so the host is closed: {error}"
+        )),
+    }
+}
+
+/// The refusal for a face that runs on exactly the hosts it resolved, with
+/// no set-aside, when any of them is outside its own window now:
+/// the TUI run view and `workflow submit`. Every such host is named, and
+/// faces answer it with the code `no_eligible_host`.
+#[must_use]
+pub fn window_refusal_now(hosts: &[Host]) -> Option<String> {
+    window_refusal(hosts, jiff::Timestamp::now())
+}
+
+/// [`window_refusal_now`] at `now`.
+#[must_use]
+pub fn window_refusal(hosts: &[Host], now: jiff::Timestamp) -> Option<String> {
+    let closed: Vec<String> = hosts
+        .iter()
+        .filter_map(|host| {
+            window_reason(host, now).map(|reason| format!("{}: {reason}", host.name))
+        })
+        .collect();
+    (!closed.is_empty()).then(|| {
+        format!(
+            "outside the host window now, so nothing ran ({})",
+            closed.join("; ")
+        )
+    })
+}
+
+/// Why the host's window or weekday reservation keeps
+/// `host` from work that `expression` reaches at `now`, or `None` when it
+/// may take that work.
+///
+/// The window comes first and binds every expression. Past it, a host
+/// without a reservation may take the work; so may one the expression names
 /// exactly ([`crate::hostset::named_exactly`]) and one whose reserved days
 /// include the local weekday in its timezone. A timezone this system cannot
 /// load fails closed. The client clock decides, with no target read, so the
 /// same answer holds whether or not a placement policy is set.
 #[must_use]
 pub fn reservation_reason(host: &Host, expression: &str, now: jiff::Timestamp) -> Option<String> {
+    if let Some(reason) = window_reason(host, now) {
+        return Some(reason);
+    }
     let reservation = host.reserve.as_ref()?;
     if crate::hostset::named_exactly(expression).contains(&host.name) {
         return None;
@@ -130,8 +184,9 @@ pub fn reservation_reason(host: &Host, expression: &str, now: jiff::Timestamp) -
 }
 
 /// Whether a gang rank placed on `expression` may use `host` at `now`: the
-/// expression reaches it and no weekday reservation keeps it out.
-/// Gang admission and its `--plan` share this as their constraint.
+/// expression reaches it and neither the host's window nor a weekday
+/// reservation keeps it out. Gang admission and its `--plan` share
+/// this as their constraint.
 #[must_use]
 pub fn rank_may_use(
     host_sets: &BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -146,8 +201,8 @@ pub fn rank_may_use(
 }
 
 /// Splits `hosts`, resolved from `expression`, into the hosts that may take
-/// work at `now` and an exclusion for each one a weekday reservation keeps
-/// out, both in their original order.
+/// work at `now` and an exclusion for each one its window or a
+/// weekday reservation keeps out, both in their original order.
 #[must_use]
 pub fn split_by_reservation(
     hosts: Vec<Host>,
@@ -185,7 +240,9 @@ pub fn reserved_refusal(expression: &str, excluded: &[Exclusion]) -> String {
         .map(|e| format!("{}: {}", e.host, e.reason))
         .collect::<Vec<_>>()
         .join("; ");
-    format!("every host {expression:?} reaches is reserved now, so nothing ran ({reasons})")
+    format!(
+        "every host {expression:?} reaches is closed or reserved now, so nothing ran ({reasons})"
+    )
 }
 
 /// Why [`choose`] cannot place `job` on an admitted candidate right now, or

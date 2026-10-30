@@ -45,7 +45,8 @@ pub use pick::{Pick, PickOptions, pick_host, pick_host_now};
 pub use placement::{
     IdentityRefusal, admit, choose, no_room, rank_may_use, read_capacity, read_placement,
     read_placement_checked, reservation_reason, reserved_refusal, resolve_job_host_sets,
-    split_by_reservation, split_by_reservation_now,
+    split_by_reservation, split_by_reservation_now, window_reason, window_refusal,
+    window_refusal_now,
 };
 pub use prepare::{
     prepare_submission, prepare_submission_with, prepare_submit, prepare_submit_with,

@@ -9,7 +9,8 @@ links and links with an explicit URI scheme stay untouched.
 The parser deliberately supports only the inline form ``[label](destination)``
 with one balanced destination.  Reference links, images, link titles and
 malformed inline links are rejected instead of being silently left pointing at
-files that are absent from the archive.
+files that are absent from the archive.  Inline code spans and fenced code
+blocks are copied verbatim and never scanned for links.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import argparse
 import posixpath
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -28,6 +30,16 @@ URI_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 REPOSITORY_PART_RE = re.compile(r"[A-Za-z0-9_.-]+\Z")
 REFERENCE_USE_RE = re.compile(r"(?<!\\)!?\[[^\]\n]+\]\s*\[[^\]\n]*\]")
 REFERENCE_DEFINITION_RE = re.compile(r"(?m)^[ \t]{0,3}\[[^\]\n]+\]:")
+LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
+FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})([^\n]*)")
+FENCE_CLOSE_RE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*\r?\n?")
+# A blank line, list item, heading or block quote starts a new block, and no
+# code span continues across a block boundary.
+BLOCK_BREAK_RE = re.compile(r"[ \t]*(?:(?:[-+*]|\d{1,9}[.)]|#{1,6})(?=\s|\Z)|>|\s*\Z)")
+CODE_TOKEN_RE = re.compile(r"\\[\s\S]|`+")
+BACKTICK_RUN_RE = re.compile(r"`+")
+CODE_CHARACTER_RE = re.compile(r"[^\n]")
+LINK_TITLE_RE = re.compile(r"\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\))\s*\Z")
 
 
 class PackageDocsError(ValueError):
@@ -251,71 +263,189 @@ def _find_closing_parenthesis(text: str, start: int, source_name: str) -> int:
     raise PackageDocsError(f"{source_name}: unterminated inline link destination")
 
 
+def _fence_marker(line: str) -> str | None:
+    """Return the run that opens a fenced code block on *line*, if any."""
+
+    match = FENCE_OPEN_RE.match(line)
+    if match is None or (match.group(1)[0] == "`" and "`" in match.group(2)):
+        return None
+    return match.group(1)
+
+
+def _closes_fence(line: str, marker: str) -> bool:
+    """Return whether *line* closes the fence opened by *marker*."""
+
+    match = FENCE_CLOSE_RE.fullmatch(line)
+    return (
+        match is not None
+        and match.group(1)[0] == marker[0]
+        and len(match.group(1)) >= len(marker)
+    )
+
+
+def _blocks(text: str) -> Iterator[tuple[int, int, bool]]:
+    """Partition *text* into ``(start, end, is_fence)`` blocks.
+
+    A fence opens with three or more backticks or tildes indented at most
+    three spaces and closes at a run of the same character at least as long,
+    or at the end of the document.  Other text is split at block breaks.
+    """
+
+    start = 0
+    fence: str | None = None
+    for line in LINE_RE.finditer(text):
+        if fence is not None:
+            if _closes_fence(line.group(), fence):
+                yield start, line.end(), True
+                start, fence = line.end(), None
+            continue
+        opened = _fence_marker(line.group())
+        if opened is not None or BLOCK_BREAK_RE.match(line.group()):
+            yield start, line.start(), False
+            start, fence = line.start(), opened
+    yield start, len(text), fence is not None
+
+
+def _backtick_closer(text: str, start: int, end: int, length: int) -> int | None:
+    """Return the end of the first backtick run of exactly *length*."""
+
+    for run in BACKTICK_RUN_RE.finditer(text, start, end):
+        if len(run.group()) == length:
+            return run.end()
+    return None
+
+
+def _code_spans(text: str, start: int, end: int) -> Iterator[tuple[int, int]]:
+    """Yield the code spans of one block of inline text.
+
+    An unescaped backtick run opens a span closed by the next run of equal
+    length; without one, the run is literal text.
+    """
+
+    position = start
+    while (token := CODE_TOKEN_RE.search(text, position, end)) is not None:
+        position = token.end()
+        if token.group()[0] == "`":
+            closer = _backtick_closer(text, position, end, len(token.group()))
+            if closer is not None:
+                yield token.start(), closer
+                position = closer
+
+
+def _code_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """Yield the ascending ranges of fenced code blocks and code spans."""
+
+    for start, end, is_fence in _blocks(text):
+        if is_fence:
+            yield start, end
+        else:
+            yield from _code_spans(text, start, end)
+
+
+def _mask_code(text: str) -> str:
+    """Return *text* with code replaced by ``x``, keeping offsets and newlines."""
+
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in _code_ranges(text):
+        pieces.append(text[cursor:start])
+        pieces.append(CODE_CHARACTER_RE.sub("x", text[start:end]))
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _reject_reference_suffix(text: str, close: int, source_name: str) -> None:
+    """Refuse a label at *close* that a second bracketed label follows."""
+
+    # Reference-style links are intentionally outside this helper's small
+    # production scope.  Refuse only an actual second bracket; ordinary prose
+    # such as a heading ``[Unreleased]`` is fine.
+    if text.startswith("[", close + 1) and text.find("]", close + 2) != -1:
+        raise PackageDocsError(f"{source_name}: reference links are unsupported")
+
+
+def _inline_link_at(text: str, index: int, source_name: str) -> tuple[int, int] | None:
+    """Return ``(close, end)`` for the inline link whose ``[`` is at *index*.
+
+    ``close`` is the label's ``]`` and ``end`` the destination's ``)``.  Text
+    that is not an inline link answers ``None``; unsupported forms raise.
+    """
+
+    close = _find_closing_bracket(text, index)
+    if index > 0 and text[index - 1] == "!":
+        if close is not None and text.startswith("(", close + 1):
+            raise PackageDocsError(f"{source_name}: image links are unsupported")
+        return None
+    if close is None:
+        return None
+    if "[" in text[index + 1 : close]:
+        raise PackageDocsError(f"{source_name}: nested inline link labels are unsupported")
+    if not text.startswith("(", close + 1):
+        _reject_reference_suffix(text, close, source_name)
+        return None
+    return close, _find_closing_parenthesis(text, close + 2, source_name)
+
+
+def _inline_links(text: str, source_name: str) -> Iterator[tuple[int, int]]:
+    """Yield ``(close, end)`` for each inline link, in document order."""
+
+    index = text.find("[")
+    while index != -1:
+        link = _inline_link_at(text, index, source_name)
+        if link is not None:
+            yield link
+            index = link[1]
+        index = text.find("[", index + 1)
+
+
+def _reject_link_title(destination: str, source_name: str) -> None:
+    """Refuse a destination that carries a link title."""
+
+    # A quoted title is a separate Markdown feature.  Reject it explicitly so
+    # it cannot be mistaken for a filename that happens to be missing.
+    if LINK_TITLE_RE.search(destination.strip()):
+        raise PackageDocsError(f"{source_name}: link titles are unsupported")
+
+
+def _decode_document(data: bytes, source_name: str) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PackageDocsError(f"{source_name}: document is not valid UTF-8") from exc
+
+
+def _encode_document(text: str, source_name: str) -> bytes:
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as exc:  # defensive; decode above was strict
+        raise PackageDocsError(f"{source_name}: cannot encode rendered document") from exc
+
+
 def _render_document(
     data: bytes, source_root: Path, source_name: str, repository: str, revision: str
 ) -> bytes:
     """Render supported links, retaining every non-destination byte."""
 
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise PackageDocsError(f"{source_name}: document is not valid UTF-8") from exc
+    original = _decode_document(data, source_name)
+    # Scan a same-length copy with code masked; copy output from the original.
+    text = _mask_code(original)
     if REFERENCE_DEFINITION_RE.search(text) or REFERENCE_USE_RE.search(text):
         raise PackageDocsError(f"{source_name}: reference links are unsupported")
 
     output: list[str] = []
     cursor = 0
-    index = 0
-    while index < len(text):
-        if text[index] != "[":
-            index += 1
-            continue
-
-        if index > 0 and text[index - 1] == "!":
-            close = _find_closing_bracket(text, index)
-            if close is not None and close + 1 < len(text) and text[close + 1] == "(":
-                raise PackageDocsError(f"{source_name}: image links are unsupported")
-            index += 1
-            continue
-
-        close = _find_closing_bracket(text, index)
-        if close is None:
-            index += 1
-            continue
-        if "[" in text[index + 1 : close]:
-            raise PackageDocsError(f"{source_name}: nested inline link labels are unsupported")
-        if close + 1 >= len(text) or text[close + 1] != "(":
-            # Reference-style links are intentionally outside this helper's
-            # small production scope.  Refuse only an actual second bracket;
-            # ordinary prose such as a heading ``[Unreleased]`` is fine.
-            if close + 2 < len(text) and text[close + 1] == "[":
-                reference_close = text.find("]", close + 2)
-                if reference_close != -1:
-                    raise PackageDocsError(f"{source_name}: reference links are unsupported")
-            index += 1
-            continue
-
-        end = _find_closing_parenthesis(text, close + 2, source_name)
-        destination = text[close + 2 : end]
-        # A quoted title is a separate Markdown feature.  Reject it explicitly
-        # so it cannot be mistaken for a filename that happens to be missing.
-        stripped = destination.strip()
-        if re.search(r"\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\))\s*\Z", stripped):
-            raise PackageDocsError(f"{source_name}: link titles are unsupported")
-        rendered = _render_destination(
-            destination, source_root, source_name, repository, revision
+    for close, end in _inline_links(text, source_name):
+        destination = original[close + 2 : end]
+        _reject_link_title(destination, source_name)
+        output.append(original[cursor : close + 2])
+        output.append(
+            _render_destination(destination, source_root, source_name, repository, revision)
         )
-        output.append(text[cursor : close + 2])
-        output.append(rendered)
         output.append(")")
         cursor = end + 1
-        index = end
-
-    output.append(text[cursor:])
-    try:
-        return "".join(output).encode("utf-8")
-    except UnicodeEncodeError as exc:  # defensive; decode above was strict
-        raise PackageDocsError(f"{source_name}: cannot encode rendered document") from exc
+    output.append(original[cursor:])
+    return _encode_document("".join(output), source_name)
 
 
 def package_documents(

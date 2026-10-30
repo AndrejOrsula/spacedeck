@@ -95,6 +95,7 @@ fn host(name: &str) -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

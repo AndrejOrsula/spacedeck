@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Behavior tests for the native CI gate's private temporary directory."""
+"""Behavior tests for the CI gate's private roots and pinned browser downloads."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -66,25 +67,21 @@ exit 0
 '''
 
 
-FAKE_CARGO_DENY = r'''#!/usr/bin/env bash
-if [[ "${1-}" == "--version" ]]; then
-    printf 'cargo-deny 0.20.2\n'
-fi
-'''
+def version_stub(report: str) -> str:
+    """A tool that prints `report` for `--version` and otherwise does nothing."""
+    return (
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1-}" == "--version" ]]; then\n'
+        f"    printf '%s\\n' {shlex.quote(report)}\n"
+        "fi\n"
+    )
 
 
-FAKE_CARGO_AUDIT = r'''#!/usr/bin/env bash
-if [[ "${1-}" == "--version" ]]; then
-    printf 'cargo-audit 0.22.2\n'
-fi
-'''
-
-
-FAKE_CARGO_MACHETE = r'''#!/usr/bin/env bash
-if [[ "${1-}" == "--version" ]]; then
-    printf '0.9.2\n'
-fi
-'''
+def write_stubs(directory: Path, stubs: dict[str, str]) -> None:
+    for name, body in stubs.items():
+        stub = directory / name
+        stub.write_text(body, encoding="utf-8")
+        stub.chmod(0o755)
 
 
 FAKE_GIT = r'''#!/usr/bin/env bash
@@ -132,6 +129,67 @@ printf '%s\n' "$created"
 '''
 
 
+FAKE_UNAME = r'''#!/usr/bin/env bash
+if [[ "$*" == "-m" ]]; then
+    printf '%s\n' "$FAKE_UNAME_MACHINE"
+else
+    exec /bin/uname "$@"
+fi
+'''
+
+
+# Records each requested URL with its output file, then serves bytes that
+# match no pin.  The gate passes the URL as the last argument.
+FAKE_CURL = r'''#!/usr/bin/env bash
+set -euo pipefail
+output=
+while (( $# > 1 )); do
+    [[ "$1" == --output ]] && output="$2"
+    shift
+done
+printf '%s\t%s\n' "$1" "$output" >> "$FAKE_CURL_LOG"
+printf 'not a pinned browser archive\n' > "$output"
+'''
+
+
+# Records the `<hash>  <file>` line the gate asks to verify, then verifies it
+# for real unless the test accepts every archive to reach later downloads.
+FAKE_SHA256SUM = r'''#!/usr/bin/env bash
+check="$(cat)"
+printf '%s\n' "$check" >> "$FAKE_SHA256SUM_LOG"
+if [[ "${FAKE_SHA256SUM_ACCEPT:-0}" == 1 ]]; then
+    exit 0
+fi
+exec /usr/bin/sha256sum "$@" <<< "$check"
+'''
+
+
+# The (URL, SHA-256) pairs the gate must fetch and verify on each host
+# architecture, Firefox first, then geckodriver.
+BROWSER_PINS = {
+    "x86_64": (
+        (
+            "https://ftp.mozilla.org/pub/firefox/releases/155.0.1/linux-x86_64/en-US/firefox-155.0.1.tar.xz",
+            "642ab731354a5ca790b894d4556dfb5028c61d0c24eb10d10e10a111a69c89bf",
+        ),
+        (
+            "https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-linux64.tar.gz",
+            "e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e",
+        ),
+    ),
+    "aarch64": (
+        (
+            "https://ftp.mozilla.org/pub/firefox/releases/155.0.1/linux-aarch64/en-US/firefox-155.0.1.tar.xz",
+            "4130e5d8c015c043b3f5309cad9fb1b305f9a41949db04e7d12bf6961d464385",
+        ),
+        (
+            "https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-linux-aarch64.tar.gz",
+            "8fd90b951422fbad5b56539fb344dff66eb3f986d615d8d6fde9f1f62dad610c",
+        ),
+    ),
+}
+
+
 class CiGatesTests(unittest.TestCase):
     def test_server_features_compile_in_isolation_and_failure_stops_gate(self) -> None:
         for fail_http in (False, True):
@@ -172,6 +230,15 @@ class CiGatesTests(unittest.TestCase):
         root = Path(temporary.name)
         script = root / ".github" / "scripts" / "ci-gates.sh"
         (root / ".github" / "scripts" / "tests").mkdir(parents=True)
+        # The gate's own unittest discovery must find a test: Python 3.12 and
+        # later exit 5 when none ran, and the ARM64 runners ship Python 3.12.
+        (root / ".github" / "scripts" / "tests" / "test_fixture.py").write_text(
+            "import unittest\n\n\n"
+            "class Fixture(unittest.TestCase):\n"
+            "    def test_runs(self) -> None:\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
         shutil.copy2(SCRIPT, script)
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
         real_git = shutil.which("git")
@@ -182,30 +249,19 @@ class CiGatesTests(unittest.TestCase):
 
         fake_bin = root / "fake-bin"
         fake_bin.mkdir()
-        cargo = fake_bin / "cargo"
-        cargo.write_text(FAKE_CARGO, encoding="utf-8")
-        cargo.chmod(0o755)
-        cargo_deny = fake_bin / "cargo-deny"
-        cargo_deny.write_text(FAKE_CARGO_DENY, encoding="utf-8")
-        cargo_deny.chmod(0o755)
-        cargo_audit = fake_bin / "cargo-audit"
-        cargo_audit.write_text(FAKE_CARGO_AUDIT, encoding="utf-8")
-        cargo_audit.chmod(0o755)
-        cargo_machete = fake_bin / "cargo-machete"
-        cargo_machete.write_text(FAKE_CARGO_MACHETE, encoding="utf-8")
-        cargo_machete.chmod(0o755)
-        git = fake_bin / "git"
-        git.write_text(FAKE_GIT, encoding="utf-8")
-        git.chmod(0o755)
-        rustup = fake_bin / "rustup"
-        rustup.write_text(FAKE_RUSTUP, encoding="utf-8")
-        rustup.chmod(0o755)
-        fake_rm = fake_bin / "rm"
-        fake_rm.write_text(FAKE_RM, encoding="utf-8")
-        fake_rm.chmod(0o755)
-        mktemp = fake_bin / "mktemp"
-        mktemp.write_text(FAKE_MKTEMP, encoding="utf-8")
-        mktemp.chmod(0o755)
+        write_stubs(
+            fake_bin,
+            {
+                "cargo": FAKE_CARGO,
+                "cargo-deny": version_stub("cargo-deny 0.20.2"),
+                "cargo-audit": version_stub("cargo-audit 0.22.2"),
+                "cargo-machete": version_stub("0.9.2"),
+                "git": FAKE_GIT,
+                "rustup": FAKE_RUSTUP,
+                "rm": FAKE_RM,
+                "mktemp": FAKE_MKTEMP,
+            },
+        )
 
         log = root / "cargo.log"
         rm_log = root / "rm.log"
@@ -253,7 +309,7 @@ class CiGatesTests(unittest.TestCase):
                 "PATH": f"{fake_bin}:{environment['PATH']}",
                 "FAKE_CARGO_LOG": str(log),
                 "FAKE_REAL_GIT": real_git,
-                "FAKE_TOOLCHAIN_CARGO": str(cargo),
+                "FAKE_TOOLCHAIN_CARGO": str(fake_bin / "cargo"),
                 "FAKE_CARGO_FAIL": "0",
                 "FAKE_RM_LOG": str(rm_log),
                 "FAKE_RM_FAIL": "0",
@@ -288,9 +344,48 @@ class CiGatesTests(unittest.TestCase):
         finally:
             temporary.cleanup()
 
-    def run_gate(self, root: Path, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    def browser_fixture(
+        self, machine: str
+    ) -> tuple[tempfile.TemporaryDirectory[str], Path, dict[str, str]]:
+        """A wasm-gate fixture on a host whose `uname -m` is `machine`."""
+        temporary, root, environment = self.fixture()
+        write_stubs(
+            root / "fake-bin",
+            {
+                "uname": FAKE_UNAME,
+                "curl": FAKE_CURL,
+                "sha256sum": FAKE_SHA256SUM,
+                "wasm-bindgen": version_stub("wasm-bindgen 0.2.100"),
+                "wasm-bindgen-test-runner": version_stub("wasm-bindgen-test-runner 0.2.100"),
+            },
+        )
+        (root / "Cargo.lock").write_text(
+            '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.100"\n', encoding="utf-8"
+        )
+        environment.update(
+            {
+                "FAKE_UNAME_MACHINE": machine,
+                "FAKE_CURL_LOG": str(root / "curl.log"),
+                "FAKE_SHA256SUM_LOG": str(root / "sha256sum.log"),
+            }
+        )
+        return temporary, root, environment
+
+    def log_lines(self, environment: dict[str, str], name: str) -> list[str]:
+        log = Path(environment[name])
+        return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def downloads(self, environment: dict[str, str]) -> list[tuple[str, str]]:
+        """Each requested (URL, output file), in request order."""
+        return [
+            tuple(line.split("\t", 1)) for line in self.log_lines(environment, "FAKE_CURL_LOG")
+        ]
+
+    def run_gate(
+        self, root: Path, environment: dict[str, str], mode: str = "native"
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(root / ".github" / "scripts" / "ci-gates.sh"), "native"],
+            [str(root / ".github" / "scripts" / "ci-gates.sh"), mode],
             cwd=root,
             env=environment,
             capture_output=True,
@@ -496,6 +591,55 @@ class CiGatesTests(unittest.TestCase):
             self.assertFalse(cache_root.exists())
             self.assertFalse(Path(environment["FAKE_CARGO_LOG"]).exists())
             self.assert_selected_roots_unchanged(environment, tools_path_appended=False)
+        finally:
+            self.cleanup_fixture(temporary, root)
+
+    def test_browser_downloads_and_checksums_follow_host_architecture(self) -> None:
+        for machine, pins in BROWSER_PINS.items():
+            with self.subTest(machine=machine):
+                temporary, root, environment = self.browser_fixture(machine)
+                try:
+                    # Accept every checksum so the gate reaches the geckodriver
+                    # download; the mismatch test covers a real refusal.
+                    environment["FAKE_SHA256SUM_ACCEPT"] = "1"
+                    result = self.run_gate(root, environment, "wasm")
+                    downloads = self.downloads(environment)
+                    self.assertEqual(
+                        [url for url, _ in downloads], [url for url, _ in pins], result.stderr
+                    )
+                    self.assertEqual(
+                        self.log_lines(environment, "FAKE_SHA256SUM_LOG"),
+                        [f"{sha256}  {archive}" for (_, sha256), (_, archive) in zip(pins, downloads)],
+                    )
+                finally:
+                    self.cleanup_fixture(temporary, root)
+
+    def test_browser_checksum_mismatch_stops_gate_before_next_download(self) -> None:
+        temporary, root, environment = self.browser_fixture("x86_64")
+        try:
+            result = self.run_gate(root, environment, "wasm")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            firefox_url, firefox_sha256 = BROWSER_PINS["x86_64"][0]
+            downloads = self.downloads(environment)
+            self.assertEqual([url for url, _ in downloads], [firefox_url], result.stderr)
+            archive = downloads[0][1]
+            self.assertEqual(
+                self.log_lines(environment, "FAKE_SHA256SUM_LOG"), [f"{firefox_sha256}  {archive}"]
+            )
+            self.assertIn(f"checksum mismatch for {archive}\n", result.stderr)
+        finally:
+            self.cleanup_fixture(temporary, root)
+
+    def test_unknown_architecture_refuses_before_any_download(self) -> None:
+        temporary, root, environment = self.browser_fixture("riscv64")
+        try:
+            result = self.run_gate(root, environment, "wasm")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(
+                "no pinned Firefox and geckodriver for host architecture riscv64\n", result.stderr
+            )
+            self.assertEqual(self.downloads(environment), [])
+            self.assertEqual(self.log_lines(environment, "FAKE_SHA256SUM_LOG"), [])
         finally:
             self.cleanup_fixture(temporary, root)
 

@@ -645,6 +645,12 @@ impl NativeOps {
         env: &[String],
     ) -> Result<(Vec<Host>, spacedeck::Script), String> {
         let hosts = self.exec_hosts(host_set)?;
+        // This view has nowhere to say which hosts it set aside, so a host
+        // outside its own window refuses the run rather than vanishing from
+        // it.
+        if let Some(refusal) = spacedeck::schedule::window_refusal_now(&hosts) {
+            return Err(refusal);
+        }
         let mut script = spacedeck::Script::new(command.to_vec());
         if let Some(cwd) = cwd {
             script = script.with_cwd(cwd);
@@ -2903,6 +2909,12 @@ impl FleetOps for NativeOps {
             .inventory
             .get(host)
             .ok_or_else(|| format!("unknown host {host}"))?;
+        // A shell or attach opened here is a login on the host: refused
+        // outside its window.
+        if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(entry))
+        {
+            return Err(refusal);
+        }
         if entry.local {
             self.transport
                 .local_command(entry, argv)
@@ -4504,8 +4516,53 @@ command = ["true"]
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         }
+    }
+
+    /// The run view has no set-aside, so a host outside its own window
+    /// refuses the whole run, by name or by set, and a set without such a
+    /// host still runs; a shell or attach on it is not started either.
+    #[test]
+    fn native_run_refuses_a_host_outside_its_window() {
+        // A UTC window opening two hours from now and closing an hour later.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let edge = |hours: u64| {
+            let minute = ((now / 60) + hours * 60) % (24 * 60);
+            format!("{:02}:{:02}", minute / 60, minute % 60)
+        };
+        let (config, inventory) = Inventory::from_toml(&format!(
+            "[hosts.lab03]\naddr = \"lab03.example\"\n\
+             window = {{ tz = \"UTC\", open = {:?}, close = {:?} }}\n\n\
+             [hosts.relay01]\naddr = \"relay01.example\"\n",
+            edge(2),
+            edge(3),
+        ))
+        .unwrap();
+        let transport =
+            spacedeck::HostTransport::from_ssh(SshTransport::from_user_config("nobody".to_owned()));
+        let ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+        let command = ["true".to_owned()];
+        for set in ["lab03", "lab03,relay01"] {
+            let error = ops.prepare_run(set, &command, None, &[]).unwrap_err();
+            assert!(
+                error.starts_with(
+                    "outside the host window now, so nothing ran (lab03: host window closed"
+                ),
+                "{set}: {error}"
+            );
+        }
+        let (hosts, _) = ops.prepare_run("relay01", &command, None, &[]).unwrap();
+        assert_eq!(hosts.len(), 1);
+        // Shell and attach both start through the foreground command.
+        let login = ["ssh".to_owned(), "lab03".to_owned()];
+        let error = ops.foreground_command("lab03", &login).unwrap_err();
+        assert!(error.contains("lab03: host window closed"), "{error}");
+        assert!(ops.foreground_command("relay01", &login).is_ok());
     }
 
     #[test]

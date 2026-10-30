@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::hostset::{HostCatalog, HostSetError, expand_rangeset};
+use crate::manifest::Window;
 
 /// The tag that removes a host from `@all` and from every exec verb.
 ///
@@ -549,6 +550,17 @@ pub struct HostSpec {
     /// it, and work already launched keeps running past midnight.
     #[serde(default)]
     pub reserve: Option<Reservation>,
+    /// The local hours in which spacedeck may start anything here.
+    ///
+    /// `window = { tz = "Europe/Paris", open = "22:00", close = "06:00" }`
+    /// is a manifest `window` for every request: outside it, placement,
+    /// `run` and workflow stages skip or refuse the host, judged on this
+    /// client's clock in `tz` at each placement. Unlike `reserve`, naming
+    /// the host exactly does not override it. Work already launched keeps
+    /// running past the closing time, and status, listings, logs, cancels
+    /// and transfers ignore it.
+    #[serde(default)]
+    pub window: Option<Window>,
     /// The machine id this host must report before anything executes on it.
     ///
     /// Compared, ignoring case and surrounding whitespace, with the
@@ -782,6 +794,10 @@ pub struct Host {
     /// The weekdays broad requests may place work here, when reserved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserve: Option<Reservation>,
+    /// The local hours in which new work may start here, when the inventory
+    /// limits them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<Window>,
     /// What the host must report about itself before anything executes on
     /// it, when the inventory pins it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1021,6 +1037,16 @@ pub enum InventoryError {
         /// What was wrong with it.
         reason: String,
     },
+    /// A `window` without a timezone, with a time that is not strictly
+    /// HH:MM, with equal open and close times, or with a timezone unknown to
+    /// this system.
+    #[error("[hosts.{pattern:?}] {reason}")]
+    BadWindow {
+        /// The pattern.
+        pattern: String,
+        /// What was wrong with it.
+        reason: String,
+    },
     /// A host pattern naming several hosts carries a `machine_id` or
     /// `hostname`, which belongs to one machine.
     #[error(
@@ -1058,6 +1084,28 @@ pub enum InventoryError {
         /// The parser's message.
         message: String,
     },
+}
+
+/// Refuses a `[hosts.*]` block's weekday reservation or window
+/// that placement could not honour.
+fn validate_schedule(pattern: &str, spec: &HostSpec) -> Result<(), InventoryError> {
+    if let Some(reserve) = &spec.reserve {
+        reserve
+            .validate()
+            .map_err(|reason| InventoryError::BadReserve {
+                pattern: pattern.to_owned(),
+                reason,
+            })?;
+    }
+    if let Some(window) = &spec.window {
+        window
+            .validate()
+            .map_err(|reason| InventoryError::BadWindow {
+                pattern: pattern.to_owned(),
+                reason,
+            })?;
+    }
+    Ok(())
 }
 
 /// The identity a `[hosts.*]` block pins, after refusing an empty value and
@@ -1128,14 +1176,7 @@ impl Inventory {
                     reason,
                 })?;
             }
-            if let Some(reserve) = &spec.reserve {
-                reserve
-                    .validate()
-                    .map_err(|reason| InventoryError::BadReserve {
-                        pattern: pattern.clone(),
-                        reason,
-                    })?;
-            }
+            validate_schedule(pattern, spec)?;
             let identity = expected_identity(pattern, spec, names.len())?;
             let addrs = expand_field(pattern, "addr", spec.addr.as_deref(), &names)?;
             let peers = match spec.peer_addr.as_deref() {
@@ -1179,6 +1220,7 @@ impl Inventory {
                         .or_else(|| config.defaults.state_root.clone()),
                     mac: spec.mac.clone(),
                     reserve: spec.reserve.clone(),
+                    window: spec.window.clone(),
                     identity: identity.clone(),
                 });
             }

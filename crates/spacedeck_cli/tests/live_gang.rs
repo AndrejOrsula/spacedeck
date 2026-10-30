@@ -613,6 +613,7 @@ impl OwnedConfig {
                         mac: host.mac.clone(),
                         state_root: Some(target_root.clone()),
                         reserve: host.reserve.clone(),
+                        window: host.window.clone(),
                         machine_id: host
                             .identity
                             .as_ref()
@@ -978,7 +979,7 @@ addr = "b.example"
 "#;
     let manifest_source = std::fs::read_to_string(manifest())
         .unwrap()
-        .replace("on = \"@queues!queue2!queue5\"", "on = \"a,b\"");
+        .replace("on = \"%queue!%ci\"", "on = \"a,b\"");
     let (isolated, selected, target_root) =
         OwnedConfig::isolated_contents(source, &manifest_source, "a,b", "owned-id").unwrap();
     let (config, inventory) = spacedeck::Inventory::from_toml(&isolated).unwrap();

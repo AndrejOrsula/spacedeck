@@ -127,6 +127,38 @@ pub struct Window {
     pub close: String,
 }
 
+impl Window {
+    /// Checks the shape a manifest or an inventory host accepts: a
+    /// timezone, distinct strictly HH:MM times and, with `system`, a zone
+    /// this system can load.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let open = wall_minutes(&self.open);
+        let close = wall_minutes(&self.close);
+        if self.tz.trim().is_empty() || open.is_none() || close.is_none() || open == close {
+            return Err("window needs a timezone and distinct HH:MM open/close times".to_owned());
+        }
+        #[cfg(feature = "system")]
+        self.timezone().map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// A UTC window that opens two hours from now and closes an hour later,
+    /// so it is closed whenever a test runs.
+    #[cfg(all(test, feature = "system"))]
+    pub(crate) fn closed_now() -> Self {
+        let at = |hours: i64| {
+            let minute = (jiff::Timestamp::now().as_second().div_euclid(60) + hours * 60)
+                .rem_euclid(24 * 60);
+            format!("{:02}:{:02}", minute / 60, minute % 60)
+        };
+        Self {
+            tz: "UTC".to_owned(),
+            open: at(2),
+            close: at(3),
+        }
+    }
+}
+
 /// Invalid window configuration or unavailable timezone arithmetic.
 #[cfg(feature = "system")]
 #[derive(Debug, thiserror::Error)]
@@ -546,18 +578,9 @@ impl ManifestMeta {
             }
         }
         if let Some(window) = &self.window {
-            let open = wall_minutes(&window.open);
-            let close = wall_minutes(&window.close);
-            if window.tz.trim().is_empty() || open.is_none() || close.is_none() || open == close {
-                return Err(ManifestError::Parse {
-                    message: "window needs a timezone and distinct HH:MM open/close times"
-                        .to_owned(),
-                });
-            }
-            #[cfg(feature = "system")]
-            window.timezone().map_err(|error| ManifestError::Parse {
-                message: error.to_string(),
-            })?;
+            window
+                .validate()
+                .map_err(|message| ManifestError::Parse { message })?;
         }
         if self.memory_max.is_some() && self.memory_max_bytes().is_none() {
             return Err(ManifestError::Parse {

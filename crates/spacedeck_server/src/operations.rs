@@ -847,13 +847,20 @@ impl Spacedeck {
         args: WakeArgs,
     ) -> Result<answers::Gated<answers::Wake>, FaceError> {
         let hosts = self.hosts(&args.hosts)?;
-        let packets = spacedeck::wake::packets_for(&hosts)
-            .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
+        let packets = spacedeck::wake::packets_for(&hosts).map_err(|e| wake_error(&e))?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
         let relays = match &args.via {
             Some(via) => self.exec_hosts(via)?,
             None => Vec::new(),
         };
+        // Before the plan as well as the send: a relay outside its window
+        // would refuse the confirmed wake anyway.
+        if let Some(refusal) = schedule::window_refusal_now(&relays) {
+            return Err(FaceError::coded(
+                spacedeck::contract::ErrorCode::NoEligibleHost,
+                refusal,
+            ));
+        }
         let relay_options = spacedeck::exec::RunOptions::for_contact(&self.config().defaults);
 
         let summary = format!(
@@ -897,7 +904,7 @@ impl Spacedeck {
             Some(_via) => Some(
                 spacedeck::wake::check_relays(self.transport(), &relays, &relay_options)
                     .await
-                    .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?,
+                    .map_err(|e| wake_error(&e))?,
             ),
             None => None,
         };
@@ -984,7 +991,7 @@ impl Spacedeck {
             transfers.push(
                 profile
                     .transfer_for_host(verb, host, false)
-                    .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?,
+                    .map_err(|e| crate::state::transfer_error(&e))?,
             );
         }
         let mut summary = profile.plan_summary(verb, &transfers);
@@ -2327,7 +2334,7 @@ impl Spacedeck {
             transfers.push(
                 profile
                     .transfer_for_host(&args.profile, host, false)
-                    .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?,
+                    .map_err(|e| crate::state::transfer_error(&e))?,
             );
         }
 
@@ -2819,6 +2826,18 @@ fn unreachable_cancel_error(
 /// JSON-RPC error with no code at all.
 pub(crate) fn profile_lookup_error(error: &spacedeck::sync::SyncError) -> FaceError {
     FaceError::coded(spacedeck::contract::ErrorCode::NotFound, error.to_string())
+}
+
+/// A wake the core refused before sending: a target or relay outside its
+/// window is `no_eligible_host`; anything else is a refusal.
+pub(crate) fn wake_error(error: &spacedeck::wake::WakeError) -> FaceError {
+    match error {
+        spacedeck::wake::WakeError::WindowClosed(_) => FaceError::coded(
+            spacedeck::contract::ErrorCode::NoEligibleHost,
+            error.to_string(),
+        ),
+        _ => FaceError::refused_with_data(error.to_string(), None),
+    }
 }
 
 /// A failure from the core's fleet seam, in the classification the command

@@ -52,6 +52,14 @@ pub async fn attach(
         .iter()
         .find(|h| h.name == host_name)
         .ok_or_else(|| not_in_host_set(host_name))?;
+    // An attach is an interactive login: refused outside the host's window,
+    // before the session read, while `peek` still observes.
+    if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(host)) {
+        return Err(
+            CliError::classified(refusal, spacedeck::contract::ErrorCode::NoEligibleHost)
+                .with_host(host_name),
+        );
+    }
 
     // Bounded as `sessions` bounds each host: a wedged multiplexer is a typed
     // timeout rather than an attach that never prints its command.

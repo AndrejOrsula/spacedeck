@@ -1013,6 +1013,7 @@ fn chunk_test_host() -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

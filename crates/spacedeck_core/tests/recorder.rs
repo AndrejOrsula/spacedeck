@@ -107,6 +107,7 @@ async fn run_real_drain() {
         state_root: Some(target_root.to_string_lossy().into_owned()),
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let manifest = Manifest::from_toml(

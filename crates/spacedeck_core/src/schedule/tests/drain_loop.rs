@@ -1383,6 +1383,7 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
         state_root: Some(root.to_string_lossy().into_owned()),
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let transport = crate::transport::LocalTransport::new();
@@ -1694,7 +1695,16 @@ impl DrainObserver for Reasons {
 
 impl Reasons {
     fn any(&self, needle: &str) -> bool {
-        self.0.lock().unwrap().iter().any(|r| r.contains(needle))
+        self.count(needle) > 0
+    }
+
+    fn count(&self, needle: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(needle))
+            .count()
     }
 }
 
@@ -1793,6 +1803,344 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
         assert_eq!(report.finished.len(), 1, "{report:?}");
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A host window holds a drain's queued work, even work naming the host
+/// exactly, says why, and places it once the window opens; nothing is
+/// cancelled or reported unplaced meanwhile.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_closed_host_window_holds_a_drain_until_it_opens() {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn clock() -> jiff::Timestamp {
+        // 16:00 in Paris for the first rounds, then 22:30.
+        if CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
+            "2026-10-29T15:00Z".parse().unwrap()
+        } else {
+            "2026-10-29T21:30Z".parse().unwrap()
+        }
+    }
+    let (mut target, root) = scratch_host("w1", "host-window");
+    target.window = Some(crate::manifest::Window {
+        tz: "Europe/Paris".to_owned(),
+        open: "22:00".to_owned(),
+        close: "06:00".to_owned(),
+    });
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'window'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        wall_clock: Some(clock),
+        wait_for_completion: true,
+        poll_interval: std::time::Duration::from_millis(5),
+        log_cap_bytes: 0,
+        ..DrainOptions::default()
+    };
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        events.any("w1: host window closed — Europe/Paris 16:00, opens 22:00"),
+        "{:?}",
+        events.0
+    );
+    assert!(
+        events.any(
+            "every host in this job's own `on` set with a free slot is closed or reserved now"
+        ),
+        "{:?}",
+        events.0
+    );
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    assert!(report.unplaced.is_empty(), "{report:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A window that closes between a round's clock and its launch launches
+/// nothing: the launch is judged again on a fresh clock, the job waits with
+/// the reason and places once the window reopens, unplaced never.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_window_that_closes_during_a_round_launches_nothing_after_it() {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn clock() -> jiff::Timestamp {
+        // The round's read at 05:59:30 in Paris, the launch check at
+        // 06:00:30, then closed until 22:30.
+        match CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => "2026-10-29T04:59:30Z".parse().unwrap(),
+            1..=3 => "2026-10-29T05:00:30Z".parse().unwrap(),
+            _ => "2026-10-29T21:30Z".parse().unwrap(),
+        }
+    }
+    let (mut target, root) = scratch_host("w1", "window-mid-round");
+    target.window = Some(crate::manifest::Window {
+        tz: "Europe/Paris".to_owned(),
+        open: "22:00".to_owned(),
+        close: "06:00".to_owned(),
+    });
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'late'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        wall_clock: Some(clock),
+        wait_for_completion: true,
+        poll_interval: std::time::Duration::from_millis(5),
+        log_cap_bytes: 0,
+        ..DrainOptions::default()
+    };
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        events.any(
+            "w1: host window closed — Europe/Paris 06:00, opens 22:00 (2026-10-29T22:00+01:00); \
+             nothing new starts here until it opens; it closed after this round began, so nothing \
+             launched there"
+        ),
+        "{:?}",
+        events.0
+    );
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    assert!(report.unplaced.is_empty(), "{report:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// What a drain says when `w1`'s window, 22:00–06:00 in Paris, closed
+/// between the round's clock and a launch there.
+const CLOSED_AT_LAUNCH: &str = "w1: host window closed — Europe/Paris 06:00, opens 22:00 \
+     (2026-10-29T22:00+01:00); nothing new starts here until it opens; it closed after this \
+     round began, so nothing launched there";
+
+/// A run fence shaped like `RunMatrixAdmission`: the first `admit` of a member
+/// reserves it on its host and pins it there, and a repeat for the same
+/// member, job and host re-enters that one reservation. Only a launch settles
+/// it. It reads the client clock at each admission and acknowledged launch,
+/// and runs `during_admit` inside the awaited admission, where the
+/// authority's work gives a window time to close.
+struct PinningFence {
+    clock: fn() -> jiff::Timestamp,
+    during_admit: fn(),
+    permits: BTreeMap<String, (String, String)>,
+    admitted_at: Vec<jiff::Timestamp>,
+    launched: Vec<(String, String, jiff::Timestamp)>,
+}
+
+impl PinningFence {
+    fn new(clock: fn() -> jiff::Timestamp, during_admit: fn()) -> Self {
+        Self {
+            clock,
+            during_admit,
+            permits: BTreeMap::new(),
+            admitted_at: Vec::new(),
+            launched: Vec::new(),
+        }
+    }
+}
+
+impl crate::schedule::MatrixAdmission for PinningFence {
+    fn pinned_host(&self, member_id: &str) -> Option<String> {
+        self.permits.get(member_id).map(|(_, host)| host.clone())
+    }
+
+    fn admit<'a>(
+        &'a mut self,
+        member_id: &str,
+        job_id: &str,
+        host: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, JobClientError>> + Send + 'a>,
+    > {
+        let member_id = member_id.to_owned();
+        let permit = (job_id.to_owned(), host.to_owned());
+        Box::pin(async move {
+            self.admitted_at.push((self.clock)());
+            (self.during_admit)();
+            let held = self
+                .permits
+                .entry(member_id)
+                .or_insert_with(|| permit.clone());
+            Ok(*held == permit)
+        })
+    }
+
+    fn submitted<'a>(
+        &'a mut self,
+        _member_id: &str,
+        job_id: &str,
+        host: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JobClientError>> + Send + 'a>>
+    {
+        self.launched
+            .push((job_id.to_owned(), host.to_owned(), (self.clock)()));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Drains one job on `w1`, open 22:00–06:00 in Paris, on `clock` and
+/// through `fence`, as a coordinated run does: stable job IDs and an awaited
+/// admission before each launch.
+async fn drain_windowed_through(
+    fence: &mut PinningFence,
+    clock: fn() -> jiff::Timestamp,
+    label: &str,
+) -> (DrainReport, Reasons) {
+    let (mut target, root) = scratch_host("w1", label);
+    target.window = Some(crate::manifest::Window {
+        tz: "Europe/Paris".to_owned(),
+        open: "22:00".to_owned(),
+        close: "06:00".to_owned(),
+    });
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'fenced'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        wall_clock: Some(clock),
+        wait_for_completion: true,
+        poll_interval: std::time::Duration::from_millis(5),
+        log_cap_bytes: 0,
+        ..DrainOptions::default()
+    };
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &events,
+            Some("window-fence"),
+            Some(1_790_000_000_000),
+            &crate::env::CapturedEnvironment::default(),
+            Some(fence),
+            Vec::new(),
+            std::slice::from_ref(&target),
+            false,
+            &std::time::Instant::now,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    (report, events)
+}
+
+/// A window that closes while the coordinated admission is awaited launches
+/// nothing: the launch is judged again once the admission returns, so nothing
+/// reaches the target, and the job waits with the reason, pinned by the
+/// reservation it took, which its launch re-enters once the window reopens.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_window_that_closes_during_admission_launches_nothing_after_it() {
+    use std::sync::atomic::Ordering::SeqCst;
+    static ADMITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static CLOSED_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn clock() -> jiff::Timestamp {
+        // 05:59:30 in Paris until the first admission, which outlasts
+        // the 06:00 closing; 06:00:30 for the next three reads, then 22:30.
+        if !ADMITTING.load(SeqCst) {
+            "2026-10-29T04:59:30Z".parse().unwrap()
+        } else if CLOSED_READS.fetch_add(1, SeqCst) < 3 {
+            "2026-10-29T05:00:30Z".parse().unwrap()
+        } else {
+            "2026-10-29T21:30Z".parse().unwrap()
+        }
+    }
+    fn outlast_the_window() {
+        ADMITTING.store(true, SeqCst);
+    }
+    let reopened: jiff::Timestamp = "2026-10-29T21:30Z".parse().unwrap();
+    let mut fence = PinningFence::new(clock, outlast_the_window);
+    let (report, events) = drain_windowed_through(&mut fence, clock, "window-admission").await;
+
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    assert!(report.unplaced.is_empty(), "{report:?}");
+    let launched = (report.finished[0].id.as_str().to_owned(), "w1".to_owned());
+    assert_eq!(
+        fence.launched,
+        [(launched.0.clone(), launched.1.clone(), reopened)],
+        "the only launch is acknowledged after the window reopened"
+    );
+    assert_eq!(events.count(CLOSED_AT_LAUNCH), 1, "{:?}", events.0);
+    assert_eq!(
+        fence.admitted_at,
+        ["2026-10-29T04:59:30Z".parse().unwrap(), reopened],
+        "the launch re-entered the admission taken as the window closed"
+    );
+    assert_eq!(
+        fence.permits,
+        BTreeMap::from([("matrix:0".to_owned(), launched)]),
+        "one reservation, held by the launched job, never a second"
+    );
+}
+
+/// A window already closed at the launch check takes no admission, so the
+/// member is never pinned to a host it cannot use; it is admitted and
+/// launched once the window reopens.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_window_closed_before_admission_takes_no_reservation() {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn clock() -> jiff::Timestamp {
+        // The round's read at 05:59:30 in Paris, the launch check at
+        // 06:00:30, then closed until 22:30.
+        match CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => "2026-10-29T04:59:30Z".parse().unwrap(),
+            1..=3 => "2026-10-29T05:00:30Z".parse().unwrap(),
+            _ => "2026-10-29T21:30Z".parse().unwrap(),
+        }
+    }
+    let reopened: jiff::Timestamp = "2026-10-29T21:30Z".parse().unwrap();
+    let mut fence = PinningFence::new(clock, || {});
+    let (report, events) =
+        drain_windowed_through(&mut fence, clock, "window-before-admission").await;
+
+    assert_eq!(events.count(CLOSED_AT_LAUNCH), 1, "{:?}", events.0);
+    assert_eq!(fence.admitted_at, [reopened]);
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    assert_eq!(
+        fence.launched,
+        [(
+            report.finished[0].id.as_str().to_owned(),
+            "w1".to_owned(),
+            reopened
+        )]
+    );
 }
 
 /// A host whose probe contradicts its pinned identity is excluded with the

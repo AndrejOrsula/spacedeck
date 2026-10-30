@@ -859,7 +859,9 @@ pub fn attach_command(
 /// zellij takes the literal name as its positional argument and needs no
 /// lookup.
 ///
-/// Numeric-name lookup has a fixed ten-second deadline. The lookup is
+/// Numeric-name lookup has a fixed ten-second deadline; the lookup is a
+/// read-only `tmux list-sessions`, so an elapsed deadline is the retryable
+/// [`crate::transport::TransportError::ReadTimedOut`]. The lookup is
 /// deliberately done through the transport rather than by
 /// spawning a local command here. This keeps local and SSH session listings on
 /// the same target and leaves connection, timeout and failure classification at
@@ -915,50 +917,7 @@ async fn local_attach_argv_with_timeout(
         ]),
         Backend::Tmux => {
             let target = if is_numeric_tmux_name(session) {
-                let lookup = tmux_numeric_name_id(session);
-                let outcome = tokio::time::timeout(
-                    lookup_timeout,
-                    transport.exec_with_limit(host, &lookup, None, 4096),
-                )
-                .await
-                .map_err(|_| SessionError::Transport {
-                    host: host.name.clone(),
-                    name: session.to_owned(),
-                    source: crate::transport::TransportError::TimedOut {
-                        host: host.name.clone(),
-                        timeout_ms: u64::try_from(lookup_timeout.as_millis()).unwrap_or(u64::MAX),
-                    },
-                })?
-                .map_err(|source| SessionError::Transport {
-                    host: host.name.clone(),
-                    name: session.to_owned(),
-                    source,
-                })?;
-                if outcome.truncated {
-                    return Err(SessionError::Transport {
-                        host: host.name.clone(),
-                        name: session.to_owned(),
-                        source: crate::transport::TransportError::PostSpawnFailed {
-                            host: host.name.clone(),
-                            message: "tmux session-name lookup exceeded its output limit"
-                                .to_owned(),
-                        },
-                    });
-                }
-                let id = outcome.stdout.trim();
-                // The lookup prints one tmux session ID (`$<n>`). Requiring
-                // that shape prevents a target-side command or a malformed
-                // custom transport from turning arbitrary output into an argv
-                // element.
-                if outcome.exit != Some(0)
-                    || !is_numeric_tmux_name(id)
-                    || id.contains(char::is_whitespace)
-                {
-                    return Err(SessionError::NoSuchSession {
-                        name: session.to_owned(),
-                        host: host.name.clone(),
-                    });
-                }
+                let id = numeric_tmux_session_id(transport, host, session, lookup_timeout).await?;
                 format!("={id}")
             } else {
                 format!("={session}")
@@ -971,6 +930,53 @@ async fn local_attach_argv_with_timeout(
             ])
         }
     }
+}
+
+/// Resolves a numeric-looking tmux session name to its session ID (`$<n>`)
+/// through `transport`, within `lookup_timeout`.
+#[cfg(feature = "system")]
+async fn numeric_tmux_session_id(
+    transport: &dyn crate::transport::Transport,
+    host: &crate::Host,
+    session: &str,
+    lookup_timeout: Duration,
+) -> Result<String, SessionError> {
+    let lookup = tmux_numeric_name_id(session);
+    // The lookup only lists sessions, so its deadline is a
+    // retryable read deadline, not a command timeout.
+    let outcome = crate::transport::within(
+        &host.name,
+        lookup_timeout,
+        transport.exec_with_limit(host, &lookup, None, 4096),
+    )
+    .await
+    .map_err(|source| SessionError::Transport {
+        host: host.name.clone(),
+        name: session.to_owned(),
+        source,
+    })?;
+    if outcome.truncated {
+        return Err(SessionError::Transport {
+            host: host.name.clone(),
+            name: session.to_owned(),
+            source: crate::transport::TransportError::PostSpawnFailed {
+                host: host.name.clone(),
+                message: "tmux session-name lookup exceeded its output limit".to_owned(),
+            },
+        });
+    }
+    let id = outcome.stdout.trim();
+    // The lookup prints one tmux session ID (`$<n>`). Requiring
+    // that shape prevents a target-side command or a malformed
+    // custom transport from turning arbitrary output into an argv
+    // element.
+    if outcome.exit != Some(0) || !is_numeric_tmux_name(id) || id.contains(char::is_whitespace) {
+        return Err(SessionError::NoSuchSession {
+            name: session.to_owned(),
+            host: host.name.clone(),
+        });
+    }
+    Ok(id.to_owned())
 }
 
 /// Renders an attach argv as one line a person can paste into their own shell.

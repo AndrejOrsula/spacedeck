@@ -87,6 +87,7 @@ async fn gang_survivors_on_different_hosts_are_cancelled_at_once_and_reported_in
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let alive: Vec<_> = ["first", "second"]
@@ -452,6 +453,7 @@ impl WatchTestFixture {
                 state_root: Some(target.to_string_lossy().into_owned()),
                 mac: None,
                 reserve: None,
+                window: None,
                 identity: None,
             },
         }

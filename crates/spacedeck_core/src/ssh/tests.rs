@@ -658,6 +658,7 @@ fn black_hole() -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }
@@ -1029,6 +1030,7 @@ fn live_host() -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }
@@ -1449,6 +1451,7 @@ fn approval_identity_binds_resolved_target_and_connection_policy() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
 
@@ -1605,6 +1608,7 @@ async fn a_command_runs_through_a_bastion() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let wire = live_wire(&transport, &host)

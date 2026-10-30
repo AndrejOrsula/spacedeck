@@ -40,6 +40,7 @@ fn a_log_generation_change_restarts_rendering_at_zero() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let id = JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap();

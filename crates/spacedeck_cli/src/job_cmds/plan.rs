@@ -62,9 +62,9 @@ pub(super) async fn matrix_policy_plan(
     )
 }
 
-/// The hosts a weekday reservation keeps from every planned job at `now`,
-/// with the reason. A host reserved for only some jobs' expressions
-/// is named in those jobs' rankings instead.
+/// The hosts a window or a weekday reservation keeps from every planned job
+/// at `now`, with the reason. A host reserved for only some
+/// jobs' expressions is named in those jobs' rankings instead.
 fn reserved_for_all(
     hosts: &[Host],
     planned: &[spacedeck::PlannedJob],

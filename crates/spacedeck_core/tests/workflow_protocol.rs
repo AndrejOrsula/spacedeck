@@ -59,6 +59,7 @@ fn host() -> Host {
         state_root: Some("/tmp/workflow-protocol-state".into()),
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

@@ -38,7 +38,8 @@ pub struct ShellArgs {
 ///
 /// # Errors
 ///
-/// A host that is not in the inventory, or an `ssh` that could not be started.
+/// A host that is not in the inventory or is outside its host window, or an
+/// `ssh` that could not be started.
 pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitCode, CliError> {
     let host = hosts
         .iter()
@@ -50,6 +51,14 @@ pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitC
             host.name
         ))
         .with_code(spacedeck::contract::ErrorCode::InvalidArguments));
+    }
+    // A login is use of the host, printed or executed: neither is offered
+    // outside its window.
+    if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(host)) {
+        return Err(
+            CliError::classified(refusal, spacedeck::contract::ErrorCode::NoEligibleHost)
+                .with_host(host.name.clone()),
+        );
     }
     let transport = crate::transport_for(cli)?;
     let ssh = transport.ssh();

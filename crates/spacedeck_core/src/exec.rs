@@ -1431,6 +1431,7 @@ mod tests {
                 state_root: None,
                 mac: None,
                 reserve: None,
+                window: None,
                 identity: None,
             })
             .collect()

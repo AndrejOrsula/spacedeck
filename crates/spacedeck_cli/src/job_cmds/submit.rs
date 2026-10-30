@@ -271,7 +271,8 @@ async fn plan_submission(
                     eprintln!("excluded {host}: {error}");
                 }
             }
-            // The plan judges weekday reservations as admission does.
+            // The plan judges host windows and weekday reservations as
+            // admission does.
             let now = jiff::Timestamp::now();
             let constrained = |expression: &str, host: &Host| {
                 spacedeck::schedule::rank_may_use(&prepared.host_sets, expression, host, now)

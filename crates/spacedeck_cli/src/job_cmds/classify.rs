@@ -244,6 +244,10 @@ pub(super) fn classify_sync(error: &spacedeck::sync::SyncError) -> CliError {
         | E::LocalPathOverlap { .. }
         | E::LocalPathResolution { .. }
         | E::EmptyCommand { .. } => CliError::usage(message).with_code(ErrorCode::InvalidArguments),
+        // Refused before rsync starts, as `run` refuses the host.
+        E::HostWindowClosed { host, .. } => {
+            CliError::classified(message, ErrorCode::NoEligibleHost).with_host(host.clone())
+        }
         E::NotRunnable { .. }
         | E::DestinationCreate { .. }
         | E::Cancelled { .. }

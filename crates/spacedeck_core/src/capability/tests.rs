@@ -380,6 +380,7 @@ async fn the_probe_script_runs_and_answers_on_this_machine() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let caps = super::probe(&LocalTransport::new(), &host).await.unwrap();

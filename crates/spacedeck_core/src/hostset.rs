@@ -558,6 +558,7 @@ fn fabricated(name: &str) -> Result<Host, HostSetError> {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     })
 }

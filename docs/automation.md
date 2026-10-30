@@ -32,6 +32,14 @@ public plans. Do not put secrets in command arguments or script text.
 Host selectors: one alias, `queue[1-10]`, `@group`, `%tag`, comma union,
 `@group!host` exclusion. Inventory is the allowlist, for excluded names too;
 `@all` excludes `no-exec`.
+An inventory host `window` keeps spacedeck off that host outside its local
+hours, even when the host is named exactly: `run` sets it aside under
+`reserved`, placement waits, and a request left with nothing refuses with
+`no_eligible_host` and a reason beginning `host window closed`, which names
+the next opening. `copy`, push `sync` profiles, `wake`, `shell` and `attach`
+refuse the same way. Wait for it; work already running is unaffected and
+stays readable through status, jobs, logs, peek and `fetch`, and
+cancellable.
 Manifest `require` uses bare tags. MCP/HTTP offer no `--unsafe-any-host` override.
 Caps cannot be raised by a call. A missing prerequisite is a refusal, not a
 reason to bypass the safety rail.

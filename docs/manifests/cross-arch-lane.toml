@@ -2,9 +2,13 @@
 # spacedeck submit docs/manifests/cross-arch-lane.toml --plan
 [manifest]
 name = "cross-arch-lane"
-on = "@queues!queue2!queue5"
+on = "%queue!%ci"
 require = ["aarch64"]
 slots_per_job = 1
+
+min_disk_avail = "200G"
+unattended = { idle_hours = 0 }
+prefer = "most-disk"
 
 sync_before = ["push-code"]
 

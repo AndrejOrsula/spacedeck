@@ -56,8 +56,8 @@ fn private_cli_command(kind: &str) -> (PathBuf, Command) {
 
 /// A fleet with the three shapes the manifests ask for: a GPU workstation, ten
 /// aarch64 accelerators, and three archive machines with no GPU anywhere near
-/// them. Ten, because the Queue manifests subtract `queue2` and `queue5` by
-/// name, and a name the inventory does not define is an error.
+/// only `queue2`, the CI node, also `ci`, so the Queue manifests' `%queue!%ci`
+/// in that set; the recipes' disk floor, not a name, keeps it from a job.
 ///
 /// Addresses are `.example`, which is reserved and resolves nowhere, and are
 /// dotted so that `peer_address` accepts them — a bare `edge` is refused as a
@@ -75,9 +75,19 @@ addr = "edge.example"
 tags = ["gpu", "work"]
 gpus = 2
 
-[hosts."queue[1-10]"]
-addr = "queue[1-10].example"
-tags = ["gpu", "aarch64"]
+[hosts.queue1]
+addr = "queue1.example"
+tags = ["gpu", "aarch64", "queue"]
+gpus = 1
+
+[hosts.queue2]
+addr = "queue2.example"
+tags = ["gpu", "aarch64", "queue", "ci"]
+gpus = 1
+
+[hosts."queue[3-10]"]
+addr = "queue[3-10].example"
+tags = ["gpu", "aarch64", "queue"]
 gpus = 1
 
 [hosts."archive[1-3]"]
@@ -236,11 +246,15 @@ fn assert_queue_inference_recipe(
     admission: &spacedeck::gang::Admission,
 ) {
     assert_eq!(prepared.plan.workers, 2);
+    // The CI node is never a rank. A gang takes no disk floor, so the Queue
+    // short of disk stays a candidate; the recipe says to name ranks instead.
+    assert_eq!(prepared.manifest.manifest.on, "%queue!%ci");
     let hosts: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(
         hosts,
         [
-            "queue1", "queue3", "queue4", "queue6", "queue7", "queue8", "queue9", "queue10"
+            "queue1", "queue3", "queue4", "queue5", "queue6", "queue7", "queue8", "queue9",
+            "queue10"
         ]
     );
     assert!(prepared.plan.ranks.iter().all(|rank| rank.slots == 1));
@@ -889,34 +903,124 @@ fn copy_mkpath_and_named_profile_plans_expose_the_effective_boolean() {
     let _ = std::fs::remove_file(source);
 }
 
+/// Admission under a Queue recipe's own policy, against fixture telemetry for
+/// every prepared host: 2 TiB free and nobody else logged in, except `queue5`
+/// another account's session idle ten hours. Returns the admitted host names
+/// and each exclusion as `(host, reason)`.
+fn admitted_by_fixture_policy(
+    prepared: &spacedeck::schedule::Prepared,
+) -> (Vec<String>, Vec<(String, String)>) {
+    use spacedeck::telemetry::{DiskPathSample, HostSample, SessionIdle, SessionSample};
+    const GIB_IN_KIB: u64 = 1024 * 1024;
+    let paths = prepared.manifest.placement_disk_paths();
+    let candidates: Vec<_> = prepared
+        .hosts
+        .iter()
+        .map(|host| {
+            let available_kb = GIB_IN_KIB * if host.name == "queue5" { 171 } else { 2048 };
+            let sessions = if host.name == "queue8" {
+                vec![SessionSample {
+                    user: "another-user".to_owned(),
+                    line: "pts/0".to_owned(),
+                    idle: SessionIdle::Minutes(600),
+                }]
+            } else {
+                Vec::new()
+            };
+            spacedeck::schedule::Candidate {
+                host,
+                free: 1,
+                sample: Some(HostSample {
+                    host: host.name.clone(),
+                    reachable: true,
+                    disk_paths: paths
+                        .iter()
+                        .map(|path| DiskPathSample {
+                            path: path.clone(),
+                            total_kb: 3700 * GIB_IN_KIB,
+                            available_kb,
+                        })
+                        .collect(),
+                    probe_user: Some("fixture-user".to_owned()),
+                    sessions,
+                    ..HostSample::default()
+                }),
+            }
+        })
+        .collect();
+    let (admitted, excluded) =
+        spacedeck::schedule::admit(&candidates, &prepared.manifest.manifest.policy(), |_| None);
+    (
+        admitted.iter().map(|c| c.host.name.clone()).collect(),
+        excluded.into_iter().map(|e| (e.host, e.reason)).collect(),
+    )
+}
+
+/// The exclusions [`admitted_by_fixture_policy`] must report for a Queue recipe
+/// with a 200G floor and zero idle hours: the floor, not a name, keeps the
+/// full Queue out, and any other account's session keeps its host out.
+fn assert_full_and_occupied_queues_excluded(admitted: &[String], excluded: &[(String, String)]) {
+    assert_eq!(
+        admitted,
+        [
+            "queue1", "queue3", "queue4", "queue6", "queue7", "queue9", "queue10"
+        ]
+    );
+    let hosts: Vec<&str> = excluded.iter().map(|(host, _)| host.as_str()).collect();
+    assert_eq!(hosts, ["queue5", "queue8"]);
+    assert!(excluded[0].1.contains("below"), "{excluded:?}");
+    assert!(
+        excluded[1].1.starts_with("session another-user"),
+        "{excluded:?}"
+    );
+}
+
 #[test]
 fn the_cross_arch_lane_plans_one_job_per_repository_and_only_onto_arm64() {
-    let plan = plan("cross-arch-lane.toml", &[]);
-    let jobs = plan["jobs"].as_array().unwrap();
-    assert_eq!(jobs.len(), 5);
+    let text = std::fs::read_to_string(manifest("cross-arch-lane.toml")).unwrap();
+    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
+    let prepared = prepare_matrix(&text, None, &inventory, &config.limits).unwrap();
+    let meta = &prepared.manifest.manifest;
+    assert_eq!(prepared.planned.len(), 5);
     // Vector has its own lane (`locked-arch-lane.toml`); tui asked to join.
-    let mut repos: Vec<&str> = jobs
+    let mut repos: Vec<&str> = prepared
+        .planned
         .iter()
-        .map(|job| job["axes"]["repo"].as_str().unwrap())
+        .map(|job| job.axes["repo"].as_str())
         .collect();
     repos.sort_unstable();
     assert_eq!(repos, ["cockpit", "core", "server", "spacedeck", "tui"]);
     // The whole point of the lane: the x86_64 workstation is the emptiest host
     // on this fleet and is still not a candidate, because its answer would be a
-    // different architecture's answer. `queue2` (the CI node) and `queue5`
+    // different architecture's answer. Every Queue but the CI node is one,
+    // the Queue short of disk included.
+    assert_eq!(meta.on, "%queue!%ci");
+    let names: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(
-        candidates(&plan),
+        names,
         [
-            "queue1", "queue3", "queue4", "queue6", "queue7", "queue8", "queue9", "queue10"
+            "queue1", "queue3", "queue4", "queue5", "queue6", "queue7", "queue8", "queue9",
+            "queue10"
         ]
     );
     // Every job still requires the tag, so a `--on` that widens the set past
     // the Queues cannot place one on the workstation either.
     assert!(
-        jobs.iter()
-            .all(|job| job["require"] == serde_json::json!(["aarch64"]))
+        prepared
+            .planned
+            .iter()
+            .all(|job| job.require == ["aarch64"])
     );
-    assert_eq!(plan["sync_before"], serde_json::json!(["push-code"]));
+    assert_eq!(meta.sync_before, ["push-code"]);
+
+    // The compute policy's Queue gates are enabled; the night window is not,
+    // because interactive runs need none.
+    assert_eq!(meta.min_disk_avail.as_deref(), Some("200G"));
+    assert_eq!(meta.unattended.as_ref().map(|u| u.idle_hours), Some(0));
+    assert_eq!(meta.prefer, Some(spacedeck::manifest::Prefer::MostDisk));
+    assert!(meta.window.is_none());
+    let (admitted, excluded) = admitted_by_fixture_policy(&prepared);
+    assert_full_and_occupied_queues_excluded(&admitted, &excluded);
 }
 
 #[test]
@@ -1047,23 +1151,28 @@ fn the_vector_lane_runs_locked_workspace_tests_from_the_fleet_slot_under_the_nig
         ("Europe/Paris", "22:00", "06:00")
     );
     assert_eq!(meta.min_disk_avail.as_deref(), Some("200G"));
-    assert_eq!(meta.unattended.as_ref().map(|u| u.idle_hours), Some(8));
+    // Zero idle hours: any other account's session keeps a Queue out.
+    assert_eq!(meta.unattended.as_ref().map(|u| u.idle_hours), Some(0));
     assert_eq!(meta.prefer, Some(spacedeck::manifest::Prefer::MostDisk));
     assert!(meta.policy().is_active());
 
-    // queue2 (Vector's CI node) and queue5 (short of disk) are subtracted by
-    // name, and only aarch64 hosts remain.
+    // Every Queue but queue2 (Vector's CI node, tagged `ci`) is a candidate;
+    // queue5 (short of disk) too, until the floor judges it at placement.
+    assert_eq!(meta.on, "%queue!%ci");
     let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
     let prepared = prepare_matrix(&text, None, &inventory, &config.limits).unwrap();
     let names: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(
         names,
         [
-            "queue1", "queue3", "queue4", "queue6", "queue7", "queue8", "queue9", "queue10"
+            "queue1", "queue3", "queue4", "queue5", "queue6", "queue7", "queue8", "queue9",
+            "queue10"
         ]
     );
     assert_eq!(prepared.planned.len(), 1);
     assert_eq!(prepared.planned[0].slots, 1);
+    let (admitted, excluded) = admitted_by_fixture_policy(&prepared);
+    assert_full_and_occupied_queues_excluded(&admitted, &excluded);
 
     let rendered = prepared.planned[0]
         .render(&parsed, "sd-01TESTJOB", "queue7")
@@ -1073,12 +1182,12 @@ fn the_vector_lane_runs_locked_workspace_tests_from_the_fleet_slot_under_the_nig
     let spacedeck::manifest::RenderedCommand::Argv(argv) = &rendered.command else {
         panic!("the lane runs an argv command, not {:?}", rendered.command);
     };
+    // No `--wait`: Vector's rule 5 takes both locks with `flock -n`, so a busy
+    // lock ends the job at once (exit 75) with nothing run.
     assert_eq!(
         *argv,
         [
             "scripts/with_exclusive_locks.sh",
-            "--wait",
-            "1800",
             "--",
             "cargo",
             "test",

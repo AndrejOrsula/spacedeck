@@ -211,6 +211,7 @@ fn host(name: &str, gpus: u32, slots_explicit: bool) -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

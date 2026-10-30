@@ -1506,7 +1506,7 @@ fn prepare_sync(
         transfers.push(
             profile
                 .transfer_for_host(profile_name, host, false)
-                .map_err(|error| FaceError::refused(error.to_string()))?,
+                .map_err(|error| crate::state::transfer_error(&error))?,
         );
     }
     let paths: Vec<_> = profile

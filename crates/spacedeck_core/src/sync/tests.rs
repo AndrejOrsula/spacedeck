@@ -500,6 +500,53 @@ exclude = ["__pycache__/", ".git/"]
     .unwrap()
 }
 
+/// A push to a host outside its window, its plan included, is refused before
+/// rsync with the host and the next opening; a pull still reads results back,
+/// and an open host takes the push.
+#[cfg(feature = "system")]
+#[test]
+fn a_push_to_a_host_outside_its_window_is_refused_and_a_pull_is_not() {
+    let mut host = Host {
+        name: "closed".to_owned(),
+        addr: "closed.invalid".to_owned(),
+        local: false,
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus: 0,
+        slots: 1,
+        slots_explicit: false,
+        strict_gpu: false,
+        path: None,
+        state_root: None,
+        mac: None,
+        reserve: None,
+        window: Some(crate::manifest::Window::closed_now()),
+        identity: None,
+    };
+    let push = SyncProfile::copy("closed", vec!["/tmp/source".to_owned()], "/tmp/destination");
+    for (local, dry_run) in [(false, false), (false, true), (true, false)] {
+        host.local = local;
+        match push.transfer_for_host("copy", &host, dry_run) {
+            Err(SyncError::HostWindowClosed {
+                name,
+                host: closed,
+                reason,
+            }) => {
+                assert_eq!((name.as_str(), closed.as_str()), ("copy", "closed"));
+                assert!(reason.starts_with("host window closed — UTC "), "{reason}");
+            }
+            other => panic!("local={local}, dry_run={dry_run}: expected a refusal, got {other:?}"),
+        }
+    }
+    host.local = false;
+    let pull = SyncProfile::fetch("closed", "/tmp/source", "/tmp/destination/{host}/");
+    pull.transfer_for_host("fetch", &host, false)
+        .expect("a pull reads results back whatever the window");
+    host.window = None;
+    push.transfer_for_host("copy", &host, false)
+        .expect("an open host takes the push");
+}
+
 #[test]
 fn compression_defaults_follow_inventory_tags_and_explicit_profiles_win() {
     let mut host = Host {
@@ -516,6 +563,7 @@ fn compression_defaults_follow_inventory_tags_and_explicit_profiles_win() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     for local in [false, true] {

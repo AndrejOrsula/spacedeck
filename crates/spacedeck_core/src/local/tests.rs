@@ -19,6 +19,7 @@ fn host(path: Option<&str>) -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

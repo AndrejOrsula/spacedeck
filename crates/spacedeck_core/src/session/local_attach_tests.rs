@@ -19,6 +19,7 @@ fn host(local: bool) -> crate::Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }
@@ -157,7 +158,7 @@ async fn local_tmux_lookup_truncation_is_typed() {
 }
 
 #[tokio::test]
-async fn local_tmux_lookup_timeout_is_typed() {
+async fn local_tmux_lookup_timeout_is_a_retryable_read_deadline() {
     let transport = ReplyTransport::pending();
     let error = local_attach_argv_with_timeout(
         &transport,
@@ -168,13 +169,20 @@ async fn local_tmux_lookup_timeout_is_typed() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(
-        error,
-        SessionError::Transport {
-            source: TransportError::TimedOut { ref host, timeout_ms: 1 },
-            ..
-        } if host == "workstation"
-    ));
+    assert!(
+        matches!(
+            error,
+            SessionError::Transport {
+                source: TransportError::ReadTimedOut { ref host, timeout_ms: 1 },
+                ..
+            } if host == "workstation"
+        ),
+        "{error:?}"
+    );
+    // The lookup is a read-only `tmux list-sessions`, so the retry verdict a
+    // face receives must invite asking again.
+    let fleet = crate::ops::FleetError::from(error);
+    assert!(fleet.retryable, "{fleet:?}");
 }
 
 #[tokio::test]

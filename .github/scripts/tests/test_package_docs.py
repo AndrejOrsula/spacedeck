@@ -66,6 +66,28 @@ class PackageDocsTests(unittest.TestCase):
         )
         return temporary, source, destination
 
+    def assert_only_roadmap_links_render(self, *readmes: str) -> None:
+        """Package each README and require only ``](ROADMAP.md)`` to change.
+
+        Link-looking code text points at ``docs/guide.md`` (would be rewritten)
+        or ``docs/nope.md`` (would be refused); it must stay byte-for-byte.
+        """
+
+        rendered = f"]({REPOSITORY}/blob/{REVISION}/ROADMAP.md)"
+        for readme in readmes:
+            with self.subTest(readme=readme):
+                temporary, source, destination = self.fixture()
+                try:
+                    (source / "README.md").write_bytes(readme.encode("utf-8"))
+                    result = self.run_tool(source, destination)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        (destination / "README.md").read_bytes().decode("utf-8"),
+                        readme.replace("](ROADMAP.md)", rendered),
+                    )
+                finally:
+                    temporary.cleanup()
+
     def test_renders_only_packaged_copies_and_preserves_source(self) -> None:
         temporary, source, destination = self.fixture()
         try:
@@ -205,6 +227,10 @@ class PackageDocsTests(unittest.TestCase):
                 "![guide][docs]\n\n[docs]: docs/guide.md\n",
                 "![guide][docs]\n",
                 '[guide](docs/guide.md "Guide")\n',
+                "![guide](docs/guide.md)\n",
+                "See ![guide](docs/guide.md).\n",
+                # The second label crosses a line, so only the scan sees it.
+                "[guide][docs\nmore]\n",
             ):
                 (source / "README.md").write_text(content, encoding="utf-8")
                 result = self.run_tool(source, destination)
@@ -213,6 +239,66 @@ class PackageDocsTests(unittest.TestCase):
                 self.assertFalse((destination / "README.md").exists())
         finally:
             temporary.cleanup()
+
+    def test_inline_code_spans_are_copied_without_link_rendering(self) -> None:
+        self.assert_only_roadmap_links_render(
+            "Run `[guide](docs/guide.md)` before [roadmap](ROADMAP.md).\n",
+            "Run ``tick ` [guide](docs/guide.md)`` before [roadmap](ROADMAP.md).\n",
+            "Run `ticks `` [guide](docs/guide.md)` before [roadmap](ROADMAP.md).\n",
+            "Run `[gone](docs/nope.md)` before [roadmap](ROADMAP.md).\n",
+            "Run `![image](docs/guide.md)` before [roadmap](ROADMAP.md).\n",
+            "Run `[guide][docs]` before [roadmap](ROADMAP.md).\n",
+            "See [the `]` roadmap](ROADMAP.md).\n",
+            "An escaped \\` stays literal: [roadmap](ROADMAP.md) and `code`.\n",
+            # An unmatched backtick is literal and ends with its paragraph or
+            # list item; it must not swallow the next real link.
+            "A stray ` tick, [roadmap](ROADMAP.md).\n\n"
+            "- `[guide](docs/guide.md)`\n"
+            "- stray ` [roadmap](ROADMAP.md)\n"
+            "- `code`\n",
+        )
+
+    def test_prose_brackets_and_bangs_stay_literal(self) -> None:
+        self.assert_only_roadmap_links_render(
+            "## [Unreleased]\nSee [roadmap](ROADMAP.md).\n",
+            "See [roadmap](ROADMAP.md).\nAn open [label][with no closer\n",
+            "Wow![not an image] and [roadmap](ROADMAP.md).\n",
+            "[roadmap](ROADMAP.md) at the start, a bang at the end!",
+            "`[gone](docs/nope.md)` opens the document; [roadmap](ROADMAP.md).\n",
+        )
+
+    def test_destination_is_scanned_once(self) -> None:
+        # A fragment that looks like a link belongs to the destination it is
+        # in; scanning resumes after that destination's `)`.
+        temporary, source, destination = self.fixture()
+        try:
+            (source / "README.md").write_text(
+                "[roadmap](ROADMAP.md#[x](docs/nope.md)) end\n", encoding="utf-8"
+            )
+            result = self.run_tool(source, destination)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (destination / "README.md").read_text(encoding="utf-8"),
+                f"[roadmap]({REPOSITORY}/blob/{REVISION}/ROADMAP.md#[x](docs/nope.md)) end\n",
+            )
+        finally:
+            temporary.cleanup()
+
+    def test_fenced_code_blocks_are_copied_without_link_rendering(self) -> None:
+        self.assert_only_roadmap_links_render(
+            "```console\n[guide](docs/guide.md) [gone](docs/nope.md)\n~~~\n```\n"
+            "See [roadmap](ROADMAP.md).\n",
+            "~~~~ text\n~~~\n[guide](docs/guide.md)\n  ~~~~~~  \n"
+            "See [roadmap](ROADMAP.md).\n",
+            "   ```\n[docs]: docs/guide.md\n![image](docs/guide.md)\n   ```\n"
+            "[roadmap](ROADMAP.md)\n",
+            "```\r\n[guide](docs/guide.md)\r\n```\r\n[roadmap](ROADMAP.md)\r\n",
+            # A backtick fence's info string cannot contain a backtick.
+            "``` not ` a fence [roadmap](ROADMAP.md)\n",
+            "   ``` not ` a fence\n[roadmap](ROADMAP.md)\n",
+            # An unclosed fence runs to the end of the document.
+            "See [roadmap](ROADMAP.md).\n~~~\n[guide](docs/guide.md)\n[open](\n",
+        )
 
 
 if __name__ == "__main__":

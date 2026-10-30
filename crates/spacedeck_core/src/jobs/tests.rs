@@ -571,6 +571,7 @@ async fn a_second_client_over_a_shared_cache_probes_nothing() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
 
@@ -621,6 +622,7 @@ async fn a_host_with_no_machine_id_is_refused_rather_than_given_the_unknown_root
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let error = client
@@ -700,6 +702,7 @@ fn workflow_test_host() -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }
@@ -1406,6 +1409,7 @@ async fn concurrent_same_id_submits_claim_one_gpu_before_launch() {
         state_root: Some(base.to_string_lossy().into_owned()),
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
@@ -1475,6 +1479,7 @@ async fn memory_max_without_a_bound_is_a_typed_refusal_that_returns_its_lease() 
         state_root: Some(base.join("state").to_string_lossy().into_owned()),
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let request = SubmitRequest {
@@ -1593,6 +1598,7 @@ fn follow_host() -> Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

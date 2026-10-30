@@ -444,6 +444,79 @@ async fn an_unreachable_submit_keeps_its_host_and_retryability() {
     assert_eq!(data["retryable"], true, "{data}");
 }
 
+/// A stage is new work: outside the host's own window a submit neither
+/// plans nor runs and contacts nothing, while lease bookkeeping still
+/// answers.
+#[tokio::test]
+async fn a_submit_outside_the_host_window_is_refused_before_transport() {
+    // A UTC window opening two hours from now and closing an hour later.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs();
+    let edge = |hours: u64| {
+        let minute = ((now / 60) + hours * 60) % (24 * 60);
+        format!("{:02}:{:02}", minute / 60, minute % 60)
+    };
+    let (config, inventory) = Inventory::from_toml(&format!(
+        "[hosts.h1]\naddr = \"h1.example\"\nwindow = {{ tz = \"UTC\", open = {:?}, close = {:?} }}\n",
+        edge(2),
+        edge(3),
+    ))
+    .expect("windowed workflow fixture inventory");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = spacedeck_test_support::scratch_root().join(format!(
+        "spacedeck-workflow-window-{}-{}",
+        std::process::id(),
+        serial
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(RecordingTransport {
+            calls: Arc::clone(&calls),
+            output: String::new(),
+        }),
+        PlanStore::at(dir),
+        None,
+        None,
+        None,
+    );
+    for plan in [Some(true), None] {
+        let Err(error) = super::submit(
+            &deck,
+            SubmitArgs {
+                context: context("h1"),
+                stage: "bootstrap".to_owned(),
+                job_id: None,
+                argv: vec!["true".to_owned()],
+                external_work: false,
+                env: spacedeck::env::SecretEnvironment::default(),
+                plan,
+                plan_token: None,
+            },
+        )
+        .await
+        else {
+            panic!("a stage outside the host window was accepted ({plan:?})");
+        };
+        let data = error.data.expect("structured window refusal");
+        assert_eq!(data["code"], "no_eligible_host", "{data}");
+        assert!(
+            error.message.contains("h1: host window closed — UTC "),
+            "{}",
+            error.message
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let Json(answer) = control(&deck, control_args(acquire(), Some(true), None))
+        .await
+        .expect("lease bookkeeping ignores the window");
+    assert!(matches!(answer, answers::Gated::Plan(_)));
+}
+
 #[tokio::test]
 async fn invalid_context_is_refused_before_transport() {
     let (deck, calls) = deck("");

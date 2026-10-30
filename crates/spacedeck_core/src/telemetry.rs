@@ -1244,6 +1244,7 @@ mod tests {
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         }
     }
@@ -2180,6 +2181,7 @@ mod session_policy_tests {
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         };
         let sample = HostSample::parse(
@@ -2261,6 +2263,7 @@ EOF\n",
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         };
         let sample = HostSample::parse(&host, &stdout);

@@ -33,6 +33,13 @@ pub(super) async fn copy(cli: &crate::Cli, args: &WorkflowCopyArgs) -> Result<Ex
     let host = singleton_host(cli, &inventory, &args.on, true)?;
     let context: Context = read_context(&args.lease)?;
     ensure_context_host(&host, &context)?;
+    // The transfer itself refuses too; this keeps the refusal's code.
+    if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(&host)) {
+        return Err(CliError::classified(
+            refusal,
+            spacedeck::contract::ErrorCode::NoEligibleHost,
+        ));
+    }
     let transfer = prepare_workflow_copy(
         &host,
         &context,

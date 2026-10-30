@@ -516,6 +516,7 @@ into = "~/pulled/{{host}}/"
             state_root: Some(self.target_root.to_string_lossy().into_owned()),
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         };
         let transport =
@@ -2821,6 +2822,235 @@ fn local_cli_run_skips_reserved_hosts_and_refuses_an_impostor() {
     );
     assert_eq!(body["results"][0]["retryable"], false, "{body}");
     assert!(!marker.exists(), "the impostor ran the command");
+    fixture.assert_operator_untouched();
+}
+
+/// A UTC host window that opens two hours from now and closes an hour later,
+/// so it is closed for the whole of a test that starts now.
+fn closed_window_now() -> String {
+    let minute = |offset: i64| {
+        let at = jiff::Timestamp::now()
+            .checked_add(jiff::SignedDuration::from_hours(offset))
+            .expect("window edge")
+            .to_zoned(jiff::tz::TimeZone::UTC);
+        format!("{:02}:{:02}", at.hour(), at.minute())
+    };
+    format!(
+        "{{ tz = \"UTC\", open = {:?}, close = {:?} }}",
+        minute(2),
+        minute(3)
+    )
+}
+
+/// A broad set skips and names hosts outside their placement windows.
+/// Exact-host selection and plans cannot bypass a window; `config hosts`
+/// shows the configured window.
+#[test]
+fn local_cli_run_starts_nothing_on_a_host_outside_its_window() {
+    let fixture = Fixture::new();
+    let root = fixture.root.join("windowed-target-state");
+    std::fs::create_dir(&root).expect("create private target root");
+    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    write!(
+        config,
+        "\n[hosts.windowed]\nlocal = true\nslots = 1\npath = {}\nstate_root = {}\nwindow = {}\n",
+        toml_string("/usr/bin:/bin"),
+        toml_string(&root.display().to_string()),
+        closed_window_now(),
+    )
+    .expect("append windowed host");
+    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+
+    let broad = ["--json", "run", "--on", "@all", "--", "true"];
+    let output = fixture.run(&broad);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let body = one_json(&output, &broad);
+    let ran: Vec<&str> = body["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|row| row["host"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(ran, ["local"], "{body}");
+    assert_eq!(body["reserved"][0]["host"], "windowed", "{body}");
+    let reason = body["reserved"][0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.starts_with("host window closed — UTC "), "{reason}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("host window closed"), "{stderr}");
+
+    let marker = fixture.root.join("windowed-ran");
+    let touch = format!("touch {}", shell_quote(&marker));
+    for args in [
+        vec![
+            "--json", "run", "--on", "windowed", "--", "sh", "-c", &touch,
+        ],
+        vec![
+            "--json", "run", "--on", "windowed", "--plan", "--", "sh", "-c", &touch,
+        ],
+        vec![
+            "--json", "run", "--pick", "--on", "windowed", "--", "sh", "-c", &touch,
+        ],
+    ] {
+        let refused = fixture.run(&args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}: {refused:?}");
+        let refused = one_json(&refused, &args);
+        assert_eq!(refused["code"], "no_eligible_host", "{refused}");
+        assert_eq!(refused["excluded"][0]["host"], "windowed", "{refused}");
+        assert!(
+            refused["excluded"][0]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("host window closed"),
+            "{refused}"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "a host outside its window ran the command"
+    );
+
+    // A workflow stage is new work too, whatever lease it carries.
+    let lease = fixture.root.join("windowed-lease.json");
+    std::fs::write(
+        &lease,
+        serde_json::json!({
+            "host": "windowed",
+            "state_base": root.display().to_string(),
+            "machine_id": "machine",
+            "boot_id": "boot",
+            "lease_id": "lease",
+            "owner": "owner",
+            "operation_id": "operation",
+            "attempt_id": "attempt",
+            "source_digest": "a".repeat(64),
+            "parameters_digest": "b".repeat(64),
+            "generation": 1,
+        })
+        .to_string(),
+    )
+    .expect("write workflow lease");
+    let lease = lease.display().to_string();
+    for plan in [true, false] {
+        let mut args = vec![
+            "--json", "workflow", "submit", "--on", "windowed", "--lease", &lease, "--stage", "s1",
+        ];
+        if plan {
+            args.push("--plan");
+        }
+        args.extend(["--", "sh", "-c", &touch]);
+        let refused = fixture.run(&args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}: {refused:?}");
+        let refused = one_json(&refused, &args);
+        assert_eq!(refused["code"], "no_eligible_host", "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("windowed: host window closed"),
+            "{refused}"
+        );
+    }
+    assert!(!marker.exists(), "a workflow stage ran outside its window");
+
+    let hosts = fixture.json(&["--json", "config", "hosts"]);
+    let windowed = hosts["hosts"]
+        .as_array()
+        .expect("hosts")
+        .iter()
+        .find(|host| host["name"] == "windowed")
+        .expect("windowed host listed");
+    assert_eq!(windowed["window"]["tz"], "UTC", "{windowed}");
+    fixture.assert_operator_untouched();
+}
+
+/// Placement windows also apply to copy, wake, shell and attach. These
+/// operations refuse without writing; fetch can still read results and
+/// jobs can still observe the host.
+#[test]
+fn local_cli_pushes_wakes_and_logins_refuse_a_host_outside_its_window() {
+    let fixture = Fixture::new();
+    let root = fixture.root.join("windowed-reach-state");
+    std::fs::create_dir(&root).expect("create private target root");
+    let pushed = fixture.root.join("windowed-pushed");
+    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    write!(
+        config,
+        "\n[sync.push-windowed]\ndirection = \"push\"\nsources = [{source}]\nto = {to}\nmkpath = true\n\
+         \n[hosts.windowed]\nlocal = true\nslots = 1\npath = {path}\nstate_root = {root}\nwindow = {window}\n\
+         \n[hosts.remote-windowed]\naddr = \"remote-windowed.invalid\"\nwindow = {window}\n\
+         \n[hosts.sleeper]\naddr = \"sleeper.invalid\"\nmac = \"02:aa:bb:12:34:56\"\n",
+        source = toml_string(&fixture.source.display().to_string()),
+        to = toml_string(&format!("windowed:{}/", pushed.display())),
+        path = toml_string("/usr/bin:/bin"),
+        root = toml_string(&root.display().to_string()),
+        window = closed_window_now(),
+    )
+    .expect("append windowed hosts");
+    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+
+    let source_file = fixture.source.join("payload.txt").display().to_string();
+    let copy_to = format!("{}/", pushed.display());
+    for args in [
+        vec![
+            "--json",
+            "copy",
+            "--on",
+            "windowed",
+            "--mkpath",
+            &source_file,
+            &copy_to,
+        ],
+        vec![
+            "--json",
+            "copy",
+            "--on",
+            "windowed",
+            "--plan",
+            &source_file,
+            &copy_to,
+        ],
+        vec!["--json", "sync", "push-windowed"],
+        vec!["--json", "sync", "push-windowed", "--plan"],
+        vec!["--json", "wake", "windowed"],
+        vec!["--json", "wake", "sleeper", "--via", "windowed"],
+        vec!["--json", "shell", "remote-windowed"],
+        vec!["--json", "attach", "windowed/work"],
+    ] {
+        let output = fixture.run(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let lines = parse_json_lines(&output, &args);
+        let refusal = lines.last().expect("a refusal envelope");
+        assert_eq!(refusal["code"], "no_eligible_host", "{args:?}: {refusal}");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("host window closed — UTC "),
+            "{args:?}: {refusal}"
+        );
+    }
+    assert!(!pushed.exists(), "a push reached a host outside its window");
+
+    // Results still come back, and the host can still be observed.
+    let fetch_into = fixture
+        .home
+        .join("fetched-windowed/{host}/")
+        .display()
+        .to_string();
+    fixture.assert_success(&[
+        "--json",
+        "fetch",
+        "--on",
+        "windowed",
+        &source_file,
+        &fetch_into,
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(fixture.home.join("fetched-windowed/windowed/payload.txt"))
+            .expect("read fetched payload"),
+        "sync-payload\n"
+    );
+    fixture.assert_success(&["--json", "jobs", "--on", "windowed", "--all"]);
     fixture.assert_operator_untouched();
 }
 

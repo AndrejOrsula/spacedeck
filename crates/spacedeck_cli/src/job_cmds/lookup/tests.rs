@@ -83,6 +83,7 @@ async fn a_read_lookup_uses_the_configured_host_concurrency() {
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         })
         .collect();
@@ -154,6 +155,7 @@ fn an_incomplete_prefix_scan_cannot_authorize_a_cancel_from_one_visible_match() 
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         },
         spacedeck::Host {
@@ -170,6 +172,7 @@ fn an_incomplete_prefix_scan_cannot_authorize_a_cancel_from_one_visible_match() 
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         },
     ];
@@ -214,6 +217,7 @@ fn complete_prefix_scans_keep_unique_resolution_and_ambiguity_refusal() {
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         },
         spacedeck::Host {
@@ -230,6 +234,7 @@ fn complete_prefix_scans_keep_unique_resolution_and_ambiguity_refusal() {
             state_root: None,
             mac: None,
             reserve: None,
+            window: None,
             identity: None,
         },
     ];

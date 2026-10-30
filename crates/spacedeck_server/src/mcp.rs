@@ -415,7 +415,12 @@ impl Spacedeck {
             planned.push(
                 profile
                     .transfer_for_host(&args.profile, host, true)
-                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
+                    .map_err(|e| match e {
+                        spacedeck::sync::SyncError::HostWindowClosed { .. } => {
+                            crate::state::transfer_error(&e).into()
+                        }
+                        _ => ErrorData::invalid_params(e.to_string(), None),
+                    })?,
             );
         }
         // `execute_all` decides for itself whether these can overlap: a pull

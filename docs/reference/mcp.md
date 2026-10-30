@@ -63,7 +63,7 @@ job reaching a terminal state, a host changing reachability, a watched log
 growing — through `subscriptions/listen` under 2026-07-28 and
 `resources/subscribe` before it. Subscriptions belong to the connection and end
 when it closes; the bounded polling implementation and its current verification
-are recorded in the architecture and STATUS documents.
+are recorded in the architecture document and PLAN.
 
 `watch_start` attaches a bounded sync watch or gang supervisor. Keep its lease
 alive with `watch_heartbeat`, read progress with `watch_status`, and detach with

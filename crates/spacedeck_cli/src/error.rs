@@ -317,12 +317,16 @@ impl From<ExecError> for CliError {
 
 impl From<WakeError> for CliError {
     /// Local targets, missing or malformed `mac` values are refused before
-    /// any packet is sent (exit 2). Relay failures happen after contact and
-    /// name the relay when the core has one.
+    /// any packet is sent (exit 2), as is a target or relay outside its host
+    /// window. Relay failures happen after contact and name the relay
+    /// when the core has one.
     fn from(error: WakeError) -> Self {
         match error {
             WakeError::LocalTarget { .. } | WakeError::NoMac { .. } | WakeError::BadMac { .. } => {
                 Self::classified(error.to_string(), ErrorCode::InvalidArguments)
+            }
+            WakeError::WindowClosed(_) => {
+                Self::classified(error.to_string(), ErrorCode::NoEligibleHost)
             }
             WakeError::Unreachable { ref host, .. } | WakeError::NoSender { ref host } => {
                 let host = host.clone();

@@ -357,16 +357,33 @@ impl SyncProfile {
     /// host never uses its compatibility `addr` projection: both endpoint
     /// sides are passed as direct local filesystem paths to rsync.
     ///
+    /// A push to a host outside its inventory `window` is refused
+    /// here, the one place every face builds a transfer, so no `copy`, push
+    /// profile, `sync_before` or workflow copy, nor its plan, writes to it by
+    /// day. A pull only reads results back, as `logs` does, so a night job's
+    /// `sync_after` still collects them after the window closes.
+    ///
     /// # Errors
     ///
     /// Returns the profile validation, local path, overlap, or parent-wrapper
-    /// errors that apply to the selected backend.
+    /// errors that apply to the selected backend, and
+    /// [`SyncError::HostWindowClosed`].
     pub fn transfer_for_host(
         &self,
         name: &str,
         host: &Host,
         dry_run: bool,
     ) -> Result<Transfer, SyncError> {
+        #[cfg(feature = "system")]
+        if self.direction == Direction::Push
+            && let Some(reason) = crate::schedule::window_reason(host, jiff::Timestamp::now())
+        {
+            return Err(SyncError::HostWindowClosed {
+                name: name.to_owned(),
+                host: host.name.clone(),
+                reason,
+            });
+        }
         if host.local {
             let endpoint = self.checked_local_endpoint(name)?;
             self.local_transfer(name, host, &endpoint, dry_run)

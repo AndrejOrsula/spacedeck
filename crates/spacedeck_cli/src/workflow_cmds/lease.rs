@@ -202,6 +202,14 @@ pub(super) async fn submit(
     let host = singleton_host(cli, &inventory, &args.on, true)?;
     let context: Context = read_context(&args.lease)?;
     ensure_context_host(&host, &context)?;
+    // A stage is new work: outside the host's own window it neither runs nor
+    // plans, whatever lease it carries.
+    if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(&host)) {
+        return Err(CliError::classified(
+            refusal,
+            spacedeck::contract::ErrorCode::NoEligibleHost,
+        ));
+    }
     let job_id = args
         .job_id
         .as_deref()

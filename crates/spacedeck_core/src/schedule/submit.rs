@@ -674,8 +674,9 @@ where
                         .into_iter()
                         .map(|candidate| (candidate.host.clone(), candidate.free))
                         .collect();
-                    // A weekday reservation keeps a host from every rank
-                    // whose expression does not name it.
+                    // A host window keeps a host from every rank,
+                    // and a weekday reservation from every rank whose
+                    // expression does not name it.
                     let now = jiff::Timestamp::now();
                     let constrained = |expression: &str, host: &Host| {
                         super::placement::rank_may_use(&gang.host_sets, expression, host, now)

@@ -676,6 +676,63 @@ reserve = { tz = "UTC", days = ["saturday"] }
     assert!(Inventory::from_toml(misspelt).is_err());
 }
 
+#[test]
+fn a_host_window_parses_on_every_host_of_a_pattern_and_refuses_what_it_cannot_honour() {
+    let good = r#"
+[hosts."lab[03-04]"]
+addr = "lab[03-04]"
+window = { tz = "Europe/Paris", open = "22:00", close = "06:00" }
+
+[hosts.relay01]
+addr = "relay01"
+"#;
+    let (_, inventory) = Inventory::from_toml(good).unwrap();
+    for name in ["lab03", "lab04"] {
+        let window = inventory.get(name).unwrap().window.clone().unwrap();
+        assert_eq!(
+            (
+                window.tz.as_str(),
+                window.open.as_str(),
+                window.close.as_str()
+            ),
+            ("Europe/Paris", "22:00", "06:00"),
+            "{name}"
+        );
+    }
+    assert_eq!(inventory.get("relay01").unwrap().window, None);
+
+    for (tz, open, close, wanted) in [
+        ("", "22:00", "06:00", "needs a timezone"),
+        ("UTC", "22:00", "22:00", "distinct HH:MM"),
+        ("UTC", "10pm", "06:00", "distinct HH:MM"),
+        ("UTC", "22:00", "24:00", "distinct HH:MM"),
+        ("UTC", "2:00", "06:00", "distinct HH:MM"),
+        #[cfg(feature = "system")]
+        ("Mars/Olympus_Mons", "22:00", "06:00", "Mars/Olympus_Mons"),
+    ] {
+        let text = format!(
+            "[hosts.lab03]\naddr = \"lab03\"\n\
+             window = {{ tz = \"{tz}\", open = \"{open}\", close = \"{close}\" }}\n"
+        );
+        match Inventory::from_toml(&text) {
+            Err(error @ InventoryError::BadWindow { .. }) => {
+                let message = error.to_string();
+                assert!(message.starts_with("[hosts.\"lab03\"] window"), "{message}");
+                assert!(message.contains(wanted), "{message}");
+            }
+            other => panic!("{tz:?} {open} {close}: {other:?}"),
+        }
+    }
+    // A missing or misspelt key is the parser's refusal, not an open host.
+    for text in [
+        "[hosts.lab03]\naddr = \"lab03\"\nwindow = { tz = \"UTC\", open = \"22:00\" }\n",
+        "[hosts.lab03]\naddr = \"lab03\"\n\
+         window = { tz = \"UTC\", open = \"22:00\", close = \"06:00\", days = [\"sat\"] }\n",
+    ] {
+        assert!(Inventory::from_toml(text).is_err(), "{text}");
+    }
+}
+
 /// 2026-10-23 is a Friday; Paris is two hours ahead until the 25th,
 /// so 22:30 UTC is already Saturday there and 21:30 UTC is not.
 #[cfg(feature = "system")]

@@ -232,6 +232,18 @@ pub enum SyncError {
         /// The callback's typed error text.
         message: String,
     },
+    /// A push targets a host outside its inventory `window`, so
+    /// nothing is written to it now; refused before `rsync` starts, plans
+    /// included.
+    #[error("{name}: {host} is outside its host window, so nothing was pushed ({reason})")]
+    HostWindowClosed {
+        /// The profile, or the verb of a one-off transfer.
+        name: String,
+        /// The closed host.
+        host: String,
+        /// Why, with the next opening.
+        reason: String,
+    },
 }
 
 impl SyncError {

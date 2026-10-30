@@ -351,6 +351,15 @@ pub async fn submit(
     args: SubmitArgs,
 ) -> Result<Json<crate::answers::Gated<SubmitAnswer>>, ErrorData> {
     let host = deck.workflow_context_host(&args.context)?;
+    // A stage is new work: outside the host's own window it neither runs nor
+    // plans, whatever lease it carries.
+    if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(&host)) {
+        return Err(crate::state::FaceError::coded(
+            spacedeck::contract::ErrorCode::NoEligibleHost,
+            refusal,
+        )
+        .into());
+    }
     let guarded_argv = workflow::guarded_argv_with_external_work(
         &args.context,
         &args.stage,
@@ -670,7 +679,12 @@ fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, Error
     profile.sources = vec![args.source.clone()];
     let mut transfer = profile
         .transfer_for_host(&args.profile, &host, false)
-        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        .map_err(|error| match error {
+            spacedeck::sync::SyncError::HostWindowClosed { .. } => {
+                crate::state::transfer_error(&error).into()
+            }
+            _ => ErrorData::invalid_params(error.to_string(), None),
+        })?;
     if host.local {
         transfer.argv = workflow::guarded_argv_for_directory(
             &args.context,

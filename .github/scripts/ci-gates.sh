@@ -14,13 +14,28 @@ readonly ROOT
 readonly CARGO_DENY_VERSION="0.20.2"
 readonly CARGO_AUDIT_VERSION="0.22.2"
 readonly CARGO_MACHETE_VERSION="0.9.2"
-# Firefox archive hash from Mozilla's release SHA256SUMS for 155.0.1,
-# linux-x86_64/en-US; geckodriver hash from the official v0.37.1 GitHub
-# release asset digest.  Keep the URLs below paired with these values.
 readonly FIREFOX_VERSION="155.0.1"
-readonly FIREFOX_SHA256="642ab731354a5ca790b894d4556dfb5028c61d0c24eb10d10e10a111a69c89bf"
 readonly GECKODRIVER_VERSION="0.37.1"
-readonly GECKODRIVER_SHA256="e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e"
+case "$(uname -m)" in
+    x86_64)
+        readonly FIREFOX_PLATFORM="linux-x86_64"
+        readonly FIREFOX_SHA256="642ab731354a5ca790b894d4556dfb5028c61d0c24eb10d10e10a111a69c89bf"
+        readonly GECKODRIVER_PLATFORM="linux64"
+        readonly GECKODRIVER_SHA256="e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e"
+        ;;
+    aarch64)
+        readonly FIREFOX_PLATFORM="linux-aarch64"
+        readonly FIREFOX_SHA256="4130e5d8c015c043b3f5309cad9fb1b305f9a41949db04e7d12bf6961d464385"
+        readonly GECKODRIVER_PLATFORM="linux-aarch64"
+        readonly GECKODRIVER_SHA256="8fd90b951422fbad5b56539fb344dff66eb3f986d615d8d6fde9f1f62dad610c"
+        ;;
+    *)
+        readonly FIREFOX_PLATFORM=""
+        readonly FIREFOX_SHA256=""
+        readonly GECKODRIVER_PLATFORM=""
+        readonly GECKODRIVER_SHA256=""
+        ;;
+esac
 
 tool_root() {
     printf '%s\n' "${SPACEDECK_CI_TOOLS:-${RUNNER_TEMP:-$ROOT/target}/spacedeck-tools}"
@@ -341,16 +356,20 @@ download_verified() {
 
 prepare_browser() {
     local temp_root="${SPACEDECK_CI_ROOT:-${RUNNER_TEMP:-$ROOT/target}}"
-    local browser_root="$temp_root/browser/$FIREFOX_VERSION-$GECKODRIVER_VERSION"
+    local browser_root="$temp_root/browser/$FIREFOX_VERSION-$GECKODRIVER_VERSION-$FIREFOX_PLATFORM"
     local firefox_archive="$browser_root/firefox-$FIREFOX_VERSION.tar.xz"
     local geckodriver_archive="$browser_root/geckodriver-$GECKODRIVER_VERSION.tar.gz"
-    local firefox_url="https://ftp.mozilla.org/pub/firefox/releases/$FIREFOX_VERSION/linux-x86_64/en-US/firefox-$FIREFOX_VERSION.tar.xz"
-    local geckodriver_url="https://github.com/mozilla/geckodriver/releases/download/v$GECKODRIVER_VERSION/geckodriver-v$GECKODRIVER_VERSION-linux64.tar.gz"
+    local firefox_url="https://ftp.mozilla.org/pub/firefox/releases/$FIREFOX_VERSION/$FIREFOX_PLATFORM/en-US/firefox-$FIREFOX_VERSION.tar.xz"
+    local geckodriver_url="https://github.com/mozilla/geckodriver/releases/download/v$GECKODRIVER_VERSION/geckodriver-v$GECKODRIVER_VERSION-$GECKODRIVER_PLATFORM.tar.gz"
     local firefox_binary="$browser_root/firefox/firefox"
     local geckodriver_binary="$browser_root/geckodriver"
     local webdriver_json="$browser_root/webdriver.json"
     local firefox_report geckodriver_report
 
+    if [[ -z "$FIREFOX_PLATFORM" ]]; then
+        printf 'no pinned Firefox and geckodriver for host architecture %s\n' "$(uname -m)" >&2
+        return 1
+    fi
     mkdir -p "$browser_root"
     download_verified "$firefox_url" "$FIREFOX_SHA256" "$firefox_archive"
     download_verified "$geckodriver_url" "$GECKODRIVER_SHA256" "$geckodriver_archive"

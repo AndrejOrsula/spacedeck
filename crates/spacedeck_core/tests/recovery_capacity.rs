@@ -176,6 +176,7 @@ fn host(name: &str, root: &str, gpus: u32) -> Host {
         state_root: Some(root.to_owned()),
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

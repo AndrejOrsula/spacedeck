@@ -420,6 +420,7 @@ fn host(gpus: u32, slots: u32) -> spacedeck::Host {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     }
 }

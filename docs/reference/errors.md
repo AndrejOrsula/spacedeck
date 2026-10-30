@@ -246,6 +246,7 @@ Declared in `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs
 | `NotAnIpv6Literal { pattern, field, value }` | `[hosts.{pattern:?}] {field} {value:?} is bracketed but is not an IPv6 literal; brackets around an address are only for IPv6 literals such as "[2001:db8::1]" or "[fe80::1%eth0]", with no port, while a numeric rangeset is written inside a name such as "node[1-4]"` | An `addr` or `peer_addr` written in brackets that is not an IPv6 literal.<br><br>Brackets around an address mean exactly one thing: an IPv6 literal, optionally with a `%zone`, as in `[2001:db8::1]` or `[fe80::1%eth0]`. A value that is bracketed but does not parse as one is neither an address nor a rangeset, and guessing which was meant would be worse than saying what the brackets mean. |
 | `BadMac { pattern, reason }` | `[hosts.{pattern:?}] mac: {reason}` | A `mac` that is not a MAC address. |
 | `BadReserve { pattern, reason }` | `[hosts.{pattern:?}] reserve: {reason}` | A `reserve` with no day, a day named twice, or a timezone that is empty or unknown to this system. |
+| `BadWindow { pattern, reason }` | `[hosts.{pattern:?}] {reason}` | A `window` without a timezone, with a time that is not strictly HH:MM, with equal open and close times, or with a timezone unknown to this system. |
 | `IdentityOnPattern { pattern, field, count }` | `[hosts.{pattern:?}] names {count} hosts and one {field}; one machine has one identity, so give each host its own block` | A host pattern naming several hosts carries a `machine_id` or `hostname`, which belongs to one machine. |
 | `EmptyIdentity { pattern, field }` | `[hosts.{pattern:?}] {field} cannot be empty` | An empty `machine_id` or `hostname` expectation. |
 | `InvalidTokenAuthority { message }` | `invalid token authority: {message}` | The configured token authority is malformed, absent, or non-executable. |
@@ -366,6 +367,7 @@ Declared in `spacedeck_core::wake` (`crates/spacedeck_core/src/wake.rs`).
 | `Unreachable { host, detail }` | `{host}: {detail}` | A relay could not be reached to ask what it can run. |
 | `NoSender { host }` | `{host} has no python3, which is the sender a relay needs; wake through another peer or install it there` | A relay has no sender for the packet. |
 | `Relay(…)` | `{0}` | The relayed run itself failed. |
+| `WindowClosed(…)` | `{0}` | A target or relay is outside its inventory `window`; every such host is named, and nothing was sent. |
 
 ## `AdmissionFailure`
 
@@ -438,6 +440,7 @@ Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync/error.rs`).
 | `EmptyCommand { command }` | `could not run {command}: command argv is empty` | A process command was empty and therefore could not be started. |
 | `Cancelled { remote_state_unknown }` | `sync cancelled (remote state unknown: {remote_state_unknown})` | A running local process was cancelled and reaped.<br><br>The local `rsync` process is owned by this operation and is killed and waited for before this error is returned. A remote `ssh`/`rsync` descendant may nevertheless have outlived it, so that fact remains explicit rather than being inferred from the local wait. |
 | `CallbackFailed { message }` | `sync watch callback failed: {message}` | The watch callback failed.<br><br>A callback is part of the watch's operation, so swallowing its error and continuing to report a healthy watch would turn a failed transfer into a successful one. |
+| `HostWindowClosed { name, host, reason }` | `{name}: {host} is outside its host window, so nothing was pushed ({reason})` | A push targets a host outside its inventory `window`, so nothing is written to it now; refused before `rsync` starts, plans included. |
 
 ## `JobError`
 

@@ -47,6 +47,7 @@ fn the_output_allowance_counts_every_ordinary_section() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let context = HostContext {
@@ -105,6 +106,7 @@ fn a_script_carrying_the_whole_disk_budget_fits_the_wire() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     // A state root at PATH_MAX, the one path the manifest does not pay for.
@@ -248,6 +250,7 @@ fn the_composed_script_frames_real_shell_output() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let context = HostContext {
@@ -346,6 +349,7 @@ async fn the_sample_phase_uses_its_own_deadline_and_zero_remains_unbounded() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let result = tokio::time::timeout(
@@ -471,6 +475,7 @@ impl PlacementInvalidationFixture {
                 mac: None,
                 identity: None,
                 reserve: None,
+                window: None,
             },
             context: HostContext {
                 capabilities: crate::capability::Capabilities::default(),
@@ -604,6 +609,7 @@ async fn a_missing_recovery_completion_keeps_the_ten_second_client_bound() {
         state_root: None,
         mac: None,
         reserve: None,
+        window: None,
         identity: None,
     };
     let began = tokio::time::Instant::now();

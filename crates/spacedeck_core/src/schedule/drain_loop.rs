@@ -608,7 +608,7 @@ async fn place_round(
             observer.waiting(
                 job.index,
                 if eligible.is_empty() && !reserved_out.is_empty() {
-                    "every host in this job's own `on` set with a free slot is reserved now"
+                    "every host in this job's own `on` set with a free slot is closed or reserved now"
                 } else if eligible.is_empty() && !room.is_empty() {
                     "no host in this job's own `on` set is reachable"
                 } else {
@@ -671,6 +671,11 @@ async fn place_round(
             max_tenants: options.max_tenants,
             id: Some(id.clone()),
         };
+        // Judged before the admission, so a host already closed never pins
+        // the member, and again once an awaited admission returns.
+        if closed_at_launch(host, job, options, observer, &mut room) {
+            continue;
+        }
         if let Some(driver) = admission.as_deref_mut() {
             match driver.admit(&member_id, id.as_str(), &host_name).await {
                 Ok(true) => {}
@@ -679,6 +684,15 @@ async fn place_round(
                     break;
                 }
                 Err(error) => return (placed, seen, true, Some(error)),
+            }
+            // The reservation `admit` took stays: a run permit leaves
+            // `Reserved` only by a launch or by target-attributed quiescence
+            // (`RunRecord::release_member`), and a released one is a
+            // no-relaunch tombstone. It pins the queued member to this host,
+            // and the launch once the window reopens re-enters it under the
+            // same stable job ID.
+            if closed_at_launch(host, job, options, observer, &mut room) {
+                continue;
             }
         }
         match client.submit_with_origin(host, &request).await {
@@ -745,6 +759,40 @@ async fn place_round(
         }
     }
     (placed, seen, true, None)
+}
+
+/// Whether `host`'s window or weekday reservation keeps
+/// `job` from launching there now, judged on a fresh clock.
+///
+/// The round's clock was read before its capacity probe, and the launches
+/// ahead of this one, and this one's own coordinated admission, awaited
+/// target or authority work since. When the host has closed meanwhile, the
+/// job waits with the reason and stays queued, and the host counts as full
+/// for the rest of the round, so nothing launches there after the closing.
+fn closed_at_launch(
+    host: &Host,
+    job: &PlannedJob,
+    options: &DrainOptions,
+    observer: &dyn DrainObserver,
+    room: &mut [Candidate<'_>],
+) -> bool {
+    let now = options
+        .wall_clock
+        .map_or_else(jiff::Timestamp::now, |clock| clock());
+    let Some(reason) = placement::reservation_reason(host, &job.on, now) else {
+        return false;
+    };
+    observer.waiting(
+        job.index,
+        &format!(
+            "{}: {reason}; it closed after this round began, so nothing launched there",
+            host.name
+        ),
+    );
+    if let Some(slot) = room.iter_mut().find(|c| c.host.name == host.name) {
+        slot.free = 0;
+    }
+    true
 }
 
 /// Whether the next round should ask the fleet how much room it has.
