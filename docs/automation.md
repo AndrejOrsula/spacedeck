@@ -65,7 +65,12 @@ object, 3 total execution/query failure or unreachable fleet, and 4 client
 cancellation. Payload exit status remains data. `config check` and `doctor` use
 0/1/3 for clean/warn/fail. Inspect `ok`, per-host status/exit/error,
 `code`, `retryable` and incomplete/unreadable counts. Branch on codes, not prose.
-No host answering is `unreachable`; confirmed absence is `not_found`. A query
+No host answering is `unreachable`; confirmed absence is `not_found`.
+`spacedeck --json jobs` names each host it could not poll in an `unreachable`
+array of `host`, `error` and `retryable` rows, the shape `cancel --plan` uses;
+`summary.unreachable` is their count. `GET /api/v1/jobs` sends the same array,
+and the MCP `job_status` answers name the hosts in `unreachable_hosts` beside
+their `unreachable` count. A query
 can succeed while the job it describes failed. `run` folds equivalent outcomes;
 `--no-fold` exposes individual rows and `--diff` compares against the majority.
 For example, `run --diff @work -- cat /etc/os-release` compares fleet OS versions.

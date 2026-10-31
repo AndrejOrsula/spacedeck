@@ -144,6 +144,15 @@ pub(crate) struct GangLaunchRequest<'a> {
     pub(crate) created_at_ms: u64,
     pub(crate) options: &'a GangLaunchOptions,
     pub(crate) effective_environment: &'a crate::env::CapturedEnvironment,
+    /// The caller's last check before the first rank submits, run once every
+    /// awaited preparation and the hostfile publication have returned. A
+    /// refusal launches no rank in this invocation and is returned as is.
+    ///
+    /// The scheduler judges host windows here on a fresh clock; the
+    /// job engine stays free of placement policy, so the public launch
+    /// wrappers pass none.
+    pub(crate) before_first_submit:
+        Option<&'a (dyn Fn() -> Result<(), JobClientError> + Send + Sync)>,
 }
 
 /// Everything one `submit` needs to know about one job.

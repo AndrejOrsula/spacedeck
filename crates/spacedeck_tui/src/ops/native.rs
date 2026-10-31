@@ -720,6 +720,7 @@ impl NativeOps {
             max_tenants: Some(self.config.limits.max_tenants),
             sampler: Some(std::sync::Arc::clone(&self.sampler)),
             run_id: None,
+            wall_clock: None,
         }
     }
 
@@ -2817,7 +2818,9 @@ impl FleetOps for NativeOps {
                 self.config.defaults.telemetry_timeout,
             )
             .await;
-            if let Some(error) = unanswered_listing("jobs", self.hosts.len(), listing.unreachable) {
+            if let Some(error) =
+                unanswered_listing("jobs", self.hosts.len(), listing.unreachable.len())
+            {
                 return Err(error);
             }
             self.job_hosts
@@ -2846,7 +2849,7 @@ impl FleetOps for NativeOps {
             Ok(JobListing {
                 listing: Listing {
                     rows,
-                    unreachable: listing.unreachable,
+                    unreachable: listing.unreachable.len(),
                 },
                 retention_warnings: listing.prune_failed,
             })

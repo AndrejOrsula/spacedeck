@@ -1,6 +1,6 @@
 //! Fixtures shared by every spacedeck test suite.
 //!
-//! Three things the suites used to rebuild by hand, each slightly differently:
+//! Four things the suites used to rebuild by hand, each slightly differently:
 //!
 //! - [`scratch_root`] and [`scratch`]: where test scratch lives. The root is
 //!   the process's temporary directory, refused when it is relative or inside
@@ -11,7 +11,11 @@
 //!   XDG directory is a private mode-0700 directory, so a code path that
 //!   consults an inherited root cannot reach the operator's.
 //! - [`Sentinels`]: byte snapshots of the state files a refused or read-only
-//!   operation must leave alone.
+//!   operation must leave alone, and [`assert_audited`], the
+//!   proof that a redirected run wrote its state where it was sent.
+//! - [`process_gone`] and [`ProcStat`]: one reading of a `/proc` scan. Three
+//!   suites each parsed `stat` themselves, and each failed on a process
+//!   that went away or was being reaped mid-scan.
 //!
 //! Test code: a failure here is a broken fixture, and panicking with the
 //! reason is how a fixture reports it.
@@ -323,6 +327,92 @@ impl Sentinels {
     }
 }
 
+/// Asserts that spacedeck wrote at least one audit record under
+/// `state_home/spacedeck`.
+///
+/// The positive half of a redirection check: [`Sentinels`] watching
+/// the private `HOME`'s default state location proves nothing landed there,
+/// and a record here proves the binary resolved its state root from the
+/// private `XDG_STATE_HOME` rather than writing nowhere.
+///
+/// # Panics
+///
+/// Naming the path, when the audit log is absent, unreadable or holds no
+/// non-empty line.
+pub fn assert_audited(state_home: &Path) {
+    let path = state_home.join("spacedeck").join("audit.jsonl");
+    let Some(log) = read(&path) else {
+        panic!("no audit log at {}", path.display());
+    };
+    assert!(
+        log.split(|byte| *byte == b'\n')
+            .any(|line| !line.trim_ascii().is_empty()),
+        "audit log {} holds no record",
+        path.display()
+    );
+}
+
+/// Whether a `/proc/<pid>` read failed because the process went away. One
+/// that exits between the open and the read fails with `ESRCH`, which is not
+/// `NotFound`; a scan over every process on a busy machine meets that often
+/// enough to fail a quiescence check that has just passed.
+#[must_use]
+pub fn process_gone(error: &std::io::Error) -> bool {
+    const ESRCH: i32 = 3;
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+}
+
+/// A process's run state and process group, from its `/proc/<pid>/stat`
+/// line: the one parser every `/proc` scan in the suites shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcStat {
+    /// The one-letter run state: `R`, `S`, `Z` (zombie), `X` (dead) and so on.
+    pub state: u8,
+    /// The process group, or `None` once the process has none. The kernel's
+    /// field is a signed `pid_t`, and a process past its signal teardown
+    /// (state `X`, being reaped) reports -1: three scans that parsed a `u32`
+    /// took that line for a malformed one and failed when they met a process
+    /// at the moment it was reaped.
+    pub process_group: Option<u32>,
+}
+
+impl ProcStat {
+    /// Parses one `stat` line, or `None` when it is not one: the state, the
+    /// parent and the process group follow the command name.
+    #[must_use]
+    pub fn parse(stat: &[u8]) -> Option<Self> {
+        let mut fields = fields_after_command(stat)?;
+        let [state] = fields.next()? else {
+            return None;
+        };
+        let _parent = fields.next()?;
+        Some(Self {
+            state: *state,
+            process_group: u32::try_from(pid_field(fields.next()?)?).ok(),
+        })
+    }
+}
+
+/// The fields of a `stat` line after `comm`, which is parenthesized but may
+/// itself hold `)` or non-UTF-8 bytes, so the line splits at its last `)`.
+fn fields_after_command(stat: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+    let command_end = stat.iter().rposition(|byte| *byte == b')')?;
+    let fields = stat.get(command_end + 1..)?;
+    if fields.first() != Some(&b' ') {
+        return None;
+    }
+    Some(
+        fields
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty()),
+    )
+}
+
+/// A `stat` field that holds a `pid_t`, which is signed.
+fn pid_field(field: &[u8]) -> Option<i32> {
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
 fn read(path: &Path) -> Option<Vec<u8>> {
     match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
@@ -335,6 +425,74 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The race a `/proc` scan meets: the stat file opened while the process
+    /// lived, then read after it was reaped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stat_read_of_a_reaped_process_is_gone() {
+        use std::io::Read;
+
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut stat = std::fs::File::open(format!("/proc/{}/stat", child.id())).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let error = stat.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        assert!(process_gone(&error), "{error}");
+        assert!(process_gone(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!process_gone(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn a_stat_line_gives_its_state_and_process_group() {
+        let stat = b"41 (name ) with non-utf8 \xff ) S 17 41 17 0 0 0";
+        assert_eq!(
+            ProcStat::parse(stat),
+            Some(ProcStat {
+                state: b'S',
+                process_group: Some(41),
+            })
+        );
+        // Read from a runner container (queue7, 2026-10-31): a process being
+        // reaped reports parent 0 and process group -1.
+        let dead = b"12727 (zellij) X 0 -1 -1 0 -1 4227084 75 197 0 0 0 0 0 0 20 0 0 0 1024439382 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        assert_eq!(
+            ProcStat::parse(dead),
+            Some(ProcStat {
+                state: b'X',
+                process_group: None,
+            })
+        );
+        // A group outside the reader's PID namespace is 0, still a group.
+        assert_eq!(
+            ProcStat::parse(b"7 (sh) S 0 0 0").map(|stat| stat.process_group),
+            Some(Some(0))
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_stat_line_is_refused() {
+        for line in [
+            &b""[..],
+            b"41 (unfinished\xff)",
+            b"41 (sh)S 1 41",
+            b"41 (sh) SS 1 41",
+            b"41 (sh) S 1",
+            b"41 (sh) S 1 group",
+        ] {
+            assert_eq!(
+                ProcStat::parse(line),
+                None,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
 
     #[test]
     fn a_relative_or_in_tree_temporary_directory_is_refused() {
@@ -527,6 +685,51 @@ mod tests {
                 .any(|(key, value)| *key == "SPACEDECK_CONFIG" && value.is_none()),
             "SPACEDECK_CONFIG must be removed"
         );
+        let _ = std::fs::remove_dir_all(env.root());
+    }
+
+    fn panic_message(check: impl FnOnce() + std::panic::UnwindSafe) -> Option<String> {
+        let payload = std::panic::catch_unwind(check).err()?;
+        payload.downcast_ref::<String>().cloned().or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+    }
+
+    #[test]
+    fn an_absent_audit_log_is_not_evidence() {
+        let env = PrivateEnv::new("support-audited");
+        let state_home = env.state_home();
+        let message =
+            panic_message(|| assert_audited(&state_home)).expect("an absent audit log must panic");
+        let path = state_home.join("spacedeck/audit.jsonl");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let _ = std::fs::remove_dir_all(env.root());
+    }
+
+    #[test]
+    fn an_empty_audit_log_is_not_evidence() {
+        let env = PrivateEnv::new("support-audited");
+        let state_home = env.state_home();
+        let path = state_home.join("spacedeck/audit.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for contents in ["", "\n\n"] {
+            std::fs::write(&path, contents).unwrap();
+            let message = panic_message(|| assert_audited(&state_home))
+                .unwrap_or_else(|| panic!("audit log {contents:?} must panic"));
+            assert!(message.contains(&path.display().to_string()), "{message}");
+        }
+        let _ = std::fs::remove_dir_all(env.root());
+    }
+
+    #[test]
+    fn one_audit_record_is_evidence() {
+        let env = PrivateEnv::new("support-audited");
+        let state = env.state_home().join("spacedeck");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("audit.jsonl"), "{\"action\":\"run\"}\n").unwrap();
+        assert_audited(&env.state_home());
         let _ = std::fs::remove_dir_all(env.root());
     }
 

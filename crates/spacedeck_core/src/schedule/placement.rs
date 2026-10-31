@@ -200,6 +200,46 @@ pub fn rank_may_use(
         && reservation_reason(host, expression, now).is_none()
 }
 
+/// Whether an admitted gang may start at `now`: every rank's host must be
+/// inside its window and outside a weekday reservation, each
+/// rank judged against its own `on`, or the manifest's for a rank that sets
+/// none, as its admission was ([`rank_may_use`]).
+///
+/// A gang is all-or-nothing, so one closed rank refuses the whole gang
+/// rather than being skipped or placed elsewhere. A rank naming a host
+/// outside `hosts` is left to the launcher's validation, which refuses it
+/// before any rank starts.
+///
+/// # Errors
+///
+/// [`JobClientError::GangHostClosed`] for the first closed rank in admission
+/// order.
+pub(super) fn gang_may_start(
+    hosts: &[Host],
+    plan: &crate::gang::GangPlan,
+    admission: &crate::gang::Admission,
+    now: jiff::Timestamp,
+) -> Result<(), JobClientError> {
+    for assignment in &admission.assignments {
+        let Some(host) = hosts.iter().find(|host| host.name == assignment.host) else {
+            continue;
+        };
+        let expression = plan
+            .ranks
+            .get(usize::try_from(assignment.rank).unwrap_or(usize::MAX))
+            .and_then(|rank| rank.on.as_deref())
+            .unwrap_or(&plan.on);
+        if let Some(reason) = reservation_reason(host, expression, now) {
+            return Err(JobClientError::GangHostClosed {
+                rank: assignment.rank,
+                host: host.name.clone(),
+                reason,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Splits `hosts`, resolved from `expression`, into the hosts that may take
 /// work at `now` and an exclusion for each one its window or a
 /// weekday reservation keeps out, both in their original order.

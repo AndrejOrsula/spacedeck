@@ -540,7 +540,16 @@ impl Spacedeck {
                 liveness_error: row.liveness_error.clone(),
             })
             .collect();
-        let (ok, code, error) = listing_verdict("job", hosts.len(), listing.unreachable);
+        let (ok, code, error) = listing_verdict("job", hosts.len(), listing.unreachable.len());
+        // Named, as the gang and manifest answers name theirs: a count said
+        // that hosts were missing and not which. The core listing
+        // keeps the order it asked in, so the sort is this answer's.
+        let mut unreachable_hosts: Vec<String> = listing
+            .unreachable
+            .iter()
+            .map(|unreachable| unreachable.host.clone())
+            .collect();
+        unreachable_hosts.sort();
         Ok(answers::JobStatus::Active(answers::ActiveJobs {
             schema: answers::schema(),
             ok,
@@ -549,7 +558,8 @@ impl Spacedeck {
             active,
             // What `GET /api/v1/jobs` has always carried and this dropped, so
             // an agent saw an empty list that looked complete.
-            unreachable: listing.unreachable,
+            unreachable: listing.unreachable.len(),
+            unreachable_hosts,
             prune_failed: listing.prune_failed,
         }))
     }

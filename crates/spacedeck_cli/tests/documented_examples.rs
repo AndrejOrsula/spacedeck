@@ -274,12 +274,6 @@ mod runtime_examples {
     const CLEANUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
     const MAX_CHILD_OUTPUT: usize = 8 * 1024 * 1024;
 
-    struct Sentinel {
-        path: PathBuf,
-        present: bool,
-        bytes: Vec<u8>,
-    }
-
     struct Fixture {
         root: PathBuf,
         bin: PathBuf,
@@ -296,7 +290,7 @@ mod runtime_examples {
         init_ssh: PathBuf,
         workflow_request: PathBuf,
         workflow_lease: PathBuf,
-        operator_sentinels: Vec<Sentinel>,
+        state_sentinels: spacedeck_test_support::Sentinels,
     }
 
     struct Spawned {
@@ -406,6 +400,13 @@ mod runtime_examples {
                 "[manifest]\nname = \"runtime-cancel\"\non = \"target\"\n\n[job]\ncommand = [\"sleep\", \"5\"]\n",
             )
             .expect("cancel manifest");
+            // Every child runs with XDG_STATE_HOME set, so spacedeck's state must
+            // land there and never in HOME's default location. Watching that
+            // default proves the redirection without reading the account's real
+            // state, which other spacedeck users change; an audit record in
+            // the private state home shows the state did land there.
+            let state_sentinels =
+                spacedeck_test_support::Sentinels::capture(&home.join(".local/state"));
             Self {
                 root,
                 bin,
@@ -422,7 +423,7 @@ mod runtime_examples {
                 init_ssh,
                 workflow_request,
                 workflow_lease,
-                operator_sentinels: operator_sentinels(),
+                state_sentinels,
             }
         }
 
@@ -502,23 +503,9 @@ mod runtime_examples {
             path.display().to_string()
         }
 
-        fn assert_operator_untouched(&self) {
-            for sentinel in &self.operator_sentinels {
-                assert_eq!(
-                    sentinel.present,
-                    sentinel.path.exists(),
-                    "operator sentinel presence changed: {}",
-                    sentinel.path.display()
-                );
-                if sentinel.present {
-                    assert_eq!(
-                        sentinel.bytes,
-                        std::fs::read(&sentinel.path).expect("read operator sentinel"),
-                        "operator sentinel changed: {}",
-                        sentinel.path.display()
-                    );
-                }
-            }
+        fn assert_state_redirected(&self) {
+            self.state_sentinels.assert_unchanged();
+            spacedeck_test_support::assert_audited(&self.state);
         }
 
         fn active_jobs(&self) -> Vec<String> {
@@ -622,36 +609,6 @@ mod runtime_examples {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock before epoch")
             .as_nanos()
-    }
-
-    fn operator_sentinels() -> Vec<Sentinel> {
-        let mut bases = Vec::new();
-        if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-            bases.push(PathBuf::from(path));
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            bases.push(PathBuf::from(home).join(".local/state"));
-        }
-        bases.sort();
-        bases.dedup();
-        bases
-            .into_iter()
-            .flat_map(|base| {
-                [
-                    base.join("spacedeck/audit.jsonl"),
-                    base.join("spacedeck/usage.tsv"),
-                    base.join("spacedeck/ledger.jsonl"),
-                ]
-            })
-            .map(|path| {
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                Sentinel {
-                    present: path.is_file(),
-                    path,
-                    bytes,
-                }
-            })
-            .collect()
     }
 
     fn read_child_file(path: &Path) -> Vec<u8> {
@@ -1499,7 +1456,7 @@ mod runtime_examples {
         assert_eq!(tui_streams.stdout, HumanStreamRole::Terminal);
         assert_eq!(tui_streams.stderr, HumanStreamRole::Terminal);
         refusal(&fixture, &schema, "tui", arguments(&["tui"]));
-        fixture.assert_operator_untouched();
+        fixture.assert_state_redirected();
 
         let expected: BTreeSet<&str> = schema
             .leaves()

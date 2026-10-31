@@ -468,6 +468,7 @@ Answers one of these shapes:
 | `prune_failed` | `array of string` | Hosts whose retention sweep failed, as `GET /api/v1/jobs` names them. |
 | `schema` | `string` | The contract version. |
 | `unreachable` | `integer` | How many hosts could not be polled. The same count `GET /api/v1/jobs` carries in its summary: without it, a fleet with its only busy host down answered an empty list that looked complete. |
+| `unreachable_hosts` | `array of string` | The hosts behind `unreachable`, sorted by name. Absent when every host was polled. |
 
 ### `ledger`
 

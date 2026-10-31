@@ -50,6 +50,15 @@ fn python_available() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// The syscalls `std::fs::rename` can reach, as an strace injection set.
+///
+/// glibc's `rename()` issues `rename` on `x86_64` but `renameat` on aarch64,
+/// which has no `rename` syscall; strace accepts the name there and never
+/// matches it, so an injection on `rename` alone left the worker's rename
+/// unfaulted on aarch64. `renameat2` covers a libc that prefers it.
+#[cfg(target_os = "linux")]
+const RENAME_SYSCALLS: &str = "rename,renameat,renameat2";
+
 #[cfg(target_os = "linux")]
 fn run_fault_worker(path: &std::path::Path, injection: &str) -> std::process::Output {
     std::process::Command::new("strace")
@@ -656,7 +665,7 @@ fn injected_rename_crash_keeps_the_previous_value_and_complete_temporary() {
     let path = dir.join("state");
     replace_atomically(&path, b"old", None).unwrap();
 
-    let child = run_fault_worker(&path, "rename:signal=SIGKILL:when=1");
+    let child = run_fault_worker(&path, &format!("{RENAME_SYSCALLS}:signal=SIGKILL:when=1"));
     assert_eq!(
         child.status.signal(),
         Some(9),
@@ -712,7 +721,7 @@ fn injected_rename_failure_preserves_the_previous_atomic_value() {
     let path = dir.join("state");
     replace_atomically(&path, b"old", None).unwrap();
 
-    let child = run_fault_worker(&path, "rename:error=EXDEV:when=1");
+    let child = run_fault_worker(&path, &format!("{RENAME_SYSCALLS}:error=EXDEV:when=1"));
     assert!(child.status.success(), "fault worker failed: {child:?}");
     assert_fault_worker_marker(&child, "STATE_FAULT_WORKER_ASSERTIONS_PASSED");
     assert_eq!(std::fs::read(&path).unwrap(), b"old");

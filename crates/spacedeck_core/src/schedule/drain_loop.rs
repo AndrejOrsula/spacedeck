@@ -2,6 +2,7 @@
 //! recovery drain inherits.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use crate::inventory::Host;
 use crate::job::{JobId, JobStatus};
@@ -432,8 +433,6 @@ pub(super) async fn drain_with_clock_and_submission_id(
 /// was contacted at all — and whether a capacity snapshot was taken. That
 /// distinction is what lets the caller tell "the fleet is full" from "the
 /// fleet is gone" and maintain the external refresh deadline.
-// One line over the limit for the drain's one loop, which reads top to bottom.
-#[allow(clippy::too_many_lines)]
 #[allow(
     clippy::too_many_arguments,
     reason = "the round seam keeps injected clock, observer, and retry identity explicit"
@@ -471,51 +470,136 @@ async fn place_round(
         // never stops watching what it launched.
         return (0, None, false, None);
     }
-    let policy = manifest.manifest.policy();
-    let sampler = options
-        .sampler
-        .as_ref()
-        .filter(|_| manifest.manifest.prefer.is_some() || policy.is_active());
-    if let Some(sampler) = sampler {
-        sampler.invalidate();
-    }
-    // Boxed so the read's large future is not held inline in every drain's.
-    let (mut room, refused) = Box::pin(placement::read_placement_checked(
+    let context = RoundContext {
         client,
         hosts,
-        sampler.map(std::convert::AsRef::as_ref),
-        &manifest.placement_disk_paths(),
-    ))
-    .await;
-    let seen = Some(room.len());
-    let mut placed = 0usize;
-    // A host that is not the machine its entry pins is out whatever the
-    // policy says, and says why rather than reading as unreachable.
-    let mut exclusions: Vec<Exclusion> = refused
-        .iter()
-        .map(super::placement::IdentityRefusal::exclusion)
-        .collect();
-    // Weekday reservations are judged on this round's clock, for
-    // each job's own expression, whether or not a policy is set.
-    let now = options
-        .wall_clock
-        .map_or_else(jiff::Timestamp::now, |clock| clock());
-    if policy.is_active() {
+        manifest,
+        options,
+        observer,
+        submission_id,
+        created_at_ms,
+        effective_environment,
+    };
+    let mut round = RoundState::read(client, hosts, manifest, options).await;
+    let error = context
+        .place_queued(&mut round, state, admission)
+        .await
+        .err();
+    (round.placed, Some(round.answered), true, error)
+}
+
+/// What every launch in one placement round reads and none of them changes.
+struct RoundContext<'r, 'c> {
+    client: &'r JobClient<'c>,
+    hosts: &'r [Host],
+    manifest: &'r Manifest,
+    options: &'r DrainOptions,
+    observer: &'r dyn DrainObserver,
+    submission_id: Option<&'r str>,
+    created_at_ms: Option<u64>,
+    effective_environment: &'r crate::env::CapturedEnvironment,
+}
+
+/// One placement round's reading of the fleet, narrowed as the round's
+/// launches use the room it found.
+struct RoundState<'a> {
+    /// Hosts that answered with free slots and pass the policy, each less what
+    /// the round has since launched there or found closed or taken.
+    room: Vec<Candidate<'a>>,
+    /// Hosts that are not the machine their inventory entry pins.
+    refused: Vec<placement::IdentityRefusal>,
+    /// Hosts out for the whole round, each with its reason.
+    exclusions: Vec<Exclusion>,
+    /// The clock the round judges weekday reservations on.
+    now: jiff::Timestamp,
+    /// How many hosts answered the capacity read.
+    answered: usize,
+    /// How many jobs this round launched.
+    placed: usize,
+}
+
+/// The queue's head and the host the round chose for it.
+struct Chosen<'a> {
+    job: &'a PlannedJob,
+    host: &'a Host,
+    /// The job's member identity in a coordinated run.
+    member_id: String,
+}
+
+impl<'a> RoundState<'a> {
+    /// Reads how much room every host has, and narrows it by the manifest's
+    /// placement policy when one is active.
+    async fn read(
+        client: &JobClient<'_>,
+        hosts: &'a [Host],
+        manifest: &Manifest,
+        options: &DrainOptions,
+    ) -> Self {
+        let policy = manifest.manifest.policy();
+        let sampler = options
+            .sampler
+            .as_ref()
+            .filter(|_| manifest.manifest.prefer.is_some() || policy.is_active());
+        if let Some(sampler) = sampler {
+            sampler.invalidate();
+        }
+        // Boxed so the read's large future is not held inline in every drain's.
+        let (room, refused) = Box::pin(placement::read_placement_checked(
+            client,
+            hosts,
+            sampler.map(std::convert::AsRef::as_ref),
+            &manifest.placement_disk_paths(),
+        ))
+        .await;
+        // A host that is not the machine its entry pins is out whatever the
+        // policy says, and says why rather than reading as unreachable.
+        let exclusions = refused
+            .iter()
+            .map(super::placement::IdentityRefusal::exclusion)
+            .collect();
+        // Weekday reservations are judged on this round's clock, for
+        // each job's own expression, whether or not a policy is set.
+        let now = options
+            .wall_clock
+            .map_or_else(jiff::Timestamp::now, |clock| clock());
+        let mut round = Self {
+            answered: room.len(),
+            room,
+            refused,
+            exclusions,
+            now,
+            placed: 0,
+        };
+        if policy.is_active() {
+            round.apply_policy(hosts, &policy, options);
+        }
+        round
+    }
+
+    /// Narrows the round by an active placement policy: without a sampler
+    /// every host is out, and otherwise a host without a telemetry sample or
+    /// whose sample the policy refuses.
+    fn apply_policy(
+        &mut self,
+        hosts: &[Host],
+        policy: &crate::manifest::PlacementPolicy,
+        options: &DrainOptions,
+    ) {
         if options.sampler.is_none() {
-            exclusions = hosts
+            self.exclusions = hosts
                 .iter()
                 .map(|host| Exclusion {
                     host: host.name.clone(),
                     reason: "no sampler attached".to_owned(),
                 })
                 .collect();
-            room.clear();
+            self.room.clear();
         } else {
             for host in hosts {
-                if !room.iter().any(|c| c.host.name == host.name)
-                    && !refused.iter().any(|r| r.host == host.name)
+                if !self.room.iter().any(|c| c.host.name == host.name)
+                    && !self.refused.iter().any(|r| r.host == host.name)
                 {
-                    exclusions.push(Exclusion {
+                    self.exclusions.push(Exclusion {
                         host: host.name.clone(),
                         reason: "no telemetry sample".to_owned(),
                     });
@@ -523,123 +607,197 @@ async fn place_round(
             }
             // Host carries no separate user; probe_user is the resolved login
             // account, including SSH configuration and deployment defaults.
-            let (admitted, rejected) = placement::admit(&room, &policy, |_| None);
-            room = admitted;
-            exclusions.extend(rejected);
+            let (admitted, rejected) = placement::admit(&self.room, policy, |_| None);
+            self.room = admitted;
+            self.exclusions.extend(rejected);
         }
     }
 
-    // `in_flight` already grows on each placement, so adding `placed` counts
-    // every new job twice and halves the effective cap: `max_parallel = 8`
-    // placed four. Found by a five-job manifest on a two-slot host placing one.
-    while !state.queue.is_empty() && state.capacity_used() < options.max_parallel {
-        if options
-            .max_placements
-            .is_some_and(|cap| state.placements >= cap)
-        {
-            break;
-        }
-        let job = state.queue[0];
-        // A job's own `on` narrows the candidates before anything else looks at
-        // them. Absent an entry the job may go anywhere the manifest's set
-        // reaches, which is what every job without an override wants.
-        let member_id = format!("matrix:{}", job.index);
-        let pinned_host = admission
-            .as_ref()
-            .and_then(|driver| driver.pinned_host(&member_id));
-        // A job that can only ever land on one host, and that host is not the
-        // machine its entry pins, would wait forever: refuse it.
-        let only = pinned_host
-            .clone()
-            .or_else(|| match options.host_sets.get(&job.on) {
-                Some(names) if names.len() == 1 => names.iter().next().cloned(),
-                Some(_) => None,
-                None => (hosts.len() == 1).then(|| hosts[0].name.clone()),
-            });
-        if let Some(refusal) = only
-            .as_deref()
-            .and_then(|only| refused.iter().find(|r| r.host == only))
-        {
-            return (placed, seen, true, Some(refusal.error()));
-        }
-        let in_set: Vec<Candidate<'_>> = match options.host_sets.get(&job.on) {
-            Some(names) => room
+    /// The round's candidates in `job`'s own `on` set, narrowed to the host a
+    /// coordinated run pinned its member to.
+    fn in_set(
+        &self,
+        job: &PlannedJob,
+        pinned_host: Option<&str>,
+        options: &DrainOptions,
+    ) -> Vec<Candidate<'a>> {
+        match options.host_sets.get(&job.on) {
+            Some(names) => self
+                .room
                 .iter()
                 .filter(|candidate| {
                     names.contains(&candidate.host.name)
-                        && pinned_host
-                            .as_deref()
-                            .is_none_or(|pinned| pinned == candidate.host.name)
+                        && pinned_host.is_none_or(|pinned| pinned == candidate.host.name)
                 })
                 .cloned()
                 .collect(),
-            None => room
+            None => self
+                .room
                 .iter()
-                .filter(|candidate| {
-                    pinned_host
-                        .as_deref()
-                        .is_none_or(|pinned| pinned == candidate.host.name)
-                })
+                .filter(|candidate| pinned_host.is_none_or(|pinned| pinned == candidate.host.name))
                 .cloned()
                 .collect(),
-        };
-        let mut reserved_out = Vec::new();
-        let mut eligible = Vec::with_capacity(in_set.len());
-        for candidate in in_set {
-            match placement::reservation_reason(candidate.host, &job.on, now) {
-                Some(reason) => reserved_out.push(Exclusion {
-                    host: candidate.host.name.clone(),
-                    reason,
-                }),
-                None => eligible.push(candidate),
+        }
+    }
+
+    /// Records a launch the target accepted: the job leaves the queue, its
+    /// host has that much less room for the rest of the round, and the drain
+    /// watches it as its own, or as an earlier job when the target already
+    /// had it.
+    fn launched(
+        &mut self,
+        state: &mut DrainState<'_>,
+        observer: &dyn DrainObserver,
+        outcome: JobOutcome,
+        origin: crate::jobs::SubmitOrigin,
+    ) {
+        state.queue.pop_front();
+        state.placements += 1;
+        self.placed += 1;
+        if let Some(slot) = self.room.iter_mut().find(|c| c.host.name == outcome.host) {
+            slot.free = slot.free.saturating_sub(outcome.slots);
+        }
+        if origin == crate::jobs::SubmitOrigin::Created {
+            observer.placed(&outcome);
+            state.in_flight.insert(outcome.id.clone(), outcome);
+        } else {
+            state.earlier.insert(
+                (outcome.host.clone(), outcome.id.clone()),
+                EarlierJob {
+                    outcome,
+                    liveness_uncertain: false,
+                    release: Release::Done,
+                },
+            );
+        }
+    }
+}
+
+impl<'r> RoundContext<'r, '_> {
+    /// Launches queued jobs until the queue, the parallelism cap or the
+    /// placement cap runs out, or the queue's head can go nowhere this round.
+    ///
+    /// Fails, ending the round, when the only host a job could ever use is not
+    /// the machine its entry pins, or when the coordinated run fails to admit a
+    /// member or to record its acknowledged launch.
+    async fn place_queued(
+        &self,
+        round: &mut RoundState<'r>,
+        state: &mut DrainState<'_>,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+    ) -> Result<(), JobClientError> {
+        // `in_flight` already grows on each placement, so adding `placed` counts
+        // every new job twice and halves the effective cap: `max_parallel = 8`
+        // placed four. Found by a five-job manifest on a two-slot host placing one.
+        while !state.queue.is_empty() && state.capacity_used() < self.options.max_parallel {
+            if self
+                .options
+                .max_placements
+                .is_some_and(|cap| state.placements >= cap)
+            {
+                break;
+            }
+            let job = state.queue[0];
+            let member_id = format!("matrix:{}", job.index);
+            let pinned_host = admission
+                .as_ref()
+                .and_then(|driver| driver.pinned_host(&member_id));
+            let (eligible, reserved_out) = self.candidates(round, job, pinned_host.as_deref())?;
+            let Some(host) = super::choose(
+                job,
+                &eligible,
+                &mut state.cursor,
+                self.manifest.manifest.prefer,
+            ) else {
+                self.observer.waiting(
+                    job.index,
+                    no_host_reason(&eligible, &reserved_out, &round.room),
+                );
+                break;
+            };
+            let chosen = Chosen {
+                job,
+                host,
+                member_id,
+            };
+            if self
+                .launch(round, state, admission, &chosen)
+                .await?
+                .is_break()
+            {
+                break;
             }
         }
-        if !exclusions.is_empty() || !reserved_out.is_empty() {
-            let reasons = exclusions
+        Ok(())
+    }
+
+    /// The hosts `job` may launch on this round, and those a weekday
+    /// reservation keeps it off now; the observer hears why any host sits out.
+    ///
+    /// Fails when the only host `job` could ever land on is not the machine its
+    /// entry pins.
+    fn candidates(
+        &self,
+        round: &RoundState<'r>,
+        job: &PlannedJob,
+        pinned_host: Option<&str>,
+    ) -> Result<(Vec<Candidate<'r>>, Vec<Exclusion>), JobClientError> {
+        // A job that can only ever land on one host, and that host is not the
+        // machine its entry pins, would wait forever: refuse it.
+        let only = pinned_host
+            .map(str::to_owned)
+            .or_else(|| sole_host(job, self.options, self.hosts));
+        if let Some(refusal) = only
+            .as_deref()
+            .and_then(|only| round.refused.iter().find(|r| r.host == only))
+        {
+            return Err(refusal.error());
+        }
+        // A job's own `on` narrows the candidates before anything else looks at
+        // them. Absent an entry the job may go anywhere the manifest's set
+        // reaches, which is what every job without an override wants.
+        let in_set = round.in_set(job, pinned_host, self.options);
+        let (eligible, reserved_out) = split_reserved(in_set, job, round.now);
+        if !round.exclusions.is_empty() || !reserved_out.is_empty() {
+            let reasons = round
+                .exclusions
                 .iter()
                 .chain(&reserved_out)
                 .map(|e| format!("{}: {}", e.host, e.reason))
                 .collect::<Vec<_>>()
                 .join("\n");
-            observer.waiting(job.index, &reasons);
+            self.observer.waiting(job.index, &reasons);
         }
-        let Some(host) = super::choose(job, &eligible, &mut state.cursor, manifest.manifest.prefer)
-        else {
-            observer.waiting(
-                job.index,
-                if eligible.is_empty() && !reserved_out.is_empty() {
-                    "every host in this job's own `on` set with a free slot is closed or reserved now"
-                } else if eligible.is_empty() && !room.is_empty() {
-                    "no host in this job's own `on` set is reachable"
-                } else {
-                    "no host with a free slot and the required tags"
-                },
-            );
-            break;
-        };
-        let host_name = host.name.clone();
+        Ok((eligible, reserved_out))
+    }
+
+    /// Renders the chosen job for its host and launches it there unless the
+    /// host closed or the coordinated run is full; says whether the round goes
+    /// on placing.
+    async fn launch(
+        &self,
+        round: &mut RoundState<'r>,
+        state: &mut DrainState<'_>,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+        chosen: &Chosen<'_>,
+    ) -> Result<ControlFlow<()>, JobClientError> {
+        let job = chosen.job;
+        let host_name = chosen.host.name.clone();
 
         // Minted here rather than inside `submit`, because `{job_id}` and the
         // `{tag}` that falls back to it are resolved *now*. Rendering against a
         // placeholder gave every job in a sweep the same string, so a manifest
         // using the documented idiom for collision-free artifact paths had all
         // of its jobs write to one path and overwrite each other.
-        let id = match (submission_id, created_at_ms) {
-            (Some(submission_id), Some(created_at_ms)) => crate::token::stable_job_id(
-                submission_id,
-                &format!("matrix:{}", job.index),
-                created_at_ms,
-            ),
-            _ => crate::job::JobId::mint(),
-        };
-        let rendered = match job.render(manifest, id.as_str(), &host_name) {
+        let id = self.job_id(job);
+        let rendered = match job.render(self.manifest, id.as_str(), &host_name) {
             Ok(rendered) => rendered,
             Err(error) => {
                 // A template failure is permanent for this job, so it leaves
                 // the queue instead of being retried every round.
                 state.queue.pop_front();
                 state.report.unplaced.push((job.index, error.to_string()));
-                continue;
+                return Ok(ControlFlow::Continue(()));
             }
         };
 
@@ -647,13 +805,13 @@ async fn place_round(
         // The manifest's own values win: a job that sets a variable explicitly
         // meant that value, and a passthrough silently overriding it would be
         // the configuration reaching past the thing it is configuring.
-        effective_environment.apply_to(&mut env);
+        self.effective_environment.apply_to(&mut env);
         let request = SubmitRequest {
             command: rendered.command,
             cwd: rendered.cwd,
             env,
-            tag: rendered.tag.clone(),
-            manifest_id: Some(manifest.manifest.name.clone()),
+            tag: rendered.tag,
+            manifest_id: Some(self.manifest.manifest.name.clone()),
             // A matrix point is not a gang rank. The drain loop places the
             // cartesian expansion of a manifest; `launch_gang` is what sets
             // these.
@@ -663,27 +821,65 @@ async fn place_round(
             workflow: None,
             workflow_stage: None,
             workflow_external_work: false,
-            run_id: options.run_id.clone(),
+            run_id: self.options.run_id.clone(),
             slots: job.slots,
-            log_cap_bytes: options.log_cap_bytes,
-            memory_max_bytes: options.memory_max_bytes,
-            allow_degraded: options.allow_degraded,
-            max_tenants: options.max_tenants,
+            log_cap_bytes: self.options.log_cap_bytes,
+            memory_max_bytes: self.options.memory_max_bytes,
+            allow_degraded: self.options.allow_degraded,
+            max_tenants: self.options.max_tenants,
             id: Some(id.clone()),
         };
+        if let Some(next) = self
+            .launch_hold(round, admission, chosen, id.as_str())
+            .await?
+        {
+            return Ok(next);
+        }
+        self.submit(round, state, admission, chosen, request)
+            .await?;
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// The ID `job` launches under: stable across a coordinated retry of the
+    /// same submission, and freshly minted otherwise.
+    fn job_id(&self, job: &PlannedJob) -> JobId {
+        match (self.submission_id, self.created_at_ms) {
+            (Some(submission_id), Some(created_at_ms)) => crate::token::stable_job_id(
+                submission_id,
+                &format!("matrix:{}", job.index),
+                created_at_ms,
+            ),
+            _ => crate::job::JobId::mint(),
+        }
+    }
+
+    /// What keeps the chosen job off its host right now: the host closed since
+    /// the round began, or the coordinated run's concurrency cap is full.
+    ///
+    /// `None` lets the launch go ahead; otherwise it is what the round does
+    /// instead. Fails when the coordinated admission does.
+    async fn launch_hold(
+        &self,
+        round: &mut RoundState<'r>,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+        chosen: &Chosen<'_>,
+        job_id: &str,
+    ) -> Result<Option<ControlFlow<()>>, JobClientError> {
+        let (job, host) = (chosen.job, chosen.host);
         // Judged before the admission, so a host already closed never pins
         // the member, and again once an awaited admission returns.
-        if closed_at_launch(host, job, options, observer, &mut room) {
-            continue;
+        if closed_at_launch(host, job, self.options, self.observer, &mut round.room) {
+            return Ok(Some(ControlFlow::Continue(())));
         }
         if let Some(driver) = admission.as_deref_mut() {
-            match driver.admit(&member_id, id.as_str(), &host_name).await {
+            match driver.admit(&chosen.member_id, job_id, &host.name).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    observer.waiting(job.index, "the coordinated run concurrency cap is full");
-                    break;
+                    self.observer
+                        .waiting(job.index, "the coordinated run concurrency cap is full");
+                    return Ok(Some(ControlFlow::Break(())));
                 }
-                Err(error) => return (placed, seen, true, Some(error)),
+                Err(error) => return Err(error),
             }
             // The reservation `admit` took stays: a run permit leaves
             // `Reserved` only by a launch or by target-attributed quiescence
@@ -691,64 +887,46 @@ async fn place_round(
             // no-relaunch tombstone. It pins the queued member to this host,
             // and the launch once the window reopens re-enters it under the
             // same stable job ID.
-            if closed_at_launch(host, job, options, observer, &mut room) {
-                continue;
+            if closed_at_launch(host, job, self.options, self.observer, &mut round.room) {
+                return Ok(Some(ControlFlow::Continue(())));
             }
         }
-        match client.submit_with_origin(host, &request).await {
+        Ok(None)
+    }
+
+    /// Submits the chosen job and records what came of it: a launch, a slot
+    /// another client won first, or a failure that unplaces the job.
+    ///
+    /// Fails when the coordinated run cannot record a launch the target
+    /// already acknowledged.
+    async fn submit(
+        &self,
+        round: &mut RoundState<'r>,
+        state: &mut DrainState<'_>,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+        chosen: &Chosen<'_>,
+        request: SubmitRequest,
+    ) -> Result<(), JobClientError> {
+        let (job, host) = (chosen.job, chosen.host);
+        match self.client.submit_with_origin(host, &request).await {
             Ok((id, origin)) => {
-                if let Some(driver) = admission.as_deref_mut()
-                    && let Err(error) = driver.submitted(&member_id, id.as_str(), &host_name).await
-                {
-                    // A target acknowledgement already exists. Keep its
-                    // reservation held and stop; the next coordinated retry
-                    // will reconcile the stable target identity.
-                    let error = match options.run_id.as_ref() {
-                        Some(run_id) => JobClientError::AcknowledgedRunProgress {
-                            run_id: run_id.clone(),
-                            member_id: member_id.clone(),
-                            job_id: id.to_string(),
-                            host: host_name.clone(),
-                            source: Box::new(error),
-                        },
-                        None => error,
-                    };
-                    return (placed, seen, true, Some(error));
-                }
-                state.queue.pop_front();
-                state.placements += 1;
-                placed += 1;
-                if let Some(slot) = room.iter_mut().find(|c| c.host.name == host_name) {
-                    slot.free = slot.free.saturating_sub(job.slots);
-                }
+                self.acknowledge(admission, chosen, &id).await?;
                 let outcome = JobOutcome {
                     index: job.index,
-                    id: id.clone(),
-                    host: host_name.clone(),
-                    tag: rendered.tag,
+                    id,
+                    host: host.name.clone(),
+                    tag: request.tag,
                     status: JobStatus::Launching,
                     slots: job.slots,
                     placed_at_unix_ms: crate::ring::now_unix_ms(),
                 };
-                if origin == crate::jobs::SubmitOrigin::Created {
-                    observer.placed(&outcome);
-                    state.in_flight.insert(id, outcome);
-                } else {
-                    state.earlier.insert(
-                        (host_name, id),
-                        EarlierJob {
-                            outcome,
-                            liveness_uncertain: false,
-                            release: Release::Done,
-                        },
-                    );
-                }
+                round.launched(state, self.observer, outcome, origin);
             }
             Err(JobClientError::NoCapacity { .. }) => {
                 // Another client won the slot between the read and the claim.
                 // Exactly what the lease exists for: drop this host for the
                 // round and try the next one.
-                if let Some(slot) = room.iter_mut().find(|c| c.host.name == host_name) {
+                if let Some(slot) = round.room.iter_mut().find(|c| c.host.name == host.name) {
                     slot.free = 0;
                 }
             }
@@ -757,8 +935,89 @@ async fn place_round(
                 state.report.unplaced.push((job.index, error.to_string()));
             }
         }
+        Ok(())
     }
-    (placed, seen, true, None)
+
+    /// Tells the coordinated run, if any, that the target acknowledged `id`.
+    ///
+    /// Fails when the run cannot record it, naming the run, member, job and
+    /// host when the drain has a run ID.
+    async fn acknowledge(
+        &self,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+        chosen: &Chosen<'_>,
+        id: &JobId,
+    ) -> Result<(), JobClientError> {
+        let host_name = &chosen.host.name;
+        if let Some(driver) = admission.as_deref_mut()
+            && let Err(error) = driver
+                .submitted(&chosen.member_id, id.as_str(), host_name)
+                .await
+        {
+            // A target acknowledgement already exists. Keep its
+            // reservation held and stop; the next coordinated retry
+            // will reconcile the stable target identity.
+            let error = match self.options.run_id.as_ref() {
+                Some(run_id) => JobClientError::AcknowledgedRunProgress {
+                    run_id: run_id.clone(),
+                    member_id: chosen.member_id.clone(),
+                    job_id: id.to_string(),
+                    host: host_name.clone(),
+                    source: Box::new(error),
+                },
+                None => error,
+            };
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// The one host `job` could ever land on: the only name in its own `on` set,
+/// or, absent an entry for it, the fleet's only host.
+fn sole_host(job: &PlannedJob, options: &DrainOptions, hosts: &[Host]) -> Option<String> {
+    match options.host_sets.get(&job.on) {
+        Some(names) if names.len() == 1 => names.iter().next().cloned(),
+        Some(_) => None,
+        None => (hosts.len() == 1).then(|| hosts[0].name.clone()),
+    }
+}
+
+/// Splits `in_set` into the hosts `job` may launch on at `now` and those a
+/// weekday reservation keeps it off, each with the reason.
+fn split_reserved<'a>(
+    in_set: Vec<Candidate<'a>>,
+    job: &PlannedJob,
+    now: jiff::Timestamp,
+) -> (Vec<Candidate<'a>>, Vec<Exclusion>) {
+    let mut reserved_out = Vec::new();
+    let mut eligible = Vec::with_capacity(in_set.len());
+    for candidate in in_set {
+        match placement::reservation_reason(candidate.host, &job.on, now) {
+            Some(reason) => reserved_out.push(Exclusion {
+                host: candidate.host.name.clone(),
+                reason,
+            }),
+            None => eligible.push(candidate),
+        }
+    }
+    (eligible, reserved_out)
+}
+
+/// Why no host could take a job this round, from the hosts `choose` was
+/// offered, those reserved out, and the round's room.
+fn no_host_reason(
+    eligible: &[Candidate<'_>],
+    reserved_out: &[Exclusion],
+    room: &[Candidate<'_>],
+) -> &'static str {
+    if eligible.is_empty() && !reserved_out.is_empty() {
+        "every host in this job's own `on` set with a free slot is closed or reserved now"
+    } else if eligible.is_empty() && !room.is_empty() {
+        "no host in this job's own `on` set is reachable"
+    } else {
+        "no host with a free slot and the required tags"
+    }
 }
 
 /// Whether `host`'s window or weekday reservation keeps

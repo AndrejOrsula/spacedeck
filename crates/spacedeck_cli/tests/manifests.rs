@@ -752,23 +752,19 @@ fn linux_process_group_present(process_group: u32) -> Result<bool, String> {
             continue;
         }
         let stat_path = entry.path().join("stat");
-        let stat = match std::fs::read_to_string(&stat_path) {
+        let stat = match std::fs::read(&stat_path) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if spacedeck_test_support::process_gone(&error) => continue,
             Err(error) => return Err(format!("read {}: {error}", stat_path.display())),
         };
-        let end = stat
-            .rfind(')')
-            .ok_or_else(|| format!("malformed process stat at {}", stat_path.display()))?;
-        let fields: Vec<_> = stat[end + 1..].split_whitespace().collect();
-        let found_group = fields
-            .get(2)
-            .ok_or_else(|| format!("missing process group at {}", stat_path.display()))?
-            .parse::<u32>()
-            .map_err(|error| {
-                format!("invalid process group at {}: {error}", stat_path.display())
-            })?;
-        if found_group == process_group {
+        let record = spacedeck_test_support::ProcStat::parse(&stat).ok_or_else(|| {
+            format!(
+                "malformed process stat at {}: {:?}",
+                stat_path.display(),
+                String::from_utf8_lossy(&stat)
+            )
+        })?;
+        if record.process_group == Some(process_group) {
             return Ok(true);
         }
     }

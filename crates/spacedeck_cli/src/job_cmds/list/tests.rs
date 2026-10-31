@@ -157,3 +157,152 @@ async fn an_all_users_listing_bounds_a_wedged_hosts_foreign_read() {
     assert_eq!(foreign[0].1.owner, "alice");
     assert_eq!(foreign[0].1.job_id, "sd-alice");
 }
+
+fn listed_job(
+    host: &str,
+    tag: Option<&str>,
+    liveness_error: Option<&str>,
+) -> spacedeck::listing::JobRecord {
+    spacedeck::listing::JobRecord {
+        host: host.to_owned(),
+        job_id: spacedeck::job::JobId::parse(FOLLOW_JOB_ID).expect("fixture id"),
+        tag: tag.map(str::to_owned),
+        manifest_id: None,
+        run_id: None,
+        run_id_error: None,
+        gang_id: None,
+        status: spacedeck::job::JobStatus::Running,
+        liveness_error: liveness_error.map(str::to_owned),
+    }
+}
+
+/// An hour after the fixture job was submitted.
+fn an_hour_on() -> u64 {
+    spacedeck::job::JobId::parse(FOLLOW_JOB_ID)
+        .expect("fixture id")
+        .submitted_at_ms()
+        .expect("a fixture id carries its time")
+        + 3_600_000
+}
+
+#[test]
+fn a_human_listing_shows_every_job_then_every_gap() {
+    // The table: this user's jobs, an uncertain one flagged under its row,
+    // then another user's, dated only when its id decodes as one of ours.
+    // Under it, each way the listing is incomplete, said out loud.
+    let rows = [
+        listed_job(
+            "edge",
+            Some("train"),
+            Some("process_group_liveness_unknown"),
+        ),
+        listed_job("queue3", None, None),
+    ];
+    let foreign = [
+        (
+            "queue4".to_owned(),
+            spacedeck::launch::ForeignJob {
+                owner: "other".to_owned(),
+                job_id: FOLLOW_JOB_ID.to_owned(),
+                status: "running".to_owned(),
+            },
+        ),
+        (
+            "queue4".to_owned(),
+            spacedeck::launch::ForeignJob {
+                owner: "other".to_owned(),
+                job_id: "not-a-job-id".to_owned(),
+                status: "queued".to_owned(),
+            },
+        ),
+    ];
+    let unreachable = [spacedeck::listing::UnreachableHost {
+        host: "queue6".to_owned(),
+        error: "could not reach queue6: connection refused".to_owned(),
+        retryable: true,
+    }];
+
+    let lines = super::job_listing_lines(false, &rows, &foreign, 1, &unreachable, 4, an_hour_on());
+
+    assert_eq!(
+        lines,
+        [
+            "JOB ID                         HOST          STATUS       AGE  TAG",
+            "sd-01M0Q9KG24AKFRJAP7M14T8P3F  edge          running       1h  train",
+            "  liveness unknown: process_group_liveness_unknown",
+            "sd-01M0Q9KG24AKFRJAP7M14T8P3F  queue3        running       1h  -",
+            "sd-01M0Q9KG24AKFRJAP7M14T8P3F  queue4        running       1h  (user other)",
+            "not-a-job-id                   queue4        queued         -  (user other)",
+            "1 home directory could not be read; other users may have jobs here",
+            "1 of 4 host(s) unreachable; their jobs are not listed",
+            "  queue6: could not reach queue6: connection refused",
+        ],
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn an_empty_human_listing_says_what_it_did_not_look_at() {
+    let none: [spacedeck::listing::JobRecord; 0] = [];
+    let active = super::job_listing_lines(false, &none, &[], 0, &[], 2, 0);
+    assert_eq!(
+        active,
+        ["no active jobs (finished ones are listed by `jobs --all`)"]
+    );
+    let all = super::job_listing_lines(true, &none, &[], 0, &[], 2, 0);
+    assert_eq!(all, ["no jobs"]);
+    // Nothing to list is still an answer when no host was asked.
+    let asked_nobody = super::job_listing_lines(true, &none, &[], 0, &[], 0, 0);
+    assert_eq!(asked_nobody, ["no jobs"]);
+
+    // Another user's job alone still gets the header over it; unreadable
+    // homes are counted in the plural.
+    let foreign = [(
+        "queue4".to_owned(),
+        spacedeck::launch::ForeignJob {
+            owner: "other".to_owned(),
+            job_id: "not-a-job-id".to_owned(),
+            status: "running".to_owned(),
+        },
+    )];
+    let lines = super::job_listing_lines(true, &none, &foreign, 2, &[], 2, 0);
+    assert_eq!(
+        lines,
+        [
+            "no jobs",
+            "JOB ID                         HOST          STATUS       AGE  TAG",
+            "not-a-job-id                   queue4        running        -  (user other)",
+            "2 home directories could not be read; other users may have jobs here",
+        ],
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn a_human_listing_that_reached_no_host_claims_no_empty_fleet() {
+    // Every host unreachable: the unreachable lines are the whole report.
+    // One host answering is an answer, empty or not, for that host alone.
+    let none: [spacedeck::listing::JobRecord; 0] = [];
+    let down = |host: &str| spacedeck::listing::UnreachableHost {
+        host: host.to_owned(),
+        error: format!("could not reach {host}: timed out"),
+        retryable: true,
+    };
+    let both = [down("ghost1"), down("ghost2")];
+    assert_eq!(
+        super::job_listing_lines(false, &none, &[], 0, &both, 2, 0),
+        [
+            "2 of 2 host(s) unreachable; their jobs are not listed",
+            "  ghost1: could not reach ghost1: timed out",
+            "  ghost2: could not reach ghost2: timed out",
+        ]
+    );
+    assert_eq!(
+        super::job_listing_lines(false, &none, &[], 0, &both[..1], 2, 0),
+        [
+            "no active jobs (finished ones are listed by `jobs --all`)",
+            "1 of 2 host(s) unreachable; their jobs are not listed",
+            "  ghost1: could not reach ghost1: timed out",
+        ]
+    );
+}

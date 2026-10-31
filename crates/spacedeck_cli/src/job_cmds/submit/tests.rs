@@ -525,6 +525,7 @@ async fn an_authority_matrix_replay_runs_the_hook_and_job_once() {
         env_passthrough: Vec::new(),
         max_tenants: Some(config.limits.max_tenants),
         sampler: None,
+        wall_clock: None,
     };
     let run_id = spacedeck::schedule::submission_run_id(&submission, &options)
         .expect("stable coordinated run id");
@@ -853,6 +854,7 @@ async fn a_cli_gang_retry_with_one_token_launches_each_rank_once() {
         env_passthrough: Vec::new(),
         max_tenants: Some(config.limits.max_tenants),
         sampler: None,
+        wall_clock: None,
     };
     let run_id = spacedeck::schedule::submission_run_id(&submission, &options)
         .expect("stable coordinated run id");

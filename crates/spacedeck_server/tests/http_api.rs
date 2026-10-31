@@ -907,6 +907,115 @@ async fn the_jobs_endpoint_sends_the_fields_its_own_client_reads() {
     );
 }
 
+/// The local shell for every host but `down`, which never connects, and
+/// `locked`, which refuses the credentials: a fleet that answers in part, with
+/// each failure's sentence known in advance.
+struct PartlyReachable {
+    local: spacedeck::transport::LocalTransport,
+}
+
+impl Transport for PartlyReachable {
+    fn exec<'a>(
+        &'a self,
+        host: &'a spacedeck::Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let refused = match host.name.as_str() {
+            "down" => TransportError::Unreachable {
+                host: host.name.clone(),
+                message: "connection refused".to_owned(),
+            },
+            "locked" => TransportError::AuthFailed {
+                host: host.name.clone(),
+                message: "publickey".to_owned(),
+            },
+            _ => return self.local.exec(host, command, stdin),
+        };
+        Box::pin(std::future::ready(Err(refused)))
+    }
+}
+
+/// A deck over `answering`, the local shell under a private state root, and
+/// the two hosts [`PartlyReachable`] fails.
+fn partly_reachable_deck(name: &str) -> Spacedeck {
+    let dir = private_fixture_dir(&format!("partly-{name}"));
+    let state_root = private_fixture_subdir(&dir, "answering-state");
+    // A wide read deadline: the local read is the one that must answer, and a
+    // loaded machine must not turn it into a third gap.
+    let text = format!(
+        "[defaults]\ntelemetry_timeout = \"60s\"\n\n[hosts.answering]\naddr = \"answering\"\nstate_root = {:?}\n\n[hosts.down]\naddr = \"down\"\n\n[hosts.locked]\naddr = \"locked\"\n",
+        state_root.display().to_string()
+    );
+    let (config, inventory) = Inventory::from_toml(&text).unwrap();
+    Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(PartlyReachable {
+            local: spacedeck::transport::LocalTransport::new(),
+        }),
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+        None,
+    )
+}
+
+#[tokio::test]
+async fn the_jobs_endpoint_names_each_host_it_could_not_poll() {
+    // A listing names its incomplete reads. `jobs --json` named them;
+    // this route sent only `summary.unreachable`, so an agent over HTTP
+    // learned that two hosts were missing and not which two, why, or whether
+    // asking again could help. The rows are the CLI's.
+    let deck = partly_reachable_deck("jobs");
+    let down = serde_json::json!({
+        "host": "down",
+        "error": "could not reach down: connection refused",
+        "retryable": true,
+    });
+    let locked = serde_json::json!({
+        "host": "locked",
+        "error": "authentication failed for locked: publickey",
+        "retryable": false,
+    });
+
+    // One host answered with nothing running: a listing, with its gaps named.
+    let (status, body) = call(deck.clone(), get("/api/v1/jobs", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["results"], serde_json::json!([]), "{body}");
+    assert_eq!(body["summary"]["hosts"], 3, "{body}");
+    assert_eq!(body["summary"]["unreachable"], 2, "{body}");
+    assert_eq!(
+        body["unreachable"],
+        serde_json::json!([&down, &locked]),
+        "{body}"
+    );
+
+    // Every host answered: the array is still sent, and empty.
+    let (status, body) = call(
+        deck.clone(),
+        get("/api/v1/jobs?hosts=answering", Some(TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["summary"]["unreachable"], 0, "{body}");
+    assert_eq!(body["unreachable"], serde_json::json!([]), "{body}");
+
+    // No host answered: the 503 keeps the listing's fields, the
+    // names included, which is where a reader looks next.
+    let (status, body) = call(deck, get("/api/v1/jobs?hosts=down,locked", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
+    assert_eq!(body["summary"]["unreachable"], 2, "{body}");
+    assert_eq!(
+        body["unreachable"],
+        serde_json::json!([down, locked]),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn the_sync_profiles_come_from_the_server_that_owns_the_fleet() {
     // The cockpit's Sync tab used to be filled from whatever configuration the

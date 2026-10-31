@@ -2230,3 +2230,878 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+/// A local target on which one named host never answers.
+struct OneDown {
+    inner: crate::transport::LocalTransport,
+    down: &'static str,
+}
+
+impl crate::transport::Transport for OneDown {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+    > {
+        if host.name == self.down {
+            return Box::pin(async move {
+                Err(crate::transport::TransportError::Unreachable {
+                    host: host.name.clone(),
+                    message: "down for this test".to_owned(),
+                })
+            });
+        }
+        self.inner.exec(host, command, stdin)
+    }
+}
+
+/// Waits until every job in `ids` has finished on `target` and its supervisor
+/// has exited, so the scratch root under it can be removed.
+async fn settle(client: &JobClient<'_>, target: &Host, ids: &[JobId]) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let poll = client.poll(target, ids).await.unwrap();
+            if ids.iter().all(|id| {
+                poll.jobs.iter().any(|job| {
+                    job.id == *id
+                        && !job.supervisor_alive
+                        && job.reconcile(&poll.boot_id).is_terminal()
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A two-job sweep named `label` on `on`, each job running `command` (a TOML
+/// array).
+fn sweep(label: &str, on: &str, command: &str) -> Manifest {
+    Manifest::from_toml(&format!(
+        "[manifest]\nname = '{label}'\non = '{on}'\n[matrix]\nseed = [1, 2]\n[job]\ncommand = {command}"
+    ))
+    .unwrap()
+}
+
+fn quick_options() -> DrainOptions {
+    DrainOptions {
+        poll_interval: std::time::Duration::from_millis(5),
+        log_cap_bytes: 0,
+        ..DrainOptions::default()
+    }
+}
+
+/// A round after one that placed nothing and saw nothing finish asks no host
+/// for room, so the queued job hears that it waits once per placement or
+/// finish, not once per 5 ms round while the first job runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_round_with_nothing_new_reads_no_capacity() {
+    let (target, root) = scratch_host("w1", "unchanged-round");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = sweep("unchanged-round", "w1", "['sleep', '0.5']");
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        capacity_refresh_interval: std::time::Duration::from_secs(3600),
+        ..quick_options()
+    };
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.finished.len(), 2, "{report:?}");
+    // About a hundred rounds pass while the first job sleeps; asking every
+    // one of them would wait the second job that many times.
+    let waits = events.count("no host with a free slot and the required tags");
+    assert!((1..10).contains(&waits), "{waits} waits: {:?}", events.0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Under an active policy, a host that gave no reading sits the round out as
+/// unsampled, and the job goes to the host that answered.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_policy_round_names_a_silent_host_as_unsampled() {
+    let (target, root) = scratch_host("w1", "unsampled");
+    let hosts = [target, host("w2", &[], 1)];
+    let transport = OneDown {
+        inner: crate::transport::LocalTransport::new(),
+        down: "w2",
+    };
+    let client = JobClient::new(&transport);
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'unsampled'\non = '@all'\nmin_disk_avail = '1'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        sampler: Some(std::sync::Arc::new(crate::telemetry::Sampler::new(
+            std::time::Duration::ZERO,
+        ))),
+        ..quick_options()
+    };
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(&client, &hosts, &manifest, &planned, &options, &events),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    assert_eq!(report.finished[0].host, "w1");
+    assert!(events.any("w2: no telemetry sample"), "{:?}", events.0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A placement cap ends the round at the cap even while the host has room,
+/// and the drain places nothing after it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_placement_cap_stops_the_round_with_room_left() {
+    let (mut target, root) = scratch_host("w1", "placement-cap");
+    target.slots = 2;
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = sweep("placement-cap", "w1", "['true']");
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        max_placements: Some(1),
+        ..quick_options()
+    };
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        report
+            .finished
+            .iter()
+            .map(|job| job.index)
+            .collect::<Vec<_>>(),
+        [0],
+        "{report:?}"
+    );
+    assert!(report.running.is_empty() && report.unplaced.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A job whose own `on` set names several hosts is never refused because one
+/// of them fails its identity check; it goes to another.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_several_host_set_places_past_an_impostor() {
+    let (mut impostor, impostor_root) = scratch_host("w1", "set-impostor-a");
+    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+        machine_id: Some("00000000000000000000000000000000".to_owned()),
+        hostname: None,
+    });
+    let (honest, honest_root) = scratch_host("w2", "set-impostor-b");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'set-impostor'\non = '@all'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        host_sets: BTreeMap::from([(
+            "@all".to_owned(),
+            std::collections::BTreeSet::from(["w1".to_owned(), "w2".to_owned()]),
+        )]),
+        ..quick_options()
+    };
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            &[impostor, honest],
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    assert_eq!(report.finished[0].host, "w2");
+    assert!(
+        events.any("w1: not the machine the inventory describes"),
+        "{:?}",
+        events.0
+    );
+    for root in [impostor_root, honest_root] {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A job whose own `on` set has no host that answered waits with that reason
+/// while other hosts answer, and nothing is launched elsewhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_whose_own_set_is_unreachable_says_so() {
+    let (target, root) = scratch_host("w1", "set-unreachable");
+    let hosts = [target, host("w2", &[], 1)];
+    let transport = OneDown {
+        inner: crate::transport::LocalTransport::new(),
+        down: "w2",
+    };
+    let client = JobClient::new(&transport);
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'set-unreachable'\non = 'w2'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        wait_for_completion: false,
+        host_sets: BTreeMap::from([(
+            "w2".to_owned(),
+            std::collections::BTreeSet::from(["w2".to_owned()]),
+        )]),
+        ..quick_options()
+    };
+    let events = Reasons::default();
+    let report =
+        crate::schedule::drain_loop::drain(&client, &hosts, &manifest, &planned, &options, &events)
+            .await
+            .unwrap();
+    assert!(
+        report.running.is_empty() && report.finished.is_empty() && report.unplaced.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        events.count("no host in this job's own `on` set is reachable"),
+        1,
+        "{:?}",
+        events.0
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A job whose template no longer renders leaves the queue unplaced with the
+/// reason, and the same round goes on to launch the next job.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_that_fails_to_render_is_unplaced_and_the_round_goes_on() {
+    let (target, root) = scratch_host("w1", "render-failure");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = sweep("render-failure", "w1", "['echo', '{seed}']");
+    let mut planned = manifest.expand(256).unwrap();
+    planned[0].axes.clear();
+    let options = DrainOptions {
+        wait_for_completion: false,
+        ..quick_options()
+    };
+    let report = crate::schedule::drain_loop::drain(
+        &client,
+        std::slice::from_ref(&target),
+        &manifest,
+        &planned,
+        &options,
+        &Reasons::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.unplaced.len(), 1, "{report:?}");
+    assert_eq!(report.unplaced[0].0, 0);
+    assert!(report.unplaced[0].1.contains("seed"), "{report:?}");
+    assert_eq!(
+        report
+            .running
+            .iter()
+            .map(|job| job.index)
+            .collect::<Vec<_>>(),
+        [1],
+        "{report:?}"
+    );
+    settle(&client, &target, &[report.running[0].id.clone()]).await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A slot another client claims between the round's read and the launch
+/// leaves the job queued rather than unplaced, and that host full for the
+/// rest of the round. Two inventory names for one state root make the race
+/// deterministic: the second job reads a free slot the first one took.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slot_lost_between_read_and_claim_keeps_the_job_queued() {
+    let (first, root) = scratch_host("w1", "lost-slot");
+    let mut second = first.clone();
+    second.name = "w2".to_owned();
+    second.addr = "w2".to_owned();
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = sweep("lost-slot", "@all", "['sleep', '0.3']");
+    let planned = manifest.expand(256).unwrap();
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            &[first, second],
+            &manifest,
+            &planned,
+            &quick_options(),
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.finished.len(), 2, "{report:?}");
+    assert!(report.unplaced.is_empty(), "{report:?}");
+    assert!(
+        events.any("no host with a free slot and the required tags"),
+        "{:?}",
+        events.0
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A launch the target refuses leaves the queue unplaced with the target's
+/// reason, and the same round goes on to the next job.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_launch_is_unplaced_and_the_round_goes_on() {
+    let (target, root) = scratch_host("w1", "refused-launch");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = sweep("refused-launch", "w1", "['true']");
+    let mut planned = manifest.expand(256).unwrap();
+    for job in &mut planned {
+        job.slots = 0;
+    }
+    let options = DrainOptions {
+        wait_for_completion: false,
+        max_tenants: Some(0),
+        ..quick_options()
+    };
+    let report = crate::schedule::drain_loop::drain(
+        &client,
+        std::slice::from_ref(&target),
+        &manifest,
+        &planned,
+        &options,
+        &Reasons::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report
+            .unplaced
+            .iter()
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>(),
+        [0, 1],
+        "{report:?}"
+    );
+    assert!(
+        report
+            .unplaced
+            .iter()
+            .all(|(_, reason)| reason.contains("limits.max_tenants = 0")),
+        "{report:?}"
+    );
+    assert!(report.running.is_empty(), "{report:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A coordinated run that answers each admission and launch acknowledgement
+/// as scripted, pins every member to `pinned` when set, and records the job
+/// IDs it was asked about.
+struct Scripted {
+    admit: fn() -> Result<bool, JobClientError>,
+    submitted: fn() -> Result<(), JobClientError>,
+    pinned: Option<&'static str>,
+    admitted: Vec<String>,
+    acknowledged: Vec<String>,
+}
+
+impl Scripted {
+    fn new(
+        admit: fn() -> Result<bool, JobClientError>,
+        submitted: fn() -> Result<(), JobClientError>,
+    ) -> Self {
+        Self {
+            admit,
+            submitted,
+            pinned: None,
+            admitted: Vec::new(),
+            acknowledged: Vec::new(),
+        }
+    }
+}
+
+impl crate::schedule::MatrixAdmission for Scripted {
+    fn pinned_host(&self, _member_id: &str) -> Option<String> {
+        self.pinned.map(str::to_owned)
+    }
+
+    fn admit<'a>(
+        &'a mut self,
+        _member_id: &str,
+        job_id: &str,
+        _host: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, JobClientError>> + Send + 'a>,
+    > {
+        self.admitted.push(job_id.to_owned());
+        let answer = (self.admit)();
+        Box::pin(async move { answer })
+    }
+
+    fn submitted<'a>(
+        &'a mut self,
+        _member_id: &str,
+        job_id: &str,
+        _host: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JobClientError>> + Send + 'a>>
+    {
+        self.acknowledged.push(job_id.to_owned());
+        let answer = (self.submitted)();
+        Box::pin(async move { answer })
+    }
+}
+
+/// Drains one job on a scratch `w1` through `fence` without waiting for it,
+/// then lets whatever reached the target finish before removing its root.
+async fn drain_scripted(
+    fence: &mut Scripted,
+    label: &str,
+) -> (Result<DrainReport, JobClientError>, Reasons) {
+    let (target, root) = scratch_host("w1", label);
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'scripted'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        wait_for_completion: false,
+        ..quick_options()
+    };
+    let events = Reasons::default();
+    let result = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+        &client,
+        std::slice::from_ref(&target),
+        &manifest,
+        &planned,
+        &options,
+        &events,
+        None,
+        None,
+        &crate::env::CapturedEnvironment::default(),
+        Some(&mut *fence),
+        Vec::new(),
+        std::slice::from_ref(&target),
+        false,
+        &std::time::Instant::now,
+    )
+    .await;
+    let launched = fence
+        .acknowledged
+        .iter()
+        .map(|id| id.parse::<JobId>().unwrap())
+        .collect::<Vec<_>>();
+    settle(&client, &target, &launched).await;
+    std::fs::remove_dir_all(root).unwrap();
+    (result, events)
+}
+
+/// A coordinated run at its concurrency cap stops the round with the reason
+/// and launches nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_coordinated_run_stops_the_round_without_launching() {
+    let mut fence = Scripted::new(|| Ok(false), || Ok(()));
+    let (result, events) = drain_scripted(&mut fence, "run-full").await;
+    let report = result.unwrap();
+    assert!(
+        report.running.is_empty() && report.unplaced.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(fence.admitted.len(), 1);
+    assert!(fence.acknowledged.is_empty());
+    assert_eq!(
+        events.count("the coordinated run concurrency cap is full"),
+        1,
+        "{:?}",
+        events.0
+    );
+}
+
+/// A coordinated admission that fails ends the drain with its error before
+/// anything is launched.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_coordinated_admission_ends_the_drain_unlaunched() {
+    let mut fence = Scripted::new(|| Err(JobClientError::RunAuthorityRequired), || Ok(()));
+    let (result, _) = drain_scripted(&mut fence, "admission-failure").await;
+    assert!(
+        matches!(result, Err(JobClientError::RunAuthorityRequired)),
+        "{result:?}"
+    );
+    assert_eq!(fence.admitted.len(), 1);
+    assert!(fence.acknowledged.is_empty());
+}
+
+/// Without a run ID, a coordinated run that cannot record an acknowledged
+/// launch ends the drain with that error as it is, unwrapped.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unrecorded_launch_without_a_run_id_returns_the_error_as_is() {
+    let mut fence = Scripted::new(|| Ok(true), || Err(JobClientError::TokenAuthorityRequired));
+    let (result, _) = drain_scripted(&mut fence, "unrecorded-launch").await;
+    assert!(
+        matches!(result, Err(JobClientError::TokenAuthorityRequired)),
+        "{result:?}"
+    );
+    assert_eq!(fence.admitted, fence.acknowledged);
+    assert_eq!(fence.acknowledged.len(), 1);
+}
+
+/// Counts the drain's own jobs between placement and finish, and keeps the
+/// most that ever ran at once.
+#[derive(Default)]
+struct Concurrency(std::sync::Mutex<(usize, usize)>);
+
+impl DrainObserver for Concurrency {
+    fn placed(&self, _outcome: &JobOutcome) {
+        let mut counts = self.0.lock().unwrap();
+        counts.0 += 1;
+        counts.1 = counts.1.max(counts.0);
+    }
+
+    fn finished(&self, _outcome: &JobOutcome) {
+        self.0.lock().unwrap().0 -= 1;
+    }
+}
+
+/// `max_parallel` caps how many of the drain's jobs run at once, even on a
+/// host with room for more.
+#[cfg(unix)]
+#[tokio::test]
+async fn max_parallel_caps_running_jobs_below_the_hosts_room() {
+    let (mut target, root) = scratch_host("w1", "parallel-cap");
+    target.slots = 2;
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = sweep("parallel-cap", "w1", "['true']");
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        max_parallel: 1,
+        ..quick_options()
+    };
+    let running = Concurrency::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &running,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(report.finished.len(), 2, "{report:?}");
+    assert_eq!(running.0.lock().unwrap().1, 1);
+}
+
+/// A round with one free slot on each of two hosts puts one job on each,
+/// without first trying the host it has just filled.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_round_fills_each_host_once_without_retrying_a_full_one() {
+    let (first, first_root) = scratch_host("w1", "spread-a");
+    let (second, second_root) = scratch_host("w2", "spread-b");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = sweep("spread", "@all", "['sleep', '0.3']");
+    let planned = manifest.expand(256).unwrap();
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            &[first, second],
+            &manifest,
+            &planned,
+            &quick_options(),
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for root in [first_root, second_root] {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    let mut hosts = report
+        .finished
+        .iter()
+        .map(|job| job.host.as_str())
+        .collect::<Vec<_>>();
+    hosts.sort_unstable();
+    assert_eq!(hosts, ["w1", "w2"], "{report:?}");
+    assert!(!events.any("no host with a free slot"), "{:?}", events.0);
+}
+
+/// Records why jobs wait, and creates `release` the second time the drain
+/// says a job waits for a free slot.
+struct ReleaseOnSecondWait {
+    reasons: Reasons,
+    release: std::path::PathBuf,
+}
+
+impl DrainObserver for ReleaseOnSecondWait {
+    fn waiting(&self, index: usize, reason: &str) {
+        self.reasons.waiting(index, reason);
+        if self.reasons.count("no host with a free slot") == 2 {
+            std::fs::write(&self.release, b"").unwrap();
+        }
+    }
+}
+
+/// The round after a placement asks the fleet for room again while the
+/// placed job still runs: the placement showed the fleet had room, and it
+/// may have more.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_placement_makes_the_next_round_ask_for_room_again() {
+    let (target, root) = scratch_host("w1", "ask-after-placement");
+    let release = root.join("release");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    // Each job waits up to five seconds for `release`, which only a second
+    // capacity read before the first job finishes creates.
+    let manifest = sweep(
+        "ask-after-placement",
+        "w1",
+        &format!(
+            "['sh', '-c', 'i=0; while [ ! -e {r} ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done; test -e {r}']",
+            r = release.display()
+        ),
+    );
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        capacity_refresh_interval: std::time::Duration::from_secs(3600),
+        ..quick_options()
+    };
+    let events = ReleaseOnSecondWait {
+        reasons: Reasons::default(),
+        release,
+    };
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(report.finished.len(), 2, "{report:?}");
+    assert_eq!(report.failed(), 0, "{report:?}");
+}
+
+/// A coordinated member pinned to one host of its job's several-host `on`
+/// set launches on that host, not on another member of the set.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pinned_member_launches_on_its_host_within_its_own_set() {
+    let (first, first_root) = scratch_host("w1", "pinned-set-a");
+    let (second, second_root) = scratch_host("w2", "pinned-set-b");
+    let hosts = [first, second];
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'pinned-set'\non = '@all'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        wait_for_completion: false,
+        host_sets: BTreeMap::from([(
+            "@all".to_owned(),
+            std::collections::BTreeSet::from(["w1".to_owned(), "w2".to_owned()]),
+        )]),
+        ..quick_options()
+    };
+    let mut fence = Scripted::new(|| Ok(true), || Ok(()));
+    fence.pinned = Some("w2");
+    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+        &client,
+        &hosts,
+        &manifest,
+        &planned,
+        &options,
+        &Reasons::default(),
+        None,
+        None,
+        &crate::env::CapturedEnvironment::default(),
+        Some(&mut fence),
+        Vec::new(),
+        &hosts,
+        false,
+        &std::time::Instant::now,
+    )
+    .await
+    .unwrap();
+    for job in &report.running {
+        let target = hosts.iter().find(|host| host.name == job.host).unwrap();
+        settle(&client, target, std::slice::from_ref(&job.id)).await;
+    }
+    for root in [first_root, second_root] {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(
+        report
+            .running
+            .iter()
+            .map(|job| job.host.as_str())
+            .collect::<Vec<_>>(),
+        ["w2"],
+        "{report:?}"
+    );
+}
+
+/// Under an active policy, a host refused for its identity is named for that
+/// alone, never also as unsampled.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_policy_round_names_an_impostor_only_for_its_identity() {
+    let (mut impostor, impostor_root) = scratch_host("w1", "policy-impostor-a");
+    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+        machine_id: Some("00000000000000000000000000000000".to_owned()),
+        hostname: None,
+    });
+    let (honest, honest_root) = scratch_host("w2", "policy-impostor-b");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'policy-impostor'\non = '@all'\nmin_disk_avail = '1'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        sampler: Some(std::sync::Arc::new(crate::telemetry::Sampler::new(
+            std::time::Duration::ZERO,
+        ))),
+        ..quick_options()
+    };
+    let events = Reasons::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            &[impostor, honest],
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for root in [impostor_root, honest_root] {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(report.finished.len(), 1, "{report:?}");
+    assert_eq!(report.finished[0].host, "w2");
+    assert!(
+        events.any("w1: not the machine the inventory describes"),
+        "{:?}",
+        events.0
+    );
+    assert!(!events.any("w1: no telemetry sample"), "{:?}", events.0);
+}
+
+/// A job whose own `on` set names one host refuses when that host is not the
+/// machine its entry pins, even while another host would answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_whose_one_host_set_is_an_impostor_refuses() {
+    let (mut impostor, impostor_root) = scratch_host("w1", "sole-impostor-a");
+    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+        machine_id: Some("00000000000000000000000000000000".to_owned()),
+        hostname: None,
+    });
+    let (honest, honest_root) = scratch_host("w2", "sole-impostor-b");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'sole-impostor'\non = 'w1'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        wait_for_completion: false,
+        host_sets: BTreeMap::from([(
+            "w1".to_owned(),
+            std::collections::BTreeSet::from(["w1".to_owned()]),
+        )]),
+        ..quick_options()
+    };
+    let result = crate::schedule::drain_loop::drain(
+        &client,
+        &[impostor, honest],
+        &manifest,
+        &planned,
+        &options,
+        &Reasons::default(),
+    )
+    .await;
+    for root in [impostor_root, honest_root] {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert!(
+        matches!(&result, Err(JobClientError::IdentityMismatch { host, .. }) if host == "w1"),
+        "{result:?}"
+    );
+}

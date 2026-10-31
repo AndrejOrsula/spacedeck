@@ -1419,7 +1419,7 @@ async fn a_ping_is_read_only_and_each_row_says_whether_to_retry() {
 }
 
 /// Both `job_status` listings say how many hosts they could not read,
-/// inside the schema the tool publishes.
+/// and which, inside the schema the tool publishes.
 #[tokio::test]
 async fn job_status_listings_count_unreachable_hosts_within_their_published_schema() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
@@ -1429,7 +1429,11 @@ async fn job_status_listings_count_unreachable_hosts_within_their_published_sche
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
-        Arc::new(LocalTransport::new().with_unreachable("h2")),
+        Arc::new(
+            LocalTransport::new()
+                .with_unreachable("h2")
+                .with_unreachable("h3"),
+        ),
         PlanStore::at(dir.clone()),
         None,
         None,
@@ -1452,7 +1456,27 @@ async fn job_status_listings_count_unreachable_hosts_within_their_published_sche
     );
     assert_eq!(active["active"], serde_json::json!([]), "{active}");
     assert_eq!(active["unreachable"], 1, "{active}");
+    assert_eq!(
+        active["unreachable_hosts"],
+        serde_json::json!(["h2"]),
+        "{active}"
+    );
     assert!(active["prune_failed"].is_array(), "{active}");
+
+    // Asked in the expression's order, named in sorted order, as the gang and
+    // manifest answers name theirs.
+    let active = call_json(&client, "job_status", serde_json::json!({"hosts": "h3,h2"})).await;
+    assert!(
+        schema_validation::mismatch(&schema, &schema, &active, "$").is_none(),
+        "job_status answered something its own schema refuses:\n{}",
+        serde_json::to_string_pretty(&active).unwrap()
+    );
+    assert_eq!(active["unreachable"], 2, "{active}");
+    assert_eq!(
+        active["unreachable_hosts"],
+        serde_json::json!(["h2", "h3"]),
+        "{active}"
+    );
 
     let manifest = call_json(
         &client,

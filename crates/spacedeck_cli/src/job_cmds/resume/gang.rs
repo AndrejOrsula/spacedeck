@@ -127,6 +127,9 @@ pub(super) async fn resume_gang(
         .ok_or_else(|| {
             classify::classify_submit(&spacedeck::schedule::SubmitError::RunCoordinationRequired)
         })?;
+    // Listening from the head record, which begins the stream, through the
+    // watch, so a Ctrl-C anywhere after it closes the stream.
+    let mut interrupt = drain::Interrupt::listen();
     report_gang_resume_head(cli, manifest, run_id);
 
     let watch_args = WatchArgs {
@@ -151,6 +154,7 @@ pub(super) async fn resume_gang(
         inventory,
         run_id,
         spacedeck::ops::ReadBounds::of(config),
+        &mut interrupt,
     )
     .await
     {

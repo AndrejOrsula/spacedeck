@@ -90,17 +90,52 @@ impl JobRecord {
 pub struct JobListing {
     /// The jobs, sorted by id — which is a ULID, so that is also by age.
     pub rows: Vec<JobRecord>,
-    /// How many hosts could not be polled.
+    /// The hosts that could not be polled, in the order they were asked.
     ///
-    /// Counted rather than merely skipped: without it, a fleet where nine
+    /// Named rather than merely skipped: without it, a fleet where nine
     /// machines are unreachable answers with a short list that looks complete.
-    pub unreachable: usize,
+    /// A bare count said that nine were missing and not which nine or why, so
+    /// a host that was rebooting and one whose key was revoked read the same.
+    /// Its length is the count every face reports.
+    pub unreachable: Vec<UnreachableHost>,
     /// Hosts whose retention sweep failed, when one was asked for.
     ///
     /// A prune that has been failing on one host for a month means the window
     /// that bounds a forwarded secret's life at rest does not exist there, and
     /// nothing said so.
     pub prune_failed: Vec<String>,
+}
+
+/// One host a listing could not poll, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreachableHost {
+    /// Inventory name of the host.
+    pub host: String,
+    /// The failure's own sentence.
+    pub error: String,
+    /// Whether asking again could plausibly answer without repeating work.
+    ///
+    /// The transport's verdict ([`crate::transport::TransportError::is_retryable`]):
+    /// a host that never connected, or a read abandoned at its deadline.
+    /// Any other failure, a target that answered with one included, is not.
+    pub retryable: bool,
+}
+
+impl UnreachableHost {
+    /// The row as `jobs --json` and `GET /api/v1/jobs` both send it in their
+    /// top-level `unreachable` array.
+    ///
+    /// One builder for both faces, as [`JobRecord::to_json`] is for the jobs:
+    /// the HTTP route sent only the count while the CLI named each host,
+    /// and two hand-built rows are how the job rows drifted before.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "host": self.host,
+            "error": self.error,
+            "retryable": self.retryable,
+        })
+    }
 }
 
 /// Whether a listing also collects what the retention window has released.
@@ -175,7 +210,7 @@ pub async fn list_jobs_with_run_authority(
 /// listing — and `jobs` on every face behind it — forever. The bound covers the
 /// poll's connection, a cold capability probe and the read itself, as it does
 /// for session listing ([`crate::ops::sessions`]); every face passes the
-/// configured `telemetry_timeout`. A host that runs out of time is counted in
+/// configured `telemetry_timeout`. A host that runs out of time is named in
 /// [`JobListing::unreachable`], exactly as a host whose poll failed.
 /// The poll is read-only, so abandoning it leaves nothing half-done.
 /// `Duration::ZERO` means no bound.
@@ -191,7 +226,7 @@ pub async fn list_jobs_with_run_authority(
 /// work may still finish on the target. A timed-out sweep is
 /// [`crate::transport::TransportError::TimedOut`], named in
 /// [`JobListing::prune_failed`] unless the host's poll fails too (it is then
-/// counted in [`JobListing::unreachable`] alone), and the listing proceeds to
+/// named in [`JobListing::unreachable`] alone), and the listing proceeds to
 /// its poll.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_jobs_within(
@@ -204,28 +239,19 @@ pub async fn list_jobs_within(
     inventory: &[Host],
     deadline: std::time::Duration,
 ) -> JobListing {
-    let mut listing = JobListing::default();
-
-    if let Retention::Days(days) = retention
-        && days > 0
-    {
-        let mut sweeps = Vec::with_capacity(hosts.len());
-        for host in hosts {
-            sweeps.push(sweep_within(
-                &host.name,
-                deadline,
-                client.prune_with_run_authority(host, days, authority, inventory),
-            ));
-        }
-        for (host, outcome) in hosts
-            .iter()
-            .zip(crate::fanout::buffered(sweeps, concurrency).await)
-        {
-            if outcome.is_err() {
-                listing.prune_failed.push(host.name.clone());
-            }
-        }
-    }
+    let mut listing = JobListing {
+        prune_failed: sweep_retention(
+            client,
+            hosts,
+            concurrency,
+            retention,
+            authority,
+            inventory,
+            deadline,
+        )
+        .await,
+        ..JobListing::default()
+    };
 
     // Fanned out with a bound, never walked: a fleet with nine unreachable
     // hosts paid nine connect timeouts in a row, one after another, on every
@@ -244,15 +270,27 @@ pub async fn list_jobs_within(
     let reports = crate::fanout::buffered(polls, concurrency).await;
 
     for (host, report) in hosts.iter().zip(reports) {
-        let Ok(report) = report else {
-            listing.unreachable += 1;
-            // A host that could not be polled could not be pruned either, and
-            // it is already counted as unreachable. Reporting it again as a
-            // failed prune printed one retention warning per down host — sixty
-            // on a sixty-host fleet — about a sweep nobody could have run,
-            // above a listing that already says the host was not reached.
-            listing.prune_failed.retain(|name| name != &host.name);
-            continue;
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                listing.unreachable.push(UnreachableHost {
+                    host: host.name.clone(),
+                    error: error.to_string(),
+                    retryable: matches!(
+                        &error,
+                        crate::jobs::JobClientError::Transport(transport)
+                            if transport.is_retryable()
+                    ),
+                });
+                // A host that could not be polled could not be pruned either,
+                // and it is already named as unreachable. Reporting it again
+                // as a failed prune printed one retention warning per down
+                // host — sixty on a sixty-host fleet — about a sweep nobody
+                // could have run, above a listing that already says the host
+                // was not reached.
+                listing.prune_failed.retain(|name| name != &host.name);
+                continue;
+            }
         };
         for observation in &report.jobs {
             let status = observation.reconcile(&report.boot_id);
@@ -282,6 +320,43 @@ pub async fn list_jobs_within(
     // faces sorted and two did not, so the same fleet answered in two orders.
     listing.rows.sort_by(|a, b| a.job_id.cmp(&b.job_id));
     listing
+}
+
+/// Runs the retention sweep [`list_jobs_within`] was asked for, and names the
+/// hosts where it failed or ran out of time.
+///
+/// `Retention::Skip` and `Retention::Days(0)` sweep nothing and name nobody.
+async fn sweep_retention(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    concurrency: usize,
+    retention: Retention,
+    authority: Option<&TokenAuthority>,
+    inventory: &[Host],
+    deadline: std::time::Duration,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    if let Retention::Days(days) = retention
+        && days > 0
+    {
+        let mut sweeps = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            sweeps.push(sweep_within(
+                &host.name,
+                deadline,
+                client.prune_with_run_authority(host, days, authority, inventory),
+            ));
+        }
+        for (host, outcome) in hosts
+            .iter()
+            .zip(crate::fanout::buffered(sweeps, concurrency).await)
+        {
+            if outcome.is_err() {
+                failed.push(host.name.clone());
+            }
+        }
+    }
+    failed
 }
 
 /// Awaits one host's retention sweep, abandoning it after `deadline`.

@@ -949,11 +949,16 @@ fn process_group_has_live_process(group: u32) -> bool {
         let stat_path = entry.path().join("stat");
         let stat = match std::fs::read(&stat_path) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if spacedeck_test_support::process_gone(&error) => continue,
             Err(error) => panic!("read {}: {error}", stat_path.display()),
         };
-        let (state, process_group) = parse_proc_stat(&stat)
-            .unwrap_or_else(|| panic!("parse {} for owned process {pid}", stat_path.display()));
+        let record = spacedeck_test_support::ProcStat::parse(&stat).unwrap_or_else(|| {
+            panic!(
+                "parse {} for owned process {pid}: {:?}",
+                stat_path.display(),
+                String::from_utf8_lossy(&stat)
+            )
+        });
         // Recheck ownership in case the PID exited and was reused during the
         // stat read. An indeterminate candidate remains a hard failure.
         let current_uid = match std::fs::metadata(&process_dir) {
@@ -964,38 +969,11 @@ fn process_group_has_live_process(group: u32) -> bool {
         if current_uid != owner_uid {
             continue;
         }
-        if process_group == group && state != b'Z' && state != b'X' {
+        if record.process_group == Some(group) && record.state != b'Z' && record.state != b'X' {
             return true;
         }
     }
     false
-}
-
-fn parse_proc_stat(stat: &[u8]) -> Option<(u8, u32)> {
-    // `comm` is parenthesized but may itself contain `)` or non-UTF-8 bytes.
-    // The final `)` precedes the ASCII state, parent PID and process-group ID.
-    let command_end = stat.iter().rposition(|byte| *byte == b')')?;
-    let fields = stat.get(command_end + 1..)?;
-    if fields.first() != Some(&b' ') {
-        return None;
-    }
-    let mut fields = fields
-        .split(u8::is_ascii_whitespace)
-        .filter(|field| !field.is_empty());
-    let state = fields.next()?;
-    if state.len() != 1 {
-        return None;
-    }
-    let _parent = fields.next()?;
-    let process_group = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    Some((state[0], process_group))
-}
-
-#[test]
-fn proc_stat_parser_handles_parentheses_and_non_utf8_command_names() {
-    let stat = b"41 (name ) with non-utf8 \xff ) S 17 41 17 0 0 0";
-    assert_eq!(parse_proc_stat(stat), Some((b'S', 41)));
-    assert_eq!(parse_proc_stat(b"41 (unfinished\xff)"), None);
 }
 
 fn discard_output(spawned: &Spawned) {

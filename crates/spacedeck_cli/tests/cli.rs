@@ -2565,7 +2565,91 @@ fn a_listing_that_reached_no_host_is_not_ok() {
         assert_eq!(body["ok"], false, "{verb}: {body}");
         assert_eq!(body["command"], verb, "{body}");
         assert_eq!(body["summary"]["unreachable"], 2, "{verb}: {body}");
+        if verb != "jobs" {
+            continue;
+        }
+        // A listing names its incomplete reads, so the count alone
+        // never has to be matched against the inventory to learn which host
+        // to look at. The row is `cancel --plan`'s unanswered row; a `.invalid`
+        // address never connects, which the transport calls retryable.
+        let rows = body["unreachable"].as_array().expect("unreachable rows");
+        let hosts: Vec<_> = rows.iter().map(|row| row["host"].clone()).collect();
+        assert_eq!(hosts, ["ghost1", "ghost2"], "{body}");
+        for row in rows {
+            let fields = row.as_object().expect("an unreachable row is an object");
+            assert_eq!(fields.len(), 3, "{row}");
+            let error = row["error"].as_str().expect("error is a string");
+            assert!(!error.is_empty(), "{row}");
+            assert_eq!(row["retryable"], true, "{row}");
+        }
     }
+}
+
+#[test]
+fn a_jobs_listing_that_reached_some_hosts_names_only_the_others() {
+    // The case a count could not explain: one host answers with
+    // nothing running and one cannot be reached. The listing succeeds, its
+    // empty answer covers only the host it read, and the missing host is
+    // named with its reason. The answering host is the local shell under a
+    // private state root, so nothing leaves this machine.
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-cli-partial-jobs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = dir.join("target-state");
+    std::fs::create_dir_all(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for private in [&dir, &root] {
+            std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            // A wide read deadline: the local read is the one under test,
+            // and a loaded machine must not turn it into a second gap.
+            "[defaults]\nconnect_timeout = \"2s\"\ntelemetry_timeout = \"60s\"\n\n\
+             [hosts.local]\nlocal = true\nslots = 1\nstate_root = {:?}\n\n\
+             [hosts.ghost1]\naddr = \"ghost1.invalid\"\n",
+            root.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let jobs = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+        private_env().apply(&mut command);
+        command
+            .env("SPACEDECK_CONFIG", &config)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .args(args)
+            .output()
+            .expect("failed to run the spacedeck binary")
+    };
+
+    let out = jobs(&["--json", "jobs", "--on", "local,ghost1"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["results"], serde_json::json!([]), "{body}");
+    assert_eq!(body["summary"]["unreachable"], 1, "{body}");
+    let rows = body["unreachable"].as_array().expect("unreachable rows");
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["host"], "ghost1", "{body}");
+    assert_eq!(rows[0]["retryable"], true, "{body}");
+
+    let out = jobs(&["jobs", "--on", "local,ghost1"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("no active jobs"), "{text}");
+    assert!(text.contains("1 of 2 host(s) unreachable"), "{text}");
+    assert!(
+        text.lines().any(|line| line.starts_with("  ghost1: ")),
+        "{text}"
+    );
+    assert!(!text.contains("  local: "), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Runs the binary with a bearer token in the environment and kills it if it
@@ -2977,6 +3061,16 @@ fn a_listing_no_host_answered_does_not_also_claim_an_empty_fleet() {
     let text = stdout(&out);
     assert!(!text.contains("no active jobs"), "{text}");
     assert!(text.contains("2 of 2 host(s) unreachable"), "{text}");
+    // Each one by name and reason, as `cancel --plan` lists the hosts it
+    // could not ask.
+    for host in ["ghost1", "ghost2"] {
+        let prefix = format!("  {host}: ");
+        assert!(
+            text.lines()
+                .any(|line| line.len() > prefix.len() && line.starts_with(&prefix)),
+            "{text}"
+        );
+    }
     // A host that could not be polled is not reported as a failed prune too.
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("could not prune"), "{stderr}");

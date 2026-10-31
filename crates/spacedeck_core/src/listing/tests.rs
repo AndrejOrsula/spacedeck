@@ -1,4 +1,4 @@
-use super::JobRecord;
+use super::{JobRecord, UnreachableHost};
 use crate::job::{JobId, JobStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -102,7 +102,17 @@ async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
     .expect("a 3 s per-host deadline must end the listing");
 
     assert!(transport.wedged_calls.load(Ordering::SeqCst) > 0);
-    assert_eq!(listing.unreachable, 1, "{listing:?}");
+    // Named with the deadline it ran out of, and retryable: what was
+    // abandoned is a read.
+    assert_eq!(
+        listing.unreachable,
+        [UnreachableHost {
+            host: "wedged".to_owned(),
+            error: "read on wedged did not finish within its 3000 ms deadline".to_owned(),
+            retryable: true,
+        }],
+        "{listing:?}"
+    );
     assert!(listing.prune_failed.is_empty(), "{listing:?}");
     assert_eq!(listing.rows.len(), 1, "{listing:?}");
     assert_eq!(listing.rows[0].host, "fine");
@@ -151,9 +161,10 @@ async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_pr
     // The sweep ran unbounded before the bounded poll, so one host whose
     // prune never answered held every face's `jobs` that asked for
     // retention. With the bound the sweep is a named retention failure,
-    // the host still answers its poll, and the other host's rows stay.
+    // the host still answers its poll, and the other host's rows stay. A
+    // host that is down fails both, and is named once, as unreachable.
     let transport = WedgedSweep {
-        inner: crate::transport::LocalTransport::new(),
+        inner: crate::transport::LocalTransport::new().with_unreachable("sweep-down"),
         wedged_scans: AtomicUsize::new(0),
     };
     let client = crate::jobs::JobClient::new(&transport);
@@ -173,7 +184,7 @@ async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_pr
         )
         .await
         .unwrap();
-    let hosts = [fine.clone(), host("sweep")];
+    let hosts = [fine.clone(), host("sweep"), host("sweep-down")];
 
     let listing = tokio::time::timeout(
         Duration::from_secs(30),
@@ -181,7 +192,7 @@ async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_pr
             &client,
             &hosts,
             crate::launch::PollScope::All,
-            2,
+            3,
             super::Retention::Days(7),
             None,
             &hosts,
@@ -195,7 +206,15 @@ async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_pr
 
     assert!(transport.wedged_scans.load(Ordering::SeqCst) > 0);
     assert_eq!(listing.prune_failed, ["sweep"], "{listing:?}");
-    assert_eq!(listing.unreachable, 0, "{listing:?}");
+    assert_eq!(
+        listing.unreachable,
+        [UnreachableHost {
+            host: "sweep-down".to_owned(),
+            error: "could not reach sweep-down: simulated unreachable host".to_owned(),
+            retryable: true,
+        }],
+        "{listing:?}"
+    );
     assert_eq!(listing.rows.len(), 1, "{listing:?}");
     assert_eq!(listing.rows[0].host, "sweep-fine");
     assert_eq!(listing.rows[0].job_id, job);
@@ -216,6 +235,104 @@ async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_pr
             )) if host == "sweep"
         ),
         "{elapsed:?}"
+    );
+}
+
+/// Fails every host in its own way: `down` never connects, `locked` refuses
+/// the credentials, and `refusing` answers its capability probe and then
+/// fails the poll on the target. No host runs a shell.
+struct Unpollable {
+    refusing_calls: AtomicUsize,
+}
+
+impl crate::transport::Transport for Unpollable {
+    fn exec<'a>(
+        &'a self,
+        host: &'a crate::Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+    > {
+        let outcome = match host.name.as_str() {
+            "down" => Err(crate::transport::TransportError::Unreachable {
+                host: host.name.clone(),
+                message: "connection refused".to_owned(),
+            }),
+            "locked" => Err(crate::transport::TransportError::AuthFailed {
+                host: host.name.clone(),
+                message: "publickey".to_owned(),
+            }),
+            _ if self.refusing_calls.fetch_add(1, Ordering::SeqCst) == 0 => {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: format!(
+                        "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
+                        host.name
+                    ),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            }
+            _ => Ok(crate::transport::ExecOutcome {
+                exit: Some(1),
+                stdout: String::new(),
+                stderr: "permission denied\n".to_owned(),
+                truncated: false,
+            }),
+        };
+        Box::pin(std::future::ready(outcome))
+    }
+}
+
+#[tokio::test]
+async fn a_listing_names_each_host_it_could_not_poll_and_whether_to_ask_again() {
+    // A listing names its incomplete reads. A count told a reader
+    // that two of three hosts were missing and not which two or why, so a
+    // flaky host and a revoked key read the same. Each row carries the
+    // failure's own sentence and the transport's verdict on a retry: only
+    // a host that never connected is worth asking again; refused
+    // credentials and a target that answered with a failure are not.
+    let transport = Unpollable {
+        refusing_calls: AtomicUsize::new(0),
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let hosts = [host("down"), host("locked"), host("refusing")];
+
+    let listing = super::list_jobs_within(
+        &client,
+        &hosts,
+        crate::launch::PollScope::Active,
+        3,
+        super::Retention::Skip,
+        None,
+        &hosts,
+        Duration::ZERO,
+    )
+    .await;
+
+    assert!(listing.rows.is_empty(), "{listing:?}");
+    assert_eq!(
+        listing.unreachable,
+        [
+            UnreachableHost {
+                host: "down".to_owned(),
+                error: "could not reach down: connection refused".to_owned(),
+                retryable: true,
+            },
+            UnreachableHost {
+                host: "locked".to_owned(),
+                error: "authentication failed for locked: publickey".to_owned(),
+                retryable: false,
+            },
+            UnreachableHost {
+                host: "refusing".to_owned(),
+                error: "poll on refusing failed with exit 1: permission denied".to_owned(),
+                retryable: false,
+            },
+        ],
+        "{listing:?}"
     );
 }
 
@@ -279,5 +396,39 @@ fn coordinated_job_record_serializes_its_run_id_and_diagnostic() {
             .get("run_id_error")
             .and_then(serde_json::Value::as_str),
         Some("coordinated metadata is missing run_id")
+    );
+}
+
+#[test]
+fn an_unreachable_host_is_sent_as_its_name_its_sentence_and_its_retry_verdict() {
+    // `jobs --json` and `GET /api/v1/jobs` name each host they could
+    // not poll with this one row, so the two faces cannot drift. Two hosts
+    // with opposite verdicts, so neither value of `retryable` can be a
+    // constant.
+    let down = UnreachableHost {
+        host: "down".to_owned(),
+        error: "could not reach down: connection refused".to_owned(),
+        retryable: true,
+    };
+    let locked = UnreachableHost {
+        host: "locked".to_owned(),
+        error: "authentication failed for locked: publickey".to_owned(),
+        retryable: false,
+    };
+    assert_eq!(
+        down.to_json(),
+        serde_json::json!({
+            "host": "down",
+            "error": "could not reach down: connection refused",
+            "retryable": true,
+        })
+    );
+    assert_eq!(
+        locked.to_json(),
+        serde_json::json!({
+            "host": "locked",
+            "error": "authentication failed for locked: publickey",
+            "retryable": false,
+        })
     );
 }

@@ -544,6 +544,10 @@ async fn submit_gang_shared(
     authority: &spacedeck::token::TokenAuthority,
     run_id: &spacedeck::run::RunId,
 ) -> Result<(ExitCode, Placement), CliError> {
+    // A drain listens from before the claim, the hook and the launch until
+    // its watch, which detaches at once on a Ctrl-C received meanwhile. The
+    // launch itself is never abandoned midway: the core owns its unwind.
+    let interrupt = context.args.drain.then(drain::Interrupt::listen);
     let observer = GangObserver::default();
     let submitted = spacedeck::schedule::submit_prepared_with_run_authority_and_hook(
         client,
@@ -593,7 +597,15 @@ async fn submit_gang_shared(
         )
         .with_code(ErrorCode::Internal)),
         spacedeck::schedule::SubmittedSubmission::Gang(report) => {
-            finish_gang_submission(context, prepared, *report, authority, &submitted.run_id).await
+            finish_gang_submission(
+                context,
+                prepared,
+                *report,
+                authority,
+                &submitted.run_id,
+                interrupt,
+            )
+            .await
         }
     }
 }
@@ -656,13 +668,15 @@ fn report_gang_failure(
     (code, Placement::of(&prepared.expression, &prepared.hosts))
 }
 
-/// Presents a successful gang admission and optionally supervises its ranks.
+/// Presents a successful gang admission and, given a drain's `interrupt`
+/// listener, supervises its ranks.
 async fn finish_gang_submission(
     context: &SubmitContext<'_>,
     prepared: &spacedeck::schedule::PreparedGang,
     report: spacedeck::schedule::GangSubmitReport,
     authority: &spacedeck::token::TokenAuthority,
     run_id: &spacedeck::run::RunId,
+    interrupt: Option<drain::Interrupt>,
 ) -> Result<(ExitCode, Placement), CliError> {
     admission::show_admission(
         context.cli,
@@ -713,17 +727,19 @@ async fn finish_gang_submission(
         }
     }
 
-    let code = if context.args.drain {
-        supervise_gang(
-            context,
-            &prepared.manifest,
-            &prepared.hosts,
-            authority,
-            run_id,
-        )
-        .await?
-    } else {
-        ExitCode::Success
+    let code = match interrupt {
+        Some(interrupt) => {
+            supervise_gang(
+                context,
+                &prepared.manifest,
+                &prepared.hosts,
+                authority,
+                run_id,
+                interrupt,
+            )
+            .await?
+        }
+        None => ExitCode::Success,
     };
     Ok((code, Placement::of(&prepared.expression, &prepared.hosts)))
 }
@@ -778,6 +794,7 @@ pub(super) fn submit_options(
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
         sampler: Some(std::sync::Arc::new(placement_sampler(config))),
+        wall_clock: None,
     }
 }
 
@@ -860,6 +877,7 @@ async fn supervise_gang(
     selected_hosts: &[Host],
     authority: &spacedeck::token::TokenAuthority,
     run_id: &spacedeck::run::RunId,
+    mut interrupt: drain::Interrupt,
 ) -> Result<ExitCode, CliError> {
     let watch_args = WatchArgs {
         gang_id: manifest.manifest.name.clone(),
@@ -885,6 +903,7 @@ async fn supervise_gang(
             selected_hosts,
             run_id,
             spacedeck::ops::ReadBounds::of(context.config),
+            &mut interrupt,
         )
         .await
     }

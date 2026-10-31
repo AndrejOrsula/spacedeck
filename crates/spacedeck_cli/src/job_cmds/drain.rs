@@ -46,9 +46,52 @@ pub(super) fn warn_to_stderr(message: &str) {
 pub(super) async fn drain_until_interrupted<T, E>(
     drain: impl std::future::Future<Output = Result<T, E>>,
 ) -> Option<Result<T, E>> {
+    // Listening before the drain is first polled, so before its first launch.
+    let mut interrupt = Interrupt::listen();
     tokio::select! {
         report = drain => Some(report),
-        _ = tokio::signal::ctrl_c() => None,
+        () = interrupt.received() => None,
+    }
+}
+
+/// Waits for Ctrl-C: `tokio::signal::ctrl_c()`, boxed so it can be held.
+type CtrlC = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+
+/// One Ctrl-C listener for the whole of a command, listening from the moment
+/// it is made.
+///
+/// `tokio::signal::ctrl_c` is an `async fn`: it installs the handler and
+/// subscribes only when first polled, and until a handler is installed
+/// Ctrl-C keeps the default disposition and kills the process. Tokio also
+/// delivers a signal only to the listeners that exist when it arrives, so one
+/// that lands between dropping a `ctrl_c()` and polling the next is lost. A
+/// gang `submit --drain` first listened in its watch, after the launch and
+/// the `launched` record, so an interrupt in between killed it by signal,
+/// with no closing summary and no exit 4.
+pub(super) struct Interrupt(Option<CtrlC>);
+
+impl Interrupt {
+    /// Installs the handler and subscribes now, before the caller's next step.
+    pub(super) fn listen() -> Self {
+        let mut ctrl_c: CtrlC = Box::pin(tokio::signal::ctrl_c());
+        // The first poll is what registers. Only a handler that could not be
+        // installed finishes it, and that counts as received, as it did for
+        // every `select!` on `ctrl_c()` this replaces.
+        let waker = std::task::Waker::noop();
+        let registered = ctrl_c
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+            .is_pending();
+        Self(registered.then_some(ctrl_c))
+    }
+
+    /// Resolves at the first Ctrl-C since [`Self::listen`], at once if it has
+    /// already arrived. Cancel-safe: dropped unfinished, it keeps listening.
+    pub(super) async fn received(&mut self) {
+        if let Some(ctrl_c) = self.0.as_mut() {
+            let _ = ctrl_c.as_mut().await;
+            self.0 = None;
+        }
     }
 }
 

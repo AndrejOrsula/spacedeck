@@ -33,12 +33,6 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(8);
 const CLEANUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CHILD_OUTPUT: usize = 8 * 1024 * 1024;
 
-struct Sentinel {
-    path: PathBuf,
-    present: bool,
-    bytes: Vec<u8>,
-}
-
 struct Spawned {
     child: Child,
     stdout_path: PathBuf,
@@ -108,7 +102,7 @@ struct Fixture {
     tmux_socket: PathBuf,
     ssh_calls: PathBuf,
     gpu_calls: PathBuf,
-    operator_sentinels: Vec<Sentinel>,
+    state_sentinels: spacedeck_test_support::Sentinels,
     user: String,
 }
 
@@ -258,6 +252,13 @@ into = "~/pulled/{{host}}/"
             target = target_root.display(),
         );
         std::fs::write(&config, config_text).expect("write fixture config");
+        // Every child runs with XDG_STATE_HOME set, so spacedeck's state must
+        // land there and never in HOME's default location. Watching that
+        // default proves the redirection without reading the account's real
+        // state, which other spacedeck users change; an audit record in
+        // the private state home shows the state did land there.
+        let state_sentinels =
+            spacedeck_test_support::Sentinels::capture(&home.join(".local/state"));
 
         Self {
             root,
@@ -277,7 +278,7 @@ into = "~/pulled/{{host}}/"
             tmux_socket,
             ssh_calls,
             gpu_calls,
-            operator_sentinels: operator_sentinels(),
+            state_sentinels,
             user,
         }
     }
@@ -398,28 +399,9 @@ into = "~/pulled/{{host}}/"
         }
     }
 
-    fn assert_operator_untouched(&self) {
-        for sentinel in &self.operator_sentinels {
-            assert_eq!(
-                sentinel.present,
-                sentinel.path.exists(),
-                "operator sentinel presence changed: {}",
-                sentinel.path.display()
-            );
-            if sentinel.present {
-                assert_eq!(
-                    sentinel.bytes,
-                    std::fs::read(&sentinel.path).unwrap_or_else(|error| {
-                        panic!(
-                            "read operator sentinel {}: {error}",
-                            sentinel.path.display()
-                        )
-                    }),
-                    "operator sentinel changed: {}",
-                    sentinel.path.display()
-                );
-            }
-        }
+    fn assert_state_redirected(&self) {
+        self.state_sentinels.assert_unchanged();
+        spacedeck_test_support::assert_audited(&self.state);
     }
 
     fn active_jobs(&self) -> Vec<String> {
@@ -1215,7 +1197,7 @@ fn local_cli_run_stream_emits_framed_ndjson_for_success_and_failures() {
     assert_eq!(failure_summary["summary"]["failed"], 2);
     assert_eq!(failure_summary["summary"]["unreachable"], 0);
 
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
     assert!(
         fixture.active_jobs().is_empty(),
         "stream run left private active jobs"
@@ -1350,7 +1332,7 @@ command = ["true"]
         fixture.active_jobs().is_empty(),
         "run selection fixture left active jobs"
     );
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
 #[test]
@@ -1500,7 +1482,7 @@ command = ["true"]
             .all(|line| { !matches!(line["type"].as_str(), Some("worker_exited" | "summary")) }),
         "an explicit unknown selector must not emit a legacy watch event: {explicit_lines:?}"
     );
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
 #[test]
@@ -1571,7 +1553,7 @@ command = ["true"]
             "wrong-kind refusal lost its established message: {error}"
         );
     }
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
 #[test]
@@ -2200,7 +2182,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
         "local attach used ssh: {attach}"
     );
 
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
     assert!(
         !fixture.ssh_calls.exists()
             || std::fs::read(&fixture.ssh_calls)
@@ -2299,7 +2281,7 @@ mkpath = true
                 .is_empty(),
         "local dollar sync invoked SSH"
     );
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
 /// Installed by a child process so this process never holds a writable
@@ -2335,36 +2317,6 @@ fn shell_quote(path: &Path) -> String {
 
 fn toml_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('\"', "\\\""))
-}
-
-fn operator_sentinels() -> Vec<Sentinel> {
-    let mut bases = Vec::new();
-    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-        bases.push(PathBuf::from(path));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        bases.push(PathBuf::from(home).join(".local/state"));
-    }
-    bases.sort();
-    bases.dedup();
-    bases
-        .into_iter()
-        .flat_map(|base| {
-            [
-                base.join("spacedeck/audit.jsonl"),
-                base.join("spacedeck/usage.tsv"),
-                base.join("spacedeck/ledger.jsonl"),
-            ]
-        })
-        .map(|path| {
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            Sentinel {
-                present: path.is_file(),
-                path,
-                bytes,
-            }
-        })
-        .collect()
 }
 
 fn one_json(output: &Output, args: &[&str]) -> Value {
@@ -2650,7 +2602,7 @@ fn local_cli_run_pick_runs_on_one_host_and_names_every_exclusion() {
     }
     let output = fixture.run(&["run", "--pick", "--diff", "--on", "@all", "--", "true"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
 /// A pick the render then refuses. Once `placement` is written the
@@ -2822,7 +2774,7 @@ fn local_cli_run_skips_reserved_hosts_and_refuses_an_impostor() {
     );
     assert_eq!(body["results"][0]["retryable"], false, "{body}");
     assert!(!marker.exists(), "the impostor ran the command");
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
 /// A UTC host window that opens two hours from now and closes an hour later,
@@ -2960,7 +2912,7 @@ fn local_cli_run_starts_nothing_on_a_host_outside_its_window() {
         .find(|host| host["name"] == "windowed")
         .expect("windowed host listed");
     assert_eq!(windowed["window"]["tz"], "UTC", "{windowed}");
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
 /// Placement windows also apply to copy, wake, shell and attach. These
@@ -3051,7 +3003,7 @@ fn local_cli_pushes_wakes_and_logins_refuse_a_host_outside_its_window() {
         "sync-payload\n"
     );
     fixture.assert_success(&["--json", "jobs", "--on", "windowed", "--all"]);
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
 /// Writes a one-rank gang manifest on `local` that pushes before and pulls
@@ -3114,65 +3066,122 @@ fn local_cli_settled_gang_drain_runs_sync_after() {
     );
     assert_eq!(events[pulled]["ok"], true, "{events:?}");
     assert!(fixture.home.join("pulled").exists(), "nothing was pulled");
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
 }
 
-/// A gang `submit --drain` interrupted while its rank still runs.
-/// The watch detaches and the rank keeps running, so the manifest's
-/// `sync_after`, which runs once the last rank is terminal, must not run.
-/// It used to: Ctrl-C started the pull of results that did not exist yet.
-#[test]
-fn local_cli_interrupted_gang_drain_skips_sync_after() {
-    let fixture = Fixture::new();
-    let marker = fixture.root.join("gang-rank-started");
-    let manifest = write_gang_drain_manifest(
-        &fixture,
-        "interrupted-gang",
-        47391,
-        &format!("touch {}; sleep 60", shell_quote(&marker)),
-    );
-    let path = manifest.to_str().expect("gang manifest path utf8");
-    let args = ["--json", "submit", "--drain", path].map(str::to_owned);
-    let mut submit = fixture.spawn_captured(&args);
-    // Both waits end as soon as the rank starts or the drain exits; the
-    // bound is the settled test's, because a loaded workspace run can take
-    // longer than `WATCH_TIMEOUT` to start a gang.
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while !marker.is_file() {
-        let exited = submit.child.try_wait().expect("poll the gang drain");
+/// Waits until the captured child's stdout holds a complete line that
+/// `wanted` accepts, and fails with its output if the child exits or
+/// `timeout` passes first.
+fn wait_for_stdout_line(spawned: &mut Spawned, timeout: Duration, wanted: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let stdout = String::from_utf8_lossy(&read_child_file(&spawned.stdout_path)).into_owned();
+        let complete = stdout.rsplit_once('\n').map_or("", |(lines, _)| lines);
+        if complete.lines().any(&wanted) {
+            return;
+        }
+        let exited = spawned.child.try_wait().expect("poll the captured child");
         if exited.is_some() || Instant::now() >= deadline {
-            let _ = submit.child.kill();
+            let _ = spawned.child.kill();
             panic!(
-                "the gang rank never started ({exited:?})\nstdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&read_child_file(&submit.stdout_path)),
-                String::from_utf8_lossy(&read_child_file(&submit.stderr_path)),
+                "the awaited line never appeared ({exited:?})\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&read_child_file(&spawned.stderr_path)),
             );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    // The rank runs; give the watch time to attach before interrupting it.
-    std::thread::sleep(Duration::from_secs(3));
+}
+
+/// [`wait_for_stdout_line`] for an NDJSON record that `wanted` accepts.
+fn wait_for_stdout_record(
+    spawned: &mut Spawned,
+    timeout: Duration,
+    wanted: impl Fn(&Value) -> bool,
+) {
+    wait_for_stdout_line(spawned, timeout, |line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|record| wanted(&record))
+    });
+}
+
+/// Sends SIGINT to the captured child, as a Ctrl-C at its terminal would.
+fn send_sigint(spawned: &Spawned) {
     let kill = if Path::new("/usr/bin/kill").is_file() {
         "/usr/bin/kill"
     } else {
         "/bin/kill"
     };
     let signal = Command::new(kill)
-        .args(["-INT", &submit.child.id().to_string()])
+        .args(["-INT", &spawned.child.id().to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .expect("interrupt the gang drain");
-    assert_eq!(signal.code(), Some(0), "kill of the gang drain failed");
+        .expect("send SIGINT");
+    assert_eq!(signal.code(), Some(0), "kill -INT failed");
+}
+
+/// A gang `submit --drain` interrupted while its rank still runs.
+/// The watch detaches and the rank keeps running, so the manifest's
+/// `sync_after`, which runs once the last rank is terminal, must not run.
+/// It used to: Ctrl-C started the pull of results that did not exist yet.
+///
+/// The interrupt goes in the moment the `launched` record is written, with
+/// no pause for the watch to attach: a Ctrl-C at any point of the drain is
+/// the operator's, and used to kill the process by signal when it arrived
+/// before the watch first listened.
+#[test]
+fn local_cli_interrupted_gang_drain_skips_sync_after() {
+    assert_gang_drain_interrupted_at(47391, |record| record["launched"][0]["job_id"].is_string());
+}
+
+/// A gang `submit --drain` interrupted at `sync_before`'s record, which is
+/// written before the launch. The launch is never abandoned midway, so it
+/// completes, and the watch then detaches at once: the drain still ends
+/// cancelled, exit 4, without `sync_after`.
+#[test]
+fn local_cli_gang_drain_interrupted_before_launch_ends_cancelled() {
+    assert_gang_drain_interrupted_at(47393, |record| {
+        record["command"] == "sync" && record["profile"] == "push-local"
+    });
+}
+
+/// Interrupts a one-rank gang `submit --drain` as soon as a stdout record
+/// satisfies `when`, and checks that it ends as an interrupted drain does.
+fn assert_gang_drain_interrupted_at(port: u16, when: impl Fn(&Value) -> bool) {
+    let fixture = Fixture::new();
+    let manifest = write_gang_drain_manifest(&fixture, "interrupted-gang", port, "sleep 60");
+    let path = manifest.to_str().expect("gang manifest path utf8");
+    let args = ["--json", "submit", "--drain", path].map(str::to_owned);
+    let mut submit = fixture.spawn_captured(&args);
+    // The bound is the settled test's, because a loaded workspace run can
+    // take longer than `WATCH_TIMEOUT` to start a gang.
+    wait_for_stdout_record(&mut submit, COMMAND_TIMEOUT, when);
+    send_sigint(&submit);
     let output = wait_captured(submit, COMMAND_TIMEOUT, "gang submit --drain");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(4), "{stderr}");
     let events = parse_json_lines(&output, &["--json", "submit"]);
-    let job_id = events
+    let job_id = launched_job_id(&events);
+    assert_gang_stream_interrupted(&fixture, &output, &events, &job_id);
+}
+
+/// The job id of the rank a one-rank gang submit's `launched` record names.
+fn launched_job_id(events: &[Value]) -> String {
+    events
         .iter()
         .find_map(|event| event["launched"][0]["job_id"].as_str())
         .unwrap_or_else(|| panic!("no launch record: {events:?}"))
-        .to_owned();
+        .to_owned()
+}
+
+/// Checks that an interrupted gang stream ended as an interrupt does: exit
+/// 4, closed by a `cancelled` summary, without `sync_after`, and its rank
+/// still running. Cancels the rank afterwards.
+fn assert_gang_stream_interrupted(
+    fixture: &Fixture,
+    output: &Output,
+    events: &[Value],
+    job_id: &str,
+) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stderr}");
     let summary = events
         .iter()
         .find(|event| event["type"] == "summary")
@@ -3184,16 +3193,7 @@ fn local_cli_interrupted_gang_drain_skips_sync_after() {
             .iter()
             .any(|event| event["command"] == "sync" && event["profile"] == "pull-local");
 
-    let cancel = [
-        "--json", "cancel", &job_id, "--on", "local", "--grace", "1s",
-    ]
-    .map(str::to_owned);
-    let cancelled = fixture.run_owned(&cancel);
-    assert!(
-        matches!(cancelled.status.code(), Some(0 | 4)),
-        "cancel failed: {cancelled:?}"
-    );
-    fixture.wait_for_no_active_jobs();
+    cancel_detached_rank(fixture, job_id);
     assert!(
         !ran,
         "sync_after ran although the gang had not settled: {events:?}"
@@ -3203,5 +3203,130 @@ fn local_cli_interrupted_gang_drain_skips_sync_after() {
         Some(&Value::from("summary")),
         "the summary closes the stream"
     );
-    fixture.assert_operator_untouched();
+    fixture.assert_state_redirected();
+}
+
+/// Checks that a detached watch left the rank running, then cancels it and
+/// waits until no job is active.
+fn cancel_detached_rank(fixture: &Fixture, job_id: &str) {
+    let detail = fixture.json(&["--json", "job", job_id, "--on", "local"]);
+    let cancel = ["--json", "cancel", job_id, "--on", "local", "--grace", "1s"].map(str::to_owned);
+    let cancelled = fixture.run_owned(&cancel);
+    assert!(
+        matches!(cancelled.status.code(), Some(0 | 4)),
+        "cancel failed: {cancelled:?}"
+    );
+    fixture.wait_for_no_active_jobs();
+    assert_eq!(
+        detail["status"], "running",
+        "the interrupt stopped the rank: {detail}"
+    );
+}
+
+/// Submits a one-rank gang whose rank runs until cancelled, without a
+/// drain, and returns its run and rank identities.
+fn submit_running_gang(fixture: &Fixture, name: &str, port: u16) -> (String, String) {
+    let manifest = write_gang_drain_manifest(fixture, name, port, "sleep 60");
+    let path = manifest.to_str().expect("gang manifest path utf8");
+    let events = fixture.json_lines(&["--json", "submit", path]);
+    let run_id = events
+        .iter()
+        .find_map(|event| event["run_id"].as_str())
+        .unwrap_or_else(|| panic!("no run id: {events:?}"))
+        .to_owned();
+    (run_id, launched_job_id(&events))
+}
+
+/// A gang `resume` interrupted the moment its head record is written. The
+/// stream has begun, so the Ctrl-C detaches the watch and the stream closes
+/// cancelled, exit 4, without `sync_after`. The watch used to listen
+/// only once it first polled, so this Ctrl-C killed the process by signal,
+/// or, with SIGINT inherited as ignored, went unseen while the watch ran on.
+#[test]
+fn local_cli_gang_resume_interrupted_at_its_head_ends_cancelled() {
+    let fixture = Fixture::new();
+    let (run_id, job_id) = submit_running_gang(&fixture, "resumed-gang", 47394);
+    let args = [
+        "--json",
+        "resume",
+        "resumed-gang",
+        "--run-id",
+        &run_id,
+        "--on",
+        "local",
+    ]
+    .map(str::to_owned);
+    let mut resume = fixture.spawn_captured(&args);
+    wait_for_stdout_record(&mut resume, COMMAND_TIMEOUT, |record| {
+        record["command"] == "resume" && record["type"] == "manifest"
+    });
+    send_sigint(&resume);
+    let output = wait_captured(resume, COMMAND_TIMEOUT, "gang resume");
+    let events = parse_json_lines(&output, &["--json", "resume"]);
+    assert!(
+        events.iter().all(|event| event["run_id"] == run_id),
+        "every record carries the resumed run: {events:?}"
+    );
+    assert_gang_stream_interrupted(&fixture, &output, &events, &job_id);
+}
+
+/// `watch` of a coordinated gang interrupted once it has attached: the
+/// watch says it detached, exits 4, and leaves the rank running.
+#[test]
+fn local_cli_interrupted_gang_watch_detaches() {
+    let fixture = Fixture::new();
+    let (run_id, job_id) = submit_running_gang(&fixture, "watched-gang", 47395);
+    let args = ["watch", "watched-gang", "--on", "local", "--interval", "1"].map(str::to_owned);
+    let mut watch = fixture.spawn_captured(&args);
+    wait_for_stdout_line(&mut watch, COMMAND_TIMEOUT, |line| {
+        line.starts_with("watching gang watched-gang")
+    });
+    send_sigint(&watch);
+    let output = wait_captured(watch, COMMAND_TIMEOUT, "gang watch");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stdout}{stderr}");
+    assert_eq!(
+        stdout.lines().next(),
+        Some(format!("run {run_id}").as_str()),
+        "the watch names the selected run first: {stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "watch detached; gang watched-gang remains running"),
+        "{stdout}"
+    );
+    cancel_detached_rank(&fixture, &job_id);
+    fixture.assert_state_redirected();
+}
+
+/// A gang `submit` repeated with its token once the first has completed
+/// submits nothing and answers with the run the token already owns.
+#[test]
+fn local_cli_gang_resubmit_with_its_token_is_idempotent() {
+    let fixture = Fixture::new();
+    let manifest = write_gang_drain_manifest(&fixture, "token-gang", 47396, "true");
+    let path = manifest.to_str().expect("gang manifest path utf8");
+    let args = ["--json", "submit", "--drain", "--token", "gang-token", path];
+    let first = fixture.json_lines(&args);
+    let run_id = first
+        .iter()
+        .find_map(|event| event["run_id"].as_str())
+        .unwrap_or_else(|| panic!("no run id: {first:?}"))
+        .to_owned();
+    let job_id = launched_job_id(&first);
+
+    let again = fixture.json(&args);
+    assert_eq!(again["command"], "submit", "{again}");
+    assert_eq!(again["idempotent"], true, "{again}");
+    assert_eq!(again["token"], "gang-token", "{again}");
+    assert_eq!(again["run_id"], run_id, "a token retry keeps its run");
+    let jobs = fixture.json(&["--json", "jobs", "--on", "local", "--all"]);
+    assert_eq!(
+        jobs["summary"]["total"], 1,
+        "the retry launched again: {jobs}"
+    );
+    assert_eq!(jobs["results"][0]["job_id"], job_id, "{jobs}");
+    fixture.assert_state_redirected();
 }

@@ -2157,7 +2157,7 @@ fn only_a_definite_end_counts_as_a_stopped_cancel() {
     }
 }
 
-/// The active listing says how many hosts it could not see.
+/// The active listing says how many hosts it could not see, and which.
 #[tokio::test]
 async fn job_status_listings_count_the_hosts_they_could_not_read() {
     let base = scratch("status-unreachable");
@@ -2172,9 +2172,28 @@ async fn job_status_listings_count_the_hosts_they_could_not_read() {
     let active = deck.job_status(Parameters(status(None))).await.unwrap().0;
     let json = serde_json::to_value(&active).unwrap();
     assert_eq!(json["unreachable"], 1, "{json}");
+    assert_eq!(
+        json["unreachable_hosts"],
+        serde_json::json!(["down"]),
+        "{json}"
+    );
     // The sweep travels with the listing. A host that could not be polled
     // is counted once, as unreachable, and not again as a failed prune.
     assert_eq!(json["prune_failed"], serde_json::json!([]), "{json}");
+
+    // Every host polled: the count is still there, the list is not.
+    let active = deck
+        .job_status(Parameters(super::JobStatusArgs {
+            hosts: Some("h1".to_owned()),
+            ..status(None)
+        }))
+        .await
+        .unwrap()
+        .0;
+    let json = serde_json::to_value(&active).unwrap();
+    assert_eq!(json["ok"], true, "{json}");
+    assert_eq!(json["unreachable"], 0, "{json}");
+    assert!(json.get("unreachable_hosts").is_none(), "{json}");
 
     let manifest = deck
         .job_status(Parameters(status(Some("resume-matrix"))))

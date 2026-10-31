@@ -403,6 +403,11 @@ pub struct SubmitOptions {
     /// New submissions choose their run identity from the token or mint an
     /// independent identity; callers cannot select or reuse an arbitrary ID.
     pub run_id: Option<crate::run::RunId>,
+    /// Injected wall clock for window evaluation; absent uses the real clock.
+    ///
+    /// One clock judges a gang's admission, its reservation and its first
+    /// rank submit, and the drain a matrix submit runs.
+    pub wall_clock: Option<fn() -> jiff::Timestamp>,
 }
 
 /// What a submit did.

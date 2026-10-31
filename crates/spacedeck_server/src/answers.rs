@@ -705,6 +705,10 @@ pub struct ActiveJobs {
     /// a fleet with its only busy host down answered an empty list that
     /// looked complete.
     pub unreachable: usize,
+    /// The hosts behind `unreachable`, sorted by name. Absent when every host
+    /// was polled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_hosts: Vec<String>,
     /// Hosts whose retention sweep failed, as `GET /api/v1/jobs` names them.
     pub prune_failed: Vec<String>,
 }

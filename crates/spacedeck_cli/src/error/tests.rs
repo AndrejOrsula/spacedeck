@@ -232,6 +232,21 @@ fn session_peek_transport_keeps_the_source_host_and_retryability_when_wrapped() 
 }
 
 #[test]
+fn an_identity_mismatch_names_its_host_and_is_never_retryable() {
+    // Asking again reaches the same machine.
+    let error = CliError::from(JobClientError::IdentityMismatch {
+        host: "queue3".to_owned(),
+        field: "machine_id",
+        expected: "a".to_owned(),
+        probed: "b".to_owned(),
+    });
+    assert_eq!(error.code, Some(ErrorCode::IdentityMismatch));
+    assert_eq!(error.exit, ExitCode::Usage);
+    assert_eq!(error.host.as_deref(), Some("queue3"));
+    assert_eq!(error.retryable, Some(false));
+}
+
+#[test]
 fn peek_remote_failure_retains_its_host_in_the_cli_error() {
     let error = CliError::from(JobClientError::RemoteFailed {
         operation: "peek".to_owned(),

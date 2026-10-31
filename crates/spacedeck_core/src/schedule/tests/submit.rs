@@ -1595,3 +1595,542 @@ fn a_preparation_failure_says_which_stage_failed() {
     .unwrap_err();
     assert!(matches!(error, PrepareError::Expand(_)), "{error}");
 }
+
+/// Every job on each of `hosts`, sorted, so a test can say what started there.
+#[cfg(all(feature = "system", target_os = "linux"))]
+async fn jobs_on(client: &JobClient<'_>, hosts: &[Host]) -> Vec<(String, JobId)> {
+    let mut jobs = Vec::new();
+    for target in hosts {
+        let poll = client
+            .poll_scoped(target, &[], crate::launch::PollScope::All)
+            .await
+            .unwrap();
+        jobs.extend(
+            poll.jobs
+                .into_iter()
+                .map(|observation| (target.name.clone(), observation.id)),
+        );
+    }
+    jobs.sort_by(|left, right| (&left.0, left.1.as_str()).cmp(&(&right.0, right.1.as_str())));
+    jobs.dedup();
+    jobs
+}
+
+/// A private mode-0700 scratch state root for one local test host.
+#[cfg(all(feature = "system", target_os = "linux"))]
+fn private_root(label: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-{label}-{}", JobId::mint()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    root
+}
+
+/// The launcher runs its caller's fence once, before any rank submits: a
+/// fence that refuses launches no rank and returns its refusal unchanged,
+/// and without one the same gang launches as it always has. That the fence
+/// follows the hostfile publication is the windowed gang test's to show.
+#[cfg(all(feature = "system", target_os = "linux"))]
+#[tokio::test]
+async fn a_refusing_gang_launch_fence_submits_no_rank() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Ranks(Vec<u32>);
+    impl crate::jobs::GangAcknowledgementSink for Ranks {
+        fn acknowledged(
+            &mut self,
+            acknowledgement: crate::jobs::GangRankAcknowledgement,
+        ) -> crate::transport::BoxFuture<'_, Result<(), JobClientError>> {
+            self.0.push(acknowledgement.rank);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let root = private_root("gang-fence");
+    let mut target = host("fence", &[], 0);
+    target.peer_addr = Some("127.0.0.1".to_owned());
+    target.state_root = Some(root.to_string_lossy().into_owned());
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'fenced'\nkind = 'gang'\non = 'fence'\nworkers = 2\n\
+         placement = 'pack'\non_worker_exit = 'ignore'\n[job]\ncommand = ['true']\n\
+         slots_per_job = 0",
+    )
+    .unwrap();
+    let plan = crate::gang::GangPlan::from_manifest(&manifest).unwrap();
+    let admission = plan.admit(&[(target.clone(), 0)], &|_, _| true).unwrap();
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let fenced = AtomicUsize::new(0);
+    let refusal = JobClientError::GangHostClosed {
+        rank: 1,
+        host: target.name.clone(),
+        reason: "host window closed".to_owned(),
+    };
+    let refuse = || {
+        fenced.fetch_add(1, Ordering::SeqCst);
+        Err(refusal.clone())
+    };
+    let options = crate::jobs::GangLaunchOptions::default();
+    let environment = crate::env::CapturedEnvironment::default();
+    let request = crate::jobs::GangLaunchRequest {
+        hosts: std::slice::from_ref(&target),
+        plan: &plan,
+        admission: &admission,
+        gang_id: "fenced",
+        submission_id: "submission-fenced",
+        created_at_ms: 1_700_000_000_000,
+        options: &options,
+        effective_environment: &environment,
+        before_first_submit: Some(&refuse),
+    };
+    let mut acknowledged = Ranks(Vec::new());
+    let refused = client
+        .launch_gang_request(&request, &mut acknowledged)
+        .await;
+    let after_refusal = jobs_on(&client, std::slice::from_ref(&target)).await;
+    let unfenced = crate::jobs::GangLaunchRequest {
+        before_first_submit: None,
+        ..request
+    };
+    let launched = client
+        .launch_gang_request(&unfenced, &mut acknowledged)
+        .await;
+    let after_launch = jobs_on(&client, std::slice::from_ref(&target)).await;
+    for (_, id) in &after_launch {
+        await_quiescent_job(&client, &target, id).await;
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(refused.unwrap_err(), refusal);
+    assert_eq!(fenced.load(Ordering::SeqCst), 1, "the fence runs once");
+    assert_eq!(after_refusal, [], "a refusing fence must start no rank");
+    let launched = launched.expect("an unfenced launch starts the gang");
+    assert_eq!(
+        launched.iter().map(|(rank, ..)| *rank).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_eq!(acknowledged.0, [0, 1]);
+    let mut started: Vec<(String, JobId)> = launched
+        .into_iter()
+        .map(|(_, host, id, _)| (host, id))
+        .collect();
+    started.sort_by(|left, right| (&left.0, left.1.as_str()).cmp(&(&right.0, right.1.as_str())));
+    assert_eq!(after_launch, started);
+}
+
+/// A local transport for a windowed gang. It can move the test's clock past
+/// a window's closing while rank 0's hostfile is being published, the last
+/// awaited target work before the first rank submit, and fail the first run
+/// permit CAS before it reaches the authority, so a gang's admission is
+/// stored with no reservation taken.
+#[cfg(all(feature = "system", target_os = "linux"))]
+struct WindowedGangTransport {
+    inner: crate::local::HostTransport,
+    close_during_hostfile: Option<fn()>,
+    fail_first_run_cas: std::sync::atomic::AtomicBool,
+    acknowledgements: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(all(feature = "system", target_os = "linux"))]
+impl WindowedGangTransport {
+    fn new(close_during_hostfile: Option<fn()>, fail_first_run_cas: bool) -> Self {
+        Self {
+            inner: crate::local::HostTransport::from_ssh(crate::ssh::SshTransport::new(
+                crate::ssh::SshConfigFile::default(),
+                "fixture-user".to_owned(),
+            )),
+            close_during_hostfile,
+            fail_first_run_cas: std::sync::atomic::AtomicBool::new(fail_first_run_cas),
+            acknowledgements: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Whether `stdin` is an mpirun hostfile: one `<addr> slots=<n>` per line.
+    fn is_hostfile(stdin: Option<&[u8]>) -> bool {
+        stdin
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .is_some_and(|text| {
+                !text.trim().is_empty()
+                    && text.lines().all(|line| {
+                        let mut fields = line.split_whitespace();
+                        fields.next().is_some()
+                            && fields
+                                .next()
+                                .is_some_and(|field| field.starts_with("slots="))
+                            && fields.next().is_none()
+                    })
+            })
+    }
+}
+
+#[cfg(all(feature = "system", target_os = "linux"))]
+impl crate::transport::Transport for WindowedGangTransport {
+    fn approval_identity(
+        &self,
+        host: &Host,
+    ) -> Result<serde_json::Value, crate::transport::TransportError> {
+        self.inner.approval_identity(host)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a crate::render::WireCommand,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::render::WireCommand, crate::transport::TransportError>,
+    > {
+        self.inner.wire_command_for(host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+    > {
+        use std::sync::atomic::Ordering;
+
+        Box::pin(async move {
+            if FailProgressAfterTargetAck::is_run_cas(command)
+                && self.fail_first_run_cas.swap(false, Ordering::SeqCst)
+            {
+                return Err(crate::transport::TransportError::ExecFailed {
+                    host: host.name.clone(),
+                    message: "injected run permit CAS failure before the authority".to_owned(),
+                });
+            }
+            let outcome = self.inner.exec(host, command, stdin).await?;
+            if Self::is_hostfile(stdin)
+                && let Some(close) = self.close_during_hostfile
+            {
+                close();
+            }
+            if outcome
+                .stdout
+                .lines()
+                .any(|line| line.starts_with("job_id="))
+            {
+                self.acknowledgements.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+/// Two private local hosts and a coordinated gang that pins rank 0 to the
+/// first, the run authority's home, and rank 1 to the second, which keeps
+/// Paris's night window (22:00–06:00), judged on `clock`.
+#[cfg(all(feature = "system", target_os = "linux"))]
+struct WindowedGang {
+    inventory: Vec<Host>,
+    roots: Vec<std::path::PathBuf>,
+    authority: crate::token::TokenAuthority,
+    manifest_id: String,
+    prepared: PreparedSubmission,
+    options: SubmitOptions,
+    run_id: crate::run::RunId,
+}
+
+#[cfg(all(feature = "system", target_os = "linux"))]
+impl WindowedGang {
+    fn new(label: &str, clock: fn() -> jiff::Timestamp) -> Self {
+        let suffix = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            crate::ring::now_unix_ms(),
+            JobId::mint().as_str()
+        );
+        let manifest_id = format!("{label}-{suffix}");
+        let mut inventory = Vec::new();
+        let mut roots = Vec::new();
+        for role in ["coordinator", "windowed"] {
+            let root = private_root(&format!("{label}-{role}"));
+            let mut target = host(&format!("{role}-{suffix}"), &[], 1);
+            target.local = true;
+            target.peer_addr = Some("127.0.0.1".to_owned());
+            target.state_root = Some(root.to_string_lossy().into_owned());
+            inventory.push(target);
+            roots.push(root);
+        }
+        inventory[1].window = Some(super::night_window());
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let authority =
+            crate::token::TokenAuthority::new(&inventory[0].name, machine_id, manifest_id.clone())
+                .unwrap();
+        let text = format!(
+            "[manifest]\nname = {manifest_id:?}\nkind = \"gang\"\non = \"{0},{1}\"\nworkers = 2\n\
+             on_worker_exit = \"ignore\"\n\n[job]\ncommand = [\"true\"]\nslots_per_job = 1\n\n\
+             [rank.0]\non = {0:?}\n\n[rank.1]\non = {1:?}\n",
+            inventory[0].name, inventory[1].name
+        );
+        let prepared = crate::schedule::prepare::prepare_submission(
+            &text,
+            None,
+            Some(2),
+            &crate::inventory::Limits::default(),
+            &|expression| {
+                Ok(inventory
+                    .iter()
+                    .filter(|target| expression.split(',').any(|name| name == target.name))
+                    .cloned()
+                    .collect())
+            },
+        )
+        .unwrap();
+        let options = SubmitOptions {
+            token: Some(format!("token-{suffix}")),
+            drain_to_completion: false,
+            concurrency: 1,
+            wall_clock: Some(clock),
+            ..SubmitOptions::default()
+        };
+        let run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
+        Self {
+            inventory,
+            roots,
+            authority,
+            manifest_id,
+            prepared,
+            options,
+            run_id,
+        }
+    }
+
+    async fn submit(
+        &self,
+        client: &JobClient<'_>,
+    ) -> Result<crate::schedule::model::SubmittedCoordinated, SubmitError> {
+        struct Quiet;
+        impl DrainObserver for Quiet {}
+
+        crate::schedule::submit::submit_prepared_with_run_authority(
+            client,
+            &self.prepared,
+            &self.options,
+            &self.authority,
+            &self.inventory,
+            &Quiet,
+        )
+        .await
+    }
+
+    /// The run's permits as `(member, job, host, state)`.
+    async fn permits(
+        &self,
+        client: &JobClient<'_>,
+    ) -> Vec<(String, String, String, crate::run::RunPermitState)> {
+        crate::schedule::resume::select_coordinated_run(
+            client,
+            &self.authority,
+            &self.inventory,
+            &self.manifest_id,
+            Some(&self.run_id),
+        )
+        .await
+        .unwrap()
+        .record
+        .permits
+        .into_iter()
+        .map(|permit| (permit.member_id, permit.job_id, permit.host, permit.state))
+        .collect()
+    }
+
+    /// Quiesces `jobs`, removes every private root and confirms it is gone.
+    async fn remove(self, client: &JobClient<'_>, jobs: &[(String, JobId)]) {
+        for (name, id) in jobs {
+            let target = self
+                .inventory
+                .iter()
+                .find(|target| target.name == *name)
+                .unwrap();
+            let _ = client.cancel(target, id, 1).await;
+            await_quiescent_job(client, target, id).await;
+        }
+        for root in &self.roots {
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(!root.exists(), "owned fixture root remained after cleanup");
+        }
+    }
+}
+
+/// A gang whose rank-1 host closes its window while the launch publishes
+/// rank 0's hostfile, after admission and reservation, starts no rank: the
+/// gang is judged again on a fresh clock immediately before its first rank
+/// submit and refused whole with `no_eligible_host`, keeping both
+/// reservations. Once the window reopens, a retry with the same token
+/// re-enters them and launches the gang under the same job IDs.
+#[cfg(all(feature = "system", target_os = "linux"))]
+#[tokio::test]
+async fn a_gang_host_closing_before_the_first_rank_submit_starts_no_rank() {
+    use crate::run::RunPermitState::{Reserved, Submitted};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static PHASE: AtomicU8 = AtomicU8::new(0);
+    fn clock() -> jiff::Timestamp {
+        // Paris: 00:00 at admission and reservation, 06:30 once the
+        // hostfile is published, 22:30 for the retry.
+        match PHASE.load(Ordering::SeqCst) {
+            0 => "2026-10-29T23:00Z",
+            1 => "2026-10-30T05:30Z",
+            _ => "2026-10-30T21:30Z",
+        }
+        .parse()
+        .unwrap()
+    }
+    fn close() {
+        let _ = PHASE.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    let gang = WindowedGang::new("gang-closes-at-launch", clock);
+    let transport = WindowedGangTransport::new(Some(close), false);
+    let client = JobClient::new(&transport);
+    let refused = gang.submit(&client).await;
+    let acknowledged_when_refused = transport.acknowledgements.load(Ordering::SeqCst);
+    let jobs_when_refused = jobs_on(&client, &gang.inventory).await;
+    let kept = gang.permits(&client).await;
+    PHASE.store(2, Ordering::SeqCst);
+    let retried = gang.submit(&client).await;
+    let jobs_after_retry = jobs_on(&client, &gang.inventory).await;
+    let settled = gang.permits(&client).await;
+    let (coordinator, windowed) = (
+        gang.inventory[0].name.clone(),
+        gang.inventory[1].name.clone(),
+    );
+    gang.remove(&client, &jobs_after_retry).await;
+
+    let error = refused.expect_err("a gang whose host closed before its first rank must refuse");
+    assert!(
+        matches!(
+            &error,
+            SubmitError::Client(JobClientError::GangHostClosed { rank: 1, host, reason })
+                if *host == windowed && reason.starts_with("host window closed")
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        crate::contract::ErrorCode::from(&error),
+        crate::contract::ErrorCode::NoEligibleHost
+    );
+    // The served faces name the refusing host in the error's data.
+    let SubmitError::Client(refusal) = &error else {
+        panic!("matched above: {error}");
+    };
+    assert_eq!(refusal.host(), Some(windowed.as_str()));
+    assert_eq!(acknowledged_when_refused, 0, "no rank may be acknowledged");
+    assert_eq!(jobs_when_refused, [], "no rank may start on either host");
+    let reserved: Vec<_> = kept
+        .iter()
+        .map(|(member, _, host, state)| (member.as_str(), host.as_str(), *state))
+        .collect();
+    assert_eq!(
+        reserved,
+        [
+            ("gang-rank:0", coordinator.as_str(), Reserved),
+            ("gang-rank:1", windowed.as_str(), Reserved),
+        ],
+        "the refusal keeps both reservations"
+    );
+
+    let SubmittedSubmission::Gang(report) = retried
+        .expect("the same token launches the gang once the window reopens")
+        .outcome
+    else {
+        panic!("a gang retry must return the gang submission");
+    };
+    let launched: Vec<_> = report
+        .launched
+        .iter()
+        .map(|(rank, host, id)| (*rank, host.clone(), id.to_string()))
+        .collect();
+    let expected: Vec<_> = kept
+        .iter()
+        .enumerate()
+        .map(|(rank, (_, job, host, _))| (u32::try_from(rank).unwrap(), host.clone(), job.clone()))
+        .collect();
+    assert_eq!(
+        launched, expected,
+        "the retry launches the reserved job IDs"
+    );
+    assert_eq!(
+        jobs_after_retry
+            .iter()
+            .map(|(host, id)| (host.clone(), id.to_string()))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|(_, host, job)| (host.clone(), job.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        settled.iter().map(|(.., state)| *state).collect::<Vec<_>>(),
+        [Submitted, Submitted],
+        "the launch settles both reservations"
+    );
+}
+
+/// A same-token retry of a gang whose admission was stored, with no permit
+/// taken, by an attempt that failed at its reservation, and whose rank-1
+/// host is outside its window by the retry, is refused before reserving:
+/// the run gains no permit and no rank starts.
+#[cfg(all(feature = "system", target_os = "linux"))]
+#[tokio::test]
+async fn a_stored_gang_admission_reserves_no_closed_host() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static CLOSED: AtomicBool = AtomicBool::new(false);
+    fn clock() -> jiff::Timestamp {
+        // Paris: 00:00 for the first attempt, 06:30 for the retry.
+        if CLOSED.load(Ordering::SeqCst) {
+            "2026-10-30T05:30Z"
+        } else {
+            "2026-10-29T23:00Z"
+        }
+        .parse()
+        .unwrap()
+    }
+
+    let gang = WindowedGang::new("gang-stored-admission", clock);
+    let transport = WindowedGangTransport::new(None, true);
+    let client = JobClient::new(&transport);
+    let first = gang.submit(&client).await;
+    let permits_after_failure = gang.permits(&client).await;
+    CLOSED.store(true, Ordering::SeqCst);
+    let retried = gang.submit(&client).await;
+    let jobs = jobs_on(&client, &gang.inventory).await;
+    let permits_after_retry = gang.permits(&client).await;
+    let windowed = gang.inventory[1].name.clone();
+    gang.remove(&client, &jobs).await;
+
+    assert!(first.is_err(), "the injected permit CAS failure must fail");
+    assert_eq!(
+        permits_after_failure,
+        [],
+        "the failed attempt took no permit"
+    );
+    let error = retried.expect_err("a stored admission on a closed host must refuse");
+    assert!(
+        matches!(
+            &error,
+            SubmitError::Client(JobClientError::GangHostClosed { rank: 1, host, .. })
+                if *host == windowed
+        ),
+        "{error}"
+    );
+    assert_eq!(jobs, [], "no rank may start on either host");
+    assert_eq!(
+        permits_after_retry,
+        [],
+        "a closed host must not be reserved"
+    );
+}

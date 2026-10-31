@@ -168,7 +168,7 @@ async fn list_once(
     // cannot tell "the query failed" from "a job failed", and a payload's own
     // exit code would collide with spacedeck's usage code. A listing that
     // reached no host at all did not succeed.
-    let code = if unreachable == hosts.len() && !hosts.is_empty() {
+    let code = if unreachable.len() == hosts.len() && !hosts.is_empty() {
         ExitCode::TotalFailure
     } else {
         ExitCode::Success
@@ -186,8 +186,8 @@ async fn list_once(
                 // The body agrees with the exit code, the rule `Envelope::new`
                 // gives `status`, `ping` and `run`: exit 3 beside `ok: true`
                 // told a reader of the body that an empty list was complete.
-                // Some hosts unreachable is still a listing, counted
-                // in `summary.unreachable`.
+                // Some hosts unreachable is still a listing, named
+                // in `unreachable` and counted in `summary.unreachable`.
                 "ok": code == ExitCode::Success,
                 "command": "jobs",
                 "results": jobs,
@@ -197,9 +197,17 @@ async fn list_once(
                     "job_id": job.job_id,
                     "status": job.status,
                 })).collect::<Vec<_>>(),
+                // The hosts this listing could not see, each with why, in
+                // `cancel --plan`'s unanswered row: a count alone
+                // said a listing was incomplete and not where to look. The
+                // row is core's, so `GET /api/v1/jobs` sends the same one.
+                "unreachable": unreachable
+                    .iter()
+                    .map(spacedeck::listing::UnreachableHost::to_json)
+                    .collect::<Vec<_>>(),
                 "summary": {
                     "total": rows.len(),
-                    "unreachable": unreachable,
+                    "unreachable": unreachable.len(),
                     "foreign": foreign.len(),
                     "homes_unreadable": denied_total,
                 },
@@ -211,7 +219,7 @@ async fn list_once(
             &rows,
             &foreign,
             denied_total,
-            unreachable,
+            &unreachable,
             hosts.len(),
         );
     }
@@ -250,13 +258,38 @@ fn print_job_listing(
     rows: &[spacedeck::listing::JobRecord],
     foreign: &[(String, spacedeck::launch::ForeignJob)],
     denied_total: u32,
-    unreachable: usize,
+    unreachable: &[spacedeck::listing::UnreachableHost],
     host_count: usize,
 ) {
+    let lines = job_listing_lines(
+        args.all,
+        rows,
+        foreign,
+        denied_total,
+        unreachable,
+        host_count,
+        now_unix_ms(),
+    );
+    for line in lines {
+        println!("{line}");
+    }
+}
+
+/// [`print_job_listing`]'s lines, aged against `now_ms`.
+fn job_listing_lines(
+    all: bool,
+    rows: &[spacedeck::listing::JobRecord],
+    foreign: &[(String, spacedeck::launch::ForeignJob)],
+    denied_total: u32,
+    unreachable: &[spacedeck::listing::UnreachableHost],
+    host_count: usize,
+    now_ms: u64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     // No host answered, so there is no empty answer to report: "no active
     // jobs" above "4 of 4 host(s) unreachable" asserted something nobody
-    // could have observed. The unreachable line below is the whole report.
-    let nothing_answered = host_count > 0 && unreachable >= host_count;
+    // could have observed. The unreachable lines below are the whole report.
+    let nothing_answered = host_count > 0 && unreachable.len() >= host_count;
     if rows.is_empty() && !nothing_answered {
         // A job that has finished has left the active index, so somebody
         // who just watched a drain succeed and then typed `jobs` is told
@@ -264,34 +297,58 @@ fn print_job_listing(
         // reading every job directory on every host to answer the common
         // question would be the wrong trade — but it is only right if the
         // empty answer says what it did not look at.
-        if args.all {
-            println!("no jobs");
+        lines.push(if all {
+            "no jobs".to_owned()
         } else {
-            println!("no active jobs (finished ones are listed by `jobs --all`)");
-        }
+            "no active jobs (finished ones are listed by `jobs --all`)".to_owned()
+        });
     }
+    lines.extend(job_table_lines(rows, foreign, now_ms));
+    if denied_total > 0 {
+        // Said out loud, because "no other users" and "I could not read
+        // their home directories" look identical otherwise.
+        lines.push(format!(
+            "{denied_total} home director{} could not be read; other users may have jobs here",
+            if denied_total == 1 { "y" } else { "ies" }
+        ));
+    }
+    // Likewise for the hosts that answered nothing. The JSON form has
+    // carried this count from the start; the human one said "no active
+    // jobs" over a fleet with four hosts down, which reads as an idle
+    // fleet rather than a half-visible one, and a job on a rebooting host
+    // simply disappears from the list.
+    lines.extend(unreachable_lines(unreachable, host_count));
+    lines
+}
+
+/// The table of a listing: a header, this user's jobs, then other users'.
+fn job_table_lines(
+    rows: &[spacedeck::listing::JobRecord],
+    foreign: &[(String, spacedeck::launch::ForeignJob)],
+    now_ms: u64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     if !rows.is_empty() || !foreign.is_empty() {
         // A header, as every other table this tool prints has. Without one,
         // the third column of a job listing is a status only because the
         // reader already knew, and the age column below would be a bare
         // number with nothing saying what it counts.
-        println!(
+        lines.push(format!(
             "{:<29}  {:<12}  {:<10}  {:>4}  TAG",
             "JOB ID", "HOST", "STATUS", "AGE"
-        );
+        ));
     }
-    let now_ms = now_unix_ms();
     for row in rows {
-        println!(
+        lines.push(format!(
             "{:<29}  {:<12}  {:<10}  {:>4}  {}",
             row.job_id.to_string(),
             row.host,
             row.status.to_string(),
             age_column(row.job_id.age_seconds(now_ms)),
             row.tag.as_deref().unwrap_or("-")
-        );
+        ));
         if let Some(error) = row.liveness_error.as_deref() {
-            println!("  liveness unknown: {error}");
+            lines.push(format!("  liveness unknown: {error}"));
         }
     }
     for (host, job) in foreign {
@@ -301,30 +358,34 @@ fn print_job_listing(
         let age = spacedeck::job::JobId::parse(&job.job_id)
             .ok()
             .and_then(|id| id.age_seconds(now_ms));
-        println!(
+        lines.push(format!(
             "{:<29}  {host:<12}  {:<10}  {:>4}  (user {})",
             job.job_id,
             job.status,
             age_column(age),
             job.owner
-        );
+        ));
     }
-    if denied_total > 0 {
-        // Said out loud, because "no other users" and "I could not read
-        // their home directories" look identical otherwise.
-        println!(
-            "{denied_total} home director{} could not be read; other users may have jobs here",
-            if denied_total == 1 { "y" } else { "ies" }
-        );
+    lines
+}
+
+/// The hosts a listing could not poll: the count, then each host with its
+/// reason, as `cancel --plan` lists the hosts it could not ask.
+fn unreachable_lines(
+    unreachable: &[spacedeck::listing::UnreachableHost],
+    host_count: usize,
+) -> Vec<String> {
+    if unreachable.is_empty() {
+        return Vec::new();
     }
-    // Likewise for the hosts that answered nothing. The JSON form has
-    // carried this count from the start; the human one said "no active
-    // jobs" over a fleet with four hosts down, which reads as an idle
-    // fleet rather than a half-visible one, and a job on a rebooting host
-    // simply disappears from the list.
-    if unreachable > 0 {
-        println!("{unreachable} of {host_count} host(s) unreachable; their jobs are not listed");
+    let mut lines = vec![format!(
+        "{} of {host_count} host(s) unreachable; their jobs are not listed",
+        unreachable.len()
+    )];
+    for host in unreachable {
+        lines.push(format!("  {}: {}", host.host, host.error));
     }
+    lines
 }
 
 /// Writes the `summary` line that closes an NDJSON stream.

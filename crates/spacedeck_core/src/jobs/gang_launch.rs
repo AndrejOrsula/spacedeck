@@ -276,6 +276,7 @@ impl JobClient<'_> {
             created_at_ms,
             options,
             effective_environment,
+            before_first_submit: None,
         };
         let mut sink = IgnoreGangAcknowledgements;
         self.launch_gang_request(&input, &mut sink).await
@@ -288,13 +289,7 @@ impl JobClient<'_> {
     ) -> Result<Vec<(u32, String, JobId, SubmitOrigin)>, JobClientError> {
         validate_gang_launch_request(input)?;
         let prepared = self.prepare_gang_launch(input).await?;
-        self.write_hostfile(
-            &prepared.rank_zero_host,
-            &prepared.hostfile,
-            &prepared.hostfile_contents,
-            input.submission_id,
-        )
-        .await?;
+        self.publish_hostfile_then_fence(input, &prepared).await?;
 
         let mut launched = Vec::with_capacity(prepared.ranks.len());
         let mut owned = Vec::with_capacity(prepared.ranks.len());
@@ -321,31 +316,64 @@ impl JobClient<'_> {
                     sink.acknowledged(acknowledgement).await?;
                 }
                 Err(error) => {
-                    let source = if let Some(cleanup) =
-                        self.unwind_gang(input.hosts, &owned, input.plan).await
-                    {
-                        JobClientError::GangCleanupUnresolved {
-                            submission_id: input.submission_id.to_owned(),
-                            source: Box::new(error),
-                            unresolved: cleanup.unresolved,
-                            first_job_id: cleanup.first_job_id,
-                            reason: cleanup.reason,
-                        }
-                    } else {
-                        error
-                    };
-                    if acknowledged.is_empty() {
-                        return Err(source);
-                    }
-                    return Err(JobClientError::PartialGangLaunch {
-                        submission_id: input.submission_id.to_owned(),
-                        acknowledged,
-                        source: Box::new(source),
-                    });
+                    return Err(self
+                        .rank_submit_failed(input, &owned, acknowledged, error)
+                        .await);
                 }
             }
         }
         Ok(launched)
+    }
+
+    /// What a failed rank submit reports: the failure itself, or the cleanup
+    /// that could not unwind the ranks this invocation created, wrapped as a
+    /// partial launch once any rank was acknowledged.
+    async fn rank_submit_failed(
+        &self,
+        input: &GangLaunchRequest<'_>,
+        owned: &[(u32, String, JobId)],
+        acknowledged: Vec<GangRankAcknowledgement>,
+        error: JobClientError,
+    ) -> JobClientError {
+        let source = if let Some(cleanup) = self.unwind_gang(input.hosts, owned, input.plan).await {
+            JobClientError::GangCleanupUnresolved {
+                submission_id: input.submission_id.to_owned(),
+                source: Box::new(error),
+                unresolved: cleanup.unresolved,
+                first_job_id: cleanup.first_job_id,
+                reason: cleanup.reason,
+            }
+        } else {
+            error
+        };
+        if acknowledged.is_empty() {
+            return source;
+        }
+        JobClientError::PartialGangLaunch {
+            submission_id: input.submission_id.to_owned(),
+            acknowledged,
+            source: Box::new(source),
+        }
+    }
+
+    /// Publishes rank 0's hostfile, then runs the caller's fence.
+    ///
+    /// Context probes and this publication awaited the targets, so whatever
+    /// the caller judged before them may be stale by now: its fence is the
+    /// last word before any rank of this invocation starts.
+    async fn publish_hostfile_then_fence(
+        &self,
+        input: &GangLaunchRequest<'_>,
+        prepared: &PreparedGangLaunch,
+    ) -> Result<(), JobClientError> {
+        self.write_hostfile(
+            &prepared.rank_zero_host,
+            &prepared.hostfile,
+            &prepared.hostfile_contents,
+            input.submission_id,
+        )
+        .await?;
+        input.before_first_submit.map_or(Ok(()), |fence| fence())
     }
 
     async fn prepare_gang_launch(

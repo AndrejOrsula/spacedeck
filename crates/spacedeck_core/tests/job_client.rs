@@ -216,7 +216,7 @@ async fn one_listing_answers_for_every_face() {
         !ids.contains(&short.to_string()),
         "a finished job is not active: {ids:?}"
     );
-    assert_eq!(active.unreachable, 0);
+    assert!(active.unreachable.is_empty(), "{:?}", active.unreachable);
 
     // All means the directories, finished ones included.
     let all = list_jobs(&client, &hosts, PollScope::All, 4, Retention::Skip).await;

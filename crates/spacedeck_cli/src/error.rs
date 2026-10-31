@@ -205,20 +205,7 @@ impl From<JobClientError> for CliError {
             error => {
                 let code = ErrorCode::from(&error);
                 let exit = exit_for(code);
-                let (host, retryable) = match &error {
-                    JobClientError::Transport(t) => {
-                        (Some(t.host().to_owned()), Some(t.is_retryable()))
-                    }
-                    // A target answered and the remote command failed. Keep
-                    // its host and make the nonretryable outcome explicit.
-                    JobClientError::RemoteFailed { host, .. } => (Some(host.clone()), Some(false)),
-                    // Asking again reaches the same machine: only an
-                    // inventory or SSH change can make this succeed.
-                    JobClientError::IdentityMismatch { host, .. } => {
-                        (Some(host.clone()), Some(false))
-                    }
-                    _ => (None, None),
-                };
+                let (host, retryable) = host_and_retryability(&error);
                 Self {
                     message: error.to_string(),
                     exit,
@@ -229,6 +216,24 @@ impl From<JobClientError> for CliError {
                 }
             }
         }
+    }
+}
+
+/// The host and retryability the generic [`JobClientError`] classification
+/// reports, each `None` when the error does not state it.
+fn host_and_retryability(error: &JobClientError) -> (Option<String>, Option<bool>) {
+    match error {
+        JobClientError::Transport(t) => (Some(t.host().to_owned()), Some(t.is_retryable())),
+        // A target answered and the remote command failed, or the host is not
+        // the machine the inventory describes and asking again reaches the
+        // same machine. Keep the host and make the nonretryable
+        // outcome explicit.
+        JobClientError::RemoteFailed { host, .. }
+        | JobClientError::IdentityMismatch { host, .. } => (Some(host.clone()), Some(false)),
+        // The rank's host was closed before any rank started; a retry
+        // succeeds only once its window opens.
+        JobClientError::GangHostClosed { host, .. } => (Some(host.clone()), None),
+        _ => (None, None),
     }
 }
 

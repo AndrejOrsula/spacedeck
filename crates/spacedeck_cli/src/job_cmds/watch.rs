@@ -1,7 +1,7 @@
 //! `spacedeck watch`: supervising a gang until it settles.
 
 use super::classify::{classify_gang_watch, classify_resume, classify_submit};
-use super::drain::attach_run_id;
+use super::drain::{Interrupt, attach_run_id};
 use super::transfer::run_sync_hooks;
 use super::{GangWatchEvent, GangWatchSummary, WatchArgs};
 use crate::error::CliError;
@@ -188,20 +188,7 @@ pub async fn watch(
         Err(spacedeck::schedule::ResumeError::LegacyPlacementRefused { .. })
             if requested_run_id.is_none() =>
         {
-            let spec = spacedeck::ops::GangWatchSpec {
-                gang_id: args.gang_id.clone(),
-                run_id: None,
-                on: args.on.clone(),
-                interval_secs: args.interval.max(1),
-                grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
-            };
-            let snapshot =
-                spacedeck::ops::snapshot_gang_watch(&client, selected_hosts, &spec, bounds)
-                    .await
-                    .map_err(classify_gang_watch)?;
-            return watch_snapshot(cli, args, selected_hosts, &client, snapshot)
-                .await
-                .map(|end| end.exit);
+            return watch_legacy_gang(cli, args, selected_hosts, &client, bounds).await;
         }
         Err(error) => return Err(classify_resume(error, &args.on)),
     };
@@ -211,6 +198,8 @@ pub async fn watch(
             ErrorCode::InvalidManifest,
         ));
     }
+    // Listening from the first line written, as a gang resume does.
+    let mut interrupt = Interrupt::listen();
     if !cli.json {
         println!("run {}", selected.record.run_id.as_str());
     }
@@ -223,6 +212,38 @@ pub async fn watch(
         selected_hosts,
         &selected.record.run_id,
         bounds,
+        &mut interrupt,
+    )
+    .await
+    .map(|end| end.exit)
+}
+
+/// Watches a gang launched before run coordination, which has no run record
+/// to select, from its ranks' snapshot alone.
+async fn watch_legacy_gang(
+    cli: &crate::Cli,
+    args: &WatchArgs,
+    selected_hosts: &[Host],
+    client: &JobClient<'_>,
+    bounds: spacedeck::ops::ReadBounds,
+) -> Result<ExitCode, CliError> {
+    let spec = spacedeck::ops::GangWatchSpec {
+        gang_id: args.gang_id.clone(),
+        run_id: None,
+        on: args.on.clone(),
+        interval_secs: args.interval.max(1),
+        grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+    };
+    let snapshot = spacedeck::ops::snapshot_gang_watch(client, selected_hosts, &spec, bounds)
+        .await
+        .map_err(classify_gang_watch)?;
+    watch_snapshot(
+        cli,
+        args,
+        selected_hosts,
+        client,
+        snapshot,
+        &mut Interrupt::listen(),
     )
     .await
     .map(|end| end.exit)
@@ -305,7 +326,8 @@ fn watch_end(
     }
 }
 
-/// Starts supervision from one selected coordinated run.
+/// Starts supervision from one selected coordinated run. `interrupt` is the
+/// caller's listener, so a Ctrl-C it has already received detaches at once.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn watch_selected(
     cli: &crate::Cli,
@@ -316,6 +338,7 @@ pub(super) async fn watch_selected(
     selected_hosts: &[Host],
     run_id: &spacedeck::run::RunId,
     bounds: spacedeck::ops::ReadBounds,
+    interrupt: &mut Interrupt,
 ) -> Result<WatchEnd, CliError> {
     let spec = spacedeck::ops::GangWatchSpec {
         gang_id: args.gang_id.clone(),
@@ -334,7 +357,7 @@ pub(super) async fn watch_selected(
     )
     .await
     .map_err(classify_gang_watch)?;
-    watch_snapshot(cli, args, selected_hosts, client, snapshot).await
+    watch_snapshot(cli, args, selected_hosts, client, snapshot, interrupt).await
 }
 
 /// Runs a core-validated fixed-membership watch snapshot.
@@ -344,6 +367,7 @@ async fn watch_snapshot(
     hosts: &[Host],
     client: &JobClient<'_>,
     snapshot: spacedeck::ops::GangWatchSnapshot,
+    interrupt: &mut Interrupt,
 ) -> Result<WatchEnd, CliError> {
     // Keep output identity independent of the snapshot moved into the watch
     // future. The closure needs this stable borrow for its full polling life.
@@ -378,7 +402,7 @@ async fn watch_snapshot(
         tokio::pin!(operation);
         tokio::select! {
             result = &mut operation => result,
-            _ = tokio::signal::ctrl_c() => {
+            () = interrupt.received() => {
                 let _ = cancel.send(true);
                 operation.await
             }

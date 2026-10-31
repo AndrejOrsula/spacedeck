@@ -1930,6 +1930,7 @@ impl Spacedeck {
             max_tenants: Some(config.limits.max_tenants),
             run_id: None,
             sampler: Some(self.sampler()),
+            wall_clock: None,
         }
     }
 

@@ -1747,7 +1747,7 @@ async fn jobs(
         api.deck.config().defaults.telemetry_timeout,
     )
     .await;
-    let unreachable = listing.unreachable;
+    let unreachable = listing.unreachable.len();
     // The CLI's row, so the two faces cannot drift again: this route once
     // omitted the label and manifest that `HttpOps` reads (leaving the
     // browser's Jobs columns empty), and later `run_id_error`.
@@ -1766,6 +1766,14 @@ async fn jobs(
         "ok": true,
         "command": "jobs",
         "results": rows,
+        // Which hosts the count is, each with why and whether to ask again,
+        // in the CLI's row: the count alone said this listing was
+        // incomplete and not where. Sent on the 503 too, naming every host.
+        "unreachable": listing
+            .unreachable
+            .iter()
+            .map(spacedeck::listing::UnreachableHost::to_json)
+            .collect::<Vec<_>>(),
         "summary": {
             "total": rows.len(),
             "hosts": hosts.len(),

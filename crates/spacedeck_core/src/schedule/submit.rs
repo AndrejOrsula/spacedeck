@@ -73,6 +73,36 @@ fn mint_run_id() -> Result<crate::run::RunId, crate::run::RunError> {
     )]))
 }
 
+/// The client clock a submit judges host windows and reservations on: the
+/// caller's injected one, or the real clock.
+fn submit_now(options: &SubmitOptions) -> jiff::Timestamp {
+    options
+        .wall_clock
+        .map_or_else(jiff::Timestamp::now, |clock| clock())
+}
+
+/// Reserves an admitted gang's run permits unless one of its hosts is closed
+/// now, judged on a fresh clock: a host already outside its window or
+/// reserved is never reserved, whether this admission was just made or
+/// a same-token retry stored it earlier.
+///
+/// # Errors
+///
+/// [`SubmitError::Client`] carrying [`JobClientError::GangHostClosed`] for a
+/// closed rank, before any permit is taken, and whatever the reservation
+/// itself returns.
+async fn reserve_open_gang(
+    run_admission: &mut RunMatrixAdmission<'_, '_, '_>,
+    reservations: &[(String, String, String)],
+    hosts: &[Host],
+    plan: &crate::gang::GangPlan,
+    admission: &crate::gang::Admission,
+    options: &SubmitOptions,
+) -> Result<bool, SubmitError> {
+    super::placement::gang_may_start(hosts, plan, admission, submit_now(options))?;
+    Ok(run_admission.reserve_gang(reservations).await?)
+}
+
 async fn prune_finished_jobs_with_run_authority(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -677,7 +707,7 @@ where
                     // A host window keeps a host from every rank,
                     // and a weekday reservation from every rank whose
                     // expression does not name it.
-                    let now = jiff::Timestamp::now();
+                    let now = submit_now(options);
                     let constrained = |expression: &str, host: &Host| {
                         super::placement::rank_may_use(&gang.host_sets, expression, host, now)
                     };
@@ -765,7 +795,16 @@ where
                         crate::token::stable_job_id(run_id.as_str(), &member_id, created_at_ms);
                     reservations.push((member_id, job_id.to_string(), assignment.host.clone()));
                 }
-                if !run_admission.reserve_gang(&reservations).await? {
+                if !reserve_open_gang(
+                    &mut run_admission,
+                    &reservations,
+                    &submission_hosts,
+                    &gang.plan,
+                    &admission,
+                    options,
+                )
+                .await?
+                {
                     return Err(SubmitError::GangReservationRefused);
                 }
                 let launch_options = crate::jobs::GangLaunchOptions {
@@ -794,6 +833,18 @@ where
                     admission: &admission,
                     run_id: &run_id,
                 };
+                // Target probes and the hostfile publication run between the
+                // reservation and the first rank submit, and a window may
+                // close meanwhile: the launcher asks again on a fresh clock
+                // once they return.
+                let still_open = || {
+                    super::placement::gang_may_start(
+                        &submission_hosts,
+                        &gang.plan,
+                        &admission,
+                        submit_now(options),
+                    )
+                };
                 let launch_request = crate::jobs::GangLaunchRequest {
                     hosts: &submission_hosts,
                     plan: &gang.plan,
@@ -803,6 +854,7 @@ where
                     created_at_ms,
                     options: &launch_options,
                     effective_environment: &effective_environment,
+                    before_first_submit: Some(&still_open),
                 };
                 let launched = client
                     .launch_gang_request(&launch_request, &mut acknowledgement_sink)
@@ -1014,7 +1066,7 @@ pub(super) fn drain_options(prepared: &Prepared, options: &SubmitOptions) -> Dra
         env_passthrough: options.env_passthrough.clone(),
         max_tenants: options.max_tenants,
         sampler: options.sampler.clone(),
-        wall_clock: None,
+        wall_clock: options.wall_clock,
         host_sets: prepared.host_sets.clone(),
         capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
         run_id: options.run_id.clone(),

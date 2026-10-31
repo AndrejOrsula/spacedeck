@@ -297,7 +297,6 @@ class CiEnvironmentActionTests(unittest.TestCase):
         try:
             setup = self.invoke(environment)
             self.assertEqual(setup.returncode, 0, setup.stderr)
-            values = self.records(Path(environment["GITHUB_ENV"]))
             state = self.records(Path(environment["GITHUB_STATE"]))
             ci_root = Path(state["CI_ROOT"])
             short_tmp = Path(state["CI_TMPDIR"])

@@ -695,54 +695,23 @@ fn optional_identity(path: &std::path::Path) -> Result<Option<u32>, ()> {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
-struct ProcRecord {
-    state: char,
-    pgid: u32,
-}
-
-#[cfg(target_os = "linux")]
-fn proc_record(pid: u32) -> Result<Option<ProcRecord>, ()> {
+fn proc_record(pid: u32) -> Result<Option<spacedeck_test_support::ProcStat>, ()> {
     let path = format!("/proc/{pid}/stat");
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match std::fs::read(path) {
         Ok(raw) => raw,
-        Err(error) if process_gone(&error) => return Ok(None),
+        Err(error) if spacedeck_test_support::process_gone(&error) => return Ok(None),
         Err(_) => return Err(()),
     };
-    let Some((_, fields)) = raw.rsplit_once(')') else {
-        return Err(());
-    };
-    let mut fields = fields.split_whitespace();
-    let Some(state) = fields.next().and_then(|value| value.chars().next()) else {
-        return Err(());
-    };
-    let Some(_parent) = fields.next() else {
-        return Err(());
-    };
-    let Some(process_group) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
-        return Err(());
-    };
-    Ok(Some(ProcRecord {
-        state,
-        pgid: process_group,
-    }))
-}
-
-/// Whether a `/proc/<pid>` read failed because the process went away. One
-/// that exits between the open and the read fails with `ESRCH`, which is not
-/// `NotFound`; a scan over every process on a busy machine meets that often
-/// enough to flip a quiescence check that has just passed.
-#[cfg(target_os = "linux")]
-fn process_gone(error: &std::io::Error) -> bool {
-    const ESRCH: i32 = 3;
-    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+    spacedeck_test_support::ProcStat::parse(&raw)
+        .map(Some)
+        .ok_or(())
 }
 
 #[cfg(target_os = "linux")]
 fn process_identity_absent(pid: u32) -> bool {
     match proc_record(pid) {
         Ok(None) => true,
-        Ok(Some(record)) => record.state == 'Z',
+        Ok(Some(record)) => record.state == b'Z',
         Err(()) => false,
     }
 }
@@ -760,7 +729,9 @@ fn process_group_absent(pgid: u32) -> bool {
             continue;
         };
         match proc_record(candidate_pid) {
-            Ok(Some(record)) if record.pgid == pgid && record.state != 'Z' => return false,
+            Ok(Some(record)) if record.process_group == Some(pgid) && record.state != b'Z' => {
+                return false;
+            }
             Ok(Some(_) | None) => {}
             Err(()) => return false,
         }
@@ -784,13 +755,13 @@ fn processes_reference_path(root: &std::path::Path) -> bool {
         if proc_record(pid)
             .ok()
             .flatten()
-            .is_some_and(|record| record.state == 'Z')
+            .is_some_and(|record| record.state == b'Z')
         {
             continue;
         }
         let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
             Ok(bytes) => bytes,
-            Err(error) if process_gone(&error) => continue,
+            Err(error) if spacedeck_test_support::process_gone(&error) => continue,
             Err(_) => return true,
         };
         if cmdline.windows(needle.len()).any(|window| window == needle) {

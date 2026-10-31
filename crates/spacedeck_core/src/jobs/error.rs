@@ -363,6 +363,26 @@ pub enum JobClientError {
         /// The invalid plan or admission fact.
         reason: String,
     },
+    /// An admitted gang rank's host is outside its window or reserved
+    /// now, so the whole gang is refused before this attempt submits
+    /// any rank.
+    ///
+    /// The gang is all-or-nothing: no rank is skipped and none is re-placed.
+    /// Run permits it already holds are kept, because a released permit is a
+    /// no-relaunch tombstone; a retry with the same token once the
+    /// host opens re-enters them under the same rank job IDs.
+    #[error(
+        "gang rank {rank} cannot start on {host}: {reason}; this attempt launched no rank, and \
+         any reservation it holds is kept for a retry with the same token"
+    )]
+    GangHostClosed {
+        /// The first admitted rank whose host is closed.
+        rank: u32,
+        /// Inventory name of that rank's host.
+        host: String,
+        /// Why the host takes no new work now.
+        reason: String,
+    },
     /// A gang launch failed and rollback could not prove that every newly
     /// created survivor stopped. Reconcile the named submission on its
     /// targets before retrying; existing ranks were not cancelled.
@@ -507,6 +527,7 @@ impl JobClientError {
             | Self::MemoryLimitUnavailable { host }
             | Self::NoMachineId { host }
             | Self::IdentityMismatch { host, .. }
+            | Self::GangHostClosed { host, .. }
             | Self::TooManyTenants { host, .. }
             | Self::NoCapacity { host, .. }
             | Self::TenantLeaseIndeterminate { host, .. }

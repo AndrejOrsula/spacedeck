@@ -110,6 +110,22 @@ fn a_failure_summary_carries_the_error_class_when_it_is_known() {
 }
 
 #[test]
+fn a_gang_host_closed_before_the_first_rank_names_that_host() {
+    // The served faces keep the closed host; `submit --json` must too.
+    // Whether a retry succeeds depends on the host's window, so
+    // retryability stays unknown.
+    let error = spacedeck::schedule::SubmitError::Client(JobClientError::GangHostClosed {
+        rank: 1,
+        host: "queue3".to_owned(),
+        reason: "outside its window".to_owned(),
+    });
+    let body = super::failure_summary("submit", &super::classify_submit(&error), false, false);
+    assert_eq!(body["code"], "no_eligible_host");
+    assert_eq!(body["host"], "queue3");
+    assert!(body.get("retryable").is_none(), "{body}");
+}
+
+#[test]
 fn ambiguous_submit_errors_never_use_the_nothing_executed_code() {
     let launch = spacedeck::jobs::JobClientError::LaunchIndeterminate {
         id: "sd-01M0Q9KG24AKFRJAP7M14T8P3F".to_owned(),

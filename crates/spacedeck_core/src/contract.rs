@@ -536,6 +536,9 @@ impl From<&crate::jobs::JobClientError> for ErrorCode {
             }
             E::NoSuchJob { .. } => Self::NotFound,
             E::IdentityMismatch { .. } => Self::IdentityMismatch,
+            // Refused before any rank started, as `run` refuses a host
+            // outside its window.
+            E::GangHostClosed { .. } => Self::NoEligibleHost,
             E::Launch(crate::launch::LaunchError::Metadata { .. }) => Self::Internal,
             // Every launch refusal but metadata serialisation is about the
             // command or environment the caller sent, and nothing was started.
