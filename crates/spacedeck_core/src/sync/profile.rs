@@ -75,7 +75,9 @@ pub struct SyncProfile {
     /// directory, still hashed, so a later version bump re-runs a script that
     /// no longer exists upstream.
     ///
-    /// `--plan` shows what would go. Read it: this is the flag to have read the
+    /// `--plan` prints the `rsync --dry-run` invocation without running it, so
+    /// it does not list what would go. Run that printed line and read its
+    /// `*deleting` lines before opting in: this is the flag to have read the
     /// dry run for.
     #[serde(default)]
     pub delete: bool,

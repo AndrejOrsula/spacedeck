@@ -271,7 +271,8 @@ impl<T> Listing<T> {
     }
 }
 
-/// A jobs listing and any hosts whose retained jobs could not be pruned.
+/// A jobs listing, the hosts it could not poll, and any hosts whose retained
+/// jobs could not be pruned.
 ///
 /// Retention warnings are separate from readable rows and unreachable-host
 /// counts: a host can answer with jobs even when cleanup on that host failed.
@@ -279,6 +280,12 @@ impl<T> Listing<T> {
 pub struct JobListing {
     /// Readable job rows and hosts that did not answer.
     pub listing: Listing<JobRow>,
+    /// Which hosts `listing.unreachable` counts, each with why.
+    ///
+    /// The count alone said the table was incomplete and not where to look.
+    /// Empty when every host answered, and from a server that predates the
+    /// `GET /api/v1/jobs` `unreachable` array and sends only the count.
+    pub unreachable_hosts: Vec<CancelUnreachable>,
     /// Hosts where retention cleanup failed.
     pub retention_warnings: Vec<String>,
 }
@@ -287,6 +294,7 @@ impl From<Listing<JobRow>> for JobListing {
     fn from(listing: Listing<JobRow>) -> Self {
         Self {
             listing,
+            unreachable_hosts: Vec::new(),
             retention_warnings: Vec::new(),
         }
     }
@@ -563,6 +571,10 @@ pub struct CancelledJob {
 /// on it. A cancel that reached some hosts and not others stops what it
 /// reached and carries one of these per host it did not, rather than looking
 /// complete while jobs keep running.
+///
+/// A jobs listing names the hosts it could not poll in the same row
+/// ([`JobListing::unreachable_hosts`]), as `jobs --json` and
+/// `GET /api/v1/jobs` send it in their `unreachable` array.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CancelUnreachable {
     /// Inventory name of the host that did not answer.

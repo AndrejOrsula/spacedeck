@@ -21,6 +21,7 @@ import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit
 
 
@@ -28,11 +29,19 @@ DOCUMENT_NAMES = ("README.md", "CHANGELOG.md")
 REVISION_RE = re.compile(r"[0-9A-Fa-f]{40}\Z")
 URI_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 REPOSITORY_PART_RE = re.compile(r"[A-Za-z0-9_.-]+\Z")
+REPOSITORY_FORM = (
+    "repository must be an HTTPS GitHub URL of the form https://github.com/owner/repo"
+)
 REFERENCE_USE_RE = re.compile(r"(?<!\\)!?\[[^\]\n]+\]\s*\[[^\]\n]*\]")
 REFERENCE_DEFINITION_RE = re.compile(r"(?m)^[ \t]{0,3}\[[^\]\n]+\]:")
 LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
-FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})([^\n]*)")
-FENCE_CLOSE_RE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*\r?\n?")
+# A fence may open inside block quotes and list items, after their markers.
+FENCE_OPEN_RE = re.compile(
+    r"(?P<quotes>(?: {0,3}> ?)*)(?P<items>(?: {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4})*)"
+    r"(?P<indent> *)(?P<run>`{3,}|~{3,})(?P<info>[^\n]*)"
+)
+QUOTE_MARKER_RE = re.compile(r" {0,3}> ?")
+FENCE_CLOSE_RE = re.compile(r"(?:`{3,}|~{3,})[ \t]*\r?\n?")
 # A blank line, list item, heading or block quote starts a new block, and no
 # code span continues across a block boundary.
 BLOCK_BREAK_RE = re.compile(r"[ \t]*(?:(?:[-+*]|\d{1,9}[.)]|#{1,6})(?=\s|\Z)|>|\s*\Z)")
@@ -62,45 +71,35 @@ def _inside(root: Path, candidate: Path) -> bool:
     return True
 
 
-def validate_repository(value: str) -> str:
-    """Validate and normalize a GitHub HTTPS repository URL."""
+def _repository_path(value: str) -> str:
+    """Return the path of an HTTPS github.com URL that carries nothing else."""
 
     try:
         parsed = urlsplit(value)
-        hostname = parsed.hostname
         port = parsed.port
     except ValueError as exc:
-        raise PackageDocsError(
-            "repository must be an HTTPS GitHub URL of the form "
-            "https://github.com/owner/repo"
-        ) from exc
-    if (
-        parsed.scheme != "https"
-        or hostname != "github.com"
-        or port is not None
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise PackageDocsError(
-            "repository must be an HTTPS GitHub URL of the form "
-            "https://github.com/owner/repo"
-        )
+        raise PackageDocsError(REPOSITORY_FORM) from exc
+    # urlsplit reports a password only together with a username.
+    shape = (parsed.scheme, parsed.hostname, port, parsed.username, parsed.query, parsed.fragment)
+    if shape != ("https", "github.com", None, None, "", ""):
+        raise PackageDocsError(REPOSITORY_FORM)
+    return parsed.path
 
-    parts = parsed.path.split("/")
+
+def _repository_part(part: str) -> bool:
+    """Return whether *part* is a usable GitHub owner or repository name."""
+
+    return part not in {".", ".."} and REPOSITORY_PART_RE.fullmatch(part) is not None
+
+
+def validate_repository(value: str) -> str:
+    """Validate and normalize a GitHub HTTPS repository URL."""
+
+    parts = _repository_path(value).split("/")
     if len(parts) != 3 or not parts[1] or not parts[2]:
-        raise PackageDocsError(
-            "repository must be an HTTPS GitHub URL of the form "
-            "https://github.com/owner/repo"
-        )
+        raise PackageDocsError(REPOSITORY_FORM)
     owner, repository = parts[1:]
-    if (
-        owner in {".", ".."}
-        or repository in {".", ".."}
-        or not REPOSITORY_PART_RE.fullmatch(owner)
-        or not REPOSITORY_PART_RE.fullmatch(repository)
-    ):
+    if not (_repository_part(owner) and _repository_part(repository)):
         raise PackageDocsError(
             "repository owner and name may contain only letters, digits, "
             "'.', '_' or '-'"
@@ -192,20 +191,25 @@ def _validate_target(source_root: Path, raw_path: str, source_name: str) -> str:
     return normalized
 
 
+def _unwrap_destination(destination: str, source_name: str) -> str:
+    """Return a destination without surrounding space or angle brackets."""
+
+    stripped = destination.strip()
+    if stripped.startswith("<") or stripped.endswith(">"):
+        if not (stripped.startswith("<") and stripped.endswith(">")):
+            raise PackageDocsError(f"{source_name}: malformed angle link destination")
+        stripped = stripped[1:-1]
+    if not stripped:
+        raise PackageDocsError(f"{source_name}: empty link destination is unsupported")
+    return stripped
+
+
 def _render_destination(
     destination: str, source_root: Path, source_name: str, repository: str, revision: str
 ) -> str:
     """Render one supported Markdown destination."""
 
-    stripped = destination.strip()
-    if not stripped:
-        raise PackageDocsError(f"{source_name}: empty link destination is unsupported")
-    if stripped.startswith("<") or stripped.endswith(">"):
-        if not (stripped.startswith("<") and stripped.endswith(">")):
-            raise PackageDocsError(f"{source_name}: malformed angle link destination")
-        stripped = stripped[1:-1]
-        if not stripped:
-            raise PackageDocsError(f"{source_name}: empty link destination is unsupported")
+    stripped = _unwrap_destination(destination, source_name)
 
     # URI schemes and protocol-relative URLs are already independent of the
     # source tree.  Keep their spelling, including any fragment.
@@ -263,46 +267,91 @@ def _find_closing_parenthesis(text: str, start: int, source_name: str) -> int:
     raise PackageDocsError(f"{source_name}: unterminated inline link destination")
 
 
-def _fence_marker(line: str) -> str | None:
-    """Return the run that opens a fenced code block on *line*, if any."""
+class _Fence(NamedTuple):
+    """An open fenced code block and the containers it sits in."""
+
+    marker: str  # the opening backtick or tilde run
+    depth: int  # block-quote markers before it
+    column: int  # indentation each non-blank line of its list item needs
+
+
+def _fence_at(line: str) -> _Fence | None:
+    """Return the fenced code block that *line* opens, if any."""
 
     match = FENCE_OPEN_RE.match(line)
-    if match is None or (match.group(1)[0] == "`" and "`" in match.group(2)):
+    if match is None or (match["run"].startswith("`") and "`" in match["info"]):
         return None
-    return match.group(1)
+    indent = len(match["items"]) + len(match["indent"])
+    # Up to three spaces without a list marker keep the top-level rule: the
+    # fence ends only at its closing run or with its block quotes.  A deeper
+    # fence sits in a list item whose content column is not tracked here; the
+    # fence's own indentation stands in for it.
+    column = indent if match["items"] or indent > 3 else 0
+    return _Fence(match["run"], match["quotes"].count(">"), column)
 
 
-def _closes_fence(line: str, marker: str) -> bool:
-    """Return whether *line* closes the fence opened by *marker*."""
+def _strip_quotes(line: str, depth: int) -> str | None:
+    """Return *line* after *depth* block-quote markers, or None with fewer."""
 
-    match = FENCE_CLOSE_RE.fullmatch(line)
-    return (
-        match is not None
-        and match.group(1)[0] == marker[0]
-        and len(match.group(1)) >= len(marker)
-    )
+    position = 0
+    for _ in range(depth):
+        marker = QUOTE_MARKER_RE.match(line, position)
+        if marker is None:
+            return None
+        position = marker.end()
+    return line[position:]
+
+
+def _fence_end(line: re.Match[str], fence: _Fence) -> int | None:
+    """Return where *fence* ends at *line*, or None when *line* is its code.
+
+    A closing run ends the fence after *line*.  A fence cannot continue
+    lazily, so a line outside its block quotes or list item ends it, and its
+    container, before *line*.
+    """
+
+    rest = _strip_quotes(line.group(), fence.depth)
+    if rest is None:
+        return line.start()
+    content = rest.lstrip(" ")
+    indent = len(rest) - len(content)
+    if not content.strip():
+        return None
+    if indent < fence.column:
+        return line.start()
+    if (
+        indent - fence.column <= 3
+        and content.startswith(fence.marker)
+        and FENCE_CLOSE_RE.fullmatch(content)
+    ):
+        return line.end()
+    return None
 
 
 def _blocks(text: str) -> Iterator[tuple[int, int, bool]]:
     """Partition *text* into ``(start, end, is_fence)`` blocks.
 
-    A fence opens with three or more backticks or tildes indented at most
-    three spaces and closes at a run of the same character at least as long,
-    or at the end of the document.  Other text is split at block breaks.
+    A fence opens with three or more backticks or tildes, after any block
+    quote and list item markers, and closes at a run of the same character at
+    least as long, at the end of its containers, or at the end of the
+    document.  Other text is split at block breaks.
     """
 
     start = 0
-    fence: str | None = None
+    fence: _Fence | None = None
     for line in LINE_RE.finditer(text):
         if fence is not None:
-            if _closes_fence(line.group(), fence):
-                yield start, line.end(), True
-                start, fence = line.end(), None
-            continue
-        opened = _fence_marker(line.group())
-        if opened is not None or BLOCK_BREAK_RE.match(line.group()):
+            end = _fence_end(line, fence)
+            if end is None:
+                continue
+            yield start, end, True
+            start, fence = end, None
+            if end == line.end():
+                continue
+        fence = _fence_at(line.group())
+        if fence is not None or BLOCK_BREAK_RE.match(line.group()):
             yield start, line.start(), False
-            start, fence = line.start(), opened
+            start = line.start()
     yield start, len(text), fence is not None
 
 
@@ -448,19 +497,16 @@ def _render_document(
     return _encode_document("".join(output), source_name)
 
 
-def package_documents(
-    source_root: Path, destination: Path, repository: str, revision: str
-) -> None:
-    """Read, render and write exactly the two package documentation files."""
-
-    if source_root == destination:
-        raise PackageDocsError("destination must differ from source root")
+def _render_sources(
+    source_root: Path, repository: str, revision: str
+) -> tuple[dict[str, bytes], list[Path]]:
+    """Return each rendered document and the source paths read for them."""
 
     rendered: dict[str, bytes] = {}
-    source_paths: dict[str, Path] = {}
+    source_paths: list[Path] = []
     for name in DOCUMENT_NAMES:
         source_path = _source_file(source_root, name)
-        source_paths[name] = source_path
+        source_paths.append(source_path)
         try:
             source_bytes = source_path.read_bytes()
         except OSError as exc:
@@ -468,29 +514,36 @@ def package_documents(
         rendered[name] = _render_document(
             source_bytes, source_root, name, repository, revision
         )
+    return rendered, source_paths
 
-    # Validate existing destination entries before writing.  A symlink there
-    # must not redirect a package copy back into the source tree.  Compare
-    # against every source document: a cross-name hardlink is still an alias
-    # that would mutate the source bytes.
-    for name in DOCUMENT_NAMES:
-        output_path = destination / name
-        if output_path.is_symlink():
-            raise PackageDocsError(f"destination file must not be a symlink: {name}")
-        if output_path.exists():
-            if not output_path.is_file():
-                raise PackageDocsError(f"destination file must be a regular file: {name}")
-            try:
-                same_source = any(
-                    output_path.samefile(source_path) for source_path in source_paths.values()
-                )
-            except OSError as exc:
-                raise PackageDocsError(f"cannot inspect destination file: {name}") from exc
-            if same_source:
-                raise PackageDocsError(f"destination file aliases source document: {name}")
-            # Even an unrelated regular file can be hardlinked to another
-            # source file. A package render only creates new files.
-            raise PackageDocsError(f"destination file already exists: {name}")
+
+def _check_destination(output_path: Path, name: str, source_paths: list[Path]) -> None:
+    """Refuse any existing entry at *output_path* before anything is written.
+
+    A symlink there must not redirect a package copy back into the source
+    tree.  Compare against every source document: a cross-name hardlink is
+    still an alias that would mutate the source bytes.
+    """
+
+    if output_path.is_symlink():
+        raise PackageDocsError(f"destination file must not be a symlink: {name}")
+    if not output_path.exists():
+        return
+    if not output_path.is_file():
+        raise PackageDocsError(f"destination file must be a regular file: {name}")
+    try:
+        same_source = any(output_path.samefile(source_path) for source_path in source_paths)
+    except OSError as exc:
+        raise PackageDocsError(f"cannot inspect destination file: {name}") from exc
+    if same_source:
+        raise PackageDocsError(f"destination file aliases source document: {name}")
+    # Even an unrelated regular file can be hardlinked to another source
+    # file. A package render only creates new files.
+    raise PackageDocsError(f"destination file already exists: {name}")
+
+
+def _write_documents(destination: Path, rendered: dict[str, bytes]) -> None:
+    """Create each rendered document below *destination*."""
 
     try:
         for name, data in rendered.items():
@@ -500,6 +553,19 @@ def package_documents(
                 output.write(data)
     except OSError as exc:
         raise PackageDocsError(f"cannot write destination document: {exc}") from exc
+
+
+def package_documents(
+    source_root: Path, destination: Path, repository: str, revision: str
+) -> None:
+    """Read, render and write exactly the two package documentation files."""
+
+    if source_root == destination:
+        raise PackageDocsError("destination must differ from source root")
+    rendered, source_paths = _render_sources(source_root, repository, revision)
+    for name in DOCUMENT_NAMES:
+        _check_destination(destination / name, name, source_paths)
+    _write_documents(destination, rendered)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -757,31 +757,57 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
     );
 }
 
-/// The count of hosts the server could not poll reaches the listing.
+/// The hosts the server could not poll reach the listing: counted, and named
+/// with why when the server sends its `unreachable` array. A server
+/// that predates the array still lists, with the count alone.
 #[cfg(feature = "native")]
 #[tokio::test]
-async fn the_servers_unreachable_count_reaches_the_listing() {
+async fn the_servers_unreachable_hosts_reach_the_listing_named_or_counted() {
     use axum::routing::get;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bound = listener.local_addr().unwrap();
-    let router = axum::Router::new().route(
-        "/api/v1/jobs",
-        get(|| async {
-            axum::Json(serde_json::json!({
-                "ok": true,
-                "results": [{"job_id": "sd-1", "host": "edge", "status": "running"}],
-                "summary": {"total": 1, "hosts": 3, "unreachable": 2},
-            }))
-        }),
-    );
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+    // The server's own row builder, so a renamed field fails here as well.
+    let down = spacedeck::listing::UnreachableHost {
+        host: "down".to_owned(),
+        error: "could not reach down: connection refused".to_owned(),
+        retryable: true,
+    };
+    let locked = spacedeck::listing::UnreachableHost {
+        host: "locked".to_owned(),
+        error: "authentication failed for locked: publickey".to_owned(),
+        retryable: false,
+    };
+    let older = serde_json::json!({
+        "ok": true,
+        "results": [{"job_id": "sd-1", "host": "edge", "status": "running"}],
+        "summary": {"total": 1, "hosts": 3, "unreachable": 2},
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "t").unwrap();
-    let listing = ops.jobs(false).await.unwrap();
-    assert_eq!(listing.rows.len(), 1);
-    assert_eq!(listing.unreachable, 2);
-    server.abort();
+    let mut current = older.clone();
+    current["unreachable"] = serde_json::json!([down.to_json(), locked.to_json()]);
+    let named = [down, locked].map(|host| crate::ops::CancelUnreachable {
+        host: host.host,
+        error: host.error,
+        retryable: host.retryable,
+    });
+    for (body, expected) in [(current, named.to_vec()), (older, Vec::new())] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/api/v1/jobs",
+            get(move || {
+                let body = body.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let ops = HttpOps::new(&format!("http://{bound}"), "t").unwrap();
+        let result = ops.jobs_with_diagnostics(false).await.unwrap();
+        assert_eq!(result.listing.rows.len(), 1, "{result:?}");
+        assert_eq!(result.listing.unreachable, 2, "{result:?}");
+        assert_eq!(result.unreachable_hosts, expected, "{result:?}");
+        assert_eq!(ops.jobs(false).await.unwrap().unreachable, 2);
+        server.abort();
+    }
 }
 
 #[test]

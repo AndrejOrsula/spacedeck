@@ -66,6 +66,36 @@ class PackageDocsTests(unittest.TestCase):
         )
         return temporary, source, destination
 
+    def staged(self) -> tuple[Path, Path]:
+        """Return a fixture's source and destination, removed after the test."""
+
+        temporary, source, destination = self.fixture()
+        self.addCleanup(temporary.cleanup)
+        return source, destination
+
+    def package_readme(self, readme: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+        """Package a fixture whose README is *readme*; return the run and staging."""
+
+        source, destination = self.staged()
+        (source / "a(b).md").write_text("parenthesised\n", encoding="utf-8")
+        outside = source.parent / "outside.md"
+        outside.write_text("outside\n", encoding="utf-8")
+        (source / "docs" / "out.md").symlink_to(outside)
+        (source / "README.md").write_bytes(readme.encode("utf-8"))
+        return self.run_tool(source, destination), destination
+
+    def assert_refused(
+        self,
+        result: subprocess.CompletedProcess[str],
+        message: str,
+        destination: Path,
+        existing: tuple[str, ...] = (),
+    ) -> None:
+        """Require exit 2 with exactly *message* and nothing new in *destination*."""
+
+        self.assertEqual((result.returncode, result.stderr), (2, f"package-docs: {message}\n"))
+        self.assertEqual(sorted(path.name for path in destination.iterdir()), sorted(existing))
+
     def assert_only_roadmap_links_render(self, *readmes: str) -> None:
         """Package each README and require only ``](ROADMAP.md)`` to change.
 
@@ -298,6 +328,252 @@ class PackageDocsTests(unittest.TestCase):
             "   ``` not ` a fence\n[roadmap](ROADMAP.md)\n",
             # An unclosed fence runs to the end of the document.
             "See [roadmap](ROADMAP.md).\n~~~\n[guide](docs/guide.md)\n[open](\n",
+        )
+
+    def test_fences_in_block_quotes_and_list_items_are_copied_without_link_rendering(
+        self,
+    ) -> None:
+        self.assert_only_roadmap_links_render(
+            "> ```console\n> [guide](docs/guide.md) [gone](docs/nope.md)\n> ```\n"
+            "> See [roadmap](ROADMAP.md).\n",
+            ">> ~~~\n>> [guide](docs/guide.md)\n> > ~~~\n[roadmap](ROADMAP.md)\n",
+            "> - ```\n>   [gone](docs/nope.md)\n>   ```\n> - [roadmap](ROADMAP.md)\n",
+            "- ```\n  [guide](docs/guide.md)\n  ```\n  [roadmap](ROADMAP.md)\n",
+            "- step\n\n    ```\n    [guide](docs/guide.md)\n\n    [gone](docs/nope.md)\n    ```\n"
+            "- [roadmap](ROADMAP.md)\n",
+            "1. step\n   - nested\n\n     ```console\n     [gone](docs/nope.md)\n\n"
+            "     [guide](docs/guide.md)\n     ```\n     [roadmap](ROADMAP.md)\n",
+            # A closing run may sit up to three columns past its container's
+            # content; four or more columns in, it is code.
+            "- ```\n      ```\n  [gone](docs/nope.md)\n     ```\n  [roadmap](ROADMAP.md)\n",
+        )
+
+    def test_fence_ends_with_its_block_quote_or_list_item(self) -> None:
+        # A fenced code block cannot continue lazily: a line outside its
+        # container ends the container, the fence with it, and is Markdown.
+        self.assert_only_roadmap_links_render(
+            "> ```\n> [guide](docs/guide.md)\n[roadmap](ROADMAP.md)\n",
+            "> ```\n> [guide](docs/guide.md)\n\n[roadmap](ROADMAP.md)\n",
+            ">> ```\n>> [guide](docs/guide.md)\n> [roadmap](ROADMAP.md)\n",
+            "- ```\n  [guide](docs/guide.md)\n [roadmap](ROADMAP.md)\n",
+            "- step\n\n    ```\n    [guide](docs/guide.md)\n[roadmap](ROADMAP.md)\n",
+            # The line that ends the block quote opens a fence of its own.
+            "> ```\n> [guide](docs/guide.md)\n```\n[gone](docs/nope.md)\n```\n"
+            "[roadmap](ROADMAP.md)\n",
+        )
+
+    def test_repository_must_be_a_plain_github_https_url(self) -> None:
+        form = "repository must be an HTTPS GitHub URL of the form https://github.com/owner/repo"
+        part = "repository owner and name may contain only letters, digits, '.', '_' or '-'"
+        for repository, message in (
+            ("http://github.com/example/spacedeck", form),
+            ("https://github.com:443/example/spacedeck", form),
+            ("https://github.com:port/example/spacedeck", form),
+            ("https://[github.com/example/spacedeck", form),
+            ("https://user@github.com/example/spacedeck", form),
+            ("https://user:secret@github.com/example/spacedeck", form),
+            ("https://github.com/example/spacedeck?tab=readme", form),
+            ("https://github.com/example/spacedeck#readme", form),
+            ("https://github.com/example", form),
+            ("https://github.com/example/spacedeck/tree", form),
+            ("https://github.com//spacedeck", form),
+            ("https://github.com/example/", form),
+            ("https://github.com/exa~mple/spacedeck", part),
+            ("https://github.com/example/space~deck", part),
+            ("https://github.com/../spacedeck", part),
+            ("https://github.com/example/.", part),
+        ):
+            with self.subTest(repository=repository):
+                source, destination = self.staged()
+                result = self.run_tool(source, destination, repository)
+                self.assert_refused(result, message, destination)
+
+    def test_repository_host_case_and_empty_suffixes_normalize(self) -> None:
+        for repository in (
+            "https://GitHub.COM/example/spacedeck",
+            "https://github.com/example/spacedeck?#",
+        ):
+            with self.subTest(repository=repository):
+                source, destination = self.staged()
+                (source / "README.md").write_text("[roadmap](ROADMAP.md)\n", encoding="utf-8")
+                result = self.run_tool(source, destination, repository)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    (destination / "README.md").read_text(encoding="utf-8"),
+                    f"[roadmap]({REPOSITORY}/blob/{REVISION}/ROADMAP.md)\n",
+                )
+
+    def test_directory_arguments_must_resolve_to_directories(self) -> None:
+        source, destination = self.staged()
+        missing = destination / "missing"
+        regular = source / "ROADMAP.md"
+        for root, staging, message in (
+            (missing, destination, f"--source-root does not resolve: {missing}"),
+            (source, missing, f"--destination does not resolve: {missing}"),
+            (regular, destination, f"--source-root is not a directory: {regular}"),
+            (source, regular, f"--destination is not a directory: {regular}"),
+        ):
+            with self.subTest(message=message):
+                self.assert_refused(self.run_tool(root, staging), message, destination)
+
+    def test_source_documents_must_be_regular_files_below_the_root(self) -> None:
+        below = "source document is not a regular file below source root"
+        source, destination = self.staged()
+        (source / "CHANGELOG.md").unlink()
+        self.assert_refused(
+            self.run_tool(source, destination), "missing source document: CHANGELOG.md", destination
+        )
+
+        source, destination = self.staged()
+        outside = source.parent / "outside.md"
+        outside.write_text("[roadmap](ROADMAP.md)\n", encoding="utf-8")
+        (source / "README.md").unlink()
+        (source / "README.md").symlink_to(outside)
+        self.assert_refused(self.run_tool(source, destination), f"{below}: README.md", destination)
+
+        source, destination = self.staged()
+        (source / "README.md").unlink()
+        (source / "README.md").mkdir()
+        self.assert_refused(self.run_tool(source, destination), f"{below}: README.md", destination)
+
+    def test_refused_links_name_their_reason(self) -> None:
+        empty = "empty link destination is unsupported"
+        for readme, message in (
+            # Targets must be regular files inside the source root.
+            ("[x](docs/nope.md)\n", "relative link target does not exist: 'docs/nope.md'"),
+            ("[x](/ROADMAP.md)\n", "relative link has no safe file path: '/ROADMAP.md'"),
+            ("[x](%2FROADMAP.md)\n", "relative link has no safe file path: '%2FROADMAP.md'"),
+            ("[x](.)\n", "relative link escapes the source root: '.'"),
+            ("[x](..)\n", "relative link escapes the source root: '..'"),
+            (
+                "[x](docs/../../outside.md)\n",
+                "relative link escapes the source root: 'docs/../../outside.md'",
+            ),
+            ("[x](docs)\n", "relative link target is not a regular file: 'docs'"),
+            ("[x](docs/out.md)\n", "relative link target escapes the source root: 'docs/out.md'"),
+            # Destinations and labels must be well formed.
+            ("[x]()\n", empty),
+            ("[x](  )\n", empty),
+            ("[x](<>)\n", empty),
+            ("[x](<ROADMAP.md)\n", "malformed angle link destination"),
+            ("[x](ROADMAP.md>)\n", "malformed angle link destination"),
+            ("[x](ROADMAP.md\n", "inline link destination crosses a line"),
+            ("[x](ROADMAP.md", "unterminated inline link destination"),
+            ("[a [b] c](ROADMAP.md)\n", "nested inline link labels are unsupported"),
+        ):
+            with self.subTest(readme=readme):
+                result, destination = self.package_readme(readme)
+                self.assert_refused(result, f"README.md: {message}", destination)
+
+    def test_destination_spellings_render_as_source_links(self) -> None:
+        base = f"{REPOSITORY}/blob/{REVISION}/"
+        for readme, rendered in (
+            ("[x](<ROADMAP.md>)\n", f"[x]({base}ROADMAP.md)\n"),
+            ("[x](<docs/guide notes.md>)\n", f"[x]({base}docs/guide%20notes.md)\n"),
+            ("[x](<https://example.test/a>)\n", "[x](https://example.test/a)\n"),
+            ("[x]( ROADMAP.md )\n", f"[x]({base}ROADMAP.md)\n"),
+            ("[x](//example.test/a)\n", "[x](//example.test/a)\n"),
+            ("[x](?plain=1)\n", "[x](?plain=1)\n"),
+            ("[x](ROADMAP.md?plain=1#top)\n", f"[x]({base}ROADMAP.md?plain=1#top)\n"),
+            ("[x](docs\\guide.md)\n", f"[x]({base}docs/guide.md)\n"),
+            ("[x](ROADMAP.md#a\\(b)\n", f"[x]({base}ROADMAP.md#a\\(b)\n"),
+            ("[x](a(b).md)\n", f"[x]({base}a%28b%29.md)\n"),
+        ):
+            with self.subTest(readme=readme):
+                result, destination = self.package_readme(readme)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    (destination / "README.md").read_text(encoding="utf-8"), rendered
+                )
+
+    def test_label_brackets_honour_escapes(self) -> None:
+        self.assert_only_roadmap_links_render(
+            "Empty [] brackets, then [roadmap](ROADMAP.md).\n",
+            "See [the \\] roadmap](ROADMAP.md).\n",
+            "[roadmap](ROADMAP.md) and an open [label at the end",
+        )
+
+    def test_existing_destination_entries_refuse_before_any_write(self) -> None:
+        source, destination = self.staged()
+        (destination / "README.md").symlink_to(source / "README.md")
+        self.assert_refused(
+            self.run_tool(source, destination),
+            "destination file must not be a symlink: README.md",
+            destination,
+            ("README.md",),
+        )
+
+        source, destination = self.staged()
+        (destination / "CHANGELOG.md").symlink_to(destination / "absent.md")
+        self.assert_refused(
+            self.run_tool(source, destination),
+            "destination file must not be a symlink: CHANGELOG.md",
+            destination,
+            ("CHANGELOG.md",),
+        )
+
+        source, destination = self.staged()
+        (destination / "CHANGELOG.md").write_text("unrelated\n", encoding="utf-8")
+        self.assert_refused(
+            self.run_tool(source, destination),
+            "destination file already exists: CHANGELOG.md",
+            destination,
+            ("CHANGELOG.md",),
+        )
+        self.assertEqual((destination / "CHANGELOG.md").read_text(encoding="utf-8"), "unrelated\n")
+
+        source, destination = self.staged()
+        os.link(source / "README.md", destination / "README.md")
+        self.assert_refused(
+            self.run_tool(source, destination),
+            "destination file aliases source document: README.md",
+            destination,
+            ("README.md",),
+        )
+
+    def test_source_documents_render_before_destination_checks(self) -> None:
+        source, destination = self.staged()
+        (source / "CHANGELOG.md").write_text("[gone](docs/nope.md)\n", encoding="utf-8")
+        (destination / "README.md").symlink_to(source / "README.md")
+        self.assert_refused(
+            self.run_tool(source, destination),
+            "CHANGELOG.md: relative link target does not exist: 'docs/nope.md'",
+            destination,
+            ("README.md",),
+        )
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads and writes regardless of file modes")
+    def test_unreadable_source_and_unwritable_destination_refuse(self) -> None:
+        source, destination = self.staged()
+        (source / "CHANGELOG.md").chmod(0)
+        self.addCleanup((source / "CHANGELOG.md").chmod, 0o600)
+        self.assert_refused(
+            self.run_tool(source, destination),
+            "cannot read source document: CHANGELOG.md",
+            destination,
+        )
+
+        source, destination = self.staged()
+        destination.chmod(0o500)
+        self.addCleanup(destination.chmod, 0o700)
+        self.assert_refused(
+            self.run_tool(source, destination),
+            "cannot write destination document: [Errno 13] Permission denied: "
+            f"'{destination.resolve() / 'README.md'}'",
+            destination,
+        )
+
+    def test_every_option_is_required(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT)], check=False, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertTrue(
+            result.stderr.endswith(
+                ": error: the following arguments are required: "
+                "--source-root, --destination, --repository, --revision\n"
+            ),
+            result.stderr,
         )
 
 

@@ -1088,38 +1088,74 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
         draw_ledger(frame, split[1], app);
         split[0]
     };
+    let area = draw_jobs_unreachable(frame, area, app);
     let area = draw_jobs_retention_warning(frame, area, app);
-    let palette = Palette::of(app);
     let visible = app.visible_jobs();
     let hint = "enter: logs  d: detail  c: cancel  n: submit  ?: keys";
     if visible.is_empty() {
-        // A job that has finished has left the active index, so somebody who
-        // just watched a drain succeed is told "no jobs" about the very thing
-        // they ran. The empty answer has to say what it did not look at —
-        // including the hosts it could not ask.
-        let message = if let Some(error) = app.load_errors.get(&View::Jobs) {
-            format!("could not list jobs: {error}")
-        } else if !app.jobs_loaded {
-            no_answer_yet(app, "no job listing yet")
-        } else if !app.filter.is_empty() {
-            "nothing matches this filter — esc clears it".to_owned()
-        } else {
-            listing_gap(
-                if app.jobs_all {
-                    "no jobs — n submits a manifest"
-                } else {
-                    "no active jobs — a includes the finished ones, n submits a manifest"
-                },
-                "job",
-                app.jobs_unreachable,
-            )
-        };
         frame.render_widget(
-            placeholder_titled(&title_for("Jobs", app, hint), &message),
+            placeholder_titled(&title_for("Jobs", app, hint), &empty_jobs_message(app)),
             area,
         );
         return;
     }
+
+    let table = Table::new(
+        job_rows(app, &visible),
+        [
+            Constraint::Length(31),
+            Constraint::Length(14),
+            Constraint::Length(12),
+            Constraint::Length(5),
+            Constraint::Length(16),
+            Constraint::Min(10),
+            Constraint::Length(16),
+        ],
+    )
+    .header(
+        Row::new(vec![
+            "job", "host", "status", "age", "tag", "manifest", "gang",
+        ])
+        .style(header()),
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title_for("Jobs", app, hint)),
+    );
+    frame.render_widget(table, area);
+}
+
+/// What the Jobs view says when it has no row to show.
+///
+/// A job that has finished has left the active index, so somebody who just
+/// watched a drain succeed is told "no jobs" about the very thing they ran.
+/// The empty answer has to say what it did not look at — including the hosts
+/// it could not ask.
+fn empty_jobs_message(app: &App) -> String {
+    if let Some(error) = app.load_errors.get(&View::Jobs) {
+        format!("could not list jobs: {error}")
+    } else if !app.jobs_loaded {
+        no_answer_yet(app, "no job listing yet")
+    } else if !app.filter.is_empty() {
+        "nothing matches this filter — esc clears it".to_owned()
+    } else {
+        listing_gap(
+            if app.jobs_all {
+                "no jobs — n submits a manifest"
+            } else {
+                "no active jobs — a includes the finished ones, n submits a manifest"
+            },
+            "job",
+            app.jobs_unreachable,
+        )
+    }
+}
+
+/// The Jobs table's rows: one per visible job, under a heading per manifest
+/// when grouped, coloured by outcome and reversed under the cursor.
+fn job_rows(app: &App, visible: &[&crate::ops::JobRow]) -> Vec<Row<'static>> {
+    let palette = Palette::of(app);
     let mut rows: Vec<Row> = Vec::new();
     let mut last_manifest: Option<&str> = None;
     for (index, job) in visible.iter().enumerate() {
@@ -1154,67 +1190,92 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
             row
         });
     }
+    rows
+}
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(31),
-            Constraint::Length(14),
-            Constraint::Length(12),
-            Constraint::Length(5),
-            Constraint::Length(16),
-            Constraint::Min(10),
-            Constraint::Length(16),
-        ],
-    )
-    .header(
-        Row::new(vec![
-            "job", "host", "status", "age", "tag", "manifest", "gang",
-        ])
-        .style(header()),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title_for("Jobs", app, hint)),
+/// How many hosts a jobs warning strip names before it counts the rest.
+const STRIP_HOSTS: usize = 2;
+/// How many characters of a host name a jobs warning strip shows.
+const STRIP_HOST_CHARS: usize = 24;
+
+/// Names the hosts the last jobs listing could not poll, each with why, in
+/// a bounded strip above the table and in the CLI's words. The count
+/// on the status line said the table was incomplete and not where to look.
+/// A server that sends only the count names nobody, and gets no strip.
+fn draw_jobs_unreachable(frame: &mut Frame, area: Rect, app: &App) -> Rect {
+    // Cut, so one long sentence cannot push the next host out of the strip.
+    const ERROR_CHARS: usize = 64;
+
+    let hosts = &app.jobs_unreachable_hosts;
+    if hosts.is_empty() {
+        return area;
+    }
+    let named = first_and_more(
+        hosts.iter().map(|host| {
+            format!(
+                "{}: {}",
+                bounded_warning_host(&host.host, STRIP_HOST_CHARS),
+                ellipsis(&one_line(&host.error), ERROR_CHARS)
+            )
+        }),
+        hosts.len(),
     );
-    frame.render_widget(table, area);
+    let text = format!(
+        "{} host(s) unreachable{}; their jobs are not listed — {}",
+        hosts.len(),
+        stale_label(app),
+        named.join("; ")
+    );
+    draw_warning_strip(frame, area, app, text)
 }
 
 /// Gives best-effort retention failures their own bounded strip above the
 /// listing. A failed refresh leaves the last successful warning in `App`, so
 /// name that evidence explicitly instead of making it look current.
 fn draw_jobs_retention_warning(frame: &mut Frame, area: Rect, app: &App) -> Rect {
-    const HOST_LIMIT: usize = 2;
-    const HOST_CHARS: usize = 24;
-    const WARNING_ROWS: u16 = 4;
-
-    if app.jobs_retention_warnings.is_empty() || area.height == 0 {
+    let warnings = &app.jobs_retention_warnings;
+    if warnings.is_empty() {
         return area;
     }
-
     // Keep both the rendered text and the reserved height bounded even when
     // the backend reports an untrusted hostname or an enormous warning list.
-    let mut hosts = app
-        .jobs_retention_warnings
-        .iter()
-        .take(HOST_LIMIT)
-        .map(|host| bounded_warning_host(host, HOST_CHARS))
-        .collect::<Vec<_>>();
-    if app.jobs_retention_warnings.len() > HOST_LIMIT {
-        hosts.push(format!(
-            "+{} more",
-            app.jobs_retention_warnings.len() - HOST_LIMIT
-        ));
-    }
+    let hosts = first_and_more(
+        warnings
+            .iter()
+            .map(|host| bounded_warning_host(host, STRIP_HOST_CHARS)),
+        warnings.len(),
+    );
+    let text = format!(
+        "retention warning{}: prune did not finish on {}",
+        stale_label(app),
+        hosts.join(", ")
+    );
+    draw_warning_strip(frame, area, app, text)
+}
 
-    let stale = app.load_errors.contains_key(&View::Jobs);
-    let label = if stale {
-        "retention warning (stale; last successful listing)"
+/// The first [`STRIP_HOSTS`] of `total` labels, then how many more there were.
+fn first_and_more(labels: impl Iterator<Item = String>, total: usize) -> Vec<String> {
+    let mut named: Vec<String> = labels.take(STRIP_HOSTS).collect();
+    if total > STRIP_HOSTS {
+        named.push(format!("+{} more", total - STRIP_HOSTS));
+    }
+    named
+}
+
+/// Marks a jobs strip whose listing a later refresh failed to replace.
+fn stale_label(app: &App) -> &'static str {
+    if app.load_errors.contains_key(&View::Jobs) {
+        " (stale; last successful listing)"
     } else {
-        "retention warning"
-    };
-    let text = format!("{label}: prune did not finish on {}", hosts.join(", "));
+        ""
+    }
+}
+
+/// Draws `text` as a warning of at most four wrapped rows at the top of
+/// `area`, and returns the part of `area` below it.
+fn draw_warning_strip(frame: &mut Frame, area: Rect, app: &App, text: String) -> Rect {
+    const WARNING_ROWS: u16 = 4;
+
     let width = usize::from(area.width.max(1));
     let needed = u16::try_from(wrapped_warning_lines(&text, width)).unwrap_or(WARNING_ROWS);
     let rows = needed.clamp(1, WARNING_ROWS).min(area.height);
@@ -1256,6 +1317,12 @@ fn wrapped_warning_lines(text: &str, width: usize) -> usize {
         }
     }
     lines
+}
+
+/// A poll error carries the host's stderr, which may span lines; drawn raw,
+/// each line would take a row the strip did not reserve.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Host labels are backend input; keep them printable, ASCII and short before

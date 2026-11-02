@@ -979,6 +979,7 @@ fn a_failed_listing_is_kept_against_its_view_and_a_listing_keeps_its_count() {
                 rows: Vec::new(),
                 unreachable: 2,
             },
+            unreachable_hosts: Vec::new(),
             retention_warnings: Vec::new(),
         })),
     );
@@ -1057,6 +1058,7 @@ fn a_failed_refresh_after_a_good_one_reports_the_age_of_the_rows_shown() {
                 rows: Vec::new(),
                 unreachable: 0,
             },
+            unreachable_hosts: Vec::new(),
             retention_warnings: Vec::new(),
         })),
     );
@@ -1084,6 +1086,7 @@ async fn browser_jobs_refresh_preserves_retention_and_liveness_diagnostics() {
             rows: vec![browser_job("sd-readable")],
             unreachable: 2,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["retention-host".to_owned()],
     }));
 
@@ -1148,6 +1151,7 @@ async fn browser_jobs_refresh_preserves_retention_and_liveness_diagnostics() {
 
     *source.jobs_result.borrow_mut() = Some(Ok(JobListing {
         listing: Listing::complete(Vec::new()),
+        unreachable_hosts: Vec::new(),
         retention_warnings: Vec::new(),
     }));
     refresh_jobs(&runtime).await;
@@ -1171,6 +1175,7 @@ async fn a_late_browser_jobs_reply_keeps_its_selection_fence() {
             rows: vec![browser_job("sd-too-late")],
             unreachable: 1,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["late-host".to_owned()],
     }));
     let (started, started_rx) = futures::channel::oneshot::channel();

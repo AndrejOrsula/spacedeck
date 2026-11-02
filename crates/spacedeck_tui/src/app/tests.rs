@@ -73,6 +73,7 @@ fn jobs_diagnostics_keep_rows_unreachable_and_liveness_distinct() {
             rows: vec![row],
             unreachable: 2,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["edge".to_owned()],
     });
 
@@ -94,6 +95,7 @@ fn successful_jobs_refresh_replaces_rows_counts_and_warnings() {
             rows: vec![job("old")],
             unreachable: 3,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["edge".to_owned()],
     });
     app.load_failed(View::Jobs, "temporary read failure");
@@ -103,6 +105,7 @@ fn successful_jobs_refresh_replaces_rows_counts_and_warnings() {
             rows: vec![job("new")],
             unreachable: 1,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: Vec::new(),
     });
 
@@ -123,6 +126,7 @@ fn legacy_jobs_absorption_clears_retention_warnings() {
     let mut app = App::new(Vec::new());
     app.absorb_jobs_with_diagnostics(JobListing {
         listing: Listing::complete(vec![job("old")]),
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["edge".to_owned()],
     });
 
@@ -131,6 +135,7 @@ fn legacy_jobs_absorption_clears_retention_warnings() {
 
     app.absorb_jobs_with_diagnostics(JobListing {
         listing: Listing::complete(vec![job("old")]),
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["edge".to_owned()],
     });
     app.absorb_jobs_listing(Listing {
@@ -142,6 +147,43 @@ fn legacy_jobs_absorption_clears_retention_warnings() {
 }
 
 #[test]
+fn unpolled_hosts_travel_with_the_listing_that_counted_them() {
+    // The names belong to the listing that counted them. A refresh
+    // replaces them, a failed one keeps them, and a listing from a source
+    // that cannot name hosts clears them rather than showing stale names.
+    let named = |host: &str| crate::ops::CancelUnreachable {
+        host: host.to_owned(),
+        error: format!("could not reach {host}: connection refused"),
+        retryable: true,
+    };
+    let listing = |hosts: Vec<crate::ops::CancelUnreachable>| JobListing {
+        listing: Listing {
+            rows: vec![job("sd-a")],
+            unreachable: hosts.len(),
+        },
+        unreachable_hosts: hosts,
+        retention_warnings: Vec::new(),
+    };
+    let mut app = App::new(Vec::new());
+    app.absorb_jobs_with_diagnostics(listing(vec![named("nova")]));
+    assert_eq!(app.jobs_unreachable_hosts, [named("nova")]);
+    app.load_failed(View::Jobs, "jobs service unavailable");
+    assert_eq!(app.jobs_unreachable_hosts, [named("nova")]);
+    app.absorb_jobs_with_diagnostics(listing(vec![named("zeus")]));
+    assert_eq!(app.jobs_unreachable_hosts, [named("zeus")]);
+
+    app.absorb_jobs_listing(Listing {
+        rows: vec![job("sd-b")],
+        unreachable: 1,
+    });
+    assert!(app.jobs_unreachable_hosts.is_empty());
+    assert_eq!(app.jobs_unreachable, 1);
+    app.absorb_jobs_with_diagnostics(listing(vec![named("nova")]));
+    app.absorb_jobs(vec![job("plain")]);
+    assert!(app.jobs_unreachable_hosts.is_empty());
+}
+
+#[test]
 fn failed_jobs_refresh_keeps_last_result_and_marks_it_stale_by_load_error() {
     let mut app = App::new(Vec::new());
     app.absorb_jobs_with_diagnostics(JobListing {
@@ -149,6 +191,7 @@ fn failed_jobs_refresh_keeps_last_result_and_marks_it_stale_by_load_error() {
             rows: vec![job("retained")],
             unreachable: 2,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["edge".to_owned()],
     });
 
@@ -182,6 +225,7 @@ fn jobs_diagnostic_absorption_preserves_input_and_in_range_cursor() {
 
     app.absorb_jobs_with_diagnostics(JobListing {
         listing: Listing::complete(vec![job("sd-a"), job("sd-b"), job("sd-c")]),
+        unreachable_hosts: Vec::new(),
         retention_warnings: Vec::new(),
     });
 

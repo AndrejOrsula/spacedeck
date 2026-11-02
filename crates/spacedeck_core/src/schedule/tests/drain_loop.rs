@@ -28,6 +28,67 @@ fn earlier_job(status: JobStatus, liveness_uncertain: bool) -> EarlierJob {
     }
 }
 
+/// A job payload that waits until `release` exists while `owner` lives.
+///
+/// A launched job is detached and its supervisor waits for the payload's
+/// group, so a payload that waited for its release file alone outlived a test
+/// killed or panicking before writing it, together with its supervisor. Tying
+/// the wait to the test process ends both with it.
+fn wait_for_release(release: &std::path::Path, owner: u32) -> String {
+    format!(
+        "while [ ! -e {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.01; done",
+        crate::render::sh_quote(&release.to_string_lossy())
+    )
+}
+
+/// Whether `child` exits successfully within `limit`; one still running then
+/// is killed and reaped.
+fn exits_within(child: &mut std::process::Child, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    false
+}
+
+/// A payload waiting for its release keeps waiting while the test that owns
+/// it runs, ends once the release exists, and ends when its owner is gone, so
+/// a test that dies before writing the release leaves no job behind.
+#[cfg(unix)]
+#[test]
+fn a_release_wait_ends_with_its_release_or_its_owner() {
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-release-wait-{}", JobId::mint()));
+    std::fs::create_dir(&root).unwrap();
+    let release = root.join("release");
+    let wait = |owner| {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(wait_for_release(&release, owner))
+            .spawn()
+            .unwrap()
+    };
+    let mut held = wait(std::process::id());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let still_waiting = held.try_wait().unwrap().is_none();
+    std::fs::write(&release, "release").unwrap();
+    let released = exits_within(&mut held, std::time::Duration::from_secs(5));
+    std::fs::remove_file(&release).unwrap();
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let owner = gone.id();
+    gone.wait().unwrap();
+    let orphaned = exits_within(&mut wait(owner), std::time::Duration::from_secs(5));
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(still_waiting, "the wait ended before its release");
+    assert!(released, "the wait outlived its release");
+    assert!(orphaned, "the wait outlived the process that owns it");
+}
+
 #[test]
 fn earlier_capacity_counts_slot_holders_and_terminal_liveness_uncertainty() {
     let running = earlier_job(JobStatus::Running, false);
@@ -471,10 +532,7 @@ async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
     let release = root.join("release");
     let mut target = host("window", &[], 1);
     target.state_root = Some(root.join("state").to_string_lossy().into_owned());
-    let command = format!(
-        "while [ ! -e {} ]; do sleep 0.01; done",
-        crate::render::sh_quote(&release.to_string_lossy())
-    );
+    let command = wait_for_release(&release, std::process::id());
     let manifest = Manifest::from_toml(&format!("[manifest]\nname = 'window-observe'\non = 'window'\nwindow = {{ tz = 'Europe/Paris', open = '22:00', close = '06:00' }}\n[matrix]\nseed = [1, 2]\n[job]\ncommand = ['sh', '-c', {}]", serde_json::to_string(&command).unwrap())).unwrap();
     let planned = manifest.expand(256).unwrap();
     let events = Events {
@@ -689,10 +747,7 @@ async fn repeated_diagnostic_on_owned_job_is_bounded_and_keeps_last_status() {
     };
     let client = JobClient::new(&transport);
     let release_file = root.join("release-payload");
-    let command = format!(
-        "while [ ! -e {} ]; do sleep 0.01; done",
-        crate::render::sh_quote(&release_file.to_string_lossy())
-    );
+    let command = wait_for_release(&release_file, std::process::id());
     let manifest_text = format!(
         r#"
 [manifest]
@@ -1528,7 +1583,7 @@ on = "refresh"
 seed = ["own", "queued"]
 
 [job]
-command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; while [ ! -e __OWN_RELEASE__ ]; do sleep 0.01; done; else true; fi"]
+command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; __OWN_RELEASE__; else true; fi"]
 "#
     .replace(
         "__OWN_STARTED__",
@@ -1536,7 +1591,7 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; while
     )
     .replace(
         "__OWN_RELEASE__",
-        &crate::render::sh_quote(&own_release.to_string_lossy()),
+        &wait_for_release(&own_release, std::process::id()),
     );
     let manifest = Manifest::from_toml(&manifest_text).unwrap();
     let planned = manifest.expand(256).unwrap();
@@ -3104,4 +3159,878 @@ async fn a_job_whose_one_host_set_is_an_impostor_refuses() {
         matches!(&result, Err(JobClientError::IdentityMismatch { host, .. }) if host == "w1"),
         "{result:?}"
     );
+}
+
+/// Everything a drain told its observer, in order of kind.
+#[derive(Default)]
+struct Heard {
+    held: std::sync::Mutex<Vec<String>>,
+    waiting: Reasons,
+    finished: std::sync::Mutex<Vec<JobOutcome>>,
+    reclaim_failed: std::sync::Mutex<Vec<(JobOutcome, String)>>,
+}
+
+impl DrainObserver for Heard {
+    fn held(&self, reason: &str) {
+        self.held.lock().unwrap().push(reason.to_owned());
+    }
+
+    fn waiting(&self, index: usize, reason: &str) {
+        self.waiting.waiting(index, reason);
+    }
+
+    fn finished(&self, outcome: &JobOutcome) {
+        self.finished.lock().unwrap().push(outcome.clone());
+    }
+
+    fn reclaim_failed(&self, outcome: &JobOutcome, error: &JobClientError) {
+        self.reclaim_failed
+            .lock()
+            .unwrap()
+            .push((outcome.clone(), error.to_string()));
+    }
+}
+
+/// A fleet that answers nothing, at once.
+fn unanswering() -> Slow {
+    Slow {
+        delay: std::time::Duration::ZERO,
+    }
+}
+
+/// A one-job manifest on `w1` that may only run inside `window`, with its
+/// plan expanded before the window is set, so a window the manifest parser
+/// would refuse still reaches the drain.
+fn windowed(window: crate::manifest::Window) -> (Manifest, Vec<crate::manifest::PlannedJob>) {
+    let mut manifest =
+        Manifest::from_toml("[manifest]\nname = 'windowed'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    manifest.manifest.window = Some(window);
+    (manifest, planned)
+}
+
+/// A drain that does not wait reports the work its manifest's closed or
+/// unusable window holds as unplaced, with the reason the observer heard
+/// once, and contacts no host.
+#[tokio::test]
+async fn a_held_queue_is_unplaced_with_the_window_reason_when_the_drain_does_not_wait() {
+    fn noon() -> jiff::Timestamp {
+        "2026-10-29T11:00Z".parse().unwrap()
+    }
+    let night = crate::manifest::Window {
+        tz: "Europe/Paris".to_owned(),
+        open: "22:00".to_owned(),
+        close: "06:00".to_owned(),
+    };
+    let unusable = crate::manifest::Window {
+        tz: "Not/A_Zone".to_owned(),
+        ..night.clone()
+    };
+    let closed = night.verdict(noon()).unwrap();
+    let options = DrainOptions {
+        wall_clock: Some(noon),
+        wait_for_completion: false,
+        ..quick_options()
+    };
+    for (window, starts) in [(night, closed.as_str()), (unusable, "invalid window: ")] {
+        let (manifest, planned) = windowed(window);
+        let heard = Heard::default();
+        let report = crate::schedule::drain_loop::drain(
+            &JobClient::new(&unanswering()),
+            &[host("w1", &[], 1)],
+            &manifest,
+            &planned,
+            &options,
+            &heard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.unplaced.len(), 1, "{report:?}");
+        assert_eq!(report.unplaced[0].0, 0);
+        assert!(report.unplaced[0].1.starts_with(starts), "{report:?}");
+        assert_eq!(*heard.held.lock().unwrap(), [report.unplaced[0].1.clone()]);
+        assert!(heard.waiting.0.lock().unwrap().is_empty());
+        assert!(report.running.is_empty() && report.finished.is_empty());
+    }
+}
+
+/// A static hold on the whole `max_parallel` budget (an earlier `unkillable`
+/// job) ends the drain with that reason instead of waiting for a release
+/// that cannot come, without asking any host for room.
+#[tokio::test]
+async fn a_static_hold_on_the_whole_budget_ends_the_drain_with_its_reason() {
+    let target = host("w1", &[], 1);
+    let mut earlier = earlier_job(JobStatus::Unkillable, false);
+    earlier.outcome.host = target.name.clone();
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'held'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        max_parallel: 1,
+        ..quick_options()
+    };
+    let heard = Heard::default();
+    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+        &JobClient::new(&unanswering()),
+        std::slice::from_ref(&target),
+        &manifest,
+        &planned,
+        &options,
+        &heard,
+        None,
+        None,
+        &crate::env::CapturedEnvironment::default(),
+        None,
+        vec![earlier.clone()],
+        std::slice::from_ref(&target),
+        true,
+        &std::time::Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(
+            0,
+            "a terminal job still holds the manifest max_parallel budget".to_owned()
+        )]
+    );
+    assert_eq!(report.finished, [earlier.outcome]);
+    assert!(report.running.is_empty());
+    assert!(heard.waiting.0.lock().unwrap().is_empty());
+}
+
+/// A fleet that stops answering ends the drain after its bound of silent
+/// rounds, each of which asked for room and said why the job waits.
+#[tokio::test]
+async fn a_fleet_that_answers_nothing_ends_the_drain_after_its_silent_rounds() {
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'silent'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let heard = Heard::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &JobClient::new(&unanswering()),
+            &[host("w1", &[], 1)],
+            &manifest,
+            &planned,
+            &quick_options(),
+            &heard,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(
+            0,
+            "the fleet stopped answering before this could be placed".to_owned()
+        )]
+    );
+    assert_eq!(
+        heard
+            .waiting
+            .count("no host with a free slot and the required tags"),
+        usize::try_from(crate::schedule::SILENT_ROUNDS_BEFORE_GIVING_UP).unwrap()
+    );
+}
+
+/// A reachable fleet on which no host can ever take the job ends the drain
+/// after its bound of barren rounds, each of which said why the job waits.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reachable_fleet_without_room_ends_the_drain_after_its_barren_rounds() {
+    let (target, root) = scratch_host("w1", "barren");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'barren'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let mut planned = manifest.expand(256).unwrap();
+    planned[0].require = vec!["absent-tag".to_owned()];
+    let heard = Heard::default();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &quick_options(),
+            &heard,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(0, "no host ever had room for it".to_owned())]
+    );
+    assert_eq!(
+        heard
+            .waiting
+            .count("no host with a free slot and the required tags"),
+        usize::try_from(crate::schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap()
+    );
+}
+
+/// The script inside a base64-wired command, when it carries one.
+fn wire_script(command: &str) -> Option<String> {
+    use base64::Engine as _;
+
+    let encoded = command
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// A Linux target that runs nothing: it answers its capability probe, every
+/// poll with `rows` (complete-poll job rows without their `job` tag), every
+/// placement read with an empty host when it has `room`, and fails
+/// everything else, a lost-job reclaim included.
+struct PollAnswers {
+    rows: Vec<String>,
+    room: bool,
+    polls: std::sync::atomic::AtomicUsize,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl PollAnswers {
+    fn new(rows: Vec<String>) -> Self {
+        Self {
+            rows,
+            room: false,
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// A target that also answers placement reads, holding no slot.
+    fn with_room(rows: Vec<String>) -> Self {
+        Self {
+            room: true,
+            ..Self::new(rows)
+        }
+    }
+
+    fn polls(&self) -> usize {
+        self.polls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many placement reads the target was asked for.
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn answer(&self, host: &Host, script: &str) -> Option<crate::transport::ExecOutcome> {
+        let (exit, stdout) = if script == crate::capability::PROBE_SCRIPT {
+            let name = &host.name;
+            (
+                0,
+                format!(
+                    "uname=Linux x86_64\nhost={name}\nsh=yes\nsetsid=yes\nsetsid_wait=yes\n\
+                     base64=-d\nproc=yes\nmachine_id=machine-{name}\nboot_id=boot-{name}\n\
+                     path=/usr/bin:/bin\nhome=/tmp\n"
+                ),
+            )
+        } else if script.contains("SD_ANY_UNKNOWN=no") {
+            self.polls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut lines = vec![format!("boot_id\tboot-{}", host.name)];
+            lines.extend(self.rows.iter().map(|row| format!("job\t{row}")));
+            lines.push(format!("poll_complete\t{}", self.rows.len()));
+            let frame = lines.join("\n") + "\n";
+            let unknown = self.rows.iter().any(|row| row.contains("liveness=unknown"));
+            (if unknown { 75 } else { 0 }, frame)
+        } else if let Some(at) = script.find("SD_PLACEMENT_") {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !self.room {
+                return None;
+            }
+            let marker: String = script[at..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            (
+                0,
+                format!("{marker} occupancy 0 0 \n{marker} sample_done\n{marker} done\n"),
+            )
+        } else {
+            return None;
+        };
+        Some(crate::transport::ExecOutcome {
+            exit: Some(exit),
+            stdout,
+            ..crate::transport::ExecOutcome::default()
+        })
+    }
+}
+
+impl crate::transport::Transport for PollAnswers {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+    > {
+        let answer = wire_script(command).and_then(|script| self.answer(host, &script));
+        Box::pin(async move {
+            answer.ok_or_else(|| crate::transport::TransportError::ExecFailed {
+                host: host.name.clone(),
+                message: "this target only answers probes and polls".to_owned(),
+            })
+        })
+    }
+}
+
+/// One complete-poll row for `id`: its raw `status`, the `group,supervisor`
+/// liveness pair and the liveness field.
+fn poll_row(id: &JobId, status: &str, alive: &str, liveness: &str) -> String {
+    format!("{id}\t{status}\t42\t{alive}\t\tmanifest\t\tno\t\t{liveness}\tlegacy")
+}
+
+/// One of this drain's jobs on `host`.
+fn own_outcome(id: &JobId, host: &Host, status: JobStatus) -> JobOutcome {
+    JobOutcome {
+        index: 0,
+        id: id.clone(),
+        host: host.name.clone(),
+        tag: None,
+        status,
+        slots: 1,
+        placed_at_unix_ms: 1,
+    }
+}
+
+/// A drain with `queue` waiting that observes `host` and has nothing else.
+fn observing<'a>(queue: &[&'a crate::manifest::PlannedJob], host: &Host) -> DrainState<'a> {
+    DrainState {
+        queue: queue.iter().copied().collect(),
+        in_flight: BTreeMap::new(),
+        earlier: BTreeMap::new(),
+        terminal_holds: BTreeMap::new(),
+        quiescing: BTreeMap::new(),
+        observation_hosts: vec![host.clone()],
+        coordinated_admission: false,
+        report_earlier: false,
+        unavailable_observation_rounds: 0,
+        cursor: 0,
+        placements: 0,
+        report: DrainReport::default(),
+    }
+}
+
+/// A coordinated run that holds the permits named in `held`, keeps the id of
+/// every observation it is asked to record, in order, and fails each one
+/// when `fails` is set.
+struct Permits {
+    held: std::collections::BTreeSet<String>,
+    fails: bool,
+    observed: Vec<String>,
+}
+
+impl Permits {
+    fn new(held: Option<&JobId>, fails: bool) -> Self {
+        Self {
+            held: held.map(ToString::to_string).into_iter().collect(),
+            fails,
+            observed: Vec::new(),
+        }
+    }
+}
+
+impl crate::schedule::MatrixAdmission for Permits {
+    fn pinned_host(&self, _member_id: &str) -> Option<String> {
+        None
+    }
+
+    fn admit<'a>(
+        &'a mut self,
+        _member_id: &str,
+        _job_id: &str,
+        _host: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, JobClientError>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn observed<'a>(
+        &'a mut self,
+        _host: &'a str,
+        _boot_id: &'a str,
+        observation: &'a crate::job::JobObservation,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JobClientError>> + Send + 'a>>
+    {
+        self.observed.push(observation.id.to_string());
+        let fails = self.fails;
+        Box::pin(async move {
+            if fails {
+                Err(JobClientError::RunAuthorityRequired)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn holds_permit(&self, job_id: &str) -> bool {
+        self.held.contains(job_id)
+    }
+}
+
+/// Runs one observation round against `target` with no poll interval.
+async fn observe_once(
+    target: &PollAnswers,
+    state: &mut DrainState<'_>,
+    admission: Option<&mut dyn crate::schedule::MatrixAdmission>,
+    observer: &dyn DrainObserver,
+) -> (usize, Option<usize>, bool) {
+    let client = JobClient::new(target);
+    let options = DrainOptions {
+        poll_interval: std::time::Duration::ZERO,
+        ..DrainOptions::default()
+    };
+    let mut admission = admission;
+    crate::schedule::drain_loop::observe_round(&client, &options, observer, state, &mut admission)
+        .await
+}
+
+/// One of this drain's jobs that finishes is reported finished and leaves
+/// `in_flight`, and what it still holds stays counted until it releases it:
+/// a slot-holding status for good, a live supervisor or an unrecorded
+/// observation while it is watched, a permit that outlives its supervisor as
+/// a static hold.
+#[tokio::test]
+async fn an_own_job_that_finishes_stays_counted_until_it_releases_what_it_held() {
+    let target = host("w1", &[], 1);
+    // (raw status, liveness pair, permit held, observation unrecorded)
+    // => (round unavailable, quiescing polls, static hold)
+    for ((status, alive, permit, fails), expected) in [
+        (("exited:0", "no,no", false, false), (false, None, false)),
+        (
+            ("exited:0", "no,yes", false, false),
+            (false, Some(1), false),
+        ),
+        (("exited:0", "no,no", true, false), (false, None, true)),
+        (("exited:0", "no,no", false, true), (true, Some(1), false)),
+        (("unkillable", "yes,no", false, false), (false, None, true)),
+    ] {
+        let id = JobId::mint();
+        let key = (target.name.clone(), id.clone());
+        let mut state = observing(&[], &target);
+        state
+            .in_flight
+            .insert(id.clone(), own_outcome(&id, &target, JobStatus::Running));
+        let answers = PollAnswers::new(vec![poll_row(&id, status, alive, "liveness=ok")]);
+        let mut permits = Permits::new(permit.then_some(&id), fails);
+        let heard = Heard::default();
+        let round = observe_once(&answers, &mut state, Some(&mut permits), &heard).await;
+
+        let (unavailable, polls, holds) = expected;
+        let done = own_outcome(&id, &target, JobStatus::parse(status).unwrap());
+        assert_eq!(round, (1, Some(1), unavailable), "{status} {alive}");
+        assert!(state.in_flight.is_empty());
+        assert_eq!(
+            state.quiescing.get(&key).copied(),
+            polls,
+            "{status} {alive}"
+        );
+        assert_eq!(
+            state.terminal_holds.get(&id),
+            holds.then_some(&done),
+            "{status} {alive}"
+        );
+        assert_eq!(state.report.finished, std::slice::from_ref(&done));
+        assert_eq!(*heard.finished.lock().unwrap(), [done]);
+    }
+}
+
+/// While queued work waits on it, a finished job releasing what it held is
+/// polled until its supervisor is gone: then it is released and counts as a
+/// finish, or, when its run permit outlives the supervisor, it becomes a
+/// static hold.
+#[tokio::test]
+async fn a_releasing_job_is_watched_while_work_waits_and_settles_on_its_evidence() {
+    let target = host("w1", &[], 1);
+    let queued = job(1, &[]);
+    // (liveness pair, permit held) => (finishes, quiescing polls, static hold)
+    for ((alive, permit), expected) in [
+        (("no,yes", false), (0, Some(2), false)),
+        (("no,no", false), (1, None, false)),
+        (("no,no", true), (0, None, true)),
+    ] {
+        let id = JobId::mint();
+        let key = (target.name.clone(), id.clone());
+        let done = own_outcome(&id, &target, JobStatus::Exited(0));
+        let mut state = observing(&[&queued], &target);
+        state.quiescing.insert(key.clone(), 1);
+        state.report.finished.push(done.clone());
+        let answers = PollAnswers::new(vec![poll_row(&id, "exited:0", alive, "liveness=ok")]);
+        let mut permits = Permits::new(permit.then_some(&id), false);
+        let round = observe_once(&answers, &mut state, Some(&mut permits), &SilentObserver).await;
+
+        let (finishes, polls, holds) = expected;
+        assert_eq!(round, (finishes, Some(1), false), "{alive} {permit}");
+        assert_eq!(
+            state.quiescing.get(&key).copied(),
+            polls,
+            "{alive} {permit}"
+        );
+        assert_eq!(
+            state.terminal_holds.get(&id),
+            holds.then_some(&done),
+            "{alive} {permit}"
+        );
+    }
+}
+
+/// An earlier job's liveness diagnostic leaves its last attributable status
+/// and marks its liveness uncertain; its `lost` status is taken, its slots
+/// released, and a failed reclaim reported with the earlier outcome.
+#[tokio::test]
+async fn an_earlier_job_takes_attributable_status_and_keeps_a_diagnostic_uncertain() {
+    let target = host("w1", &[], 1);
+    let queued = job(1, &[]);
+    for (row, expected) in [
+        (
+            (
+                "running",
+                "yes,yes",
+                "liveness=unknown:process_group_liveness_unknown",
+            ),
+            (0, true, JobStatus::Running, true, 0),
+        ),
+        (
+            ("lost", "no,no", "liveness=ok"),
+            (1, false, JobStatus::Lost, false, 1),
+        ),
+    ] {
+        let mut earlier = earlier_job(JobStatus::Running, false);
+        earlier.outcome.host = target.name.clone();
+        let id = earlier.outcome.id.clone();
+        let key = (target.name.clone(), id.clone());
+        let mut state = observing(&[&queued], &target);
+        state.earlier.insert(key.clone(), earlier);
+        let (status, alive, liveness) = row;
+        let answers = PollAnswers::new(vec![poll_row(&id, status, alive, liveness)]);
+        let heard = Heard::default();
+        let round = observe_once(&answers, &mut state, None, &heard).await;
+
+        let (finishes, unavailable, kept, uncertain, reclaims) = expected;
+        assert_eq!(round, (finishes, Some(1), unavailable), "{status}");
+        assert_eq!(state.earlier[&key].outcome.status, kept, "{status}");
+        assert_eq!(
+            state.earlier[&key].liveness_uncertain, uncertain,
+            "{status}"
+        );
+        let failures = heard.reclaim_failed.lock().unwrap();
+        assert_eq!(failures.len(), reclaims, "{status}");
+        assert!(
+            failures
+                .iter()
+                .all(|(outcome, error)| *outcome == state.earlier[&key].outcome
+                    && error.contains("this target only answers probes and polls")),
+            "{failures:?}"
+        );
+    }
+}
+
+/// A watched job whose host is not one the drain observes, or whose host's
+/// poll has no row for it, leaves the round without its answer.
+#[tokio::test]
+async fn a_watched_job_without_an_answer_leaves_the_round_unavailable() {
+    let target = host("w1", &[], 1);
+    let elsewhere = host("w2", &[], 1);
+    for (on, polls) in [(&elsewhere, 0), (&target, 1)] {
+        let id = JobId::mint();
+        let mut state = observing(&[], &target);
+        state
+            .in_flight
+            .insert(id.clone(), own_outcome(&id, on, JobStatus::Running));
+        let answers = PollAnswers::new(Vec::new());
+        let round = observe_once(&answers, &mut state, None, &SilentObserver).await;
+        assert_eq!(round, (0, Some(polls), true), "{}", on.name);
+        assert_eq!(answers.polls(), polls);
+        assert_eq!(state.in_flight[&id].status, JobStatus::Running);
+    }
+}
+
+/// An earlier job holding the whole budget that the answering fleet stops
+/// reporting ends the drain after its bound of unobserved rounds, one poll
+/// each, with the queue unplaced because that budget stays reserved.
+#[tokio::test]
+async fn an_unobserved_capacity_holder_ends_the_drain_after_its_observation_rounds() {
+    let target = host("w1", &[], 1);
+    let mut earlier = earlier_job(JobStatus::Running, false);
+    earlier.outcome.host = target.name.clone();
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'unseen'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        max_parallel: 1,
+        poll_interval: std::time::Duration::ZERO,
+        ..quick_options()
+    };
+    let answers = PollAnswers::new(Vec::new());
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+            &JobClient::new(&answers),
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &SilentObserver,
+            None,
+            None,
+            &crate::env::CapturedEnvironment::default(),
+            None,
+            vec![earlier],
+            std::slice::from_ref(&target),
+            false,
+            &std::time::Instant::now,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(
+            0,
+            "capacity-holding jobs could not be observed; their manifest parallelism budget remains reserved"
+                .to_owned()
+        )]
+    );
+    assert_eq!(
+        answers.polls(),
+        usize::try_from(crate::schedule::PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP).unwrap()
+    );
+    // With the whole budget held, no round asks the fleet for room.
+    assert_eq!(answers.reads(), 0);
+}
+
+/// A local target that answers while it is switched on and fails every exec
+/// while it is off.
+struct Flapping {
+    inner: crate::transport::LocalTransport,
+    answering: std::sync::atomic::AtomicBool,
+}
+
+impl crate::transport::Transport for Flapping {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+    > {
+        if self.answering.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.inner.exec(host, command, stdin);
+        }
+        Box::pin(async move {
+            Err(crate::transport::TransportError::Unreachable {
+                host: host.name.clone(),
+                message: "dropped out for this test".to_owned(),
+            })
+        })
+    }
+}
+
+/// An observer that switches `target` on or off after each round's waiting
+/// report, alternating until round `flips` and leaving it off from then on.
+struct FlipEachRound<'t> {
+    target: &'t Flapping,
+    rounds: std::sync::atomic::AtomicUsize,
+    flips: usize,
+}
+
+impl DrainObserver for FlipEachRound<'_> {
+    fn waiting(&self, _index: usize, _reason: &str) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let round = self.rounds.fetch_add(1, Relaxed) + 1;
+        let answering = round < self.flips && !self.target.answering.load(Relaxed);
+        self.target.answering.store(answering, Relaxed);
+    }
+}
+
+/// A round in which nobody answered resets the barren count: a fleet that
+/// drops out every other round is never called barren, and ends the drain
+/// only once it stays silent for its bound of rounds.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fleet_that_drops_out_every_other_round_is_never_barren() {
+    let (target, root) = scratch_host("w1", "flapping");
+    let transport = Flapping {
+        inner: crate::transport::LocalTransport::new(),
+        answering: std::sync::atomic::AtomicBool::new(true),
+    };
+    let client = JobClient::new(&transport);
+    let manifest =
+        Manifest::from_toml("[manifest]\nname = 'flapping'\non = 'w1'\n[job]\ncommand = ['true']")
+            .unwrap();
+    let mut planned = manifest.expand(256).unwrap();
+    planned[0].require = vec!["absent-tag".to_owned()];
+    let flips = 2 * usize::try_from(crate::schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap();
+    let observer = FlipEachRound {
+        target: &transport,
+        rounds: std::sync::atomic::AtomicUsize::new(0),
+        flips,
+    };
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &quick_options(),
+            &observer,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(
+            0,
+            "the fleet stopped answering before this could be placed".to_owned()
+        )]
+    );
+    assert_eq!(
+        observer.rounds.load(std::sync::atomic::Ordering::Relaxed),
+        flips - 1 + usize::try_from(crate::schedule::SILENT_ROUNDS_BEFORE_GIVING_UP).unwrap()
+    );
+}
+
+/// A round the manifest's window closed never counts toward the barren
+/// bound, even when its poll heard the fleet: an earlier job that turns
+/// `unkillable` while the window is closed leaves nothing to watch and a
+/// static hold below the budget, and the barren rounds count from the
+/// window's opening.
+#[tokio::test(start_paused = true)]
+async fn a_closed_round_never_counts_toward_the_barren_bound() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WALL_CLOCK_READS: AtomicUsize = AtomicUsize::new(0);
+    fn closed_then_open() -> jiff::Timestamp {
+        // Noon in Paris for the first round, midnight from then on.
+        if WALL_CLOCK_READS.fetch_add(1, Ordering::Relaxed) == 0 {
+            "2026-10-29T11:00Z"
+        } else {
+            "2026-10-29T23:00Z"
+        }
+        .parse()
+        .unwrap()
+    }
+    let target = host("w1", &[], 1);
+    let mut earlier = earlier_job(JobStatus::Running, false);
+    earlier.outcome.host = target.name.clone();
+    let (manifest, mut planned) = windowed(crate::manifest::Window {
+        tz: "Europe/Paris".to_owned(),
+        open: "22:00".to_owned(),
+        close: "06:00".to_owned(),
+    });
+    planned[0].require = vec!["absent-tag".to_owned()];
+    let answers = PollAnswers::with_room(vec![poll_row(
+        &earlier.outcome.id,
+        "unkillable",
+        "yes,no",
+        "liveness=ok",
+    )]);
+    let options = DrainOptions {
+        wall_clock: Some(closed_then_open),
+        max_parallel: 2,
+        ..quick_options()
+    };
+    let heard = Heard::default();
+    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+        &JobClient::new(&answers),
+        std::slice::from_ref(&target),
+        &manifest,
+        &planned,
+        &options,
+        &heard,
+        None,
+        None,
+        &crate::env::CapturedEnvironment::default(),
+        None,
+        vec![earlier],
+        std::slice::from_ref(&target),
+        false,
+        &std::time::Instant::now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(0, "no host ever had room for it".to_owned())]
+    );
+    assert_eq!(heard.held.lock().unwrap().len(), 1);
+    assert_eq!(answers.polls(), 1);
+    assert_eq!(
+        heard
+            .waiting
+            .count("no host with a free slot and the required tags"),
+        usize::try_from(crate::schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap()
+    );
+}
+
+/// A round asks only about the jobs it watches and applies only the rows
+/// that speak for this drain: while work waits on a quiescing job, a
+/// finished earlier job that holds nothing is neither asked about nor
+/// updated, a stranger's job never reaches the coordinated run, and a row
+/// repeated after its job left the drain is not applied again.
+#[tokio::test]
+async fn a_round_applies_only_rows_for_the_jobs_it_watches() {
+    let target = host("w1", &[], 1);
+    let queued = job(1, &[]);
+    let own = JobId::mint();
+    let quiescing = JobId::mint();
+    let stranger = JobId::mint();
+    let mut finished = earlier_job(JobStatus::parse("exited:0").unwrap(), false);
+    finished.outcome.host = target.name.clone();
+    let earlier_key = (target.name.clone(), finished.outcome.id.clone());
+    let quiescing_key = (target.name.clone(), quiescing.clone());
+    let mut state = observing(&[&queued], &target);
+    state
+        .in_flight
+        .insert(own.clone(), own_outcome(&own, &target, JobStatus::Running));
+    state.quiescing.insert(quiescing_key.clone(), 1);
+    state.earlier.insert(earlier_key.clone(), finished);
+    let answers = PollAnswers::new(vec![
+        poll_row(&own, "exited:0", "no,no", "liveness=ok"),
+        poll_row(&own, "exited:0", "no,no", "liveness=ok"),
+        poll_row(&quiescing, "exited:0", "no,yes", "liveness=ok"),
+        poll_row(&earlier_key.1, "exited:3", "no,no", "liveness=ok"),
+        poll_row(&stranger, "running", "yes,yes", "liveness=ok"),
+    ]);
+    let mut permits = Permits::new(None, false);
+    let round = observe_once(&answers, &mut state, Some(&mut permits), &SilentObserver).await;
+    assert_eq!(round, (1, Some(1), false));
+    assert_eq!(permits.observed, [own.to_string(), quiescing.to_string()]);
+    assert_eq!(
+        state.earlier[&earlier_key].outcome.status,
+        JobStatus::parse("exited:0").unwrap()
+    );
+    assert_eq!(state.quiescing.get(&quiescing_key).copied(), Some(2));
+    assert_eq!(state.report.finished.len(), 1);
 }

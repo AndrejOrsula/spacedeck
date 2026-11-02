@@ -325,7 +325,8 @@ pub async fn list_jobs_within(
 /// Runs the retention sweep [`list_jobs_within`] was asked for, and names the
 /// hosts where it failed or ran out of time.
 ///
-/// `Retention::Skip` and `Retention::Days(0)` sweep nothing and name nobody.
+/// `Retention::Skip` and `Retention::Days(0)` sweep nothing and name nobody:
+/// [`JobClient::prune_with_run_authority`] answers zero days before any exec.
 async fn sweep_retention(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -336,9 +337,7 @@ async fn sweep_retention(
     deadline: std::time::Duration,
 ) -> Vec<String> {
     let mut failed = Vec::new();
-    if let Retention::Days(days) = retention
-        && days > 0
-    {
+    if let Retention::Days(days) = retention {
         let mut sweeps = Vec::with_capacity(hosts.len());
         for host in hosts {
             sweeps.push(sweep_within(

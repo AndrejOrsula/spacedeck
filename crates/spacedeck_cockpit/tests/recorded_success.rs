@@ -954,6 +954,7 @@ async fn jobs_retention_warnings_match_test_backend_and_clear_when_refreshed() {
                 }],
                 unreachable: 2,
             },
+            unreachable_hosts: Vec::new(),
             retention_warnings: vec!["retention-host".to_owned()],
         });
         "1 job(s), 1 active — 2 host(s) unreachable, not counted".clone_into(&mut app.status);
@@ -1007,6 +1008,7 @@ async fn jobs_retention_warnings_match_test_backend_and_clear_when_refreshed() {
 
         app.absorb_jobs_with_diagnostics(JobListing {
             listing: Listing::complete(Vec::new()),
+            unreachable_hosts: Vec::new(),
             retention_warnings: Vec::new(),
         });
         "jobs refreshed successfully".clone_into(&mut app.status);

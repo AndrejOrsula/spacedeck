@@ -1329,6 +1329,10 @@ fn validate_watch_schema(schema: &str, operation: &str) -> Result<(), OpsError> 
 #[derive(Debug, serde::Deserialize)]
 struct JobsEnvelope {
     results: Vec<JobEnvelopeRow>,
+    /// Which hosts `summary.unreachable` counts, each with why.
+    /// Additive: a server that predates the array sends only the count.
+    #[serde(default)]
+    unreachable: Vec<crate::ops::CancelUnreachable>,
     summary: JobsSummary,
 }
 
@@ -1633,11 +1637,7 @@ impl FleetOps for HttpOps {
     }
 
     fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
-        Box::pin(async move {
-            self.jobs_with_diagnostics(all)
-                .await
-                .map(|result| result.listing)
-        })
+        crate::ops::jobs_without_diagnostics(self, all)
     }
 
     fn jobs_with_diagnostics(&self, all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
@@ -1671,6 +1671,7 @@ impl FleetOps for HttpOps {
                     rows,
                     unreachable: envelope.summary.unreachable,
                 },
+                unreachable_hosts: envelope.unreachable,
                 retention_warnings: envelope.summary.prune_failed,
             })
         })

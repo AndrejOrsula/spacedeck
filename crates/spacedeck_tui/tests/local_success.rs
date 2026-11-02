@@ -1027,6 +1027,11 @@ async fn run_isolated_child() {
         .env("PATH", "/usr/bin:/bin")
         .env("USER", "spacedeck-fixture")
         .env("LANG", "C.UTF-8");
+    // Under `cargo llvm-cov` the child is instrumented too; without its
+    // profile path it writes `.profraw` files into the crate directory.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     env.apply(&mut command);
     command.env("SPACEDECK_TUI_NATIVE_LOCAL_CHILD", "1");
     let child_marker = env.root().join("child-completed");

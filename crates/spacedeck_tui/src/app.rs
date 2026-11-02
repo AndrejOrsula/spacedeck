@@ -24,9 +24,10 @@ use std::fmt::{self, Debug, Write as _};
 use std::time::Duration;
 
 use crate::ops::{
-    CancelRequest, CapacityRow, ConfigHostRow, HistoryRow, JobDetail, JobListing, JobRow, Listing,
-    LogChunk, PlanRow, ResumeRequest, RunRow, SessionRow, SetRow, SubmitRequest, SyncRequest,
-    SyncRow, WakeRequest, WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
+    CancelRequest, CancelUnreachable, CapacityRow, ConfigHostRow, HistoryRow, JobDetail,
+    JobListing, JobRow, Listing, LogChunk, PlanRow, ResumeRequest, RunRow, SessionRow, SetRow,
+    SubmitRequest, SyncRequest, SyncRow, WakeRequest, WatchControlId, WatchEvent, WatchKind,
+    WatchLifecycle, WatchStartRequest,
 };
 use spacedeck::recovery::{CapacityPolicy, RecoveryState};
 use spacedeck::telemetry::{GpuMemoryStatus, GpuSample, HostSample};
@@ -1976,6 +1977,9 @@ pub struct App {
     pub sessions_loaded: bool,
     /// Hosts that did not answer the last job listing.
     pub jobs_unreachable: usize,
+    /// Which hosts those were and why, when the data source named them.
+    /// Empty from a server that sends only the count.
+    pub jobs_unreachable_hosts: Vec<CancelUnreachable>,
     /// Hosts whose retained jobs could not be pruned by the last successful
     /// jobs listing. A `View::Jobs` entry in [`Self::load_errors`] means these
     /// warnings describe the last successful listing and are stale.
@@ -5214,13 +5218,15 @@ impl App {
     }
 
     /// Records a job table, keeping the cursor on its row.
+    ///
+    /// Rows alone keep the unreachable count and drop the names and retention
+    /// warnings of an earlier listing, which no longer describe these rows.
     pub fn absorb_jobs(&mut self, jobs: Vec<JobRow>) {
-        let selected = self.selected_rows();
-        self.jobs = jobs;
-        self.jobs_retention_warnings.clear();
-        self.jobs_loaded = true;
-        self.load_errors.remove(&View::Jobs);
-        self.reselect(selected);
+        let unreachable = self.jobs_unreachable;
+        self.absorb_jobs_with_diagnostics(JobListing::from(Listing {
+            rows: jobs,
+            unreachable,
+        }));
     }
 
     /// Records a job listing with how many hosts it could not ask.
@@ -5240,6 +5246,7 @@ impl App {
         let selected = self.selected_rows();
         self.jobs = result.listing.rows;
         self.jobs_unreachable = result.listing.unreachable;
+        self.jobs_unreachable_hosts = result.unreachable_hosts;
         self.jobs_retention_warnings = result.retention_warnings;
         self.jobs_loaded = true;
         self.load_errors.remove(&View::Jobs);

@@ -48,6 +48,12 @@ fn exit_codes_explain_partial_listing_success() {
             ),
             "unreachable row does not explain successful partial listings: {unreachable}"
         );
+    assert!(
+        unreachable.contains(
+            "`jobs` also names each host it could not poll in an `unreachable` array of `host`, `error` and `retryable` rows."
+        ),
+        "unreachable row does not say which hosts a listing missed: {unreachable}"
+    );
 }
 
 #[test]

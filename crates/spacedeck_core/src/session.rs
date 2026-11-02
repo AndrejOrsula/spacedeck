@@ -46,6 +46,7 @@
 //! a session with no attached screen client can accept `dump-screen` without
 //! producing a file; [`peek_script`] reports that as a failed read.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 #[cfg(feature = "system")]
@@ -318,34 +319,8 @@ pub fn list_script() -> String {
 /// clock is how a session acquires a creation time in the future.
 #[must_use]
 pub fn parse_list(stdout: &str, fallback_now: u64) -> Vec<Session> {
-    let mut now = fallback_now;
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("now\t")
-            && let Ok(parsed) = rest.trim().parse::<u64>()
-            && parsed > 0
-        {
-            now = parsed;
-        }
-    }
-
-    // Client counts arrive on their own lines, keyed by session name, because
-    // the listing they belong to cannot carry them. Collected first so the
-    // order of the two blocks in the script does not matter.
-    let mut clients: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
-    for line in stdout.lines() {
-        if let Some(rest) = line
-            .trim_end_matches(['\r', '\n'])
-            .strip_prefix("zellij-clients\t")
-        {
-            let mut fields = rest.splitn(2, '\t');
-            let (Some(count), Some(name)) = (fields.next(), fields.next()) else {
-                continue;
-            };
-            if let Ok(count) = count.trim().parse::<u32>() {
-                clients.insert(name, count);
-            }
-        }
-    }
+    let now = target_clock(stdout).unwrap_or(fallback_now);
+    let clients = zellij_client_counts(stdout);
 
     let mut out = Vec::new();
     for line in stdout.lines() {
@@ -365,6 +340,46 @@ pub fn parse_list(stdout: &str, fallback_now: u64) -> Vec<Session> {
     }
     out.sort_by(|a, b| (a.backend, &a.name).cmp(&(b.backend, &b.name)));
     out
+}
+
+/// The target's own clock from the listing's `now` line, if it reported one.
+///
+/// Zero is what the script prints when `date +%s` fails, so it is no clock.
+fn target_clock(stdout: &str) -> Option<u64> {
+    let mut now = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("now\t")
+            && let Ok(parsed) = rest.trim().parse::<u64>()
+            && parsed > 0
+        {
+            now = Some(parsed);
+        }
+    }
+    now
+}
+
+/// Attached-client counts by zellij session name.
+///
+/// They arrive on their own lines, keyed by session name, because the listing
+/// they belong to cannot carry them. Collected before the listing is read so
+/// the order of the two blocks in the script does not matter.
+fn zellij_client_counts(stdout: &str) -> BTreeMap<&str, u32> {
+    let mut clients = BTreeMap::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("zellij-clients\t")
+        {
+            let mut fields = rest.splitn(2, '\t');
+            let (Some(count), Some(name)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if let Ok(count) = count.trim().parse::<u32>() {
+                clients.insert(name, count);
+            }
+        }
+    }
+    clients
 }
 
 /// `<created>\t<attached>\t<windows>\t<name…>`.
@@ -438,14 +453,7 @@ fn parse_age(text: &str) -> Option<u64> {
             return false;
         }
         let value: u64 = digits.parse().unwrap_or(0);
-        let multiplier = match unit.trim_end_matches('s') {
-            "day" | "d" => 86_400,
-            "h" | "hour" => 3_600,
-            "m" | "min" | "minute" => 60,
-            "" | "sec" | "second" => 1,
-            _ => 0,
-        };
-        *total = total.saturating_add(value.saturating_mul(multiplier));
+        *total = total.saturating_add(value.saturating_mul(unit_seconds(unit)));
         digits.clear();
         unit.clear();
         true
@@ -454,7 +462,9 @@ fn parse_age(text: &str) -> Option<u64> {
     for ch in text.chars() {
         if ch.is_ascii_digit() {
             if !unit.is_empty() {
-                saw_any |= flush(&mut digits, &mut unit, &mut total);
+                // Not counted toward `saw_any`: the digit just read starts a
+                // term that a later flush reports.
+                flush(&mut digits, &mut unit, &mut total);
             }
             digits.push(ch);
         } else if ch.is_ascii_alphabetic() {
@@ -465,6 +475,23 @@ fn parse_age(text: &str) -> Option<u64> {
     }
     saw_any |= flush(&mut digits, &mut unit, &mut total);
     saw_any.then_some(total)
+}
+
+/// Seconds in one age unit, singular or plural, or zero for a unit it does not
+/// know.
+///
+/// zellij formats with `humantime::format_duration`, whose year is 365.25 days
+/// and whose month is 30.44.
+fn unit_seconds(unit: &str) -> u64 {
+    match unit.trim_end_matches('s') {
+        "year" => 31_557_600,
+        "month" => 2_630_016,
+        "day" | "d" => 86_400,
+        "h" | "hour" => 3_600,
+        "m" | "min" | "minute" => 60,
+        "" | "sec" | "second" => 1,
+        _ => 0,
+    }
 }
 
 /// Whether a tmux session name is also the spelling of a numeric session ID.

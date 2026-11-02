@@ -162,10 +162,6 @@ pub async fn drain_with_clock(
     clippy::too_many_arguments,
     reason = "the internal seam keeps injected clock and retry identity explicit"
 )]
-#[allow(
-    clippy::too_many_lines,
-    reason = "the drain loop keeps admission, observation bounds, reporting, and termination decisions in one auditable sequence"
-)]
 pub(super) async fn drain_with_clock_and_submission_id(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -207,224 +203,368 @@ pub(super) async fn drain_with_clock_and_submission_id(
     if !options.wait_for_completion && admission.is_some() && state.has_earlier_observation_work() {
         let _ = observe_round(client, options, observer, &mut state, &mut admission).await;
     }
-    // Two different kinds of stuck, counted separately because they need
-    // different answers.
-    //
-    // `silent` is a fleet that answered nothing at all — every capacity read
-    // and every poll failed. Nothing will improve by asking again forever, and
-    // the jobs already launched are fine: they are detached, and a client is
-    // not required for them to run. The drain returns and reports them.
-    //
-    // `barren` is a *reachable* fleet where nothing was placed and nothing
-    // finished. That is normal while a long job runs, so it only means
-    // something when nothing is in flight either.
-    let mut silent_rounds = 0u32;
-    let mut barren_rounds = 0u32;
-
-    // The first round always asks: nothing has happened yet, so nothing can
-    // have made the question pointless. The deadline independently forces a
-    // refresh while this drain has queued work and somebody else's lease may
-    // have changed.
-    let mut worth_asking = true;
-    let mut next_capacity_refresh = clock();
-    let mut held = false;
-    while !state.queue.is_empty()
-        || !state.in_flight.is_empty()
-        || state.has_earlier_observation_work()
-    {
-        let window_reason = if manifest.manifest.window.is_some() {
-            let now = options
-                .wall_clock
-                .map_or_else(jiff::Timestamp::now, |clock| clock());
-            manifest
-                .manifest
-                .window
-                .as_ref()
-                .and_then(|window| match window.contains(now) {
-                    Ok(true) => None,
-                    Ok(false) => Some(
-                        window
-                            .verdict(now)
-                            .unwrap_or_else(|error| error.to_string()),
-                    ),
-                    Err(error) => Some(format!("invalid window: {error}")),
-                })
-        } else {
-            None
-        };
-        let closed = window_reason.is_some();
-        if closed
-            && !held
-            && let Some(reason) = &window_reason
-        {
-            observer.held(reason);
+    let mut drain = DrainLoop {
+        launch: RoundContext {
+            client,
+            hosts,
+            manifest,
+            options,
+            observer,
+            submission_id,
+            created_at_ms,
+            effective_environment,
+        },
+        clock,
+        silent_rounds: 0,
+        barren_rounds: 0,
+        // The first round always asks: nothing has happened yet, so nothing
+        // can have made the question pointless. The deadline independently
+        // forces a refresh while this drain has queued work and somebody
+        // else's lease may have changed.
+        worth_asking: true,
+        next_capacity_refresh: clock(),
+        held: false,
+    };
+    while has_work(&state) {
+        if drain.round(&mut state, &mut admission).await?.is_break() {
+            break;
         }
-        held = closed;
-        let refresh_due = clock() >= next_capacity_refresh;
-        let (placed, placement_contacts, capacity_read, admission_error) = if closed {
-            (0, None, false, None)
-        } else {
-            place_round(
-                client,
-                hosts,
-                manifest,
-                options,
-                observer,
-                &mut state,
-                worth_asking || refresh_due,
-                submission_id,
-                created_at_ms,
-                effective_environment,
-                &mut admission,
-            )
-            .await
+    }
+    Ok(final_report(state))
+}
+
+/// What the drain loop carries from one round to the next beside its
+/// [`DrainState`].
+///
+/// Two different kinds of stuck are counted separately because they need
+/// different answers. `silent` is a fleet that answered nothing at all —
+/// every capacity read and every poll failed. Nothing will improve by asking
+/// again forever, and the jobs already launched are fine: they are detached,
+/// and a client is not required for them to run. The drain returns and
+/// reports them. `barren` is a *reachable* fleet where nothing was placed and
+/// nothing finished. That is normal while a long job runs, so it only means
+/// something when nothing is in flight either.
+struct DrainLoop<'r, 'c> {
+    /// What every placement round reads and none of them changes.
+    launch: RoundContext<'r, 'c>,
+    /// The injected monotonic clock the capacity refresh deadline runs on.
+    clock: &'r (dyn Fn() -> std::time::Instant + Send + Sync),
+    /// Consecutive rounds that reached out and heard nothing.
+    silent_rounds: u32,
+    /// Consecutive open rounds in which a reachable fleet placed and finished
+    /// nothing while nothing was in flight.
+    barren_rounds: u32,
+    /// Whether the last round changed what the fleet's room may be (see
+    /// [`capacity_worth_reading`]).
+    worth_asking: bool,
+    /// When the next capacity read is due whatever the last round changed.
+    next_capacity_refresh: std::time::Instant,
+    /// Whether the manifest's window held the queue last round, so the
+    /// observer hears each closing once.
+    held: bool,
+}
+
+/// One placement round's answer.
+struct Placement {
+    /// How many jobs it launched.
+    placed: usize,
+    /// How many hosts answered its capacity read, or `None` when it
+    /// contacted nobody.
+    contacts: Option<usize>,
+}
+
+/// What one round did and heard, as the drain's give-up bounds read it.
+struct RoundEvidence {
+    /// Whether the manifest's window held the queue.
+    closed: bool,
+    /// How many jobs the round launched.
+    placed: usize,
+    /// How many watched jobs finished or released what they held.
+    finished: usize,
+    /// Whether the round reached out to any host at all.
+    attempted: bool,
+    /// How many hosts answered its capacity read and its polls together.
+    answered: usize,
+    /// Whether a watched job went without an attributable answer.
+    observation_unavailable: bool,
+}
+
+impl DrainLoop<'_, '_> {
+    /// Runs one placement and observation round, and says whether the drain
+    /// ends after it.
+    async fn round(
+        &mut self,
+        state: &mut DrainState<'_>,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+    ) -> Result<ControlFlow<()>, JobClientError> {
+        let window_reason = self.window_reason();
+        let closed = window_reason.is_some();
+        self.note_hold(window_reason.as_deref());
+        let placement = self.place(state, admission, closed).await?;
+        if ends_before_observing(
+            state,
+            self.launch.options.wait_for_completion,
+            window_reason.as_deref(),
+        ) {
+            return Ok(ControlFlow::Break(()));
+        }
+        let launch = &self.launch;
+        let (finished, poll_contacts, observation_unavailable) = observe_round(
+            launch.client,
+            launch.options,
+            launch.observer,
+            state,
+            admission,
+        )
+        .await;
+        // Ask again next round if something changed: a placement means the
+        // fleet had room and may have more, and a finish is the event that
+        // frees a slot. The deadline in `place` adds the external-client case.
+        self.worth_asking =
+            capacity_worth_reading(placement.placed, finished, nothing_to_watch(state));
+        // Only a round that actually reached out can testify to reachability.
+        // An earlier draft had the skipped branches report `hosts.len()`, which
+        // made a round that contacted nobody look like a healthy one — so the
+        // silent bound never fired and the drain hung anyway.
+        let evidence = RoundEvidence {
+            closed,
+            placed: placement.placed,
+            finished,
+            attempted: placement.contacts.is_some() || poll_contacts.is_some(),
+            answered: placement.contacts.unwrap_or(0) + poll_contacts.unwrap_or(0),
+            observation_unavailable,
         };
+        if let Some(reason) = self.give_up_reason(state, &evidence) {
+            unplace_queue(state, reason);
+            return Ok(ControlFlow::Break(()));
+        }
+        if placement_cap_spent(self.launch.options, state) {
+            return Ok(ControlFlow::Break(()));
+        }
+        if idles_until_open(state, &evidence) {
+            tokio::time::sleep(IDLE_POLL_INTERVAL).await;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Why the manifest's window keeps its queue from placing now: the
+    /// window's verdict while it is closed, or why it cannot be judged.
+    /// `None` while it is open or when the manifest has none, in which case
+    /// the wall clock is not read.
+    fn window_reason(&self) -> Option<String> {
+        let window = self.launch.manifest.manifest.window.as_ref()?;
+        let now = self
+            .launch
+            .options
+            .wall_clock
+            .map_or_else(jiff::Timestamp::now, |clock| clock());
+        match window.contains(now) {
+            Ok(true) => None,
+            Ok(false) => Some(
+                window
+                    .verdict(now)
+                    .unwrap_or_else(|error| error.to_string()),
+            ),
+            Err(error) => Some(format!("invalid window: {error}")),
+        }
+    }
+
+    /// Tells the observer why the queue is held, once each time the window
+    /// closes.
+    fn note_hold(&mut self, window_reason: Option<&str>) {
+        if let Some(reason) = window_reason
+            && !self.held
+        {
+            self.launch.observer.held(reason);
+        }
+        self.held = window_reason.is_some();
+    }
+
+    /// Places what fits unless the window is closed, and moves the capacity
+    /// refresh deadline on whenever the round read the fleet's room.
+    ///
+    /// Fails when the coordinated run refuses or cannot record an admission,
+    /// or when the only host a job could use is not the machine its entry
+    /// pins.
+    async fn place(
+        &mut self,
+        state: &mut DrainState<'_>,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+        closed: bool,
+    ) -> Result<Placement, JobClientError> {
+        let refresh_due = (self.clock)() >= self.next_capacity_refresh;
+        if closed {
+            return Ok(Placement {
+                placed: 0,
+                contacts: None,
+            });
+        }
+        let (placed, contacts, capacity_read, admission_error) = place_round(
+            &self.launch,
+            state,
+            self.worth_asking || refresh_due,
+            admission,
+        )
+        .await;
         if let Some(error) = admission_error {
             return Err(error);
         }
         if capacity_read {
-            next_capacity_refresh = clock()
-                .checked_add(options.capacity_refresh_interval)
-                .unwrap_or_else(clock);
+            self.next_capacity_refresh = (self.clock)()
+                .checked_add(self.launch.options.capacity_refresh_interval)
+                .unwrap_or_else(self.clock);
         }
-
-        if state.in_flight.is_empty()
-            && state.queue.is_empty()
-            && !state.has_earlier_observation_work()
-        {
-            break;
-        }
-        if !options.wait_for_completion {
-            if let Some(reason) = &window_reason {
-                for job in &state.queue {
-                    state.report.unplaced.push((job.index, reason.clone()));
-                }
-            }
-            break;
-        }
-
-        let (finished, poll_contacts, observation_unavailable) =
-            observe_round(client, options, observer, &mut state, &mut admission).await;
-
-        // Ask again next round if something changed: a placement means the
-        // fleet had room and may have more, and a finish is the event that
-        // frees a slot. The deadline above adds the external-client case.
-        worth_asking = capacity_worth_reading(
-            placed,
-            finished,
-            state.in_flight.is_empty() && !state.has_earlier_observation_work(),
-        );
-
-        if !state.in_flight.is_empty() || state.has_earlier_observation_work() {
-            if observation_unavailable {
-                state.unavailable_observation_rounds += 1;
-            } else {
-                state.unavailable_observation_rounds = 0;
-            }
-            if state.unavailable_observation_rounds >= PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP {
-                for job in &state.queue {
-                    state.report.unplaced.push((
-                        job.index,
-                        "capacity-holding jobs could not be observed; their manifest parallelism budget remains reserved"
-                            .to_owned(),
-                    ));
-                }
-                break;
-            }
-        } else {
-            state.unavailable_observation_rounds = 0;
-        }
-
-        if placed == 0
-            && !state.queue.is_empty()
-            && state.in_flight.is_empty()
-            && state.capacity_used() >= options.max_parallel
-            && !state.has_earlier_observation_work()
-            && state.has_static_capacity_hold()
-        {
-            for job in &state.queue {
-                state.report.unplaced.push((
-                    job.index,
-                    "a terminal job still holds the manifest max_parallel budget".to_owned(),
-                ));
-            }
-            break;
-        }
-
-        // Only a round that actually reached out can testify to reachability.
-        // An earlier draft had the skipped branches report `hosts.len()`, which
-        // made a round that contacted nobody look like a healthy one — so the
-        // guard below never fired and the drain hung anyway.
-        let attempted = placement_contacts.is_some() || poll_contacts.is_some();
-        let answered = placement_contacts.unwrap_or(0) + poll_contacts.unwrap_or(0);
-
-        if attempted && answered == 0 {
-            silent_rounds += 1;
-            // Ten consecutive rounds in which no host answered anything. The
-            // launched jobs are detached and unaffected; what is over is this
-            // client's ability to watch them, and saying so beats spinning.
-            // Requiring `in_flight` to be empty here — as an earlier draft did
-            // — meant a drain that lost its fleet mid-run never returned at
-            // all, because unobservable jobs never leave `in_flight`.
-            if silent_rounds >= SILENT_ROUNDS_BEFORE_GIVING_UP {
-                for job in &state.queue {
-                    state.report.unplaced.push((
-                        job.index,
-                        "the fleet stopped answering before this could be placed".to_owned(),
-                    ));
-                }
-                break;
-            }
-        } else {
-            silent_rounds = 0;
-        }
-
-        if !closed
-            && placed == 0
-            && finished == 0
-            && answered > 0
-            && state.in_flight.is_empty()
-            && !state.has_earlier_observation_work()
-        {
-            barren_rounds += 1;
-            // A reachable fleet with nothing running and nothing placeable will
-            // not improve on its own: no job is going to finish and free a slot.
-            if barren_rounds >= BARREN_ROUNDS_BEFORE_GIVING_UP {
-                for job in &state.queue {
-                    state
-                        .report
-                        .unplaced
-                        .push((job.index, "no host ever had room for it".to_owned()));
-                }
-                break;
-            }
-        } else {
-            barren_rounds = 0;
-        }
-
-        if options
-            .max_placements
-            .is_some_and(|cap| state.placements >= cap)
-            && state.in_flight.is_empty()
-        {
-            break;
-        }
-        if closed
-            && finished == 0
-            && !state.queue.is_empty()
-            && state.in_flight.is_empty()
-            && !state.has_earlier_observation_work()
-        {
-            tokio::time::sleep(IDLE_POLL_INTERVAL).await;
-        }
+        Ok(Placement { placed, contacts })
     }
 
+    /// Why the drain stops waiting for its queue, when this round crossed one
+    /// of its bounds. The bounds are judged in this order, and a later
+    /// bound's count moves only when every earlier bound held.
+    fn give_up_reason(
+        &mut self,
+        state: &mut DrainState<'_>,
+        evidence: &RoundEvidence,
+    ) -> Option<&'static str> {
+        observation_lost(state, evidence.observation_unavailable)
+            .or_else(|| {
+                blocked_by_static_hold(state, evidence.placed, self.launch.options.max_parallel)
+            })
+            .or_else(|| self.fleet_went_silent(evidence))
+            .or_else(|| self.fleet_is_barren(state, evidence))
+    }
+
+    /// Whether no host answered anything for the bound of consecutive rounds
+    /// that reached out.
+    fn fleet_went_silent(&mut self, evidence: &RoundEvidence) -> Option<&'static str> {
+        // The launched jobs are detached and unaffected; what is over is this
+        // client's ability to watch them, and saying so beats spinning.
+        // Requiring `in_flight` to be empty here — as an earlier draft did —
+        // meant a drain that lost its fleet mid-run never returned at all,
+        // because unobservable jobs never leave `in_flight`.
+        if evidence.attempted && evidence.answered == 0 {
+            self.silent_rounds += 1;
+        } else {
+            self.silent_rounds = 0;
+        }
+        (self.silent_rounds >= SILENT_ROUNDS_BEFORE_GIVING_UP)
+            .then_some("the fleet stopped answering before this could be placed")
+    }
+
+    /// Whether a reachable fleet placed and finished nothing, with nothing to
+    /// watch, for the bound of consecutive open rounds.
+    fn fleet_is_barren(
+        &mut self,
+        state: &DrainState<'_>,
+        evidence: &RoundEvidence,
+    ) -> Option<&'static str> {
+        // A reachable fleet with nothing running and nothing placeable will
+        // not improve on its own: no job is going to finish and free a slot.
+        if !evidence.closed
+            && evidence.placed == 0
+            && evidence.finished == 0
+            && evidence.answered > 0
+            && nothing_to_watch(state)
+        {
+            self.barren_rounds += 1;
+        } else {
+            self.barren_rounds = 0;
+        }
+        (self.barren_rounds >= BARREN_ROUNDS_BEFORE_GIVING_UP)
+            .then_some("no host ever had room for it")
+    }
+}
+
+/// Whether the drain has anything left to place or to watch.
+fn has_work(state: &DrainState<'_>) -> bool {
+    !state.queue.is_empty() || !state.in_flight.is_empty() || state.has_earlier_observation_work()
+}
+
+/// Whether nothing this drain launched or inherited needs a poll.
+fn nothing_to_watch(state: &DrainState<'_>) -> bool {
+    state.in_flight.is_empty() && !state.has_earlier_observation_work()
+}
+
+/// Whether the drain ends before this round's observation: nothing is left
+/// to place or watch, or the drain does not wait, in which case the queue a
+/// closed window holds is reported unplaced with the window's reason.
+fn ends_before_observing(
+    state: &mut DrainState<'_>,
+    wait_for_completion: bool,
+    window_reason: Option<&str>,
+) -> bool {
+    if !has_work(state) {
+        return true;
+    }
+    if wait_for_completion {
+        return false;
+    }
+    if let Some(reason) = window_reason {
+        unplace_queue(state, reason);
+    }
+    true
+}
+
+/// Reports every queued job unplaced, for `reason`.
+fn unplace_queue(state: &mut DrainState<'_>, reason: &str) {
+    for job in &state.queue {
+        state.report.unplaced.push((job.index, reason.to_owned()));
+    }
+}
+
+/// Whether the jobs holding the manifest's parallelism budget went
+/// unobserved for the bound of consecutive rounds; a round with nothing to
+/// watch, or one that heard every watched job, resets the count.
+fn observation_lost(state: &mut DrainState<'_>, unavailable: bool) -> Option<&'static str> {
+    if unavailable && !nothing_to_watch(state) {
+        state.unavailable_observation_rounds += 1;
+    } else {
+        state.unavailable_observation_rounds = 0;
+    }
+    (state.unavailable_observation_rounds >= PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP).then_some(
+        "capacity-holding jobs could not be observed; their manifest parallelism budget remains reserved",
+    )
+}
+
+/// Whether a terminal job's static hold leaves the whole `max_parallel`
+/// budget taken with nothing placed and nothing to watch, so no release can
+/// come.
+fn blocked_by_static_hold(
+    state: &DrainState<'_>,
+    placed: usize,
+    max_parallel: usize,
+) -> Option<&'static str> {
+    (placed == 0
+        && !state.queue.is_empty()
+        && nothing_to_watch(state)
+        && state.capacity_used() >= max_parallel
+        && state.has_static_capacity_hold())
+    .then_some("a terminal job still holds the manifest max_parallel budget")
+}
+
+/// Whether the manifest's placement cap is spent with nothing in flight.
+fn placement_cap_spent(options: &DrainOptions, state: &DrainState<'_>) -> bool {
+    options
+        .max_placements
+        .is_some_and(|cap| state.placements >= cap)
+        && state.in_flight.is_empty()
+}
+
+/// Whether a closed window leaves queued work waiting with nothing finished
+/// and nothing to watch, so the drain sleeps the idle interval rather than
+/// spinning until the window opens.
+fn idles_until_open(state: &DrainState<'_>, evidence: &RoundEvidence) -> bool {
+    evidence.closed && evidence.finished == 0 && !state.queue.is_empty() && nothing_to_watch(state)
+}
+
+/// The drain's report, with the jobs still in flight as running and, when
+/// the drain reports them, the earlier jobs it inherited.
+fn final_report(state: DrainState<'_>) -> DrainReport {
     let mut report = state.report;
     report.running = state.in_flight.into_values().collect();
     if state.report_earlier {
         append_earlier_report(&mut report, state.earlier.into_values());
     }
-    Ok(report)
+    report
 }
 
 /// Places as many queued jobs as the fleet and the parallelism cap allow.
@@ -433,24 +573,13 @@ pub(super) async fn drain_with_clock_and_submission_id(
 /// was contacted at all — and whether a capacity snapshot was taken. That
 /// distinction is what lets the caller tell "the fleet is full" from "the
 /// fleet is gone" and maintain the external refresh deadline.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the round seam keeps injected clock, observer, and retry identity explicit"
-)]
 async fn place_round(
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    manifest: &Manifest,
-    options: &DrainOptions,
-    observer: &dyn DrainObserver,
+    context: &RoundContext<'_, '_>,
     state: &mut DrainState<'_>,
     worth_asking: bool,
-    submission_id: Option<&str>,
-    created_at_ms: Option<u64>,
-    effective_environment: &crate::env::CapturedEnvironment,
     admission: &mut Option<&mut dyn MatrixAdmission>,
 ) -> (usize, Option<usize>, bool, Option<JobClientError>) {
-    if state.queue.is_empty() || state.capacity_used() >= options.max_parallel {
+    if state.queue.is_empty() || state.capacity_used() >= context.options.max_parallel {
         // No attempt was made, so this round has nothing to say about whether
         // the fleet is there. `None` is that answer; a number would be a claim.
         return (0, None, false, None);
@@ -470,17 +599,13 @@ async fn place_round(
         // never stops watching what it launched.
         return (0, None, false, None);
     }
-    let context = RoundContext {
-        client,
-        hosts,
-        manifest,
-        options,
-        observer,
-        submission_id,
-        created_at_ms,
-        effective_environment,
-    };
-    let mut round = RoundState::read(client, hosts, manifest, options).await;
+    let mut round = RoundState::read(
+        context.client,
+        context.hosts,
+        context.manifest,
+        context.options,
+    )
+    .await;
     let error = context
         .place_queued(&mut round, state, admission)
         .await
@@ -1077,10 +1202,6 @@ pub(super) fn capacity_worth_reading(
 }
 
 /// Polls every host once and harvests whatever reached a terminal state.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one observation round batches hosts before applying owned and earlier-job evidence together"
-)]
 pub(super) async fn observe_round(
     client: &JobClient<'_>,
     options: &DrainOptions,
@@ -1094,192 +1215,343 @@ pub(super) async fn observe_round(
         return (0, None, false);
     }
     tokio::time::sleep(options.poll_interval).await;
-    let mut ids_by_host = BTreeMap::<String, std::collections::BTreeSet<JobId>>::new();
-    for outcome in state.in_flight.values() {
-        ids_by_host
-            .entry(outcome.host.clone())
-            .or_default()
-            .insert(outcome.id.clone());
-    }
-    if watch_earlier {
-        let permits = state.awaits_release();
-        for ((host, id), earlier) in &state.earlier {
-            if earlier.needs_observation() || (permits && earlier.release.is_watching()) {
-                ids_by_host
-                    .entry(host.clone())
-                    .or_default()
-                    .insert(id.clone());
-            }
-        }
-        if permits {
-            for (host, id) in state.quiescing.keys() {
-                ids_by_host
-                    .entry(host.clone())
-                    .or_default()
-                    .insert(id.clone());
-            }
-        }
-    }
-
-    let mut unavailable = false;
-    let mut host_ids = Vec::new();
-    for (name, ids) in ids_by_host {
-        if let Some(host) = state
-            .observation_hosts
-            .iter()
-            .find(|host| host.name == name)
-        {
-            host_ids.push((host, ids.into_iter().collect::<Vec<_>>()));
-        } else {
-            unavailable = true;
-        }
-    }
+    let (host_ids, unresolved) = polled_hosts(state, watched_ids(state, watch_earlier));
     let mut polls = Vec::with_capacity(host_ids.len());
     for (host, ids) in &host_ids {
         polls.push(async { client.poll(host, ids).await });
     }
     let results = crate::fanout::buffered(polls, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
-    let mut finished = 0usize;
-    let mut polled = 0usize;
+    let mut tally = Tally {
+        finished: 0,
+        polled: 0,
+        unavailable: unresolved,
+    };
     for ((host, ids), result) in host_ids.iter().zip(results) {
         let Ok(poll) = result else {
-            unavailable = true;
+            tally.unavailable = true;
             continue;
         };
-        polled += 1;
+        tally.polled += 1;
+        let answer = HostPoll {
+            client,
+            observer,
+            host,
+            boot_id: &poll.boot_id,
+        };
+        answer
+            .apply(&poll.jobs, ids, state, admission, &mut tally)
+            .await;
+    }
+    (tally.finished, Some(tally.polled), tally.unavailable)
+}
+
+/// The ids each host is asked about this round: every job in flight and,
+/// when the round watches earlier work, the earlier and quiescing jobs that
+/// still owe an answer.
+fn watched_ids(
+    state: &DrainState<'_>,
+    watch_earlier: bool,
+) -> BTreeMap<String, std::collections::BTreeSet<JobId>> {
+    let own = state
+        .in_flight
+        .values()
+        .map(|outcome| (&outcome.host, &outcome.id));
+    let earlier = watch_earlier
+        .then(|| earlier_watched(state))
+        .into_iter()
+        .flatten();
+    let mut ids_by_host = BTreeMap::<String, std::collections::BTreeSet<JobId>>::new();
+    for (host, id) in own.chain(earlier) {
+        ids_by_host
+            .entry(host.clone())
+            .or_default()
+            .insert(id.clone());
+    }
+    ids_by_host
+}
+
+/// The earlier jobs that still need observation and, while queued work
+/// waits on a release, the earlier and quiescing jobs watched to quiescence.
+fn earlier_watched<'s>(state: &'s DrainState<'_>) -> impl Iterator<Item = (&'s String, &'s JobId)> {
+    let permits = state.awaits_release();
+    let earlier = state
+        .earlier
+        .iter()
+        .filter(move |(_, earlier)| {
+            earlier.needs_observation() || (permits && earlier.release.is_watching())
+        })
+        .map(|((host, id), _)| (host, id));
+    let quiescing = state
+        .quiescing
+        .keys()
+        .filter(move |_| permits)
+        .map(|(host, id)| (host, id));
+    earlier.chain(quiescing)
+}
+
+/// Each watched host the drain can poll, with its ids, and whether a watched
+/// host is outside the drain's observation hosts, which leaves the round
+/// unavailable. Hosts are cloned so the answers can be applied to `state`.
+fn polled_hosts(
+    state: &DrainState<'_>,
+    ids_by_host: BTreeMap<String, std::collections::BTreeSet<JobId>>,
+) -> (Vec<(Host, Vec<JobId>)>, bool) {
+    let mut unresolved = false;
+    let mut host_ids = Vec::new();
+    for (name, ids) in ids_by_host {
+        match state
+            .observation_hosts
+            .iter()
+            .find(|host| host.name == name)
+        {
+            Some(host) => host_ids.push((host.clone(), ids.into_iter().collect())),
+            None => unresolved = true,
+        }
+    }
+    (host_ids, unresolved)
+}
+
+/// What one observation round adds up to.
+struct Tally {
+    /// Watched jobs that finished or released what they held.
+    finished: usize,
+    /// Hosts whose poll answered.
+    polled: usize,
+    /// Whether a watched job went without an attributable answer.
+    unavailable: bool,
+}
+
+/// One host's poll answer, applied to the drain one observation at a time.
+struct HostPoll<'p, 'c> {
+    client: &'p JobClient<'c>,
+    observer: &'p dyn DrainObserver,
+    host: &'p Host,
+    boot_id: &'p str,
+}
+
+impl HostPoll<'_, '_> {
+    /// Applies the observation of every requested id this drain watches on
+    /// this host; a requested id the poll did not return leaves the round
+    /// unavailable.
+    async fn apply(
+        &self,
+        observations: &[crate::job::JobObservation],
+        ids: &[JobId],
+        state: &mut DrainState<'_>,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+        tally: &mut Tally,
+    ) {
         let mut seen = std::collections::BTreeSet::new();
-        for observation in &poll.jobs {
-            if !ids.contains(&observation.id) {
-                continue;
-            }
-            let key = (host.name.clone(), observation.id.clone());
-            let own = state.in_flight.contains_key(&observation.id)
-                && state
-                    .in_flight
-                    .get(&observation.id)
-                    .is_some_and(|outcome| outcome.host == host.name);
-            let prior = state.earlier.contains_key(&key);
-            let held = state.quiescing.contains_key(&key);
-            if !own && !prior && !held {
+        for observation in observations {
+            let key = (self.host.name.clone(), observation.id.clone());
+            if !ids.contains(&observation.id) || !speaks_for(state, &key) {
                 continue;
             }
             seen.insert(observation.id.clone());
-            let mut release_failed = false;
-            if let Some(driver) = admission.as_deref_mut()
-                && let Err(error) = driver
-                    .observed(&host.name, &poll.boot_id, observation)
-                    .await
-            {
-                unavailable = true;
-                release_failed = true;
-                let _ = error;
-            }
-            // Read after `observed`, which releases the permit on quiescence.
-            // The group is not consulted: after `killed` the supervisor
-            // releases the slot lease even if a member outlives the kill.
-            let release_evidence = (
-                observation.liveness_error.is_some()
-                    || observation.supervisor_alive
-                    || release_failed,
-                admission
-                    .as_deref()
-                    .is_some_and(|driver| driver.holds_permit(observation.id.as_str())),
-            );
-            if held && let Some(polls) = state.quiescing.get(&key).copied() {
-                let (watching, permit) = release_evidence;
-                match Release::Watching(polls).next(watching, permit) {
-                    Release::Watching(polls) => {
-                        state.quiescing.insert(key.clone(), polls);
-                    }
-                    Release::Held => {
-                        state.quiescing.remove(&key);
-                        if let Some(done) = state
-                            .report
-                            .finished
-                            .iter()
-                            .find(|outcome| outcome.id == observation.id)
-                        {
-                            state
-                                .terminal_holds
-                                .insert(observation.id.clone(), done.clone());
-                        }
-                    }
-                    Release::Done => {
-                        state.quiescing.remove(&key);
-                        finished += 1;
-                    }
-                }
-            }
-            if observation.liveness_error.is_some() {
-                unavailable = true;
-                if prior && let Some(earlier) = state.earlier.get_mut(&key) {
-                    let status = observation.reconcile(&poll.boot_id);
-                    let update = earlier.update_observation(Some((status, true)), release_evidence);
-                    unavailable |= update.unavailable;
-                }
-                // A diagnostic cannot replace the last attributable status or
-                // authorize a finish hook, capacity release, cancellation, or
-                // lost-job reclaim, even if reconcile returns terminal raw data.
-                continue;
-            }
-            let status = observation.reconcile(&poll.boot_id);
-            if prior && let Some(earlier) = state.earlier.get_mut(&key) {
-                let update =
-                    earlier.update_observation(Some((status.clone(), false)), release_evidence);
-                // A failed reclaim is reported, never fatal and never dropped:
-                // the host keeps those slots until a later reclaim succeeds.
-                if status == JobStatus::Lost
-                    && let Err(error) = client.reclaim_lost(host, &observation.id).await
-                {
-                    observer.reclaim_failed(&earlier.outcome, &error);
-                }
-                if update.released {
-                    finished += 1;
-                }
-            }
-            if own {
-                let done = state.in_flight.get_mut(&observation.id).map(|outcome| {
-                    outcome.status = status.clone();
-                    outcome.clone()
-                });
-                if status.is_terminal()
-                    && let Some(done) = done
-                {
-                    state.in_flight.remove(&observation.id);
-                    if status == JobStatus::Lost
-                        && let Err(error) = client.reclaim_lost(host, &observation.id).await
-                    {
-                        observer.reclaim_failed(&done, &error);
-                    }
-                    if status.holds_slots() {
-                        state
-                            .terminal_holds
-                            .insert(observation.id.clone(), done.clone());
-                    } else {
-                        let (watching, permit) = release_evidence;
-                        match Release::Done.next(watching, permit) {
-                            Release::Watching(polls) => {
-                                state.quiescing.insert(key.clone(), polls);
-                            }
-                            Release::Held => {
-                                state
-                                    .terminal_holds
-                                    .insert(observation.id.clone(), done.clone());
-                            }
-                            Release::Done => {}
-                        }
-                    }
-                    observer.finished(&done);
-                    state.report.finished.push(done);
-                    finished += 1;
-                }
-            }
+            self.apply_one(observation, &key, state, admission, tally)
+                .await;
         }
-        for id in ids {
-            if !seen.contains(id) {
-                unavailable = true;
-            }
+        if ids.iter().any(|id| !seen.contains(id)) {
+            tally.unavailable = true;
         }
     }
-    (finished, Some(polled), unavailable)
+
+    /// Applies one watched job's observation: the coordinated run hears it
+    /// first, then a quiescing job moves along its release, and a job with
+    /// an attributable status takes it.
+    async fn apply_one(
+        &self,
+        observation: &crate::job::JobObservation,
+        key: &(String, JobId),
+        state: &mut DrainState<'_>,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+        tally: &mut Tally,
+    ) {
+        let release_failed = self.release_failed(admission, observation).await;
+        tally.unavailable |= release_failed;
+        let release_evidence = release_evidence(observation, release_failed, admission.as_deref());
+        tally.finished += settle_quiescing(state, key, release_evidence);
+        if observation.liveness_error.is_some() {
+            tally.unavailable = true;
+            if let Some(earlier) = state.earlier.get_mut(key) {
+                let status = observation.reconcile(self.boot_id);
+                earlier.update_observation(Some((status, true)), release_evidence);
+            }
+            // A diagnostic cannot replace the last attributable status or
+            // authorize a finish hook, capacity release, cancellation, or
+            // lost-job reclaim, even if reconcile returns terminal raw data.
+            return;
+        }
+        let status = observation.reconcile(self.boot_id);
+        tally.finished += self
+            .observe_earlier(state, key, &status, release_evidence)
+            .await;
+        tally.finished += self.observe_own(state, key, status, release_evidence).await;
+    }
+
+    /// Hands the observation to the coordinated run, which releases a permit
+    /// on quiescence; whether that failed.
+    async fn release_failed(
+        &self,
+        admission: &mut Option<&mut dyn MatrixAdmission>,
+        observation: &crate::job::JobObservation,
+    ) -> bool {
+        let Some(driver) = admission.as_deref_mut() else {
+            return false;
+        };
+        driver
+            .observed(&self.host.name, self.boot_id, observation)
+            .await
+            .is_err()
+    }
+
+    /// Takes an earlier job's attributable status.
+    async fn observe_earlier(
+        &self,
+        state: &mut DrainState<'_>,
+        key: &(String, JobId),
+        status: &JobStatus,
+        release_evidence: (bool, bool),
+    ) -> usize {
+        let Some(earlier) = state.earlier.get_mut(key) else {
+            return 0;
+        };
+        let update = earlier.update_observation(Some((status.clone(), false)), release_evidence);
+        self.reclaim_if_lost(status, &key.1, &earlier.outcome).await;
+        usize::from(update.released)
+    }
+
+    /// Takes an own job's status; a terminal one leaves flight, keeps what
+    /// it still holds and is reported finished.
+    async fn observe_own(
+        &self,
+        state: &mut DrainState<'_>,
+        key: &(String, JobId),
+        status: JobStatus,
+        release_evidence: (bool, bool),
+    ) -> usize {
+        let Some(outcome) = own_outcome(state, key) else {
+            return 0;
+        };
+        outcome.status = status;
+        if !outcome.status.is_terminal() {
+            return 0;
+        }
+        let done = outcome.clone();
+        state.in_flight.remove(&key.1);
+        self.reclaim_if_lost(&done.status, &key.1, &done).await;
+        keep_hold(state, key, &done, release_evidence);
+        self.observer.finished(&done);
+        state.report.finished.push(done);
+        1
+    }
+
+    /// Reclaims a lost job's slots. A failed reclaim is reported, never fatal
+    /// and never dropped: the host keeps those slots until a later reclaim
+    /// succeeds.
+    async fn reclaim_if_lost(&self, status: &JobStatus, id: &JobId, outcome: &JobOutcome) {
+        if *status == JobStatus::Lost
+            && let Err(error) = self.client.reclaim_lost(self.host, id).await
+        {
+            self.observer.reclaim_failed(outcome, &error);
+        }
+    }
+}
+
+/// This drain's own in-flight record for the observed job, when it was
+/// placed on the polled host.
+fn own_outcome<'s>(
+    state: &'s mut DrainState<'_>,
+    (host, id): &(String, JobId),
+) -> Option<&'s mut JobOutcome> {
+    state
+        .in_flight
+        .get_mut(id)
+        .filter(|outcome| outcome.host == *host)
+}
+
+/// Whether the observation speaks for one of this drain's records: its own
+/// job on that host, an earlier job, or a quiescing one.
+fn speaks_for(state: &DrainState<'_>, key: &(String, JobId)) -> bool {
+    state
+        .in_flight
+        .get(&key.1)
+        .is_some_and(|outcome| outcome.host == key.0)
+        || state.earlier.contains_key(key)
+        || state.quiescing.contains_key(key)
+}
+
+/// Whether a finished job may still hold what it ran with, and whether the
+/// coordinated run still counts its permit. Read after `observed`, which
+/// releases the permit on quiescence. The group is not consulted: after
+/// `killed` the supervisor releases the slot lease even if a member outlives
+/// the kill.
+fn release_evidence(
+    observation: &crate::job::JobObservation,
+    release_failed: bool,
+    admission: Option<&dyn MatrixAdmission>,
+) -> (bool, bool) {
+    (
+        observation.liveness_error.is_some() || observation.supervisor_alive || release_failed,
+        admission.is_some_and(|driver| driver.holds_permit(observation.id.as_str())),
+    )
+}
+
+/// Moves a quiescing job one poll along its release (see [`Release`]), and
+/// counts it finished once it has released what it held.
+fn settle_quiescing(
+    state: &mut DrainState<'_>,
+    key: &(String, JobId),
+    (watching, permit): (bool, bool),
+) -> usize {
+    let Some(polls) = state.quiescing.get(key).copied() else {
+        return 0;
+    };
+    match Release::Watching(polls).next(watching, permit) {
+        Release::Watching(polls) => {
+            state.quiescing.insert(key.clone(), polls);
+            0
+        }
+        Release::Held => {
+            state.quiescing.remove(key);
+            if let Some(done) = state
+                .report
+                .finished
+                .iter()
+                .find(|outcome| outcome.id == key.1)
+            {
+                state.terminal_holds.insert(key.1.clone(), done.clone());
+            }
+            0
+        }
+        Release::Done => {
+            state.quiescing.remove(key);
+            1
+        }
+    }
+}
+
+/// What a finished own job still holds: a slot-holding terminal status
+/// (`unkillable`) is a static hold, and otherwise its release evidence
+/// decides whether it quiesces, holds, or is done (see [`Release`]).
+fn keep_hold(
+    state: &mut DrainState<'_>,
+    key: &(String, JobId),
+    done: &JobOutcome,
+    (watching, permit): (bool, bool),
+) {
+    let release = if done.status.holds_slots() {
+        Release::Held
+    } else {
+        Release::Done.next(watching, permit)
+    };
+    match release {
+        Release::Watching(polls) => {
+            state.quiescing.insert(key.clone(), polls);
+        }
+        Release::Held => {
+            state.terminal_holds.insert(key.1.clone(), done.clone());
+        }
+        Release::Done => {}
+    }
 }

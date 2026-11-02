@@ -924,6 +924,7 @@ mod sweep_tests {
     fn job_result(id: &str, retention_warnings: &[&str]) -> JobListing {
         JobListing {
             listing: Listing::complete(vec![job(id)]),
+            unreachable_hosts: Vec::new(),
             retention_warnings: retention_warnings
                 .iter()
                 .map(|warning| (*warning).to_owned())
@@ -1003,6 +1004,7 @@ mod sweep_tests {
         let mut retained = App::new(Vec::new());
         retained.absorb_jobs_with_diagnostics(JobListing {
             listing: Listing::complete(vec![job("sd-retained")]),
+            unreachable_hosts: Vec::new(),
             retention_warnings: vec!["old-host".to_owned()],
         });
         let answer = super::start(

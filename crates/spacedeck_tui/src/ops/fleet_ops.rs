@@ -536,3 +536,17 @@ pub trait FleetOps: Threadsafe {
         std::time::Duration::from_secs(5)
     }
 }
+
+/// [`FleetOps::jobs`] for a source whose real read is
+/// [`FleetOps::jobs_with_diagnostics`]: the same rows and unreachable count,
+/// without the names and warnings, so the two answers cannot disagree.
+pub(crate) fn jobs_without_diagnostics<O: FleetOps + ?Sized>(
+    ops: &O,
+    all: bool,
+) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
+    Box::pin(async move {
+        ops.jobs_with_diagnostics(all)
+            .await
+            .map(|result| result.listing)
+    })
+}

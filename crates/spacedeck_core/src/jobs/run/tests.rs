@@ -1,10 +1,10 @@
 use super::{
     MAX_RUN_CATALOG_BYTES, MAX_RUN_PRUNE_READ_BYTES, MAX_RUN_SNAPSHOT_BYTES, MAX_RUNS_PER_MANIFEST,
     PRUNE_POLL_CHUNK, PruneObservations, RUN_MANIFEST_DIRECTORY_DOMAIN, RUN_RECORD_DIGEST_DOMAIN,
-    RUN_TARGET_HELPER, RunPruneReadBudget, StagedPruneMember, digest_hex, is_lower_hex_digest,
-    repoll_prune_members, run_manifest_directory_digest, run_record_digest_bytes,
-    run_record_payload, run_register_payload, run_snapshot_digest, stage_prune_batch,
-    unique_prune_observation,
+    RUN_TARGET_HELPER, RunPinPolicy, RunPruneReadBudget, StagedPruneMember, admit_run_pin,
+    digest_hex, is_lower_hex_digest, repoll_prune_members, run_cas_outcome,
+    run_manifest_directory_digest, run_record_digest_bytes, run_record_payload,
+    run_register_payload, run_snapshot_digest, stage_prune_batch, unique_prune_observation,
 };
 use crate::inventory::Host;
 use crate::job::JobObservation;
@@ -1276,4 +1276,134 @@ fn prune_batch_staging_consumes_one_revision_for_all_released_permits() {
         error.to_string().contains("exhausted"),
         "unexpected error: {error}"
     );
+}
+
+/// Amended 2026-10-31: only `SameStore` admits a measured pin that
+/// names the stored pin's store and differs in transport alone, and reports
+/// it for re-pinning; an equal pin passes either policy without a re-pin, and
+/// any store difference is refused, with or without a transport difference.
+#[test]
+fn only_a_same_store_transport_difference_is_admitted_for_re_pinning() {
+    let stored = releasable_prune_run(&chunk_test_host(), 1).0.authority;
+    let admit = |policy, measured: &RunAuthorityPin| {
+        admit_run_pin(measured, &stored, policy, "authority").map_err(|error| error.to_string())
+    };
+    let refused = |outcome: Result<bool, String>| {
+        outcome.is_err_and(|error| error.contains("transport changed"))
+    };
+    for policy in [RunPinPolicy::Exact, RunPinPolicy::SameStore] {
+        assert_eq!(admit(policy, &stored), Ok(false), "{policy:?}");
+    }
+    let mut moved = stored.clone();
+    moved.endpoint = "203.0.113.8:22".to_owned();
+    moved.transport_identity_digest = "e".repeat(64);
+    let transport: [fn(&mut RunAuthorityPin); 3] = [
+        |pin| pin.endpoint = "203.0.113.8:22".to_owned(),
+        |pin| pin.backend = RunBackend::Local,
+        |pin| pin.transport_identity_digest = "e".repeat(64),
+    ];
+    let mut transport_changes = vec![moved];
+    for change in transport {
+        let mut measured = stored.clone();
+        change(&mut measured);
+        transport_changes.push(measured);
+    }
+    for measured in &transport_changes {
+        assert_eq!(
+            admit(RunPinPolicy::SameStore, measured),
+            Ok(true),
+            "{measured:?}"
+        );
+        assert!(
+            refused(admit(RunPinPolicy::Exact, measured)),
+            "{measured:?}"
+        );
+    }
+    let store: [fn(&mut RunAuthorityPin); 5] = [
+        |pin| pin.namespace = "other-fleet".to_owned(),
+        |pin| pin.locator = "other-authority".to_owned(),
+        |pin| pin.machine_id = "other-machine".to_owned(),
+        |pin| pin.physical_state_root = "/var/lib/other".to_owned(),
+        |pin| pin.execution_uid = 1001,
+    ];
+    for change in store {
+        for base in std::iter::once(&stored).chain(&transport_changes) {
+            let mut measured = base.clone();
+            change(&mut measured);
+            for policy in [RunPinPolicy::Exact, RunPinPolicy::SameStore] {
+                assert!(refused(admit(policy, &measured)), "{policy:?} {measured:?}");
+            }
+        }
+    }
+}
+
+/// Every target answer to a run sidecar CAS maps to its typed outcome; a
+/// conflict must carry the stored revision and a canonical digest.
+#[test]
+fn run_cas_outcome_maps_every_target_answer() {
+    use crate::jobs::JobClientError;
+    use serde_json::json;
+
+    let stored = "a".repeat(64);
+    let outcome = |response: Value| run_cas_outcome("authority", 4, "b".repeat(64), &response);
+    assert!(outcome(json!({"result": "ok"})).is_ok());
+    match outcome(json!({"result": "conflict", "revision": 5, "digest": stored})) {
+        Err(JobClientError::RunRecordConflict {
+            host,
+            expected_revision,
+            expected_digest,
+            actual_revision,
+            actual_digest,
+        }) => assert_eq!(
+            (
+                host.as_str(),
+                expected_revision,
+                expected_digest.as_str(),
+                actual_revision,
+                actual_digest.as_str()
+            ),
+            ("authority", 4, "b".repeat(64).as_str(), 5, stored.as_str())
+        ),
+        other => panic!("a conflict answer became {other:?}"),
+    }
+    for (response, reason) in [
+        (
+            json!({"result": "conflict", "digest": stored}),
+            "omitted revision",
+        ),
+        (
+            json!({"result": "conflict", "revision": 5, "digest": "A".repeat(64)}),
+            "omitted digest",
+        ),
+        (
+            json!({"result": "conflict", "revision": 5}),
+            "omitted digest",
+        ),
+        (json!({"result": "stored"}), "unknown run CAS result"),
+        (json!({}), "unknown run CAS result"),
+    ] {
+        let answer = outcome(response);
+        assert!(
+            matches!(&answer, Err(JobClientError::RunSidecarProtocol { host, message })
+                if host == "authority" && message.contains(reason)),
+            "{answer:?}"
+        );
+    }
+    for (response, reason) in [
+        (
+            json!({"result": "unavailable", "reason": "lock busy"}),
+            "lock busy",
+        ),
+        (
+            json!({"result": "unavailable"}),
+            "target refused run sidecar update",
+        ),
+    ] {
+        let answer = outcome(response);
+        assert!(
+            matches!(&answer, Err(JobClientError::RunSidecarUnavailable { host, message })
+                if host == "authority" && message == reason),
+            "{answer:?}"
+        );
+    }
 }

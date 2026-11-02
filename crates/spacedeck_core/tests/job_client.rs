@@ -187,10 +187,10 @@ async fn one_listing_answers_for_every_face() {
     // the hosts one at a time. What this pins is the reconciled behaviour they
     // all get now — the part a face could quietly drift from again.
     use spacedeck_core::launch::PollScope;
-    use spacedeck_core::listing::{Retention, list_jobs};
+    use spacedeck_core::listing::{Retention, UnreachableHost, list_jobs};
 
     let fixture = Fixture::new("listing", 4);
-    let transport = LocalTransport::new();
+    let transport = LocalTransport::new().with_unreachable("gone");
     let client = JobClient::new(&transport);
     let hosts = [fixture.host.clone()];
 
@@ -239,11 +239,12 @@ async fn one_listing_answers_for_every_face() {
     assert_eq!(row.tag, None);
     assert_eq!(row.manifest_id, None);
 
-    // An unreachable host is counted rather than silently dropped, or a fleet
+    // An unreachable host is named rather than silently dropped, or a fleet
     // with nine machines down answers with a short list that looks complete.
+    // The transport refuses it: a missing state root alone is a host with no
+    // jobs yet, which answers.
     let mut absent = fixture.host.clone();
     absent.name = "gone".to_owned();
-    absent.state_root = Some("/nonexistent/spacedeck-listing".to_owned());
     let mixed = list_jobs(
         &client,
         &[fixture.host.clone(), absent],
@@ -252,7 +253,17 @@ async fn one_listing_answers_for_every_face() {
         Retention::Skip,
     )
     .await;
+    assert!(mixed.rows.iter().any(|r| r.job_id == long), "{mixed:?}");
     assert!(mixed.rows.iter().all(|r| r.host == "sandbox"));
+    assert_eq!(
+        mixed.unreachable,
+        [UnreachableHost {
+            host: "gone".to_owned(),
+            error: "could not reach gone: simulated unreachable host".to_owned(),
+            retryable: true,
+        }],
+        "{mixed:?}"
+    );
 
     let _ = client.cancel(&fixture.host, &long, 1).await;
 }
@@ -1212,10 +1223,11 @@ impl spacedeck_core::transport::Transport for ApprovalPolicyFlip {
 /// Retention read every candidate's run through the exact pin check, so
 /// after an operator's transport edit no job directory of an earlier run ever
 /// aged out. A released member of such a run is pruned; a member that still
-/// needs a release CAS is refused and retained until the transport matches.
+/// needs a release is released by the CAS that re-pins its run to the changed
+/// transport, which then fences the earlier one.
 #[allow(
     clippy::too_many_lines,
-    reason = "the fixture orders the released prune, the refused CAS, and the matching-transport release"
+    reason = "the fixture orders the released prune, the re-pinning release, and the fenced earlier transport"
 )]
 #[tokio::test]
 async fn coordinated_prune_ages_out_released_members_of_a_run_pinned_to_an_earlier_transport() {
@@ -1289,18 +1301,14 @@ async fn coordinated_prune_ages_out_released_members_of_a_run_pinned_to_an_earli
     assert!(held_dir.is_dir(), "the unaged held job was pruned");
 
     age_prune_job(&held_dir);
-    let refused = client
-        .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
-        .await;
-    assert!(
-        matches!(&refused, Err(JobClientError::RunSidecarUnavailable { message, .. })
-            if message.contains("transport changed")),
-        "a release CAS under the changed transport was not refused: {refused:?}"
+    assert_eq!(
+        client
+            .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
+            .await
+            .expect("a release under the changed transport re-pins the held member's run"),
+        1
     );
-    assert!(held_dir.is_dir(), "a refused release deleted the held job");
-
-    flip.changed
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(!held_dir.exists(), "proven held job was not pruned");
     assert_eq!(
         read_prune_permit(
             &client,
@@ -1311,17 +1319,19 @@ async fn coordinated_prune_ages_out_released_members_of_a_run_pinned_to_an_earli
             &held_job
         )
         .await,
-        spacedeck_core::run::RunPermitState::Submitted,
-        "the refused CAS changed the held permit"
+        spacedeck_core::run::RunPermitState::Released,
+        "the re-pinned run does not read under the changed transport"
     );
-    assert_eq!(
-        client
-            .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
-            .await
-            .expect("matching-transport prune of the held member"),
-        1
+
+    flip.changed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let earlier = client
+        .read_run_with_authority(Some(&authority), &hosts, "prune-held", &held_run)
+        .await;
+    assert!(
+        refused_for_changed_transport(&earlier),
+        "the earlier transport still reads the re-pinned run: {earlier:?}"
     );
-    assert!(!held_dir.exists(), "proven held job was not pruned");
     let root = fixture.root.clone();
     fixture_owner.cleanup_proven();
     drop(fixture_owner);
@@ -5786,4 +5796,327 @@ command = ["true"]
         !root.exists(),
         "coordinated linger fixture remained after clean jobs"
     );
+}
+
+/// A changed endpoint invalidates the measured authority pin. Recovery
+/// writes the new pin only in the compare-and-swap that releases the run;
+/// conflicts and lost replies require a fresh read before retrying.
+struct MovedAuthorityRoute {
+    inner: std::sync::Arc<dyn spacedeck_core::transport::Transport>,
+    authority: String,
+    moved: std::sync::atomic::AtomicBool,
+    conflicts: std::sync::atomic::AtomicUsize,
+    lost_answers: std::sync::atomic::AtomicUsize,
+    cas_attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl spacedeck_core::transport::Transport for MovedAuthorityRoute {
+    fn approval_identity(
+        &self,
+        host: &Host,
+    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
+        let mut identity =
+            spacedeck_core::transport::Transport::approval_identity(self.inner.as_ref(), host)?;
+        if host.name == self.authority
+            && let Some(object) = identity.as_object_mut()
+        {
+            let route = if self.moved.load(std::sync::atomic::Ordering::SeqCst) {
+                "203.0.113.8"
+            } else {
+                "edge"
+            };
+            object.insert("backend".to_owned(), serde_json::json!("ssh"));
+            object.insert("hostname".to_owned(), serde_json::json!(route));
+            object.insert("port".to_owned(), serde_json::json!(22));
+        }
+        Ok(identity)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a spacedeck_core::render::WireCommand,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
+    > {
+        spacedeck_core::transport::Transport::wire_command_for(self.inner.as_ref(), host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        use std::sync::atomic::Ordering;
+
+        let is_cas = stdin.is_some_and(|bytes| bytes.starts_with(b"SPACDECK_RUN_RECORD_V1 "));
+        if is_cas {
+            self.cas_attempts.fetch_add(1, Ordering::AcqRel);
+        }
+        let take = |counter: &std::sync::atomic::AtomicUsize| {
+            is_cas
+                && counter
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+        };
+        let conflict = serde_json::json!({
+            "result": "conflict",
+            "revision": 0,
+            "digest": "0".repeat(64),
+        })
+        .to_string();
+        if take(&self.conflicts) {
+            return Box::pin(async move {
+                Ok(spacedeck_core::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: conflict,
+                    ..spacedeck_core::transport::ExecOutcome::default()
+                })
+            });
+        }
+        let lose_answer = take(&self.lost_answers);
+        let run = self.inner.exec(host, command, stdin);
+        Box::pin(async move {
+            let mut outcome = run.await?;
+            if lose_answer {
+                outcome.stdout = conflict;
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+async fn read_stored_run(
+    client: &JobClient<'_>,
+    authority: &spacedeck_core::token::TokenAuthority,
+    inventory: &[Host],
+    manifest_id: &str,
+    run_id: &spacedeck_core::run::RunId,
+) -> Result<spacedeck_core::run::RunRecord, JobClientError> {
+    client
+        .read_run_with_authority(Some(authority), inventory, manifest_id, run_id)
+        .await
+        .map(|run| run.record)
+}
+
+fn refused_for_changed_transport<T>(outcome: &Result<T, JobClientError>) -> bool {
+    matches!(outcome, Err(JobClientError::RunSidecarUnavailable { message, .. })
+        if message.contains("transport changed"))
+}
+
+/// After edge's route moved from `edge:22` to `203.0.113.8:22`, the
+/// A nightly batch's retention kept every finished member of the runs
+/// created before the move, warning that the "configured authority identity,
+/// endpoint, state root, execution UID, or transport changed": a release CAS
+/// required the exact pin although the store behind both routes was the same.
+/// As amended on 2026-10-31 lets that CAS, and no other write, replace
+/// the stored pin with the one measured now in the write that releases the
+/// permits; the run is then fenced by the current pin like one created under
+/// it, a run whose pin already matches is released exactly as before, and a
+/// conflicted re-pinning release rereads and retries within the old bound.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the fixture orders the moved route, the fenced writes, the conflicted re-pin and the new fence"
+)]
+#[tokio::test]
+async fn coordinated_prune_re_pins_a_moved_authority_route_in_the_write_that_releases_its_members()
+{
+    use spacedeck_core::run::RunPermitState;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut alpha_owner = ResumeCapFixture::new("prune-repin-alpha", 2);
+    let mut beta_owner = ResumeCapFixture::new("prune-repin-beta", 2);
+    let alpha = alpha_owner.fixture_mut();
+    alpha.host.name = "alpha".to_owned();
+    alpha.host.addr = "alpha".to_owned();
+    alpha.host.local = true;
+    let beta = beta_owner.fixture_mut();
+    beta.host.name = "beta".to_owned();
+    beta.host.addr = "beta".to_owned();
+    beta.host.local = true;
+    let env_root = alpha.root.join("isolated-environment");
+    create_prune_environment(&env_root);
+    let route = std::sync::Arc::new(MovedAuthorityRoute {
+        inner: std::sync::Arc::new(explicit_local_host_transport()),
+        authority: beta.host.name.clone(),
+        moved: std::sync::atomic::AtomicBool::new(false),
+        conflicts: std::sync::atomic::AtomicUsize::new(0),
+        lost_answers: std::sync::atomic::AtomicUsize::new(0),
+        cas_attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let transport = IsolatedPruneLocal {
+        inner: route.clone(),
+        root: env_root,
+        authority_locator: beta.host.name.clone(),
+        authority_contacts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let client = JobClient::new(&transport);
+    let hosts = vec![alpha.host.clone(), beta.host.clone()];
+    let authority = explicit_run_authority(&client, &beta.host, "prune-repin-test").await;
+
+    // "prune-a-moved" sorts first, so the lost answer is its re-pinning write.
+    let (moved_run, moved_job) =
+        submit_held_prune_member(&client, &authority, &hosts, &alpha.host, "prune-a-moved").await;
+    let edge_pin = client
+        .measure_run_authority_pin(Some(&authority), &hosts)
+        .await
+        .unwrap();
+    let moved_before = read_stored_run(&client, &authority, &hosts, "prune-a-moved", &moved_run)
+        .await
+        .unwrap();
+    route.moved.store(true, SeqCst);
+    let lan_pin = client
+        .measure_run_authority_pin(Some(&authority), &hosts)
+        .await
+        .unwrap();
+    assert_eq!(moved_before.authority, edge_pin);
+    assert_eq!(edge_pin.endpoint, "edge:22");
+    assert_eq!(lan_pin.endpoint, "203.0.113.8:22");
+    assert_eq!(lan_pin.backend, edge_pin.backend);
+    assert_ne!(
+        lan_pin.transport_identity_digest,
+        edge_pin.transport_identity_digest
+    );
+    assert!(lan_pin.names_same_store(&edge_pin), "the store moved too");
+    let (current_run, current_job) =
+        submit_held_prune_member(&client, &authority, &hosts, &alpha.host, "prune-b-current").await;
+    let current_before =
+        read_stored_run(&client, &authority, &hosts, "prune-b-current", &current_run)
+            .await
+            .unwrap();
+    assert_eq!(current_before.authority, lan_pin);
+    let moved_dir = alpha.job_dir(&moved_job);
+    let current_dir = alpha.job_dir(&current_job);
+    age_prune_job(&moved_dir);
+    age_prune_job(&current_dir);
+
+    // Reading the moved run, and every write but retention's, still needs the
+    // exact pin; no caller can re-pin through the public CAS either.
+    let fenced = read_stored_run(&client, &authority, &hosts, "prune-a-moved", &moved_run).await;
+    assert!(refused_for_changed_transport(&fenced), "{fenced:?}");
+    let mut touched = moved_before.clone();
+    touched.revision += 1;
+    route.cas_attempts.store(0, SeqCst);
+    let refused = client
+        .compare_exchange_run_with_authority(
+            Some(&authority),
+            &hosts,
+            "prune-a-moved",
+            &moved_run,
+            &moved_before,
+            &touched,
+        )
+        .await;
+    assert!(refused_for_changed_transport(&refused), "{refused:?}");
+    touched.authority = lan_pin.clone();
+    let refused = client
+        .compare_exchange_run_with_authority(
+            Some(&authority),
+            &hosts,
+            "prune-a-moved",
+            &moved_run,
+            &moved_before,
+            &touched,
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(JobClientError::RunSidecarProtocol { message, .. })
+            if message.contains("immutable run identity changed")),
+        "the public CAS re-pinned a run: {refused:?}"
+    );
+    assert_eq!(route.cas_attempts.load(SeqCst), 0, "a refused CAS was sent");
+
+    // A writer that keeps winning exhausts the three attempts: the conflict
+    // surfaces, nothing is deleted, and the stored pin is not replaced.
+    route.conflicts.store(3, SeqCst);
+    let contended = client
+        .prune_with_run_authority(&alpha.host, 1, Some(&authority), &hosts)
+        .await;
+    assert!(
+        matches!(&contended, Err(JobClientError::RunRecordConflict { .. })),
+        "{contended:?}"
+    );
+    assert_eq!(
+        route.cas_attempts.load(SeqCst),
+        3,
+        "the retry bound changed"
+    );
+    assert!(moved_dir.is_dir(), "a contended sweep deleted a member");
+    assert!(current_dir.is_dir(), "a contended sweep deleted a member");
+    let still_edge =
+        read_stored_run(&client, &authority, &hosts, "prune-a-moved", &moved_run).await;
+    assert!(
+        refused_for_changed_transport(&still_edge),
+        "a contended release re-pinned the run: {still_edge:?}"
+    );
+
+    route.cas_attempts.store(0, SeqCst);
+    route.lost_answers.store(1, SeqCst);
+    let pruned = client
+        .prune_with_run_authority(&alpha.host, 1, Some(&authority), &hosts)
+        .await;
+    assert_eq!(
+        pruned.as_ref().ok(),
+        Some(&2),
+        "retention did not release the moved run's held member: {pruned:?}"
+    );
+    assert!(!moved_dir.exists(), "the moved run's member was retained");
+    assert!(
+        !current_dir.exists(),
+        "the current run's member was retained"
+    );
+    assert_eq!(
+        route.cas_attempts.load(SeqCst),
+        2,
+        "expected the re-pinning release, whose reread finds nothing left to \
+         write, and the current run's release"
+    );
+
+    let moved_after = read_stored_run(&client, &authority, &hosts, "prune-a-moved", &moved_run)
+        .await
+        .expect("the re-pinned run reads under the current pin");
+    assert_eq!(
+        moved_after.authority, lan_pin,
+        "the stored pin was not replaced"
+    );
+    assert_eq!(
+        moved_after.revision,
+        moved_before.revision + 1,
+        "the re-pin and the release took more than one write"
+    );
+    let current_after =
+        read_stored_run(&client, &authority, &hosts, "prune-b-current", &current_run)
+            .await
+            .unwrap();
+    assert_eq!(current_after.authority, current_before.authority);
+    assert_eq!(current_after.revision, current_before.revision + 1);
+    for (record, job_id) in [(&moved_after, &moved_job), (&current_after, &current_job)] {
+        let permit = record
+            .permits
+            .iter()
+            .find(|permit| permit.job_id == job_id.to_string())
+            .expect("the released permit tombstone is kept");
+        assert_eq!(permit.state, RunPermitState::Released);
+    }
+
+    // The re-pinned run is fenced by the current pin like one created under it.
+    route.moved.store(false, SeqCst);
+    let old_route = read_stored_run(&client, &authority, &hosts, "prune-a-moved", &moved_run).await;
+    assert!(refused_for_changed_transport(&old_route), "{old_route:?}");
+
+    let alpha_root = alpha.root.clone();
+    let beta_root = beta.root.clone();
+    alpha_owner.cleanup_proven();
+    beta_owner.cleanup_proven();
+    drop(alpha_owner);
+    drop(beta_owner);
+    assert!(!alpha_root.exists(), "alpha re-pin fixture remained");
+    assert!(!beta_root.exists(), "beta re-pin fixture remained");
 }

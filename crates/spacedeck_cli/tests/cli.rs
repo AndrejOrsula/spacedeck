@@ -3073,7 +3073,7 @@ fn a_listing_no_host_answered_does_not_also_claim_an_empty_fleet() {
     }
     // A host that could not be polled is not reported as a failed prune too.
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("could not prune"), "{stderr}");
+    assert!(!stderr.contains("could not finish pruning"), "{stderr}");
 
     let out = spacedeck(&["sessions", "--on", "ghost[1-2]"]);
     assert!(

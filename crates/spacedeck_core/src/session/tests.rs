@@ -162,6 +162,110 @@ fn ages_parse_in_every_shape_zellij_writes_them() {
 }
 
 #[test]
+fn an_age_past_a_month_keeps_its_months_and_years() {
+    // zellij writes the age with `humantime::format_duration`, which spends
+    // whole 30.44-day months and 365.25-day years before it reaches days. A
+    // 40-day-old session reads `1month 9days 13h 26m 24s`; dropping the month
+    // made it look 30 days younger than it is.
+    assert_eq!(parse_age("1month 9days 13h 26m 24s"), Some(40 * 86_400));
+    assert_eq!(
+        parse_age("2years 3months 1day"),
+        Some(2 * 31_557_600 + 3 * 2_630_016 + 86_400)
+    );
+    let sessions = parse_list(
+        "now\t5000000\nzellij\told [Created 1month 9days 13h 26m 24s ago] \n",
+        0,
+    );
+    assert_eq!(sessions[0].created_unix, Some(5_000_000 - 40 * 86_400));
+}
+
+#[test]
+fn ages_in_spelt_out_or_unseparated_units_still_parse() {
+    // Not zellij's spelling today, but read the same way rather than as
+    // seconds or nothing.
+    assert_eq!(parse_age("1d 1hour 1min 1sec"), Some(86_400 + 3_600 + 61));
+    assert_eq!(parse_age("2minutes 3seconds"), Some(123));
+    // A digit after a unit starts the next term even with no space between.
+    assert_eq!(parse_age("1h2m3"), Some(3_600 + 120 + 3));
+    // A unit nobody knows adds nothing and spoils nothing around it.
+    assert_eq!(parse_age("1h 5fortnights 2s"), Some(3_602));
+}
+
+#[test]
+fn an_age_ending_in_a_separator_is_still_an_age() {
+    // `[Created 5s  ago]`, with the space doubled, hands over `5s `: the
+    // space closes the last term, and nothing after it may forget it.
+    assert_eq!(parse_age("5s "), Some(5));
+    let sessions = parse_list("now\t100\nzellij\ta [Created 1m 5s  ago] \n", 0);
+    assert_eq!(sessions[0].created_unix, Some(35));
+}
+
+#[test]
+fn an_age_beyond_the_clock_saturates_rather_than_wrapping() {
+    // A hostile or corrupt listing must not make the poll panic on overflow,
+    // nor wrap into a session created in the future.
+    assert_eq!(parse_age("213503982334602days"), Some(u64::MAX));
+    assert_eq!(parse_age("213503982334601days 99999h"), Some(u64::MAX));
+    let sessions = parse_list(
+        "now\t100\nzellij\tancient [Created 213503982334602days ago] \n",
+        0,
+    );
+    assert_eq!(sessions[0].created_unix, Some(0));
+}
+
+#[test]
+fn a_target_that_could_not_read_its_clock_falls_back_to_the_callers() {
+    // The script prints `now\t0` when `date +%s` fails, and a `date` that
+    // does not know `%s` prints it literally. Neither is a present to count
+    // ages back from.
+    for clock in ["now\t0\n", "now\t%s\n", "now\t\n"] {
+        let stdout = format!("{clock}zellij\ta [Created 10s ago] \n");
+        let sessions = parse_list(&stdout, 99);
+        assert_eq!(sessions[0].created_unix, Some(89), "clock line {clock:?}");
+    }
+    // A clock of 1 is still the target's clock.
+    let sessions = parse_list("now\t1\nzellij\ta [Created 10s ago] \n", 99);
+    assert_eq!(sessions[0].created_unix, Some(0));
+}
+
+#[test]
+fn a_client_count_padded_by_wc_still_counts() {
+    // BSD and macOS `wc -l` right-align the count in a padded field.
+    let stdout = "now\t100\n\
+                  zellij\tbusy [Created 5s ago] \n\
+                  zellij-clients\t       2\tbusy\n";
+    let sessions = parse_list(stdout, 0);
+    assert!(sessions[0].attached);
+}
+
+#[test]
+fn malformed_lines_are_skipped_without_losing_the_good_ones() {
+    let stdout = "now\t100\n\
+                  tmux\t50\t0\n\
+                  tmux\t50\t0\t1\t\n\
+                  tmux\t60\t1\t2\tgood\n\
+                  zellij\tNo active zellij sessions found.\n\
+                  zellij\t [Created 5s ago] \n\
+                  zellij\there [Created 5s ago] (current)\n\
+                  zellij\tquiet [Created 5s ago] \n\
+                  zellij-clients\t1\n\
+                  zellij-clients\t1\tquiet\textra\n\
+                  zellij-clients\tmany\there\n\
+                  zellij-clients\t3\tnobody-listed\n\
+                  garbage\n";
+    let sessions = parse_list(stdout, 0);
+    let names: Vec<_> = sessions.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["here", "quiet", "good"]);
+    // An unreadable count is not a count of zero: `(current)` stands.
+    assert!(sessions[0].attached);
+    // The client line's name is the rest of the line, not its first field, so
+    // it names no listed session here.
+    assert!(!sessions[1].attached);
+    assert!(sessions[2].attached);
+    assert_eq!(sessions[2].windows, Some(2));
+}
+
+#[test]
 fn a_peek_never_attaches_and_never_moves_anybody_s_focus() {
     // The whole reason this verb is safe for an agent to call. `-p` prints;
     // `dump-screen` writes a file. Neither joins the session, and neither

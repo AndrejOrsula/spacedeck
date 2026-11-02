@@ -2785,11 +2785,7 @@ impl FleetOps for NativeOps {
     }
 
     fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
-        Box::pin(async move {
-            self.jobs_with_diagnostics(all)
-                .await
-                .map(|listing| listing.listing)
-        })
+        super::jobs_without_diagnostics(self, all)
     }
 
     fn jobs_with_diagnostics(&self, all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
@@ -2846,11 +2842,22 @@ impl FleetOps for NativeOps {
                     liveness_error: row.liveness_error,
                 })
                 .collect();
+            // Named, as core names them, in the row `cancel` uses.
+            let unreachable_hosts: Vec<CancelUnreachable> = listing
+                .unreachable
+                .into_iter()
+                .map(|host| CancelUnreachable {
+                    host: host.host,
+                    error: host.error,
+                    retryable: host.retryable,
+                })
+                .collect();
             Ok(JobListing {
                 listing: Listing {
                     rows,
-                    unreachable: listing.unreachable.len(),
+                    unreachable: unreachable_hosts.len(),
                 },
+                unreachable_hosts,
                 retention_warnings: listing.prune_failed,
             })
         })
@@ -4702,6 +4709,58 @@ command = ["true"]
         )
         .with_connect_timeout(std::time::Duration::from_millis(200))
         .with_handshake_timeout(std::time::Duration::from_millis(200))
+    }
+
+    /// On the native face: a listing that read one host and could not
+    /// poll another names the silent one, with core's sentence and its retry
+    /// verdict, beside the count, instead of only counting it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_jobs_name_the_host_the_listing_could_not_poll() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let state = spacedeck_test_support::scratch_root().join(format!(
+            "spacedeck-tui-native-unpolled-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+        let target = state.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        for dir in [&state, &target] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // `answering` is this machine under the private state root; `down`
+        // refuses at once (port 1 on loopback). A wide read deadline, so a
+        // loaded machine cannot turn the answering host into a second gap.
+        let (config, inventory) = Inventory::from_toml(&format!(
+            "[defaults]\ntelemetry_timeout = \"60s\"\n\n\
+             [hosts.answering]\nlocal = true\nstate_root = {:?}\n\n\
+             [hosts.down]\naddr = \"down\"\n",
+            target.to_string_lossy()
+        ))
+        .unwrap();
+        let transport = SshTransport::new(
+            SshConfigFile::parse("Host down\n  HostName 127.0.0.1\n  Port 1\n"),
+            "nobody".to_owned(),
+        )
+        .with_connect_timeout(std::time::Duration::from_millis(200))
+        .with_handshake_timeout(std::time::Duration::from_millis(200));
+        let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+        ops.plans = Some(spacedeck::plan::PlanStore::at(state.join("plans")));
+        ops.audit = None;
+
+        let result = ops.jobs_with_diagnostics(false).await;
+        std::fs::remove_dir_all(&state).unwrap();
+        assert!(!state.exists(), "{}", state.display());
+        let listing = result.expect("one host answered, so this is a listing");
+        assert!(listing.listing.rows.is_empty(), "{listing:?}");
+        assert_eq!(listing.listing.unreachable, 1, "{listing:?}");
+        let [down] = listing.unreachable_hosts.as_slice() else {
+            panic!("exactly the silent host is named: {listing:?}");
+        };
+        assert_eq!(down.host, "down", "{listing:?}");
+        assert!(down.error.contains("down"), "{down:?}");
+        assert!(down.retryable, "a refused connection may answer later");
     }
 
     #[tokio::test]

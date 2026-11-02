@@ -3,7 +3,7 @@ use super::{
     host_job_counts, run_output_spans, visible_diff_lines, visible_run_rows,
 };
 use crate::app::{App, Face, InputKind, Overlay, RunField, View};
-use crate::ops::{JobDetail, JobListing, JobRow, Listing, RunRow, SyncRow};
+use crate::ops::{CancelUnreachable, JobDetail, JobListing, JobRow, Listing, RunRow, SyncRow};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -161,6 +161,7 @@ fn jobs_retention_warning_shows_with_rows_and_stays_distinct_from_other_diagnost
             }],
             unreachable: 2,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["retention-host".to_owned()],
     });
     app.status = "1 job(s), 1 active — 2 host(s) unreachable, not counted".to_owned();
@@ -199,6 +200,7 @@ fn jobs_retention_warning_survives_empty_and_filter_empty_states() {
             rows: vec![job("sd-other", spacedeck::job::JobStatus::Running)],
             unreachable: 1,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["retention-host".to_owned()],
     });
     app.filter = "no-match".to_owned();
@@ -220,6 +222,7 @@ fn jobs_retention_warning_survives_empty_and_filter_empty_states() {
             rows: Vec::new(),
             unreachable: 1,
         },
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec!["retention-host".to_owned()],
     });
     let empty = screen_sized(&app, 110, 20);
@@ -237,6 +240,7 @@ fn stale_jobs_retention_warning_is_labeled_and_hostname_output_is_bounded() {
     app.view = View::Jobs;
     app.absorb_jobs_with_diagnostics(JobListing {
         listing: Listing::complete(Vec::new()),
+        unreachable_hosts: Vec::new(),
         retention_warnings: vec![
             format!("{}\nforged terminal line", "a".repeat(4096)),
             "second-host".to_owned(),
@@ -274,6 +278,178 @@ fn stale_jobs_retention_warning_is_labeled_and_hostname_output_is_bounded() {
         );
     }
     assert_eq!(screen_sized(&app, 8, 6).lines().count(), 6);
+}
+
+/// One host a listing could not poll, in the row every backend hands over.
+fn unpolled(host: &str, error: &str, retryable: bool) -> CancelUnreachable {
+    CancelUnreachable {
+        host: host.to_owned(),
+        error: error.to_owned(),
+        retryable,
+    }
+}
+
+/// The Jobs view after a listing that read `edge` and counted `unreachable`
+/// hosts it could not poll, naming `unreachable_hosts` of them, with the
+/// status line the cockpit loop writes for it.
+fn jobs_app(unreachable: usize, unreachable_hosts: Vec<CancelUnreachable>) -> App {
+    let mut app = App::new(Vec::new());
+    app.view = View::Jobs;
+    let listing = JobListing {
+        listing: Listing {
+            rows: vec![job("sd-readable", spacedeck::job::JobStatus::Running)],
+            unreachable,
+        },
+        unreachable_hosts,
+        retention_warnings: Vec::new(),
+    };
+    app.status = crate::app::jobs_summary(&listing.listing);
+    app.absorb_jobs_with_diagnostics(listing);
+    app
+}
+
+fn flat(rendered: &str) -> String {
+    rendered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn jobs_view_names_each_host_the_listing_could_not_poll() {
+    // "1 host(s) unreachable, not counted" said the table was
+    // incomplete and not where to look. The CLI names each host and why
+    // under its count; so does the cockpit, above the rows it could read.
+    let app = jobs_app(
+        1,
+        vec![unpolled(
+            "nova",
+            "could not reach nova: connection refused",
+            true,
+        )],
+    );
+    let frames = [(100, 20), (110, 20), (80, 24), (40, 20)]
+        .map(|(width, height)| (width, height, screen_sized(&app, width, height)));
+    if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+        for (width, height, rendered) in &frames {
+            println!("jobs unpolled hosts {width}x{height}\n{rendered}\n");
+        }
+    }
+    for (width, height, rendered) in frames {
+        assert!(
+            flat(&rendered).contains(
+                "1 host(s) unreachable; their jobs are not listed — \
+                 nova: could not reach nova: connection refused"
+            ),
+            "unpolled host not named at {width}x{height}: {rendered}"
+        );
+        // The row it could read draws as it does without the strip; at 40
+        // columns the table itself already cuts the id, so compare lines.
+        let unnamed = screen_sized(&jobs_app(1, Vec::new()), width, height);
+        let row = unnamed
+            .lines()
+            .find(|line| line.contains("sweep"))
+            .expect("the readable row draws without the strip");
+        assert!(
+            rendered.lines().any(|line| line == row),
+            "readable row disappeared at {width}x{height}: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn a_multi_line_poll_error_keeps_the_unpolled_strip_on_its_rows() {
+    // A poll that fails carries the host's stderr, which may span lines.
+    // Drawn raw, each line took a row of its own beyond the rows the strip
+    // reserved, so the hosts after it and the count of the rest fell off.
+    let app = jobs_app(
+        3,
+        vec![
+            unpolled("nova", "line one\nline two\nline three\nline four", false),
+            unpolled("zeus", "connection refused", true),
+            unpolled("apollo", "connection refused", true),
+        ],
+    );
+    for (width, height) in [(110, 20), (40, 20)] {
+        let rendered = screen_sized(&app, width, height);
+        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+            println!("jobs unpolled multi-line error {width}x{height}\n{rendered}\n");
+        }
+        let flat = flat(&rendered);
+        assert!(
+            flat.contains(
+                "nova: line one line two line three line four; zeus: connection refused; +1 more"
+            ),
+            "a multi-line error pushed hosts out of the strip at {width}x{height}: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn jobs_view_bounds_the_unpolled_hosts_it_names_and_labels_them_stale() {
+    // Two hosts are both named, nothing counted past them, and an error is
+    // cut so one long sentence cannot push the next host out of the strip.
+    let long = format!("could not reach zeus: {}", "x".repeat(200));
+    let app = jobs_app(
+        2,
+        vec![
+            unpolled("nova", "connection refused", true),
+            unpolled("zeus", &long, false),
+        ],
+    );
+    let two = flat(&screen_sized(&app, 110, 20));
+    assert!(
+        two.contains(&format!(
+            "2 host(s) unreachable; their jobs are not listed — nova: connection refused; \
+             zeus: could not reach zeus: {}…",
+            "x".repeat(41)
+        )),
+        "{two}"
+    );
+    assert!(!two.contains(&"x".repeat(42)), "{two}");
+    assert!(!two.contains("more"), "{two}");
+
+    // Five: the first two named, the other three counted.
+    let mut app = jobs_app(
+        5,
+        (1..=5)
+            .map(|n| unpolled(&format!("h{n}"), "connection refused", true))
+            .collect(),
+    );
+    let five = flat(&screen_sized(&app, 110, 20));
+    assert!(
+        five.contains(
+            "5 host(s) unreachable; their jobs are not listed — h1: connection refused; \
+             h2: connection refused; +3 more"
+        ),
+        "{five}"
+    );
+    assert!(!five.contains("h3:"), "{five}");
+
+    // A refresh that failed keeps the last successful listing's gaps, and
+    // says whose they are, as the retention strip does.
+    app.load_failed(View::Jobs, "jobs refresh failed");
+    let stale = flat(&screen_sized(&app, 110, 20));
+    assert!(
+        stale.contains(
+            "5 host(s) unreachable (stale; last successful listing); their jobs are not listed"
+        ),
+        "{stale}"
+    );
+}
+
+#[test]
+fn a_count_only_listing_from_an_older_server_draws_as_it_did() {
+    // A server that predates the `unreachable` array sends only the count:
+    // no strip to name nobody in, and the count stays on the status line.
+    let app = jobs_app(1, Vec::new());
+    let rendered = screen_sized(&app, 100, 20);
+    assert!(
+        !rendered.contains("their jobs are not listed"),
+        "{rendered}"
+    );
+    assert!(
+        flat(&rendered).contains("1 host(s) unreachable, not counted"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("sd-readable"), "{rendered}");
 }
 
 #[test]

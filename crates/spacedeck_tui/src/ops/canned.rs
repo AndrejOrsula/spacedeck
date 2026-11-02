@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use spacedeck::telemetry::HostSample;
 
 use super::{
-    CancelAnswer, CancelRequest, CancelSummary, Cancelled, CancelledJob, FleetOps, Gated, JobRow,
-    Listing, LogChunk, OpsError, OpsFuture, Plan, RunAnswer, RunRow, SyncRow, WakeAnswer,
-    WakeRequest,
+    CancelAnswer, CancelRequest, CancelSummary, CancelUnreachable, Cancelled, CancelledJob,
+    FleetOps, Gated, JobListing, JobRow, Listing, LogChunk, OpsError, OpsFuture, Plan, RunAnswer,
+    RunRow, SyncRow, WakeAnswer, WakeRequest,
 };
 
 /// A [`FleetOps`] that answers from canned data.
@@ -21,6 +21,8 @@ pub struct CannedOps {
     pub hosts: Vec<HostSample>,
     /// What `jobs` returns.
     pub jobs: Vec<JobRow>,
+    /// The hosts `jobs` reports it could not poll, each with why.
+    pub unreachable_hosts: Vec<CancelUnreachable>,
     /// What `sync_profiles` returns.
     pub profiles: Vec<SyncRow>,
     /// Log text keyed by job id.
@@ -50,11 +52,22 @@ impl FleetOps for CannedOps {
         })
     }
 
-    fn jobs(&self, _all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
+    fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
+        super::jobs_without_diagnostics(self, all)
+    }
+
+    fn jobs_with_diagnostics(&self, _all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
         Box::pin(async move {
             match &self.failure {
                 Some(message) => Err(message.clone().into()),
-                None => Ok(Listing::complete(self.jobs.clone())),
+                None => Ok(JobListing {
+                    listing: Listing {
+                        rows: self.jobs.clone(),
+                        unreachable: self.unreachable_hosts.len(),
+                    },
+                    unreachable_hosts: self.unreachable_hosts.clone(),
+                    retention_warnings: Vec::new(),
+                }),
             }
         })
     }

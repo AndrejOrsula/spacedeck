@@ -372,7 +372,8 @@ impl JobClient<'_> {
     /// `next` is validated against `expected` in Rust, then the target takes
     /// the stable per-run flock and atomically compares the exact stored bytes
     /// before publishing. A competing writer receives a retryable typed
-    /// [`JobClientError::RunRecordConflict`].
+    /// [`JobClientError::RunRecordConflict`]. The stored authority pin must
+    /// equal the one measured now; this write never re-pins a run.
     ///
     /// # Errors
     ///
@@ -390,27 +391,40 @@ impl JobClient<'_> {
         next: &RunRecord,
     ) -> Result<(), JobClientError> {
         let authority = authority.ok_or(JobClientError::RunAuthorityRequired)?;
-        validate_run_record(expected, manifest_id, run_id)
-            .map_err(|error| run_protocol(&authority.locator, error))?;
-        validate_run_record(next, manifest_id, run_id)
-            .map_err(|error| run_protocol(&authority.locator, error))?;
-        next.validate_update_from(expected)
-            .map_err(|error| run_protocol(&authority.locator, error.to_string()))?;
-        let expected_bytes = expected.encode().map_err(|error| {
-            run_protocol(
-                &authority.locator,
-                format!("could not encode expected run: {error}"),
-            )
-        })?;
-        let next_bytes = next.encode().map_err(|error| {
-            run_protocol(
-                &authority.locator,
-                format!("could not encode updated run: {error}"),
-            )
-        })?;
-        let expected_digest = run_record_digest_bytes(&expected_bytes);
+        self.compare_exchange_run_with_pin_policy(
+            authority,
+            inventory,
+            (manifest_id, run_id),
+            (expected, &mut next.clone()),
+            RunPinPolicy::Exact,
+        )
+        .await
+    }
+
+    /// [`Self::compare_exchange_run_with_authority`] under `pin_policy`.
+    ///
+    /// [`RunPinPolicy::Exact`] writes `next` as given. Under
+    /// [`RunPinPolicy::SameStore`], which only retention's permit release
+    /// uses, a stored pin that names the same store and differs only in
+    /// transport is replaced in `next` by the pin measured now, and that
+    /// re-pinned record is the one write. Either
+    /// way `next` is first validated as an update of `expected` with the
+    /// stored pin, so nothing but this measurement can change `authority`.
+    async fn compare_exchange_run_with_pin_policy(
+        &self,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+        (manifest_id, run_id): (&str, &RunId),
+        (expected, next): (&RunRecord, &mut RunRecord),
+        pin_policy: RunPinPolicy,
+    ) -> Result<(), JobClientError> {
+        let (expected_digest, mut next_bytes) =
+            encode_run_update(&authority.locator, (manifest_id, run_id), expected, next)?;
         let (host, context, pin) = self.run_authority_context(authority, inventory).await?;
-        verify_run_pin(&pin, &expected.authority, &host.name)?;
+        if admit_run_pin(&pin, &expected.authority, pin_policy, &host.name)? {
+            next.authority = pin;
+            next_bytes = encode_updated_run(&authority.locator, next)?;
+        }
         let script = run_target_command(
             "cas",
             context.state_root.path(),
@@ -428,35 +442,7 @@ impl JobClient<'_> {
                 Some(&stdin),
             )
             .await?;
-        match response.get("result").and_then(Value::as_str) {
-            Some("ok") => Ok(()),
-            Some("conflict") => {
-                let actual_revision = response
-                    .get("revision")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| run_protocol(&host.name, "CAS conflict omitted revision"))?;
-                let actual_digest = response
-                    .get("digest")
-                    .and_then(Value::as_str)
-                    .filter(|value| is_lower_hex_digest(value))
-                    .ok_or_else(|| run_protocol(&host.name, "CAS conflict omitted digest"))?;
-                Err(JobClientError::RunRecordConflict {
-                    host: host.name.clone(),
-                    expected_revision: expected.revision,
-                    expected_digest,
-                    actual_revision,
-                    actual_digest: actual_digest.to_owned(),
-                })
-            }
-            Some("unavailable") => Err(run_unavailable(
-                &host.name,
-                response_reason(&response, "target refused run sidecar update"),
-            )),
-            _ => Err(run_protocol(
-                &host.name,
-                "target returned an unknown run CAS result",
-            )),
-        }
+        run_cas_outcome(&host.name, expected.revision, expected_digest, &response)
     }
 
     /// Prunes old job directories while reconciling coordinated-run permits.
@@ -470,8 +456,11 @@ impl JobClient<'_> {
     /// authority store ([`RunAuthorityPin::names_same_store`]) is still read
     /// here, so its already released members age out after an operator's
     /// transport edit instead of being retained forever. A member that
-    /// still needs a release CAS is refused by the CAS's exact pin check, and
-    /// the sweep then retains everything, as for any uncertain candidate.
+    /// still needs a release is released by a CAS that also replaces the
+    /// stored pin with the one measured now, in that one write, after which
+    /// the run is fenced by the current pin. A
+    /// pin naming another store is refused, and the sweep then retains
+    /// everything, as for any uncertain candidate.
     ///
     /// # Errors
     ///
@@ -1124,6 +1113,12 @@ type StagedPruneMember = (crate::job::JobId, Result<JobObservation, JobClientErr
 /// all chunks), and restages all of them from fresh evidence,
 /// within the same three-attempt bound — now per run rather than per member,
 /// so a run under contention gives up sooner and is retried by the next sweep.
+///
+/// The CAS runs under [`RunPinPolicy::SameStore`]: a run pinned to an earlier
+/// transport of the same store is re-pinned to the pin measured now by the
+/// write that releases its permits, and `record` becomes that written record.
+/// No write happens, and so no re-pin, when every
+/// permit is already released.
 async fn release_prune_run_members(
     release: &mut PruneReleaseContext<'_, '_>,
     initial_boot_id: &str,
@@ -1142,19 +1137,18 @@ async fn release_prune_run_members(
         verify_prune_target_pin(host, target_identity, record)?;
         let (next, stopped) =
             stage_prune_batch(host, manifest_id, run_id, &boot_id, &members, record)?;
-        let Some(next) = next else {
+        let Some(mut next) = next else {
             return stopped.map_or(Ok(()), Err);
         };
         match release
             .reader
             .client
-            .compare_exchange_run_with_authority(
-                Some(release.reader.authority),
+            .compare_exchange_run_with_pin_policy(
+                release.reader.authority,
                 release.reader.inventory,
-                manifest_id,
-                run_id,
-                record,
-                &next,
+                (manifest_id, run_id),
+                (record, &mut next),
+                RunPinPolicy::SameStore,
             )
             .await
         {
@@ -1163,22 +1157,8 @@ async fn release_prune_run_members(
                 return stopped.map_or(Ok(()), Err);
             }
             Err(JobClientError::RunRecordConflict { .. }) if attempt < 2 => {
-                let refreshed =
-                    read_prune_run(&mut release.reader, manifest_id, run_id, &first_job).await?;
-                verify_prune_target_pin(host, target_identity, &refreshed.record)?;
-                *record = refreshed.record;
-                let ids: Vec<_> = members.iter().map(|(job_id, _)| job_id.clone()).collect();
-                let client = release.reader.client;
-                let (fresh_boot_id, observations) =
-                    repoll_prune_members(host, &first_job, &ids, move |chunk| async move {
-                        client.poll(host, &chunk).await
-                    })
-                    .await?;
-                boot_id = fresh_boot_id;
-                let observations = PruneObservations::new(&observations);
-                for (job_id, observation) in &mut members {
-                    *observation = observations.unique(host, job_id);
-                }
+                boot_id =
+                    refresh_conflicted_prune_run(release, &first_job, &mut members, record).await?;
             }
             Err(error) => return Err(error),
         }
@@ -1188,6 +1168,38 @@ async fn release_prune_run_members(
         &first_job,
         "run permit changed concurrently through the bounded CAS retry limit",
     ))
+}
+
+/// After a release CAS conflict, rereads the run into `record`, re-polls
+/// every member into `members`, and returns the fresh boot ID.
+async fn refresh_conflicted_prune_run(
+    release: &mut PruneReleaseContext<'_, '_>,
+    first_job: &crate::job::JobId,
+    members: &mut [StagedPruneMember],
+    record: &mut RunRecord,
+) -> Result<String, JobClientError> {
+    let host = release.host;
+    let refreshed = read_prune_run(
+        &mut release.reader,
+        release.manifest_id,
+        release.run_id,
+        first_job,
+    )
+    .await?;
+    verify_prune_target_pin(host, release.target_identity, &refreshed.record)?;
+    *record = refreshed.record;
+    let ids: Vec<_> = members.iter().map(|(job_id, _)| job_id.clone()).collect();
+    let client = release.reader.client;
+    let (fresh_boot_id, observations) =
+        repoll_prune_members(host, first_job, &ids, move |chunk| async move {
+            client.poll(host, &chunk).await
+        })
+        .await?;
+    let observations = PruneObservations::new(&observations);
+    for (job_id, observation) in members.iter_mut() {
+        *observation = observations.unique(host, job_id);
+    }
+    Ok(fresh_boot_id)
 }
 
 /// Most job IDs one prune poll request names.
@@ -1522,15 +1534,100 @@ fn validate_run_record(
     Ok(())
 }
 
-/// How a run read compares the stored authority pin with the one measured
-/// now.
+/// Validates `next` as the update of `expected` at the selected run path and
+/// encodes both, returning the expected record's digest and `next`'s bytes.
+fn encode_run_update(
+    locator: &str,
+    (manifest_id, run_id): (&str, &RunId),
+    expected: &RunRecord,
+    next: &RunRecord,
+) -> Result<(String, Vec<u8>), JobClientError> {
+    validate_run_record(expected, manifest_id, run_id)
+        .map_err(|error| run_protocol(locator, error))?;
+    validate_run_record(next, manifest_id, run_id).map_err(|error| run_protocol(locator, error))?;
+    next.validate_update_from(expected)
+        .map_err(|error| run_protocol(locator, error.to_string()))?;
+    let expected_bytes = expected.encode().map_err(|error| {
+        run_protocol(locator, format!("could not encode expected run: {error}"))
+    })?;
+    let next_bytes = encode_updated_run(locator, next)?;
+    Ok((run_record_digest_bytes(&expected_bytes), next_bytes))
+}
+
+fn encode_updated_run(locator: &str, next: &RunRecord) -> Result<Vec<u8>, JobClientError> {
+    next.encode()
+        .map_err(|error| run_protocol(locator, format!("could not encode updated run: {error}")))
+}
+
+/// Maps the target's answer to a run sidecar CAS from `expected_revision`.
+fn run_cas_outcome(
+    host: &str,
+    expected_revision: u64,
+    expected_digest: String,
+    response: &Value,
+) -> Result<(), JobClientError> {
+    match response.get("result").and_then(Value::as_str) {
+        Some("ok") => Ok(()),
+        Some("conflict") => {
+            let actual_revision = response
+                .get("revision")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| run_protocol(host, "CAS conflict omitted revision"))?;
+            let actual_digest = response
+                .get("digest")
+                .and_then(Value::as_str)
+                .filter(|value| is_lower_hex_digest(value))
+                .ok_or_else(|| run_protocol(host, "CAS conflict omitted digest"))?;
+            Err(JobClientError::RunRecordConflict {
+                host: host.to_owned(),
+                expected_revision,
+                expected_digest,
+                actual_revision,
+                actual_digest: actual_digest.to_owned(),
+            })
+        }
+        Some("unavailable") => Err(run_unavailable(
+            host,
+            response_reason(response, "target refused run sidecar update"),
+        )),
+        _ => Err(run_protocol(
+            host,
+            "target returned an unknown run CAS result",
+        )),
+    }
+}
+
+/// How a run read or CAS compares the stored authority pin with the one
+/// measured now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunPinPolicy {
-    /// The pins must be equal: the read precedes an operation on the run.
+    /// The pins must be equal: the read precedes an operation on the run, or
+    /// the CAS is one.
     Exact,
-    /// The pins must name the same authority store. Only retention reads this
-    /// way; every write still goes through the CAS, which requires `Exact`.
+    /// The pins must name the same authority store. Only retention uses this:
+    /// its reads accept a transport-only difference, and its permit-release
+    /// CAS replaces such a stored pin with the measured one in the same write.
+    /// Every other CAS requires `Exact`.
     SameStore,
+}
+
+/// Checks the pin measured now against the stored one under `policy`.
+///
+/// Returns whether they name the same store and differ only in transport
+/// (`endpoint`, `backend`, `transport_identity_digest`), which only
+/// [`RunPinPolicy::SameStore`] admits; any other difference is refused.
+fn admit_run_pin(
+    measured: &RunAuthorityPin,
+    stored: &RunAuthorityPin,
+    policy: RunPinPolicy,
+    host: &str,
+) -> Result<bool, JobClientError> {
+    if policy == RunPinPolicy::SameStore && measured != stored && measured.names_same_store(stored)
+    {
+        return Ok(true);
+    }
+    verify_run_pin(measured, stored, host)?;
+    Ok(false)
 }
 
 fn verify_run_pin(

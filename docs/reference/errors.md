@@ -55,7 +55,7 @@ A machine-readable classification of a refusal.<br><br>The exit code classifies 
 | `plan_required` | The call needs a plan token it did not carry. |
 | `plan_refused` | The plan token was unknown, spent, expired, or minted for another call. |
 | `not_found` | What was asked for is not there: a job, a manifest, a profile, a session. The caller's error on every face — MCP `invalid_params`, HTTP 404, command-line exit 2 — because nothing ran on its behalf. |
-| `unreachable` | A host could not be reached, or the command could not be run on it. Retryable when the transport says so — MCP `internal_error` with `retryable` in `data`, or an `isError` result for a listing no host answered; HTTP 503, beside the row for a ping; command-line exit 3 when no host answered (or 1 for a partial failure in other fan-outs). `jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`. |
+| `unreachable` | A host could not be reached, or the command could not be run on it. Retryable when the transport says so — MCP `internal_error` with `retryable` in `data`, or an `isError` result for a listing no host answered; HTTP 503, beside the row for a ping; command-line exit 3 when no host answered (or 1 for a partial failure in other fan-outs). `jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`. `jobs` also names each host it could not poll in an `unreachable` array of `host`, `error` and `retryable` rows. |
 | `internal` | Something went wrong that is not the caller's fault, including a host that answered with malformed pane data. |
 
 ## `AuditLookupError`

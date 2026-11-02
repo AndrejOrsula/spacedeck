@@ -336,6 +336,32 @@ async fn a_listing_names_each_host_it_could_not_poll_and_whether_to_ask_again() 
     );
 }
 
+#[tokio::test]
+async fn retention_turned_off_asks_no_host_to_sweep() {
+    // `Days(0)` is the operator turning retention off, so no host is sent a
+    // sweep and none can be named for failing one. Every host here fails
+    // any command it is sent; `refusing` also counts them.
+    let transport = Unpollable {
+        refusing_calls: AtomicUsize::new(0),
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let hosts = [host("down"), host("locked"), host("refusing")];
+
+    let failed = super::sweep_retention(
+        &client,
+        &hosts,
+        3,
+        super::Retention::Days(0),
+        None,
+        &hosts,
+        Duration::ZERO,
+    )
+    .await;
+
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(transport.refusing_calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn legacy_job_record_serialization_omits_run_identity_fields() {
     let record = JobRecord {

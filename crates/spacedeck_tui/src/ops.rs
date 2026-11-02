@@ -21,6 +21,7 @@ mod rows;
 mod types;
 
 pub use canned::CannedOps;
+pub(crate) use fleet_ops::jobs_without_diagnostics;
 pub use fleet_ops::{
     FleetOps, GangWatchMember, GangWatchSnapshot, GangWatchSpec, OpsError, OpsErrorKind,
     SyncWatchSpec, WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS, WatchControlId, WatchControlRequest,
@@ -384,5 +385,47 @@ mod tests {
             ..HostSample::default()
         };
         assert!(gpu_process_rows(&sample).is_empty());
+    }
+
+    /// The canned source names the hosts it was given as unpolled and counts
+    /// them, as the native and HTTP sources do, so a screen can be
+    /// reviewed with a gap in it.
+    #[tokio::test]
+    async fn canned_jobs_name_and_count_the_hosts_they_could_not_poll() {
+        use super::FleetOps as _;
+
+        let nova = super::CancelUnreachable {
+            host: "nova".to_owned(),
+            error: "could not reach nova: connection refused".to_owned(),
+            retryable: true,
+        };
+        let ops = super::CannedOps {
+            jobs: vec![super::JobRow {
+                id: "sd-readable".to_owned(),
+                run_id: None,
+                host: "edge".to_owned(),
+                tag: None,
+                manifest: None,
+                gang: None,
+                status: spacedeck::job::JobStatus::Running,
+                liveness_error: None,
+            }],
+            unreachable_hosts: vec![nova.clone()],
+            ..super::CannedOps::default()
+        };
+        let result = ops.jobs_with_diagnostics(false).await.unwrap();
+        assert_eq!(result.listing.rows, ops.jobs);
+        assert_eq!(result.listing.unreachable, 1, "{result:?}");
+        assert_eq!(result.unreachable_hosts, [nova], "{result:?}");
+        assert!(result.retention_warnings.is_empty(), "{result:?}");
+        assert_eq!(ops.jobs(true).await.unwrap().unreachable, 1);
+
+        // A failing source fails the listing rather than naming nothing.
+        let failing = super::CannedOps {
+            failure: Some("canned failure".to_owned()),
+            ..ops
+        };
+        let error = failing.jobs_with_diagnostics(false).await.unwrap_err();
+        assert_eq!(error.message, "canned failure");
     }
 }

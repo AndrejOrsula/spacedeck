@@ -499,6 +499,10 @@ class CiEnvironmentActionTests(unittest.TestCase):
             self.assertTrue(all(line in approved for line in runners), runners)
             if name == "rust.yml":
                 self.assertTrue(any(line.strip() == "runs-on: macos-latest" for line in lines))
+                # No macOS runner can start a job: the lane is dispatch-only.
+                macos = lines.index("  macos:")
+                macos_if = next(line.strip() for line in lines[macos:] if line.strip().startswith("if:"))
+                self.assertEqual(macos_if, "if: github.event_name == 'workflow_dispatch'")
             action_lines = [i for i, line in enumerate(lines) if "uses: ./.github/actions/ci-environment" in line]
             tool_lines = [i for i, line in enumerate(lines)
                           if "uses: dtolnay/rust-toolchain@" in line
