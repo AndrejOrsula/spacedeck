@@ -47,7 +47,7 @@ A machine-readable classification of a refusal.<br><br>The exit code classifies 
 | `matched_nothing` | The expression parsed but named nothing. |
 | `too_many_hosts` | The expression named more hosts than `limits.max_hosts_per_op`. |
 | `no_exec` | A host in the set is tagged `no-exec` and the verb runs something. |
-| `no_eligible_host` | Nothing in the resolved set may take the work now: every host was kept out by a weekday reservation or by placement, and nothing ran. |
+| `no_eligible_host` | Nothing in the resolved set may take the work now: every host was kept out by a weekday reservation, a closed inventory window, or by placement, and nothing ran. |
 | `identity_mismatch` | A host is not the machine its inventory entry describes: the probe contradicted its `machine_id` or `hostname` expectation, and nothing ran there. |
 | `invalid_host_set` | The host-set expression does not parse, or names a host outside the inventory that a job path cannot hold as one component. |
 | `invalid_manifest` | The manifest does not parse, or does not expand. |

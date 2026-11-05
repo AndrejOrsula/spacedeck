@@ -557,8 +557,9 @@ pub struct HostSpec {
     /// `run` and workflow stages skip or refuse the host, judged on this
     /// client's clock in `tz` at each placement. Unlike `reserve`, naming
     /// the host exactly does not override it. Work already launched keeps
-    /// running past the closing time, and status, listings, logs, cancels
-    /// and transfers ignore it.
+    /// running past the closing time. Observations, listings, logs, pulls and
+    /// cancels ignore it; pushes, wake (including relays), shell and attach
+    /// refuse a closed host.
     #[serde(default)]
     pub window: Option<Window>,
     /// The machine id this host must report before anything executes on it.

@@ -299,7 +299,8 @@ pub enum ErrorCode {
     /// A host in the set is tagged `no-exec` and the verb runs something.
     NoExec,
     /// Nothing in the resolved set may take the work now: every host was kept
-    /// out by a weekday reservation or by placement, and nothing ran.
+    /// out by a weekday reservation, a closed inventory window,
+    /// or by placement, and nothing ran.
     NoEligibleHost,
     /// A host is not the machine its inventory entry describes: the probe
     /// contradicted its `machine_id` or `hostname` expectation, and
