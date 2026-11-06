@@ -50,7 +50,10 @@ if command -v sha256sum >/dev/null 2>&1; then echo "sha256=sha256sum"
 elif command -v shasum >/dev/null 2>&1; then echo "sha256=shasum -a 256"
 else echo "sha256=none"; fi
 [ -d /proc/self ] && echo "proc=yes" || echo "proc=no"
-echo "machine_id=$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || uname -n 2>/dev/null)"
+machine_id=$(cat /etc/machine-id 2>/dev/null)
+[ -n "$machine_id" ] || machine_id=$(cat /var/lib/dbus/machine-id 2>/dev/null)
+[ -n "$machine_id" ] || machine_id=$(uname -n 2>/dev/null)
+echo "machine_id=$machine_id"
 echo "boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 echo "home_fstype=$(stat -f -c %T "$HOME" 2>/dev/null)"
 echo "home_dev=$(df -P "$HOME" 2>/dev/null | tail -1 | cut -d' ' -f1)"

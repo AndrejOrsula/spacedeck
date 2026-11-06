@@ -324,7 +324,7 @@ fn plan_json(
         "run_id_status": "proposed",
         "on": expression,
         "shell_form": shell_form,
-        "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+        "candidates": eligible_candidates(manifest, hosts),
         "prefer": manifest.manifest.prefer.map(|p| p.to_string()),
         // The hooks move files before and after the jobs, so a plan
         // that omits them is not "exactly what would happen".
@@ -454,17 +454,7 @@ pub(super) fn plan(
         spacedeck::manifest::append_command_previews(&mut commands, &previews);
         print!("{commands}");
     }
-    let eligible: Vec<&str> = hosts
-        .iter()
-        .filter(|h| {
-            manifest
-                .manifest
-                .require
-                .iter()
-                .all(|tag| h.tags.iter().any(|t| t == tag))
-        })
-        .map(|h| h.name.as_str())
-        .collect();
+    let eligible = eligible_candidates(manifest, hosts);
     println!("  candidates: {}", eligible.join(", "));
     if eligible.is_empty() {
         println!("  nothing matches the required tags, so nothing would be placed");
@@ -477,6 +467,20 @@ pub(super) fn plan(
         policy_plan_text(manifest, policy_plan, jiff::Timestamp::now())
     );
     Ok(())
+}
+
+fn eligible_candidates<'a>(manifest: &Manifest, hosts: &'a [Host]) -> Vec<&'a str> {
+    hosts
+        .iter()
+        .filter(|host| {
+            manifest
+                .manifest
+                .require
+                .iter()
+                .all(|tag| host.tags.iter().any(|host_tag| host_tag == tag))
+        })
+        .map(|host| host.name.as_str())
+        .collect()
 }
 
 #[cfg(test)]

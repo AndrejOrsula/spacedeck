@@ -1434,6 +1434,7 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
         slots: 2,
         slots_explicit: true,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: Some(root.to_string_lossy().into_owned()),
         mac: None,
@@ -3340,6 +3341,252 @@ async fn a_fleet_that_answers_nothing_ends_the_drain_after_its_silent_rounds() {
     );
 }
 
+/// An otherwise-eligible host occupied by an independent job stays in the
+/// drain until that job releases its only slot, then takes the queued job.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_independent_job_releasing_the_only_slot_is_placed() {
+    let (target, root) = scratch_host("w1", "occupied-release");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    client
+        .submit(
+            &target,
+            &SubmitRequest {
+                command: crate::manifest::RenderedCommand::Argv(vec![
+                    "sleep".to_owned(),
+                    // Outlasts the barren bound, or the test proves nothing.
+                    "8".to_owned(),
+                ]),
+                tag: Some("independent".to_owned()),
+                slots: 1,
+                log_cap_bytes: 0,
+                ..SubmitRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'occupied-release'\non = 'w1'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        max_parallel: 1,
+        capacity_refresh_interval: std::time::Duration::from_millis(5),
+        occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+        ..quick_options()
+    };
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &Heard::default(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(report.unplaced.is_empty(), "{:?}", report.unplaced);
+    assert_eq!(report.finished.len(), 1);
+    assert!(report.running.is_empty());
+}
+
+/// An independent occupied slot expires on the injected clock and is reported
+/// unplaced without waiting two wall-clock hours.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_independent_occupied_job_expires_on_the_injected_clock() {
+    let (target, root) = scratch_host("w1", "occupied-expiry");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let independent = client
+        .submit(
+            &target,
+            &SubmitRequest {
+                command: crate::manifest::RenderedCommand::Argv(vec![
+                    "sleep".to_owned(),
+                    "30".to_owned(),
+                ]),
+                tag: Some("independent".to_owned()),
+                slots: 1,
+                log_cap_bytes: 0,
+                ..SubmitRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'occupied-expiry'\non = 'w1'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        max_parallel: 1,
+        occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+        ..quick_options()
+    };
+    let origin = std::time::Instant::now();
+    let ticks = std::sync::atomic::AtomicU64::new(0);
+    let clock = || {
+        origin
+            + std::time::Duration::from_secs(
+                ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * 10 * 60,
+            )
+    };
+    let report = crate::schedule::drain_loop::drain_with_clock(
+        &client,
+        std::slice::from_ref(&target),
+        &manifest,
+        &planned,
+        &options,
+        &Heard::default(),
+        &clock,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(
+            0,
+            "otherwise eligible hosts remained occupied for two hours".to_owned()
+        )]
+    );
+    client.cancel(&target, &independent, 1).await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A manifest window, not the two-hour bound, ends a wait on an occupied fleet:
+/// the queue is reported unplaced when the window closes rather than waiting
+/// across windows without limit.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_occupied_fleet_ends_the_drain_when_its_window_closes() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static READS: AtomicU32 = AtomicU32::new(0);
+    fn wall_clock() -> jiff::Timestamp {
+        if READS.fetch_add(1, Ordering::Relaxed) < 40 {
+            "2026-10-18T21:00Z"
+        } else {
+            "2026-10-19T12:00Z"
+        }
+        .parse()
+        .unwrap()
+    }
+    let (target, root) = scratch_host("w1", "occupied-window");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let independent = client
+        .submit(
+            &target,
+            &SubmitRequest {
+                command: crate::manifest::RenderedCommand::Argv(vec![
+                    "sleep".to_owned(),
+                    "30".to_owned(),
+                ]),
+                tag: Some("independent".to_owned()),
+                slots: 1,
+                log_cap_bytes: 0,
+                ..SubmitRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'occupied-window'\non = 'w1'\nwindow = { tz = 'Europe/Paris', open = '22:00', close = '06:00' }\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        wall_clock: Some(wall_clock),
+        max_parallel: 1,
+        capacity_refresh_interval: std::time::Duration::from_millis(5),
+        occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+        ..quick_options()
+    };
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &Heard::default(),
+        ),
+    )
+    .await
+    .expect("a closed window should end the occupied wait")
+    .unwrap();
+    client.cancel(&target, &independent, 1).await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(
+            0,
+            "otherwise eligible hosts stayed occupied until the window closed".to_owned()
+        )]
+    );
+}
+
+/// A drain's own running job may fill one host while the queue waits. Even an
+/// injected clock beyond the occupied bound must not unplace that queue while
+/// the drain still watches its job.
+#[cfg(unix)]
+#[tokio::test]
+async fn own_running_job_clears_occupied_clock_until_it_releases_capacity() {
+    let (target, root) = scratch_host("w1", "own-occupied-clock");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = sweep("own-occupied-clock", "w1", "['sleep', '2']");
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        max_parallel: 2,
+        capacity_refresh_interval: std::time::Duration::from_millis(5),
+        occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+        ..quick_options()
+    };
+    let origin = std::time::Instant::now();
+    let ticks = std::sync::atomic::AtomicU64::new(0);
+    let clock = || {
+        origin
+            + std::time::Duration::from_secs(
+                ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * 60 * 60,
+            )
+    };
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &Heard::default(),
+            None,
+            None,
+            &crate::env::CapturedEnvironment::default(),
+            None,
+            Vec::new(),
+            std::slice::from_ref(&target),
+            false,
+            &clock,
+        ),
+    )
+    .await
+    .expect("occupied clock must not expire while the drain watches its own job")
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(report.unplaced.is_empty(), "{report:?}");
+    assert_eq!(report.finished.len(), 2, "{report:?}");
+    assert!(report.running.is_empty(), "{report:?}");
+}
+
 /// A reachable fleet on which no host can ever take the job ends the drain
 /// after its bound of barren rounds, each of which said why the job waits.
 #[cfg(unix)]
@@ -3378,6 +3625,44 @@ async fn a_reachable_fleet_without_room_ends_the_drain_after_its_barren_rounds()
             .waiting
             .count("no host with a free slot and the required tags"),
         usize::try_from(crate::schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap()
+    );
+}
+
+/// A job larger than every eligible host's total slot capacity is rejected
+/// immediately instead of spending the barren-round budget.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_job_exceeding_host_total_slots_ends_at_the_barren_bound() {
+    let (target, root) = scratch_host("w1", "impossible-capacity");
+    let transport = crate::transport::LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = 'impossible-capacity'\non = 'w1'\n[job]\ncommand = ['true']",
+    )
+    .unwrap();
+    let mut planned = manifest.expand(256).unwrap();
+    planned[0].slots = target.slots + 1;
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        crate::schedule::drain_loop::drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &DrainOptions {
+                occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+                ..quick_options()
+            },
+            &Heard::default(),
+        ),
+    )
+    .await
+    .expect("impossible capacity should end at the barren bound")
+    .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        report.unplaced,
+        [(0, "no host ever had room for it".to_owned())]
     );
 }
 

@@ -782,6 +782,11 @@ impl CoordinatedSubmit<'_, '_> {
             earlier,
             &resumption.observation_hosts,
             true,
+            // `submit --drain` waits out other clients; placing what fits now
+            // does not wait at all.
+            open.run_options
+                .drain_to_completion
+                .then_some(super::OCCUPIED_FLEET_WAIT),
         )
         .await?;
         report.unplaced.extend(excluded_reserved_pins);
@@ -1273,13 +1278,17 @@ pub(super) async fn drain_prepared_with_earlier(
     earlier: Vec<EarlierJob>,
     observation_hosts: &[Host],
     report_earlier: bool,
+    occupied_wait: Option<std::time::Duration>,
 ) -> Result<DrainReport, JobClientError> {
     Box::pin(drain_loop::drain_with_clock_and_submission_id(
         client,
         &prepared.hosts,
         &prepared.manifest,
         &prepared.planned,
-        &drain_options(prepared, options),
+        &DrainOptions {
+            occupied_wait,
+            ..drain_options(prepared, options)
+        },
         observer,
         Some(submission_id),
         created_at_ms,
@@ -1355,6 +1364,7 @@ pub(super) fn drain_options(prepared: &Prepared, options: &SubmitOptions) -> Dra
         wall_clock: options.wall_clock,
         host_sets: prepared.host_sets.clone(),
         capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
+        occupied_wait: None,
         run_id: options.run_id.clone(),
     }
 }

@@ -93,3 +93,18 @@ fn transfer_plan_fails_closed_for_malformed_argv() {
     assert!(redacted);
     assert_eq!(argv, vec!["<redacted-transfer-argv>"]);
 }
+
+#[test]
+fn transfer_plan_expands_home_before_checking_source_exists() {
+    let absent = "~/spacedeck-source-that-does-not-exist";
+    let mut profile = spacedeck::sync::SyncProfile::copy(
+        "edge",
+        vec!["~/.".to_owned(), absent.to_owned()],
+        "edge:~/destination",
+    );
+    assert_eq!(super::missing_sources(&profile), [absent]);
+
+    // A pull's sources are on the remote host, so nothing local can judge them.
+    profile.direction = spacedeck::sync::Direction::Pull;
+    assert!(super::missing_sources(&profile).is_empty());
+}

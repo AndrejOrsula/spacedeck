@@ -172,6 +172,7 @@ fn host(name: &str, root: &str, gpus: u32) -> Host {
         slots: gpus.max(1),
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: Some(root.to_owned()),
         mac: None,

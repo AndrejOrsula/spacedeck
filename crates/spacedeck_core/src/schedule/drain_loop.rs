@@ -217,6 +217,7 @@ pub(super) async fn drain_with_clock_and_submission_id(
         clock,
         silent_rounds: 0,
         barren_rounds: 0,
+        occupied_since: None,
         // The first round always asks: nothing has happened yet, so nothing
         // can have made the question pointless. The deadline independently
         // forces a refresh while this drain has queued work and somebody
@@ -236,14 +237,16 @@ pub(super) async fn drain_with_clock_and_submission_id(
 /// What the drain loop carries from one round to the next beside its
 /// [`DrainState`].
 ///
-/// Two different kinds of stuck are counted separately because they need
+/// Three different kinds of stuck are counted separately because they need
 /// different answers. `silent` is a fleet that answered nothing at all —
 /// every capacity read and every poll failed. Nothing will improve by asking
 /// again forever, and the jobs already launched are fine: they are detached,
 /// and a client is not required for them to run. The drain returns and
-/// reports them. `barren` is a *reachable* fleet where nothing was placed and
-/// nothing finished. That is normal while a long job runs, so it only means
-/// something when nothing is in flight either.
+/// reports them. `barren` is a *reachable, unsuitable* fleet where nothing
+/// was placed and nothing finished. That is normal while a long job runs, so
+/// it only means something when nothing is in flight either. `occupied` is a
+/// reachable eligible host that may become usable when another client frees
+/// its slots.
 struct DrainLoop<'r, 'c> {
     /// What every placement round reads and none of them changes.
     launch: RoundContext<'r, 'c>,
@@ -254,6 +257,9 @@ struct DrainLoop<'r, 'c> {
     /// Consecutive open rounds in which a reachable fleet placed and finished
     /// nothing while nothing was in flight.
     barren_rounds: u32,
+    /// When a reachable eligible host was first found occupied by unrelated
+    /// work, measured by the injected monotonic clock.
+    occupied_since: Option<std::time::Instant>,
     /// Whether the last round changed what the fleet's room may be (see
     /// [`capacity_worth_reading`]).
     worth_asking: bool,
@@ -271,6 +277,8 @@ struct Placement {
     /// How many hosts answered its capacity read, or `None` when it
     /// contacted nobody.
     contacts: Option<usize>,
+    /// A reachable candidate satisfies queued job policy but lacks slots.
+    occupied: bool,
 }
 
 /// What one round did and heard, as the drain's give-up bounds read it.
@@ -287,6 +295,8 @@ struct RoundEvidence {
     answered: usize,
     /// Whether a watched job went without an attributable answer.
     observation_unavailable: bool,
+    /// Number of otherwise-eligible hosts that had too few free slots.
+    occupied_hosts: usize,
 }
 
 impl DrainLoop<'_, '_> {
@@ -333,6 +343,9 @@ impl DrainLoop<'_, '_> {
             attempted: placement.contacts.is_some() || poll_contacts.is_some(),
             answered: placement.contacts.unwrap_or(0) + poll_contacts.unwrap_or(0),
             observation_unavailable,
+            occupied_hosts: usize::from(
+                placement.occupied && self.launch.options.occupied_wait.is_some(),
+            ),
         };
         if let Some(reason) = self.give_up_reason(state, &evidence) {
             unplace_queue(state, reason);
@@ -397,9 +410,10 @@ impl DrainLoop<'_, '_> {
             return Ok(Placement {
                 placed: 0,
                 contacts: None,
+                occupied: false,
             });
         }
-        let (placed, contacts, capacity_read, admission_error) = place_round(
+        let (placed, contacts, capacity_read, occupied, admission_error) = place_round(
             &self.launch,
             state,
             self.worth_asking || refresh_due,
@@ -414,7 +428,11 @@ impl DrainLoop<'_, '_> {
                 .checked_add(self.launch.options.capacity_refresh_interval)
                 .unwrap_or_else(self.clock);
         }
-        Ok(Placement { placed, contacts })
+        Ok(Placement {
+            placed,
+            contacts,
+            occupied,
+        })
     }
 
     /// Why the drain stops waiting for its queue, when this round crossed one
@@ -430,7 +448,39 @@ impl DrainLoop<'_, '_> {
                 blocked_by_static_hold(state, evidence.placed, self.launch.options.max_parallel)
             })
             .or_else(|| self.fleet_went_silent(evidence))
+            .or_else(|| self.fleet_is_occupied(state, evidence))
             .or_else(|| self.fleet_is_barren(state, evidence))
+    }
+
+    /// Waits for an external release only when a successful placement read
+    /// found a host the queued job could use if it had enough free slots.
+    fn fleet_is_occupied(
+        &mut self,
+        state: &DrainState<'_>,
+        evidence: &RoundEvidence,
+    ) -> Option<&'static str> {
+        if evidence.closed {
+            return self
+                .occupied_since
+                .take()
+                .map(|_| "otherwise eligible hosts stayed occupied until the window closed");
+        }
+        if waiting_on_occupied_hosts(
+            evidence.finished,
+            !nothing_to_watch(state),
+            evidence.occupied_hosts,
+        ) {
+            self.occupied_since.get_or_insert_with(self.clock);
+        } else {
+            self.occupied_since = None;
+        }
+        if self.launch.manifest.manifest.window.is_some() {
+            return None;
+        }
+        let bound = self.launch.options.occupied_wait?;
+        self.occupied_since
+            .filter(|since| occupied_wait_expired(*since, (self.clock)(), bound))
+            .map(|_| "otherwise eligible hosts remained occupied for two hours")
     }
 
     /// Whether no host answered anything for the bound of consecutive rounds
@@ -450,19 +500,21 @@ impl DrainLoop<'_, '_> {
             .then_some("the fleet stopped answering before this could be placed")
     }
 
-    /// Whether a reachable fleet placed and finished nothing, with nothing to
-    /// watch, for the bound of consecutive open rounds.
+    /// Whether a reachable, unsuitable fleet placed and finished nothing,
+    /// with nothing to watch, for the bound of consecutive open rounds.
     fn fleet_is_barren(
         &mut self,
         state: &DrainState<'_>,
         evidence: &RoundEvidence,
     ) -> Option<&'static str> {
-        // A reachable fleet with nothing running and nothing placeable will
-        // not improve on its own: no job is going to finish and free a slot.
+        // A reachable fleet with nothing running and no otherwise-eligible
+        // occupied host will not improve on its own: no job will finish and
+        // free a slot.
         if !evidence.closed
             && evidence.placed == 0
             && evidence.finished == 0
             && evidence.answered > 0
+            && evidence.occupied_hosts == 0
             && nothing_to_watch(state)
         {
             self.barren_rounds += 1;
@@ -472,6 +524,23 @@ impl DrainLoop<'_, '_> {
         (self.barren_rounds >= BARREN_ROUNDS_BEFORE_GIVING_UP)
             .then_some("no host ever had room for it")
     }
+}
+
+/// Whether this round leaves the drain waiting on other people's jobs alone.
+///
+/// A job placed and finished within one round leaves nothing to watch, so its
+/// finish is the only sign of that progress. With nothing to watch every round
+/// reads capacity, so no occupied host is a reading, not a skipped round.
+const fn waiting_on_occupied_hosts(finished: usize, watching: bool, occupied_hosts: usize) -> bool {
+    finished == 0 && !watching && occupied_hosts > 0
+}
+
+fn occupied_wait_expired(
+    since: std::time::Instant,
+    now: std::time::Instant,
+    bound: std::time::Duration,
+) -> bool {
+    now.saturating_duration_since(since) >= bound
 }
 
 /// Whether the drain has anything left to place or to watch.
@@ -578,11 +647,11 @@ async fn place_round(
     state: &mut DrainState<'_>,
     worth_asking: bool,
     admission: &mut Option<&mut dyn MatrixAdmission>,
-) -> (usize, Option<usize>, bool, Option<JobClientError>) {
+) -> (usize, Option<usize>, bool, bool, Option<JobClientError>) {
     if state.queue.is_empty() || state.capacity_used() >= context.options.max_parallel {
         // No attempt was made, so this round has nothing to say about whether
         // the fleet is there. `None` is that answer; a number would be a claim.
-        return (0, None, false, None);
+        return (0, None, false, false, None);
     }
     if !worth_asking {
         // The previous round placed nothing and nothing finished, so no slot
@@ -597,7 +666,7 @@ async fn place_round(
         // does. Another operator freeing a slot is picked up on the next round
         // that has something to say, and `observe_round` still runs, so a drain
         // never stops watching what it launched.
-        return (0, None, false, None);
+        return (0, None, false, false, None);
     }
     let mut round = RoundState::read(
         context.client,
@@ -606,11 +675,12 @@ async fn place_round(
         context.options,
     )
     .await;
+    let occupied = round.has_occupied_for_queue(&state.queue, context.options);
     let error = context
         .place_queued(&mut round, state, admission)
         .await
         .err();
-    (round.placed, Some(round.answered), true, error)
+    (round.placed, Some(round.answered), true, occupied, error)
 }
 
 /// What every launch in one placement round reads and none of them changes.
@@ -699,6 +769,30 @@ impl<'a> RoundState<'a> {
             round.apply_policy(hosts, &policy, options);
         }
         round
+    }
+
+    /// Whether any queued job has an admitted, unreserved host that would fit
+    /// by tags, host set and total slots but is short of free slots.
+    fn has_occupied_for_queue(
+        &self,
+        queue: &std::collections::VecDeque<&PlannedJob>,
+        options: &DrainOptions,
+    ) -> bool {
+        queue.iter().any(|job| {
+            self.room.iter().any(|candidate| {
+                options
+                    .host_sets
+                    .get(&job.on)
+                    .is_none_or(|names| names.contains(&candidate.host.name))
+                    && placement::reservation_reason(candidate.host, &job.on, self.now).is_none()
+                    && job
+                        .require
+                        .iter()
+                        .all(|tag| candidate.host.tags.iter().any(|actual| actual == tag))
+                    && candidate.free < job.slots
+                    && candidate.host.slots >= job.slots
+            })
+        })
     }
 
     /// Narrows the round by an active placement policy: without a sampler
@@ -1553,5 +1647,31 @@ fn keep_hold(
             state.terminal_holds.insert(key.1.clone(), done.clone());
         }
         Release::Done => {}
+    }
+}
+
+#[cfg(test)]
+mod occupied_wait_tests {
+    #[test]
+    fn only_a_round_of_occupied_hosts_without_progress_or_own_work_waits() {
+        assert!(super::waiting_on_occupied_hosts(0, false, 1));
+        assert!(!super::waiting_on_occupied_hosts(1, false, 1));
+        assert!(!super::waiting_on_occupied_hosts(0, true, 1));
+        assert!(!super::waiting_on_occupied_hosts(0, false, 0));
+    }
+
+    #[test]
+    fn occupied_wait_expires_at_two_hours_on_the_injected_monotonic_clock() {
+        let since = std::time::Instant::now();
+        assert!(!super::occupied_wait_expired(
+            since,
+            since + std::time::Duration::from_secs(2 * 60 * 60 - 1),
+            crate::schedule::OCCUPIED_FLEET_WAIT,
+        ));
+        assert!(super::occupied_wait_expired(
+            since,
+            since + std::time::Duration::from_secs(2 * 60 * 60),
+            crate::schedule::OCCUPIED_FLEET_WAIT,
+        ));
     }
 }

@@ -40,6 +40,21 @@ command = "run --algo {algo} --id {job_id} --host {host}"
 }
 
 #[test]
+fn require_candidates_are_identical_for_json_and_text() {
+    let manifest = Manifest::from_toml(
+        "[manifest]\nname = \"required\"\non = \"edge\"\nrequire = [\"gpu\"]\n[job]\ncommand = [\"true\"]\n",
+    )
+    .expect("manifest");
+    let mut gpu = test_host("gpu-host");
+    gpu.tags = vec!["gpu".to_owned()];
+    let no_gpu = test_host("cpu-host");
+    assert_eq!(
+        super::eligible_candidates(&manifest, &[gpu, no_gpu]),
+        ["gpu-host"]
+    );
+}
+
+#[test]
 fn gang_command_preview_keeps_rank_and_rendezvous_symbolic() {
     let manifest = Manifest::from_toml(
         r#"

@@ -34,6 +34,9 @@ pub const WATCH_EVENT_CAP: usize = 64;
 /// cancellation identity strings as well as the human text. A structured
 /// identity is never shortened to fit this budget.
 pub const WATCH_EVENT_BYTES_CAP: usize = 64 * 1024;
+/// Maximum time one read phase of a gang watch may delay worker policy.
+#[cfg(feature = "system")]
+const GANG_WATCH_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// An opaque caller-owned identity for one interactive operation.
 ///
@@ -878,6 +881,7 @@ impl From<crate::session::SessionError> for FleetError {
 
         match error {
             E::MalformedTarget { .. }
+            | E::EmptyName
             | E::MalformedName { .. }
             | E::ZellijOptionLikeName { .. } => Self::refused(error.to_string()),
             #[cfg(feature = "system")]
@@ -1896,6 +1900,10 @@ enum GangPoll {
         /// What could not be read — hosts that did not answer and records
         /// that did not parse — in words, empty when the read was complete.
         unread: Vec<String>,
+        /// At least one host membership poll did not answer within its bound.
+        membership_poll_incomplete: bool,
+        /// Evidence that cannot authorize partial policy action.
+        blocking_evidence: bool,
     },
     /// The controller was detached while polling.
     Detached,
@@ -1904,8 +1912,19 @@ enum GangPoll {
 }
 
 #[cfg(feature = "system")]
-fn gang_policy_deferred(missing: usize, unread: &[String]) -> bool {
-    missing > 0 || !unread.is_empty()
+fn gang_policy_deferred(
+    missing: usize,
+    unread: &[String],
+    membership_poll_incomplete: bool,
+    blocking_evidence: bool,
+    worker_exit_observed: bool,
+) -> bool {
+    // A bounded host poll may be unread while other approved members are
+    // observed. Blocking evidence still refuses policy; the design allows partial
+    // action after an exit is independently observed.
+    blocking_evidence
+        || (!unread.is_empty() && !membership_poll_incomplete)
+        || (missing > 0 && !worker_exit_observed)
 }
 
 #[cfg(feature = "system")]
@@ -2015,24 +2034,33 @@ async fn poll_gang_members(
     snapshot: &GangWatchSnapshot,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<GangPoll, GangWatchError> {
-    // Counted, not lenient. The lenient read skipped a host that did
-    // not answer, so a fleet that stopped answering looked like a gang with no
-    // members, and the watch ended with `not_found` while every rank kept
-    // running. The bound is the default probe fan-out because the watch's
-    // signature carries no configuration, and each host is read once a tick.
-    let poll = client.jobs_of_manifest_counted(
-        hosts,
-        &snapshot.manifest_id,
-        crate::fanout::DEFAULT_PROBE_CONCURRENCY,
-    );
-    tokio::select! {
-        read = poll => {
+    // Counted, not lenient. A timed-out name sweep is retained as
+    // unread, then approved IDs are polled independently so a responsive host
+    // can still provide the exit evidence needed for partial policy action.
+    let poll = async {
+        if let Ok(read) = tokio::time::timeout(
+            GANG_WATCH_READ_DEADLINE,
+            client.jobs_of_manifest_counted(
+                hosts,
+                &snapshot.manifest_id,
+                crate::fanout::DEFAULT_PROBE_CONCURRENCY,
+            ),
+        )
+        .await
+        {
+            let membership_poll_incomplete = !read.unreachable.is_empty();
+            let blocking_evidence = !read.unreadable.is_empty() || !read.liveness_errors.is_empty();
             let unread: Vec<String> = read
                 .unreachable
                 .iter()
-                .map(|(host, error)| format!("host {host} did not answer ({error})"))
+                .map(|(host, error)| {
+                    format!("membership poll host {host} did not answer ({error})")
+                })
                 .chain(read.unreadable.iter().map(|record| {
-                    format!("job {} on {} is unreadable ({})", record.job_id, record.host, record.error)
+                    format!(
+                        "job {} on {} is unreadable ({})",
+                        record.job_id, record.host, record.error
+                    )
                 }))
                 .collect();
             let expected: std::collections::BTreeSet<_> = snapshot
@@ -2055,14 +2083,145 @@ async fn poll_gang_members(
                 .filter(|(_, meta, _)| is_legacy_gang_member(meta))
                 .map(|(host, meta, status)| (host, meta.job_id, status))
                 .collect();
-            Ok(GangPoll::Members { jobs, unread })
+            GangPoll::Members {
+                jobs,
+                unread,
+                membership_poll_incomplete,
+                blocking_evidence,
+            }
+        } else {
+            let mut result = poll_approved_gang_members(client, hosts, snapshot).await;
+            if let GangPoll::Members {
+                unread,
+                membership_poll_incomplete,
+                blocking_evidence,
+                ..
+            } = &mut result
+            {
+                *membership_poll_incomplete = true;
+                *blocking_evidence = !unread.is_empty();
+                unread.extend(hosts.iter().map(|host| {
+                    format!(
+                        "host {} membership poll exceeded {} ms",
+                        host.name,
+                        GANG_WATCH_READ_DEADLINE.as_millis()
+                    )
+                }));
+            }
+            result
         }
+    };
+    tokio::select! {
+        result = poll => Ok(result),
         changed = cancel.changed() => {
             if changed.is_err() || *cancel.borrow() {
                 Ok(GangPoll::Detached)
             } else {
                 Ok(GangPoll::Retry)
             }
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+async fn poll_approved_gang_members(
+    client: &crate::jobs::JobClient<'_>,
+    hosts: &[crate::Host],
+    snapshot: &GangWatchSnapshot,
+) -> GangPoll {
+    let by_host: std::collections::BTreeMap<_, Vec<_>> = {
+        let mut grouped = std::collections::BTreeMap::new();
+        for member in &snapshot.members {
+            match crate::job::JobId::parse(&member.job_id) {
+                Ok(id) => grouped
+                    .entry(member.host.clone())
+                    .or_insert_with(Vec::new)
+                    .push((member.clone(), id)),
+                Err(error) => {
+                    return GangPoll::Members {
+                        jobs: Vec::new(),
+                        unread: vec![format!("approved member has an invalid job ID: {error}")],
+                        membership_poll_incomplete: false,
+                        blocking_evidence: true,
+                    };
+                }
+            }
+        }
+        grouped
+    };
+    let polls: Vec<_> = hosts
+        .iter()
+        .filter_map(|host| {
+            let members = by_host.get(&host.name)?;
+            let ids: Vec<_> = members.iter().map(|(_, id)| id.clone()).collect();
+            Some((host, members, ids))
+        })
+        .collect();
+    let reads: Vec<_> = polls
+        .iter()
+        .map(|(host, _, ids)| {
+            crate::transport::within(
+                &host.name,
+                GANG_WATCH_READ_DEADLINE,
+                client.poll_scoped(host, ids, crate::launch::PollScope::Active),
+            )
+        })
+        .collect();
+    let reports = crate::fanout::buffered(reads, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+    let mut jobs = Vec::new();
+    let mut unread = Vec::new();
+    for ((host, members, _), report) in polls.into_iter().zip(reports) {
+        match report {
+            Ok(report) => read_approved_host_report(host, members, &report, &mut jobs, &mut unread),
+            Err(error) => unread.push(format!(
+                "membership poll for approved members on {} did not answer ({error})",
+                host.name
+            )),
+        }
+    }
+    let blocking_evidence = !unread.is_empty();
+    GangPoll::Members {
+        jobs,
+        unread,
+        membership_poll_incomplete: false,
+        blocking_evidence,
+    }
+}
+
+/// Takes each approved member's row from its host's report, naming a member
+/// whose row is absent or whose identity is not what approval recorded.
+#[cfg(feature = "system")]
+fn read_approved_host_report(
+    host: &crate::Host,
+    members: &[(GangWatchMember, crate::job::JobId)],
+    report: &crate::job::PollReport,
+    jobs: &mut Vec<(String, crate::job::JobId, crate::job::JobStatus)>,
+    unread: &mut Vec<String>,
+) {
+    for (member, id) in members {
+        if let Some(observation) = report.jobs.iter().find(|row| row.id == *id) {
+            if let Some(error) = &observation.liveness_error {
+                unread.push(format!(
+                    "approved job {} on {} has uncertain liveness ({error})",
+                    member.job_id, host.name
+                ));
+            }
+            if observation.run_id.is_some() || observation.run_id_error.is_some() {
+                unread.push(format!(
+                    "approved legacy job {} on {} has unexpected run identity",
+                    member.job_id, host.name
+                ));
+            }
+            jobs.push((
+                host.name.clone(),
+                id.clone(),
+                observation.reconcile(&report.boot_id),
+            ));
+        } else {
+            unread.push(format!(
+                "approved job {} on {} was not observed",
+                member.job_id, host.name
+            ));
         }
     }
 }
@@ -2189,29 +2348,49 @@ async fn read_coordinated_gang_members(
     run_id: &crate::run::RunId,
 ) -> Result<GangPoll, GangWatchError> {
     let (host_targets, mut unread) = group_coordinated_watch_targets(hosts, snapshot)?;
+    let mut membership_poll_incomplete = !unread.is_empty();
+    let mut blocking_evidence = false;
     let polls: Vec<_> = host_targets
         .iter()
-        .map(|(host, _, ids)| client.poll_scoped(host, ids, crate::launch::PollScope::Active))
+        .map(|(host, _, ids)| {
+            crate::transport::within(
+                &host.name,
+                GANG_WATCH_READ_DEADLINE,
+                client.poll_scoped(host, ids, crate::launch::PollScope::Active),
+            )
+        })
         .collect();
     let reports = crate::fanout::buffered(polls, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
     let mut jobs = Vec::with_capacity(snapshot.members.len());
     for ((host, members, _ids), report) in host_targets.iter().zip(reports) {
         match report {
-            Ok(report) => jobs.extend(reconcile_coordinated_host_poll(
-                snapshot,
-                run_id,
-                host,
-                members,
-                report,
-                &mut unread,
-            )?),
-            Err(error) => unread.push(format!(
-                "pinned host {} did not answer ({error})",
-                host.name
-            )),
+            Ok(report) => {
+                let before = unread.len();
+                jobs.extend(reconcile_coordinated_host_poll(
+                    snapshot,
+                    run_id,
+                    host,
+                    members,
+                    report,
+                    &mut unread,
+                )?);
+                blocking_evidence |= unread.len() > before;
+            }
+            Err(error) => {
+                membership_poll_incomplete = true;
+                unread.push(format!(
+                    "membership poll on pinned host {} did not answer ({error})",
+                    host.name
+                ));
+            }
         }
     }
-    Ok(GangPoll::Members { jobs, unread })
+    Ok(GangPoll::Members {
+        jobs,
+        unread,
+        membership_poll_incomplete,
+        blocking_evidence,
+    })
 }
 
 #[cfg(feature = "system")]
@@ -3194,16 +3373,21 @@ where
             poll_gang_members(client, &hosts, &snapshot, cancel).await?
         };
         let members = match polled {
-            GangPoll::Members { jobs, unread } => (jobs, unread),
+            GangPoll::Members {
+                jobs,
+                unread,
+                membership_poll_incomplete,
+                blocking_evidence,
+            } => (jobs, unread, membership_poll_incomplete, blocking_evidence),
             GangPoll::Detached => {
                 return detached_gang_result(&snapshot, &mut history, &mut emit);
             }
             GangPoll::Retry => continue,
         };
-        let (members, unread) = members;
-        // Empty only means the gang is gone when everything was read. With a
-        // host or record unread the approved members on it are simply not
-        // visible, which the deferral below already handles by retrying.
+        let (members, unread, membership_poll_incomplete, blocking_evidence) = members;
+        // Empty only means the gang is gone when everything was read. An
+        // unread member remains missing and defers policy until an exit is
+        // observed; after an exit the design permits partial action on known ranks.
         if members.is_empty() && unread.is_empty() {
             return Err(GangWatchError::EmptyMembership {
                 gang_id: snapshot.manifest_id.clone(),
@@ -3219,18 +3403,30 @@ where
             .iter()
             .filter(|member| !by_id.contains_key(&member.job_id))
             .count();
-        if gang_policy_deferred(missing, &unread) {
+        let observed = observed_snapshot_members(&snapshot, &by_id);
+        let dead: Vec<_> = observed
+            .iter()
+            .filter(|&(_, _, _, status)| status.is_terminal())
+            .cloned()
+            .collect();
+        let alive: Vec<_> = observed
+            .into_iter()
+            .filter(|(_, _, _, status)| !status.is_terminal())
+            .collect();
+
+        if gang_policy_deferred(
+            missing,
+            &unread,
+            membership_poll_incomplete,
+            blocking_evidence,
+            !dead.is_empty(),
+        ) {
             publish_gang_event(
                 &mut history,
                 &mut emit,
                 "polling_error",
                 if unread.is_empty() {
                     format!("{missing} approved gang member(s) were not visible; policy deferred")
-                } else if missing == 0 {
-                    format!(
-                        "gang member evidence is uncertain ({}); policy deferred",
-                        unread.join("; ")
-                    )
                 } else {
                     format!(
                         "{missing} approved gang member(s) were not visible ({}); policy deferred",
@@ -3243,17 +3439,6 @@ where
             }
             continue;
         }
-
-        let observed = observed_snapshot_members(&snapshot, &by_id);
-        let dead: Vec<_> = observed
-            .iter()
-            .filter(|&(_, _, _, status)| status.is_terminal())
-            .cloned()
-            .collect();
-        let alive: Vec<_> = observed
-            .into_iter()
-            .filter(|(_, _, _, status)| !status.is_terminal())
-            .collect();
 
         for (member, host, _job_id, status) in &dead {
             if reported.insert(member.job_id.clone()) {
@@ -3283,10 +3468,19 @@ where
                 &mut emit,
             )
             .await?;
-            let summary = format!(
-                "gang {} failed; {} survivor(s) cancellation requested",
-                snapshot.manifest_id, alive_count
-            );
+            let summary = if unread.is_empty() {
+                format!(
+                    "gang {} failed; {} survivor(s) cancellation requested",
+                    snapshot.manifest_id, alive_count
+                )
+            } else {
+                format!(
+                    "gang {} failed; {} observed survivor(s) cancellation requested; membership poll incomplete: {}",
+                    snapshot.manifest_id,
+                    alive_count,
+                    unread.join("; ")
+                )
+            };
             publish_gang_event(&mut history, &mut emit, "summary", summary.clone())?;
             let (events, dropped_events) = history.snapshot();
             return Ok(GangWatchResult {

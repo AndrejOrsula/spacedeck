@@ -1776,7 +1776,7 @@ mod sweep_tests {
 /// cursor; the parent reads everything written to the PTY and its line
 /// discipline afterwards.
 #[cfg(all(test, feature = "native", target_os = "linux"))]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::exit)]
 mod terminal_lifecycle_tests {
     use super::{TerminalGuard, restore_terminal_on_panic};
     use crate::ops::{
@@ -1854,6 +1854,7 @@ mod terminal_lifecycle_tests {
     /// The child's side. In the ordinary suite the switch is unset and this
     /// returns at once.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn pty_child() {
         let Ok(mode) = std::env::var("SPACEDECK_TUI_PTY_CHILD") else {
             return;
@@ -1872,6 +1873,15 @@ mod terminal_lifecycle_tests {
             }
         };
         restore_terminal_on_panic();
+        if let Ok(marker) = std::env::var("SPACEDECK_TUI_RESTORE_MARKER")
+            && !marker.is_empty()
+        {
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = super::restore_terminal();
+                let _ = std::fs::write(&marker, format!("restore attempted after panic: {info}"));
+                std::process::exit(0);
+            }));
+        }
         match mode.as_str() {
             "setup-error" => {
                 let entered = TerminalGuard::enter_with(|| {
@@ -1896,19 +1906,98 @@ mod terminal_lifecycle_tests {
                 }
                 panic!("{PANIC}");
             }
-            "signal" => {
+            "burst" => {
+                crossterm::terminal::enable_raw_mode().unwrap();
+                println!("{EVENT_LOOP_READY}");
+                let (_input, mut events) = super::TerminalInput::start().unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let mut keys = Vec::new();
+                while keys.len() < 2 {
+                    if let Some(super::InputEvent::Event(crossterm::event::Event::Key(key))) =
+                        runtime.block_on(events.recv())
+                    {
+                        keys.push(key.code);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                assert!(
+                    events.try_recv().is_err(),
+                    "an extra terminal event was queued"
+                );
+                assert_eq!(
+                    keys,
+                    [
+                        crossterm::event::KeyCode::Char('a'),
+                        crossterm::event::KeyCode::Char('b')
+                    ]
+                );
+                crossterm::terminal::disable_raw_mode().unwrap();
+                println!("BURST_OK");
+            }
+            "pause" => {
+                crossterm::terminal::enable_raw_mode().unwrap();
+                let (input, mut events) = super::TerminalInput::start().unwrap();
+                input.pause();
+                println!("{EVENT_LOOP_READY}");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(events.try_recv().is_err(), "a paused reader took a key");
+                input.resume();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bound = std::time::Duration::from_secs(5);
+                let resumed = runtime
+                    .block_on(async { tokio::time::timeout(bound, events.recv()).await })
+                    .expect("the resumed reader delivers the waiting key");
+                assert!(matches!(
+                    resumed,
+                    Some(super::InputEvent::Event(crossterm::event::Event::Key(key)))
+                        if key.code == crossterm::event::KeyCode::Char('a')
+                ));
+                drop(input);
+                let closed = runtime
+                    .block_on(async { tokio::time::timeout(bound, events.recv()).await })
+                    .expect("dropping the input ends its reader");
+                assert!(closed.is_none());
+                crossterm::terminal::disable_raw_mode().unwrap();
+                println!("PAUSE_OK");
+            }
+            "signal" | "hangup" => {
+                if let Ok(marker) = std::env::var("SPACEDECK_TUI_RESTORE_MARKER")
+                    && !marker.is_empty()
+                {
+                    std::fs::write(&marker, "started").unwrap();
+                }
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
                     .build()
                     .unwrap();
-                runtime
-                    .block_on(crate::runtime::run(
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.block_on(crate::runtime::run(
                         Box::new(ReadyOps),
                         crate::Placement::Suspend,
                         spacedeck::inventory::Theme::default(),
                     ))
-                    .unwrap();
+                }));
+                if let Ok(marker) = std::env::var("SPACEDECK_TUI_RESTORE_MARKER")
+                    && !marker.is_empty()
+                {
+                    let result = match &result {
+                        Ok(Ok(())) => "restore attempted and completed".to_owned(),
+                        Ok(Err(error)) => format!("restore attempted; run returned: {error}"),
+                        Err(payload) => format!("panic: {}", panic_text(payload.as_ref())),
+                    };
+                    std::fs::write(marker, result).unwrap();
+                }
+                if mode == "hangup" {
+                    std::process::exit(0);
+                }
+                result.unwrap().unwrap();
             }
             other => panic!("unknown child mode {other:?}"),
         }
@@ -1919,6 +2008,7 @@ mod terminal_lifecycle_tests {
         signal: Option<i32>,
         output: Vec<u8>,
         modes: LocalModes,
+        restore_result: Option<String>,
     }
 
     fn open_pty() -> (OwnedFd, OwnedFd) {
@@ -1938,21 +2028,27 @@ mod terminal_lifecycle_tests {
         (master, slave)
     }
 
-    fn spawn_pty_reader(
-        master: OwnedFd,
-        stream: bool,
-    ) -> (
+    type PtyReader = (
         std::thread::JoinHandle<Vec<u8>>,
         Option<std::sync::mpsc::Receiver<Vec<u8>>>,
-    ) {
+        std::sync::mpsc::Sender<()>,
+    );
+
+    fn spawn_pty_reader(master: OwnedFd, stream: bool) -> PtyReader {
+        use rustix::fs::{OFlags, fcntl_setfl};
+        fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
         let mut master = std::fs::File::from(master);
         let (output_tx, output_rx) = std::sync::mpsc::channel();
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
         let output_tx = stream.then_some(output_tx);
         let reader = std::thread::spawn(move || {
             let mut output = Vec::new();
             let mut chunk = [0; 4096];
             // Ends in EIO once every slave descriptor is closed.
             loop {
+                if close_rx.try_recv().is_ok() {
+                    break;
+                }
                 match master.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(count) => {
@@ -1964,16 +2060,23 @@ mod terminal_lifecycle_tests {
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
                     Err(_) => break,
                 }
             }
             output
         });
-        (reader, stream.then_some(output_rx))
+        (reader, stream.then_some(output_rx), close_tx)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_child(mode: &str, signal: Option<&str>) -> Outcome {
         let (master, slave) = open_pty();
+        // `try_clone` keeps close-on-exec: a copy inherited by the child would
+        // hold the master open and the PTY could never hang up.
+        let mut master_writer = std::fs::File::from(master.try_clone().unwrap());
         let cooked = tcgetattr(&slave).unwrap().local_modes;
         assert!(
             cooked.contains(LocalModes::ICANON | LocalModes::ECHO),
@@ -1981,11 +2084,24 @@ mod terminal_lifecycle_tests {
         );
         // Drain while the child runs: a PTY buffers only a few KiB, and a
         // child blocked on a full one would never exit.
-        let (reader, output_rx) = spawn_pty_reader(master, signal.is_some());
+        let (reader, output_rx, close_master) = spawn_pty_reader(
+            master,
+            signal.is_some() || matches!(mode, "hangup" | "burst" | "pause"),
+        );
         let test_module = module_path!()
             .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
             .expect("module path starts with the crate name");
         let child_test = format!("{test_module}::pty_child");
+        let restore_marker = (mode == "hangup").then(|| {
+            std::env::temp_dir().join(format!(
+                "spacedeck-tui-restore-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ))
+        });
         let mut child = Command::new("setsid")
             .arg("--wait")
             .arg(std::env::current_exe().unwrap())
@@ -1993,6 +2109,12 @@ mod terminal_lifecycle_tests {
             .arg(child_test)
             .args(["--nocapture", "--test-threads=1"])
             .env("SPACEDECK_TUI_PTY_CHILD", mode)
+            .env(
+                "SPACEDECK_TUI_RESTORE_MARKER",
+                restore_marker
+                    .as_ref()
+                    .map_or_else(String::new, |path| path.display().to_string()),
+            )
             .env("RUST_BACKTRACE", "0")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -2001,7 +2123,7 @@ mod terminal_lifecycle_tests {
             .expect("setsid starts the child");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut observed = Vec::new();
-        if let Some(signal) = signal {
+        if signal.is_some() || matches!(mode, "hangup" | "burst" | "pause") {
             let output_rx = output_rx.as_ref().expect("signal runs stream PTY output");
             let ready = loop {
                 if std::time::Instant::now() > deadline {
@@ -2027,29 +2149,61 @@ mod terminal_lifecycle_tests {
                 ready,
                 "{mode}: no event-loop readiness marker: {observed:?}"
             );
-            let status = Command::new("kill")
-                .arg(format!("-{signal}"))
-                .arg(child.id().to_string())
-                .status()
-                .expect("kill utility is available");
-            if !status.success() {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("could not send SIG{signal} to child PID");
+            if let Some(signal) = signal {
+                let status = Command::new("kill")
+                    .arg(format!("-{signal}"))
+                    .arg(child.id().to_string())
+                    .status()
+                    .expect("kill utility is available");
+                if !status.success() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("could not send SIG{signal} to child PID");
+                }
+            }
+            if mode == "burst" {
+                use std::io::Write as _;
+                master_writer.write_all(b"ab").unwrap();
+                master_writer.flush().unwrap();
+            }
+            if mode == "pause" {
+                use std::io::Write as _;
+                master_writer.write_all(b"a").unwrap();
+                master_writer.flush().unwrap();
             }
         }
+        if mode == "hangup" {
+            // Past the first frames: the idle cockpit is what must notice.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            // The duplicate must go too: a PTY hangs up only when its last
+            // master descriptor closes.
+            drop(master_writer);
+            close_master.send(()).unwrap();
+        }
+        let exit_deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if mode == "hangup" { 2 } else { 60 });
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            if std::time::Instant::now() > deadline {
+            let bound = if mode == "hangup" { 2 } else { 60 };
+            if std::time::Instant::now() > exit_deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("the {mode} child did not exit within 60 s");
+                panic!("the {mode} child did not exit within {bound} s");
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        let modes = tcgetattr(&slave).unwrap().local_modes;
+        let restore_result = restore_marker.as_ref().map(|path| {
+            let result = std::fs::read_to_string(path).unwrap_or_else(|error| error.to_string());
+            let _ = std::fs::remove_file(path);
+            result
+        });
+        let modes = if mode == "hangup" {
+            LocalModes::empty()
+        } else {
+            tcgetattr(&slave).unwrap().local_modes
+        };
         drop(slave);
         Outcome {
             code: status.code(),
@@ -2059,6 +2213,7 @@ mod terminal_lifecycle_tests {
             },
             output: reader.join().unwrap(),
             modes,
+            restore_result,
         }
     }
 
@@ -2068,6 +2223,14 @@ mod terminal_lifecycle_tests {
             .windows(needle.len())
             .position(|window| window == needle)
             .map(|at| at + from)
+    }
+
+    fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+        payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic")
     }
 
     /// Raw mode was on in the child and is off again, and the screen and
@@ -2146,6 +2309,43 @@ mod terminal_lifecycle_tests {
         assert_eq!(outcome.code, Some(0), "SIG{signal}: {text:?}");
         assert_eq!(outcome.signal, None, "SIG{signal}: {text:?}");
         assert!(restored > 0, "SIG{signal}: restoration output missing");
+    }
+
+    #[test]
+    fn pty_master_close_exits_without_a_signal_and_restores_raw_mode() {
+        let outcome = run_child("hangup", None);
+        assert_eq!(
+            outcome.code,
+            Some(0),
+            "child result, restore marker {}: {}",
+            outcome.restore_result.as_deref().unwrap_or("missing"),
+            String::from_utf8_lossy(&outcome.output)
+        );
+        assert!(
+            outcome
+                .restore_result
+                .as_deref()
+                .is_some_and(|result| result.starts_with("restore attempted")
+                    && !result.contains("after panic")),
+            "terminal restore did not complete after master close: {:?}",
+            outcome.restore_result
+        );
+    }
+
+    #[test]
+    fn pty_burst_reads_two_keys_from_one_write_without_a_third() {
+        let outcome = run_child("burst", None);
+        let output = String::from_utf8_lossy(&outcome.output);
+        assert_eq!(outcome.code, Some(0), "{output}");
+        assert!(output.contains("BURST_OK"), "{output}");
+    }
+
+    #[test]
+    fn pty_pause_holds_a_key_until_resume_and_drop_ends_the_reader() {
+        let outcome = run_child("pause", None);
+        let output = String::from_utf8_lossy(&outcome.output);
+        assert_eq!(outcome.code, Some(0), "{output}");
+        assert!(output.contains("PAUSE_OK"), "{output}");
     }
 
     #[test]

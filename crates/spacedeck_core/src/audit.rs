@@ -763,7 +763,7 @@ pub enum Replay {
         argv: Vec<String>,
         /// The working directory it ran in, when it named one.
         cwd: Option<String>,
-        /// The environment it was given, as `KEY=value`.
+        /// The names of the environment variables it was given, never their values.
         env: Vec<String>,
         /// The script it ran, by path.
         script: Option<std::path::PathBuf>,

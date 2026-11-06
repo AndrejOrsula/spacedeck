@@ -125,6 +125,7 @@ Parsed by `HostSpec` (`crates/spacedeck_core/src/inventory.rs`).
 | `gpus` | `u32` | no | Number of GPUs, used to derive the default slot count. |
 | `slots` | `u32` | no | Schedulable capacity. Defaults to the GPU count where GPUs exist, else 1. |
 | `strict_gpu` | `bool` | no | Refuse a slot when a foreign GPU process is present, rather than warning, and while the GPU probe cannot tell. |
+| `strict_runner` | `bool` | no | Refuse a slot while a GitHub Actions job runs on the host, and while the runner probe cannot tell. |
 | `path` | `String` | no | PATH for payloads, which run under `sh` and so source no rc file. |
 | `mac` | `String` | no | The MAC address `wake` sends the magic packet to, when the host can be woken over the LAN.<br><br>Six hex pairs, `02:aa:bb:12:34:56`. One NIC per host, so a pattern naming several hosts cannot carry one; give each host its own block. Enabling wake-on-LAN on the NIC (`ethtool -s <if> wol g`) needs `sudo` on the target and is the operator's, not spacedeck's. |
 | `state_root` | `String` | no | Base directory for this host's job state, overriding `~/.local/state`.<br><br>The machine ID keeps each host's state separate, even when home directories are shared. The machine ID is appended to this path. |

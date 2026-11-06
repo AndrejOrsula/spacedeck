@@ -2980,6 +2980,15 @@ pub(crate) fn parse_prune_selected(stdout: &str, expected: usize) -> Result<usiz
     Ok(count)
 }
 
+/// Lists the process of each GitHub Actions job running on the host.
+///
+/// `Runner.Listener` waits for work on an idle runner; `Runner.Worker` exists
+/// only while a job runs, so it needs no GitHub credential and answers at the
+/// moment of placement. Containers' processes are visible from the host. `pgrep`
+/// exits 1 when it matches nothing, which is an answer; anything above that, a
+/// missing `pgrep` included, fails the section.
+pub const BUSY_RUNNER_SCRIPT: &str = "pgrep -x Runner.Worker\ntest \"$?\" -le 1";
+
 /// Lists GPU compute processes and this user's job process groups, together.
 ///
 /// `strict_gpu = true` is Q-CLI reference's settled answer: refuse a slot when a foreign

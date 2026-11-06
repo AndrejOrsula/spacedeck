@@ -92,6 +92,10 @@ const PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP: u32 = 10;
 /// Consecutive rounds on a reachable but immovable fleet before giving up.
 const BARREN_ROUNDS_BEFORE_GIVING_UP: u32 = 60;
 
+/// Time a reachable, otherwise-eligible but occupied fleet may take to free a
+/// slot for a drain before the queued work is reported unplaced.
+const OCCUPIED_FLEET_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+
 /// Polls a finished job may spend in its supervisor's epilogue before what it
 /// holds is treated as a static hold. The epilogue is a few file operations,
 /// so only a lost probe (a recycled supervisor group reads alive) gets here.

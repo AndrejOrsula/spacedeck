@@ -15,6 +15,7 @@ fn host(name: &str, tags: &[&str], peer: Option<&str>) -> Host {
         slots_explicit: false,
         local: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

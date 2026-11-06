@@ -121,6 +121,9 @@ pub struct Session {
 /// Errors from the session layer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {
+    /// A session name was empty.
+    #[error("session name must not be empty")]
+    EmptyName,
     /// A `<host>/<session>` argument had no slash.
     #[error("{text:?} is not <host>/<session>; peek and watch-session need both halves")]
     MalformedTarget {
@@ -208,9 +211,13 @@ pub fn split_target(text: &str) -> Result<(&str, &str), SessionError> {
 ///
 /// # Errors
 ///
+/// [`SessionError::EmptyName`] for an empty name, or
 /// [`SessionError::MalformedName`] for a name containing a control character.
 pub fn check_name(name: &str) -> Result<(), SessionError> {
-    if name.is_empty() || name.chars().any(char::is_control) {
+    if name.is_empty() {
+        return Err(SessionError::EmptyName);
+    }
+    if name.chars().any(char::is_control) {
         return Err(SessionError::MalformedName {
             name: name.to_owned(),
         });
@@ -447,16 +454,17 @@ fn parse_age(text: &str) -> Option<u64> {
     let mut unit = String::new();
     let mut saw_any = false;
 
-    let flush = |digits: &mut String, unit: &mut String, total: &mut u64| -> bool {
+    let flush = |digits: &mut String, unit: &mut String, total: &mut u64| -> Option<bool> {
         if digits.is_empty() {
             unit.clear();
-            return false;
+            return Some(false);
         }
-        let value: u64 = digits.parse().unwrap_or(0);
-        *total = total.saturating_add(value.saturating_mul(unit_seconds(unit)));
+        let value: u64 = digits.parse().ok()?;
+        let seconds = unit_seconds(unit)?;
+        *total = total.saturating_add(value.saturating_mul(seconds));
         digits.clear();
         unit.clear();
-        true
+        Some(true)
     };
 
     for ch in text.chars() {
@@ -464,33 +472,32 @@ fn parse_age(text: &str) -> Option<u64> {
             if !unit.is_empty() {
                 // Not counted toward `saw_any`: the digit just read starts a
                 // term that a later flush reports.
-                flush(&mut digits, &mut unit, &mut total);
+                let _ = flush(&mut digits, &mut unit, &mut total)?;
             }
             digits.push(ch);
         } else if ch.is_ascii_alphabetic() {
             unit.push(ch);
         } else {
-            saw_any |= flush(&mut digits, &mut unit, &mut total);
+            saw_any |= flush(&mut digits, &mut unit, &mut total)?;
         }
     }
-    saw_any |= flush(&mut digits, &mut unit, &mut total);
+    saw_any |= flush(&mut digits, &mut unit, &mut total)?;
     saw_any.then_some(total)
 }
 
-/// Seconds in one age unit, singular or plural, or zero for a unit it does not
-/// know.
+/// Seconds in one supported age unit, singular or plural.
 ///
 /// zellij formats with `humantime::format_duration`, whose year is 365.25 days
 /// and whose month is 30.44.
-fn unit_seconds(unit: &str) -> u64 {
-    match unit.trim_end_matches('s') {
-        "year" => 31_557_600,
-        "month" => 2_630_016,
-        "day" | "d" => 86_400,
-        "h" | "hour" => 3_600,
-        "m" | "min" | "minute" => 60,
-        "" | "sec" | "second" => 1,
-        _ => 0,
+fn unit_seconds(unit: &str) -> Option<u64> {
+    match unit {
+        "year" | "years" => Some(31_557_600),
+        "month" | "months" => Some(2_630_016),
+        "day" | "days" | "d" => Some(86_400),
+        "h" | "hour" | "hours" => Some(3_600),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60),
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => Some(1),
+        _ => None,
     }
 }
 

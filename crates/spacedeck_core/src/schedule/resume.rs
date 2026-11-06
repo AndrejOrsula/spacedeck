@@ -489,6 +489,8 @@ pub async fn resume_coordinated_manifest(
         earlier,
         &resumption.observation_hosts,
         false,
+        // A resume answers now rather than waiting out another client.
+        None,
     )
     .await?;
     report.unplaced.extend(excluded_reserved_pins);

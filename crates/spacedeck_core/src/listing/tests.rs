@@ -45,6 +45,7 @@ fn host(name: &str) -> crate::Host {
         slots: 1,
         slots_explicit: true,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: Some(root.to_string_lossy().into_owned()),
         mac: None,

@@ -289,6 +289,7 @@ impl Ledger {
                 None => read.skipped += 1,
             }
         }
+        read.entries.sort_by_key(|entry| entry.at_unix_ms);
         Ok(read)
     }
 }

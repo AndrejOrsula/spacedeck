@@ -196,6 +196,8 @@ const LOGIN_NODE_HINTS: [&str; 3] = ["access-", "login.", "-cluster"];
 /// to somebody else, which is why this proposes a tag and never a skip.
 fn shared_login_node(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
     let host = entry.hostname.as_deref().unwrap_or(pattern);
+    let host = host.to_ascii_lowercase();
+    let pattern = pattern.to_ascii_lowercase();
     let hint = LOGIN_NODE_HINTS
         .iter()
         .find(|h| host.contains(**h) || pattern.contains(**h))?;
@@ -223,7 +225,7 @@ fn jump_hosts(parsed: &SshConfigFile) -> BTreeSet<String> {
             hop.strip_prefix("ssh://").unwrap_or(hop)
         })
         .filter_map(JumpSpec::parse)
-        .map(|jump| jump.host)
+        .map(|jump| jump.host.to_ascii_lowercase())
         .collect()
 }
 
@@ -236,7 +238,7 @@ fn jump_hosts(parsed: &SshConfigFile) -> BTreeSet<String> {
 /// hosts as that hazard, and until that change only forges and login nodes were
 /// caught.
 fn jump_host(pattern: &str, jumps: &BTreeSet<String>) -> Option<String> {
-    jumps.contains(pattern).then(|| {
+    jumps.contains(&pattern.to_ascii_lowercase()).then(|| {
         format!(
             "{pattern:?} is the ProxyJump of another entry, so it is proposed no-exec: \
              visible to sync, status and ping, refused by run and submit, outside @all. \
@@ -353,6 +355,24 @@ Host queue1
             proposal.rendered
         );
         toml::from_str::<toml::Value>(&proposal.rendered).unwrap();
+    }
+
+    #[test]
+    fn mixed_case_login_hints_and_jump_aliases_are_proposed_no_exec() {
+        let login = propose_inventory("Host ACCESS-node\n    HostName ACCESS-node.example\n");
+        assert!(
+            login.rendered.contains("tags = [\"no-exec\"]"),
+            "{}",
+            login.rendered
+        );
+
+        let jump = propose_inventory("Host gateway\n\nHost worker\n    ProxyJump GATEWAY\n");
+        let gateway = jump
+            .rendered
+            .split("[hosts.\"gateway\"]")
+            .nth(1)
+            .expect("the jump alias is proposed");
+        assert!(gateway.contains("tags = [\"no-exec\"]"), "{}", gateway);
     }
 
     /// A wildcard in an allowlist is not an allowlist: it is proposed commented

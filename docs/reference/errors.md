@@ -644,6 +644,7 @@ Declared in `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
+| `EmptyName` | `session name must not be empty` | A session name was empty. |
 | `MalformedTarget { text }` | `{text:?} is not <host>/<session>; peek and watch-session need both halves` | A `<host>/<session>` argument had no slash. |
 | `MalformedName { name }` | `session name {name:?} contains a control character, which no multiplexer produces` | A session name could not be used.<br><br>Names reach this layer from agents and HTTP requests, and they become arguments to a command on a target. They are quoted rather than interpolated, so this refuses only what a multiplexer could not have produced in the first place. |
 | `ZellijOptionLikeName { name }` | `zellij cannot attach session {name:?} by name: a name that begins with `-` is read as an option; rename the session from inside zellij to attach it` | A zellij session whose name begins with `-` was asked to attach.<br><br>`zellij attach` reads such a name as an option, and its `--` starts an initial command rather than ending options, so no spelling attaches it. Listing and peeking still work: they pass `--session=NAME`. |

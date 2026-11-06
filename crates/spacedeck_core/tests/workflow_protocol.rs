@@ -55,6 +55,7 @@ fn host() -> Host {
         slots: 1,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: Some("/tmp/workflow-protocol-state".into()),
         mac: None,

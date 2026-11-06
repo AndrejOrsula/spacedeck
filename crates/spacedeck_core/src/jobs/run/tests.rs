@@ -1009,6 +1009,7 @@ fn chunk_test_host() -> Host {
         slots: 4,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

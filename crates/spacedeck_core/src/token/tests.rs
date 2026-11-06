@@ -15,6 +15,7 @@ fn host(name: &str) -> Host {
         slots: 1,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

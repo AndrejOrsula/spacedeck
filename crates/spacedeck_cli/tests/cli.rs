@@ -1882,6 +1882,28 @@ fn a_plan_names_a_sync_profile_this_configuration_does_not_define() {
 }
 
 #[test]
+fn submit_json_plan_applies_required_tags_like_text() {
+    let dir = state_dir().join("submit-require-plan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("required.toml");
+    std::fs::write(
+        &manifest,
+        "[manifest]\nname = \"required\"\non = \"@work\"\nrequire = [\"gpu\"]\n[job]\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    let path = manifest.to_str().unwrap();
+
+    let text = spacedeck(&["submit", "--plan", path]);
+    assert_eq!(text.status.code(), Some(0), "{}", stdout(&text));
+    assert!(stdout(&text).contains("  candidates: edge\n"));
+
+    let json = spacedeck(&["--json", "submit", "--plan", path]);
+    assert_eq!(json.status.code(), Some(0), "{}", stdout(&json));
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["candidates"], serde_json::json!(["edge"]));
+}
+
+#[test]
 fn a_submit_record_replays_the_manifest_it_recorded_and_refuses_a_changed_file() {
     let dir = state_dir().join("replay-submit");
     let _ = std::fs::remove_dir_all(&dir);

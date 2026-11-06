@@ -36,6 +36,7 @@ fn a_log_generation_change_restarts_rendering_at_zero() {
         slots: 1,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

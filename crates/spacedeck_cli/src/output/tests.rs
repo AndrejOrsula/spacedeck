@@ -416,6 +416,7 @@ fn host(gpus: u32, slots: u32) -> spacedeck::Host {
         slots,
         slots_explicit: slots != if gpus > 0 { gpus } else { 1 },
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

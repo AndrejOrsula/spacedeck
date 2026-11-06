@@ -72,6 +72,8 @@ pub async fn list(
     }
     let interval = crate::parse_duration(&args.interval)
         .map_err(|e| crate::invalid_arguments(format!("--interval {}: {e}", args.interval)))?;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
     loop {
         tokio::select! {
             // Ctrl-C is how a watch ends, so it is an outcome rather than a
@@ -98,7 +100,7 @@ pub async fn list(
                 }
                 tokio::time::sleep(interval).await;
             } => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut ctrl_c => {
                 close_stream(cli, hosts.len());
                 return Ok(ExitCode::Cancelled);
             }

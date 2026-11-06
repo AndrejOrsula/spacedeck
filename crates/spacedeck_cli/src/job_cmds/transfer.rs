@@ -424,16 +424,7 @@ fn print_transfer_plan(
     // A push reads its sources from this machine, so the plan can check them
     // without contacting anyone. It used to exit 0 over a mistyped source and
     // leave the failure to the real run.
-    let missing_sources: Vec<&str> = if profile.direction == spacedeck::sync::Direction::Push {
-        profile
-            .sources
-            .iter()
-            .map(String::as_str)
-            .filter(|source| !std::path::Path::new(source).exists())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let missing_sources = missing_sources(profile);
 
     if cli.json {
         let transfers = transfers
@@ -477,6 +468,18 @@ fn print_transfer_plan(
     for source in &missing_sources {
         eprintln!("warning: local source {source} does not exist; the transfer would fail");
     }
+}
+
+fn missing_sources(profile: &spacedeck::sync::SyncProfile) -> Vec<&str> {
+    if profile.direction != spacedeck::sync::Direction::Push {
+        return Vec::new();
+    }
+    profile
+        .sources
+        .iter()
+        .map(String::as_str)
+        .filter(|source| !std::path::Path::new(&expand_tilde(source)).exists())
+        .collect()
 }
 
 /// Keeps the historical `argv` field useful without exposing profile escape

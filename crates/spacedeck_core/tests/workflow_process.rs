@@ -46,6 +46,7 @@ impl Scratch {
             slots: 1,
             slots_explicit: false,
             strict_gpu: false,
+            strict_runner: false,
             path: None,
             state_root: Some(self.0.join("state").to_string_lossy().into_owned()),
             mac: None,

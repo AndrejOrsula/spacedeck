@@ -609,6 +609,7 @@ impl OwnedConfig {
                         gpus: (host.gpus > 0).then_some(host.gpus),
                         slots: host.slots_explicit.then_some(host.slots),
                         strict_gpu: host.strict_gpu,
+                        strict_runner: host.strict_runner,
                         path: host.path.clone(),
                         mac: host.mac.clone(),
                         state_root: Some(target_root.clone()),

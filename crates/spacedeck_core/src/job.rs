@@ -202,7 +202,8 @@ impl JobId {
         let looks_like_ulid = body.len() == 26
             && body
                 .bytes()
-                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
+                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            && body.as_bytes()[0] <= b'7';
         if !looks_like_ulid {
             return Err(JobError::MalformedId {
                 text: text.to_owned(),

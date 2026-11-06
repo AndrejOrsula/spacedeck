@@ -42,6 +42,7 @@ fn every_configuration_key_is_documented() {
         "job_retention_days",
         "peer_addr",
         "strict_gpu",
+        "strict_runner",
         "prune_empty_dirs",
     ] {
         assert!(rendered.contains(&format!("`{key}`")), "{key} is missing");

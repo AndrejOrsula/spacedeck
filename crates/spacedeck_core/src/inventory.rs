@@ -522,6 +522,10 @@ pub struct HostSpec {
     /// and while the GPU probe cannot tell.
     #[serde(default)]
     pub strict_gpu: bool,
+    /// Refuse a slot while a GitHub Actions job runs on the host, and while the
+    /// runner probe cannot tell.
+    #[serde(default)]
+    pub strict_runner: bool,
     /// PATH for payloads, which run under `sh` and so source no rc file.
     #[serde(default)]
     pub path: Option<String>,
@@ -767,6 +771,10 @@ pub struct LocalIdentity {
 
 /// One concrete host, after pattern expansion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent inventory facts, not one state"
+)]
 pub struct Host {
     /// Inventory name — what a host-set expression matches.
     pub name: String,
@@ -786,6 +794,8 @@ pub struct Host {
     pub slots_explicit: bool,
     /// Whether a foreign GPU process blocks placement.
     pub strict_gpu: bool,
+    /// Whether a running GitHub Actions job blocks placement.
+    pub strict_runner: bool,
     /// Payload PATH, when set.
     pub path: Option<String>,
     /// Base directory for job state, when the inventory overrides it.
@@ -1214,6 +1224,7 @@ impl Inventory {
                     slots,
                     slots_explicit: spec.slots.is_some(),
                     strict_gpu: spec.strict_gpu,
+                    strict_runner: spec.strict_runner,
                     path: spec.path.clone(),
                     state_root: spec
                         .state_root

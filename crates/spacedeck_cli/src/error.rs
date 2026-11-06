@@ -375,6 +375,7 @@ impl From<SessionError> for CliError {
         let code = ErrorCode::from(&error);
         match error {
             SessionError::MalformedTarget { .. }
+            | SessionError::EmptyName
             | SessionError::MalformedName { .. }
             | SessionError::ZellijOptionLikeName { .. }
             | SessionError::NotLocal { .. } => Self::classified(error.to_string(), code),

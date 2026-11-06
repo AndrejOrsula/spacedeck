@@ -391,6 +391,11 @@ scope = "developer"
 origin = "read"
 summary = "Test-only switch that makes the terminal-lifecycle test binary act as its own child on a private pseudo-terminal: `setup-error`, `panic` or `panic-unguarded`."
 
+[vars.SPACEDECK_TUI_RESTORE_MARKER]
+scope = "developer"
+origin = "read"
+summary = "Test-only path to which the terminal-lifecycle child records its terminal restore after a hangup, because the closed pseudo-terminal can no longer report it."
+
 [vars.SPACEDECK_LOCAL_SUCCESS_CHILD]
 scope = "developer"
 origin = "read"

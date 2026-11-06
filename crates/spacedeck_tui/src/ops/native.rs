@@ -4522,6 +4522,7 @@ command = ["true"]
             slots: 2,
             slots_explicit: true,
             strict_gpu: false,
+            strict_runner: false,
             path: None,
             state_root: None,
             mac: None,

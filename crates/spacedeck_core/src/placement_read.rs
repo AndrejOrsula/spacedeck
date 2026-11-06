@@ -16,9 +16,9 @@ use crate::transport::{ExecOutcome, Transport};
 pub(crate) type Sections = BTreeMap<String, ExecOutcome>;
 
 /// The sections [`script`] can add at the transport's per-exec ceiling:
-/// occupancy, disk, foreign and sample. The exchange's output allowance
+/// occupancy, disk, foreign, runner and sample. The exchange's output allowance
 /// counts each of them at that ceiling.
-const ORDINARY_SECTIONS: usize = 4;
+const ORDINARY_SECTIONS: usize = 5;
 
 pub(crate) struct Read {
     pub free: Option<u32>,
@@ -53,6 +53,14 @@ fn script(
             &mut script,
             "foreign",
             &launch::foreign_gpu_script(&context.state_root),
+            crate::transport::OUTPUT_CEILING_BYTES,
+        );
+    }
+    if host.strict_runner {
+        section(
+            &mut script,
+            "runner",
+            launch::BUSY_RUNNER_SCRIPT,
             crate::transport::OUTPUT_CEILING_BYTES,
         );
     }
@@ -305,31 +313,37 @@ fn ordinary_sample(host: &Host, sections: Option<&Sections>) -> HostSample {
 }
 
 fn free(host: &Host, sections: &Sections, policy: CapacityPolicy) -> Option<u32> {
-    let occupancy = sections.get("occupancy")?;
-    if occupancy.exit != Some(0) || occupancy.truncated {
-        return None;
-    }
-    let held = occupancy
-        .stdout
+    let held = clean_stdout(sections, "occupancy")?
         .lines()
         .filter_map(|line| line.trim().strip_prefix("slot=")?.parse::<u32>().ok())
         .collect();
-    let mut free = Occupancy {
+    let free = Occupancy {
         held,
         capacity: policy.effective,
         capacity_policy: Some(policy),
     }
     .free();
-    if host.strict_gpu && free > 0 {
-        let foreign = sections.get("foreign")?;
-        if foreign.exit != Some(0) || foreign.truncated {
-            return None;
-        }
-        if launch::parse_foreign_gpu(&foreign.stdout) > 0 {
-            free = 0;
-        }
-    }
-    Some(free)
+    Some(if free > 0 && foreign_work(host, sections)? {
+        0
+    } else {
+        free
+    })
+}
+
+/// Whether work outside spacedeck occupies a host that refuses to share with
+/// it. `None` means a section this host needs gave no answer.
+fn foreign_work(host: &Host, sections: &Sections) -> Option<bool> {
+    Some(
+        (host.strict_gpu && launch::parse_foreign_gpu(clean_stdout(sections, "foreign")?) > 0)
+            || (host.strict_runner && !clean_stdout(sections, "runner")?.trim().is_empty()),
+    )
+}
+
+/// A section's output when it exited cleanly inside its cap. Anything else is
+/// missing evidence, which the design treats as an excluded host.
+fn clean_stdout<'a>(sections: &'a Sections, name: &str) -> Option<&'a str> {
+    let section = sections.get(name)?;
+    (section.exit == Some(0) && !section.truncated).then_some(section.stdout.as_str())
 }
 
 /// Captures section status independently of its output cap. The producer
@@ -429,8 +443,8 @@ pub(crate) async fn run(
     mut ordinary: impl FnMut(&Sections),
 ) -> Option<Sections> {
     let (send, mut receive) = tokio::sync::mpsc::channel(16);
-    // Four ordinary sections (occupancy, disk, foreign, sample) retain their
-    // existing per-exec ceiling. Five recovery sections retain OUTPUT_LIMIT.
+    // Five ordinary sections (occupancy, disk, foreign, runner, sample) retain
+    // their existing per-exec ceiling. Five recovery sections retain OUTPUT_LIMIT.
     // Account for base64 plus framing instead of accidentally shrinking any
     // section's budget.
     let output_limit = (ORDINARY_SECTIONS * crate::transport::OUTPUT_CEILING_BYTES

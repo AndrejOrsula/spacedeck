@@ -87,6 +87,36 @@ fn the_file_round_trips_and_the_window_applies() {
 }
 
 #[test]
+fn entries_are_returned_oldest_first_when_appends_are_out_of_order() {
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-ledger-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ledger = Ledger::at(dir.join("ledger.jsonl"));
+    let now = 100 * 86_400_000;
+    for (host, at) in [
+        ("new", now - 100),
+        ("old", now - 300),
+        ("middle", now - 200),
+    ] {
+        ledger
+            .append(&LedgerEntry::of(
+                &outcome(host, 1, JobStatus::Exited(0), at),
+                None,
+                at,
+            ))
+            .unwrap();
+    }
+    let hosts: Vec<_> = ledger
+        .read(now, 1)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.host)
+        .collect();
+    assert_eq!(hosts, ["old", "middle", "new"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn eight_threads_appending_at_once_leave_eight_whole_records() {
     // The two-write append this replaces put the record and its newline on
     // the file separately, so a second writer's record could land between

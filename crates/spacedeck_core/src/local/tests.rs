@@ -15,6 +15,7 @@ fn host(path: Option<&str>) -> Host {
         slots: 1,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: path.map(str::to_owned),
         state_root: None,
         mac: None,

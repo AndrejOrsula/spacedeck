@@ -90,6 +90,7 @@ impl FixtureOwner {
                 slots: 4,
                 slots_explicit: true,
                 strict_gpu: false,
+                strict_runner: false,
                 path: None,
                 state_root: Some(state.to_string_lossy().into_owned()),
                 mac: None,

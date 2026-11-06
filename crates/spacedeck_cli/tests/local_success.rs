@@ -494,6 +494,7 @@ into = "~/pulled/{{host}}/"
             slots: 1,
             slots_explicit: true,
             strict_gpu: false,
+            strict_runner: false,
             path: None,
             state_root: Some(self.target_root.to_string_lossy().into_owned()),
             mac: None,

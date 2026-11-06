@@ -83,6 +83,7 @@ async fn gang_survivors_on_different_hosts_are_cancelled_at_once_and_reported_in
         slots: 1,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,
@@ -176,6 +177,9 @@ struct ScriptedWatchTransport {
     run_id: crate::run::RunId,
     polls: std::sync::atomic::AtomicUsize,
     cancel_requests: std::sync::atomic::AtomicUsize,
+    hold_membership_poll: bool,
+    held_host: Option<String>,
+    unreadable_metadata: bool,
 }
 
 #[cfg(feature = "system")]
@@ -205,9 +209,11 @@ impl ScriptedWatchTransport {
             .cancel_requests
             .load(std::sync::atomic::Ordering::SeqCst)
             > 0;
-        let (survivor_status, survivor_liveness, rows) = if cancelled {
+        let (survivor_status, survivor_liveness, rows) = if self.hold_membership_poll {
+            ("running", "liveness=ok", 2)
+        } else if cancelled {
             ("killed", "liveness=ok", 2)
-        } else if poll == 0 {
+        } else if poll == 0 && !self.unreadable_metadata {
             (
                 "running",
                 "liveness=unknown:process_group_liveness_unknown",
@@ -216,25 +222,32 @@ impl ScriptedWatchTransport {
         } else {
             ("running", "liveness=ok", 3)
         };
-        let mut stdout = format!(
-            "boot_id\tboot-watch\n{}{}",
-            Self::row(&self.dead_id, "exited:9", "liveness=ok", &self.run_id),
+        let dead_row = if self.hold_membership_poll && self.held_host.is_none() {
+            format!(
+                "job\t{}\texited:9\t42\tyes,yes\t\twatch-gang\twatch-gang\tno\t\tliveness=ok\tlegacy\n",
+                self.dead_id
+            )
+        } else {
+            Self::row(&self.dead_id, "exited:9", "liveness=ok", &self.run_id)
+        };
+        let survivor_row = if self.hold_membership_poll && self.held_host.is_none() {
+            format!(
+                "job\t{}\t{}\t42\tyes,yes\t\twatch-gang\twatch-gang\tno\t\t{}\tlegacy\n",
+                self.survivor_id, survivor_status, survivor_liveness
+            )
+        } else {
             Self::row(
                 &self.survivor_id,
                 survivor_status,
                 survivor_liveness,
-                &self.run_id
+                &self.run_id,
             )
-        );
+        };
+        let mut stdout = format!("boot_id\tboot-watch\n{dead_row}{survivor_row}");
         if rows == 3 {
             // Active-index plus explicit-extra output is the documented
             // poll protocol. These rows must compare equal and collapse.
-            stdout.push_str(&Self::row(
-                &self.survivor_id,
-                survivor_status,
-                survivor_liveness,
-                &self.run_id,
-            ));
+            stdout.push_str(&survivor_row);
         }
         writeln!(stdout, "poll_complete\t{rows}").expect("write to String");
         crate::transport::ExecOutcome {
@@ -250,6 +263,9 @@ impl ScriptedWatchTransport {
     }
 
     fn metadata(&self) -> String {
+        if self.unreadable_metadata {
+            return "{unreadable metadata".to_owned();
+        }
         serde_json::to_string(&crate::job::JobMeta {
             schema: crate::job::JOB_META_V2_SCHEMA.to_owned(),
             run_id: Some(self.run_id.clone()),
@@ -276,7 +292,7 @@ impl ScriptedWatchTransport {
 impl crate::transport::Transport for ScriptedWatchTransport {
     fn exec<'a>(
         &'a self,
-        _host: &'a crate::Host,
+        host: &'a crate::Host,
         command: &'a str,
         _stdin: Option<&'a [u8]>,
     ) -> crate::transport::BoxFuture<
@@ -285,6 +301,7 @@ impl crate::transport::Transport for ScriptedWatchTransport {
     > {
         use base64::Engine as _;
 
+        let mut hold = false;
         let result = (|| {
             let encoded = command
                 .split_once(&format!("{}=", crate::render::SCRIPT_ENV_VAR))?
@@ -297,6 +314,15 @@ impl crate::transport::Transport for ScriptedWatchTransport {
                     .ok()?,
             )
             .ok()?;
+            if self.hold_membership_poll
+                && ((self.held_host.as_deref() == Some(host.name.as_str())
+                    && decoded.contains("poll_complete"))
+                    || (self.held_host.is_none()
+                        && decoded.contains("for SD_F in \"$SD_STATE/jobs/\"*")))
+            {
+                hold = true;
+                return None;
+            }
             Some(if decoded.contains("poll_complete") {
                 self.poll_output()
             } else if decoded.contains("meta.json") {
@@ -333,10 +359,14 @@ impl crate::transport::Transport for ScriptedWatchTransport {
             })
         })();
         Box::pin(async move {
-            result.ok_or_else(|| crate::transport::TransportError::ExecFailed {
-                host: "watch-host".to_owned(),
-                message: "unexpected scripted watcher request".to_owned(),
-            })
+            if hold {
+                std::future::pending().await
+            } else {
+                result.ok_or_else(|| crate::transport::TransportError::ExecFailed {
+                    host: "watch-host".to_owned(),
+                    message: "unexpected scripted watcher request".to_owned(),
+                })
+            }
         })
     }
 }
@@ -380,6 +410,253 @@ async fn capture_gang_watch(
     .expect("watch completes within its controlled timeout")
     .expect("watch callback succeeds");
     (result, events)
+}
+
+#[cfg(feature = "system")]
+struct CountedReadEvidenceTransport {
+    dead_id: crate::job::JobId,
+    survivor_id: crate::job::JobId,
+    extra_id: crate::job::JobId,
+    unreadable_extra: bool,
+    survivor_liveness_error: bool,
+    cancel_requests: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "system")]
+impl CountedReadEvidenceTransport {
+    fn meta(&self, id: &crate::job::JobId) -> String {
+        let rank = if id == &self.dead_id {
+            0
+        } else if id == &self.survivor_id {
+            1
+        } else {
+            2
+        };
+        serde_json::to_string(&crate::job::JobMeta {
+            schema: crate::contract::SCHEMA.to_owned(),
+            run_id: None,
+            job_id: id.clone(),
+            manifest_id: Some("watch-gang".to_owned()),
+            gang_id: Some("watch-gang".to_owned()),
+            rank: Some(rank),
+            tag: None,
+            host: "watch-host".to_owned(),
+            owner: "test".to_owned(),
+            submitted_at: "2026-10-11T00:00:00Z".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 0,
+            axes: std::collections::BTreeMap::new(),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
+        })
+        .unwrap()
+    }
+
+    fn meta_batch(&self, script: &str) -> String {
+        use base64::Engine as _;
+        use std::fmt::Write as _;
+
+        let mut out = String::from("meta-batch-v1\n");
+        let mut count = 0;
+        for id in [&self.dead_id, &self.survivor_id, &self.extra_id] {
+            if !script.contains(id.as_str()) {
+                continue;
+            }
+            let text = if self.unreadable_extra && id == &self.extra_id {
+                "{unreadable metadata".to_owned()
+            } else {
+                self.meta(id)
+            };
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+            writeln!(out, "record\t{id}\tpresent\t{encoded}").unwrap();
+            count += 1;
+        }
+        writeln!(out, "count\t{count}\ncomplete").unwrap();
+        out
+    }
+
+    fn poll(&self) -> crate::transport::ExecOutcome {
+        let cancelled = self
+            .cancel_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0;
+        let survivor_status = if cancelled { "killed" } else { "running" };
+        let liveness = if self.survivor_liveness_error && !cancelled {
+            "liveness=unknown:process_group_liveness_unknown"
+        } else {
+            "liveness=ok"
+        };
+        let stdout = format!(
+            concat!(
+                "boot_id\tboot-counted\n",
+                "job\t{}\texited:9\t42\tno,no\t\twatch-gang\twatch-gang\tno\t\tliveness=ok\tlegacy\n",
+                "job\t{}\t{}\t42\tyes,yes\t\twatch-gang\twatch-gang\tno\t\t{}\tlegacy\n",
+                "job\t{}\trunning\t42\tyes,yes\t\twatch-gang\twatch-gang\tno\t\tliveness=ok\tlegacy\n",
+                "poll_complete\t3\n"
+            ),
+            self.dead_id, self.survivor_id, survivor_status, liveness, self.extra_id,
+        );
+        crate::transport::ExecOutcome {
+            exit: Some(if liveness.starts_with("liveness=unknown:") {
+                75
+            } else {
+                0
+            }),
+            stdout,
+            stderr: String::new(),
+            truncated: false,
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+impl crate::transport::Transport for CountedReadEvidenceTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a crate::Host,
+        command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+    > {
+        use base64::Engine as _;
+
+        let script = command
+            .split_once(&format!("{}=", crate::render::SCRIPT_ENV_VAR))
+            .and_then(|(_, value)| value.split_whitespace().next())
+            .and_then(|encoded| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let output = script.and_then(|script| {
+            if script.contains("poll_complete") {
+                Some(self.poll())
+            } else if script.contains("sd_meta ") {
+                Some(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: self.meta_batch(&script),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            } else if script.contains("meta.json") {
+                let id = if script.contains(self.dead_id.as_str()) {
+                    &self.dead_id
+                } else {
+                    &self.survivor_id
+                };
+                Some(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: self.meta(id),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            } else if script.contains("SD_CONTROL=") {
+                self.cancel_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "result=terminated\n".to_owned(),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            } else if script.contains("uname=") {
+                Some(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: concat!(
+                        "uname=Linux x86_64\nhost=counted-host\nsetsid=yes\n",
+                        "setsid_wait=yes\nbase64=-d\nproc=yes\n",
+                        "machine_id=counted-machine\nboot_id=boot-counted\n",
+                        "nproc=2\npath=/usr/bin:/bin\nhome=/tmp\n"
+                    )
+                    .to_owned(),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            } else {
+                None
+            }
+        });
+        let unreachable = host.name == "counted-unreachable";
+        Box::pin(async move {
+            if unreachable {
+                Err(crate::transport::TransportError::ExecFailed {
+                    host: host.name.clone(),
+                    message: "scripted host is unreachable".to_owned(),
+                })
+            } else {
+                output.ok_or_else(|| crate::transport::TransportError::ExecFailed {
+                    host: host.name.clone(),
+                    message: "unexpected counted-read request".to_owned(),
+                })
+            }
+        })
+    }
+}
+
+#[cfg(feature = "system")]
+async fn run_counted_read_evidence_watch(
+    unreadable_extra: bool,
+    survivor_liveness_error: bool,
+    detach_on_poll_error: bool,
+) -> (super::GangWatchResult, Vec<super::WatchEvent>, usize) {
+    let fixture = WatchTestFixture::new();
+    let dead = crate::job::JobId::mint();
+    let survivor = crate::job::JobId::mint();
+    let extra = crate::job::JobId::mint();
+    let unavailable = crate::job::JobId::mint();
+    let transport = CountedReadEvidenceTransport {
+        dead_id: dead.clone(),
+        survivor_id: survivor.clone(),
+        extra_id: extra,
+        unreadable_extra,
+        survivor_liveness_error,
+        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let mut unreachable = fixture.host.clone();
+    unreachable.name = "counted-unreachable".to_owned();
+    unreachable.addr = unreachable.name.clone();
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "watch-gang".to_owned(),
+        run_id: None,
+        found_on: "authority".to_owned(),
+        members: vec![
+            super::GangWatchMember {
+                job_id: dead.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(0),
+            },
+            super::GangWatchMember {
+                job_id: survivor.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(1),
+            },
+            super::GangWatchMember {
+                job_id: unavailable.to_string(),
+                host: unreachable.name.clone(),
+                rank: Some(2),
+            },
+        ],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+    let (result, events) = capture_gang_watch(
+        &client,
+        &[fixture.host.clone(), unreachable],
+        &snapshot,
+        5,
+        detach_on_poll_error,
+    )
+    .await;
+    let requests = transport
+        .cancel_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    fixture.cleanup();
+    (result, events, requests)
 }
 
 #[cfg(feature = "system")]
@@ -449,6 +726,7 @@ impl WatchTestFixture {
                 slots: 2,
                 slots_explicit: true,
                 strict_gpu: false,
+                strict_runner: false,
                 path: None,
                 state_root: Some(target.to_string_lossy().into_owned()),
                 mac: None,
@@ -511,6 +789,9 @@ async fn run_watch_defers_diagnostic_survivor_then_kills_when_poll_is_attributab
         run_id: run_id.clone(),
         polls: std::sync::atomic::AtomicUsize::new(0),
         cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        hold_membership_poll: false,
+        held_host: None,
+        unreadable_metadata: false,
     };
     let client = crate::jobs::JobClient::new(&transport);
     let hosts = vec![fixture.host.clone()];
@@ -567,6 +848,227 @@ async fn run_watch_defers_diagnostic_survivor_then_kills_when_poll_is_attributab
             && observation.run_id_error.is_none()
             && observation.liveness_error.is_none()
     }));
+    fixture.cleanup();
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn unreadable_record_with_unreachable_host_defers_policy_after_worker_exit() {
+    let (result, events, cancels) = run_counted_read_evidence_watch(true, false, true).await;
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Detached);
+    assert!(
+        events
+            .iter()
+            .any(|event| { event.kind == "polling_error" && event.text.contains("unreadable") }),
+        "events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != "survivor_cancelled")
+    );
+    assert_eq!(cancels, 0, "unreadable evidence must block partial policy");
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn liveness_error_with_unreachable_host_defers_policy_after_worker_exit() {
+    let (result, events, cancels) = run_counted_read_evidence_watch(false, true, true).await;
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Detached);
+    assert!(
+        events.iter().any(|event| {
+            event.kind == "polling_error" && event.text.contains("uncertain liveness")
+        }),
+        "events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != "survivor_cancelled")
+    );
+    assert_eq!(cancels, 0, "liveness evidence must block partial policy");
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn clean_counted_read_allows_partial_policy_with_unreachable_host() {
+    let (result, events, cancels) = run_counted_read_evidence_watch(false, false, false).await;
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
+    assert!(events.iter().any(|event| event.kind == "worker_exited"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "survivor_cancelled")
+    );
+    assert_eq!(cancels, 1, "clean evidence permits partial policy");
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn held_membership_poll_does_not_delay_worker_exit_policy() {
+    let fixture = WatchTestFixture::new();
+    let dead = crate::job::JobId::mint();
+    let survivor = crate::job::JobId::mint();
+    let run_id = crate::run::RunId::new("a".repeat(64)).unwrap();
+    let transport = ScriptedWatchTransport {
+        dead_id: dead.clone(),
+        survivor_id: survivor.clone(),
+        run_id,
+        polls: std::sync::atomic::AtomicUsize::new(0),
+        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        hold_membership_poll: true,
+        held_host: None,
+        unreadable_metadata: false,
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "watch-gang".to_owned(),
+        run_id: None,
+        found_on: "authority".to_owned(),
+        members: vec![
+            super::GangWatchMember {
+                job_id: dead.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(0),
+            },
+            super::GangWatchMember {
+                job_id: survivor.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(1),
+            },
+        ],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+    let started = std::time::Instant::now();
+    let (detach_tx, mut detach_rx) = tokio::sync::watch::channel(false);
+    let mut events = Vec::new();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::run_gang_watch(
+            &client,
+            vec![fixture.host.clone()],
+            snapshot,
+            std::time::Duration::from_secs(1),
+            &mut detach_rx,
+            |event| {
+                events.push(event);
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "watch exceeded bound; polls={}, cancel_requests={}, events={events:?}",
+            transport.polls.load(std::sync::atomic::Ordering::SeqCst),
+            transport
+                .cancel_requests
+                .load(std::sync::atomic::Ordering::SeqCst)
+        )
+    })
+    .expect("watch callback succeeds");
+    let _ = detach_tx;
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
+    assert!(
+        result.summary.contains("membership poll"),
+        "timed-out membership host must be disclosed: {}",
+        result.summary
+    );
+    assert_eq!(
+        transport
+            .cancel_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "known survivor must be cancelled after the independent exit observation"
+    );
+    assert!(events.iter().any(|event| event.kind == "worker_exited"));
+    fixture.cleanup();
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn coordinated_pinned_host_timeout_allows_partial_kill_after_remote_exit() {
+    let fixture = WatchTestFixture::new();
+    let run_id = crate::run::RunId::new("d".repeat(64)).unwrap();
+    let dead = crate::token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = crate::token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let unavailable = crate::token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
+    let mut pinned = fixture.host.clone();
+    pinned.name = "pinned-host".to_owned();
+    pinned.addr = "pinned-host".to_owned();
+    let transport = ScriptedWatchTransport {
+        dead_id: dead.clone(),
+        survivor_id: survivor.clone(),
+        run_id: run_id.clone(),
+        polls: std::sync::atomic::AtomicUsize::new(0),
+        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        hold_membership_poll: true,
+        held_host: Some(pinned.name.clone()),
+        unreadable_metadata: false,
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "watch-gang".to_owned(),
+        run_id: Some(run_id),
+        found_on: "authority".to_owned(),
+        members: vec![
+            super::GangWatchMember {
+                job_id: dead.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(0),
+            },
+            super::GangWatchMember {
+                job_id: survivor.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(1),
+            },
+            super::GangWatchMember {
+                job_id: unavailable.to_string(),
+                host: pinned.name.clone(),
+                rank: Some(2),
+            },
+        ],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+    let (detach_tx, mut detach_rx) = tokio::sync::watch::channel(false);
+    let mut events = Vec::new();
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::run_gang_watch(
+            &client,
+            vec![fixture.host.clone(), pinned],
+            snapshot,
+            std::time::Duration::from_secs(1),
+            &mut detach_rx,
+            |event| {
+                events.push(event);
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("coordinated watch exceeded bound; events={events:?}"))
+    .expect("watch callback succeeds");
+    let _ = detach_tx;
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
+    assert!(
+        result.summary.contains("pinned-host"),
+        "partial summary must name unavailable pinned host: {}",
+        result.summary
+    );
+    assert_eq!(
+        transport
+            .cancel_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "observed dead rank must trigger cancellation of the unavailable survivor"
+    );
+    assert!(events.iter().any(|event| event.kind == "worker_exited"));
     fixture.cleanup();
 }
 
@@ -958,4 +1460,564 @@ fn snapshot_missing_rank_diagnostic_is_bounded_for_huge_world() {
         (1..=u32::try_from(MISSING_RANK_SAMPLE_LIMIT).expect("bounded rank sample"))
             .collect::<Vec<_>>()
     );
+}
+
+// Local approved-row regression cases. Keep this section separate from the
+// shared scripted watcher harness above.
+#[cfg(feature = "system")]
+struct ApprovedRowsTransport {
+    rows: String,
+    row_count: usize,
+    hold_membership_scan: bool,
+    metadata: Option<String>,
+    cancel_requests: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "system")]
+impl crate::transport::Transport for ApprovedRowsTransport {
+    fn exec<'a>(
+        &'a self,
+        _host: &'a crate::Host,
+        command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> crate::transport::BoxFuture<
+        'a,
+        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+    > {
+        use base64::Engine as _;
+
+        let mut hold = false;
+        let output = command
+            .split_once(&format!("{}=", crate::render::SCRIPT_ENV_VAR))
+            .and_then(|(_, value)| value.split_whitespace().next())
+            .and_then(|encoded| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()
+            })
+            .and_then(|decoded| String::from_utf8(decoded).ok())
+            .map(|script| {
+                if script.contains("SD_CONTROL=") {
+                    self.cancel_requests
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: "result=terminated\n".to_owned(),
+                        stderr: String::new(),
+                        truncated: false,
+                    }
+                } else if self.hold_membership_scan
+                    && script.contains("for SD_F in \"$SD_STATE/jobs/\"*")
+                {
+                    hold = true;
+                    crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        truncated: false,
+                    }
+                } else if script.contains("poll_complete") {
+                    crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: format!(
+                            "boot_id\tboot-approved\n{}poll_complete\t{}\n",
+                            self.rows, self.row_count
+                        ),
+                        stderr: String::new(),
+                        truncated: false,
+                    }
+                } else if script.contains("meta.json") {
+                    crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: self.metadata.clone().unwrap_or_default(),
+                        stderr: String::new(),
+                        truncated: false,
+                    }
+                } else {
+                    crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: concat!(
+                            "uname=Linux x86_64\nhost=approved-host\nsetsid=yes\n",
+                            "setsid_wait=yes\nbase64=-d\nproc=yes\n",
+                            "machine_id=approved-machine\nboot_id=boot-approved\n",
+                            "nproc=2\npath=/usr/bin:/bin\nhome=/tmp\n"
+                        )
+                        .to_owned(),
+                        stderr: String::new(),
+                        truncated: false,
+                    }
+                }
+            })
+            .ok_or_else(|| crate::transport::TransportError::ExecFailed {
+                host: "approved-host".to_owned(),
+                message: "invalid scripted poll command".to_owned(),
+            });
+        Box::pin(async move {
+            if hold {
+                std::future::pending().await
+            } else {
+                output
+            }
+        })
+    }
+}
+
+#[cfg(feature = "system")]
+fn approved_row(id: &crate::job::JobId, status: &str, identity: &str) -> String {
+    let (group, supervisor) = if status == "running" {
+        ("yes", "yes")
+    } else {
+        ("no", "no")
+    };
+    format!(
+        "job\t{id}\t{status}\t42\t{group},{supervisor}\t\tmanifest\tmanifest\tno\t\tliveness=ok\t{identity}\n"
+    )
+}
+
+#[cfg(feature = "system")]
+fn approved_test_host() -> crate::Host {
+    crate::Host {
+        name: "approved-host".to_owned(),
+        addr: "approved-host".to_owned(),
+        local: false,
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus: 0,
+        slots: 1,
+        slots_explicit: false,
+        strict_gpu: false,
+        strict_runner: false,
+        path: None,
+        state_root: None,
+        mac: None,
+        reserve: None,
+        window: None,
+        identity: None,
+    }
+}
+
+#[cfg(feature = "system")]
+async fn run_approved_identity_watch(
+    identity: String,
+) -> (super::GangWatchResult, Vec<super::WatchEvent>, usize) {
+    let member = crate::job::JobId::mint();
+    let transport = ApprovedRowsTransport {
+        rows: approved_row(&member, "running", &identity),
+        row_count: 1,
+        hold_membership_scan: true,
+        metadata: None,
+        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let host = approved_test_host();
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "manifest".to_owned(),
+        run_id: None,
+        found_on: "authority".to_owned(),
+        members: vec![super::GangWatchMember {
+            job_id: member.to_string(),
+            host: host.name.clone(),
+            rank: Some(0),
+        }],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+    let (result, events) = capture_gang_watch(&client, &[host], &snapshot, 12, true).await;
+    let cancel_requests = transport
+        .cancel_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    (result, events, cancel_requests)
+}
+
+#[cfg(feature = "system")]
+async fn run_approved_pair_watch(
+    dead: crate::job::JobId,
+    survivor: crate::job::JobId,
+) -> (super::GangWatchResult, Vec<super::WatchEvent>, usize) {
+    let transport = ApprovedRowsTransport {
+        rows: format!(
+            "{}{}",
+            approved_row(&survivor, "running", "legacy"),
+            approved_row(&dead, "exited:9", "legacy")
+        ),
+        row_count: 2,
+        hold_membership_scan: true,
+        metadata: Some(
+            serde_json::to_string(&crate::job::JobMeta {
+                schema: crate::contract::SCHEMA.to_owned(),
+                run_id: None,
+                job_id: survivor.clone(),
+                manifest_id: Some("manifest".to_owned()),
+                gang_id: Some("manifest".to_owned()),
+                rank: Some(1),
+                tag: None,
+                host: "approved-host".to_owned(),
+                owner: "test".to_owned(),
+                submitted_at: "2026-10-11T00:00:00Z".to_owned(),
+                slots: Vec::new(),
+                log_cap_bytes: 0,
+                axes: std::collections::BTreeMap::new(),
+                workflow: None,
+                workflow_stage: None,
+                workflow_external_work: None,
+            })
+            .unwrap(),
+        ),
+        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let host = approved_test_host();
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "manifest".to_owned(),
+        run_id: None,
+        found_on: "authority".to_owned(),
+        members: vec![
+            super::GangWatchMember {
+                job_id: dead.to_string(),
+                host: host.name.clone(),
+                rank: Some(0),
+            },
+            super::GangWatchMember {
+                job_id: survivor.to_string(),
+                host: host.name.clone(),
+                rank: Some(1),
+            },
+        ],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+    let (result, events) = capture_gang_watch(&client, &[host], &snapshot, 12, false).await;
+    let cancel_requests = transport
+        .cancel_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
+    (result, events, cancel_requests)
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn approved_host_report_uses_only_the_exact_requested_row() {
+    let dead = crate::job::JobId::mint();
+    let survivor = crate::job::JobId::mint();
+    let (result, events, _cancel_requests) =
+        run_approved_pair_watch(dead.clone(), survivor.clone()).await;
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
+    let dead_id = dead.to_string();
+    let survivor_id = survivor.to_string();
+    let worker_exit = events
+        .iter()
+        .find(|event| event.kind == "worker_exited")
+        .expect("terminal report row identifies the dead member");
+    assert!(
+        worker_exit.text.contains(&dead_id),
+        "event: {worker_exit:?}"
+    );
+    assert!(
+        !worker_exit.text.contains(&survivor_id),
+        "event: {worker_exit:?}"
+    );
+    let survivor_cancelled = events
+        .iter()
+        .find(|event| event.kind == "survivor_cancelled")
+        .unwrap_or_else(|| panic!("running report row identifies the survivor: {events:?}"));
+    assert!(
+        survivor_cancelled.text.contains(&survivor_id),
+        "event: {survivor_cancelled:?}"
+    );
+    assert!(
+        !survivor_cancelled.text.contains(&dead_id),
+        "event: {survivor_cancelled:?}"
+    );
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn approved_legacy_row_with_run_id_defers_policy() {
+    let run_id = crate::run::RunId::new("a".repeat(64)).unwrap();
+    let (result, events, cancel_requests) =
+        run_approved_identity_watch(format!("v2:{}", run_id.as_str())).await;
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Detached);
+    assert_eq!(cancel_requests, 0);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != "survivor_cancelled")
+    );
+    let polling_error = events
+        .iter()
+        .find(|event| event.kind == "polling_error")
+        .expect("unexpected run identity is reported as a polling error");
+    assert!(
+        polling_error.text.contains("unexpected run identity"),
+        "event: {polling_error:?}"
+    );
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn approved_legacy_row_with_run_id_error_defers_policy() {
+    let (result, events, cancel_requests) =
+        run_approved_identity_watch("v2:invalid".to_owned()).await;
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Detached);
+    assert_eq!(cancel_requests, 0);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != "survivor_cancelled")
+    );
+    let polling_error = events
+        .iter()
+        .find(|event| event.kind == "polling_error")
+        .expect("malformed run identity is reported as a polling error");
+    assert!(
+        polling_error.text.contains("unexpected run identity"),
+        "event: {polling_error:?}"
+    );
+}
+
+// Public watch behavior for coordinated membership unread evidence.
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn unavailable_coordinated_host_allows_partial_action_after_observed_worker_exit() {
+    let fixture = WatchTestFixture::new();
+    let run_id = crate::run::RunId::new("9".repeat(64)).unwrap();
+    let dead = crate::token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = crate::token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let unavailable = crate::token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
+    let transport = ScriptedWatchTransport {
+        dead_id: dead.clone(),
+        survivor_id: survivor.clone(),
+        run_id: run_id.clone(),
+        polls: std::sync::atomic::AtomicUsize::new(1),
+        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        hold_membership_poll: false,
+        held_host: None,
+        unreadable_metadata: false,
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "watch-gang".to_owned(),
+        run_id: Some(run_id),
+        found_on: "authority".to_owned(),
+        members: vec![
+            GangWatchMember {
+                job_id: dead.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(0),
+            },
+            GangWatchMember {
+                job_id: survivor.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(1),
+            },
+            GangWatchMember {
+                job_id: unavailable.to_string(),
+                host: "unavailable-host".to_owned(),
+                rank: Some(2),
+            },
+        ],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+
+    let (result, events) = capture_gang_watch(
+        &client,
+        std::slice::from_ref(&fixture.host),
+        &snapshot,
+        10,
+        false,
+    )
+    .await;
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
+    assert!(
+        events.iter().any(|event| event.kind == "worker_exited"),
+        "events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "survivor_cancelled")
+    );
+    let summary = events
+        .iter()
+        .find(|event| event.kind == "summary")
+        .expect("partial action summary must include unavailable pinned host");
+    assert!(
+        summary.text.contains("unavailable-host"),
+        "event: {summary:?}"
+    );
+    assert_eq!(
+        transport
+            .cancel_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    fixture.cleanup();
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn coordinated_reconcile_unread_defers_policy_in_both_host_orders() {
+    let fixture = WatchTestFixture::new();
+    let run_id = crate::run::RunId::new("8".repeat(64)).unwrap();
+    let dead = crate::token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = crate::token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let missing = crate::token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
+    let unavailable = crate::token::stable_job_id(run_id.as_str(), "gang-rank:3", 1);
+    let mut missing_host = fixture.host.clone();
+    missing_host.name = "missing-host".to_owned();
+    missing_host.addr = "missing-host".to_owned();
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "watch-gang".to_owned(),
+        run_id: Some(run_id.clone()),
+        found_on: "authority".to_owned(),
+        members: vec![
+            GangWatchMember {
+                job_id: dead.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(0),
+            },
+            GangWatchMember {
+                job_id: survivor.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(1),
+            },
+            GangWatchMember {
+                job_id: missing.to_string(),
+                host: missing_host.name.clone(),
+                rank: Some(2),
+            },
+            GangWatchMember {
+                job_id: unavailable.to_string(),
+                host: "unavailable-host".to_owned(),
+                rank: Some(3),
+            },
+        ],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+
+    for hosts in [
+        vec![fixture.host.clone(), missing_host.clone()],
+        vec![missing_host.clone(), fixture.host.clone()],
+    ] {
+        let transport = ScriptedWatchTransport {
+            dead_id: dead.clone(),
+            survivor_id: survivor.clone(),
+            run_id: run_id.clone(),
+            polls: std::sync::atomic::AtomicUsize::new(1),
+            cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+            hold_membership_poll: false,
+            held_host: None,
+            unreadable_metadata: false,
+        };
+        let client = crate::jobs::JobClient::new(&transport);
+        let (result, events) = capture_gang_watch(&client, &hosts, &snapshot, 10, true).await;
+        assert_eq!(result.lifecycle, super::WatchLifecycle::Detached);
+        let deferred = events
+            .iter()
+            .find(|event| event.kind == "polling_error")
+            .expect("reconcile unread must produce a deferral event");
+        assert!(
+            deferred.text.contains("policy deferred"),
+            "event: {deferred:?}"
+        );
+        assert!(
+            deferred.text.contains("missing-host"),
+            "event: {deferred:?}"
+        );
+        assert!(
+            deferred.text.contains("unavailable-host"),
+            "event: {deferred:?}"
+        );
+        assert!(events.iter().all(|event| event.kind != "worker_exited"));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != "survivor_cancelled")
+        );
+        assert_eq!(
+            transport
+                .cancel_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+    fixture.cleanup();
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn coordinated_watch_with_all_pinned_hosts_present_applies_policy() {
+    let fixture = WatchTestFixture::new();
+    let run_id = crate::run::RunId::new("7".repeat(64)).unwrap();
+    let dead = crate::token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = crate::token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let transport = ScriptedWatchTransport {
+        dead_id: dead.clone(),
+        survivor_id: survivor.clone(),
+        run_id: run_id.clone(),
+        polls: std::sync::atomic::AtomicUsize::new(1),
+        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        hold_membership_poll: false,
+        held_host: None,
+        unreadable_metadata: false,
+    };
+    let client = crate::jobs::JobClient::new(&transport);
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "watch-gang".to_owned(),
+        run_id: Some(run_id),
+        found_on: "authority".to_owned(),
+        members: vec![
+            GangWatchMember {
+                job_id: dead.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(0),
+            },
+            GangWatchMember {
+                job_id: survivor.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(1),
+            },
+        ],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+    let (result, events) = capture_gang_watch(
+        &client,
+        std::slice::from_ref(&fixture.host),
+        &snapshot,
+        10,
+        false,
+    )
+    .await;
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
+    assert!(events.iter().any(|event| event.kind == "worker_exited"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "survivor_cancelled")
+    );
+    assert!(events.iter().any(|event| event.kind == "summary"));
+    assert_eq!(
+        transport
+            .cancel_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    fixture.cleanup();
+}
+
+/// Each input to the deferral, alone: a missing member defers policy until a
+/// worker exit is seen, and an unread member only without an incomplete poll.
+#[cfg(feature = "system")]
+#[test]
+fn gang_policy_defers_for_blocking_evidence_or_unexplained_absence() {
+    let unread = ["member unread".to_owned()];
+    let deferred = super::gang_policy_deferred;
+    assert!(!deferred(0, &[], false, false, false));
+    assert!(deferred(0, &[], false, true, true));
+    assert!(deferred(1, &[], false, false, false));
+    assert!(!deferred(1, &[], false, false, true));
+    assert!(deferred(0, &unread, false, false, true));
+    assert!(!deferred(0, &unread, true, false, true));
 }

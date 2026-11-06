@@ -207,6 +207,7 @@ fn host(name: &str, gpus: u32, slots_explicit: bool) -> Host {
         slots: if gpus == 0 { 2 } else { gpus },
         slots_explicit,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

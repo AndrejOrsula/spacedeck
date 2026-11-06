@@ -8,9 +8,6 @@ use crate::{
 #[cfg(test)]
 use crate::{placement_for, theme_for};
 
-#[cfg(all(feature = "native", unix))]
-use futures::FutureExt as _;
-
 #[cfg(feature = "native")]
 use std::time::Instant;
 
@@ -176,7 +173,9 @@ pub async fn run(
     restore_terminal_on_panic();
     let guard = TerminalGuard::enter()?;
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
-    let mut terminal = ratatui::Terminal::new(backend)?;
+    // `Terminal`'s drop shows the cursor and `eprintln!`s on failure, which
+    // panics once a hangup has closed stderr too. The guard shows the cursor.
+    let mut terminal = std::mem::ManuallyDrop::new(ratatui::Terminal::new(backend)?);
 
     let result = event_loop(&mut terminal, &mut app, ops.as_ref(), signals).await;
 
@@ -1800,7 +1799,18 @@ async fn event_loop(
     // Every way out, a failed draw or key read included, passes through
     // `leave`, so no approval in flight or revocation waiting is dropped
     // with the loop.
-    let outcome = drive(terminal, app, ops, &mut state, &mut signals).await;
+    let (mut input, mut input_events) = TerminalInput::start()?;
+    let outcome = drive(
+        terminal,
+        app,
+        ops,
+        &mut state,
+        &mut signals,
+        &mut input,
+        &mut input_events,
+    )
+    .await;
+    input.stop();
     state.revoke_queue.extend(state.retries.take_all());
     leave(
         app,
@@ -1829,6 +1839,148 @@ struct EventLoopState<'a> {
     sweep: Option<InFlight<'a>>,
     revoke_queue: std::collections::VecDeque<String>,
     retries: RevokeRetryClock,
+}
+
+#[cfg(feature = "native")]
+enum InputEvent {
+    Event(Event),
+    Hangup,
+    Error(std::io::Error),
+}
+
+#[cfg(feature = "native")]
+type InputSender = tokio::sync::mpsc::UnboundedSender<InputEvent>;
+
+#[cfg(feature = "native")]
+struct TerminalControl<'a> {
+    terminal: &'a mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    input: &'a TerminalInput,
+}
+
+/// Reads terminal events off the async executor, because crossterm's read
+/// never returns once the terminal is gone: signals and the draw that fails
+/// on the dead terminal must not wait behind it. The gate makes pausing for a foreground child wait for any current poll/read to
+/// finish, then keeps the reader out until the cockpit has taken the terminal
+/// back.
+#[cfg(feature = "native")]
+struct TerminalInput {
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+#[cfg(feature = "native")]
+impl TerminalInput {
+    fn start() -> std::io::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<InputEvent>)> {
+        use std::sync::atomic::AtomicBool;
+
+        let active = std::sync::Arc::new(AtomicBool::new(true));
+        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        spawn_input_reader(active.clone(), stopped.clone(), gate.clone(), sender)?;
+        Ok((
+            Self {
+                active,
+                stopped,
+                gate,
+            },
+            receiver,
+        ))
+    }
+
+    fn pause(&self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match self.gate.try_lock() {
+                Ok(guard) => {
+                    drop(guard);
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => {
+                    drop(error.into_inner());
+                    break;
+                }
+                Err(std::sync::TryLockError::WouldBlock)
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => break,
+            }
+        }
+    }
+
+    fn resume(&self) {
+        self.active
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Asks the reader to end. After a hangup the reader can stay inside
+    /// crossterm's retry loop until the process exits; every caller of the
+    /// cockpit exits right after `run` returns, so nothing waits for it.
+    fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Waits briefly for one terminal event and sends it on. `false` ends the
+/// reader: the terminal failed or nobody is listening.
+#[cfg(feature = "native")]
+fn forward_terminal_event(sender: &InputSender) -> bool {
+    let event = match event::poll(std::time::Duration::from_millis(200)) {
+        Ok(true) => event::read(),
+        Ok(false) => return true,
+        Err(error) => Err(error),
+    };
+    match event {
+        Ok(event) => sender.send(InputEvent::Event(event)).is_ok(),
+        Err(error) => {
+            let _ = sender.send(InputEvent::Error(error));
+            false
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+fn spawn_input_reader(
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate: std::sync::Arc<std::sync::Mutex<()>>,
+    sender: InputSender,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("spacedeck-terminal-input".to_owned())
+        .spawn(move || {
+            use std::sync::atomic::Ordering;
+
+            while !stopped.load(Ordering::Acquire) {
+                if !active.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                let _gate = gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !active.load(Ordering::Acquire) {
+                    continue;
+                }
+                if !forward_terminal_event(&sender) {
+                    break;
+                }
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+impl Drop for TerminalInput {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[cfg(feature = "native")]
@@ -1892,10 +2044,9 @@ async fn drive<'a>(
     ops: &'a dyn FleetOps,
     state: &mut EventLoopState<'a>,
     signals: &mut TerminalSignals,
+    input: &mut TerminalInput,
+    input_events: &mut tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(unix))]
-    let _ = signals;
-
     let mut fresh = Freshness::default();
     let mut last_refresh = Instant::now();
     let mut watch_heartbeat_due =
@@ -1983,24 +2134,19 @@ async fn drive<'a>(
         // keeps an idle cockpit from spinning the CPU.
         let poll_for =
             event_poll_timeout_millis(sweep.is_some(), action.is_some(), app.live.is_some());
-        if event::poll(std::time::Duration::from_millis(poll_for))?
-            && let Event::Key(key) = event::read()?
-            && handle_key_event(terminal, app, ops, action, sweep, revoke_queue, key).await?
-        {
-            return Ok(());
-        }
-
-        // External stop signals are quits, so the shared leave and terminal
-        // guard paths restore the terminal. Ctrl-C typed into the raw terminal
-        // remains a key event handled above.
-        #[cfg(unix)]
-        let terminated = signals.interrupt.recv().now_or_never().is_some()
-            || signals.hangup.recv().now_or_never().is_some()
-            || signals.terminate.recv().now_or_never().is_some();
-        #[cfg(not(unix))]
-        let terminated = false;
-        if terminated {
-            return Ok(());
+        let incoming = wait_for_input(input_events, signals, poll_for).await;
+        match incoming {
+            Some(InputEvent::Event(Event::Key(key))) => {
+                let mut controls = TerminalControl { terminal, input };
+                if handle_key_event(&mut controls, app, ops, action, sweep, revoke_queue, key)
+                    .await?
+                {
+                    return Ok(());
+                }
+            }
+            Some(InputEvent::Hangup) => return Ok(()),
+            None | Some(InputEvent::Event(_)) => {}
+            Some(InputEvent::Error(error)) => return Err(error.into()),
         }
 
         // Paused while a text field has focus and while a modal is up: a
@@ -2014,21 +2160,58 @@ async fn drive<'a>(
             && app.repeek
             && matches!(app.overlay, crate::app::Overlay::Detail { .. })
             && app.last_peek.is_some();
-        let idle =
-            app.input.is_none() && (matches!(app.overlay, crate::app::Overlay::None) || repeek);
-        if last_refresh.elapsed() >= ops.refresh_interval() && sweep.is_none() && idle {
-            last_refresh = Instant::now();
-            if let Some(now) = app.now_ms {
-                app.schedule_refresh(now, ops.refresh_interval());
-            }
-            *sweep = start_sweep(app, ops, repeek);
+        refresh_if_due(app, ops, sweep, &mut last_refresh, repeek);
+    }
+}
+
+#[cfg(feature = "native")]
+fn refresh_if_due<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    sweep: &mut Option<InFlight<'a>>,
+    last_refresh: &mut Instant,
+    repeek: bool,
+) {
+    let idle = app.input.is_none() && (matches!(app.overlay, crate::app::Overlay::None) || repeek);
+    if last_refresh.elapsed() >= ops.refresh_interval() && sweep.is_none() && idle {
+        *last_refresh = Instant::now();
+        if let Some(now) = app.now_ms {
+            app.schedule_refresh(now, ops.refresh_interval());
+        }
+        *sweep = start_sweep(app, ops, repeek);
+    }
+}
+
+#[cfg(feature = "native")]
+async fn wait_for_input(
+    input_events: &mut tokio::sync::mpsc::UnboundedReceiver<InputEvent>,
+    signals: &mut TerminalSignals,
+    poll_for: u64,
+) -> Option<InputEvent> {
+    #[cfg(unix)]
+    {
+        tokio::select! {
+            biased;
+            _ = signals.interrupt.recv() => Some(InputEvent::Hangup),
+            _ = signals.hangup.recv() => Some(InputEvent::Hangup),
+            _ = signals.terminate.recv() => Some(InputEvent::Hangup),
+            event = input_events.recv() => event,
+            () = tokio::time::sleep(std::time::Duration::from_millis(poll_for)) => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = signals;
+        tokio::select! {
+            event = input_events.recv() => event,
+            () = tokio::time::sleep(std::time::Duration::from_millis(poll_for)) => None,
         }
     }
 }
 
 #[cfg(feature = "native")]
 async fn handle_key_event<'a>(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    controls: &mut TerminalControl<'_>,
     app: &mut App,
     ops: &'a dyn FleetOps,
     action: &mut Option<InFlight<'a>>,
@@ -2081,7 +2264,9 @@ async fn handle_key_event<'a>(
             KeyOutcome::Quit => return Ok(true),
             // The one effect the event loop performs itself: it needs the
             // terminal, which `start` does not hold.
-            KeyOutcome::Exec { what, how } => hand_over(terminal, app, ops, &what, how).await?,
+            KeyOutcome::Exec { what, how } => {
+                hand_over(controls, app, ops, &what, how).await?;
+            }
             KeyOutcome::Done => {}
         }
     }
@@ -2260,7 +2445,7 @@ async fn abandon_inflight(
 /// screen are re-entered even when the command could not be started at all.
 #[cfg(feature = "native")]
 async fn hand_over(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    controls: &mut TerminalControl<'_>,
     app: &mut App,
     ops: &dyn FleetOps,
     what: &ExecTarget,
@@ -2298,6 +2483,7 @@ async fn hand_over(
 
     // The terminal changes hands: the same teardown as the end of the run,
     // and on the way back an error returns through `run`'s guard.
+    controls.input.pause();
     restore_terminal()?;
 
     println!("spacedeck: {label}  (exit to return to the cockpit)");
@@ -2309,8 +2495,9 @@ async fn hand_over(
         .and_then(|mut command| command.status().map_err(|error| error.to_string()));
 
     enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    terminal.clear()?;
+    execute!(controls.terminal.backend_mut(), EnterAlternateScreen)?;
+    controls.terminal.clear()?;
+    controls.input.resume();
 
     app.status = match outcome {
         Ok(status) if status.success() => format!("{label}: closed"),

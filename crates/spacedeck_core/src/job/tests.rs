@@ -134,6 +134,13 @@ fn a_job_id_round_trips() {
 }
 
 #[test]
+fn job_ids_are_within_the_ulid_value_range() {
+    assert!(JobId::parse("sd-80000000000000000000000000").is_err());
+    assert!(JobId::parse("sd-Z0000000000000000000000000").is_err());
+    assert!(JobId::parse("sd-7ZZZZZZZZZZZZZZZZZZZZZZZZZ").is_ok());
+}
+
+#[test]
 fn a_traversal_attempt_is_not_a_job_id() {
     // This is the reason `parse` exists: the id becomes a path component on
     // every target, and ids arrive from agents and HTTP requests.

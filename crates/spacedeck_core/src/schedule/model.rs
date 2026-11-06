@@ -169,6 +169,11 @@ pub struct DrainOptions {
     /// Tests may set a shorter interval and inject their own clock through
     /// [`drain_with_clock`](crate::schedule::drain_with_clock).
     pub capacity_refresh_interval: std::time::Duration,
+    /// How long a fleet occupied by other work may hold queued work before it
+    /// is reported unplaced. `None` keeps the barren-round stop, which a
+    /// resume wants: it answers now rather than waiting out another client.
+    /// A manifest window replaces this bound with the window's close.
+    pub occupied_wait: Option<std::time::Duration>,
     /// Coordinated run identity stamped into every target job record.
     pub run_id: Option<crate::run::RunId>,
 }
@@ -189,6 +194,7 @@ impl Default for DrainOptions {
             sampler: None,
             wall_clock: None,
             capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
+            occupied_wait: None,
             run_id: None,
         }
     }

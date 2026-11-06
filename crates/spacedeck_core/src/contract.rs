@@ -426,6 +426,7 @@ impl From<&crate::session::SessionError> for ErrorCode {
 
         match error {
             E::MalformedTarget { .. }
+            | E::EmptyName
             | E::MalformedName { .. }
             | E::ZellijOptionLikeName { .. } => Self::InvalidArguments,
             #[cfg(feature = "system")]

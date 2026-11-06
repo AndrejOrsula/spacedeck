@@ -14,7 +14,7 @@ use spacedeck_core::jobs::JobClient;
 use spacedeck_core::manifest::{Manifest, Prefer};
 use spacedeck_core::recovery::RecoveryState;
 use spacedeck_core::schedule::{
-    DrainObserver, DrainOptions, admit, choose, drain, read_capacity, read_placement,
+    Candidate, DrainObserver, DrainOptions, admit, choose, drain, read_capacity, read_placement,
 };
 use spacedeck_core::telemetry::Sampler;
 use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
@@ -31,6 +31,8 @@ enum Fault {
     Occupancy,
     Foreign,
     BusyForeign,
+    BusyRunner,
+    RunnerProbe,
     Sample,
     Disk,
     Unhealthy,
@@ -156,6 +158,22 @@ fn placement_answer(
             i32::from(matches!(fault, Some(Fault::Foreign | Fault::BusyForeign))),
         );
     }
+    if host.strict_runner {
+        text += &frame(
+            &marker,
+            "runner",
+            if fault == Some(Fault::BusyRunner) {
+                "12345\n"
+            } else {
+                ""
+            },
+            if fault == Some(Fault::RunnerProbe) {
+                127
+            } else {
+                0
+            },
+        );
+    }
     if script.contains("sd_disk()") {
         text += &frame(
             &marker,
@@ -256,6 +274,7 @@ fn hosts() -> Vec<Host> {
             slots: 1,
             slots_explicit: false,
             strict_gpu: n % 2 == 0,
+            strict_runner: n % 2 == 1,
             path: None,
             state_root: Some("/unused-private-fixture/state".to_owned()),
             mac: None,
@@ -399,6 +418,80 @@ async fn synthetic_hosts_hold_outside_the_window_without_contacting_any_host() {
         fleet.calls.lock().unwrap()
     );
     assert!(fleet.scripts.lock().unwrap().is_empty());
+}
+
+/// A running Actions job leaves no slot, and a host whose probe cannot answer
+/// is no candidate at all; a host that did not opt in never reads either.
+#[tokio::test]
+async fn strict_runner_hosts_yield_to_actions_jobs() {
+    let fleet = Fleet::default();
+    let client = JobClient::new(&fleet);
+    let hosts = hosts();
+    warm(&client, &hosts, &fleet).await;
+    let free = |room: &[Candidate<'_>], name: &str| {
+        room.iter().find(|c| c.host.name == name).map(|c| c.free)
+    };
+
+    *fleet.fault.lock().unwrap() = Some(("queue1".to_owned(), Fault::BusyRunner));
+    let room = read_capacity(&client, &hosts).await;
+    assert_eq!(free(&room, "queue1"), Some(0));
+    assert_eq!(free(&room, "queue3"), Some(1));
+
+    *fleet.fault.lock().unwrap() = Some(("queue1".to_owned(), Fault::RunnerProbe));
+    let room = read_capacity(&client, &hosts).await;
+    assert_eq!(free(&room, "queue1"), None);
+    assert_eq!(room.len(), 9);
+
+    *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::BusyRunner));
+    let room = read_capacity(&client, &hosts).await;
+    assert_eq!(free(&room, "queue2"), Some(1));
+
+    // Only a host that opted in pays for the probe.
+    for (host, probed) in [(&hosts[0], true), (&hosts[1], false)] {
+        fleet.scripts.lock().unwrap().clear();
+        read_capacity(&client, std::slice::from_ref(host)).await;
+        let scripts = fleet.scripts.lock().unwrap();
+        assert!(!scripts.is_empty());
+        assert_eq!(
+            scripts.iter().any(|script| script.contains("sd_runner()")),
+            probed,
+            "{}",
+            host.name
+        );
+    }
+}
+
+/// The probe through a real shell: `pgrep`'s no-match status is an answer,
+/// while its errors and its absence are not.
+#[test]
+fn busy_runner_script_separates_no_match_from_no_answer() {
+    let scratch = std::env::temp_dir().join(format!("sd-pgrep-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&scratch).unwrap();
+    let run = |path: &std::path::Path| {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(spacedeck_core::launch::BUSY_RUNNER_SCRIPT)
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    };
+    for (status, stdout, ok) in [(0, "12345\n", true), (1, "", true), (2, "", false)] {
+        let bin = scratch.join(format!("status-{status}"));
+        std::fs::create_dir(&bin).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '{}'\nexit {status}\n",
+            stdout.replace('\n', "\\n")
+        );
+        let pgrep = bin.join("pgrep");
+        std::fs::write(&pgrep, script).unwrap();
+        std::fs::set_permissions(&pgrep, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let output = run(&bin);
+        assert_eq!(output.status.success(), ok, "pgrep status {status}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout);
+    }
+    assert!(!run(&scratch).status.success(), "pgrep is missing");
+    std::fs::remove_dir_all(&scratch).unwrap();
 }
 
 #[tokio::test]

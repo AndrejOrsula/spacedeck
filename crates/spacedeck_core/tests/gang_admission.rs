@@ -19,6 +19,7 @@ fn host(name: &str, tags: &[&str], peer_addr: &str, slots: u32) -> Host {
         slots,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

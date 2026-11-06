@@ -168,6 +168,34 @@ fn a_host_without_machine_id_is_unsupported_and_names_the_refusal() {
 }
 
 #[test]
+fn empty_primary_machine_id_uses_the_fallback() {
+    let root = std::env::temp_dir().join(format!("sd-machine-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    let primary = root.join("machine-id");
+    let fallback = root.join("dbus-machine-id");
+    std::fs::write(&primary, "").unwrap();
+    std::fs::write(&fallback, "fallback-machine\n").unwrap();
+    let script = super::PROBE_SCRIPT
+        .replace("/etc/machine-id", primary.to_str().unwrap())
+        .replace("/var/lib/dbus/machine-id", fallback.to_str().unwrap());
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "machine_id=fallback-machine"),
+        "{stdout}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn the_no_setsid_warning_does_not_promise_run() {
     // Every face supervises a run and the supervision wrapper
     // refuses with `reason=no_setsid` before the payload starts, so a
@@ -376,6 +404,7 @@ async fn the_probe_script_runs_and_answers_on_this_machine() {
         slots: 1,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

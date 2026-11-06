@@ -505,6 +505,7 @@ impl JobClientError {
                 | crate::session::SessionError::MalformedPeek { host, .. } => Some(host),
                 crate::session::SessionError::Transport { source, .. } => Some(source.host()),
                 crate::session::SessionError::MalformedTarget { .. }
+                | crate::session::SessionError::EmptyName
                 | crate::session::SessionError::MalformedName { .. }
                 | crate::session::SessionError::ZellijOptionLikeName { .. } => None,
             },

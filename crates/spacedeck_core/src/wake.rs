@@ -24,11 +24,15 @@ pub const PORT: u16 = 9;
 ///
 /// A string that is not one of those, with what was expected.
 pub fn parse_mac(text: &str) -> Result<[u8; 6], String> {
+    let separators = [':', '-', '.']
+        .into_iter()
+        .filter(|separator| text.contains(*separator))
+        .count();
     let hex: String = text
         .chars()
         .filter(|c| !matches!(c, ':' | '-' | '.'))
         .collect();
-    if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    if separators > 1 || hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!(
             "{text:?} is not a MAC address; expected six hex pairs such as 02:aa:bb:12:34:56"
         ));
@@ -347,6 +351,7 @@ mod tests {
             slots: 1,
             slots_explicit: false,
             strict_gpu: false,
+            strict_runner: false,
             path: None,
             state_root: None,
             mac: mac.map(str::to_owned),
@@ -446,6 +451,11 @@ mod tests {
         assert!(parse_mac("02:aa:bb:12:34").is_err());
         assert!(parse_mac("zz:ec:ef:12:34:56").is_err());
         assert!(parse_mac("").is_err());
+    }
+
+    #[test]
+    fn mixed_mac_separators_are_refused() {
+        assert!(parse_mac("02:aa.bb:12:34:56").is_err());
     }
 
     #[test]

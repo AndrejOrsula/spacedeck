@@ -103,6 +103,7 @@ async fn run_real_drain() {
         slots: 1,
         slots_explicit: false,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: Some(target_root.to_string_lossy().into_owned()),
         mac: None,

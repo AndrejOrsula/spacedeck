@@ -692,6 +692,7 @@ fn host(name: &str, tags: &[&str], slots: u32) -> Host {
         slots,
         slots_explicit: true,
         strict_gpu: false,
+        strict_runner: false,
         path: None,
         state_root: None,
         mac: None,

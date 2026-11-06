@@ -162,6 +162,28 @@ fn ages_parse_in_every_shape_zellij_writes_them() {
 }
 
 #[test]
+fn malformed_age_units_and_overflow_have_no_timestamp() {
+    assert_eq!(parse_age("2ms"), None);
+    assert_eq!(parse_age("2fortnights"), None);
+    assert_eq!(
+        parse_age("18446744073709551616s"),
+        None,
+        "an integer beyond u64 is not a zero-second age"
+    );
+
+    let sessions = parse_list(
+        "now\t100\nzellij\tbad [Created 2ms ago] \nzellij\toverflow [Created 18446744073709551616s ago] \n",
+        0,
+    );
+    assert_eq!(sessions.len(), 2);
+    assert!(
+        sessions
+            .iter()
+            .all(|session| session.created_unix.is_none())
+    );
+}
+
+#[test]
 fn an_age_past_a_month_keeps_its_months_and_years() {
     // zellij writes the age with `humantime::format_duration`, which spends
     // whole 30.44-day months and 365.25-day years before it reaches days. A
@@ -187,8 +209,9 @@ fn ages_in_spelt_out_or_unseparated_units_still_parse() {
     assert_eq!(parse_age("2minutes 3seconds"), Some(123));
     // A digit after a unit starts the next term even with no space between.
     assert_eq!(parse_age("1h2m3"), Some(3_600 + 120 + 3));
-    // A unit nobody knows adds nothing and spoils nothing around it.
-    assert_eq!(parse_age("1h 5fortnights 2s"), Some(3_602));
+    // One unsupported unit invalidates the whole age instead of producing a
+    // plausible but too-small timestamp.
+    assert_eq!(parse_age("1h 5fortnights 2s"), None);
 }
 
 #[test]
@@ -1008,6 +1031,14 @@ fn a_name_with_a_control_character_is_refused() {
     assert!(check_name("work").is_ok());
     assert!(check_name("").is_err());
     assert!(check_name("a\nb").is_err());
+}
+
+#[test]
+fn empty_and_control_names_have_distinct_errors() {
+    let empty = check_name("").unwrap_err().to_string();
+    let control = check_name("a\nb").unwrap_err().to_string();
+    assert!(empty.contains("must not be empty"), "{empty}");
+    assert!(control.contains("control character"), "{control}");
 }
 
 #[test]
