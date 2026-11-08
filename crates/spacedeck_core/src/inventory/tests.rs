@@ -835,3 +835,30 @@ fn an_identity_compares_trimmed_with_machine_ids_ignoring_case() {
     };
     assert_eq!(name_only.mismatch(None, "queue-a1b2"), None);
 }
+
+#[test]
+fn host_windows_accept_whole_weekdays_and_reject_duplicates_and_unknown_fields() {
+    let good = r#"
+[hosts.fieldnode]
+addr = "fieldnode"
+window = { tz = "Europe/Paris", open = "18:00", close = "10:00", all_day = ["sat", "sun"] }
+"#;
+    let (_, inventory) = Inventory::from_toml(good).unwrap();
+    assert_eq!(
+        inventory
+            .get("fieldnode")
+            .unwrap()
+            .window
+            .as_ref()
+            .unwrap()
+            .all_day,
+        vec![Weekday::Sat, Weekday::Sun]
+    );
+    let duplicate = good.replace("\"sat\", \"sun\"", "\"sat\", \"sat\"");
+    let error = Inventory::from_toml(&duplicate).unwrap_err();
+    assert!(matches!(error, InventoryError::BadWindow { .. }));
+    assert!(error.to_string().contains("all_day names sat twice"));
+    let unknown = good.replace("all_day =", "all_days =");
+    let error = Inventory::from_toml(&unknown).unwrap_err().to_string();
+    assert!(error.contains("unknown field `all_days`"), "{error}");
+}

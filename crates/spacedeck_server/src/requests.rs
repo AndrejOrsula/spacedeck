@@ -243,8 +243,8 @@ pub struct RunArgs {
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
     /// Run on one host chosen from the set instead of on all of them, as
-    /// `spacedeck run --pick` does. A weekday reservation and a
-    /// pinned identity come first, then `window`, `min_disk_avail` and
+    /// `spacedeck run --pick` does. A weekday reservation and
+    /// `window` come first, then a pinned identity, then `min_disk_avail` and
     /// `unattended`, then a free slot; among the hosts left the one with the
     /// fewest free slots wins, `prefer` breaking a tie and then the host
     /// name. The answer names the choice and every excluded host in
@@ -252,10 +252,11 @@ pub struct RunArgs {
     /// `no_eligible_host` with the exclusions as `excluded`. A run holds no
     /// slot lease, so two picks at once can choose the same host.
     pub pick: Option<bool>,
-    /// With `pick`, a daily local-time window the pick must fall in, as a
+    /// With `pick`, a local-time window the pick must fall in, as a
     /// manifest writes it: `{"tz": "Europe/Paris", "open": "22:00",
-    /// "close": "06:00"}`. Outside it every host is excluded and none is
-    /// contacted.
+    /// "close": "06:00"}`. Optional `"all_day": ["sat", "sun"]` also opens
+    /// those entire local weekdays; the daily hours and whole days form a
+    /// union. Outside it every host is excluded and none is contacted.
     pub window: Option<Window>,
     /// With `pick`, the free disk space a host needs where the command runs
     /// (`cwd`, else the home directory), as `200G` or `512M`.
@@ -513,7 +514,48 @@ pub struct ResumeArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResumeArgs, SubmitArgs};
+    use super::{ResumeArgs, RunArgs, SubmitArgs};
+
+    #[test]
+    fn run_windows_accept_whole_weekdays_and_bind_them_to_the_pick() {
+        let value = serde_json::json!({
+            "hosts": "fieldnode", "command": ["true"], "pick": true,
+            "window": {"tz": "Europe/Paris", "open": "18:00", "close": "10:00", "all_day": ["sat", "sun"]}
+        });
+        let args: RunArgs = serde_json::from_value(value.clone()).expect("weekday window request");
+        let options = args
+            .pick_keys()
+            .options()
+            .expect("valid pick")
+            .expect("picked run");
+        assert_eq!(options.window, args.window);
+        assert_eq!(
+            serde_json::to_value(&args).expect("serialized request")["window"],
+            value["window"]
+        );
+        let mut duplicate = value.clone();
+        duplicate["window"]["all_day"] = serde_json::json!(["sat", "sat"]);
+        let args: RunArgs =
+            serde_json::from_value(duplicate).expect("duplicate parses before validation");
+        assert!(args.pick_keys().options().is_err());
+        let mut unknown = value;
+        unknown["window"]["all_days"] = serde_json::json!(["sat"]);
+        assert!(serde_json::from_value::<RunArgs>(unknown).is_err());
+        let schema = serde_json::to_value(schemars::schema_for!(RunArgs)).expect("request schema");
+        assert!(
+            schema["$defs"]["Window"]["properties"]
+                .get("all_day")
+                .is_some()
+        );
+        // schemars spells a documented unit enum as one `const` per variant.
+        let days: Vec<&str> = schema["$defs"]["Weekday"]["oneOf"]
+            .as_array()
+            .expect("weekday variants")
+            .iter()
+            .filter_map(|variant| variant["const"].as_str())
+            .collect();
+        assert_eq!(days, ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]);
+    }
 
     #[test]
     fn submit_plan_run_id_is_optional_and_round_trips() {

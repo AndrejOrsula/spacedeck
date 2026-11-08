@@ -40,6 +40,20 @@ the next opening. `copy`, push `sync` profiles, `wake`, `shell` and `attach`
 refuse the same way. Wait for it; work already running is unaffected and
 stays readable through status, jobs, logs, peek and `fetch`, and
 cancellable.
+
+Manifest and inventory windows accept `all_day` weekdays in addition to daily
+hours. For example, fieldnode's weekend CI window is:
+
+```toml
+window = { tz = "Europe/Paris", open = "18:00", close = "10:00", all_day = ["sat", "sun"] }
+```
+
+This closes only Monday–Friday 10:00–18:00 local time; Friday 18:00 through
+Monday 10:00 stays open, including DST weekends. Weekdays are `mon` through
+`sun`, without duplicates. Omitting `all_day` or using `[]` keeps daily hours.
+MCP/HTTP structured windows accept the same field; the CLI's
+`--window TZ,HH:MM,HH:MM` flag still specifies daily hours only.
+
 Manifest `require` uses bare tags. MCP/HTTP offer no `--unsafe-any-host` override.
 Caps cannot be raised by a call. A missing prerequisite is a refusal, not a
 reason to bypass the safety rail.

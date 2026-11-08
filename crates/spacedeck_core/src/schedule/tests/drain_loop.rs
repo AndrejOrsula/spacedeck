@@ -1881,6 +1881,7 @@ async fn a_closed_host_window_holds_a_drain_until_it_opens() {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
+        all_day: Vec::new(),
     });
     let transport = crate::transport::LocalTransport::new();
     let client = JobClient::new(&transport);
@@ -1948,6 +1949,7 @@ async fn a_window_that_closes_during_a_round_launches_nothing_after_it() {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
+        all_day: Vec::new(),
     });
     let transport = crate::transport::LocalTransport::new();
     let client = JobClient::new(&transport);
@@ -2075,6 +2077,7 @@ async fn drain_windowed_through(
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
+        all_day: Vec::new(),
     });
     let transport = crate::transport::LocalTransport::new();
     let client = JobClient::new(&transport);
@@ -3223,6 +3226,7 @@ async fn a_held_queue_is_unplaced_with_the_window_reason_when_the_drain_does_not
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
+        all_day: Vec::new(),
     };
     let unusable = crate::manifest::Window {
         tz: "Not/A_Zone".to_owned(),
@@ -4233,6 +4237,7 @@ async fn a_closed_round_never_counts_toward_the_barren_bound() {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
+        all_day: Vec::new(),
     });
     planned[0].require = vec!["absent-tag".to_owned()];
     let answers = PollAnswers::with_room(vec![poll_row(

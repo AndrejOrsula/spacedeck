@@ -415,7 +415,7 @@ pub(super) struct RunArgs {
     /// Run on one host chosen from the set instead of on all of them.
     ///
     /// The choice is a matrix job's placement for one slot. A weekday
-    /// reservation and a pinned identity come first, then `--window`,
+    /// reservation and `--window` come first, then a pinned identity, then
     /// `--min-disk-avail` and `--unattended-idle-hours`, then a free slot;
     /// among the hosts left, the one with the fewest free slots wins,
     /// `--prefer` breaking a tie and then the host name. The chosen host and

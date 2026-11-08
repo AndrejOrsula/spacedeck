@@ -691,14 +691,14 @@ Run one command across a host set and fold identical answers together.
 | `hosts` | `string` | yes | Host-set expression. |
 | `max_concurrent` | `integer` | no | Hosts to operate on at once. May lower the configured cap, never raise. |
 | `min_disk_avail` | `string` | no | With `pick`, the free disk space a host needs where the command runs (`cwd`, else the home directory), as `200G` or `512M`. |
-| `pick` | `boolean` | no | Run on one host chosen from the set instead of on all of them, as `spacedeck run --pick` does. A weekday reservation and a pinned identity come first, then `window`, `min_disk_avail` and `unattended`, then a free slot; among the hosts left the one with the fewest free slots wins, `prefer` breaking a tie and then the host name. The answer names the choice and every excluded host in `placement`; with no host admitted nothing runs, and the refusal is `no_eligible_host` with the exclusions as `excluded`. A run holds no slot lease, so two picks at once can choose the same host. |
+| `pick` | `boolean` | no | Run on one host chosen from the set instead of on all of them, as `spacedeck run --pick` does. A weekday reservation and `window` come first, then a pinned identity, then `min_disk_avail` and `unattended`, then a free slot; among the hosts left the one with the fewest free slots wins, `prefer` breaking a tie and then the host name. The answer names the choice and every excluded host in `placement`; with no host admitted nothing runs, and the refusal is `no_eligible_host` with the exclusions as `excluded`. A run holds no slot lease, so two picks at once can choose the same host. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without running anything. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `prefer` | `string` | no | With `pick`, which of equally free hosts to take: `most-disk`, `least-loaded`, `coolest` or `fewest-jobs`. |
 | `script` | `string` | no | A shell script to run instead of a command: the body itself, not a path. It runs under `sh` with `set -e`, so the first failing line ends it and is the host's exit status. At most 65536 bytes. One of `command` and `script`, never both. |
 | `timeout_secs` | `integer` | no | Seconds before a host is given up on. Zero means no limit. |
 | `unattended` | `object` | no | With `pick`, exclude a host where another account's interactive session has been idle for less than `idle_hours`; `0` excludes a host with any such session. |
-| `window` | `object` | no | With `pick`, a daily local-time window the pick must fall in, as a manifest writes it: `{"tz": "Europe/Paris", "open": "22:00", "close": "06:00"}`. Outside it every host is excluded and none is contacted. |
+| `window` | `object` | no | With `pick`, a local-time window the pick must fall in, as a manifest writes it: `{"tz": "Europe/Paris", "open": "22:00", "close": "06:00"}`. Optional `"all_day": ["sat", "sun"]` also opens those entire local weekdays; the daily hours and whole days form a union. Outside it every host is excluded and none is contacted. |
 
 Answers one of these shapes:
 

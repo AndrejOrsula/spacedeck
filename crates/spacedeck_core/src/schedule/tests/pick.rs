@@ -37,6 +37,7 @@ fn night() -> Window {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
+        all_day: Vec::new(),
     }
 }
 

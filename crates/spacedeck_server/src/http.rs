@@ -535,7 +535,8 @@ struct RunBody {
     plan_token: Option<String>,
     /// Run on one host chosen from the set, as `run --pick`.
     pick: Option<bool>,
-    /// With `pick`, the daily window, as a manifest's `{tz, open, close}`.
+    /// With `pick`, the manifest window `{tz, open, close}` and optional
+    /// `all_day` weekdays, open in addition to the daily hours.
     window: Option<spacedeck::manifest::Window>,
     /// With `pick`, the free-disk floor where the command runs, as `200G`.
     min_disk_avail: Option<String>,

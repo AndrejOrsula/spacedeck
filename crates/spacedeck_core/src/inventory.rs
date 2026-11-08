@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::hostset::{HostCatalog, HostSetError, expand_rangeset};
 use crate::manifest::Window;
 
+// Preserve the public path after sharing weekdays with windows.
+pub use crate::manifest::Weekday;
+
 /// The tag that removes a host from `@all` and from every exec verb.
 ///
 /// Used for hosts that are in the inventory only so `sync` can reach them —
@@ -557,7 +560,9 @@ pub struct HostSpec {
     /// The local hours in which spacedeck may start anything here.
     ///
     /// `window = { tz = "Europe/Paris", open = "22:00", close = "06:00" }`
-    /// is a manifest `window` for every request: outside it, placement,
+    /// accepts optional `all_day = ["sat", "sun"]` to open those entire local
+    /// weekdays in addition to the daily hours. It is a manifest `window`
+    /// for every request: outside it, placement,
     /// `run` and workflow stages skip or refuse the host, judged on this
     /// client's clock in `tz` at each placement. Unlike `reserve`, naming
     /// the host exactly does not override it. Work already launched keeps
@@ -639,55 +644,6 @@ impl Reservation {
             seen.push(*day);
         }
         Ok(())
-    }
-}
-
-/// A day of the week, as a [`Reservation`] names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Weekday {
-    /// Monday.
-    Mon,
-    /// Tuesday.
-    Tue,
-    /// Wednesday.
-    Wed,
-    /// Thursday.
-    Thu,
-    /// Friday.
-    Fri,
-    /// Saturday.
-    Sat,
-    /// Sunday.
-    Sun,
-}
-
-impl Weekday {
-    /// The inventory spelling: `mon` to `sun`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mon => "mon",
-            Self::Tue => "tue",
-            Self::Wed => "wed",
-            Self::Thu => "thu",
-            Self::Fri => "fri",
-            Self::Sat => "sat",
-            Self::Sun => "sun",
-        }
-    }
-
-    #[cfg(feature = "system")]
-    const fn from_civil(day: jiff::civil::Weekday) -> Self {
-        match day {
-            jiff::civil::Weekday::Monday => Self::Mon,
-            jiff::civil::Weekday::Tuesday => Self::Tue,
-            jiff::civil::Weekday::Wednesday => Self::Wed,
-            jiff::civil::Weekday::Thursday => Self::Thu,
-            jiff::civil::Weekday::Friday => Self::Fri,
-            jiff::civil::Weekday::Saturday => Self::Sat,
-            jiff::civil::Weekday::Sunday => Self::Sun,
-        }
     }
 }
 

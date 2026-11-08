@@ -210,6 +210,7 @@ fn night_window() -> crate::manifest::Window {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
+        all_day: Vec::new(),
     }
 }
 
@@ -901,4 +902,32 @@ fn the_recorder_writes_the_ledger_line_and_still_calls_the_face() {
         "the face's own observer still runs; the recorder wraps it rather than replacing it"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_host_window_admits_weekend_ci_and_closes_on_weekday_mornings() {
+    let (_, inventory) = crate::inventory::Inventory::from_toml(
+        r#"
+[hosts.fieldnode]
+addr = "fieldnode"
+window = { tz = "Europe/Paris", open = "18:00", close = "10:00", all_day = ["sat", "sun"] }
+"#,
+    )
+    .unwrap();
+    let host = inventory.get("fieldnode").unwrap();
+    for (now, closed) in [
+        ("2026-11-06T17:59:00+01:00", true),
+        ("2026-11-06T18:00:00+01:00", false),
+        ("2026-11-07T13:00:00+01:00", false),
+        ("2026-11-09T09:59:00+01:00", false),
+        ("2026-11-09T10:00:00+01:00", true),
+        ("2026-10-25T13:00:00+01:00", false),
+    ] {
+        let now = now.parse().unwrap();
+        assert_eq!(placement::window_reason(host, now).is_some(), closed);
+        assert_eq!(
+            placement::reservation_reason(host, "@all", now).is_some(),
+            closed
+        );
+    }
 }

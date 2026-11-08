@@ -107,7 +107,7 @@ impl Grant {
 pub struct PickKeys<'a> {
     /// Whether to run on one chosen host.
     pub pick: Option<bool>,
-    /// The daily window, in its manifest spelling.
+    /// The local-time window, including optional whole weekdays, in its manifest spelling.
     pub window: Option<&'a spacedeck::manifest::Window>,
     /// The free-disk floor, as a size such as `200G`.
     pub min_disk_avail: Option<&'a str>,

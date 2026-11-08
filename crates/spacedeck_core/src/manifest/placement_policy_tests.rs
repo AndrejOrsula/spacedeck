@@ -1,6 +1,4 @@
-#[cfg(feature = "system")]
-use super::Window;
-use super::{DISK_PATHS_BUDGET, Manifest, ManifestError, Prefer};
+use super::{DISK_PATHS_BUDGET, Manifest, ManifestError, Prefer, Weekday, Window};
 
 fn document(keys: &str, gang: bool) -> Manifest {
     Manifest::from_toml(&format!(
@@ -343,6 +341,7 @@ fn window(open: &str, close: &str) -> Window {
         tz: "Europe/Paris".to_owned(),
         open: open.to_owned(),
         close: close.to_owned(),
+        all_day: Vec::new(),
     }
 }
 
@@ -428,4 +427,194 @@ fn next_open_uses_civil_days_and_dst_transitions() {
             .timestamp(),
         "2026-03-29T01:00Z".parse::<jiff::Timestamp>().unwrap()
     );
+}
+
+#[test]
+fn whole_weekdays_validate_and_round_trip_without_changing_empty_windows() {
+    let old = r#"{"tz":"Europe/Paris","open":"18:00","close":"10:00"}"#;
+    let empty: Window = serde_json::from_str(old).unwrap();
+    assert!(empty.all_day.is_empty());
+    assert_eq!(serde_json::to_string(&empty).unwrap(), old);
+    assert_eq!(
+        toml::from_str::<Window>(&toml::to_string(&empty).unwrap()).unwrap(),
+        empty
+    );
+    assert!(!toml::to_string(&empty).unwrap().contains("all_day"));
+    let explicit_empty: Window =
+        serde_json::from_str(&old.replace('}', r#", "all_day": []}"#)).unwrap();
+    assert_eq!(explicit_empty, empty);
+
+    let mut weekend = empty;
+    weekend.all_day = vec![Weekday::Sat, Weekday::Sun];
+    assert!(weekend.validate().is_ok());
+    assert_eq!(
+        serde_json::from_str::<Window>(&serde_json::to_string(&weekend).unwrap()).unwrap(),
+        weekend
+    );
+    assert_eq!(
+        toml::from_str::<Window>(&toml::to_string(&weekend).unwrap()).unwrap(),
+        weekend
+    );
+    assert!(document(
+        "window = { tz = 'Europe/Paris', open = '18:00', close = '10:00', all_day = ['sat', 'sun'] }", false
+    ).validate().is_ok());
+    weekend.all_day.push(Weekday::Sat);
+    assert_eq!(weekend.validate().unwrap_err(), "all_day names sat twice");
+    assert!(
+        document(
+            "window = { tz = 'UTC', open = '18:00', close = '10:00', all_day = ['sat', 'sat'] }",
+            false
+        )
+        .validate()
+        .is_err()
+    );
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn discovery_window_is_continuous_from_friday_evening_to_monday_morning() {
+    let mut fieldnode = window("18:00", "10:00");
+    fieldnode.all_day = vec![Weekday::Sat, Weekday::Sun];
+    for (now, inside) in [
+        ("2026-11-06T17:59:00+01:00", false),
+        ("2026-11-06T18:00:00+01:00", true),
+        ("2026-11-07T13:00:00+01:00", true),
+        ("2026-11-08T13:00:00+01:00", true),
+        ("2026-11-09T09:59:00+01:00", true),
+        ("2026-11-09T10:00:00+01:00", false),
+        // The 25-hour Sunday when Paris returns to standard time.
+        ("2026-10-25T00:00:00+02:00", true),
+        ("2026-10-25T02:30:00+02:00", true),
+        ("2026-10-25T02:30:00+01:00", true),
+        ("2026-10-25T13:00:00+01:00", true),
+        ("2026-10-25T23:59:59+01:00", true),
+        ("2026-10-26T10:00:00+01:00", false),
+    ] {
+        assert_eq!(
+            fieldnode.contains(now.parse().unwrap()).unwrap(),
+            inside,
+            "{now}"
+        );
+    }
+    for (now, expected) in [
+        ("2026-11-09T10:00:00+01:00", "2026-11-09T18:00:00+01:00"),
+        ("2026-11-06T12:00:00+01:00", "2026-11-06T18:00:00+01:00"),
+        ("2026-11-07T13:00:00+01:00", "2026-11-07T13:00:00+01:00"),
+    ] {
+        assert_eq!(
+            fieldnode
+                .next_open(now.parse().unwrap())
+                .unwrap()
+                .timestamp(),
+            expected.parse::<jiff::Timestamp>().unwrap()
+        );
+    }
+    for (now, expected) in [
+        ("2026-11-06T18:00:00+01:00", "2026-11-09T10:00:00+01:00"),
+        ("2026-11-07T13:00:00+01:00", "2026-11-09T10:00:00+01:00"),
+        ("2026-10-24T13:00:00+02:00", "2026-10-26T10:00:00+01:00"),
+        ("2026-03-28T13:00:00+01:00", "2026-03-30T10:00:00+02:00"),
+    ] {
+        assert_eq!(
+            fieldnode
+                .next_close(now.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .timestamp(),
+            expected.parse::<jiff::Timestamp>().unwrap()
+        );
+    }
+    assert_eq!(
+        fieldnode
+            .verdict("2026-11-07T13:00:00+01:00".parse().unwrap())
+            .unwrap(),
+        "open until 10:00 (2026-11-09T10:00+01:00)"
+    );
+    let daily = window("18:00", "10:00");
+    assert!(
+        !daily
+            .contains("2026-11-07T13:00:00+01:00".parse().unwrap())
+            .unwrap()
+    );
+    assert_eq!(
+        daily
+            .verdict("2026-11-07T19:00:00+01:00".parse().unwrap())
+            .unwrap(),
+        "open until 10:00"
+    );
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn whole_weekdays_open_and_close_at_civil_day_boundaries() {
+    let mut day = window("08:00", "17:00");
+    day.all_day = vec![Weekday::Sun];
+    for (now, expected) in [
+        ("2026-10-24T17:00:00+02:00", "2026-10-25T00:00:00+02:00"),
+        ("2026-03-28T17:00:00+01:00", "2026-03-29T00:00:00+01:00"),
+    ] {
+        let next = day.next_open(now.parse().unwrap()).unwrap();
+        assert_eq!(
+            next.timestamp(),
+            expected.parse::<jiff::Timestamp>().unwrap()
+        );
+        let verdict = day.verdict(now.parse().unwrap()).unwrap();
+        assert!(verdict.contains("opens 00:00"), "{verdict}");
+    }
+    for (now, expected) in [
+        ("2026-10-25T00:00:00+02:00", "2026-10-26T00:00:00+01:00"),
+        ("2026-03-29T00:00:00+01:00", "2026-03-30T00:00:00+02:00"),
+    ] {
+        assert_eq!(
+            day.next_close(now.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .timestamp(),
+            expected.parse::<jiff::Timestamp>().unwrap()
+        );
+        assert!(!day.contains(expected.parse().unwrap()).unwrap());
+    }
+    // A zone whose spring DST transition skips midnight.
+    day.tz = "America/Sao_Paulo".to_owned();
+    assert_eq!(
+        day.next_open("2015-10-17T17:00:00-03:00".parse().unwrap())
+            .unwrap()
+            .timestamp(),
+        "2015-10-18T01:00:00-02:00"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+    );
+    day.all_day = vec![
+        Weekday::Mon,
+        Weekday::Tue,
+        Weekday::Wed,
+        Weekday::Thu,
+        Weekday::Fri,
+        Weekday::Sat,
+        Weekday::Sun,
+    ];
+    let now = "2026-11-07T13:00Z".parse().unwrap();
+    assert!(day.next_close(now).unwrap().is_none());
+    assert_eq!(day.next_open(now).unwrap().timestamp(), now);
+    assert_eq!(day.verdict(now).unwrap(), "always open");
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn closing_edges_include_dst_gaps_folds_and_clock_jump_exits() {
+    for (open, close, now, expected) in [
+        ("01:00", "02:30", "2026-03-29T00:30Z", "2026-03-29T01:00Z"),
+        ("02:15", "03:30", "2026-10-25T00:30Z", "2026-10-25T01:00Z"),
+        ("01:00", "02:30", "2026-10-25T01:15Z", "2026-10-25T01:30Z"),
+    ] {
+        let daily = window(open, close);
+        assert_eq!(
+            daily
+                .next_close(now.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .timestamp(),
+            expected.parse::<jiff::Timestamp>().unwrap()
+        );
+    }
 }

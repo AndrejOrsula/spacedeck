@@ -14,7 +14,7 @@ use super::{Candidate, Exclusion};
 /// manifest would carry, and the directory the command runs in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PickOptions {
-    /// A daily local-time window the pick must fall in; outside it every
+    /// A local-time window, including optional whole weekdays; outside it every
     /// host is excluded and none is contacted.
     pub window: Option<Window>,
     /// Free-disk floor and foreign-session rule, as a manifest's.
@@ -29,8 +29,8 @@ pub struct PickOptions {
 impl PickOptions {
     /// The manifest options accepted by the MCP `run` tool and
     /// `POST /api/v1/run`: the window is
-    /// checked as a manifest's is, a loadable timezone and two distinct
-    /// strict times, and the floor is a size such as `200G`.
+    /// checked as a manifest's is: a loadable timezone, two distinct strict
+    /// times and no duplicate whole weekdays. The floor is a size such as `200G`.
     ///
     /// # Errors
     ///
@@ -47,6 +47,9 @@ impl PickOptions {
             window
                 .contains(jiff::Timestamp::now())
                 .map_err(|error| error.to_string())?;
+            window
+                .validate()
+                .map_err(|message| format!("window: {message}"))?;
         }
         let min_disk_kib = min_disk_avail
             .map(|raw| {

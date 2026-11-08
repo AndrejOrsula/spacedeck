@@ -1067,6 +1067,7 @@ pub(super) fn parse_window(raw: &str) -> Result<spacedeck::manifest::Window, Str
         tz: (*tz).to_owned(),
         open: (*open).to_owned(),
         close: (*close).to_owned(),
+        all_day: Vec::new(),
     };
     window
         .contains(jiff::Timestamp::now())

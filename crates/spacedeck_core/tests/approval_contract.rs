@@ -179,6 +179,7 @@ fn a_picked_run_binds_its_policy_and_an_unpicked_run_is_unchanged() {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
+        all_day: Vec::new(),
     };
     let policy = PickOptions::from_keys(
         Some(night.clone()),
@@ -200,6 +201,21 @@ fn a_picked_run_binds_its_policy_and_an_unpicked_run_is_unchanged() {
     );
     assert_ne!(baseline, unpicked);
     assert_ne!(picked(&PickOptions::default()), unpicked);
+
+    let mut weekend = night.clone();
+    weekend.all_day = vec![
+        spacedeck_core::manifest::Weekday::Sat,
+        spacedeck_core::manifest::Weekday::Sun,
+    ];
+    let extended = PickOptions {
+        window: Some(weekend),
+        ..policy.clone()
+    };
+    assert_eq!(
+        picked(&extended)["pick"]["window"]["all_day"],
+        serde_json::json!(["sat", "sun"])
+    );
+    assert_ne!(baseline, picked(&extended));
 
     let mut later = night;
     later.open = "23:00".to_owned();
@@ -256,6 +272,7 @@ fn malformed_pick_keys_are_refused_with_the_key_named() {
                 tz: "Mars/Olympus_Mons".to_owned(),
                 open: "22:00".to_owned(),
                 close: "06:00".to_owned(),
+                all_day: Vec::new(),
             }),
             None,
             "window:",
@@ -265,6 +282,7 @@ fn malformed_pick_keys_are_refused_with_the_key_named() {
                 tz: "UTC".to_owned(),
                 open: "22:00".to_owned(),
                 close: "22:00".to_owned(),
+                all_day: Vec::new(),
             }),
             None,
             "window:",

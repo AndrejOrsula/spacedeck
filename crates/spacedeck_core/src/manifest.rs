@@ -114,7 +114,58 @@ impl std::fmt::Display for Prefer {
     }
 }
 
-/// Daily local-time placement window; opening is inclusive, closing exclusive.
+/// A weekday used by local-time windows and inventory reservations.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    /// Monday.
+    Mon,
+    /// Tuesday.
+    Tue,
+    /// Wednesday.
+    Wed,
+    /// Thursday.
+    Thu,
+    /// Friday.
+    Fri,
+    /// Saturday.
+    Sat,
+    /// Sunday.
+    Sun,
+}
+
+impl Weekday {
+    /// The configuration spelling: `mon` to `sun`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mon => "mon",
+            Self::Tue => "tue",
+            Self::Wed => "wed",
+            Self::Thu => "thu",
+            Self::Fri => "fri",
+            Self::Sat => "sat",
+            Self::Sun => "sun",
+        }
+    }
+
+    #[cfg(feature = "system")]
+    pub(crate) const fn from_civil(day: jiff::civil::Weekday) -> Self {
+        match day {
+            jiff::civil::Weekday::Monday => Self::Mon,
+            jiff::civil::Weekday::Tuesday => Self::Tue,
+            jiff::civil::Weekday::Wednesday => Self::Wed,
+            jiff::civil::Weekday::Thursday => Self::Thu,
+            jiff::civil::Weekday::Friday => Self::Fri,
+            jiff::civil::Weekday::Saturday => Self::Sat,
+            jiff::civil::Weekday::Sunday => Self::Sun,
+        }
+    }
+}
+
+/// Local-time placement window: daily hours plus optional whole weekdays.
+/// Opening is inclusive, closing exclusive.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,17 +176,28 @@ pub struct Window {
     pub open: String,
     /// Closing wall-clock time, strictly HH:MM; an earlier time wraps midnight.
     pub close: String,
+    /// Whole local weekdays to open in addition to the daily hours: `mon` to
+    /// `sun`, none twice. Each runs from local start of day to the next local
+    /// start of day, including DST changes. Absent or empty keeps daily hours.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_day: Vec<Weekday>,
 }
 
 impl Window {
     /// Checks the shape a manifest or an inventory host accepts: a
     /// timezone, distinct strictly HH:MM times and, with `system`, a zone
-    /// this system can load.
+    /// this system can load. Whole weekdays must not repeat.
     pub(crate) fn validate(&self) -> Result<(), String> {
         let open = wall_minutes(&self.open);
         let close = wall_minutes(&self.close);
         if self.tz.trim().is_empty() || open.is_none() || close.is_none() || open == close {
             return Err("window needs a timezone and distinct HH:MM open/close times".to_owned());
+        }
+        let mut seen = BTreeSet::new();
+        for day in &self.all_day {
+            if !seen.insert(day) {
+                return Err(format!("all_day names {} twice", day.as_str()));
+            }
         }
         #[cfg(feature = "system")]
         self.timezone().map_err(|error| error.to_string())?;
@@ -155,6 +217,7 @@ impl Window {
             tz: "UTC".to_owned(),
             open: at(2),
             close: at(3),
+            all_day: Vec::new(),
         }
     }
 }
@@ -216,48 +279,89 @@ impl Window {
         let local = now.to_zoned(self.timezone()?);
         let minute = u16::try_from(local.hour()).map_err(|_| WindowError::invalid())? * 60
             + u16::try_from(local.minute()).map_err(|_| WindowError::invalid())?;
-        Ok(if open < close {
+        let daily_open = if open < close {
             minute >= open && minute < close
         } else {
             minute >= open || minute < close
-        })
+        };
+        Ok(daily_open || self.all_day.contains(&Weekday::from_civil(local.weekday())))
     }
 
     /// Next opening at or after `now`, using civil days rather than 24-hour spans.
     ///
     /// Repeated openings use the next occurrence. A skipped opening starts at
     /// the DST transition if the resulting wall time is inside the window;
-    /// a wholly skipped window waits until the next civil day.
+    /// a wholly skipped window waits until the next civil day. With whole
+    /// weekdays configured, returns `now` if the union is already open.
     ///
     /// # Errors
     /// Returns an error for invalid configuration or out-of-range date arithmetic.
     pub fn next_open(&self, now: jiff::Timestamp) -> Result<jiff::Zoned, WindowError> {
-        let (open, _) = self.edges()?;
+        // Keep the historical next daily opening when no weekdays are set.
+        if !self.all_day.is_empty() && self.contains(now)? {
+            return Ok(now.to_zoned(self.timezone()?));
+        }
+        self.next_edge(now, true)
+    }
+
+    /// Earliest instant at or after `now` where the window is closed.
+    /// Returns `now` if already closed, or `None` if all seven days are open.
+    ///
+    /// # Errors
+    /// Returns an error for invalid configuration or out-of-range date arithmetic.
+    pub fn next_close(&self, now: jiff::Timestamp) -> Result<Option<jiff::Zoned>, WindowError> {
+        if !self.contains(now)? {
+            return Ok(Some(now.to_zoned(self.timezone()?)));
+        }
+        if self.all_day.iter().copied().collect::<BTreeSet<_>>().len() == 7 {
+            return Ok(None);
+        }
+        self.next_edge(now, false).map(Some)
+    }
+
+    fn next_edge(&self, now: jiff::Timestamp, opening: bool) -> Result<jiff::Zoned, WindowError> {
+        let (open, close) = self.edges()?;
+        let edge = if opening { open } else { close };
         let tz = self.timezone()?;
         let mut date = now.to_zoned(tz.clone()).date();
-        let hour = i8::try_from(open / 60).map_err(|_| WindowError::invalid())?;
-        let minute = i8::try_from(open % 60).map_err(|_| WindowError::invalid())?;
+        let hour = i8::try_from(edge / 60).map_err(|_| WindowError::invalid())?;
+        let minute = i8::try_from(edge % 60).map_err(|_| WindowError::invalid())?;
         let mut best = loop {
             let civil = date.at(hour, minute, 0, 0);
             let ambiguous = tz.to_ambiguous_zoned(civil);
-            let candidate = [ambiguous.clone().earlier()?, ambiguous.later()?]
-                .into_iter()
-                .filter(|candidate| candidate.datetime() == civil && candidate.timestamp() >= now)
-                .min_by_key(jiff::Zoned::timestamp);
+            let mut candidates = Vec::new();
+            for candidate in [ambiguous.clone().earlier()?, ambiguous.later()?] {
+                if candidate.datetime() == civil {
+                    candidates.push(candidate);
+                }
+            }
+            if !self.all_day.is_empty() {
+                // Noon anchors the civil date even when its midnight is skipped.
+                candidates.push(date.at(12, 0, 0, 0).to_zoned(tz.clone())?.start_of_day()?);
+            }
+            candidates.sort_by_key(jiff::Zoned::timestamp);
+            let mut candidate = None;
+            for at in candidates {
+                if at.timestamp() >= now && self.contains(at.timestamp())? == opening {
+                    candidate = Some(at);
+                    break;
+                }
+            }
             if let Some(candidate) = candidate {
                 break candidate;
             }
             date = date.tomorrow()?;
         };
-        // A clock jump can enter a window even when its opening civil time
-        // does not exist, or can re-enter one during a repeated hour.
+        // A clock jump can enter or leave the union without a wall-clock edge,
+        // including a skipped opening or a repeated hour's re-entry.
         for transition in tz.following(now) {
             let timestamp = transition.timestamp();
             if timestamp >= best.timestamp() {
                 break;
             }
-            if self.contains(timestamp)?
-                && !self.contains(timestamp.checked_sub(jiff::SignedDuration::from_nanos(1))?)?
+            if self.contains(timestamp)? == opening
+                && self.contains(timestamp.checked_sub(jiff::SignedDuration::from_nanos(1))?)?
+                    != opening
             {
                 best = timestamp.to_zoned(tz.clone());
                 break;
@@ -272,7 +376,17 @@ impl Window {
     /// Returns an error for invalid configuration or date arithmetic.
     pub fn verdict(&self, now: jiff::Timestamp) -> Result<String, WindowError> {
         if self.contains(now)? {
-            return Ok(format!("open until {}", self.close));
+            if self.all_day.is_empty() {
+                return Ok(format!("open until {}", self.close));
+            }
+            return Ok(match self.next_close(now)? {
+                Some(close) => format!(
+                    "open until {} ({})",
+                    close.strftime("%H:%M"),
+                    close.strftime("%Y-%m-%dT%H:%M%:z")
+                ),
+                None => "always open".to_owned(),
+            });
         }
         let local = now.to_zoned(self.timezone()?);
         let next = self.next_open(now)?;
@@ -280,7 +394,11 @@ impl Window {
             "closed — {} {}, opens {} ({})",
             self.tz,
             local.strftime("%H:%M"),
-            self.open,
+            if self.all_day.is_empty() {
+                self.open.clone()
+            } else {
+                next.strftime("%H:%M").to_string()
+            },
             next.strftime("%Y-%m-%dT%H:%M%:z")
         ))
     }
