@@ -287,6 +287,36 @@ mod tests {
 
     #[cfg(feature = "native")]
     #[tokio::test]
+    async fn canned_failure_refuses_logs_wake_and_cancel() {
+        use super::FleetOps as _;
+        let ops = super::CannedOps {
+            plans_wakes: true,
+            failure: Some("fixture unavailable".to_owned()),
+            ..super::CannedOps::default()
+        };
+        let results = [
+            ("logs", ops.logs("job", 0, false).await.map(|_| ())),
+            (
+                "wake",
+                ops.wake(&super::WakeRequest::new("host")).await.map(|_| ()),
+            ),
+            (
+                "cancel",
+                ops.cancel(&super::CancelRequest::new("job"))
+                    .await
+                    .map(|_| ()),
+            ),
+        ];
+        for (verb, result) in results {
+            assert!(
+                matches!(result, Err(ref error) if error.message == "fixture unavailable"),
+                "{verb} must return configured failure: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
     async fn canned_logs_resume_mid_character_without_panicking() {
         // Offsets are bytes, and a byte offset can land inside a multi-byte
         // character; slicing there panicked. The canned backend skips forward

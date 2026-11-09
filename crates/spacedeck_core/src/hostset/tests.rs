@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::{
-    Allowlist, HostCatalog, HostSet, HostSetError, Usage, did_you_mean, expand_rangeset,
-    named_exactly, resolve_hosts,
+    Allowlist, HostCatalog, HostSet, HostSetError, MAX_BRACKET_GROUPS, Usage, did_you_mean,
+    expand_rangeset, named_exactly, resolve_hosts,
 };
 use crate::inventory::{Inventory, Limits};
 
@@ -333,6 +333,36 @@ fn a_composed_rangeset_is_capped_where_names_are_made_not_where_ranges_are() {
     assert!(matches!(
         expand_rangeset("a[1-9]b[1-9]c[1-9]d[1-9]"),
         Err(HostSetError::TooLarge { .. })
+    ));
+}
+
+/// Each bracket group is one level of expansion, so a pattern of many
+/// one-value groups produced one name through a recursion as deep as the
+/// pattern was long. It is refused by its group count instead.
+#[test]
+fn a_pattern_with_too_many_bracket_groups_is_refused() {
+    let at_limit = format!("n{}", "[1]".repeat(MAX_BRACKET_GROUPS));
+    assert_eq!(
+        expand_rangeset(&at_limit).unwrap(),
+        [format!("n{}", "1".repeat(MAX_BRACKET_GROUPS))]
+    );
+    let over = format!("n{}", "[1]".repeat(MAX_BRACKET_GROUPS + 1));
+    assert!(
+        matches!(
+            expand_rangeset(&over),
+            Err(HostSetError::TooManyGroups {
+                max: MAX_BRACKET_GROUPS,
+                ..
+            })
+        ),
+        "{:?}",
+        expand_rangeset(&over)
+    );
+    // Deep enough to exhaust a thread's stack through the old recursion.
+    let deep = format!("n{}", "[1]".repeat(200_000));
+    assert!(matches!(
+        expand_rangeset(&deep),
+        Err(HostSetError::TooManyGroups { .. })
     ));
 }
 

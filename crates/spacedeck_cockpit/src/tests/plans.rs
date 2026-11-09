@@ -1243,3 +1243,36 @@ async fn explicit_plan_revoke_and_watch_stop_keep_their_own_actions() {
     assert!(app.borrow().status.contains("watch stopped"));
     assert_eq!(revoked.borrow().as_slice(), ["explicit-plan"]);
 }
+
+#[wasm_bindgen_test]
+async fn sync_watch_with_unexpected_snapshot_is_stopped_before_refusal() {
+    let (source, _) = RecordingOps::new(None);
+    *source.start_snapshot.borrow_mut() = Some(spacedeck_tui::ops::GangWatchSnapshot {
+        manifest_id: "unexpected-gang".to_owned(),
+        run_id: None,
+        found_on: "work-1".to_owned(),
+        members: Vec::new(),
+        policy: spacedeck_tui::ops::WatchPolicy::Kill,
+        grace_secs: 30,
+    });
+    let (app, runtime) = watch_runtime(&source, false);
+    runtime.dispatch(Effect::WatchStart {
+        profile: "code".to_owned(),
+        on: None,
+        plan: true,
+    });
+    settle().await;
+    runtime.key(Key::Char('y'));
+    settle().await;
+    assert_eq!(source.starts.borrow().len(), 2);
+    assert_eq!(
+        source.stopped.borrow().len(),
+        1,
+        "malformed admitted sync watch must be stopped"
+    );
+    let stopped = source.stopped.borrow();
+    assert_eq!(stopped[0].operation_id, "late-watch");
+    assert_eq!(stopped[0].control_id, source.starts.borrow()[1].control_id);
+    assert!(app.borrow().watch_operation.is_none());
+    assert!(app.borrow().failure.is_some());
+}

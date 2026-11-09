@@ -41,16 +41,6 @@ pub fn path(explicit: Option<&Path>) -> Result<PathBuf, String> {
 #[cfg(test)]
 pub use spacedeck::propose::propose_inventory;
 
-/// The user's `~/.ssh/config`, for `config init`.
-#[must_use]
-pub fn default_ssh_config() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".ssh")
-        .join("config")
-}
-
 /// Loads an SSH configuration for listing its hosts, `Include` followed
 /// relative to the including file as `ssh` follows it.
 ///

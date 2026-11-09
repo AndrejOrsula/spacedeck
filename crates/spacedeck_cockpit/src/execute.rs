@@ -566,6 +566,11 @@ async fn execute_watch_start_spec(
         ) => started.snapshot.as_ref().is_none_or(|snapshot| {
             validate_gang_watch_snapshot(spec, snapshot, request.snapshot.as_ref()).is_err()
         }),
+        // A sync watch has no run snapshot; one in its reply is malformed.
+        (
+            Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)),
+            spacedeck_tui::ops::WatchSpec::Sync(_),
+        ) => started.snapshot.is_some(),
         _ => false,
     };
     if invalid_started_watch {

@@ -1909,10 +1909,10 @@ fn a_stored_manifest_round_trips_through_its_encoding() {
     assert!(!script.contains("[manifest]"), "{script}");
     let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
     assert_eq!(
-        parse_stored_manifest(&format!("result=found\ndata={encoded}\n")).as_deref(),
-        Some(text)
+        parse_stored_manifest(&format!("result=found\ndata={encoded}\n")),
+        Ok(Some(text.to_owned()))
     );
-    assert!(parse_stored_manifest("result=absent\n").is_none());
+    assert_eq!(parse_stored_manifest("result=absent\n"), Ok(None));
 }
 
 #[test]

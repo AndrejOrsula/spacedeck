@@ -266,10 +266,9 @@ pub enum CancelOutcome {
 }
 
 impl CancelOutcome {
+    /// Every cancel-script path prints exactly one `result=` line; anything
+    /// else, a blank reply included, proves nothing and is `Indeterminate`.
     pub(super) fn parse(stdout: &str) -> Self {
-        if stdout.trim().is_empty() {
-            return Self::NoSuchJob;
-        }
         let mut answer = None;
         for line in stdout.lines() {
             let line = line.trim();

@@ -140,11 +140,12 @@ pub(super) async fn resume_gang(
         on: "@all".to_owned(),
         interval: DEFAULT_GANG_WATCH_INTERVAL_SECS,
     };
-    // Supervision polls every host that was read and answered, not only
-    // `--on`: a narrowing selects nothing for a gang, which places no rank, so
-    // handing `watch` the narrowed set hid every rank outside it and a live
-    // rank looked missing. A host left out as gone for good is not
-    // passed on, because `watch` reads strictly and would refuse on it.
+    // Supervision gets the whole inventory, not `--on`: a narrowing selects
+    // nothing for a gang, which places no rank, so handing `watch` the
+    // narrowed set hid every rank outside it and a live rank looked missing.
+    // The watch reads and polls only the hosts the run's permits pin,
+    // so an unanswering host without a rank is never contacted, while a
+    // permit's host that `--on` left unread must still be found by name.
     let end = match watch::watch_selected(
         cli,
         &watch_args,

@@ -1543,6 +1543,7 @@ impl Spacedeck {
                     "slots_explicit": host.slots_explicit,
                     "path": host.path,
                     "strict_gpu": host.strict_gpu,
+                    "strict_runner": host.strict_runner,
                     "tags": host.tags,
                 })
             })
@@ -2089,6 +2090,7 @@ impl Spacedeck {
                     "slots_explicit": host.slots_explicit,
                     "path": host.path,
                     "strict_gpu": host.strict_gpu,
+                    "strict_runner": host.strict_runner,
                     "tags": host.tags,
                 },
                 "transport": transport,
@@ -2740,6 +2742,83 @@ tags = ["gpu"]
             }
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strict_runner_approval_contract_requires_a_fresh_plan_after_policy_change() {
+        let root = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-runner-approval-{}", std::process::id()));
+        let configured = |strict_runner: bool| {
+            let (config, inventory) = Inventory::from_toml(&format!(
+                "[hosts.fixture]\naddr = '192.0.2.1'\nstrict_runner = {strict_runner}\n"
+            ))
+            .unwrap();
+            Spacedeck::new(
+                config,
+                inventory,
+                SshTransport::from_user_config("nobody".to_owned()),
+                PlanStore::at(&root),
+                None,
+                None,
+            )
+        };
+        let relaxed = configured(false);
+        let strict = configured(true);
+        let hosts = vec!["fixture".to_owned()];
+        let payload = serde_json::json!({"manifest": "fixture"});
+        for face in [Face::Server, Face::Mcp] {
+            for (before, after) in [(&relaxed, &strict), (&strict, &relaxed)] {
+                let mut request = gate_for("submit", &hosts, &payload, None);
+                request.face = face;
+                let token = before
+                    .gate_with_plan(&request, true)
+                    .unwrap()
+                    .unwrap()
+                    .plan_token;
+                let confirmed = Gate {
+                    token: Some(&token),
+                    ..request.clone()
+                };
+                assert!(
+                    before.gate(&confirmed).unwrap().is_none(),
+                    "unchanged policy confirms"
+                );
+                let token = before
+                    .gate_with_plan(&request, true)
+                    .unwrap()
+                    .unwrap()
+                    .plan_token;
+                let confirmed = Gate {
+                    token: Some(&token),
+                    ..request
+                };
+                let error = after
+                    .gate(&confirmed)
+                    .expect_err("changed strict_runner must refuse confirmation");
+                assert!(
+                    error.to_string().contains("minted for a different submit"),
+                    "{error}"
+                );
+                assert!(before.gate(&confirmed).is_err(), "mismatch spends token");
+            }
+        }
+        for (deck, expected) in [(&relaxed, false), (&strict, true)] {
+            let targets =
+                deck.approval_targets(&[deck.inventory().get("fixture").unwrap().clone()]);
+            assert_eq!(
+                targets[0]["strict_runner"],
+                serde_json::json!(expected),
+                "operation target fixture"
+            );
+            let request = gate_for("submit", &hosts, &payload, None);
+            let binding = deck.approval_payload(&request).unwrap();
+            assert_eq!(
+                binding["targets"][0]["inventory"]["strict_runner"],
+                serde_json::json!(expected),
+                "deployment fixture"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

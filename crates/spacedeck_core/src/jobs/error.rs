@@ -142,6 +142,14 @@ pub enum JobClientError {
         /// Parsing or validation detail.
         message: String,
     },
+    /// A stored-manifest read answered neither "absent" nor a decodable copy.
+    #[error("manifest read on {host} returned an invalid answer: {message}")]
+    ManifestReadProtocol {
+        /// Inventory name of the host read.
+        host: String,
+        /// Parsing or validation detail.
+        message: String,
+    },
     /// A coordinated run sidecar could not be read or durably published.
     #[error("coordinated run sidecar on {host} is unavailable: {message}")]
     RunSidecarUnavailable {
@@ -520,6 +528,7 @@ impl JobClientError {
             | Self::SubmissionRecordUnavailable { host, .. }
             | Self::SubmissionRecordConflict { host, .. }
             | Self::SubmissionRecordProtocol { host, .. }
+            | Self::ManifestReadProtocol { host, .. }
             | Self::RunSidecarUnavailable { host, .. }
             | Self::RunSidecarProtocol { host, .. }
             | Self::RunRecordConflict { host, .. }

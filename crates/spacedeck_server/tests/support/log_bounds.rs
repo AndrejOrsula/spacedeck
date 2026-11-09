@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +24,7 @@ pub(crate) struct StoredLogJob {
     pub(crate) job: String,
     pub(crate) stdout_bytes: usize,
     pub(crate) stderr_bytes: usize,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 impl StoredLogJob {
@@ -60,14 +63,17 @@ pub(crate) fn stored_log_job_configured(
             "spacedeck-log-bounds-{}-{name}-{serial}",
             std::process::id()
         ));
-        match std::fs::create_dir(&candidate) {
+        match private_dir_builder().create(&candidate) {
             Ok(()) => break candidate,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => panic!("create private log bounds fixture: {error}"),
         }
     };
     let target = root.join("target");
-    std::fs::create_dir_all(&target).unwrap();
+    private_dir_builder()
+        .recursive(true)
+        .create(&target)
+        .unwrap();
     let inventory_text = format!(
         "{config}[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
         target.display().to_string()
@@ -77,7 +83,10 @@ pub(crate) fn stored_log_job_configured(
     let state_root =
         spacedeck::job::StateRoot::under(&target.to_string_lossy(), &local_machine_id());
     let job_dir = PathBuf::from(state_root.job_dir(&id));
-    std::fs::create_dir_all(&job_dir).unwrap();
+    private_dir_builder()
+        .recursive(true)
+        .create(&job_dir)
+        .unwrap();
 
     let mut stdout = Vec::with_capacity(STDOUT_BYTES);
     stdout.extend_from_slice("é".as_bytes());
@@ -90,7 +99,7 @@ pub(crate) fn stored_log_job_configured(
         stdout.push(b'z');
     }
     let stderr = b"stderr\n".repeat(STDERR_BYTES / b"stderr\n".len());
-    std::fs::write(
+    write_private(
         job_dir.join("meta.json"),
         serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,
@@ -103,10 +112,10 @@ pub(crate) fn stored_log_job_configured(
         .to_string(),
     )
     .unwrap();
-    std::fs::write(job_dir.join("status"), b"exited:0\n").unwrap();
-    std::fs::write(job_dir.join("log_generation"), b"7\n").unwrap();
-    std::fs::write(job_dir.join("stdout.log"), &stdout).unwrap();
-    std::fs::write(job_dir.join("stderr.log"), &stderr).unwrap();
+    write_private(job_dir.join("status"), b"exited:0\n").unwrap();
+    write_private(job_dir.join("log_generation"), b"7\n").unwrap();
+    write_private(job_dir.join("stdout.log"), &stdout).unwrap();
+    write_private(job_dir.join("stderr.log"), &stderr).unwrap();
 
     let deck = Spacedeck::new_with_transport(
         config,
@@ -124,6 +133,29 @@ pub(crate) fn stored_log_job_configured(
         stderr_bytes: stderr.len(),
         root,
     }
+}
+
+/// Set creation modes before any fixture data becomes visible.
+fn private_dir_builder() -> std::fs::DirBuilder {
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    }
+    #[cfg(not(unix))]
+    {
+        builder
+    }
+}
+
+fn write_private(path: PathBuf, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)?.write_all(contents.as_ref())
 }
 
 fn local_machine_id() -> String {

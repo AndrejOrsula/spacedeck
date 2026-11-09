@@ -303,6 +303,9 @@ check_worktree_unchanged() {
 run_native_gate() {
     local worktree_before
     python3 -B -m unittest discover -s .github/scripts/tests
+    # The service worker's cache fallback, run against the real sw.js with
+    # Cache Storage and fetch faked; both gate workflows verify Node 24 first.
+    node --test crates/spacedeck_server/tests/support/sw_cache.cjs
     cargo fmt --all --check
     cargo test -p spacedeck_core --no-default-features --no-run --locked
     # --lib and separate invocations keep workspace/dev dependencies from

@@ -2517,15 +2517,32 @@ pub fn read_manifest_script(state_root: &StateRoot, manifest_id: &str) -> String
 }
 
 /// Parses [`read_manifest_script`] output into the manifest's text.
-#[must_use]
-pub fn parse_stored_manifest(stdout: &str) -> Option<String> {
-    let encoded = stdout
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("data="))?;
+///
+/// `Ok(None)` only for the script's own `result=absent`; any other answer
+/// that is not a decodable `result=found` copy is an error naming what was
+/// wrong, because a reply that did not say "absent" is not an absence.
+///
+/// # Errors
+///
+/// A sentence for a missing `result` line, a `found` answer without data, or
+/// data that is not base64 of UTF-8 text.
+pub fn parse_stored_manifest(stdout: &str) -> Result<Option<String>, String> {
+    let mut lines = stdout.lines().map(str::trim);
+    match lines.clone().find_map(|l| l.strip_prefix("result=")) {
+        Some("absent") => return Ok(None),
+        Some("found") => {}
+        Some(other) => return Err(format!("unknown result {other:?}")),
+        None => return Err("no result line".to_owned()),
+    }
+    let encoded = lines
+        .find_map(|l| l.strip_prefix("data="))
+        .ok_or_else(|| "a found manifest without data".to_owned())?;
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    String::from_utf8(bytes).ok()
+        .decode(encoded)
+        .map_err(|e| format!("manifest data is not base64: {e}"))?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "manifest data is not UTF-8".to_owned())
 }
 
 /// Lists the slot indices currently leased on a host.

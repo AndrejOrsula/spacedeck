@@ -195,7 +195,9 @@ pub fn local_checks_with_stores(
     stores: &LocalStores,
 ) -> Vec<Check> {
     let mut checks = vec![state_check_for(stores), ssh_agent()];
-    checks.extend(ssh_include_checks(&crate::ssh::user_config_path()));
+    if let Some(path) = crate::ssh::user_config_path() {
+        checks.extend(ssh_include_checks(&path));
+    }
     checks.extend(store_checks_from(config, stores));
     checks.push(faces_check());
     checks

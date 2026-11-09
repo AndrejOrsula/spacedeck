@@ -123,7 +123,7 @@ impl spacedeck::transport::Transport for WedgedForeignTransport {
 async fn an_all_users_listing_bounds_a_wedged_hosts_foreign_read() {
     // `jobs --all-users` bounded the listing per host and then awaited the
     // foreign read with no deadline, so one wedged host still hung the
-    // command. The timed-out host is dropped as a failed read is, and the
+    // command. The timed-out host is named as a failed read is, and the
     // answering host's foreign rows are kept.
     let transport = WedgedForeignTransport {
         calls: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -132,7 +132,11 @@ async fn an_all_users_listing_bounds_a_wedged_hosts_foreign_read() {
     let client = JobClient::new(&transport);
     let hosts = [test_host("fine"), test_host("wedged")];
 
-    let (foreign, denied) = tokio::time::timeout(
+    let super::ForeignScan {
+        rows: foreign,
+        denied,
+        unread,
+    } = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         super::foreign_rows(
             &client,
@@ -156,6 +160,8 @@ async fn an_all_users_listing_bounds_a_wedged_hosts_foreign_read() {
     assert_eq!(foreign[0].0, "fine");
     assert_eq!(foreign[0].1.owner, "alice");
     assert_eq!(foreign[0].1.job_id, "sd-alice");
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    assert_eq!(unread[0].0, "wedged");
 }
 
 fn listed_job(

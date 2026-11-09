@@ -119,6 +119,17 @@ pub enum HostSetError {
         /// The cap that was exceeded.
         cap: usize,
     },
+    /// The pattern has more bracket groups than [`MAX_BRACKET_GROUPS`].
+    ///
+    /// Each group is one level of expansion, so a long run of groups would
+    /// recurse as deep as the pattern is long. Nothing was executed.
+    #[error("host-set pattern {pattern:?} has more than {max} bracket groups")]
+    TooManyGroups {
+        /// The pattern that has too many groups.
+        pattern: String,
+        /// The most groups a pattern may have.
+        max: usize,
+    },
     /// A group referenced by the expression is not defined in the inventory.
     ///
     /// The known names come with it, and the closest of them when one is
@@ -293,6 +304,11 @@ fn known_groups<C: HostCatalog + ?Sized>(catalog: &C) -> String {
 /// capped separately by `limits.max_hosts_per_op`.
 pub const EXPANSION_CAP: usize = 4096;
 
+/// The most bracket groups one rangeset may have, such as the two in
+/// `rack[1-2]node[1-4]`. Like [`EXPANSION_CAP`], a guard against a malformed
+/// pattern rather than a naming limit.
+pub const MAX_BRACKET_GROUPS: usize = 16;
+
 /// Expands a rangeset pattern such as `queue[1-4,6]` into concrete names.
 ///
 /// Zero padding is preserved: `node[08-10]` yields `node08`, `node09`,
@@ -304,8 +320,16 @@ pub const EXPANSION_CAP: usize = 4096;
 ///
 /// Returns [`HostSetError::UnclosedBracket`] for a missing `]`,
 /// [`HostSetError::InvalidRange`] for a non-numeric or backwards bound, and
-/// [`HostSetError::TooLarge`] when the expansion exceeds [`EXPANSION_CAP`].
+/// [`HostSetError::TooLarge`] when the expansion exceeds [`EXPANSION_CAP`],
+/// and [`HostSetError::TooManyGroups`] for more than [`MAX_BRACKET_GROUPS`]
+/// groups.
 pub fn expand_rangeset(pattern: &str) -> Result<Vec<String>, HostSetError> {
+    if pattern.matches('[').count() > MAX_BRACKET_GROUPS {
+        return Err(HostSetError::TooManyGroups {
+            pattern: pattern.to_owned(),
+            max: MAX_BRACKET_GROUPS,
+        });
+    }
     let mut out = Vec::new();
     expand_into(pattern, pattern, &mut out)?;
     Ok(out)

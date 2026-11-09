@@ -202,22 +202,16 @@ fn splice(doc: &dyn GeneratedDoc, existing: &str, content: &str) -> Result<Strin
         });
     }
 
-    let lines: Vec<&str> = existing.lines().collect();
-    let mut out = String::new();
-    for line in &lines[..=begin_at] {
-        out.push_str(line);
-        out.push('\n');
-    }
+    // Keep the author's original line endings outside the owned region.
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let mut out = lines[..=begin_at].concat();
     // A blank line either side, so a heading on the line straight after the
     // pragma still renders as a heading rather than being swallowed by the HTML
     // comment above it.
     out.push('\n');
     out.push_str(content.trim_end_matches('\n'));
     out.push_str("\n\n");
-    for line in &lines[end_at..] {
-        out.push_str(line);
-        out.push('\n');
-    }
+    out.extend(lines[end_at..].iter().copied());
     Ok(out)
 }
 

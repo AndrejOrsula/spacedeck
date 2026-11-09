@@ -36,7 +36,8 @@ use crate::transport::{Transport, TransportError};
 ///
 /// Every line emits `key=value` and nothing else, so a partially-supported host
 /// yields a partial answer rather than a parse failure. Nothing here writes to
-/// the filesystem, and the only process it starts is a `true`.
+/// the filesystem; the processes it starts only read (`uname`, `cat`, `stat`,
+/// `df`, `loginctl` and the like), and `setsid --wait` runs a `true`.
 pub const PROBE_SCRIPT: &str = r#"
 echo "uname=$(uname -sm 2>/dev/null)"
 echo "host=$(uname -n 2>/dev/null)"

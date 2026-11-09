@@ -1586,7 +1586,9 @@ async fn a_command_runs_through_a_bastion() {
     // same file as everything else. Without it, `ProxyJump fieldnode` is
     // a DNS lookup of the bare word, and the test failed in ten
     // milliseconds without touching the network.
-    let own = std::fs::read_to_string(super::user_config_path()).unwrap_or_default();
+    let own = super::user_config_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
     // The second hop dials `127.0.0.1` *from the bastion*, so `known_hosts`
     // must hold the live host's key under `127.0.0.1` — which is true when
     // the live host is this machine and false on one with its own sshd,
@@ -2484,4 +2486,28 @@ async fn forwarding_stays_bounded_when_the_receiver_is_closed() {
     .await
     .expect("closed stream receiver must not stall forwarding");
     assert_eq!(forwarder.pending_len, 0);
+}
+
+#[test]
+fn resolution_cache_tracks_configuration_and_default_user_changes() {
+    let original = SshConfigFile::parse("Host node\n HostName first.example\n Port 2222\n");
+    let changed = SshConfigFile::parse("Host node\n HostName second.example\n Port 2223\n");
+    let mut cache = super::ResolutionCache::default();
+    let first = cache.resolve(&original, "node", "alice");
+    assert_eq!(first.user, "alice");
+    let second = cache.resolve(&original, "node", "bob");
+    assert_eq!(
+        second.user, "bob",
+        "default user participates in resolution identity"
+    );
+    let third = cache.resolve(&changed, "node", "bob");
+    assert_eq!(
+        third.hostname, "second.example",
+        "configuration participates in resolution identity"
+    );
+    assert_eq!(third.port, 2223);
+    let restored = cache.resolve(&original, "node", "alice");
+    assert_eq!(restored.hostname, "first.example");
+    assert_eq!(restored.port, 2222);
+    assert_eq!(restored.user, "alice");
 }

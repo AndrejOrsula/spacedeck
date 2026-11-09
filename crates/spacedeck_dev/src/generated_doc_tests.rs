@@ -90,6 +90,34 @@ fn splice_replaces_the_region_and_leaves_every_other_byte_alone() {
 }
 
 #[test]
+fn write_preserves_crlf_framing_bytes_outside_the_generated_region() {
+    let prefix = "# Title\r\n\r\nProse above: é.\r\n\r\n<!-- Begin auto-generated fake -->\r\n";
+    let suffix = "<!-- End auto-generated fake -->\r\n\r\nProse below: λ.\r\n";
+    let fixture = Fixture::with_page(&format!("{prefix}\r\nold body\r\n\r\n{suffix}"));
+    assert_eq!(
+        run_one_at(&Fake("new body"), Mode::Write, &fixture.root).unwrap(),
+        Outcome::Updated
+    );
+    let bytes = std::fs::read(&fixture.page).unwrap();
+    assert!(
+        bytes.starts_with(prefix.as_bytes()),
+        "write changed prose prefix bytes"
+    );
+    assert!(
+        bytes.ends_with(suffix.as_bytes()),
+        "write changed prose suffix bytes"
+    );
+    assert_eq!(
+        run_one_at(&Fake("new body"), Mode::Check, &fixture.root).unwrap(),
+        Outcome::Unchanged
+    );
+    assert_eq!(
+        run_one_at(&Fake("new body"), Mode::Write, &fixture.root).unwrap(),
+        Outcome::Unchanged
+    );
+}
+
+#[test]
 fn splicing_twice_produces_the_same_bytes() {
     let once = splice(&Fake("body"), PAGE, "body").unwrap();
     let twice = splice(&Fake("body"), &once, "body").unwrap();

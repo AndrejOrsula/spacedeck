@@ -107,6 +107,12 @@ pub enum ServeError {
         /// The longest token the event stream accepts.
         max: usize,
     },
+    /// The read-only token is the same string as the full one, so every
+    /// request bearing it would be answered with the full grant.
+    #[error(
+        "the read-only token is the same string as the full one, so it would authorise everything; use a different value or drop it"
+    )]
+    ReadOnlyTokenIsFull,
     /// The socket could not be opened.
     #[error("cannot listen on {addr}: {message}")]
     Bind {
@@ -3224,12 +3230,17 @@ async fn stream_events(
 ///
 /// # Errors
 ///
-/// [`ServeError::NoToken`] for an empty token, [`ServeError::TokenTooLong`]
-/// for a token the event stream's first frame cannot carry,
+/// [`ServeError::NoToken`] for an empty token,
+/// [`ServeError::ReadOnlyTokenIsFull`] for a read-only token equal to the full
+/// one, [`ServeError::TokenTooLong`] for a token the event stream's first
+/// frame cannot carry,
 /// [`ServeError::PublicBind`] for a non-private address nobody asked for.
 pub fn check_servable(options: &ServeOptions) -> Result<(), ServeError> {
     if options.token.is_empty() {
         return Err(ServeError::NoToken);
+    }
+    if options.readonly_token.as_deref() == Some(options.token.as_str()) {
+        return Err(ServeError::ReadOnlyTokenIsFull);
     }
     for (which, token) in [
         ("bearer token", Some(options.token.as_str())),

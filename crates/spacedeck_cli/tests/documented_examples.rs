@@ -88,6 +88,55 @@ fn validate_intent(cli: &spacedeck_cli::Cli) -> Result<(), String> {
     Ok(())
 }
 
+/// Extracts the spacedeck command from a console example.
+fn console_command(rest: &str) -> String {
+    // A trailing `# …` is prose, and `| …` or `> …` is the reader's
+    // own shell rather than an argument; `--` guards a payload whose
+    // arguments may contain any of them. Redirection is cut for the
+    // same reason a pipe is: `completions fish > somewhere` is the
+    // honest way to document a command whose whole purpose is to be
+    // captured, and the part after the `>` is not spacedeck's to parse.
+    let trim_shell = |text: &str| {
+        text.split('#')
+            .next()
+            .unwrap_or(text)
+            .split('|')
+            .next()
+            .unwrap_or(text)
+            .split('>')
+            .next()
+            .unwrap_or(text)
+            .to_owned()
+    };
+    let command = match rest.split_once(" -- ") {
+        Some((before, after)) => format!("{} -- {}", trim_shell(before), after),
+        None => trim_shell(rest),
+    };
+    command.trim().to_owned()
+}
+
+#[test]
+fn console_examples_preserve_the_complete_payload_after_double_dash() {
+    let command = console_command(r#"run @work -- sh -c 'printf "a|b#c>d"'"#);
+    let mut argv = vec!["spacedeck".to_owned()];
+    argv.extend(split(&command));
+    let cli = spacedeck_cli::parse_from(argv).unwrap();
+    assert_eq!(
+        spacedeck_cli::run_payload(&cli),
+        Some(Ok(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#"printf "a|b#c>d""#.to_owned(),
+        ]))
+    );
+    assert_eq!(
+        console_command("completions fish > out"),
+        "completions fish"
+    );
+    assert_eq!(console_command("status | cat"), "status");
+    assert_eq!(console_command("jobs # explanation"), "jobs");
+}
+
 /// Every `$ spacedeck …` line in the documentation, with trailing comments cut.
 fn documented_lines() -> Vec<(String, String)> {
     let root = repo_root();
@@ -100,29 +149,7 @@ fn documented_lines() -> Vec<(String, String)> {
             let Some(rest) = line.strip_prefix("$ spacedeck") else {
                 continue;
             };
-            // A trailing `# …` is prose, and `| …` or `> …` is the reader's
-            // own shell rather than an argument; `--` guards a payload whose
-            // arguments may contain any of them. Redirection is cut for the
-            // same reason a pipe is: `completions fish > somewhere` is the
-            // honest way to document a command whose whole purpose is to be
-            // captured, and the part after the `>` is not spacedeck's to parse.
-            let trim_shell = |text: &str| {
-                text.split('#')
-                    .next()
-                    .unwrap_or(text)
-                    .split('|')
-                    .next()
-                    .unwrap_or(text)
-                    .split('>')
-                    .next()
-                    .unwrap_or(text)
-                    .to_owned()
-            };
-            let command = match rest.split_once(" -- ") {
-                Some((before, after)) => format!("{} -- {}", trim_shell(before), trim_shell(after)),
-                None => trim_shell(rest),
-            };
-            let command = command.trim().to_owned();
+            let command = console_command(rest);
             if command.is_empty() {
                 continue;
             }

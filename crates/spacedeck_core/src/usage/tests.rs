@@ -141,3 +141,29 @@ fn the_file_is_owner_only() {
         .mode();
     assert_eq!(mode & 0o077, 0, "usage file is readable by others");
 }
+
+/// A row with a fourth field is not "a date, a face and a verb": the tally
+/// skips it and prune keeps it, as for any row it cannot read, instead of
+/// folding the extra field into the verb.
+#[cfg(feature = "system")]
+#[test]
+fn a_row_with_an_extra_field_is_skipped_and_kept_by_prune() {
+    let tally = tally_lines(
+        "2026-09-04\tcli\tstatus\textra\n2026-09-04\tcli\tstatus\n",
+        "2026-01-01",
+    );
+    assert_eq!((tally.total, tally.skipped), (1, 1));
+
+    let counter = scratch("extra-field");
+    std::fs::create_dir_all(counter.path().parent().unwrap()).unwrap();
+    std::fs::write(
+        counter.path(),
+        "2020-01-01\tcli\tstatus\textra\n2020-01-01\tcli\tstatus\n2026-09-04\tcli\tstatus\n",
+    )
+    .unwrap();
+    counter.prune("2026-01-01", false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(counter.path()).unwrap(),
+        "2020-01-01\tcli\tstatus\textra\n2026-09-04\tcli\tstatus\n"
+    );
+}

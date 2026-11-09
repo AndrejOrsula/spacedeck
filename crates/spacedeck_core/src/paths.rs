@@ -11,6 +11,13 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+/// `$HOME`, when it is an absolute path; `None` when unset, empty or
+/// relative, so `~` never resolves against the working directory.
+#[must_use]
+pub fn home() -> Option<PathBuf> {
+    absolute(std::env::var_os("HOME"))
+}
+
 /// `$XDG_CONFIG_HOME`, else `$HOME/.config`.
 #[must_use]
 pub fn config_home() -> Option<PathBuf> {

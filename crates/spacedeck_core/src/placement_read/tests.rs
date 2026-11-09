@@ -179,6 +179,25 @@ fn every_requested_disk_path_must_come_back_measured() {
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
 
+/// An error for a child path does not answer for its parent: the match is on
+/// the quoted path, so `"/data/child"` cannot stand in for `"/data"` (
+/// Refuted 2026-11-09).
+#[test]
+fn a_child_paths_error_does_not_answer_for_its_parent() {
+    let encode = |path: &str| base64::engine::general_purpose::STANDARD.encode(path);
+    let requested = ["/data".to_owned(), "/data/child".to_owned()];
+    let stdout = format!("disk_path_error={}\n", encode("/data/child"));
+    let (disks, errors) = parse_disk(&stdout, &requested);
+    assert!(disks.is_empty());
+    assert_eq!(
+        errors,
+        [
+            "no filesystem figure for \"/data/child\"",
+            "no filesystem figure for \"/data\""
+        ]
+    );
+}
+
 /// The disk section run by dash: home-relative, missing and spaced paths
 /// are each measured on the filesystem that holds them.
 #[cfg(unix)]

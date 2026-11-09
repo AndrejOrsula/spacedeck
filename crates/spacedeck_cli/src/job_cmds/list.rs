@@ -19,11 +19,10 @@ async fn foreign_rows(
     wanted: bool,
     concurrency: usize,
     deadline: std::time::Duration,
-) -> (Vec<(String, spacedeck::launch::ForeignJob)>, u32) {
-    let mut foreign = Vec::new();
-    let mut denied = 0u32;
+) -> ForeignScan {
+    let mut scan = ForeignScan::default();
     if !wanted {
-        return (foreign, denied);
+        return scan;
     }
     let found = super::for_each_host(hosts, concurrency, move |host| async move {
         spacedeck::transport::within(&host.name, deadline, client.foreign_jobs(host)).await
@@ -32,21 +31,26 @@ async fn foreign_rows(
     for (host, result) in hosts.iter().zip(found) {
         match result {
             Ok((jobs, refused)) => {
-                denied += refused;
+                scan.denied += refused;
                 for job in jobs {
-                    foreign.push((host.name.clone(), job));
+                    scan.rows.push((host.name.clone(), job));
                 }
             }
-            // On stderr, like the prune warning, so `--json` stays one
-            // document: an unanswered scan must not read as "nobody else runs
-            // anything here".
-            Err(error) => eprintln!(
-                "warning: could not read other users' jobs on {}: {error}",
-                host.name
-            ),
+            // Kept, and named by every output: an unanswered scan must not
+            // read as "nobody else runs anything here".
+            Err(error) => scan.unread.push((host.name.clone(), error.to_string())),
         }
     }
-    (foreign, denied)
+    scan
+}
+
+/// Other users' jobs, the homes that refused a read, and the hosts whose
+/// scan did not answer with why.
+#[derive(Debug, Default)]
+struct ForeignScan {
+    rows: Vec<(String, spacedeck::launch::ForeignJob)>,
+    denied: u32,
+    unread: Vec<(String, String)>,
 }
 
 pub async fn list(
@@ -157,7 +161,11 @@ async fn list_once(
     let unreachable = listing.unreachable;
     let client = &client;
 
-    let (foreign, denied_total) = foreign_rows(
+    let ForeignScan {
+        rows: foreign,
+        denied: denied_total,
+        unread: foreign_unread,
+    } = foreign_rows(
         client,
         hosts,
         args.all_users,
@@ -165,6 +173,10 @@ async fn list_once(
         config.defaults.telemetry_timeout,
     )
     .await;
+
+    for (host, error) in &foreign_unread {
+        eprintln!("warning: could not read other users' jobs on {host}: {error}");
+    }
 
     // A query that succeeded exits 0 whatever the jobs did: otherwise an agent
     // cannot tell "the query failed" from "a job failed", and a payload's own
@@ -199,6 +211,12 @@ async fn list_once(
                     "job_id": job.job_id,
                     "status": job.status,
                 })).collect::<Vec<_>>(),
+                // Hosts whose scan of other users' jobs did not answer, with
+                // why; not "nobody else runs anything here".
+                "foreign_unread": foreign_unread.iter().map(|(host, error)| serde_json::json!({
+                    "host": host,
+                    "error": error,
+                })).collect::<Vec<_>>(),
                 // The hosts this listing could not see, each with why, in
                 // `cancel --plan`'s unanswered row: a count alone
                 // said a listing was incomplete and not where to look. The
@@ -211,6 +229,7 @@ async fn list_once(
                     "total": rows.len(),
                     "unreachable": unreachable.len(),
                     "foreign": foreign.len(),
+                    "foreign_unread": foreign_unread.len(),
                     "homes_unreadable": denied_total,
                 },
             })

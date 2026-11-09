@@ -409,6 +409,7 @@ impl From<&crate::hostset::HostSetError> for ErrorCode {
             | E::UnclosedBracket { .. }
             | E::InvalidRange { .. }
             | E::TooLarge { .. }
+            | E::TooManyGroups { .. }
             | E::PathUnsafeHost { .. }
             | E::OptionLikeHost { .. } => Self::InvalidHostSet,
         }
@@ -931,7 +932,7 @@ pub enum Stream {
     Stderr,
 }
 
-/// A group of hosts that produced byte-identical output.
+/// A group of hosts that produced byte-identical output with the same outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fold {
     /// The hosts, in first-seen order.
@@ -959,7 +960,7 @@ impl Fold {
     }
 }
 
-/// Groups results by identical output and exit code.
+/// Groups results by identical output, exit code and outcome.
 ///
 /// Folding is what makes a 10-host `uname -m` one line instead of ten, and it
 /// is why the fleet stays readable as it grows.
@@ -969,6 +970,10 @@ impl Fold {
 /// nothing — the diagnosis was in the JSON shape and nowhere a person could
 /// see it. Folding hosts whose stderr differs would be worse than dropping it:
 /// it would present several distinct failures as one.
+///
+/// The outcome — status and retryability — is part of the key for the same
+/// reason: with no output and no exit code, a command that never started, a
+/// cancelled one, and an unreachable host are not one answer either.
 #[must_use]
 pub fn fold_results(results: &[HostResult]) -> Vec<Fold> {
     fold_results_with_budget(results, AGGREGATE_OUTPUT_CEILING_BYTES)
@@ -999,6 +1004,8 @@ pub fn fold_results_with_budget(results: &[HostResult], max_bytes: usize) -> Vec
             representative.stdout == result.stdout
                 && representative.stderr == result.stderr
                 && representative.exit == result.exit
+                && representative.status == result.status
+                && representative.retryable == result.retryable
         }) {
             group.hosts.push(result.host.clone());
         } else {

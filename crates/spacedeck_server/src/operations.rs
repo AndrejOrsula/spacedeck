@@ -2723,15 +2723,12 @@ pub(crate) fn replay_lookup_error(error: &spacedeck::audit::AuditLookupError) ->
 /// the answer carries the rendered form, because that is what a reader wants
 /// and what this face has always sent.
 ///
-/// The core folds on output and exit code. Each of its folds is split again
-/// here by the class of the outcome: `status` and `retryable`, in
-/// first-seen order. Not by the error sentence: a transport error names its
-/// host ("could not reach a: ..."), so splitting on it gave every down host a
+/// The core folds on output, exit code and the class of the outcome:
+/// `status` and `retryable`. Not on the error sentence: a transport error names
+/// its host ("could not reach a: ..."), so keying on it gave every down host a
 /// row of its own and fifty down hosts fifty rows. The row carries the first
 /// host's `error`, and `errors` by host when the hosts' sentences differ, so
-/// no reason is lost. Status follows the exit code, so a core fold almost never
-/// splits; when it does, the shared text is cloned for the earlier splits and
-/// moved into the last, and for a fold that does not split nothing is cloned.
+/// no reason is lost.
 pub(crate) fn folded(
     results: &[spacedeck::contract::HostResult],
     folds: Vec<spacedeck::contract::Fold>,
@@ -2742,54 +2739,31 @@ pub(crate) fn folded(
         .collect();
     let mut rows = Vec::with_capacity(folds.len());
     for fold in folds {
-        let mut splits: Vec<(&spacedeck::contract::HostResult, Vec<String>)> = Vec::new();
-        for host in &fold.hosts {
-            let Some(result) = by_host.get(host.as_str()).copied() else {
-                continue;
-            };
-            match splits.iter_mut().find(|(first, _)| {
-                first.status == result.status && first.retryable == result.retryable
-            }) {
-                Some((_, hosts)) => hosts.push(host.clone()),
-                None => splits.push((result, vec![host.clone()])),
-            }
-        }
-        let spacedeck::contract::Fold {
-            output,
-            stderr,
-            exit,
-            ..
-        } = fold;
-        let mut shared = Some((output, stderr));
-        let last = splits.len().saturating_sub(1);
-        for (index, (first, hosts)) in splits.into_iter().enumerate() {
-            let (stdout, stderr) = if index == last {
-                shared.take().unwrap_or_default()
-            } else {
-                shared.clone().unwrap_or_default()
-            };
-            let distinct = hosts
+        let members: Vec<&spacedeck::contract::HostResult> = fold
+            .hosts
+            .iter()
+            .filter_map(|host| by_host.get(host.as_str()).copied())
+            .collect();
+        let Some(first) = members.first().copied() else {
+            continue;
+        };
+        let distinct = members.iter().any(|result| result.error != first.error);
+        let errors = distinct.then(|| {
+            members
                 .iter()
-                .filter_map(|host| by_host.get(host.as_str()))
-                .any(|result| result.error != first.error);
-            let errors = distinct.then(|| {
-                hosts
-                    .iter()
-                    .filter_map(|host| by_host.get(host.as_str()))
-                    .filter_map(|result| Some((result.host.clone(), result.error.clone()?)))
-                    .collect()
-            });
-            rows.push(answers::Fold {
-                hosts: spacedeck::contract::fold_hosts(&hosts),
-                status: first.status,
-                exit,
-                stdout,
-                stderr,
-                error: first.error.clone(),
-                errors,
-                retryable: first.retryable,
-            });
-        }
+                .filter_map(|result| Some((result.host.clone(), result.error.clone()?)))
+                .collect()
+        });
+        rows.push(answers::Fold {
+            hosts: spacedeck::contract::fold_hosts(&fold.hosts),
+            status: first.status,
+            exit: fold.exit,
+            stdout: fold.output,
+            stderr: fold.stderr,
+            error: first.error.clone(),
+            errors,
+            retryable: first.retryable,
+        });
     }
     rows
 }

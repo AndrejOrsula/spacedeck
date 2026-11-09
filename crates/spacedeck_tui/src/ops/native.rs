@@ -4162,8 +4162,7 @@ fn append_host_block(path: &std::path::Path, alias: &str, rendered: &str) -> Res
 /// `config.d/` that happened to sit in the working directory was read
 /// instead. An include that cannot be read hides only its own hosts.
 fn user_ssh_config() -> Option<spacedeck::ssh::SshConfigFile> {
-    std::env::var_os("HOME")?;
-    let path = spacedeck::ssh::user_config_path();
+    let path = spacedeck::ssh::user_config_path()?;
     std::fs::metadata(&path).ok()?;
     spacedeck::ssh::SshConfigFile::load_lenient(&path).ok()
 }

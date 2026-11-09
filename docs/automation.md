@@ -94,6 +94,13 @@ flags instead of on all of them: read `placement.chosen` and
 `run` tool and `POST /api/v1/run` take `pick: true` with `window`,
 `min_disk_avail`, `unattended` and `prefer` in their manifest spelling and
 answer the same way; `run --stream --pick` writes a `placement` object first.
+`spacedeck --json submit --plan sweep.toml` previews a matrix placement without
+launching: `excluded` names each host the manifest's policy (reservation,
+window, `min_disk_avail`, `unattended`) refuses, with `reason`; each
+`ranked_candidates` entry gives a job's `index`, its admitted `hosts` in
+placement order, and `no_room`, the admitted hosts that job cannot take now,
+each with `host` and `reason` (`lacks required tag "gpu"` or `0 free slot(s),
+the job needs 1`).
 
 MCP argument validation returns `isError:true` text beginning with its code;
 other refusals use JSON-RPC `data.code`. Job/session listings with no responding

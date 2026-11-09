@@ -37,8 +37,6 @@ pub struct HttpOps {
     /// The `trends` the last fleet answer carried, served to
     /// [`FleetOps::trends`] without a second round trip.
     trends: std::sync::Mutex<Trends>,
-    /// Safety/version negotiation, fetched before the first mutation.
-    capabilities: std::sync::Mutex<Option<Capabilities>>,
     /// The hosts of the last run that did not run, for
     /// [`FleetOps::take_run_outcomes`].
     run_outcomes: std::sync::Mutex<Vec<spacedeck::contract::HostResult>>,
@@ -557,7 +555,6 @@ impl HttpOps {
             request_timeout: REQUEST_TIMEOUT,
             profiles: Vec::new(),
             trends: std::sync::Mutex::new(BTreeMap::new()),
-            capabilities: std::sync::Mutex::new(None),
             run_outcomes: std::sync::Mutex::new(Vec::new()),
             response_ceiling: RESPONSE_CEILING_BYTES,
         })
@@ -681,16 +678,7 @@ impl HttpOps {
     /// anyway would turn a preview into an execution or a narrowing into a
     /// wider sync, so capability failure is terminal for this operation and the
     /// POST is never attempted.
-    async fn ensure_capabilities(&self) -> Result<(), OpsError> {
-        if self
-            .capabilities
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().cloned())
-            .is_some()
-        {
-            return Ok(());
-        }
+    async fn ensure_capabilities(&self) -> Result<Capabilities, OpsError> {
         let body = self.get("/api/v1/capabilities").await?;
         let capabilities: Capabilities = serde_json::from_value(body).map_err(|error| {
             OpsError::transport(format!("invalid capabilities response: {error}"), false)
@@ -713,21 +701,13 @@ impl HttpOps {
                 "the server does not advertise all required mutation safety features",
             ));
         }
-        if let Ok(mut slot) = self.capabilities.lock() {
-            *slot = Some(capabilities);
-        }
-        Ok(())
+        Ok(capabilities)
     }
 
     /// Negotiates the additional capability required by the watch routes.
     async fn ensure_watch_capabilities(&self) -> Result<(), OpsError> {
-        self.ensure_capabilities().await?;
-        let supports_watches = self
-            .capabilities
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|caps| caps.features.interactive_watches))
-            .unwrap_or(false);
+        let capabilities = self.ensure_capabilities().await?;
+        let supports_watches = capabilities.features.interactive_watches;
         if !supports_watches {
             return Err(OpsError::unsupported(
                 "the server does not advertise interactive watch operations",
@@ -739,13 +719,8 @@ impl HttpOps {
     /// Manifest placement must never be sent to a server that may ignore
     /// coordinated-run identity and fall back to legacy name-only behavior.
     async fn ensure_coordinated_run_capability(&self) -> Result<(), OpsError> {
-        self.ensure_capabilities().await?;
-        let supports_runs = self
-            .capabilities
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|caps| caps.features.coordinated_runs))
-            .unwrap_or(false);
+        let capabilities = self.ensure_capabilities().await?;
+        let supports_runs = capabilities.features.coordinated_runs;
         if !supports_runs {
             return Err(OpsError::unsupported(
                 "the server does not advertise coordinated manifest run support",

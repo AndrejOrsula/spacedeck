@@ -205,15 +205,7 @@ impl UsageCounter {
         crate::statedir::prune_lines(
             &self.path,
             &|line| {
-                let mut fields = line.splitn(3, '\t');
-                let (Some(date), Some(_), Some(verb)) =
-                    (fields.next(), fields.next(), fields.next())
-                else {
-                    return None;
-                };
-                if !valid_date(date) || verb.is_empty() {
-                    return None;
-                }
+                let (date, _, _) = parse_row(line)?;
                 Some(date >= since)
             },
             dry_run,
@@ -283,16 +275,10 @@ fn tally_lines(text: &str, since: &str) -> Tally {
         ..Tally::default()
     };
     for line in text.lines() {
-        let mut fields = line.splitn(3, '\t');
-        let (Some(date), Some(face), Some(verb)) = (fields.next(), fields.next(), fields.next())
-        else {
+        let Some((date, face, verb)) = parse_row(line) else {
             tally.skipped += 1;
             continue;
         };
-        if !valid_date(date) || verb.is_empty() {
-            tally.skipped += 1;
-            continue;
-        }
         if date < since {
             continue;
         }
@@ -332,6 +318,20 @@ fn valid_date(date: &str) -> bool {
         _ => return false,
     };
     (1..=days).contains(&day)
+}
+
+/// One usage row: exactly a calendar date, a face and a non-empty verb,
+/// separated by tabs. Anything else is a row this reader does not
+/// understand, which the tally skips and prune keeps.
+#[cfg(feature = "system")]
+fn parse_row(line: &str) -> Option<(&str, &str, &str)> {
+    let mut fields = line.split('\t');
+    let (Some(date), Some(face), Some(verb), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return None;
+    };
+    (valid_date(date) && !verb.is_empty()).then_some((date, face, verb))
 }
 
 #[cfg(test)]

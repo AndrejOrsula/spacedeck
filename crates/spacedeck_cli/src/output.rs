@@ -1135,12 +1135,17 @@ fn telemetry_deadline_finding(config: &Config, inventory: &Inventory) -> Option<
     if inventory.hosts().iter().all(|host| host.local) {
         return None;
     }
-    let path = crate::config_file::default_ssh_config();
-    let ssh = crate::config_file::load_ssh_config(&path).unwrap_or_default();
+    let ssh = user_ssh_config().unwrap_or_default();
     spacedeck::doctor::telemetry_deadline_check(
         &config.defaults,
         &jumped_hosts(inventory.hosts(), &ssh),
     )
+}
+
+/// The user's `~/.ssh/config`, leniently loaded; `None` without an absolute
+/// `HOME` or a readable file.
+fn user_ssh_config() -> Option<spacedeck::ssh::SshConfigFile> {
+    crate::config_file::load_ssh_config(&spacedeck::ssh::user_config_path()?)
 }
 
 /// The inventory names of hosts whose SSH configuration names a `ProxyJump`.
@@ -1155,8 +1160,7 @@ fn jumped_hosts(hosts: &[spacedeck::Host], ssh: &spacedeck::ssh::SshConfigFile) 
 
 /// Where an inventory `addr` and `~/.ssh/config` disagree, per host.
 fn addr_drifts(inventory: &Inventory) -> Vec<(String, String)> {
-    let path = crate::config_file::default_ssh_config();
-    let Some(ssh) = crate::config_file::load_ssh_config(&path) else {
+    let Some(ssh) = user_ssh_config() else {
         return Vec::new();
     };
     inventory
@@ -1175,7 +1179,9 @@ fn addr_drifts(inventory: &Inventory) -> Vec<(String, String)> {
 /// include is unreadable. Without this line `config check --no-probe` was
 /// clean over a configuration on which every `ping` then failed.
 fn unreadable_includes() -> Vec<String> {
-    spacedeck::doctor::ssh_include_checks(&crate::config_file::default_ssh_config())
+    spacedeck::ssh::user_config_path()
+        .map(|path| spacedeck::doctor::ssh_include_checks(&path))
+        .unwrap_or_default()
         .into_iter()
         .map(|check| check.detail)
         .collect()
@@ -1236,13 +1242,13 @@ fn addr_port(addr: &str) -> Option<(&str, &str)> {
 /// state an inventory is usually in when it is wrong.
 fn report_addr_drift(inventory: &Inventory) {
     let drift = addr_drifts(inventory);
+    let Some(path) = spacedeck::ssh::user_config_path() else {
+        return;
+    };
     if drift.is_empty() {
         return;
     }
-    println!(
-        "\nagainst {}:",
-        crate::config_file::default_ssh_config().display()
-    );
+    println!("\nagainst {}:", path.display());
     for (host, note) in drift {
         println!("  ! {host}: {note}");
     }

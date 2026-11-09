@@ -857,8 +857,9 @@ fn an_include_list_gets_the_idiom_that_actually_works() {
 /// Without the key, deletion never reaches a target at all: a file removed
 /// from a pushed source stays on every host, and a renamed provisioning
 /// wrapper lingers there hashed and re-runnable. `--delete-after` rather
-/// than the default `--delete-during`, so a transfer that dies partway has
-/// already sent everything before it removes anything.
+/// than the default `--delete-during`, so the receiver removes nothing until
+/// the transfer has finished; this test checks the flag, not what a transfer
+/// that dies partway leaves behind.
 #[test]
 fn a_delete_profile_removes_after_sending_and_itemises_what_goes() {
     let profile: SyncProfile = toml::from_str(

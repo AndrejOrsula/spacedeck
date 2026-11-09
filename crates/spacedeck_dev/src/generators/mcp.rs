@@ -328,7 +328,7 @@ fn render_answer(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
             else {
                 continue;
             };
-            rendered += render_answer_fields(&mut body, schema, properties);
+            rendered += render_answer_fields(&mut body, schema, properties, &tool.name)?;
         }
     } else {
         let referenced = schema
@@ -345,7 +345,7 @@ fn render_answer(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
                 .and_then(serde_json::Value::as_object)
         };
         if let Some(properties) = properties {
-            rendered += render_answer_fields(&mut body, schema, properties);
+            rendered += render_answer_fields(&mut body, schema, properties, &tool.name)?;
         }
     }
     if rendered == 0 {
@@ -371,9 +371,10 @@ fn render_answer_fields(
     out: &mut String,
     document: &serde_json::Map<String, serde_json::Value>,
     properties: &serde_json::Map<String, serde_json::Value>,
-) -> usize {
+    tool: &str,
+) -> Result<usize> {
     if properties.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let _ = writeln!(out, "| Field | Type | What it holds |");
     let _ = writeln!(out, "|-------|------|---------------|");
@@ -381,7 +382,13 @@ fn render_answer_fields(
         let doc = property
             .get("description")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
+            .filter(|description| !description.trim().is_empty())
+            .ok_or_else(|| {
+                Error::unclassifiable(
+                    GENERATOR,
+                    format!("tool {tool}'s answer field {name} has no description"),
+                )
+            })?;
         let _ = writeln!(
             out,
             "| `{name}` | `{}` | {} |",
@@ -390,7 +397,7 @@ fn render_answer_fields(
         );
     }
     out.push('\n');
-    1
+    Ok(1)
 }
 
 /// Whether the tool declares itself read-only.

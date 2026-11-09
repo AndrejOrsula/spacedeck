@@ -3271,6 +3271,71 @@ fn local_cli_gang_resume_interrupted_at_its_head_ends_cancelled() {
     assert_gang_stream_interrupted(&fixture, &output, &events, &job_id);
 }
 
+/// `jobs --all-users --json` names each host whose scan of other users' jobs
+/// failed, in the document: on stderr alone an unanswered scan read as
+/// "nobody else runs anything here".
+#[test]
+fn local_cli_jobs_all_users_names_an_unread_foreign_scan() {
+    let fixture = Fixture::new();
+    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    config.push_str("\n[hosts.gone]\naddr = \"gone.invalid\"\n");
+    std::fs::write(&fixture.config, config).expect("write private fixture config");
+
+    let listing = fixture.json(&["--json", "jobs", "--all-users", "--on", "local,gone"]);
+    let unread = listing["foreign_unread"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no foreign_unread: {listing}"));
+    assert_eq!(unread.len(), 1, "{listing}");
+    assert_eq!(unread[0]["host"], "gone", "{listing}");
+    assert!(
+        unread[0]["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{listing}"
+    );
+    assert_eq!(listing["summary"]["foreign_unread"], 1, "{listing}");
+}
+
+/// A gang resume contacts only the hosts pinned by its permits. An unanswered
+/// host outside the gang holds no rank, so the resumed watch settles and
+/// exits successfully.
+#[test]
+fn local_cli_gang_resume_ignores_an_unanswering_host_outside_the_gang() {
+    let fixture = Fixture::new();
+    let manifest = write_gang_drain_manifest(&fixture, "settling-gang", 47397, "sleep 2");
+    let path = manifest.to_str().expect("gang manifest path utf8");
+    let submitted = fixture.json_lines(&["--json", "submit", path]);
+    let run_id = submitted
+        .iter()
+        .find_map(|event| event["run_id"].as_str())
+        .unwrap_or_else(|| panic!("no run id: {submitted:?}"))
+        .to_owned();
+    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    config.push_str("\n[hosts.gone]\naddr = \"gone.invalid\"\n");
+    std::fs::write(&fixture.config, config).expect("write private fixture config");
+
+    let args = [
+        "--json",
+        "resume",
+        "settling-gang",
+        "--run-id",
+        &run_id,
+        "--on",
+        "local",
+    ]
+    .map(str::to_owned);
+    let output = fixture.run_owned(&args);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
+    let events = parse_json_lines(&output, &["--json", "resume"]);
+    let summary = events
+        .iter()
+        .find(|event| event["type"] == "summary")
+        .unwrap_or_else(|| panic!("no closing summary: {stdout}{stderr}"));
+    assert_eq!(summary["outcome"], "complete", "{events:?}");
+    fixture.wait_for_no_active_jobs();
+    fixture.assert_state_redirected();
+}
+
 /// `watch` of a coordinated gang interrupted once it has attached: the
 /// watch says it detached, exits 4, and leaves the rank running.
 #[test]

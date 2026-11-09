@@ -61,7 +61,7 @@ pub struct FoldDiff {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stderr: String,
     /// How many hunks the diff has. Zero when stdout is identical and the
-    /// fold is separate for its exit code or stderr.
+    /// fold is separate for its exit code, stderr or outcome.
     pub hunks: usize,
     /// The unified diff, headers included.
     pub unified: String,

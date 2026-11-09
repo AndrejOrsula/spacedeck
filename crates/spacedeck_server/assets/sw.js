@@ -93,7 +93,7 @@ self.addEventListener('fetch', (event) => {
   // Network first; the cache answers only when the network did not. A page
   // that is reachable is always the page the server serves now, and a copy of
   // each shell and bundle file fetched is kept for the next time it is not.
-  const cached = () => caches.match(event.request, { ignoreSearch: true });
+  const cached = () => caches.open(SHELL).then((cache) => cache.match(event.request, { ignoreSearch: true }));
   event.respondWith(
     fetch(event.request)
       .then((response) => {

@@ -2048,3 +2048,61 @@ async fn remote_cancel_that_reached_nothing_is_a_retryable_unreachable_failure()
     assert!(error.message.contains("could not ask host b"), "{error}");
     server.abort();
 }
+
+#[tokio::test]
+async fn remote_mutations_recheck_capabilities_after_server_replacement() {
+    let capability_calls = Arc::new(AtomicUsize::new(0));
+    let post_calls = Arc::new(AtomicUsize::new(0));
+    let caps = Arc::clone(&capability_calls);
+    let posts = Arc::clone(&post_calls);
+    let router = Router::new()
+        .route("/api/v1/capabilities", get(move || {
+            let caps = Arc::clone(&caps);
+            async move {
+                let call = caps.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "schema": "spacedeck/v1",
+                    "api_version": "spacedeck/http/v1",
+                    "approval_version": if call == 0 { "spacedeck/approval/v2" } else { "spacedeck/approval/v1" },
+                    "features": { "plan_only": true, "narrowed_sync": true,
+                        "safe_plan_summaries": true, "typed_mutations": true }
+                }))
+            }
+        }))
+        .route("/api/v1/wake", post(move || {
+            let posts = Arc::clone(&posts);
+            async move {
+                posts.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "confirmation_required": true, "plan_token": "wake-plan",
+                    "expires_at": 2_000_000_000u64, "action": "wake",
+                    "summary": "wake fixture", "hosts": ["fixture"], "next_step": "confirm"
+                }))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let ops = HttpOps::new(&base, "fixture-token").unwrap();
+    let mut request = WakeRequest::new("fixture");
+    request.plan_only = true;
+    let Gated::Plan(plan) = ops.wake(&request).await.unwrap() else {
+        panic!("expected plan")
+    };
+    request.plan_only = false;
+    request.plan_token = Some(plan.token);
+    let result = ops.wake(&request).await;
+    server.abort();
+    assert!(
+        result.is_err(),
+        "replacement server must be negotiated before confirming: {result:?}"
+    );
+    assert_eq!(
+        post_calls.load(Ordering::SeqCst),
+        1,
+        "no confirmation POST reaches replacement"
+    );
+    assert_eq!(capability_calls.load(Ordering::SeqCst), 2);
+}

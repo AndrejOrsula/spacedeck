@@ -256,6 +256,9 @@ class CiGatesTests(unittest.TestCase):
                 "cargo-deny": version_stub("cargo-deny 0.20.2"),
                 "cargo-audit": version_stub("cargo-audit 0.22.2"),
                 "cargo-machete": version_stub("0.9.2"),
+                # The service-worker test runs the real sw.js; the fixture
+                # tree has none, so node is stubbed like every other tool.
+                "node": version_stub("v24.0.0"),
                 "git": FAKE_GIT,
                 "rustup": FAKE_RUSTUP,
                 "rm": FAKE_RM,

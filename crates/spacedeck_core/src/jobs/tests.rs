@@ -284,6 +284,76 @@ async fn gang_approval_reports_an_unreadable_record_as_its_own_read_does() {
     assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
+/// Answers a probe, then each manifest read with `reply`.
+struct ManifestReplyTransport {
+    calls: std::sync::atomic::AtomicUsize,
+    reply: &'static str,
+}
+
+impl Transport for ManifestReplyTransport {
+    fn exec<'a>(
+        &'a self,
+        _host: &'a Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+    {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let stdout = if call == 0 {
+            follow_probe().stdout
+        } else {
+            self.reply.to_owned()
+        };
+        Box::pin(async move {
+            Ok(crate::transport::ExecOutcome {
+                exit: Some(0),
+                stdout,
+                stderr: String::new(),
+                truncated: false,
+            })
+        })
+    }
+}
+
+/// A host that answered "found" with data that does not decode has not said
+/// the manifest is absent, so the counted search names it rather than
+/// answering "missing". A plain absent answer stays
+/// missing.
+#[tokio::test]
+async fn a_manifest_read_that_does_not_decode_is_unanswered_not_missing() {
+    for reply in [
+        "result=found\ndata=!!not-base64!!\n",
+        "result=found\n",
+        "something else\n",
+    ] {
+        let transport = ManifestReplyTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            reply,
+        };
+        let client = JobClient::new(&transport);
+        let search = client
+            .find_manifest_counted(&[follow_host()], "sweep")
+            .await;
+        let super::ManifestSearch::Unanswered(unanswered) = &search else {
+            panic!("{reply:?}: expected an unanswered host, got {search:?}");
+        };
+        assert_eq!(unanswered.len(), 1, "{reply:?}: {unanswered:?}");
+        assert_eq!(unanswered[0].0, follow_host().name, "{reply:?}");
+    }
+    let transport = ManifestReplyTransport {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        reply: "result=absent\n",
+    };
+    let client = JobClient::new(&transport);
+    let search = client
+        .find_manifest_counted(&[follow_host()], "sweep")
+        .await;
+    assert!(
+        matches!(search, super::ManifestSearch::Missing),
+        "{search:?}"
+    );
+}
+
 struct NormalizedSelectorTransport {
     calls: std::sync::atomic::AtomicUsize,
     live: JobId,
@@ -662,7 +732,16 @@ fn a_cancel_result_parses() {
         CancelOutcome::parse("result=stale_boot\n"),
         CancelOutcome::StaleBoot
     );
-    assert_eq!(CancelOutcome::parse(""), CancelOutcome::NoSuchJob);
+    // Every path of the cancel script prints a `result=` line, a missing job
+    // included (`result=no_such_job`). A blank reply is therefore not an
+    // answer: reading it as "no such job" told the operator a job was gone
+    // when nothing had been confirmed.
+    assert_eq!(CancelOutcome::parse(""), CancelOutcome::Indeterminate);
+    assert_eq!(CancelOutcome::parse("\n"), CancelOutcome::Indeterminate);
+    assert_eq!(
+        CancelOutcome::parse("result=no_such_job\n"),
+        CancelOutcome::NoSuchJob
+    );
     assert_eq!(
         CancelOutcome::parse("result=control_indeterminate\n"),
         CancelOutcome::Indeterminate

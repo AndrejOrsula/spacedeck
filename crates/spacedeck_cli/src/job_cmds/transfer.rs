@@ -668,9 +668,10 @@ fn report_transfers(outcomes: &[spacedeck::sync::TransferOutcome], all_absent: b
             // worth printing is that spacedeck's own host table has an answer
             // and rsync's does not, which is otherwise invisible: `run` reaches
             // the host, `sync` does not, and ssh's message blames the name.
-            if let Some(alias) = outcome.alias_unresolved() {
+            if let Some(alias) = outcome.alias_unresolved()
+                && let Some(path) = spacedeck::ssh::user_config_path()
+            {
                 let (path, ssh) = ssh_config.get_or_insert_with(|| {
-                    let path = spacedeck::ssh::user_config_path();
                     let parsed = spacedeck::ssh::SshConfigFile::load(&path);
                     (path, parsed)
                 });

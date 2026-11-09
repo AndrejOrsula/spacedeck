@@ -157,3 +157,47 @@ fn an_optional_argument_is_typed_by_what_it_holds() {
     let list = serde_json::json!({"type": "array", "items": {"type": "string"}});
     assert_eq!(type_of(&list), "array of string");
 }
+
+#[test]
+fn answer_fields_without_descriptions_stop_generation() {
+    let mut tool = spacedeck_server::mcp::tool_manifest()
+        .into_iter()
+        .find(|tool| tool.name == "run")
+        .unwrap();
+    for description in [None, Some(""), Some("   ")] {
+        let mut property = serde_json::json!({"type": "string"});
+        if let Some(description) = description {
+            property["description"] = serde_json::json!(description);
+        }
+        tool.output_schema = Some(std::sync::Arc::new(
+            serde_json::json!({
+                "type": "object", "properties": {"answer": property}
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        ));
+        let error = super::render_tool(&mut String::new(), &tool)
+            .expect_err("an undescribed answer field must stop generation");
+        let message = error.to_string();
+        assert!(
+            message.contains("run")
+                && message.contains("answer")
+                && message.contains("description"),
+            "{message}"
+        );
+    }
+    tool.output_schema = Some(std::sync::Arc::new(
+        serde_json::json!({
+            "type": "object", "properties": {"answer": {
+                "type": "string", "description": "The operation result."
+            }}
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    ));
+    let mut page = String::new();
+    super::render_tool(&mut page, &tool).unwrap();
+    assert!(page.contains("| `answer` | `string` | The operation result. |"));
+}

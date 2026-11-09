@@ -2797,6 +2797,33 @@ fn serve_refuses_an_environment_token_that_differs_from_its_flag_before_binding(
     }
 }
 
+#[test]
+fn serve_refuses_a_read_only_token_equal_to_the_full_one_before_binding() {
+    // Equal tokens would answer the read-only one with the full
+    // grant. `127.0.0.1:0` would bind, so a regression runs until the
+    // deadline instead of exiting 2.
+    let out = spacedeck_with_serve_env(
+        &[("SPACEDECK_SERVE_TOKEN", "SHARED-SECRET-VALUE")],
+        &[
+            "serve",
+            "--addr",
+            "127.0.0.1:0",
+            "--readonly-token",
+            "SHARED-SECRET-VALUE",
+        ],
+        std::time::Duration::from_secs(20),
+    )
+    .expect("serve with equal tokens kept running");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the read-only token is the same string as the full one"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("SHARED-SECRET-VALUE"), "{stderr}");
+    assert!(!stderr.contains("serving on"), "{stderr}");
+}
+
 // --- and the CLI usability review ----------
 
 /// A scratch directory of this test's own, removed first.
@@ -3207,6 +3234,36 @@ fn config_init_follows_includes_and_keeps_bastions_and_negations_out_of_all() {
         "{out:?}"
     );
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Without `HOME` there is no user SSH configuration: `~/.ssh/config` used to
+/// become the relative `.ssh/config`, read from whatever directory spacedeck
+/// was started in.
+#[test]
+fn without_home_no_ssh_config_is_read_from_the_working_directory() {
+    let cwd = scratch("no-home-cwd");
+    std::fs::create_dir_all(cwd.join(".ssh")).unwrap();
+    std::fs::write(
+        cwd.join(".ssh/config"),
+        "Host planted\n    HostName 192.0.2.9\n",
+    )
+    .unwrap();
+    let init = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env_remove("HOME")
+        .env("SPACEDECK_CONFIG", cwd.join("config.toml"))
+        .env("XDG_STATE_HOME", cwd.join("state"))
+        .current_dir(&cwd)
+        .args(["config", "init"])
+        .output()
+        .expect("failed to run the spacedeck binary");
+
+    assert!(!stdout(&init).contains("planted"), "{init:?}");
+    assert!(!init.status.success(), "{init:?}");
+    assert!(
+        String::from_utf8_lossy(&init.stderr).contains("--ssh-config <PATH>"),
+        "{init:?}"
+    );
+    let _ = std::fs::remove_dir_all(&cwd);
 }
 
 #[test]

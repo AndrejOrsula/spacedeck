@@ -227,7 +227,8 @@ fn a_token_the_first_frame_cannot_carry_is_refused_before_binding() {
         cockpit_dir: None,
     };
     let longest = "t".repeat(MAX_CLIENT_FRAME_BYTES);
-    super::check_servable(&options(longest.clone(), Some(longest.clone()))).unwrap();
+    let longest_readonly = "r".repeat(MAX_CLIENT_FRAME_BYTES);
+    super::check_servable(&options(longest.clone(), Some(longest_readonly))).unwrap();
 
     let error = super::check_servable(&options(format!("{longest}t"), None)).unwrap_err();
     assert_eq!(
@@ -250,6 +251,26 @@ fn a_token_the_first_frame_cannot_carry_is_refused_before_binding() {
         ),
         "{error}"
     );
+}
+
+/// A read-only token equal to the full one would be answered with the full
+/// grant, so a library embedder is refused before binding exactly as the CLI
+/// is.
+#[test]
+fn a_read_only_token_equal_to_the_full_one_is_refused_before_binding() {
+    let options = |readonly_token: Option<&str>| ServeOptions {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        token: "full".to_owned(),
+        readonly_token: readonly_token.map(str::to_owned),
+        allow_public_bind: false,
+        cockpit_dir: None,
+    };
+    assert_eq!(
+        super::check_servable(&options(Some("full"))),
+        Err(ServeError::ReadOnlyTokenIsFull)
+    );
+    super::check_servable(&options(Some("reads"))).unwrap();
+    super::check_servable(&options(None)).unwrap();
 }
 
 #[test]

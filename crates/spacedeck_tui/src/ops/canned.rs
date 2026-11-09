@@ -79,6 +79,9 @@ impl FleetOps for CannedOps {
         _stderr: bool,
     ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
         Box::pin(async move {
+            if let Some(message) = &self.failure {
+                return Err(message.clone().into());
+            }
             let whole = self.logs.get(job).cloned().unwrap_or_default();
             let mut start = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
@@ -139,6 +142,9 @@ impl FleetOps for CannedOps {
 
     fn wake<'a>(&'a self, request: &'a WakeRequest) -> OpsFuture<'a, Result<WakeAnswer, OpsError>> {
         Box::pin(async move {
+            if let Some(message) = &self.failure {
+                return Err(message.clone().into());
+            }
             if let Ok(mut wakes) = self.wakes.lock() {
                 wakes.push(request.clone());
             }
@@ -164,6 +170,9 @@ impl FleetOps for CannedOps {
         request: &'a CancelRequest,
     ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
         Box::pin(async move {
+            if let Some(message) = &self.failure {
+                return Err(message.clone().into());
+            }
             Ok(Gated::Completed(Cancelled {
                 schema: "spacedeck/v1".to_owned(),
                 ok: true,

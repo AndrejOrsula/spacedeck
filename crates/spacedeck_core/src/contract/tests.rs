@@ -1,5 +1,5 @@
 use super::{
-    Envelope, ErrorCode, ExitCode, HostResult, HostStatus, SCHEMA, Stream, StreamEvent,
+    Envelope, ErrorCode, ExitCode, Fold, HostResult, HostStatus, SCHEMA, Stream, StreamEvent,
     StreamRefusal, Summary, fold_hosts, fold_results,
 };
 
@@ -37,6 +37,31 @@ fn hosts_that_failed_differently_do_not_fold_into_one_answer() {
     assert_eq!(folds.len(), 2, "{folds:#?}");
     assert_eq!(folds[0].stderr, "sh: nvidia-smi: not found\n");
     assert_eq!(folds[1].stderr, "sh: rocm-smi: not found\n");
+}
+
+#[test]
+fn hosts_with_different_outcomes_do_not_fold_into_one_answer() {
+    // No output and no exit code on any of them, which is all the fold key
+    // used to compare: a command that never started, a cancelled one, and
+    // two unreachable hosts of which only one is worth asking again read as
+    // one answer, and `run --diff` called them unanimous.
+    let quiet = |host: &str, status, retryable| {
+        let mut result = HostResult::ok(host, 0, String::new(), 10);
+        result.status = status;
+        result.exit = None;
+        result.retryable = retryable;
+        result
+    };
+    let results = [
+        quiet("queue1", HostStatus::Failed, Some(false)),
+        quiet("queue2", HostStatus::Cancelled, None),
+        quiet("queue3", HostStatus::Unreachable, Some(true)),
+        quiet("queue4", HostStatus::Unreachable, Some(false)),
+        quiet("queue5", HostStatus::Cancelled, None),
+    ];
+
+    let labels: Vec<String> = fold_results(&results).iter().map(Fold::label).collect();
+    assert_eq!(labels, ["queue1", "queue[2,5]", "queue3", "queue4"]);
 }
 
 #[test]

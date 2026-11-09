@@ -95,7 +95,9 @@ impl JobClient<'_> {
     ///
     /// # Errors
     ///
-    /// [`JobClientError::Transport`].
+    /// [`JobClientError::Transport`], and
+    /// [`JobClientError::ManifestReadProtocol`] for a reply that neither says
+    /// the manifest is absent nor carries a decodable copy.
     pub async fn read_manifest(
         &self,
         host: &Host,
@@ -111,7 +113,12 @@ impl JobClient<'_> {
                 None,
             )
             .await?;
-        Ok(launch::parse_stored_manifest(&out))
+        launch::parse_stored_manifest(&out).map_err(|message| {
+            JobClientError::ManifestReadProtocol {
+                host: host.name.clone(),
+                message,
+            }
+        })
     }
 
     /// Finds a stored manifest anywhere on the fleet.

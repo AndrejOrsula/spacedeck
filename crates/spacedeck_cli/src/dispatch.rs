@@ -377,8 +377,7 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
     )?
     .unwrap_or_default();
     // The second token, which opens the reads and nothing else. The same
-    // string for both would be a read-only token that authorises everything,
-    // which is the one configuration nobody means.
+    // string for both is refused by `check_servable` below.
     let readonly_token = resolve_secret(
         "SPACEDECK_SERVE_READONLY_TOKEN",
         std::env::var("SPACEDECK_SERVE_READONLY_TOKEN").ok(),
@@ -386,14 +385,17 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
         args.readonly_token.as_deref(),
     )?
     .filter(|t| !t.is_empty());
-    if readonly_token.as_deref() == Some(token.as_str()) {
-        return Err(
-            "the read-only token is the same string as the full one, so it would authorise \
-             everything; use a different value or drop it"
-                .to_owned()
-                .into(),
-        );
-    }
+    let options = spacedeck_server::ServeOptions {
+        addr,
+        token,
+        readonly_token,
+        allow_public_bind: args.allow_public_bind,
+        cockpit_dir: args.cockpit.clone(),
+    };
+    // Checked before the configuration loads and before the banner: a
+    // missing or doubled token and a public bind all stop the listener, and
+    // they used to be reported underneath a line saying it was serving.
+    spacedeck_server::check_servable(&options).map_err(|e| e.to_string())?;
     let (config, inventory) = load(cli)?;
     let transport = transport(&config, false);
     let plans = spacedeck::plan::PlanStore::discover()
@@ -408,18 +410,6 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
         usage,
     )
     .with_schema(schema_value()?);
-
-    let options = spacedeck_server::ServeOptions {
-        addr,
-        token,
-        readonly_token,
-        allow_public_bind: args.allow_public_bind,
-        cockpit_dir: args.cockpit.clone(),
-    };
-    // Checked before the banner, not after it: a missing token and a public
-    // bind both stop the listener, and both used to be reported underneath a
-    // line saying the server was already serving.
-    spacedeck_server::check_servable(&options).map_err(|e| e.to_string())?;
 
     if !cli.json {
         eprintln!("spacedeck: serving on http://{addr}");
@@ -2088,9 +2078,13 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, CliError
         }
         ConfigCommand::Print => config_print(cli),
         ConfigCommand::Init { ssh_config, write } => {
-            let path = ssh_config
-                .clone()
-                .unwrap_or_else(config_file::default_ssh_config);
+            let Some(path) = ssh_config.clone().or_else(spacedeck::ssh::user_config_path) else {
+                return Err(CliError::not_found(
+                    "no ~/.ssh/config to import from: HOME is not set to an absolute path\n\n\
+                     To import from an ssh config kept somewhere else:\n\
+                     \x20   spacedeck config init --ssh-config <PATH>",
+                ));
+            };
             // Read once for the friendly missing-file message, then loaded as
             // the transport loads it, so `Include` is followed.
             read_ssh_config(cli, &path)?;

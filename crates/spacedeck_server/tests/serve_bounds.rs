@@ -25,13 +25,32 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
-use spacedeck::ssh::SshTransport;
+use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 use spacedeck_server::Spacedeck;
 use spacedeck_server::http::{ServeLimits, serve_listener};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const TOKEN: &str = "correct-horse-battery-staple";
 static FIXTURE_SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Synthetic unreachable fleet: listener tests never open an SSH connection.
+struct UnreachableTransport;
+
+impl Transport for UnreachableTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a spacedeck::Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async move {
+            Err(TransportError::Unreachable {
+                host: host.name.clone(),
+                message: "synthetic unavailable host".to_owned(),
+            })
+        })
+    }
+}
 
 fn deck() -> Spacedeck {
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -41,11 +60,12 @@ fn deck() -> Spacedeck {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    Spacedeck::new(
+    Spacedeck::new_with_transport(
         config,
         inventory,
-        SshTransport::from_user_config("nobody".to_owned()),
+        std::sync::Arc::new(UnreachableTransport),
         PlanStore::at(dir),
+        None,
         None,
         None,
     )
@@ -190,12 +210,21 @@ async fn loopback_peers_share_one_pre_authentication_bucket_below_the_ceiling() 
             ))
             .await
             .unwrap();
-        // Hosts nobody can reach still produce a frame; a close would mean
-        // the token was refused.
-        let frame = tokio::time::timeout(Duration::from_secs(3), cockpit.next()).await;
-        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(frame)))) = frame {
-            panic!("the authenticated stream was closed: {frame:?}");
-        }
+        // An unreachable host still yields a valid sample. EOF, timeout,
+        // socket errors and unrelated frames cannot establish a usable stream.
+        let frame = tokio::time::timeout(Duration::from_secs(3), cockpit.next())
+            .await
+            .expect("authenticated event stream timed out")
+            .expect("authenticated event stream ended")
+            .expect("authenticated event stream socket error");
+        let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
+            panic!("expected an authenticated sample, received {frame:?}");
+        };
+        let event: serde_json::Value = serde_json::from_str(&text).expect("sample JSON");
+        assert_eq!(event["schema"], "spacedeck/v1");
+        assert_eq!(event["type"], "sample");
+        assert_eq!(event["sample"]["host"], "h1");
+        assert_eq!(event["sample"]["reachable"], false);
     }
 
     drop(held);

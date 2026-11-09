@@ -1538,8 +1538,10 @@ fn expand_include_pattern(
 }
 
 fn expand_include_tilde(pattern: &str) -> PathBuf {
-    if pattern == "~" {
-        return home_dir().unwrap_or_default();
+    if pattern == "~"
+        && let Some(home) = home_dir()
+    {
+        return home;
     }
     if let Some(rest) = pattern.strip_prefix("~/")
         && let Some(home) = home_dir()
@@ -1656,8 +1658,11 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// `$HOME` under the base-directory rule: unset, empty or relative has no
+/// answer, because rooting `~` there would read files from whatever directory
+/// spacedeck was started in.
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    crate::paths::home()
 }
 
 /// The client configuration file spacedeck resolves aliases from.
@@ -1668,9 +1673,12 @@ fn home_dir() -> Option<PathBuf> {
 /// `sync` is the one verb that goes through `ssh` rather than through this
 /// parser (the stated exception). Public so a diagnostic can name the file
 /// rather than say "your ssh config" and leave the reader to guess which one.
+///
+/// `None` when `$HOME` is not an absolute path: there is then no user
+/// configuration, never one relative to the working directory.
 #[must_use]
-pub fn user_config_path() -> PathBuf {
-    home_dir().unwrap_or_default().join(".ssh/config")
+pub fn user_config_path() -> Option<PathBuf> {
+    home_dir().map(|home| home.join(".ssh/config"))
 }
 
 /// Matches an OpenSSH host pattern, plus the bracket classes used by Include
@@ -2002,7 +2010,10 @@ impl SshTransport {
     /// Builds a transport reading the user's `~/.ssh/config`.
     #[must_use]
     pub fn from_user_config(default_user: String) -> Self {
-        Self::new(SshConfigFile::load(&user_config_path()), default_user)
+        let config = user_config_path()
+            .map(|path| SshConfigFile::load(&path))
+            .unwrap_or_default();
+        Self::new(config, default_user)
     }
 
     /// Sets how unknown host keys are treated.
@@ -3289,17 +3300,29 @@ fn default_identity_files() -> Vec<PathBuf> {
 /// A cache of resolved targets, so repeated lookups do not re-walk the file.
 #[derive(Debug, Default)]
 pub struct ResolutionCache {
+    context: Option<(SshConfigFile, String)>,
     entries: HashMap<String, ResolvedTarget>,
 }
 
 impl ResolutionCache {
-    /// Resolves through the cache.
+    /// Resolves through the cache, invalidating aliases when the configuration
+    /// or default login user changes.
     pub fn resolve(
         &mut self,
         config: &SshConfigFile,
         alias: &str,
         default_user: &str,
     ) -> ResolvedTarget {
+        if self
+            .context
+            .as_ref()
+            .is_none_or(|(known_config, known_user)| {
+                known_config != config || known_user != default_user
+            })
+        {
+            self.entries.clear();
+            self.context = Some((config.clone(), default_user.to_owned()));
+        }
         self.entries
             .entry(alias.to_owned())
             .or_insert_with(|| config.resolve(alias, default_user))

@@ -52,7 +52,8 @@ summary = """
 Resolves `~` in the configuration, `~/.ssh/config` for host resolution, the \
 local side of a sync profile's paths, and the XDG fallbacks above. Nothing is \
 read from `$HOME` when it is unset; the paths that need it are simply \
-unavailable. The XDG fallbacks also ignore an empty or relative HOME. \
+unavailable. The XDG fallbacks and `~/.ssh/config` also ignore an empty or \
+relative HOME, so no SSH configuration is read from the working directory. \
 Explicit local hosts require an absolute HOME and start their sanitized child \
 processes there."""
 
@@ -225,6 +226,11 @@ job's status is a word, an unreachable host says "unreachable", an exited \
 session says "exited". An *empty* value is deliberately not honoured, per the \
 convention, so a bare `export NO_COLOR=` in a shell profile does not silently \
 drop every colour."""
+
+[vars.SPACEDECK_LOG_PRIVACY_WORKER]
+scope = "developer"
+origin = "read"
+summary = "Selects the isolated child of the log-fixture permission regression; the parent sets umask 022 before starting it."
 
 [vars.SPACEDECK_APPROVAL_STORE]
 scope = "developer"
