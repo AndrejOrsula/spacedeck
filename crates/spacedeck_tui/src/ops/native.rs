@@ -160,7 +160,56 @@ pub struct NativeOps {
     /// Client-attached interactive operations owned by this cockpit.
     watches: Arc<std::sync::Mutex<BTreeMap<String, NativeWatch>>>,
     /// Native plans retain their complete watch request until confirmation.
-    watch_plans: Arc<std::sync::Mutex<BTreeMap<String, WatchStartRequest>>>,
+    watch_plans: Arc<std::sync::Mutex<BTreeMap<String, PendingWatchPlan>>>,
+}
+
+/// Finished watches whose status one cockpit keeps readable.
+const WATCH_FINISHED_HISTORY: usize = 64;
+/// Unconfirmed watch plans one cockpit keeps.
+const WATCH_PLAN_HISTORY: usize = 64;
+
+/// A planned watch waiting for its confirmation.
+struct PendingWatchPlan {
+    /// When the plan store stops honouring the token, in epoch seconds.
+    expires_at: u64,
+    request: WatchStartRequest,
+}
+
+/// Drops plans whose token has expired, then the soonest to expire until
+/// one more fits: a cockpit left open that plans and never confirms would
+/// otherwise keep every request it ever planned.
+fn forget_stale_watch_plans(plans: &mut BTreeMap<String, PendingWatchPlan>, now: u64) {
+    plans.retain(|_, plan| plan.expires_at > now);
+    while plans.len() >= WATCH_PLAN_HISTORY {
+        let Some(oldest) = plans
+            .iter()
+            .min_by_key(|(_, plan)| plan.expires_at)
+            .map(|(token, _)| token.clone())
+        else {
+            break;
+        };
+        plans.remove(&oldest);
+    }
+}
+
+/// Keeps every watch that still runs and the most recent finished ones.
+/// Operation identifiers sort by mint time, so the first finished entries
+/// are the oldest.
+fn forget_old_finished_watches(watches: &mut BTreeMap<String, NativeWatch>) {
+    let finished: Vec<String> = watches
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .status
+                .lock()
+                .is_ok_and(|state| state.lifecycle.is_terminal())
+        })
+        .map(|(operation_id, _)| operation_id.clone())
+        .collect();
+    let excess = finished.len().saturating_sub(WATCH_FINISHED_HISTORY);
+    for operation_id in finished.iter().take(excess) {
+        watches.remove(operation_id);
+    }
 }
 
 /// Mutable state shared by a native watch's worker and its lifecycle calls.
@@ -1572,7 +1621,7 @@ impl NativeOps {
                 .lock()
                 .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
                 .get(token)
-                .cloned()
+                .map(|plan| plan.request.clone())
                 .ok_or_else(|| OpsError::refused("unknown, spent or expired watch plan"))?;
             let mut planned_effective = planned;
             planned_effective.plan_only = false;
@@ -1734,10 +1783,19 @@ impl NativeOps {
             .as_ref()
             .and_then(|snapshot| snapshot.run_id.as_ref())
             .map(|run_id| run_id.as_str().to_owned());
-        self.watch_plans
+        let mut plans = self
+            .watch_plans
             .lock()
-            .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
-            .insert(plan.token.clone(), request.clone());
+            .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?;
+        forget_stale_watch_plans(&mut plans, spacedeck::plan::now_secs());
+        plans.insert(
+            plan.token.clone(),
+            PendingWatchPlan {
+                expires_at: plan.expires_at,
+                request: request.clone(),
+            },
+        );
+        drop(plans);
         Ok(WatchStartAnswer::Planned {
             plan_token: plan.token,
             expires_at: plan.expires_at,
@@ -1848,6 +1906,7 @@ impl NativeOps {
             }
         }
         self.check_watch_capacity(&watches)?;
+        forget_old_finished_watches(&mut watches);
         let operation_id = spacedeck::job::JobId::mint().to_string();
         let (cancel, _receiver) = tokio::sync::watch::channel(false);
         let kind = request.spec.kind();
@@ -2484,13 +2543,7 @@ fn content_identity(text: &str) -> String {
 
 /// Expands a leading home marker for a path the local notify watcher opens.
 fn expand_tilde(path: &str) -> String {
-    path.strip_prefix("~/")
-        .and_then(|rest| {
-            std::env::var("HOME")
-                .ok()
-                .map(|home| format!("{home}/{rest}"))
-        })
-        .unwrap_or_else(|| path.to_owned())
+    spacedeck::paths::expand_tilde(path)
 }
 
 /// Whether a failed job poll or cancel could succeed if asked again.
@@ -2727,12 +2780,24 @@ fn coordinated_resume_ops_error(error: &spacedeck::schedule::CoordinatedResumeEr
 /// The same rule and sentence as `GET /api/v1/jobs` and the CLI: one host
 /// answering with nothing is an answer, every host silent is not, and an
 /// empty table under it would read as "nothing is running".
-fn unanswered_listing(what: &str, hosts: usize, unreachable: usize) -> Option<OpsError> {
+///
+/// `silent` names the hosts where the listing knows them: this failure
+/// keeps the previous rows on screen, and the strip above them names the
+/// hosts of that earlier listing, not of this one.
+fn unanswered_listing(
+    what: &str,
+    hosts: usize,
+    unreachable: usize,
+    silent: &[CancelUnreachable],
+) -> Option<OpsError> {
     (hosts > 0 && unreachable >= hosts).then(|| {
         OpsError::transport(
-            format!(
-                "no host answered the {what} listing: {unreachable} of {hosts} host(s) \
+            super::name_unanswered(
+                &format!(
+                    "no host answered the {what} listing: {unreachable} of {hosts} host(s) \
                      could not be asked, so an empty list here says nothing about what is running"
+                ),
+                silent,
             ),
             true,
         )
@@ -2814,11 +2879,6 @@ impl FleetOps for NativeOps {
                 self.config.defaults.telemetry_timeout,
             )
             .await;
-            if let Some(error) =
-                unanswered_listing("jobs", self.hosts.len(), listing.unreachable.len())
-            {
-                return Err(error);
-            }
             self.job_hosts
                 .lock()
                 .map_err(|_| OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned"))?
@@ -2852,6 +2912,14 @@ impl FleetOps for NativeOps {
                     retryable: host.retryable,
                 })
                 .collect();
+            if let Some(error) = unanswered_listing(
+                "jobs",
+                self.hosts.len(),
+                unreachable_hosts.len(),
+                &unreachable_hosts,
+            ) {
+                return Err(error);
+            }
             Ok(JobListing {
                 listing: Listing {
                     rows,
@@ -3355,7 +3423,8 @@ impl FleetOps for NativeOps {
                 self.config.defaults.telemetry_timeout,
             )
             .await;
-            if let Some(error) = unanswered_listing("sessions", self.hosts.len(), sweep.unreachable)
+            if let Some(error) =
+                unanswered_listing("sessions", self.hosts.len(), sweep.unreachable, &[])
             {
                 return Err(error);
             }
@@ -3521,11 +3590,7 @@ impl FleetOps for NativeOps {
             if out.len() >= MAX_MANIFEST_FILES {
                 break;
             }
-            let expanded = if let Some(rest) = dir.strip_prefix("~/") {
-                std::env::var("HOME").map_or_else(|_| dir.clone(), |home| format!("{home}/{rest}"))
-            } else {
-                dir.clone()
-            };
+            let expanded = expand_tilde(dir);
             let Ok(entries) = std::fs::read_dir(&expanded) else {
                 continue;
             };
@@ -5236,11 +5301,40 @@ command = ["true"]
     /// answer, as on the HTTP face.
     #[test]
     fn a_listing_no_host_answered_is_a_failure() {
-        let error = super::unanswered_listing("jobs", 5, 5).unwrap();
+        let error = super::unanswered_listing("jobs", 5, 5, &[]).unwrap();
         assert!(error.retryable);
         assert!(error.message.contains("5 of 5"), "{error}");
-        assert!(super::unanswered_listing("jobs", 5, 4).is_none());
-        assert!(super::unanswered_listing("sessions", 0, 0).is_none());
+        assert!(super::unanswered_listing("jobs", 5, 4, &[]).is_none());
+        assert!(super::unanswered_listing("sessions", 0, 0, &[]).is_none());
+    }
+
+    /// The refresh that reached nobody says who, since the strip
+    /// above the kept rows still names an earlier listing's hosts.
+    #[test]
+    fn a_listing_no_host_answered_names_the_hosts_it_could_not_ask() {
+        let silent = |host: &str, error: &str| super::CancelUnreachable {
+            host: host.to_owned(),
+            error: error.to_owned(),
+            retryable: true,
+        };
+        let error = super::unanswered_listing(
+            "jobs",
+            3,
+            3,
+            &[
+                silent("nova", "connection\nrefused"),
+                silent("zeus", &"x".repeat(200)),
+                silent("apollo", "timed out"),
+            ],
+        )
+        .unwrap();
+        assert!(
+            error.message.ends_with(&format!(
+                " — nova: connection refused; zeus: {}…; +1 more",
+                "x".repeat(63)
+            )),
+            "{error}"
+        );
     }
 
     /// An empty inventory says what to do next, as a missing one does.
@@ -5816,6 +5910,84 @@ tags = ["no-exec"]
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    fn sync_watch_request(control: &str) -> super::WatchStartRequest {
+        super::WatchStartRequest {
+            control_id: super::WatchControlId::new(format!("native-watch-control-{control}"))
+                .unwrap(),
+            spec: super::WatchSpec::Sync(spacedeck::ops::SyncWatchSpec {
+                profile: "test".to_owned(),
+                on: None,
+            }),
+            plan_only: false,
+            plan_token: None,
+            snapshot: None,
+        }
+    }
+
+    fn watch_in(lifecycle: super::WatchLifecycle, control: &str) -> NativeWatch {
+        let request = sync_watch_request(control);
+        NativeWatch {
+            control_id: request.control_id.clone(),
+            request,
+            status: std::sync::Arc::new(std::sync::Mutex::new(NativeWatchStatus {
+                kind: super::WatchKind::Sync,
+                lifecycle,
+                deadline: std::time::Instant::now(),
+                error: None,
+                snapshot: None,
+                events: super::WatchEventLog::default(),
+            })),
+            cancel: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    #[test]
+    fn finished_watches_stay_bounded_and_the_recent_ones_stay_readable() {
+        let mut watches = std::collections::BTreeMap::new();
+        watches.insert(
+            "op-0000-running".to_owned(),
+            watch_in(super::WatchLifecycle::Running, "running"),
+        );
+        let finished = super::WATCH_FINISHED_HISTORY + 40;
+        for index in 0..finished {
+            watches.insert(
+                format!("op-{:04}", index + 1),
+                watch_in(super::WatchLifecycle::Completed, &format!("done-{index}")),
+            );
+            super::forget_old_finished_watches(&mut watches);
+        }
+        assert_eq!(watches.len(), super::WATCH_FINISHED_HISTORY + 1);
+        assert!(
+            watches.contains_key("op-0000-running"),
+            "a watch that still runs is never forgotten, however old"
+        );
+        assert!(watches.contains_key(&format!("op-{finished:04}")));
+        assert!(!watches.contains_key("op-0001"));
+    }
+
+    #[test]
+    fn abandoned_watch_plans_stay_bounded_and_the_recent_ones_stay_confirmable() {
+        let mut plans = std::collections::BTreeMap::new();
+        let planned = super::WATCH_PLAN_HISTORY + 40;
+        for index in 0..planned {
+            let now = 1_000 + u64::try_from(index).unwrap();
+            super::forget_stale_watch_plans(&mut plans, now);
+            plans.insert(
+                format!("token-{index:04}"),
+                super::PendingWatchPlan {
+                    expires_at: now + 100_000,
+                    request: sync_watch_request("plan"),
+                },
+            );
+        }
+        assert_eq!(plans.len(), super::WATCH_PLAN_HISTORY);
+        assert!(plans.contains_key(&format!("token-{:04}", planned - 1)));
+        assert!(!plans.contains_key("token-0000"));
+
+        super::forget_stale_watch_plans(&mut plans, 1_000_000);
+        assert!(plans.is_empty(), "an expired plan is not kept");
     }
 
     #[tokio::test]

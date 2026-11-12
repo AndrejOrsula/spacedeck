@@ -1582,6 +1582,14 @@ fn interpret(
         Some(message) => message.to_owned(),
         None => format!("the server answered {status}"),
     };
+    // A listing no host answered still carries who did not. This
+    // failure keeps the previous rows on screen, so its sentence is the
+    // only place the hosts of this attempt can be named.
+    let silent: Vec<crate::ops::CancelUnreachable> = body
+        .get("unreachable")
+        .and_then(|hosts| serde_json::from_value(hosts.clone()).ok())
+        .unwrap_or_default();
+    let message = crate::ops::name_unanswered(&message, &silent);
     Err(OpsError {
         host,
         kind,

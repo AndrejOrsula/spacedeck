@@ -18,6 +18,32 @@ pub fn home() -> Option<PathBuf> {
     absolute(std::env::var_os("HOME"))
 }
 
+/// `path` with a leading `~` or `~/` replaced by [`home`].
+///
+/// Returned unchanged when it starts with neither, and when there is no
+/// home: an empty `HOME` would otherwise turn `~/x` into `/x`, and a
+/// relative one into a path under the working directory. A caller that
+/// cannot use an unexpanded `~` checks for it. Every face expands a local
+/// path here, so the rule has one owner.
+#[must_use]
+pub fn expand_tilde(path: &str) -> String {
+    expand_tilde_in(home().as_deref(), path)
+}
+
+fn expand_tilde_in(home: Option<&std::path::Path>, path: &str) -> String {
+    let Some(home) = home else {
+        return path.to_owned();
+    };
+    let home = home.to_string_lossy();
+    if path == "~" {
+        return home.into_owned();
+    }
+    match path.strip_prefix("~/") {
+        Some(rest) => format!("{home}/{rest}"),
+        None => path.to_owned(),
+    }
+}
+
 /// `$XDG_CONFIG_HOME`, else `$HOME/.config`.
 #[must_use]
 pub fn config_home() -> Option<PathBuf> {
@@ -55,6 +81,27 @@ mod tests {
     #[allow(clippy::unnecessary_wraps)] // every caller wants the `Option`
     fn os(value: &str) -> Option<OsString> {
         Some(OsString::from(value))
+    }
+
+    #[test]
+    fn a_leading_tilde_expands_only_against_an_absolute_home() {
+        let home = absolute(os("/private/home"));
+        for (path, expanded) in [
+            ("~", "/private/home"),
+            ("~/x/y", "/private/home/x/y"),
+            ("~other/x", "~other/x"),
+            ("x/~/y", "x/~/y"),
+            ("/abs", "/abs"),
+        ] {
+            assert_eq!(expand_tilde_in(home.as_deref(), path), expanded, "{path}");
+        }
+        // No home, an empty one and a relative one all leave the path alone.
+        for home in [None, os(""), os("relative")] {
+            let home = absolute(home);
+            for path in ["~", "~/x"] {
+                assert_eq!(expand_tilde_in(home.as_deref(), path), path, "{home:?}");
+            }
+        }
     }
 
     /// Per variable: an empty value reads as unset and the `$HOME`

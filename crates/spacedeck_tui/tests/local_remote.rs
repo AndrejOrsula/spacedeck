@@ -1124,6 +1124,12 @@ async fn run_isolated_child() {
         .env("XDG_CACHE_HOME", &cache)
         .env("TMPDIR", &tmp);
     command.env("SPACEDECK_LOCAL_REMOTE_MARKER", &child_marker);
+    // Under `cargo llvm-cov` the child is instrumented too; without its
+    // profile path its coverage is lost and it writes `.profraw` files into
+    // the crate directory.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     if let Some(update) = std::env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE") {
         command.env("SPACEDECK_LOCAL_SUCCESS_UPDATE", update);
     }

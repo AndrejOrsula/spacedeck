@@ -432,17 +432,18 @@ impl SyncProfile {
         let remote = format!("{}:{}", bracket_ipv6(addr), endpoint.path);
         let (destination, destination_is_remote) = match self.direction {
             Direction::Push => {
-                argv.extend(self.sources.iter().map(|source| expand_home(source)));
+                for source in &self.sources {
+                    argv.push(expanded_local(name, source)?);
+                }
                 argv.push(remote);
                 (endpoint.path.clone(), true)
             }
             Direction::Pull => {
                 argv.push(remote);
-                let into = self
-                    .into
-                    .as_ref()
-                    .map(|template| expand_home(&template.replace("{host}", host)))
-                    .unwrap_or_default();
+                let into = match &self.into {
+                    Some(template) => expanded_local(name, &template.replace("{host}", host))?,
+                    None => String::new(),
+                };
                 argv.push(into.clone());
                 (into, false)
             }
@@ -576,7 +577,15 @@ impl SyncProfile {
     /// values. Their count and possible effect remain explicit for review.
     #[must_use]
     pub fn plan_summary(&self, name: &str, transfers: &[Transfer]) -> String {
-        let delete = if self.delete { "on" } else { "off" };
+        // The key alone would read as "nothing is removed" beside an
+        // extra option that deletes; the option itself stays hidden.
+        let delete = if self.delete {
+            "on"
+        } else if self.effective_delete() {
+            "off, effective delete=on (from an additional rsync option)"
+        } else {
+            "off"
+        };
         let verify = if self.verify.is_empty() { "off" } else { "on" };
         let mkpath = if self.mkpath { "on" } else { "off" };
         let direction = self.direction.to_string();
@@ -819,14 +828,7 @@ fn local_path(name: &str, raw: &str) -> Result<String, SyncError> {
             reason: "named-user ~ expansion is not supported; use ~ or ~/...".to_owned(),
         });
     }
-    let expanded = expand_home(raw);
-    if expanded.starts_with('~') {
-        return Err(SyncError::LocalPathInvalid {
-            name: name.to_owned(),
-            path: raw.to_owned(),
-            reason: "HOME is unavailable for ~ expansion".to_owned(),
-        });
-    }
+    let expanded = expanded_local(name, raw)?;
     let path = std::path::Path::new(&expanded);
     if !path.is_absolute() {
         if expanded.contains(':') {
@@ -990,18 +992,31 @@ pub(super) fn local_destination_parent(path: &str) -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// `raw` with a leading `~` expanded, or the refusal when there is no home
+/// to expand it with. Handing rsync the literal `~/x` would name a path
+/// under the working directory.
+fn expanded_local(name: &str, raw: &str) -> Result<String, SyncError> {
+    let expanded = expand_home(raw);
+    if expanded == "~" || expanded.starts_with("~/") {
+        return Err(SyncError::LocalPathInvalid {
+            name: name.to_owned(),
+            path: raw.to_owned(),
+            reason: "HOME is unavailable for ~ expansion".to_owned(),
+        });
+    }
+    Ok(expanded)
+}
+
+#[cfg(feature = "system")]
 fn expand_home(path: &str) -> String {
-    let Some(home) = std::env::var_os("HOME") else {
-        return path.to_owned();
-    };
-    let home = home.to_string_lossy();
-    if path == "~" {
-        return home.into_owned();
-    }
-    match path.strip_prefix("~/") {
-        Some(rest) => format!("{home}/{rest}"),
-        None => path.to_owned(),
-    }
+    crate::paths::expand_tilde(path)
+}
+
+/// A build without `system` reads no environment, so it has no home to
+/// expand with.
+#[cfg(not(feature = "system"))]
+fn expand_home(path: &str) -> String {
+    path.to_owned()
 }
 
 /// The first `{name}` in `text` that is not `{host}`.

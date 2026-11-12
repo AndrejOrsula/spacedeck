@@ -989,6 +989,38 @@ async fn a_late_failure_leaves_a_reconnected_session_pooled() {
     assert!(cell.lock().await.is_none());
 }
 
+/// A forget that waited out a reconnect must not drop the session that
+/// reconnect stored: it is newer than the wish to forget.
+#[tokio::test]
+async fn a_forget_that_waited_for_a_reconnect_keeps_its_fresh_session() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let cell = Arc::new(tokio::sync::Mutex::new(Some("stale")));
+    let stores = Arc::new(AtomicU64::new(0));
+
+    // The reconnect holds the cell, as `session` does across its handshake.
+    let mut connecting = cell.lock().await;
+    let forget = {
+        let (cell, stores) = (Arc::clone(&cell), Arc::clone(&stores));
+        tokio::spawn(async move {
+            super::clear_unless_restored(&cell, || stores.load(Ordering::SeqCst)).await;
+        })
+    };
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!forget.is_finished(), "the forget waits for the handshake");
+    *connecting = Some("fresh");
+    stores.fetch_add(1, Ordering::SeqCst);
+    drop(connecting);
+    forget.await.unwrap();
+    assert_eq!(*cell.lock().await, Some("fresh"));
+
+    // With no reconnect in between, it drops what is pooled.
+    super::clear_unless_restored(&cell, || stores.load(Ordering::SeqCst)).await;
+    assert_eq!(*cell.lock().await, None);
+}
+
 #[tokio::test]
 async fn an_unsupported_cached_decoder_is_reported_before_rendering() {
     let transport = SshTransport::new(SshConfigFile::default(), "nobody".to_owned());

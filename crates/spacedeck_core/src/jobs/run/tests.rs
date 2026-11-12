@@ -293,13 +293,12 @@ fn registration_race(ids: [&str; 2], root_id: u64) -> Vec<String> {
 
 #[test]
 fn concurrent_first_registration_converges_for_same_and_distinct_ids() {
-    if std::process::Command::new("python3")
+    // The racing registrants are Python processes. Without the interpreter
+    // this test used to return, and so pass, having raced nothing.
+    std::process::Command::new("python3")
         .arg("--version")
         .output()
-        .is_err()
-    {
-        return;
-    }
+        .expect("python3 is a prerequisite of this test");
     let first_id = "a".repeat(64);
     let second_id = "b".repeat(64);
     let same = registration_race([&first_id, &first_id], 0);

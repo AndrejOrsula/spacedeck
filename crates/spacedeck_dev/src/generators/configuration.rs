@@ -124,8 +124,9 @@ impl GeneratedDoc for ConfigurationReference {
 }
 
 /// Where a configuration struct can live, for the completeness check.
-const SCANNED: [&str; 4] = [
+const SCANNED: [&str; 5] = [
     "crates/spacedeck_core/src/inventory.rs",
+    "crates/spacedeck_core/src/manifest.rs",
     "crates/spacedeck_core/src/sync/profile.rs",
     "crates/spacedeck_core/src/token.rs",
     "crates/spacedeck_core/src/usage.rs",

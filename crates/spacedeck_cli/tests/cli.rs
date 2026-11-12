@@ -2122,12 +2122,7 @@ fn a_watch_ends_on_an_interrupt_with_exit_four() {
     let pid = child.id();
 
     // A watch that never emits anything would otherwise hang the suite.
-    let watchdog = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
-    });
+    let watchdog = Watchdog::arm(pid, std::time::Duration::from_secs(30));
 
     let mut out = std::io::BufReader::new(child.stdout.take().expect("stdout was piped"));
     let mut first = String::new();
@@ -2146,13 +2141,12 @@ fn a_watch_ends_on_an_interrupt_with_exit_four() {
 
     let mut rest = String::new();
     let _ = out.read_to_string(&mut rest);
-    let status = child.wait().expect("the watch did not exit");
+    let status = watchdog.disarm_and_wait(&mut child);
     assert_eq!(status.code(), Some(4), "a stopped watch is `Cancelled`");
     assert!(
         rest.contains("\"type\":\"summary\"") || rest.contains("\"type\": \"summary\""),
         "the closing summary is what says what the last tick found: {rest}"
     );
-    drop(watchdog);
 }
 
 /// `ping --wait` listens for Ctrl-C during the probe, not only during the
@@ -2284,12 +2278,7 @@ fn a_wait_interrupted_between_rounds_exits_four_with_the_last_round() {
         .spawn()
         .expect("failed to start the wait");
     let pid = child.id();
-    let watchdog = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
-    });
+    let watchdog = Watchdog::arm(pid, std::time::Duration::from_secs(30));
 
     let mut err = std::io::BufReader::new(child.stderr.take().expect("stderr was piped"));
     let mut line = String::new();
@@ -2318,8 +2307,7 @@ fn a_wait_interrupted_between_rounds_exits_four_with_the_last_round() {
         .take()
         .expect("stdout was piped")
         .read_to_string(&mut out);
-    let status = child.wait().expect("the wait did not exit");
-    drop(watchdog);
+    let status = watchdog.disarm_and_wait(&mut child);
     assert_eq!(
         status.code(),
         Some(4),
@@ -3266,6 +3254,37 @@ fn without_home_no_ssh_config_is_read_from_the_working_directory() {
     let _ = std::fs::remove_dir_all(&cwd);
 }
 
+/// An empty or relative `HOME` is no home: `~/x` used to become `/x` (or a
+/// path under the working directory) and the plan went ahead with it.
+#[test]
+fn a_sync_source_under_tilde_is_refused_without_an_absolute_home() {
+    let dir = scratch("sync-tilde-home");
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{CONFIG}\n[sync.tilde]\ndirection = \"push\"\nsources = [\"~/x\"]\nto = \"@work:~/sync-target\"\n"
+        ),
+    )
+    .unwrap();
+    for home in ["", "relative"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+            .env("HOME", home)
+            .env("SPACEDECK_CONFIG", &config)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .current_dir(&dir)
+            .args(["sync", "tilde", "--on", "edge", "--plan"])
+            .output()
+            .expect("failed to run the spacedeck binary");
+        assert!(!out.status.success(), "HOME={home:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("HOME is unavailable for ~ expansion"),
+            "HOME={home:?}: {out:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn config_check_refuses_a_port_in_addr_and_a_large_import_says_how_to_raise_the_cap() {
     let (home, config) = check_fixture("host-port", "[hosts.nas]\naddr = \"192.0.2.1:2222\"\n");
@@ -3681,4 +3700,93 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
     );
     std::fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
+}
+
+/// A relative `HOME` is no home for `workflow copy --source` either: `~/snap`
+/// used to become `relative/snap` under the working directory and pass the
+/// snapshot check there.
+#[test]
+fn a_workflow_copy_source_under_tilde_ignores_a_relative_home() {
+    let dir = scratch("workflow-copy-tilde-home");
+    std::fs::create_dir_all(dir.join("relative/snap")).unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(&config, CONFIG).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", "relative")
+        .env("SPACEDECK_CONFIG", &config)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .current_dir(&dir)
+        .args(["workflow", "copy", "--on", "edge", "--lease"])
+        .arg(dir.join("no-lease.json"))
+        .args(["--stage", "source", "--source", "~/snap", "--destination"])
+        .arg(dir.join("destination"))
+        .output()
+        .expect("failed to run the spacedeck binary");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("workflow source snapshot is unavailable"),
+        "{out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Kills a child that outlives `limit`, so a hung verb cannot hang the suite.
+///
+/// The kill is by process id, so it must never run after the child was
+/// reaped: the kernel may have given the id to another process by then.
+/// [`Watchdog::disarm_and_wait`] is therefore the only way to reap the
+/// child. It stops the timer and joins its thread first, and a watchdog
+/// dropped by a failing assertion kills at once, while the child is still
+/// unreaped. A detached thread used to sleep its 30 s and then signal
+/// whatever held the id.
+struct Watchdog {
+    disarm: std::sync::mpsc::Sender<()>,
+    timer: std::thread::JoinHandle<()>,
+}
+
+impl Watchdog {
+    fn arm(pid: u32, limit: std::time::Duration) -> Self {
+        let (disarm, disarmed) = std::sync::mpsc::channel::<()>();
+        let timer = std::thread::spawn(move || {
+            // A message disarms; a timeout or a dropped sender kills.
+            if disarmed.recv_timeout(limit).is_err() {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        });
+        Self { disarm, timer }
+    }
+
+    fn disarm_and_wait(self, child: &mut std::process::Child) -> std::process::ExitStatus {
+        let _ = self.disarm.send(());
+        self.timer.join().expect("the watchdog thread panicked");
+        child.wait().expect("the child did not exit")
+    }
+}
+
+/// The watchdog ends a child that outlives its limit, and a disarmed one
+/// leaves the child's own exit alone.
+#[cfg(unix)]
+#[test]
+fn a_watchdog_kills_only_a_child_that_outlives_its_limit() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let mut hung = Command::new("sleep").arg("60").spawn().unwrap();
+    let watchdog = Watchdog::arm(hung.id(), std::time::Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let status = hung.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "{status:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    drop(watchdog);
+
+    let mut quick = Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap();
+    let watchdog = Watchdog::arm(quick.id(), std::time::Duration::from_secs(30));
+    let started = std::time::Instant::now();
+    let status = watchdog.disarm_and_wait(&mut quick);
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "disarming joins the timer at once rather than after its limit"
+    );
 }

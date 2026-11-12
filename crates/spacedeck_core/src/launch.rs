@@ -2524,11 +2524,17 @@ pub fn read_manifest_script(state_root: &StateRoot, manifest_id: &str) -> String
 ///
 /// # Errors
 ///
-/// A sentence for a missing `result` line, a `found` answer without data, or
-/// data that is not base64 of UTF-8 text.
+/// A sentence for a missing `result` line, more than one of them (the script
+/// prints exactly one, so several are a malformed reply), a `found` answer
+/// without data, or data that is not base64 of UTF-8 text.
 pub fn parse_stored_manifest(stdout: &str) -> Result<Option<String>, String> {
     let mut lines = stdout.lines().map(str::trim);
-    match lines.clone().find_map(|l| l.strip_prefix("result=")) {
+    let mut results = lines.clone().filter_map(|l| l.strip_prefix("result="));
+    let result = results.next();
+    if results.next().is_some() {
+        return Err("more than one result line".to_owned());
+    }
+    match result {
         Some("absent") => return Ok(None),
         Some("found") => {}
         Some(other) => return Err(format!("unknown result {other:?}")),

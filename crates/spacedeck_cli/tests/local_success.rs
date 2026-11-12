@@ -3082,8 +3082,14 @@ fn wait_for_stdout_line(spawned: &mut Spawned, timeout: Duration, wanted: impl F
             return;
         }
         let exited = spawned.child.try_wait().expect("poll the captured child");
+        if output_exceeded(spawned) {
+            let _ = spawned.child.kill();
+            let _ = spawned.child.wait();
+            panic!("the captured child wrote more than {MAX_CHILD_OUTPUT} bytes");
+        }
         if exited.is_some() || Instant::now() >= deadline {
             let _ = spawned.child.kill();
+            let _ = spawned.child.wait();
             panic!(
                 "the awaited line never appeared ({exited:?})\nstdout:\n{stdout}\nstderr:\n{}",
                 String::from_utf8_lossy(&read_child_file(&spawned.stderr_path)),

@@ -302,6 +302,12 @@ check_worktree_unchanged() {
 
 run_native_gate() {
     local worktree_before
+    # Root writes through mode bits, so the tests that prove a read-only
+    # directory is refused skip themselves there and would pass unexercised.
+    if [[ "$(id -u)" == 0 ]]; then
+        printf 'the native gate must not run as root: permission tests cannot be observed\n' >&2
+        return 1
+    fi
     python3 -B -m unittest discover -s .github/scripts/tests
     # The service worker's cache fallback, run against the real sw.js with
     # Cache Storage and fetch faked; both gate workflows verify Node 24 first.
@@ -392,6 +398,8 @@ prepare_browser() {
         return 1
     fi
 
+    # Resolved, because /proc reports executables by their physical path.
+    BROWSER_ROOT="$(cd -- "$browser_root" && pwd -P)"
     printf '{"moz:firefoxOptions":{"binary":"%s"}}\n' "$firefox_binary" > "$webdriver_json"
     export GECKODRIVER="$geckodriver_binary"
     export WASM_BINDGEN_TEST_WEBDRIVER_JSON="$webdriver_json"
@@ -403,6 +411,43 @@ prepare_browser() {
     printf 'browser: Firefox %s, geckodriver %s\n' "$FIREFOX_VERSION" "$GECKODRIVER_VERSION"
 }
 
+BROWSER_ROOT=
+
+# PIDs of this user's processes whose executable is inside the gate's own
+# browser directory.  Matching the executable path, not a name, leaves every
+# other browser on the host alone.
+browser_processes() {
+    local entry exe
+    [[ -n "$BROWSER_ROOT" ]] || return 0
+    for entry in /proc/[0-9]*; do
+        [[ -O "$entry" ]] || continue
+        exe="$(readlink -- "$entry/exe" 2>/dev/null)" || continue
+        exe="${exe% (deleted)}"
+        if [[ "$exe" == "$BROWSER_ROOT"/* ]]; then
+            printf '%s\n' "${entry#/proc/}"
+        fi
+    done
+    return 0
+}
+
+reap_browser_processes() {
+    local -a pids
+    local signal attempt
+    for signal in TERM KILL; do
+        mapfile -t pids < <(browser_processes)
+        (( ${#pids[@]} )) || return 0
+        printf 'browser: sending %s to %d leftover process(es)\n' "$signal" "${#pids[@]}" >&2
+        kill "-$signal" -- "${pids[@]}" 2>/dev/null || true
+        for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            mapfile -t pids < <(browser_processes)
+            (( ${#pids[@]} )) || return 0
+            sleep 0.25
+        done
+    done
+    printf 'browser processes survived the gate: %s\n' "${pids[*]}" >&2
+    return 1
+}
+
 run_wasm_gate() {
     cargo check -p spacedeck_core --target wasm32-unknown-unknown --no-default-features --locked
     cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --locked
@@ -411,7 +456,12 @@ run_wasm_gate() {
     ensure_wasm_bindgen
     prepare_browser
     cargo clippy -p spacedeck_cockpit --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
-    cargo test -p spacedeck_cockpit --target wasm32-unknown-unknown --locked
+    local status=0
+    cargo test -p spacedeck_cockpit --target wasm32-unknown-unknown --locked || status=$?
+    if ! reap_browser_processes && (( status == 0 )); then
+        status=1
+    fi
+    return "$status"
 }
 
 setup_ci_environment

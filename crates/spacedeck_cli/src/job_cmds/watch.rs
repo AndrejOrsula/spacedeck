@@ -15,6 +15,7 @@ use spacedeck::jobs::JobClient;
 /// `worker_exited` events, so it is a stream, and the design says a stream is "closed
 /// by a final `summary`" — a reader got the events and then silence, which is
 /// what a broken pipe looks like too.
+#[allow(clippy::too_many_arguments)]
 fn close_gang_stream(
     cli: &crate::Cli,
     gang_id: &str,
@@ -23,13 +24,14 @@ fn close_gang_stream(
     ok: bool,
     run_id: Option<&str>,
     failure: Option<&CliError>,
+    detail: Option<&str>,
 ) {
     if !cli.json {
         return;
     }
     println!(
         "{}",
-        gang_summary_body(gang_id, total, outcome, ok, run_id, failure)
+        gang_summary_body(gang_id, total, outcome, ok, run_id, failure, detail)
     );
 }
 
@@ -37,6 +39,11 @@ fn close_gang_stream(
 /// its class, as the verb's error envelope would carry it; the
 /// record had only `outcome: polling_failed` and the sentence went to
 /// stderr alone.
+///
+/// `detail` is core's closing sentence for a watch that did not complete.
+/// It was printed for a person and dropped under `--json`, so a reader of
+/// the stream could not tell which host went unread when policy acted on a
+/// partial membership poll.
 fn gang_summary_body(
     gang_id: &str,
     total: usize,
@@ -44,6 +51,7 @@ fn gang_summary_body(
     ok: bool,
     run_id: Option<&str>,
     failure: Option<&CliError>,
+    detail: Option<&str>,
 ) -> serde_json::Value {
     let event = GangWatchEvent::Summary {
         schema: spacedeck::contract::SCHEMA.to_owned(),
@@ -55,6 +63,7 @@ fn gang_summary_body(
         code: failure.and_then(|error| error.code),
         host: failure.and_then(|error| error.host.clone()),
         retryable: failure.and_then(|error| error.retryable),
+        detail: detail.map(str::to_owned),
     };
     let mut body = serde_json::json!(event);
     attach_run_id(&mut body, run_id);
@@ -85,6 +94,7 @@ pub(super) fn close_failed_supervision(
         false,
         Some(run_id),
         Some(error),
+        None,
     );
 }
 
@@ -409,8 +419,14 @@ async fn watch_snapshot(
         }
     };
     let mut failure = None;
+    let mut detail = None;
     let lifecycle = match result {
-        Ok(result) => Some(result.lifecycle),
+        Ok(result) => {
+            if result.lifecycle != spacedeck::ops::WatchLifecycle::Completed {
+                detail = Some(result.summary);
+            }
+            Some(result.lifecycle)
+        }
         Err(error) => {
             // The sentence keeps its "gang watch polling failed" context;
             // the class is the inner failure's.
@@ -431,6 +447,7 @@ async fn watch_snapshot(
         end.exit == ExitCode::Success,
         run_id,
         failure.as_ref(),
+        detail.as_deref(),
     );
     Ok(end)
 }

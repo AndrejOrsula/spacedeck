@@ -437,6 +437,90 @@ fn jobs_view_bounds_the_unpolled_hosts_it_names_and_labels_them_stale() {
 }
 
 #[test]
+fn a_failed_jobs_refresh_says_so_above_the_rows_it_kept() {
+    // The refresh that reached no host kept the earlier rows and
+    // said why only on the status line, which an earlier failure may hold.
+    let mut app = jobs_app(1, vec![unpolled("old", "connection refused", true)]);
+    app.load_failed(
+        View::Jobs,
+        "no host answered the jobs listing: 2 of 2 host(s) could not be asked\n\
+         — nova: connection refused; zeus: timed out",
+    );
+    for (width, height) in [(110, 20), (60, 24)] {
+        let rendered = screen_sized(&app, width, height);
+        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+            println!("jobs refresh failed {width}x{height}\n{rendered}\n");
+        }
+        let flat = flat(&rendered);
+        assert!(
+            flat.contains(
+                "jobs not refreshed; the rows are the last successful listing — no host \
+                 answered the jobs listing: 2 of 2 host(s) could not be asked — nova: \
+                 connection refused; zeus: timed out"
+            ),
+            "the current failure is not named at {width}x{height}: {rendered}"
+        );
+        assert!(
+            flat.contains("1 host(s) unreachable (stale; last successful listing)"),
+            "the earlier listing's gap lost its label at {width}x{height}: {rendered}"
+        );
+        assert!(rendered.contains("sweep"), "{rendered}");
+    }
+    // Nothing to keep: the empty table already says it could not list.
+    let mut empty = App::new(Vec::new());
+    empty.view = View::Jobs;
+    empty.load_failed(View::Jobs, "no host answered");
+    let rendered = flat(&screen_sized(&empty, 110, 20));
+    assert!(rendered.contains("could not list jobs"), "{rendered}");
+    assert!(!rendered.contains("jobs not refreshed"), "{rendered}");
+}
+
+#[test]
+fn the_jobs_strips_together_leave_the_table_its_rows_at_small_sizes() {
+    // Each strip is bounded on its own; three of them above a short
+    // table had no shared bound.
+    let mut app = jobs_app(
+        5,
+        (1..=5)
+            .map(|n| unpolled(&format!("h{n}"), &"connection refused ".repeat(8), true))
+            .collect(),
+    );
+    app.jobs_retention_warnings = (1..=5).map(|n| format!("retention-host-{n}")).collect();
+    app.load_failed(View::Jobs, "no host answered ".repeat(12));
+    let plain = jobs_app(0, Vec::new());
+    for (width, height) in [
+        (110, 20),
+        (80, 12),
+        (60, 10),
+        (40, 9),
+        (40, 8),
+        (24, 7),
+        (8, 6),
+    ] {
+        let rendered = screen_sized(&app, width, height);
+        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+            println!("jobs combined strips {width}x{height}\n{rendered}\n");
+        }
+        assert_eq!(rendered.lines().count(), usize::from(height));
+        let row = |screen: &str| screen.lines().any(|line| line.contains("sd-re"));
+        if row(&screen_sized(&plain, width, height)) {
+            assert!(
+                row(&rendered),
+                "the strips took the readable row at {width}x{height}: {rendered}"
+            );
+        }
+    }
+    let wide = flat(&screen_sized(&app, 110, 30));
+    for strip in [
+        "jobs not refreshed",
+        "5 host(s) unreachable (stale; last successful listing)",
+        "retention warning (stale; last successful listing)",
+    ] {
+        assert!(wide.contains(strip), "{strip} missing: {wide}");
+    }
+}
+
+#[test]
 fn a_count_only_listing_from_an_older_server_draws_as_it_did() {
     // A server that predates the `unreachable` array sends only the count:
     // no strip to name nobody in, and the count stays on the status line.

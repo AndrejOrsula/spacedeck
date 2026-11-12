@@ -1916,6 +1916,25 @@ fn a_stored_manifest_round_trips_through_its_encoding() {
 }
 
 #[test]
+fn a_reply_with_more_than_one_result_line_is_not_an_answer() {
+    // The script prints exactly one `result=` line. A reply with two was once
+    // decided by whichever came first, so `absent` ahead of `found` read as a
+    // manifest that was never stored, and a resume began from nothing.
+    let encoded = base64::engine::general_purpose::STANDARD.encode(b"x");
+    for reply in [
+        format!("result=absent\nresult=found\ndata={encoded}\n"),
+        format!("result=found\ndata={encoded}\nresult=absent\n"),
+        "result=absent\nresult=absent\n".to_owned(),
+    ] {
+        assert_eq!(
+            parse_stored_manifest(&reply),
+            Err("more than one result line".to_owned()),
+            "{reply:?}"
+        );
+    }
+}
+
+#[test]
 fn storing_a_manifest_uses_the_probed_decoder_and_admits_failure() {
     // Two defects in one line, both of them only visible off Linux. The
     // decoder was hard-coded to `-d` while the probe already knew some

@@ -362,6 +362,63 @@ class PackageDocsTests(unittest.TestCase):
             "[roadmap](ROADMAP.md)\n",
         )
 
+    def test_indented_run_after_paragraph_text_is_not_a_fence(self) -> None:
+        # Four or more columns in, a line continues the paragraph above it:
+        # the backticks are text, and a link on the next line is a link.
+        self.assert_only_roadmap_links_render(
+            "text\n    ```\n    [roadmap](ROADMAP.md)\n",
+            "text\n\t~~~\n\t[roadmap](ROADMAP.md)\n",
+            # After a blank line the same lines are indented code.
+            "text\n\n    ```\n    [guide](docs/guide.md)\n\n[roadmap](ROADMAP.md)\n",
+            # In a list item they are a fence, with or without a blank line.
+            "- step\n    ```\n    [gone](docs/nope.md)\n    ```\n- [roadmap](ROADMAP.md)\n",
+        )
+
+    def test_block_quote_inside_a_list_item_holds_a_fence(self) -> None:
+        self.assert_only_roadmap_links_render(
+            "- > ```\n  > [guide](docs/guide.md) [gone](docs/nope.md)\n  > ```\n"
+            "  [roadmap](ROADMAP.md)\n",
+            "1. > ~~~\n   > [gone](docs/nope.md)\n   > ~~~\n   > [roadmap](ROADMAP.md)\n",
+            # The fence ends with the block quote, and with the list item.
+            "- > ```\n  > [guide](docs/guide.md)\n  [roadmap](ROADMAP.md)\n",
+            "- > ```\n  > [guide](docs/guide.md)\n[roadmap](ROADMAP.md)\n",
+        )
+
+    def test_tabs_indent_a_fence_like_four_columns(self) -> None:
+        self.assert_only_roadmap_links_render(
+            "- step\n\n\t```\n\t[guide](docs/guide.md)\n\n\t[gone](docs/nope.md)\n\t```\n"
+            "- [roadmap](ROADMAP.md)\n",
+            # A run left of the item's content is no closer: it ends the item
+            # and opens a fence of its own, which runs to the end.
+            "See [roadmap](ROADMAP.md).\n\n-   ```\n    [guide](docs/guide.md)\n  ```\n"
+            "  [gone](docs/nope.md)\n",
+            # At the top level a closer may sit left of its opener.
+            "   ```\n[guide](docs/guide.md)\n```\n[roadmap](ROADMAP.md)\n",
+        )
+
+    def test_only_a_list_starting_at_one_interrupts_a_paragraph(self) -> None:
+        self.assert_only_roadmap_links_render(
+            # `2.` continues the paragraph, so the code span crosses the line.
+            "text `a\n2. [gone](docs/nope.md)` [roadmap](ROADMAP.md)\n",
+            "text `a\n10) [guide](docs/guide.md)` [roadmap](ROADMAP.md)\n",
+            # `1.` starts a list: the backticks on each side stay literal.
+            "text `a\n1. [roadmap](ROADMAP.md)` b\n",
+            # After a blank line, or inside a list, any number starts an item.
+            "text `a\n\n2. [roadmap](ROADMAP.md)` b\n",
+            "1. one `a\n2. [roadmap](ROADMAP.md)` b\n",
+        )
+
+    def test_document_that_is_not_utf8_refuses_without_outputs(self) -> None:
+        temporary, source, destination = self.fixture()
+        try:
+            (source / "README.md").write_bytes(b"# Fixture \xff\n")
+            result = self.run_tool(source, destination)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("README.md: document is not valid UTF-8", result.stderr)
+            self.assertEqual(list(destination.iterdir()), [])
+        finally:
+            temporary.cleanup()
+
     def test_repository_must_be_a_plain_github_https_url(self) -> None:
         form = "repository must be an HTTPS GitHub URL of the form https://github.com/owner/repo"
         part = "repository owner and name may contain only letters, digits, '.', '_' or '-'"

@@ -1803,6 +1803,21 @@ async fn clear_if_current<T>(cell: &tokio::sync::Mutex<Option<Arc<T>>>, failed: 
     }
 }
 
+/// Empties `cell` to make the next exec reconnect, unless a session was stored
+/// while this call waited for the cell.
+///
+/// The cell is locked across a connect. A forget that arrives during one
+/// waits for it, and the session that connect stores is newer than the wish
+/// to forget: dropping it bought nothing but a second handshake. `stores`
+/// reads how many sessions have been stored in this cell.
+async fn clear_unless_restored<T>(cell: &tokio::sync::Mutex<Option<T>>, stores: impl Fn() -> u64) {
+    let seen = stores();
+    let mut guard = cell.lock().await;
+    if stores() == seen {
+        *guard = None;
+    }
+}
+
 /// One resolved target's capability probe, shared by concurrent operations.
 ///
 /// The cell makes first contact single-flight: a fan-out that starts several
@@ -1923,6 +1938,9 @@ pub struct SshTransport {
     handshake_timeout: Duration,
     sessions: tokio::sync::Mutex<HashMap<String, SessionCell>>,
     jump_sessions: tokio::sync::Mutex<HashMap<String, SessionCell>>,
+    /// How many sessions each host's cell in `sessions` has been given, so a
+    /// forget can tell that one arrived while it waited for the cell.
+    session_stores: std::sync::Mutex<HashMap<String, u64>>,
     connections_opened: AtomicUsize,
     /// Hosts that ran out of time, and when they were last asked.
     ///
@@ -2000,6 +2018,7 @@ impl SshTransport {
             handshake_timeout: Duration::from_secs(10),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             jump_sessions: tokio::sync::Mutex::new(HashMap::new()),
+            session_stores: std::sync::Mutex::new(HashMap::new()),
             connections_opened: AtomicUsize::new(0),
             unreachable: tokio::sync::Mutex::new(HashMap::new()),
             unreachable_jumps: tokio::sync::Mutex::new(HashMap::new()),
@@ -2139,6 +2158,12 @@ impl SshTransport {
                 self.unreachable.lock().await.remove(&host.name);
                 let fresh = Arc::new(session);
                 *guard = Some(Arc::clone(&fresh));
+                *self
+                    .session_stores
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(host.name.clone())
+                    .or_default() += 1;
                 Ok(fresh)
             }
             Err(failure) => {
@@ -2159,14 +2184,23 @@ impl SshTransport {
         }
     }
 
-    /// Drops a host's pooled session, so the next exec reconnects.
+    /// Drops a host's pooled session, so the next exec reconnects. A session
+    /// that a reconnect stores while this call waits for it is kept.
     pub(crate) async fn forget(&self, host: &str) {
         let cell = {
             let map = self.sessions.lock().await;
             map.get(host).cloned()
         };
         if let Some(cell) = cell {
-            *cell.lock().await = None;
+            clear_unless_restored(&cell, || {
+                self.session_stores
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(host)
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .await;
         }
     }
 

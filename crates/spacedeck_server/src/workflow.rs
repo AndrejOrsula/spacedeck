@@ -940,17 +940,7 @@ fn is_rsync_daemon_destination(destination: &str) -> bool {
 }
 
 fn expand_local_path(path: &str) -> String {
-    let Some(home) = std::env::var_os("HOME") else {
-        return path.to_owned();
-    };
-    let home = home.to_string_lossy();
-    if path == "~" {
-        home.into_owned()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        format!("{home}/{rest}")
-    } else {
-        path.to_owned()
-    }
+    spacedeck::paths::expand_tilde(path)
 }
 
 /// A target refusal is `invalid_params`, with the target's code in `data`,

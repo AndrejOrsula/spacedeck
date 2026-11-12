@@ -59,6 +59,7 @@ fn gang_watch_typed_records_preserve_the_existing_json_fields() {
         code: None,
         host: None,
         retryable: None,
+        detail: None,
     };
     assert_eq!(
         serde_json::to_value(summary).unwrap(),
@@ -87,7 +88,8 @@ fn a_failed_gang_watch_closes_with_its_class() {
             "polling_failed",
             false,
             Some("r1"),
-            Some(&failure)
+            Some(&failure),
+            None
         ),
         serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,
@@ -99,7 +101,7 @@ fn a_failed_gang_watch_closes_with_its_class() {
         })
     );
     assert_eq!(
-        super::gang_summary_body("gang", 2, "complete", true, None, None),
+        super::gang_summary_body("gang", 2, "complete", true, None, None, None),
         serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,
             "type": "summary", "ok": true, "gang_id": "gang",
@@ -216,4 +218,31 @@ fn only_a_settled_watch_end_allows_sync_after() {
             "{lifecycle:?} uncertain={uncertain} requested={requested}"
         );
     }
+}
+
+/// Policy may act on a partial membership poll, and core's closing
+/// sentence then names each host that went unread. Under `--json` that
+/// sentence was dropped with the other human events, so the stream's
+/// `summary` did not say which host was unavailable.
+#[test]
+fn a_gang_summary_carries_the_sentence_that_names_unread_hosts() {
+    let sentence = "gang g failed; 1 observed survivor(s) cancellation requested; \
+                    membership poll incomplete: node2 did not answer within 5s";
+    assert_eq!(
+        super::gang_summary_body(
+            "g",
+            2,
+            "finished_with_failures",
+            false,
+            Some("r1"),
+            None,
+            Some(sentence)
+        ),
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary", "ok": false, "gang_id": "g",
+            "outcome": "finished_with_failures", "summary": { "total": 2 },
+            "detail": sentence, "run_id": "r1"
+        })
+    );
 }

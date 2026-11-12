@@ -62,6 +62,14 @@ if (( workspace_test )); then
         exit 37
     fi
 fi
+# A browser helper that outlives the browser tests: a real process whose
+# executable is inside the gate's browser directory, in its own session.
+if [[ "$*" == "test -p spacedeck_cockpit "* && -n "${FAKE_CARGO_LEFTOVER:-}" ]]; then
+    leftover="$(dirname -- "$GECKODRIVER")/firefox/gfxtest"
+    cp /bin/sleep "$leftover"
+    setsid "$leftover" 300 < /dev/null > /dev/null 2>&1 &
+    printf '%s\n' "$!" > "$FAKE_CARGO_LEFTOVER"
+fi
 
 exit 0
 '''
@@ -162,6 +170,36 @@ if [[ "${FAKE_SHA256SUM_ACCEPT:-0}" == 1 ]]; then
 fi
 exec /usr/bin/sha256sum "$@" <<< "$check"
 '''
+
+
+# Unpacks nothing: it leaves a Firefox and a geckodriver that report the
+# pinned versions, so the gate reaches its browser tests.  The gate calls
+# `tar -x?f <archive> -C <directory>`.
+FAKE_TAR = r'''#!/usr/bin/env bash
+set -euo pipefail
+archive="$2"
+directory="$4"
+case "${archive##*/}" in
+    firefox-*)
+        mkdir -p "$directory/firefox"
+        printf '#!/usr/bin/env bash\necho "Mozilla Firefox 155.0.1"\n' > "$directory/firefox/firefox"
+        chmod +x "$directory/firefox/firefox"
+        ;;
+    *)
+        printf '#!/usr/bin/env bash\necho "geckodriver 0.37.1 (fixture)"\n' > "$directory/geckodriver"
+        chmod +x "$directory/geckodriver"
+        ;;
+esac
+'''
+
+
+def running(pid: int) -> bool:
+    """Whether `pid` is a live process, a zombie not counting."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return fields.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 # The (URL, SHA-256) pairs the gate must fetch and verify on each host
@@ -630,6 +668,45 @@ class CiGatesTests(unittest.TestCase):
                 self.log_lines(environment, "FAKE_SHA256SUM_LOG"), [f"{firefox_sha256}  {archive}"]
             )
             self.assertIn(f"checksum mismatch for {archive}\n", result.stderr)
+        finally:
+            self.cleanup_fixture(temporary, root)
+
+    def test_wasm_gate_ends_processes_left_in_its_browser_directory(self) -> None:
+        temporary, root, environment = self.browser_fixture("x86_64")
+        # Not started from the gate's browser directory, so not the gate's.
+        bystander = subprocess.Popen(["sleep", "300"])
+        pid_file = root / "leftover.pid"
+        try:
+            write_stubs(root / "fake-bin", {"tar": FAKE_TAR})
+            environment["FAKE_SHA256SUM_ACCEPT"] = "1"
+            environment["FAKE_CARGO_LEFTOVER"] = str(pid_file)
+            result = self.run_gate(root, environment, "wasm")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            leftover = int(pid_file.read_text(encoding="utf-8"))
+            self.assertFalse(running(leftover), result.stderr)
+            self.assertIn("browser: sending TERM to 1 leftover process(es)\n", result.stderr)
+            self.assertIsNone(bystander.poll(), "the gate signalled a process that was not its own")
+        finally:
+            bystander.kill()
+            bystander.wait()
+            if pid_file.exists():
+                subprocess.run(
+                    ["kill", "-KILL", pid_file.read_text(encoding="utf-8").strip()],
+                    capture_output=True,
+                    check=False,
+                )
+            self.cleanup_fixture(temporary, root)
+
+    def test_native_gate_refuses_root_before_running_anything(self) -> None:
+        temporary, root, environment = self.fixture()
+        try:
+            write_stubs(root / "fake-bin", {"id": "#!/usr/bin/env bash\nprintf '0\\n'\n"})
+            result = self.run_gate(root, environment)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("the native gate must not run as root", result.stderr)
+            log = Path(environment["FAKE_CARGO_LOG"])
+            calls = log.read_text(encoding="utf-8") if log.exists() else ""
+            self.assertNotIn("call=", calls)
         finally:
             self.cleanup_fixture(temporary, root)
 

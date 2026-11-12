@@ -35,12 +35,20 @@ REPOSITORY_FORM = (
 REFERENCE_USE_RE = re.compile(r"(?<!\\)!?\[[^\]\n]+\]\s*\[[^\]\n]*\]")
 REFERENCE_DEFINITION_RE = re.compile(r"(?m)^[ \t]{0,3}\[[^\]\n]+\]:")
 LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
-# A fence may open inside block quotes and list items, after their markers.
+# A fence may open inside block quotes and list items, after their markers,
+# in whatever order they nest.
+CONTAINER_RE = re.compile(r" {0,3}(?:(?P<quote>> ?)|(?:[-+*]|\d{1,9}[.)]) {1,4})")
 FENCE_OPEN_RE = re.compile(
-    r"(?P<quotes>(?: {0,3}> ?)*)(?P<items>(?: {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4})*)"
-    r"(?P<indent> *)(?P<run>`{3,}|~{3,})(?P<info>[^\n]*)"
+    r"(?P<containers>(?: {0,3}(?:> ?|(?:[-+*]|\d{1,9}[.)]) {1,4}))*)"
+    r"(?P<indent>[ \t]*)(?P<run>`{3,}|~{3,})(?P<info>[^\n]*)"
 )
 QUOTE_MARKER_RE = re.compile(r" {0,3}> ?")
+# An ordered list item interrupts a paragraph only when it starts at 1.
+ORDERED_NOT_ONE_RE = re.compile(r" {0,3}(?!0*1[.)])\d{1,9}[.)](?=\s|\Z)")
+# Lines that are not paragraph text: a list item or block quote.
+NOT_PARAGRAPH_RE = re.compile(r" {0,3}(?:(?:[-+*]|\d{1,9}[.)])(?=\s|\Z)|>)")
+HEADING_RE = re.compile(r" {0,3}#{1,6}(?=\s|\Z)")
+TAB_WIDTH = 4
 FENCE_CLOSE_RE = re.compile(r"(?:`{3,}|~{3,})[ \t]*\r?\n?")
 # A blank line, list item, heading or block quote starts a new block, and no
 # code span continues across a block boundary.
@@ -271,34 +279,76 @@ class _Fence(NamedTuple):
     """An open fenced code block and the containers it sits in."""
 
     marker: str  # the opening backtick or tilde run
-    depth: int  # block-quote markers before it
-    column: int  # indentation each non-blank line of its list item needs
+    # One entry per container, outermost first: None for a block quote, or
+    # the columns each line of a list item is indented.
+    containers: tuple[int | None, ...]
 
 
-def _fence_at(line: str) -> _Fence | None:
-    """Return the fenced code block that *line* opens, if any."""
+def _columns(text: str) -> int:
+    """Return the width of leading white space *text*, a tab ending at a stop."""
+
+    return len(text.expandtabs(TAB_WIDTH))
+
+
+def _skip_columns(line: str, position: int, width: int) -> int | None:
+    """Return the index after *width* columns of indentation, or None."""
+
+    column = 0
+    while column < width:
+        char = line[position : position + 1]
+        if char == " ":
+            column += 1
+        elif char == "\t":
+            column += TAB_WIDTH - column % TAB_WIDTH
+        else:
+            return None
+        position += 1
+    return position
+
+
+def _fence_at(line: str, in_paragraph: bool) -> _Fence | None:
+    """Return the fenced code block that *line* opens, if any.
+
+    *in_paragraph* says the line above is paragraph text outside any list.
+    """
 
     match = FENCE_OPEN_RE.match(line)
     if match is None or (match["run"].startswith("`") and "`" in match["info"]):
         return None
-    indent = len(match["items"]) + len(match["indent"])
-    # Up to three spaces without a list marker keep the top-level rule: the
-    # fence ends only at its closing run or with its block quotes.  A deeper
-    # fence sits in a list item whose content column is not tracked here; the
-    # fence's own indentation stands in for it.
-    column = indent if match["items"] or indent > 3 else 0
-    return _Fence(match["run"], match["quotes"].count(">"), column)
-
-
-def _strip_quotes(line: str, depth: int) -> str | None:
-    """Return *line* after *depth* block-quote markers, or None with fewer."""
-
+    containers: list[int | None] = []
     position = 0
-    for _ in range(depth):
-        marker = QUOTE_MARKER_RE.match(line, position)
-        if marker is None:
+    while position < len(match["containers"]):
+        container = CONTAINER_RE.match(line, position)
+        assert container is not None
+        containers.append(None if container["quote"] else container.end() - position)
+        position = container.end()
+    indent = _columns(match["indent"])
+    if containers and containers[-1] is not None:
+        containers[-1] += indent
+    elif indent > 3:
+        if in_paragraph and not containers:
+            # Four or more columns in, the line continues the paragraph.
             return None
-        position = marker.end()
+        # A deeper fence sits in a list item whose content column is not
+        # tracked here; the fence's own indentation stands in for it.
+        containers.append(indent)
+    # Up to three spaces without a list marker keep the top-level rule: the
+    # fence ends only at its closing run or with its block quotes.
+    return _Fence(match["run"], tuple(containers))
+
+
+def _strip_containers(line: str, containers: tuple[int | None, ...]) -> str | None:
+    """Return *line* after its *containers*, or None when it leaves one."""
+
+    position: int | None = 0
+    for width in containers:
+        if width is None:
+            marker = QUOTE_MARKER_RE.match(line, position)
+            position = None if marker is None else marker.end()
+        else:
+            position = _skip_columns(line, position, width)
+        if position is None:
+            return None
     return line[position:]
 
 
@@ -310,22 +360,46 @@ def _fence_end(line: re.Match[str], fence: _Fence) -> int | None:
     container, before *line*.
     """
 
-    rest = _strip_quotes(line.group(), fence.depth)
+    text = line.group()
+    rest = _strip_containers(text, fence.containers)
     if rest is None:
+        # A blank line stays in a list item but ends a block quote.
+        if not text.strip() and None not in fence.containers:
+            return None
         return line.start()
-    content = rest.lstrip(" ")
-    indent = len(rest) - len(content)
-    if not content.strip():
-        return None
-    if indent < fence.column:
-        return line.start()
+    content = rest.lstrip(" \t")
     if (
-        indent - fence.column <= 3
+        _columns(rest[: len(rest) - len(content)]) <= 3
         and content.startswith(fence.marker)
         and FENCE_CLOSE_RE.fullmatch(content)
     ):
         return line.end()
     return None
+
+
+class _Paragraph(NamedTuple):
+    """Whether paragraph text outside any list is open, line by line.
+
+    Such a paragraph is what a later line may continue lazily: indented four
+    columns or more, or starting with an ordered list number other than 1.
+    """
+
+    open: bool = False  # the previous line is that paragraph's text
+    fresh: bool = True  # the previous line let a new block start
+
+    def after(self, line: str) -> "_Paragraph":
+        if not line.strip() or HEADING_RE.match(line):
+            return _Paragraph()
+        if self.open:
+            # A list item or block quote ends it, except an ordered item
+            # that cannot interrupt a paragraph.
+            ends = NOT_PARAGRAPH_RE.match(line) and not ORDERED_NOT_ONE_RE.match(line)
+            return _Paragraph(not ends, False)
+        indent = line[: len(line) - len(line.lstrip(" \t"))]
+        # Indented code, a list item and a block quote are not paragraph
+        # text, and leaving a list needs a blank line first.
+        starts = self.fresh and not NOT_PARAGRAPH_RE.match(line) and _columns(indent) <= 3
+        return _Paragraph(bool(starts), False)
 
 
 def _blocks(text: str) -> Iterator[tuple[int, int, bool]]:
@@ -339,19 +413,25 @@ def _blocks(text: str) -> Iterator[tuple[int, int, bool]]:
 
     start = 0
     fence: _Fence | None = None
+    paragraph = _Paragraph()
     for line in LINE_RE.finditer(text):
+        group = line.group()
         if fence is not None:
             end = _fence_end(line, fence)
             if end is None:
                 continue
             yield start, end, True
+            # Text after a fence inside a container still belongs to it.
+            paragraph = _Paragraph(False, not fence.containers)
             start, fence = end, None
             if end == line.end():
                 continue
-        fence = _fence_at(line.group())
-        if fence is not None or BLOCK_BREAK_RE.match(line.group()):
+        fence = _fence_at(group, paragraph.open)
+        lazy = paragraph.open and ORDERED_NOT_ONE_RE.match(group) is not None
+        if fence is not None or (BLOCK_BREAK_RE.match(group) and not lazy):
             yield start, line.start(), False
             start = line.start()
+        paragraph = _Paragraph(False, False) if fence is not None else paragraph.after(group)
     yield start, len(text), fence is not None
 
 

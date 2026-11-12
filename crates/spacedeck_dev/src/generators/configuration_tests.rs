@@ -1,4 +1,6 @@
-use super::{ConfigurationReference, delink, doc_comment, field_required, type_name};
+use super::{
+    ConfigurationReference, SCANNED, SECTIONS, delink, doc_comment, field_required, type_name,
+};
 use crate::generated_doc::GeneratedDoc;
 
 #[test]
@@ -157,4 +159,17 @@ fn an_option_is_unwrapped_because_every_key_is_optional() {
     assert_eq!(type_name(&ty), "String");
     let ty: syn::Type = syn::parse_str("Vec<String>").unwrap();
     assert_eq!(type_name(&ty), "Vec<String>");
+}
+
+#[test]
+fn the_completeness_scan_reads_every_file_a_section_comes_from() {
+    // `Window` is documented from `manifest.rs`, and that file was not
+    // scanned: a struct nested in a window would have been reachable from
+    // `Config` without the guard ever learning it was a struct.
+    for (file, name, _) in SECTIONS {
+        assert!(
+            SCANNED.contains(&file),
+            "{name} is documented from {file}, which the completeness scan does not read"
+        );
+    }
 }

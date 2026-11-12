@@ -120,13 +120,13 @@ async fn a_wedged_gpu_tool_is_ended_on_the_target_by_its_deadline() {
     // target a faulted driver's `nvidia-smi` stays behind after every sweep.
     // The stub stands in for it; the script must end at the one-second bound
     // with the same output shape, rather than after the stub's 1000 s.
-    if LocalTransport::new()
+    // Without timeout(1) the script runs the tool unbounded and there is no
+    // deadline to observe. The test used to return, and so pass, then.
+    let has_timeout = LocalTransport::new()
         .exec(&host(), "command -v timeout", None)
         .await
-        .map_or(true, |out| out.exit != Some(0))
-    {
-        return; // No timeout(1) here: the script runs the tool unbounded.
-    }
+        .is_ok_and(|out| out.exit == Some(0));
+    assert!(has_timeout, "timeout(1) is a prerequisite of this test");
     let fixture = DecoderFixture::new();
     let stub = fixture.directory.join("nvidia-smi");
     install_executable(&stub, "#!/bin/sh\nexec sleep 1000\n");

@@ -258,10 +258,5 @@ async fn execute_workflow_copy(
 }
 
 fn expand_home(path: &str) -> String {
-    match path.strip_prefix("~/") {
-        Some(rest) => {
-            std::env::var("HOME").map_or_else(|_| path.to_owned(), |home| format!("{home}/{rest}"))
-        }
-        None => path.to_owned(),
-    }
+    spacedeck::paths::expand_tilde(path)
 }

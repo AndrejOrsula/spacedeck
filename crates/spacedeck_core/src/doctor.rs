@@ -634,7 +634,7 @@ pub fn ssh_include_checks(path: &std::path::Path) -> Vec<Check> {
 #[must_use]
 pub fn ssh_agent() -> Check {
     let Some(sock) = std::env::var_os("SSH_AUTH_SOCK").filter(|s| !s.is_empty()) else {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = crate::paths::home();
         let candidates: Vec<std::path::PathBuf> = home
             .map(|home| {
                 ["id_ed25519", "id_ecdsa", "id_rsa"]
@@ -697,7 +697,7 @@ fn agentless_check(candidates: &[std::path::PathBuf]) -> Check {
 
 /// `$HOME`'s filesystem type and device, from `/proc/mounts`, on Linux.
 fn home_filesystem() -> Option<(String, String)> {
-    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let home = crate::paths::home()?;
     let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
     // The longest mount point that is a prefix of `$HOME` is the one it is on.
     let mut best: Option<(usize, String, String)> = None;

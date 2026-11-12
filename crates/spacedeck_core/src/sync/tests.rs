@@ -714,7 +714,15 @@ fn a_delete_option_in_hidden_rsync_args_does_not_look_like_delete_is_off() {
     let transfer = profile.transfer("push", "h1", "h1.example", false).unwrap();
 
     let summary = profile.plan_summary("push", &[transfer]);
-    assert!(summary.contains("configured delete=off"), "{summary}");
+    // The approval says what the transfer will do, not only what
+    // the `delete` key says; the option itself stays hidden.
+    assert!(
+        summary.contains(
+            "configured delete=off, effective delete=on (from an additional rsync option), \
+             configured verify=off"
+        ),
+        "{summary}"
+    );
     assert!(
         summary.contains(
             "Additional rsync options configured: 2 (not shown; may alter transfer behavior)."
@@ -723,6 +731,17 @@ fn a_delete_option_in_hidden_rsync_args_does_not_look_like_delete_is_off() {
     );
     assert!(!summary.contains("--delete"), "{summary}");
     assert!(!summary.contains("--private-sentinel"), "{summary}");
+
+    // Options that do not delete leave the sentence as it was.
+    profile.rsync_args = vec!["--private-sentinel".to_owned()];
+    let summary = profile.plan_summary(
+        "push",
+        &[profile.transfer("push", "h1", "h1.example", false).unwrap()],
+    );
+    assert!(
+        summary.contains("configured delete=off, configured verify=off"),
+        "{summary}"
+    );
 }
 
 #[test]

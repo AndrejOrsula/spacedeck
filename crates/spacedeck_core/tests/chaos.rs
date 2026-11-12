@@ -225,7 +225,9 @@ async fn await_status(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    last
+    // A caller that only waits used to go on with whatever status was last
+    // read, so a job that never got there failed later, or not at all.
+    panic!("job {id} did not reach the awaited status within {timeout:?}; last read {last}");
 }
 
 #[tokio::test]

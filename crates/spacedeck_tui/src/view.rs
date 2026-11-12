@@ -1088,9 +1088,10 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
         draw_ledger(frame, split[1], app);
         split[0]
     };
+    let visible = app.visible_jobs();
+    let area = draw_jobs_refresh_failure(frame, area, app, visible.is_empty());
     let area = draw_jobs_unreachable(frame, area, app);
     let area = draw_jobs_retention_warning(frame, area, app);
-    let visible = app.visible_jobs();
     let hint = "enter: logs  d: detail  c: cancel  n: submit  ?: keys";
     if visible.is_empty() {
         frame.render_widget(
@@ -1198,6 +1199,21 @@ const STRIP_HOSTS: usize = 2;
 /// How many characters of a host name a jobs warning strip shows.
 const STRIP_HOST_CHARS: usize = 24;
 
+/// Says, above rows a failed refresh left in place, that they are the last
+/// successful listing's and why this one failed. The status line says it
+/// too, unless an earlier failure still holds it. With no row to show, the
+/// empty table carries the same sentence and this strip stays out.
+fn draw_jobs_refresh_failure(frame: &mut Frame, area: Rect, app: &App, empty: bool) -> Rect {
+    let Some(error) = app.load_errors.get(&View::Jobs).filter(|_| !empty) else {
+        return area;
+    };
+    let text = format!(
+        "jobs not refreshed; the rows are the last successful listing — {}",
+        one_line(error)
+    );
+    draw_warning_strip(frame, area, app, text)
+}
+
 /// Names the hosts the last jobs listing could not poll, each with why, in
 /// a bounded strip above the table and in the CLI's words. The count
 /// on the status line said the table was incomplete and not where to look.
@@ -1273,12 +1289,22 @@ fn stale_label(app: &App) -> &'static str {
 
 /// Draws `text` as a warning of at most four wrapped rows at the top of
 /// `area`, and returns the part of `area` below it.
+///
+/// Strips stack, so each also leaves what a table needs to show one row:
+/// its borders, its header and that row. A strip with no room left is not
+/// drawn, since the rows are what the warnings are about.
 fn draw_warning_strip(frame: &mut Frame, area: Rect, app: &App, text: String) -> Rect {
     const WARNING_ROWS: u16 = 4;
+    const TABLE_ROWS: u16 = 4;
 
     let width = usize::from(area.width.max(1));
     let needed = u16::try_from(wrapped_warning_lines(&text, width)).unwrap_or(WARNING_ROWS);
-    let rows = needed.clamp(1, WARNING_ROWS).min(area.height);
+    let rows = needed
+        .clamp(1, WARNING_ROWS)
+        .min(area.height.saturating_sub(TABLE_ROWS));
+    if rows == 0 {
+        return area;
+    }
     frame.render_widget(
         Paragraph::new(text)
             .style(Style::default().fg(Palette::of(app).warn))

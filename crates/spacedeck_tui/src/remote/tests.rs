@@ -929,6 +929,39 @@ fn a_listing_no_host_answered_is_a_retryable_failure_in_the_server_s_words() {
 }
 
 #[test]
+fn a_listing_no_host_answered_names_the_hosts_the_server_could_not_ask() {
+    // The 503 body still carries the `unreachable` array. Dropping
+    // it left the cockpit naming the hosts of an earlier listing only.
+    let error = interpret(
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({
+            "ok": false,
+            "code": "unreachable",
+            "error": "no host answered the jobs listing: 2 of 2 host(s) could not be asked",
+            "results": [],
+            "unreachable": [
+                {"host": "nova", "error": "connection refused", "retryable": true},
+                {"host": "zeus", "error": "timed out"},
+            ],
+            "summary": {"hosts": 2, "unreachable": 2},
+        }),
+    )
+    .expect_err("a listing nobody answered is not an answer");
+    assert_eq!(
+        error.message,
+        "no host answered the jobs listing: 2 of 2 host(s) could not be asked \
+         — nova: connection refused; zeus: timed out"
+    );
+    // A body whose `unreachable` is not a list of named hosts adds nothing.
+    let count_only = interpret(
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({"code": "unreachable", "error": "nobody", "unreachable": 2}),
+    )
+    .unwrap_err();
+    assert_eq!(count_only.message, "nobody");
+}
+
+#[test]
 fn peek_http_error_codes_preserve_kind_host_and_retryability() {
     let cases = [
         (

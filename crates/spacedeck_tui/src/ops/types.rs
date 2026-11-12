@@ -587,6 +587,48 @@ pub struct CancelUnreachable {
     pub retryable: bool,
 }
 
+/// A failed listing's sentence, followed by the hosts that did not answer.
+///
+/// A listing no host answered is an error, so it has no rows to carry the
+/// names in. At most two hosts are named and each reason is cut, since the
+/// sentence lands on one status line.
+#[must_use]
+pub fn name_unanswered(message: &str, hosts: &[CancelUnreachable]) -> String {
+    const NAMED: usize = 2;
+    const HOST_CHARS: usize = 24;
+    const ERROR_CHARS: usize = 64;
+
+    /// One line of at most `limit` characters; a poll error may span lines.
+    fn cut(text: &str, limit: usize) -> String {
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.chars().count() <= limit {
+            line
+        } else {
+            let kept: String = line.chars().take(limit - 1).collect();
+            format!("{kept}…")
+        }
+    }
+
+    if hosts.is_empty() {
+        return message.to_owned();
+    }
+    let mut named: Vec<String> = hosts
+        .iter()
+        .take(NAMED)
+        .map(|host| {
+            format!(
+                "{}: {}",
+                cut(&host.host, HOST_CHARS),
+                cut(&host.error, ERROR_CHARS)
+            )
+        })
+        .collect();
+    if hosts.len() > NAMED {
+        named.push(format!("+{} more", hosts.len() - NAMED));
+    }
+    format!("{message} — {}", named.join("; "))
+}
+
 /// Typed result of a cancel operation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Cancelled {

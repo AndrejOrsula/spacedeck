@@ -217,6 +217,122 @@ mod sweep_tests {
         }
     }
 
+    /// The timer sweeps only when its interval has passed,
+    /// no sweep is in flight, and nothing the operator is reading or typing
+    /// could move under them. A watched peek is the one overlay it re-reads.
+    #[tokio::test]
+    async fn the_refresh_timer_waits_for_its_interval_and_for_an_idle_cockpit() {
+        use std::time::Instant;
+
+        let ops = CannedOps::default();
+        let overdue = || Instant::now().checked_sub(ops.refresh_interval()).unwrap();
+        let swept = |app: &mut App, since: Instant, repeek: bool| {
+            let mut sweep = None;
+            let mut last_refresh = since;
+            super::refresh_if_due(app, &ops, &mut sweep, &mut last_refresh, repeek);
+            (sweep.is_some(), last_refresh != since)
+        };
+        let jobs_app = || {
+            let mut app = App::new(Vec::new());
+            app.view = View::Jobs;
+            app.now_ms = Some(1_000);
+            app
+        };
+
+        let mut app = jobs_app();
+        assert_eq!(swept(&mut app, Instant::now(), false), (false, false));
+        assert_eq!(app.refresh_deadline_ms, None);
+        assert_eq!(swept(&mut app, overdue(), false), (true, true));
+        assert_eq!(
+            app.refresh_deadline_ms,
+            Some(1_000 + u64::try_from(ops.refresh_interval().as_millis()).unwrap()),
+            "the countdown restarts with the sweep"
+        );
+
+        let mut typing = jobs_app();
+        typing.input = Some(crate::app::Input {
+            kind: crate::app::InputKind::Filter,
+            buffer: String::new(),
+        });
+        assert_eq!(swept(&mut typing, overdue(), false), (false, false));
+
+        let mut reading = jobs_app();
+        reading.view = View::Sessions;
+        reading.last_peek = Some((
+            "edge".to_owned(),
+            "main".to_owned(),
+            spacedeck::session::Backend::Zellij,
+        ));
+        reading.overlay = crate::app::Overlay::Help;
+        assert_eq!(swept(&mut reading, overdue(), false), (false, false));
+        assert_eq!(
+            swept(&mut reading, overdue(), true),
+            (true, true),
+            "a watched peek is re-read under its own pane"
+        );
+
+        // A sweep still in flight is neither replaced nor does it restart
+        // the interval.
+        let mut app = jobs_app();
+        let mut sweep = start_sweep(&mut app, &ops, false);
+        assert!(sweep.is_some());
+        let since = overdue();
+        let mut last_refresh = since;
+        super::refresh_if_due(&mut app, &ops, &mut sweep, &mut last_refresh, false);
+        assert_eq!(last_refresh, since);
+    }
+
+    /// Pausing for a foreground program waits for the reader
+    /// to leave the terminal, and gives up after a second on one that never
+    /// does (crossterm's read does not return once the terminal is gone).
+    #[test]
+    fn pausing_input_waits_a_bounded_time_for_the_reader() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let input = || super::TerminalInput {
+            active: Arc::new(AtomicBool::new(true)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(Mutex::new(())),
+        };
+
+        let free = input();
+        let started = Instant::now();
+        free.pause();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(!free.active.load(Ordering::Acquire));
+        free.resume();
+        assert!(free.active.load(Ordering::Acquire));
+
+        let stuck = input();
+        let gate = Arc::clone(&stuck.gate);
+        let held = gate.lock().unwrap();
+        let started = Instant::now();
+        stuck.pause();
+        let waited = started.elapsed();
+        drop(held);
+        assert!(
+            waited >= Duration::from_millis(900) && waited < Duration::from_secs(5),
+            "waited {waited:?} for a reader that never left"
+        );
+        assert!(!stuck.active.load(Ordering::Acquire));
+
+        // A reader that panicked holding the gate has left the terminal.
+        let poisoned = input();
+        let gate = Arc::clone(&poisoned.gate);
+        let _ = std::thread::spawn(move || {
+            let _held = gate.lock().unwrap();
+            panic!("reader died");
+        })
+        .join();
+        let started = Instant::now();
+        poisoned.pause();
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        stuck.stop();
+        assert!(stuck.stopped.load(Ordering::Acquire));
+    }
+
     #[test]
     fn failed_approved_submit_and_run_return_their_token_for_one_revocation() {
         let submit = Answer::Submit {

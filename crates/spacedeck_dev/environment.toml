@@ -390,7 +390,7 @@ summary = "Selects the native local-success test child under its private HOME/XD
 [vars.LLVM_PROFILE_FILE]
 scope = "developer"
 origin = "read"
-summary = "Coverage profile path that `cargo llvm-cov` sets. The native TUI local-success test forwards it, when set, into its otherwise cleared child environment, so the child's `.profraw` files land beside the parent's rather than in the crate directory."
+summary = "Coverage profile path that `cargo llvm-cov` sets. The native TUI local-success and local-remote tests forward it, when set, into their otherwise cleared child environments, so the child's `.profraw` files land beside the parent's rather than in the crate directory."
 
 [vars.SPACEDECK_TUI_PTY_CHILD]
 scope = "developer"

@@ -38,7 +38,7 @@ pub use types::{
     Resumed, RunAnswer, RunRow, RunningJob, SessionRow, SetRow, SubmitAnswer, SubmitRequest,
     SubmitResponse, SubmitResult, Submitted, SyncAnswer, SyncRequest, SyncResponse, SyncResult,
     SyncRow, SyncSummary, Synced, Threadsafe, Trends, UnplacedJob, WakeAnswer, WakeRequest,
-    WakeSent, Woken, note_warnings, note_with_warnings, resume_liveness_detail,
+    WakeSent, Woken, name_unanswered, note_warnings, note_with_warnings, resume_liveness_detail,
 };
 
 #[cfg(feature = "native")]

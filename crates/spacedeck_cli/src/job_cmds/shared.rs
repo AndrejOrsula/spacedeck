@@ -149,19 +149,7 @@ impl Placement {
 /// nothing, and spacedeck spawns it without a shell. A local path therefore has
 /// to arrive expanded, which `SyncProfile::transfer_for_host` now does.
 pub(super) fn expand_tilde(path: &str) -> String {
-    let rest = if path == "~" {
-        Some("")
-    } else {
-        path.strip_prefix("~/")
-    };
-    match rest {
-        Some(rest) => match std::env::var("HOME") {
-            Ok(home) if rest.is_empty() => home,
-            Ok(home) => format!("{home}/{rest}"),
-            Err(_) => path.to_owned(),
-        },
-        None => path.to_owned(),
-    }
+    spacedeck::paths::expand_tilde(path)
 }
 
 /// How often a `submit --drain` polls the gang it is supervising.
@@ -217,6 +205,11 @@ pub(crate) enum GangWatchEvent {
         /// Whether the same call could succeed later, when that is known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retryable: Option<bool>,
+        /// The closing sentence of a watch that ended without completing.
+        /// It names each host whose membership could not be read when policy
+        /// acted on a partial poll. Additive and optional within v1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
 }
 

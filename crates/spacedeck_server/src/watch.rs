@@ -2022,18 +2022,7 @@ fn gang_watch_runner(
 }
 
 fn local_path(source: &str) -> std::path::PathBuf {
-    if source == "~" {
-        return std::env::var_os("HOME").map_or_else(
-            || std::path::PathBuf::from(source),
-            std::path::PathBuf::from,
-        );
-    }
-    if let Some(rest) = source.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return std::path::PathBuf::from(home).join(rest);
-    }
-    std::path::PathBuf::from(source)
+    std::path::PathBuf::from(spacedeck::paths::expand_tilde(source))
 }
 
 /// Private approval projection for a concrete sync transfer. Local canonical
