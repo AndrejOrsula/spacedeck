@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use rmcp::ClientServiceExt as _;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
 };
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
@@ -89,7 +89,7 @@ async fn rest_and_mcp_job_lookup_preserves_unavailable_host_evidence() {
         );
     transport_config.auth_header = Some(TOKEN.to_owned());
     let transport = StreamableHttpClientTransport::from_config(transport_config);
-    let mut info = ClientInfo::new(
+    let mut info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("lookup-test", "0.0.1"),
     );
@@ -652,7 +652,7 @@ async fn mcp_client(
     router: axum::Router,
     token: &str,
 ) -> (
-    rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     tokio::task::JoinHandle<Result<(), std::io::Error>>,
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -664,7 +664,7 @@ async fn mcp_client(
         );
     transport_config.auth_header = Some(token.to_owned());
     let transport = StreamableHttpClientTransport::from_config(transport_config);
-    let mut info = ClientInfo::new(
+    let mut info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("faces-test", "0.0.1"),
     );
@@ -715,7 +715,7 @@ async fn rest(
 
 /// A tool call that must be refused, and the refusal's message and `data`.
 async fn mcp_refusal(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     tool: &str,
     arguments: serde_json::Value,
 ) -> (String, serde_json::Value) {

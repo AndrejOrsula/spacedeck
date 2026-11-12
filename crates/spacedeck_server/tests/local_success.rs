@@ -20,7 +20,7 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt as _;
 use rmcp::ServiceExt as _;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
 };
 use spacedeck::HostTransport;
 use spacedeck::Inventory;
@@ -527,7 +527,7 @@ async fn wait_rest_watch_stopped(
 }
 
 struct McpSession {
-    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>>,
+    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -543,7 +543,7 @@ impl McpSession {
             let _ = running.waiting().await;
         });
         let (client_read, client_write) = tokio::io::split(client_side);
-        let mut info = ClientInfo::new(
+        let mut info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("x2-local-success", "0.0.1"),
         );

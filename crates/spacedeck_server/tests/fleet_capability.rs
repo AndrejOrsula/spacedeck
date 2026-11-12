@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use rmcp::ServiceExt as _;
-use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
+use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
 use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
@@ -237,7 +237,7 @@ async fn http_fleet(deck: Spacedeck) -> serde_json::Value {
 }
 
 struct McpFixture {
-    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>>,
+    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>>,
     server: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -271,7 +271,7 @@ async fn mcp_client(deck: Spacedeck) -> McpFixture {
         };
         let _ = running.waiting().await;
     });
-    let info = ClientInfo::new(
+    let info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("fleet-capability-test", "0.0.1"),
     );

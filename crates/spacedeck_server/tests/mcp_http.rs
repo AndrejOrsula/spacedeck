@@ -12,7 +12,7 @@
 
 use rmcp::ClientServiceExt as _;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation,
+    CacheScope, CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation,
     PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ResultType,
     SubscriptionFilter,
 };
@@ -162,14 +162,14 @@ fn expire_plan(deck: &Spacedeck, token: &str) {
 async fn connect(
     uri: &str,
     token: Option<&str>,
-) -> Result<rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>, String> {
+) -> Result<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>, String> {
     let mut config =
         rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(uri);
     // The bare token: rmcp's reqwest client calls `bearer_auth`, which adds
     // the scheme itself.
     config.auth_header = token.map(ToOwned::to_owned);
     let transport = StreamableHttpClientTransport::from_config(config);
-    let mut info = ClientInfo::new(
+    let mut info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("test-client", "0.0.1"),
     );
@@ -338,6 +338,118 @@ async fn a_wide_run_over_http_is_answered_with_a_plan_and_recorded_as_one() {
     server.abort();
 }
 
+/// One authorised `POST /mcp` on its own connection: the response head and
+/// its body, with a chunked body put back together.
+async fn raw_post(address: &str, extra: &str, body: &str) -> Result<(String, Vec<u8>), String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .map_err(|error| format!("connect: {error}"))?;
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         {extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|error| format!("send: {error}"))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .map_err(|error| format!("read: {error}"))?;
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "response had no head".to_owned())?;
+    let head = String::from_utf8_lossy(&response[..split]).into_owned();
+    if !head.starts_with("HTTP/1.1 20") {
+        return Err(format!("request was refused: {head}"));
+    }
+    let mut rest = &response[split + 4..];
+    if header(&head, "transfer-encoding").as_deref() != Some("chunked") {
+        return Ok((head, rest.to_vec()));
+    }
+    let mut body = Vec::new();
+    loop {
+        let line = rest
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| "chunk had no size line".to_owned())?;
+        let size = std::str::from_utf8(&rest[..line])
+            .ok()
+            .and_then(|size| usize::from_str_radix(size.trim(), 16).ok())
+            .ok_or_else(|| "chunk size was not hexadecimal".to_owned())?;
+        if size == 0 {
+            return Ok((head, body));
+        }
+        let chunk = rest
+            .get(line + 2..line + 2 + size)
+            .ok_or_else(|| "chunk was cut short".to_owned())?;
+        body.extend_from_slice(chunk);
+        rest = &rest[line + 2 + size + 2..];
+    }
+}
+
+/// A response header's value, by lower-case name.
+fn header(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
+/// The exact answer to the 8 MiB `run`: one JSON body, the stream whole in
+/// the structured content and again in the text block.
+fn check_eight_mib_answer(headers: &str, body: &[u8]) -> Result<(), String> {
+    if header(headers, "content-type").as_deref() != Some("application/json") {
+        return Err(format!("8 MiB run was not answered as JSON: {headers}"));
+    }
+    let answer: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| format!("8 MiB run answer was not JSON: {error}"))?;
+    let answer = &answer["result"];
+    if answer["isError"] != false {
+        return Err(format!(
+            "8 MiB run was marked as an error: {}",
+            answer["isError"]
+        ));
+    }
+    let structured = &answer["structuredContent"];
+    let expected = serde_json::json!({
+        "schema": "spacedeck/v1",
+        "ok": true,
+        "folded": [{
+            "hosts": "h1",
+            "status": "ok",
+            "exit": 0,
+            "stdout": "X".repeat(OVERFLOW_STDOUT_BYTES),
+            "stderr": OVERFLOW_MARKER,
+        }],
+        "summary": {
+            "total": 1,
+            "ok": 1,
+            "failed": 0,
+            "unreachable": 0,
+        },
+    });
+    if structured != &expected {
+        return Err("structured 8 MiB run answer differed from the exact contract".to_owned());
+    }
+    let text = answer["content"][0]["text"]
+        .as_str()
+        .ok_or_else(|| "8 MiB run omitted its text JSON content".to_owned())?;
+    let text_value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("8 MiB text content was not JSON: {error}"))?;
+    if text_value != *structured {
+        return Err("full text JSON differed from structured content".to_owned());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
@@ -365,61 +477,44 @@ async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
     let uri = format!("http://{bound}/mcp");
 
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        // The answer is read off the socket rather than through rmcp's client:
+        // since 3.9 that client refuses a JSON body over 16 MiB
+        // (RUSTSEC-2026-0462), and this answer carries the 8 MiB twice, as
+        // text and as structured content. What is pinned here is what the
+        // server sends.
+        let address = uri
+            .strip_prefix("http://")
+            .and_then(|uri| uri.strip_suffix("/mcp"))
+            .expect("loopback MCP URL");
+        // One self-contained 2026-07-28 request: the stateless path, which is
+        // the one this mount answers with a single JSON body.
+        let (headers, body) = raw_post(
+            address,
+            "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: run\r\n",
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "run",
+                    "arguments": {"hosts": "h1", "command": ["true"]},
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientInfo":
+                            {"name": "raw-client", "version": "0.0.1"},
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    },
+                },
+            })
+            .to_string(),
+        )
+        .await?;
+        check_eight_mib_answer(&headers, &body)?;
+
         let client = connect(&uri, Some(TOKEN))
             .await
             .map_err(|error| format!("handshake failed: {error}"))?;
         let result = async {
-            let mut arguments = serde_json::Map::new();
-            arguments.insert("hosts".to_owned(), serde_json::json!("h1"));
-            arguments.insert("command".to_owned(), serde_json::json!(["true"]));
-            let answer = client
-                .call_tool(CallToolRequestParams::new("run").with_arguments(arguments))
-                .await
-                .map_err(|error| format!("8 MiB run failed: {error}"))?;
-            if answer.is_error != Some(false) {
-                return Err(format!(
-                    "8 MiB run was marked as an error: {:?}",
-                    answer.is_error
-                ));
-            }
-            let structured = answer
-                .structured_content
-                .as_ref()
-                .ok_or_else(|| "8 MiB run omitted structured content".to_owned())?;
-            let expected = serde_json::json!({
-                "schema": "spacedeck/v1",
-                "ok": true,
-                "folded": [{
-                    "hosts": "h1",
-                    "status": "ok",
-                    "exit": 0,
-                    "stdout": "X".repeat(OVERFLOW_STDOUT_BYTES),
-                    "stderr": OVERFLOW_MARKER,
-                }],
-                "summary": {
-                    "total": 1,
-                    "ok": 1,
-                    "failed": 0,
-                    "unreachable": 0,
-                },
-            });
-            if structured != &expected {
-                return Err(
-                    "structured 8 MiB run answer differed from the exact contract".to_owned(),
-                );
-            }
-
-            let text = answer
-                .content
-                .first()
-                .and_then(|content| content.as_text())
-                .map(|content| content.text.as_str())
-                .ok_or_else(|| "8 MiB run omitted its text JSON content".to_owned())?;
-            let text_value: serde_json::Value = serde_json::from_str(text)
-                .map_err(|error| format!("8 MiB text content was not JSON: {error}"))?;
-            if text_value != *structured {
-                return Err("full text JSON differed from structured content".to_owned());
-            }
             let tools = client
                 .list_tools(None)
                 .await

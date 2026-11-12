@@ -82,7 +82,7 @@ async fn legacy_unsubscribe_reports_a_poisoned_watcher_registry() {
         running.waiting().await
     });
 
-    let mut client_info = rmcp::model::ClientInfo::new(
+    let mut client_info = rmcp::model::ClientConfig::new(
         rmcp::model::ClientCapabilities::default(),
         rmcp::model::Implementation::new("watch-poison-test", "0.0.1"),
     );
@@ -1300,7 +1300,9 @@ fn a_sync_summary_counts_the_hosts_it_could_not_reach() {
 #[test]
 fn a_client_speaking_a_protocol_this_server_does_not_know_is_recorded_as_the_latest() {
     // The trail must not carry a version string the client invented: what
-    // was negotiated is what rmcp will speak, which is the latest known.
+    // was negotiated is what rmcp will speak. For an invented version that is
+    // the newest one that still has an `initialize` handshake, which since
+    // rmcp 3.9 is no longer `LATEST`.
     let latest = rmcp::model::ProtocolVersion::LATEST.to_string();
     let info: rmcp::model::InitializeRequestParams = serde_json::from_value(serde_json::json!({
         "protocolVersion": latest,
@@ -1320,7 +1322,10 @@ fn a_client_speaking_a_protocol_this_server_does_not_know_is_recorded_as_the_lat
             "clientInfo": {"name": "a-client", "version": "9.9.9"},
         }))
         .expect("a client may send any string here");
-    assert_eq!(client_record(&invented).protocol, latest);
+    assert_eq!(
+        client_record(&invented).protocol,
+        rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE.to_string()
+    );
 }
 
 #[tokio::test]

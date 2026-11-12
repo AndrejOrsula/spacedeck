@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use rmcp::ServiceExt as _;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
     TASKS_EXTENSION_ID,
 };
 use spacedeck::HostTransport;
@@ -127,7 +127,7 @@ async fn connect(
     deck: Spacedeck,
     protocol: ProtocolVersion,
     extensions: &[&str],
-) -> rmcp::service::RunningService<rmcp::RoleClient, ClientInfo> {
+) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
     let mut capabilities = ClientCapabilities::default();
     if !extensions.is_empty() {
         capabilities.extensions = Some(
@@ -145,7 +145,7 @@ async fn connect_declaring(
     deck: Spacedeck,
     protocol: ProtocolVersion,
     capabilities: ClientCapabilities,
-) -> rmcp::service::RunningService<rmcp::RoleClient, ClientInfo> {
+) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
     let (client_side, server_side) = tokio::io::duplex(1 << 16);
     let (server_read, server_write) = tokio::io::split(server_side);
     tokio::spawn(async move {
@@ -153,7 +153,7 @@ async fn connect_declaring(
         let _ = running.waiting().await;
     });
 
-    let mut info = ClientInfo::new(capabilities, Implementation::new("test-client", "0.0.1"));
+    let mut info = ClientConfig::new(capabilities, Implementation::new("test-client", "0.0.1"));
     info.protocol_version = protocol;
     let (client_read, client_write) = tokio::io::split(client_side);
     info.serve((client_read, client_write)).await.unwrap()
@@ -487,7 +487,7 @@ async fn the_jobs_resource_reads_as_the_tool_does_and_subscribes_by_name() {
 /// typed builder here would test this test's idea of the schema rather than
 /// the schema the server publishes.
 async fn call(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     tool: &str,
     arguments: serde_json::Value,
 ) -> String {
@@ -507,7 +507,7 @@ async fn call(
 
 /// As [`call`], but for the answers that are structured content.
 async fn call_json(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     tool: &str,
     arguments: serde_json::Value,
 ) -> serde_json::Value {
@@ -1215,7 +1215,7 @@ async fn job_status_carries_the_lifecycle_journal_within_its_published_schema() 
 }
 
 async fn assert_mcp_log_sizes(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     fixture: &log_bounds_fixture::StoredLogJob,
     ceiling: u64,
 ) {
@@ -1278,7 +1278,7 @@ async fn assert_mcp_log_sizes(
 }
 
 async fn assert_mcp_log_continuations(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     fixture: &log_bounds_fixture::StoredLogJob,
     ceiling: u64,
 ) {
@@ -1987,7 +1987,7 @@ fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
 
 /// The JSON-RPC refusal a call ends in.
 async fn refusal(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     tool: &str,
     arguments: serde_json::Value,
 ) -> rmcp::model::ErrorData {

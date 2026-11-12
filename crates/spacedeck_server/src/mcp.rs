@@ -32,7 +32,7 @@ use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
     Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
     ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    ResourceContents, ServerCapabilities, ServerInfo, SubscribeRequestParams, SubscriptionFilter,
+    ResourceContents, ServerCapabilities, ServerConfig, SubscribeRequestParams, SubscriptionFilter,
     UnsubscribeRequestParams,
 };
 use rmcp::{ErrorData, ServerHandler};
@@ -1305,11 +1305,11 @@ impl ServerHandler for Spacedeck {
         }
     }
 
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut identity = Implementation::from_build_env();
         "spacedeck".clone_into(&mut identity.name);
         spacedeck::VERSION.clone_into(&mut identity.version);
-        let mut info = ServerInfo::default();
+        let mut info = ServerConfig::default();
         info.protocol_version = ProtocolVersion::LATEST;
         let mut capabilities = ServerCapabilities::builder()
             .enable_tools()
@@ -1508,14 +1508,14 @@ fn session_key(
 /// The audit record's view of a connected client.
 ///
 /// The protocol is what the two sides settled on: the client's own version
-/// when this server knows it, and the server's latest otherwise, which is the
-/// negotiation `rmcp` performs at `initialize`.
+/// when this server knows it, and otherwise the newest version that still has
+/// an `initialize` handshake, which is the negotiation `rmcp` performs there.
 fn client_record(info: &rmcp::model::InitializeRequestParams) -> spacedeck::audit::ClientRecord {
     let known = ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version);
     let protocol = if known {
         info.protocol_version.clone()
     } else {
-        ProtocolVersion::LATEST
+        ProtocolVersion::LATEST_WITH_INITIALIZE
     };
     let mut extensions: Vec<String> = info
         .capabilities

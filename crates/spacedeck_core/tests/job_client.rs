@@ -5449,6 +5449,11 @@ async fn a_gang_watch_over_an_unreachable_fleet_retries_instead_of_calling_the_g
 /// after writing the outcome. With `linger`, every terminal poll instead
 /// shows the group alive after the supervisor left, as a member that survived
 /// a kill would.
+///
+/// A loaded target shows the window by itself: its poll reads `exited` with
+/// the supervisor still alive, the drain settles that job without polling it
+/// again, and nothing is left to rewrite. `windows` counts both kinds, since
+/// either is the drain observing a job inside its epilogue window.
 struct EpilogueWindow {
     inner: spacedeck_core::HostTransport,
     hold_slot: bool,
@@ -5456,6 +5461,10 @@ struct EpilogueWindow {
     held: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
     in_window: std::sync::atomic::AtomicBool,
     rewritten: std::sync::atomic::AtomicUsize,
+    windows: std::sync::atomic::AtomicUsize,
+    /// Every job line a poll returned, as `state:liveness` before rewriting,
+    /// so a failed assertion can say what the target actually reported.
+    polled: std::sync::Mutex<Vec<String>>,
 }
 
 impl EpilogueWindow {
@@ -5469,6 +5478,8 @@ impl EpilogueWindow {
             held: std::sync::Mutex::default(),
             in_window: std::sync::atomic::AtomicBool::new(false),
             rewritten: std::sync::atomic::AtomicUsize::new(0),
+            windows: std::sync::atomic::AtomicUsize::new(0),
+            polled: std::sync::Mutex::default(),
         }
     }
 
@@ -5477,6 +5488,20 @@ impl EpilogueWindow {
         let mut out = String::with_capacity(stdout.len());
         for line in stdout.split_inclusive('\n') {
             let mut fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() > 4 && fields[0] == "job" {
+                self.polled
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}", fields[2], fields[4]));
+            }
+            if fields.len() > 4
+                && fields[0] == "job"
+                && fields[2].starts_with("exited")
+                && fields[4] == "no,yes"
+            {
+                self.windows
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
             if fields.len() > 4
                 && fields[0] == "job"
                 && fields[2].starts_with("exited")
@@ -5491,6 +5516,8 @@ impl EpilogueWindow {
                     *seen += 1;
                     fields[4] = "no,yes";
                     self.rewritten
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    self.windows
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     self.in_window
                         .store(true, std::sync::atomic::Ordering::Release);
@@ -5617,11 +5644,9 @@ command = ["true"]
         panic!("expected a coordinated matrix submission");
     };
     assert!(
-        transport
-            .rewritten
-            .load(std::sync::atomic::Ordering::Acquire)
-            > 0,
-        "the drain never observed a member inside its epilogue window"
+        transport.windows.load(std::sync::atomic::Ordering::Acquire) > 0,
+        "the drain never observed a member inside its epilogue window; polls: {:?}",
+        transport.polled.lock().unwrap()
     );
     assert!(
         report.report.unplaced.is_empty(),
@@ -5688,11 +5713,9 @@ command = ["true"]
     .await
     .unwrap();
     assert!(
-        transport
-            .rewritten
-            .load(std::sync::atomic::Ordering::Acquire)
-            > 0,
-        "the drain never observed a job inside its epilogue window"
+        transport.windows.load(std::sync::atomic::Ordering::Acquire) > 0,
+        "the drain never observed a job inside its epilogue window; polls: {:?}",
+        transport.polled.lock().unwrap()
     );
     assert!(
         report.unplaced.is_empty(),

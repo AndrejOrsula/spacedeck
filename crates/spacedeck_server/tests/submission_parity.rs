@@ -22,7 +22,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use rmcp::ClientServiceExt as _;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
 };
 #[cfg(target_os = "linux")]
 use rmcp::model::{ReadResourceRequestParams, ResourceContents};
@@ -817,7 +817,7 @@ fn resource_text(contents: &[ResourceContents]) -> String {
 
 #[cfg(target_os = "linux")]
 async fn mcp_tool_json(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     name: &str,
     arguments: serde_json::Value,
 ) -> serde_json::Value {
@@ -923,12 +923,12 @@ fn resume_request(
         .expect("resume request")
 }
 
-async fn connect_mcp(uri: &str) -> rmcp::service::RunningService<rmcp::RoleClient, ClientInfo> {
+async fn connect_mcp(uri: &str) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
     let mut config =
         rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(uri);
     config.auth_header = Some(API_TOKEN.to_owned());
     let transport = StreamableHttpClientTransport::from_config(config);
-    let mut info = ClientInfo::new(
+    let mut info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("submission-parity", "0.0.1"),
     );
@@ -944,7 +944,7 @@ async fn connect_mcp(uri: &str) -> rmcp::service::RunningService<rmcp::RoleClien
 }
 
 async fn mcp_submit(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     arguments: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Value {
     let answer = client

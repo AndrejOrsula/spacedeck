@@ -17,7 +17,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use rmcp::ClientServiceExt as _;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
 };
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
@@ -223,7 +223,7 @@ async fn rest(router: &axum::Router, path: &str) -> (StatusCode, serde_json::Val
 async fn mcp_client(
     router: axum::Router,
 ) -> (
-    rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     tokio::task::JoinHandle<Result<(), std::io::Error>>,
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -235,7 +235,7 @@ async fn mcp_client(
         );
     transport_config.auth_header = Some(TOKEN.to_owned());
     let transport = StreamableHttpClientTransport::from_config(transport_config);
-    let mut info = ClientInfo::new(
+    let mut info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("session-peek-test", "0.0.1"),
     );
@@ -278,7 +278,7 @@ async fn abort_mcp_server(server: tokio::task::JoinHandle<Result<(), std::io::Er
 }
 
 async fn stop_mcp(
-    client: rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     server: tokio::task::JoinHandle<Result<(), std::io::Error>>,
 ) {
     let cancel = tokio::time::timeout(MCP_DEADLINE, client.cancel()).await;
@@ -291,7 +291,7 @@ async fn stop_mcp(
 }
 
 async fn mcp_refusal(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     arguments: serde_json::Value,
 ) -> Result<(String, serde_json::Value), String> {
     let result = tokio::time::timeout(

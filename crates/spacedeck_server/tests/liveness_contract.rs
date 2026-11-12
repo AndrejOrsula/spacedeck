@@ -18,7 +18,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use rmcp::ClientServiceExt as _;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
 };
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
@@ -281,7 +281,7 @@ async fn rest(router: &axum::Router, path: &str) -> (StatusCode, serde_json::Val
 }
 
 struct McpFixture {
-    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>>,
+    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>>,
     server: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -301,7 +301,7 @@ impl McpFixture {
             );
         config.auth_header = Some(token.to_owned());
         let transport = StreamableHttpClientTransport::from_config(config);
-        let mut info = ClientInfo::new(
+        let mut info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("d075-test", "0.0.1"),
         );
@@ -357,7 +357,7 @@ async fn abort_server(mut server: tokio::task::JoinHandle<()>) {
 }
 
 async fn call_tool(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
     request: CallToolRequestParams,
     label: &'static str,
 ) -> rmcp::model::CallToolResult {

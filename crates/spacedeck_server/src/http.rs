@@ -1429,8 +1429,8 @@ fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
     //
     let deck = api.deck.clone().served_over_http();
     // The same `Host` and `Origin` policy as the REST routes beside this mount.
-    // rmcp 3.2's default config admits only `localhost`, `127.0.0.1`
-    // and `::1` as `Host`, which refused the documented deployment — a tailnet
+    // rmcp's default config (3.2 through 3.9) admits only
+    // `localhost`, `127.0.0.1` and `::1` as `Host`, which refused the documented deployment — a tailnet
     // address or a MagicDNS name — with 403 while `/api/v1/*` on the same
     // listener answered. That allowlist is a DNS-rebinding defence, and every
     // request through this mount already needs the bearer token `guard_mcp`

@@ -1,7 +1,7 @@
 //! A bound on how many MCP-over-HTTP sessions are open at once.
 //!
-//! rmcp 3.2's [`LocalSessionManager`] keeps every legacy session in a map
-//! until the client deletes it or it sits idle for five minutes, and it has no
+//! rmcp's [`LocalSessionManager`] (3.2 through 3.9) keeps every legacy session
+//! in a map until the client deletes it or it sits idle for five minutes, and it has no
 //! count limit, so a holder of the token could open sessions faster than they
 //! expire. [`BoundedSessions`] wraps it, refuses a session past
 //! [`MAX_MCP_SESSIONS`], and marks the refusal for the request being served so
