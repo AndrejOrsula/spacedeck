@@ -1986,6 +1986,9 @@ pub struct App {
     pub jobs_retention_warnings: Vec<String>,
     /// Hosts that did not answer the last session listing.
     pub sessions_unreachable: usize,
+    /// Which hosts those were and why, when the data source named them.
+    /// Empty from a server that sends only the count.
+    pub sessions_unreachable_hosts: Vec<CancelUnreachable>,
     /// The inventory's host names, when the data source can read them, so the
     /// first frame lists the fleet as probing rather than as nothing.
     pub expected_hosts: Vec<String>,
@@ -5264,8 +5267,17 @@ impl App {
 
     /// Records a session listing with how many hosts it could not ask.
     pub fn absorb_sessions_listing(&mut self, listing: Listing<SessionRow>) {
-        self.sessions_unreachable = listing.unreachable;
-        self.absorb_sessions(listing.rows);
+        self.absorb_sessions_with_diagnostics(listing.into());
+    }
+
+    /// Records a session listing with the hosts it could not ask, named
+    /// when the data source named them. Rows and names belong to the same
+    /// observation; a failed refresh uses [`Self::load_failed`] and keeps
+    /// both.
+    pub fn absorb_sessions_with_diagnostics(&mut self, result: crate::ops::SessionListing) {
+        self.sessions_unreachable = result.listing.unreachable;
+        self.sessions_unreachable_hosts = result.unreachable_hosts;
+        self.absorb_sessions(result.listing.rows);
     }
 
     /// Records a completed sync transfer: its state column, `d`, and a

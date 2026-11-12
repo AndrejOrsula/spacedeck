@@ -122,6 +122,20 @@ pub struct UnreachableHost {
 }
 
 impl UnreachableHost {
+    /// The row for `host`, whose read failed with `error`.
+    #[must_use]
+    pub fn unanswered(host: &str, error: &crate::jobs::JobClientError) -> Self {
+        Self {
+            host: host.to_owned(),
+            error: error.to_string(),
+            retryable: matches!(
+                error,
+                crate::jobs::JobClientError::Transport(transport)
+                    if transport.is_retryable()
+            ),
+        }
+    }
+
     /// The row as `jobs --json` and `GET /api/v1/jobs` both send it in their
     /// top-level `unreachable` array.
     ///
@@ -273,15 +287,9 @@ pub async fn list_jobs_within(
         let report = match report {
             Ok(report) => report,
             Err(error) => {
-                listing.unreachable.push(UnreachableHost {
-                    host: host.name.clone(),
-                    error: error.to_string(),
-                    retryable: matches!(
-                        &error,
-                        crate::jobs::JobClientError::Transport(transport)
-                            if transport.is_retryable()
-                    ),
-                });
+                listing
+                    .unreachable
+                    .push(UnreachableHost::unanswered(&host.name, &error));
                 // A host that could not be polled could not be pruned either,
                 // and it is already named as unreachable. Reporting it again
                 // as a failed prune printed one retention warning per down

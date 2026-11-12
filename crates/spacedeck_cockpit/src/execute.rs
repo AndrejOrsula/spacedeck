@@ -28,12 +28,7 @@ pub(super) enum BrowserAnswer {
         job: String,
         result: Result<spacedeck_tui::ops::LogChunk, spacedeck_tui::ops::OpsError>,
     },
-    Sessions(
-        Result<
-            spacedeck_tui::ops::Listing<spacedeck_tui::ops::SessionRow>,
-            spacedeck_tui::ops::OpsError,
-        >,
-    ),
+    Sessions(Result<spacedeck_tui::ops::SessionListing, spacedeck_tui::ops::OpsError>),
     Peek {
         host: String,
         session: String,
@@ -186,7 +181,7 @@ pub(super) async fn execute_effect(
         }
         Effect::RefreshJobs => BrowserAnswer::Jobs(ops.jobs_with_diagnostics(context.all).await),
         Effect::FetchLogs => execute_logs(ops, &context).await,
-        Effect::RefreshSessions => BrowserAnswer::Sessions(ops.sessions().await),
+        Effect::RefreshSessions => BrowserAnswer::Sessions(ops.sessions_with_diagnostics().await),
         Effect::Peek {
             host,
             session,

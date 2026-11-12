@@ -2,11 +2,9 @@
 
 use crate::statedir::{create_private_dir, open_private, replace_atomically, replace_private};
 
-fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-statedir-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+/// A directory of this test's own, removed when the test passes.
+fn scratch(name: &str) -> spacedeck_test_support::ScratchDir {
+    spacedeck_test_support::ScratchDir::new(&format!("statedir-{name}"))
 }
 
 #[cfg(unix)]
@@ -14,7 +12,8 @@ fn scratch(name: &str) -> std::path::PathBuf {
 fn a_created_directory_is_owner_only() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = scratch("dir").join("nested").join("deeper");
+    let root = scratch("dir");
+    let dir = root.join("nested").join("deeper");
     create_private_dir(&dir).unwrap();
     let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "state directory is readable by others");
@@ -96,7 +95,6 @@ fn a_failed_atomic_rename_keeps_the_destination_and_cleans_our_temp() {
         leftovers.is_empty(),
         "owned temporary leaked: {leftovers:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

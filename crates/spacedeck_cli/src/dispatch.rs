@@ -160,7 +160,13 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, CliError> {
                 "sync",
                 &placement.on,
                 &placement.hosts,
-                vec![args.profile.clone()],
+                // A preview contacted the hosts, so it is not a plan; its flag
+                // keeps the record from reading as a transfer.
+                if args.preview {
+                    vec![args.profile.clone(), "--preview".to_owned()]
+                } else {
+                    vec![args.profile.clone()]
+                },
                 args.plan,
             );
             Ok(code)

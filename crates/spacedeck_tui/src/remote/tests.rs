@@ -757,6 +757,53 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
     );
 }
 
+/// The same for sessions. The server's `unreachable` rows
+/// reach the listing beside the rows it could read; a server that predates
+/// them still lists, with the count alone.
+#[cfg(feature = "native")]
+#[tokio::test]
+async fn the_servers_silent_hosts_reach_the_session_listing_named_or_counted() {
+    use axum::routing::get;
+    let down = spacedeck::listing::UnreachableHost {
+        host: "down".to_owned(),
+        error: "could not reach down: connection refused".to_owned(),
+        retryable: true,
+    };
+    let older = serde_json::json!({
+        "ok": true,
+        "sessions": [{"host": "edge", "name": "train", "backend": "tmux", "exited": false}],
+        "summary": {"total": 1, "hosts": 2, "unreachable": 1},
+    });
+    let mut current = older.clone();
+    current["unreachable"] = serde_json::json!([down.to_json()]);
+    let named = crate::ops::CancelUnreachable {
+        host: down.host,
+        error: down.error,
+        retryable: down.retryable,
+    };
+    for (body, expected) in [(current, vec![named]), (older, Vec::new())] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/api/v1/sessions",
+            get(move || {
+                let body = body.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let ops = HttpOps::new(&format!("http://{bound}"), "t").unwrap();
+        let result = ops.sessions_with_diagnostics().await.unwrap();
+        assert_eq!(result.listing.rows.len(), 1, "{result:?}");
+        assert_eq!(result.listing.unreachable, 1, "{result:?}");
+        assert_eq!(result.unreachable_hosts, expected, "{result:?}");
+        assert_eq!(ops.sessions().await.unwrap().unreachable, 1);
+        server.abort();
+    }
+}
+
 /// The hosts the server could not poll reach the listing: counted, and named
 /// with why when the server sends its `unreachable` array. A server
 /// that predates the array still lists, with the count alone.

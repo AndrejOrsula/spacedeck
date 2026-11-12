@@ -387,6 +387,7 @@ $ spacedeck sync [OPTIONS] <PROFILE>
 | `<PROFILE>` | Profile name, as declared under `[sync.<name>]`<br><br>Required. |
 | `--on <SET>` | Host-set expression, overriding the profile's own endpoint |
 | `--plan` | Show the `rsync --dry-run` invocations, without moving anything.<br><br>A local source that does not exist is named, because the real run would fail on it.<br><br>Default: `false` |
+| `--preview` | List what the sync would delete on each host, without moving anything.<br><br>Runs the dry run that `--plan` prints and reports the paths rsync would remove. No hook or verify command runs. A host whose list may be incomplete fails rather than showing a short one.<br><br>Default: `false` |
 | `--watch` | Re-sync whenever a watched source changes. Push profiles only<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |

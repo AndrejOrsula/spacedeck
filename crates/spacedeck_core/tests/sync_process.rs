@@ -553,16 +553,19 @@ trap 'rmdir "$active" 2>/dev/null || true' EXIT
 if [ ! -e "$state/first-started" ]; then
     printf '%s\n' "$$" > "$state/first-pid"
     touch "$state/first-started"
-    while [ ! -e {} ]; do :; done
+    while [ ! -e {} ]; do kill -0 {owner} 2>/dev/null || exit 97; done
 else
     printf '%s\n' "$$" > "$state/second-pid"
     touch "$state/second-started"
-    while :; do :; done
+    while kill -0 {owner} 2>/dev/null; do :; done
 fi
 "#,
             quote(&active),
             quote(&state),
             quote(&release_first),
+            // Fenced on this test process: a run that is killed must not
+            // leave these loops spinning.
+            owner = std::process::id(),
         );
         Self {
             dir,

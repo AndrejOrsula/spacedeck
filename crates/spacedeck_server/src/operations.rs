@@ -432,12 +432,23 @@ impl Spacedeck {
             unreachable: sweep.unreachable,
         };
         let (ok, code, error) = listing_verdict("session", hosts.len(), sweep.unreachable);
+        let mut unreachable: Vec<answers::CancelUnreachable> = sweep
+            .unreachable_hosts
+            .into_iter()
+            .map(|host| answers::CancelUnreachable {
+                host: host.host,
+                error: host.error,
+                retryable: host.retryable,
+            })
+            .collect();
+        unreachable.sort_by(|a, b| a.host.cmp(&b.host));
         Ok(answers::Sessions {
             schema: answers::schema(),
             ok,
             code,
             error,
             sessions,
+            unreachable,
             summary,
         })
     }

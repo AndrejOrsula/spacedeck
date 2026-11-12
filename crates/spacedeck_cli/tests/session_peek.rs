@@ -163,6 +163,7 @@ namespace = "session-peek-test"
         let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
         command
             .env_clear()
+            .envs(spacedeck_test_support::coverage_profile())
             .env("HOME", &self.home)
             .env("USER", "spacedeck-session-peek")
             .env("LANG", "C.UTF-8")

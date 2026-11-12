@@ -142,7 +142,24 @@ impl StorePaths {
 impl Drop for StorePaths {
     fn drop(&mut self) {
         if self.cleanup_verified {
-            let _ = std::fs::remove_dir_all(&self.root);
+            // A root that cannot be removed is a failure to report, not a
+            // tree to leave behind quietly; a test already failing keeps its
+            // own panic.
+            let removed = std::fs::remove_dir_all(&self.root);
+            if !std::thread::panicking() {
+                if let Err(error) = &removed {
+                    assert!(
+                        error.kind() == std::io::ErrorKind::NotFound,
+                        "cannot remove fixture root {}: {error}",
+                        self.root.display()
+                    );
+                }
+                assert!(
+                    !self.root.exists(),
+                    "fixture root {} survived its removal",
+                    self.root.display()
+                );
+            }
         } else {
             eprintln!(
                 "cleanup unverified; retaining fixture root {}",
@@ -1124,12 +1141,7 @@ async fn run_isolated_child() {
         .env("XDG_CACHE_HOME", &cache)
         .env("TMPDIR", &tmp);
     command.env("SPACEDECK_LOCAL_REMOTE_MARKER", &child_marker);
-    // Under `cargo llvm-cov` the child is instrumented too; without its
-    // profile path its coverage is lost and it writes `.profraw` files into
-    // the crate directory.
-    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile);
-    }
+    command.envs(spacedeck_test_support::coverage_profile());
     if let Some(update) = std::env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE") {
         command.env("SPACEDECK_LOCAL_SUCCESS_UPDATE", update);
     }

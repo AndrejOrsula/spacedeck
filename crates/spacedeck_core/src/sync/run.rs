@@ -183,6 +183,51 @@ impl TransferOutcome {
     }
 }
 
+/// What one host's dry run says a sync would delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletionPreview {
+    /// The paths of rsync's `*deleting` lines, in its order and spelling,
+    /// relative to the transfer root. A directory ends in `/`.
+    pub deletions: Vec<String>,
+    /// Whether the list is known to be complete: rsync exited 0, its output
+    /// was not shortened, and its own `Number of deleted files` equals the
+    /// number of paths listed. A list that is not exact must not be read as
+    /// everything the sync would remove.
+    pub exact: bool,
+}
+
+/// The prefix of a deletion in `%i %n%L`: `%i` is `*deleting` padded to
+/// eleven columns, then the format's own space.
+const DELETING_PREFIX: &str = "*deleting   ";
+
+impl TransferOutcome {
+    /// Reads the deletions out of a preview transfer's output.
+    ///
+    /// Meaningful only for a transfer built by
+    /// [`super::SyncProfile::preview_for_host`], whose list format this
+    /// parses.
+    #[must_use]
+    pub fn deletion_preview(&self) -> DeletionPreview {
+        let deletions: Vec<String> = self
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix(DELETING_PREFIX))
+            .map(str::to_owned)
+            .collect();
+        // Fail closed: a profile option that hides the list (`--quiet`), an
+        // rsync that prints no such line, or a count that does not parse all
+        // leave nothing to check the list against.
+        let counted = self
+            .stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Number of deleted files:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|count| count.replace(',', "").parse::<usize>().ok());
+        let exact = self.exit == 0 && !self.truncated && counted == Some(deletions.len());
+        DeletionPreview { deletions, exact }
+    }
+}
+
 /// Whether these transfers can safely run at the same time.
 ///
 /// They can when no two of them write to the same place. A push is naturally

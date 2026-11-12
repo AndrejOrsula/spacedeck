@@ -113,6 +113,7 @@ impl Fixture {
     fn run(&self) -> Output {
         Command::new(env!("CARGO_BIN_EXE_spacedeck"))
             .env_clear()
+            .envs(spacedeck_test_support::coverage_profile())
             .env("HOME", &self.home)
             .env("USER", "spacedeck-attach-exec")
             .env("LANG", "C.UTF-8")

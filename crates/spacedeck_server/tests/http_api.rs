@@ -907,6 +907,40 @@ async fn the_jobs_endpoint_sends_the_fields_its_own_client_reads() {
     );
 }
 
+/// A sessions listing no host answered names the hosts it could not ask, as
+/// the jobs listing does: a count alone cannot say which machine to
+/// look at.
+#[tokio::test]
+async fn a_sessions_listing_no_host_answered_names_its_hosts() {
+    let (status, body) = call(deck("sessionnames"), get("/api/v1/sessions", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
+    let rows = body["unreachable"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `unreachable` rows: {body}"));
+    assert!(!rows.is_empty(), "{body}");
+    assert_eq!(
+        Some(rows.len() as u64),
+        body["summary"]["unreachable"].as_u64(),
+        "{body}"
+    );
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| row["host"].as_str().expect("host name"))
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "sorted by host: {body}");
+    for row in rows {
+        assert!(
+            row["error"].as_str().is_some_and(|error| !error.is_empty()),
+            "{row}"
+        );
+        assert!(row["retryable"].is_boolean(), "{row}");
+    }
+}
+
 /// The local shell for every host but `down`, which never connects, and
 /// `locked`, which refuses the credentials: a fleet that answers in part, with
 /// each failure's sentence known in advance.

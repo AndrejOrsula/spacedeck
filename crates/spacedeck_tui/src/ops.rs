@@ -21,13 +21,13 @@ mod rows;
 mod types;
 
 pub use canned::CannedOps;
-pub(crate) use fleet_ops::jobs_without_diagnostics;
 pub use fleet_ops::{
     FleetOps, GangWatchMember, GangWatchSnapshot, GangWatchSpec, OpsError, OpsErrorKind,
     SyncWatchSpec, WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS, WatchControlId, WatchControlRequest,
     WatchEvent, WatchEventLog, WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy, WatchSpec,
     WatchStartAnswer, WatchStartRequest, WatchStarted, WatchState, WatchStatus, WatchStopped,
 };
+pub(crate) use fleet_ops::{jobs_without_diagnostics, sessions_without_diagnostics};
 pub use rows::gpu_process_rows;
 pub use types::{
     AlreadySubmitted, CancelAnswer, CancelRequest, CancelSummary, CancelUnreachable, Cancelled,
@@ -35,10 +35,11 @@ pub use types::{
     IDLE_WINDOW_MS, JobDetail, JobListing, JobRow, LedgerRow, Listing, LiveRun, LogChunk,
     MAX_NOTE_WARNINGS, ManifestInput, NOTE_WARNING_SEPARATOR, OpsFuture, Plan, PlanRow,
     ResumeAnswer, ResumeLivenessError, ResumePreview, ResumeRequest, ResumeResponse, ResumeResult,
-    Resumed, RunAnswer, RunRow, RunningJob, SessionRow, SetRow, SubmitAnswer, SubmitRequest,
-    SubmitResponse, SubmitResult, Submitted, SyncAnswer, SyncRequest, SyncResponse, SyncResult,
-    SyncRow, SyncSummary, Synced, Threadsafe, Trends, UnplacedJob, WakeAnswer, WakeRequest,
-    WakeSent, Woken, name_unanswered, note_warnings, note_with_warnings, resume_liveness_detail,
+    Resumed, RunAnswer, RunRow, RunningJob, SessionListing, SessionRow, SetRow, SubmitAnswer,
+    SubmitRequest, SubmitResponse, SubmitResult, Submitted, SyncAnswer, SyncRequest, SyncResponse,
+    SyncResult, SyncRow, SyncSummary, Synced, Threadsafe, Trends, UnplacedJob, WakeAnswer,
+    WakeRequest, WakeSent, Woken, name_unanswered, note_warnings, note_with_warnings,
+    resume_liveness_detail,
 };
 
 #[cfg(feature = "native")]

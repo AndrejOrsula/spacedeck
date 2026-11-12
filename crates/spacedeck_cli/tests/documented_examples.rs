@@ -499,6 +499,7 @@ mod runtime_examples {
             // fixture can accumulate unbounded output.
             let child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
                 .env_clear()
+                .envs(spacedeck_test_support::coverage_profile())
                 .env("HOME", &self.home)
                 .env(
                     "USER",

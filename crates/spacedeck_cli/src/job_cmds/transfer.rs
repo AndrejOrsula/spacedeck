@@ -92,25 +92,67 @@ async fn transfer_once(
 /// # Errors
 ///
 /// A missing or malformed profile, or a failure to start `rsync`.
-#[allow(clippy::too_many_lines)]
 pub async fn sync(
     cli: &crate::Cli,
     args: &SyncArgs,
     config: &spacedeck::Config,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, CliError>,
 ) -> Result<(ExitCode, Placement), CliError> {
-    use spacedeck::sync::{self, Direction};
-
-    let profile = sync::lookup(&config.sync, &args.profile).map_err(|e| classify_sync(&e))?;
-    profile
-        .validate(&args.profile)
-        .map_err(|e| classify_sync(&e))?;
-
-    let profile_expression = profile
-        .host_set(&args.profile)
-        .map_err(|e| classify_sync(&e))?;
+    let (profile, profile_expression) =
+        valid_profile(config, &args.profile).map_err(|e| classify_sync(&e))?;
     let expression = args.on.as_deref().unwrap_or(&profile_expression).to_owned();
-    let profile_hosts = hosts_for(&profile_expression)?;
+    let hosts = selected_hosts(args, &profile_expression, hosts_for)?;
+    let placement = Placement::of(&expression, &hosts);
+
+    if args.watch {
+        let code = watch_profile(cli, args, config, profile, &hosts).await?;
+        return Ok((code, placement));
+    }
+
+    if args.preview {
+        let code = preview_profile(
+            cli,
+            &args.profile,
+            profile,
+            &hosts,
+            config.defaults.max_concurrent,
+        )
+        .await
+        .map_err(|e| classify_sync(&e))?;
+        return Ok((code, placement));
+    }
+
+    let code = run_profile(
+        cli,
+        "sync",
+        &args.profile,
+        profile,
+        &hosts,
+        args.plan,
+        config.defaults.max_concurrent,
+    )
+    .await?;
+    Ok((code, placement))
+}
+
+/// The named profile, validated, with the host set it names.
+fn valid_profile<'c>(
+    config: &'c spacedeck::Config,
+    name: &str,
+) -> Result<(&'c spacedeck::sync::SyncProfile, String), spacedeck::sync::SyncError> {
+    let profile = spacedeck::sync::lookup(&config.sync, name)?;
+    profile.validate(name)?;
+    let expression = profile.host_set(name)?;
+    Ok((profile, expression))
+}
+
+/// The profile's hosts, narrowed by `--on`; refuses an empty selection.
+fn selected_hosts(
+    args: &SyncArgs,
+    profile_expression: &str,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, CliError>,
+) -> Result<Vec<Host>, CliError> {
+    let profile_hosts = hosts_for(profile_expression)?;
     let hosts = match &args.on {
         Some(on) => {
             let requested_hosts = hosts_for(on)?;
@@ -135,129 +177,266 @@ pub async fn sync(
         })
         .with_code(ErrorCode::MatchedNothing));
     }
-    let placement = Placement::of(&expression, &hosts);
+    Ok(hosts)
+}
 
-    if args.watch {
-        if profile.direction != Direction::Push {
-            // A pull watch would mean watching a remote filesystem, which needs
-            // something running there — and nothing runs on a target.
-            return Err(CliError::usage(
-                "--watch works on push profiles only: watching a remote tree would need an agent on it",
-            ));
-        }
-        // `--plan` is a one-shot dry run. Starting the watcher first would
-        // turn a read-only request into an unbounded transfer loop and would
-        // ignore the caller's explicit plan flag on every callback.
-        if args.plan {
-            let code = run_profile(
+/// `sync --watch`: re-runs the profile on every change until Ctrl-C.
+async fn watch_profile(
+    cli: &crate::Cli,
+    args: &SyncArgs,
+    config: &spacedeck::Config,
+    profile: &spacedeck::sync::SyncProfile,
+    hosts: &[Host],
+) -> Result<ExitCode, CliError> {
+    use spacedeck::sync::{self, Direction};
+
+    if profile.direction != Direction::Push {
+        // A pull watch would mean watching a remote filesystem, which needs
+        // something running there — and nothing runs on a target.
+        return Err(CliError::usage(
+            "--watch works on push profiles only: watching a remote tree would need an agent on it",
+        ));
+    }
+    // `--plan` is a one-shot dry run. Starting the watcher first would
+    // turn a read-only request into an unbounded transfer loop and would
+    // ignore the caller's explicit plan flag on every callback.
+    if args.plan {
+        let code = run_profile(
+            cli,
+            "sync",
+            &args.profile,
+            profile,
+            hosts,
+            true,
+            config.defaults.max_concurrent,
+        )
+        .await?;
+        return Ok(code);
+    }
+    let paths: Vec<std::path::PathBuf> = profile
+        .sources
+        .iter()
+        .map(|s| std::path::PathBuf::from(expand_tilde(s)))
+        .collect();
+    if !cli.json {
+        eprintln!(
+            "watching {} path(s) for {} host(s); Ctrl-C to stop",
+            paths.len(),
+            hosts.len()
+        );
+    }
+    // Ctrl-C is how a watch ends, so it is an outcome rather than a
+    // death: without this the default disposition killed the process, no
+    // closing `summary` was written, and the exit code was the shell's 130
+    // rather than the 4 that the CLI spec's table calls "cancelled by user/signal".
+    let cancellation = sync::SyncCancellation::new();
+    let callback_cancellation = cancellation.clone();
+    let callback_hosts = hosts.to_vec();
+    let mut watch = Box::pin(sync::watch_with_cancel(&paths, &cancellation, move || {
+        let callback_cancellation = callback_cancellation.clone();
+        let callback_hosts = callback_hosts.clone();
+        async move {
+            let code = run_profile_with_cancel(
                 cli,
                 "sync",
                 &args.profile,
                 profile,
-                &hosts,
-                true,
+                &callback_hosts,
+                false,
                 config.defaults.max_concurrent,
+                &callback_cancellation,
             )
             .await?;
-            return Ok((code, placement));
-        }
-        let paths: Vec<std::path::PathBuf> = profile
-            .sources
-            .iter()
-            .map(|s| std::path::PathBuf::from(expand_tilde(s)))
-            .collect();
-        if !cli.json {
-            eprintln!(
-                "watching {} path(s) for {} host(s); Ctrl-C to stop",
-                paths.len(),
-                hosts.len()
-            );
-        }
-        // Ctrl-C is how a watch ends, so it is an outcome rather than a
-        // death: without this the default disposition killed the process, no
-        // closing `summary` was written, and the exit code was the shell's 130
-        // rather than the 4 that the CLI spec's table calls "cancelled by user/signal".
-        let cancellation = sync::SyncCancellation::new();
-        let callback_cancellation = cancellation.clone();
-        let callback_hosts = hosts.clone();
-        let mut watch = Box::pin(sync::watch_with_cancel(&paths, &cancellation, move || {
-            let callback_cancellation = callback_cancellation.clone();
-            let callback_hosts = callback_hosts.clone();
-            async move {
-                let code = run_profile_with_cancel(
-                    cli,
-                    "sync",
-                    &args.profile,
-                    profile,
-                    &callback_hosts,
-                    false,
-                    config.defaults.max_concurrent,
-                    &callback_cancellation,
-                )
-                .await?;
-                if code == ExitCode::Success {
-                    Ok(())
-                } else {
-                    Err(sync::SyncError::CallbackFailed {
-                        message: format!(
-                            "sync callback returned {} ({})",
-                            code.name(),
-                            i32::from(code)
-                        ),
-                    })
-                }
-            }
-        }));
-        let (interrupted, result) = tokio::select! {
-            result = &mut watch => (false, result),
-            signal = tokio::signal::ctrl_c() => {
-                let signal_error = signal.err().map(|error| sync::SyncError::NotRunnable {
-                    message: format!("could not listen for Ctrl-C: {error}"),
-                });
-                cancellation.cancel();
-                let result = watch.await;
-                (true, signal_error.map_or(result, Err))
-            }
-        };
-        if interrupted {
-            match result {
-                Ok(()) => {
-                    close_sync_stream(cli, hosts.len(), "cancelled", false, false);
-                    return Ok((ExitCode::Cancelled, placement));
-                }
-                Err(sync::SyncError::Cancelled {
-                    remote_state_unknown,
-                }) => {
-                    close_sync_stream(cli, hosts.len(), "cancelled", false, remote_state_unknown);
-                    return Ok((ExitCode::Cancelled, placement));
-                }
-                // The watch has been running: whatever ended it, work may
-                // have moved bytes already, so this is never exit 2 — and the
-                // stream its callbacks wrote closes with a `summary`.
-                Err(error) => {
-                    let error = CliError::total_failure(error.to_string());
-                    return Ok((watch_failed(cli, hosts.len(), &error), placement));
-                }
+            if code == ExitCode::Success {
+                Ok(())
+            } else {
+                Err(sync::SyncError::CallbackFailed {
+                    message: format!(
+                        "sync callback returned {} ({})",
+                        code.name(),
+                        i32::from(code)
+                    ),
+                })
             }
         }
-        if let Err(error) = result {
-            let error = CliError::total_failure(error.to_string());
-            return Ok((watch_failed(cli, hosts.len(), &error), placement));
+    }));
+    let (interrupted, result) = tokio::select! {
+        result = &mut watch => (false, result),
+        signal = tokio::signal::ctrl_c() => {
+            let signal_error = signal.err().map(|error| sync::SyncError::NotRunnable {
+                message: format!("could not listen for Ctrl-C: {error}"),
+            });
+            cancellation.cancel();
+            let result = watch.await;
+            (true, signal_error.map_or(result, Err))
         }
-        return Ok((ExitCode::Success, placement));
-    }
+    };
+    Ok(close_watch(cli, hosts.len(), interrupted, result))
+}
 
-    let code = run_profile(
-        cli,
-        "sync",
-        &args.profile,
-        profile,
-        &hosts,
-        args.plan,
-        config.defaults.max_concurrent,
-    )
-    .await?;
-    Ok((code, placement))
+/// Closes a finished watch's stream and gives its exit code.
+fn close_watch(
+    cli: &crate::Cli,
+    hosts: usize,
+    interrupted: bool,
+    result: Result<(), spacedeck::sync::SyncError>,
+) -> ExitCode {
+    use spacedeck::sync::SyncError;
+
+    match (interrupted, result) {
+        (false, Ok(())) => ExitCode::Success,
+        (true, Ok(())) => {
+            close_sync_stream(cli, hosts, "cancelled", false, false);
+            ExitCode::Cancelled
+        }
+        (
+            true,
+            Err(SyncError::Cancelled {
+                remote_state_unknown,
+            }),
+        ) => {
+            close_sync_stream(cli, hosts, "cancelled", false, remote_state_unknown);
+            ExitCode::Cancelled
+        }
+        // The watch has been running: whatever ended it, work may have moved
+        // bytes already, so this is never exit 2 — and the stream its
+        // callbacks wrote closes with a `summary`.
+        (_, Err(error)) => {
+            let error = CliError::total_failure(error.to_string());
+            watch_failed(cli, hosts, &error)
+        }
+    }
+}
+
+/// `sync --preview`: what the profile would delete on each host.
+///
+/// The dry run contacts the hosts and changes nothing. A host whose list is
+/// not exact fails, so a short list is never mistaken for a complete one.
+async fn preview_profile(
+    cli: &crate::Cli,
+    name: &str,
+    profile: &spacedeck::sync::SyncProfile,
+    hosts: &[Host],
+    max_concurrent: usize,
+) -> Result<ExitCode, spacedeck::sync::SyncError> {
+    let mut transfers = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        transfers.push(profile.preview_for_host(name, host)?);
+    }
+    let cancellation = spacedeck::sync::SyncCancellation::new();
+    // No verify command: a dry run leaves nothing new to verify.
+    let outcomes =
+        spacedeck::sync::execute_all_with_cancel(&transfers, &[], max_concurrent, &cancellation)
+            .await?;
+    let previews: Vec<_> = outcomes
+        .iter()
+        .map(spacedeck::sync::TransferOutcome::deletion_preview)
+        .collect();
+    let failed = previews.iter().filter(|preview| !preview.exact).count();
+
+    if cli.json {
+        println!(
+            "{}",
+            preview_body(name, &profile.direction.to_string(), &outcomes, &previews)
+        );
+    } else {
+        for (outcome, preview) in outcomes.iter().zip(&previews) {
+            for line in preview_lines(outcome, preview) {
+                println!("{line}");
+            }
+        }
+        println!("  --preview changed nothing; these are the paths the same sync would delete now");
+    }
+    Ok(fan_out_code(failed, outcomes.len()))
+}
+
+/// The exit code of a fan-out in which `failed` of `total` hosts failed.
+fn fan_out_code(failed: usize, total: usize) -> ExitCode {
+    if failed == 0 {
+        ExitCode::Success
+    } else if failed == total {
+        ExitCode::TotalFailure
+    } else {
+        ExitCode::PartialFailure
+    }
+}
+
+/// The `--json` body of a preview. `summary.deletions` counts exact lists
+/// only: a list that may be short is not part of a total anyone should act on.
+fn preview_body(
+    name: &str,
+    direction: &str,
+    outcomes: &[spacedeck::sync::TransferOutcome],
+    previews: &[spacedeck::sync::DeletionPreview],
+) -> serde_json::Value {
+    let failed = previews.iter().filter(|preview| !preview.exact).count();
+    let deletions: usize = previews
+        .iter()
+        .filter(|preview| preview.exact)
+        .map(|preview| preview.deletions.len())
+        .sum();
+    serde_json::json!({
+        "schema": spacedeck::contract::SCHEMA,
+        "ok": failed == 0,
+        "command": "sync",
+        "preview": true,
+        "profile": name,
+        "direction": direction,
+        "results": outcomes.iter().zip(previews).map(|(o, preview)| serde_json::json!({
+            "host": o.host,
+            "exit": o.exit,
+            "exact": preview.exact,
+            "deletions": preview.deletions,
+            "stderr": o.stderr.trim(),
+            "truncated": o.output_truncated(),
+        })).collect::<Vec<_>>(),
+        "summary": {
+            "total": outcomes.len(),
+            "ok": outcomes.len() - failed,
+            "failed": failed,
+            "deletions": deletions,
+        },
+    })
+}
+
+/// One host's lines of a human preview: its paths under a count when the
+/// list is exact, and otherwise one line saying why there is no list.
+fn preview_lines(
+    outcome: &spacedeck::sync::TransferOutcome,
+    preview: &spacedeck::sync::DeletionPreview,
+) -> Vec<String> {
+    if preview.exact {
+        let mut lines = vec![format!(
+            "{}: would delete {} path(s)",
+            outcome.host,
+            preview.deletions.len()
+        )];
+        lines.extend(preview.deletions.iter().map(|path| format!("  {path}")));
+        return lines;
+    }
+    if outcome.unreachable() {
+        return vec![format!(
+            "{}: {}",
+            outcome.host,
+            outcome.unreachable_reason()
+        )];
+    }
+    vec![format!(
+        "{}: no exact deletion list, so nothing here says what would be deleted: {}",
+        outcome.host,
+        inexact_reason(outcome)
+    )]
+}
+
+/// Why a reachable host's preview is not exact.
+fn inexact_reason(outcome: &spacedeck::sync::TransferOutcome) -> String {
+    if outcome.exit != 0 {
+        format!("rsync exited {} {}", outcome.exit, outcome.stderr.trim())
+    } else if outcome.output_truncated() {
+        "its output was truncated".to_owned()
+    } else {
+        "rsync's deleted-file count does not match the list".to_owned()
+    }
 }
 
 /// Closes a sync watch's NDJSON stream after its watcher and callback have

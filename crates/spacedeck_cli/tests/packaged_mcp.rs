@@ -220,6 +220,7 @@ namespace = "packaged-mcp"
     fn env(&self, command: &mut Command) {
         command
             .env_clear()
+            .envs(spacedeck_test_support::coverage_profile())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("XDG_CACHE_HOME", &self.cache_home)
@@ -247,6 +248,7 @@ namespace = "packaged-mcp"
         command.args(args);
         command.env_clear();
         command
+            .envs(spacedeck_test_support::coverage_profile())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("XDG_CACHE_HOME", &self.cache_home)
@@ -1066,6 +1068,7 @@ fn validate_binary(binary: &Path) -> String {
     let output = Command::new(binary)
         .arg("--version")
         .env_clear()
+        .envs(spacedeck_test_support::coverage_profile())
         .output()
         .unwrap_or_else(|error| panic!("execute selected CLI version check: {error}"));
     assert!(

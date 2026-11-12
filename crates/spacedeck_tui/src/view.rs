@@ -1219,10 +1219,30 @@ fn draw_jobs_refresh_failure(frame: &mut Frame, area: Rect, app: &App, empty: bo
 /// on the status line said the table was incomplete and not where to look.
 /// A server that sends only the count names nobody, and gets no strip.
 fn draw_jobs_unreachable(frame: &mut Frame, area: Rect, app: &App) -> Rect {
+    let stale = stale_label(app, View::Jobs);
+    draw_unreachable_hosts(frame, area, app, &app.jobs_unreachable_hosts, "jobs", stale)
+}
+
+/// The same strip above the Sessions table, for the hosts its last listing
+/// could not ask.
+fn draw_sessions_unreachable(frame: &mut Frame, area: Rect, app: &App) -> Rect {
+    let stale = stale_label(app, View::Sessions);
+    let hosts = &app.sessions_unreachable_hosts;
+    draw_unreachable_hosts(frame, area, app, hosts, "sessions", stale)
+}
+
+/// One strip naming `hosts`, whose `what` the listing below does not show.
+fn draw_unreachable_hosts(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    hosts: &[crate::ops::CancelUnreachable],
+    what: &str,
+    stale: &str,
+) -> Rect {
     // Cut, so one long sentence cannot push the next host out of the strip.
     const ERROR_CHARS: usize = 64;
 
-    let hosts = &app.jobs_unreachable_hosts;
     if hosts.is_empty() {
         return area;
     }
@@ -1237,9 +1257,8 @@ fn draw_jobs_unreachable(frame: &mut Frame, area: Rect, app: &App) -> Rect {
         hosts.len(),
     );
     let text = format!(
-        "{} host(s) unreachable{}; their jobs are not listed — {}",
+        "{} host(s) unreachable{stale}; their {what} are not listed — {}",
         hosts.len(),
-        stale_label(app),
         named.join("; ")
     );
     draw_warning_strip(frame, area, app, text)
@@ -1263,7 +1282,7 @@ fn draw_jobs_retention_warning(frame: &mut Frame, area: Rect, app: &App) -> Rect
     );
     let text = format!(
         "retention warning{}: prune did not finish on {}",
-        stale_label(app),
+        stale_label(app, View::Jobs),
         hosts.join(", ")
     );
     draw_warning_strip(frame, area, app, text)
@@ -1279,8 +1298,8 @@ fn first_and_more(labels: impl Iterator<Item = String>, total: usize) -> Vec<Str
 }
 
 /// Marks a jobs strip whose listing a later refresh failed to replace.
-fn stale_label(app: &App) -> &'static str {
-    if app.load_errors.contains_key(&View::Jobs) {
+fn stale_label(app: &App, view: View) -> &'static str {
+    if app.load_errors.contains_key(&view) {
         " (stale; last successful listing)"
     } else {
         ""
@@ -1410,6 +1429,7 @@ fn draw_ledger(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
     let palette = Palette::of(app);
     let visible = app.visible_sessions();
+    let area = draw_sessions_unreachable(frame, area, app);
     let hint = "enter: peek  d: detail  a: attach  ?: keys";
     if visible.is_empty() {
         let message = if let Some(error) = app.load_errors.get(&View::Sessions) {

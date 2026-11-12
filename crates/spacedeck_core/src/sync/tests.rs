@@ -1311,3 +1311,102 @@ fn a_remote_path_keeps_the_expansions_profiles_actually_use() {
         );
     }
 }
+
+#[cfg(feature = "system")]
+fn previewed(exit: i32, stdout: &str, truncated: bool) -> super::DeletionPreview {
+    TransferOutcome {
+        host: "relay01".to_owned(),
+        exit,
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+        verify_exit: None,
+        truncated,
+    }
+    .deletion_preview()
+}
+
+/// The preview is the `*deleting` lines and nothing else, and it is exact
+/// only when rsync's own count agrees with it.
+#[cfg(feature = "system")]
+#[test]
+fn a_preview_lists_what_rsync_would_delete_and_checks_it_against_the_count() {
+    let listed = "*deleting   old/stale.txt\n*deleting   old/\n*deleting    leading space\n\
+                  >f+++++++++ new.txt\n.d..t...... ./\n\n\
+                  Number of files: 4 (reg: 3, dir: 1)\n\
+                  Number of deleted files: 3 (reg: 2, dir: 1)\n\
+                  Number of regular files transferred: 1\n";
+    let preview = previewed(0, listed, false);
+    assert_eq!(
+        preview.deletions,
+        ["old/stale.txt", "old/", " leading space"]
+    );
+    assert!(preview.exact);
+
+    let none = previewed(0, "Number of deleted files: 0\n", false);
+    assert!(none.deletions.is_empty());
+    assert!(none.exact);
+
+    // A count rsync prints with a thousands separator still agrees.
+    let mut many = "*deleting   f\n".repeat(1234);
+    many.push_str("Number of deleted files: 1,234 (reg: 1,234)\n");
+    assert!(previewed(0, &many, false).exact);
+}
+
+/// A list that may be short is never called exact: that is the failure the
+/// preview exists to prevent.
+#[cfg(feature = "system")]
+#[test]
+fn a_preview_that_may_be_incomplete_is_not_exact() {
+    let agreed = "*deleting   a\nNumber of deleted files: 1 (reg: 1)\n";
+    assert!(previewed(0, agreed, false).exact);
+    // rsync failed, or its output was shortened.
+    assert!(!previewed(23, agreed, false).exact);
+    assert!(!previewed(0, agreed, true).exact);
+    // `--quiet` in the profile's own options: no list and no count.
+    assert!(!previewed(0, "", false).exact);
+    // The list was hidden but the count was not, and the reverse.
+    assert!(!previewed(0, "Number of deleted files: 2 (reg: 2)\n", false).exact);
+    assert!(!previewed(0, "*deleting   a\nNumber of deleted files: 0\n", false).exact);
+    assert!(!previewed(0, "*deleting   a\nNumber of deleted files: many\n", false).exact);
+}
+
+/// The preview's transfer is the dry run, with the list format after the
+/// profile's own options so that theirs cannot replace it.
+#[test]
+fn a_preview_transfer_is_a_dry_run_whose_list_format_comes_last() {
+    let profile: SyncProfile = toml::from_str(
+        r#"
+direction = "push"
+sources = ["/tmp/source/"]
+to = "@work:/tmp/destination/"
+rsync_args = ["--out-format=%n", "--delete-excluded"]
+"#,
+    )
+    .unwrap();
+    let host = Host {
+        name: "relay01".to_owned(),
+        addr: "relay01.invalid".to_owned(),
+        local: false,
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus: 0,
+        slots: 1,
+        slots_explicit: false,
+        strict_gpu: false,
+        strict_runner: false,
+        path: None,
+        state_root: None,
+        mac: None,
+        reserve: None,
+        window: None,
+        identity: None,
+    };
+    let preview = profile.preview_for_host("p", &host).unwrap();
+    let planned = profile.transfer_for_host("p", &host, true).unwrap();
+    let separator = preview.argv.iter().position(|arg| arg == "--").unwrap();
+    assert_eq!(preview.argv[separator - 1], "--out-format=%i %n%L");
+    assert!(preview.argv.contains(&"--dry-run".to_owned()));
+    let mut without = preview.argv.clone();
+    without.remove(separator - 1);
+    assert_eq!(without, planned.argv, "otherwise the argv `--plan` prints");
+}

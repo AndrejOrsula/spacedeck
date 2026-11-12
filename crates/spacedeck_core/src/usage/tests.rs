@@ -12,11 +12,10 @@ fn usage_is_disabled_by_default() {
 }
 
 #[cfg(feature = "system")]
-fn scratch(name: &str) -> UsageCounter {
-    let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-usage-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    UsageCounter::at(dir.join("usage.tsv"))
+fn scratch(name: &str) -> (spacedeck_test_support::ScratchDir, UsageCounter) {
+    let dir = spacedeck_test_support::ScratchDir::new(&format!("usage-{name}"));
+    let counter = UsageCounter::at(dir.join("state").join("usage.tsv"));
+    (dir, counter)
 }
 
 // 2026-09-04T12:00:00Z
@@ -27,7 +26,7 @@ const NOW: u64 = 1_788_523_200;
 #[test]
 fn off_by_default_and_a_missing_file_is_an_empty_tally() {
     assert!(UsageCounter::if_enabled(&Usage::default()).is_none());
-    let counter = scratch("missing");
+    let (_dir, counter) = scratch("missing");
     let tally = counter.tally_at(NOW, 30);
     assert_eq!(tally.total, 0);
     assert!(tally.verbs.is_empty());
@@ -37,7 +36,7 @@ fn off_by_default_and_a_missing_file_is_an_empty_tally() {
 #[cfg(feature = "system")]
 #[test]
 fn a_line_is_a_date_a_face_and_a_verb_and_nothing_else() {
-    let counter = scratch("shape");
+    let (_dir, counter) = scratch("shape");
     counter
         .note_on("2026-09-04", Face::Cli, "config sets")
         .unwrap();
@@ -54,7 +53,7 @@ fn a_line_is_a_date_a_face_and_a_verb_and_nothing_else() {
 #[cfg(feature = "system")]
 #[test]
 fn the_window_counts_today_and_the_days_before_it_and_no_more() {
-    let counter = scratch("window");
+    let (_dir, counter) = scratch("window");
     counter.note_on("2026-08-05", Face::Cli, "status").unwrap(); // day 31: out
     counter.note_on("2026-08-06", Face::Cli, "status").unwrap(); // day 30: in
     counter.note_on("2026-09-04", Face::Mcp, "status").unwrap();
@@ -110,7 +109,7 @@ fn calendar_dates_are_checked_by_month_and_leap_year() {
 #[cfg(feature = "system")]
 #[test]
 fn a_note_that_would_not_be_one_line_is_refused_before_writing() {
-    let counter = scratch("refused");
+    let (_dir, counter) = scratch("refused");
     for (date, verb) in [
         ("2026-02-30", "status"),
         ("2026-09-04", ""),
@@ -133,7 +132,7 @@ fn a_note_that_would_not_be_one_line_is_refused_before_writing() {
 fn the_file_is_owner_only() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let counter = scratch("mode");
+    let (_dir, counter) = scratch("mode");
     counter.note(Face::Cli, "status").unwrap();
     let mode = std::fs::metadata(counter.path())
         .unwrap()
@@ -154,7 +153,7 @@ fn a_row_with_an_extra_field_is_skipped_and_kept_by_prune() {
     );
     assert_eq!((tally.total, tally.skipped), (1, 1));
 
-    let counter = scratch("extra-field");
+    let (_dir, counter) = scratch("extra-field");
     std::fs::create_dir_all(counter.path().parent().unwrap()).unwrap();
     std::fs::write(
         counter.path(),

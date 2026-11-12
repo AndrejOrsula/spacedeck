@@ -1328,8 +1328,12 @@ fn paused_atomic_replace_fault_worker() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let result = replace_atomically(std::path::Path::new(&path), b"new", None);
+    // Published by rename: the parent reads `done` as soon as it exists, and
+    // a file created and then written is empty in between (seen on queue7 as
+    // `left: []`).
+    let verdict = format!("{done}.writing");
     std::fs::write(
-        &done,
+        &verdict,
         if result.is_err() {
             &b"err"[..]
         } else {
@@ -1337,6 +1341,7 @@ fn paused_atomic_replace_fault_worker() {
         },
     )
     .unwrap();
+    std::fs::rename(&verdict, &done).unwrap();
     while !std::path::Path::new(&release).exists() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

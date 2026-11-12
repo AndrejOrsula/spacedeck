@@ -131,9 +131,9 @@ pub(super) fn absorb_browser_answer(
             }
         }
         BrowserAnswer::Sessions(result) => match result {
-            Ok(listing) => {
-                app.status = spacedeck_tui::app::sessions_summary(&listing);
-                app.absorb_sessions_listing(listing);
+            Ok(result) => {
+                app.status = spacedeck_tui::app::sessions_summary(&result.listing);
+                app.absorb_sessions_with_diagnostics(result);
                 fresh.mark(View::Sessions, now);
             }
             Err(error) => {

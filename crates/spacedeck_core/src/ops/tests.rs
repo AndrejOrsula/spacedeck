@@ -535,6 +535,17 @@ async fn a_sweep_counts_the_hosts_it_could_not_look_at() {
     assert!(sweep.sightings.is_empty());
     assert_eq!(sweep.unreachable, 1);
     assert_eq!(sweep.exited, 0);
+    // Named, with why, as a jobs listing names them: the count said
+    // the list was incomplete and not where to look.
+    let [ghost] = sweep.unreachable_hosts.as_slice() else {
+        panic!("exactly the silent host is named: {sweep:?}");
+    };
+    assert_eq!(ghost.host, "ghost");
+    assert!(!ghost.error.is_empty(), "{ghost:?}");
+    assert!(
+        ghost.retryable,
+        "a host never reached is worth asking again"
+    );
 }
 
 /// A transport whose hosts answer the capability probe, and whose
@@ -613,6 +624,8 @@ async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
     .expect("a 50 ms per-host deadline must end the sweep");
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(sweep.unreachable, 1, "{sweep:?}");
+    assert_eq!(sweep.unreachable_hosts[0].host, "wedged", "{sweep:?}");
+    assert!(sweep.unreachable_hosts[0].retryable, "{sweep:?}");
     assert_eq!(sweep.sightings.len(), 1, "{sweep:?}");
     assert_eq!(sweep.sightings[0].host, "fine");
     assert_eq!(sweep.sightings[0].session.name, "pane");

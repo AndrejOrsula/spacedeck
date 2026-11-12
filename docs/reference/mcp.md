@@ -516,6 +516,7 @@ Answers:
 | `schema` | `string` | The contract version. |
 | `sessions` | `array of object` | Every session found, host by host. |
 | `summary` | `object` | What was seen and what was not. |
+| `unreachable` | `array of object` | Hosts that could not be asked, sorted by name. Absent when every host answered. |
 
 ### `peek_session`
 

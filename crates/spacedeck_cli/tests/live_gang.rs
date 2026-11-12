@@ -690,6 +690,7 @@ impl OwnedConfig {
         let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
         command
             .env_clear()
+            .envs(spacedeck_test_support::coverage_profile())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("SPACEDECK_CONFIG", &self.path)
             .arg("--config")
@@ -1508,6 +1509,7 @@ fn bounded_command_timeout_kills_and_reaps_the_child() {
     command
         .args(["bounded_process_child_fixture", "--exact", "--nocapture"])
         .env_clear()
+        .envs(spacedeck_test_support::coverage_profile())
         .env("SPACEDECK_BOUNDED_CHILD_SLEEP", "1")
         .env("SPACEDECK_BOUNDED_CHILD_PID", &pid_path);
     let error = run_bounded(command, Duration::from_millis(300)).unwrap_err();

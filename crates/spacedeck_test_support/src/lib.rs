@@ -147,6 +147,107 @@ pub fn scratch(label: &str) -> PathBuf {
     dir
 }
 
+/// The exit status of a [`sh_wait_for`] loop whose owner died.
+pub const OWNER_GONE_EXIT: i32 = 97;
+
+/// A POSIX shell loop that waits for `quoted_path` to exist, and exits
+/// [`OWNER_GONE_EXIT`] once process `owner` is gone.
+///
+/// A fixture shell that waits on a marker file is released by the test that
+/// spawned it. Without the fence, a test process that is killed first (a
+/// timeout, an aborted run) leaves the shell polling forever. `quoted_path`
+/// must already be quoted for the shell; `owner` is usually
+/// [`std::process::id`].
+#[must_use]
+pub fn sh_wait_for(quoted_path: &str, owner: u32) -> String {
+    format!(
+        "while [ ! -e {quoted_path} ]; do kill -0 {owner} 2>/dev/null || exit {OWNER_GONE_EXIT}; sleep 0.01; done"
+    )
+}
+
+/// The coverage profile path of this test process, for a child whose
+/// environment is cleared: `.env_clear().envs(coverage_profile())`.
+///
+/// Under `cargo llvm-cov` the child is instrumented too. Without
+/// `LLVM_PROFILE_FILE` it writes `default_*.profraw` into its working
+/// directory, the crate, and its coverage is lost. Empty otherwise.
+#[must_use]
+pub fn coverage_profile() -> Option<(&'static str, std::ffi::OsString)> {
+    std::env::var_os("LLVM_PROFILE_FILE").map(|profile| ("LLVM_PROFILE_FILE", profile))
+}
+
+/// A [`scratch`] directory that is removed when its test succeeds.
+///
+/// Dropped while the test is panicking, it stays for inspection, as
+/// [`scratch`] documents. Dropped otherwise, it is removed, and a removal
+/// that fails panics: a fixture that cannot clean up is a failure to report,
+/// not a tree to leave behind quietly.
+#[derive(Debug)]
+pub struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    /// A fresh directory, as [`scratch`] makes it.
+    ///
+    /// # Panics
+    ///
+    /// When [`scratch`] does.
+    #[must_use]
+    pub fn new(label: &str) -> Self {
+        Self {
+            path: scratch(label),
+        }
+    }
+
+    /// The directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for ScratchDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        match std::fs::remove_dir_all(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!(
+                "cannot remove scratch directory {}: {error}",
+                self.path.display()
+            ),
+        }
+        assert!(
+            !self.path.exists(),
+            "scratch directory {} survived its removal",
+            self.path.display()
+        );
+    }
+}
+
 /// A private environment for a child process, rooted in one [`scratch`]
 /// directory with one owner-only subdirectory per [`PRIVATE_VARS`] entry.
 #[derive(Debug)]
@@ -425,6 +526,72 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_wait_ends_when_its_file_appears_or_its_owner_dies() {
+        let dir = ScratchDir::new("sh-wait");
+        let marker = dir.join("marker");
+        let quoted = format!("'{}'", marker.display());
+        let run = |owner: u32| {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("{}\nexit 0\n", sh_wait_for(&quoted, owner))])
+                .spawn()
+                .unwrap()
+        };
+        let finish = |mut child: std::process::Child| {
+            for _ in 0..500 {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status.code();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the wait outlived its bound");
+        };
+
+        // An owner that has exited and been reaped: nobody will ever write
+        // the marker, so the loop gives up instead of polling forever.
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let owner = gone.id();
+        gone.wait().unwrap();
+        assert_eq!(finish(run(owner)), Some(OWNER_GONE_EXIT));
+
+        // A living owner: the loop waits, and ends when the marker appears.
+        let mut waiting = run(std::process::id());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(waiting.try_wait().unwrap().is_none(), "it waits");
+        std::fs::write(&marker, b"").unwrap();
+        assert_eq!(finish(waiting), Some(0));
+    }
+
+    #[test]
+    fn a_scratch_dir_goes_with_a_passing_test_and_stays_after_a_failing_one() {
+        let passed = ScratchDir::new("guard-pass");
+        let path = passed.path().to_path_buf();
+        std::fs::create_dir(passed.join("nested")).unwrap();
+        std::fs::write(passed.join("nested").join("file"), b"x").unwrap();
+        drop(passed);
+        assert!(!path.exists(), "{}", path.display());
+
+        // Removed by the test itself already: nothing left to do.
+        let gone = ScratchDir::new("guard-gone");
+        std::fs::remove_dir_all(gone.path()).unwrap();
+        drop(gone);
+
+        let kept = std::thread::spawn(|| {
+            let failed = ScratchDir::new("guard-fail");
+            let path = failed.path().to_path_buf();
+            std::fs::write(failed.join("evidence"), b"x").unwrap();
+            std::panic::resume_unwind(Box::new(path));
+        })
+        .join()
+        .expect_err("the fixture's test failed");
+        let kept = kept.downcast::<PathBuf>().unwrap();
+        assert!(kept.join("evidence").is_file(), "{}", kept.display());
+        std::fs::remove_dir_all(&*kept).unwrap();
+    }
 
     /// The race a `/proc` scan meets: the stat file opened while the process
     /// lived, then read after it was reaped.

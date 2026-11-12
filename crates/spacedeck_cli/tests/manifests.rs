@@ -46,6 +46,7 @@ fn private_cli_command(kind: &str) -> (PathBuf, Command) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
     command
         .env_clear()
+        .envs(spacedeck_test_support::coverage_profile())
         .env("PATH", path)
         .env("SPACEDECK_CONFIG", config_path());
     for (variable, name) in paths {
@@ -1346,6 +1347,7 @@ fn policy_plan_reads_private_local_hosts_and_reports_exclusions() {
         let mut command = Command::new(base.get_program());
         command
             .env_clear()
+            .envs(spacedeck_test_support::coverage_profile())
             .envs(
                 base.get_envs()
                     .filter_map(|(key, value)| value.map(|value| (key, value))),

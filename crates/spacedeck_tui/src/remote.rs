@@ -731,10 +731,7 @@ impl HttpOps {
 
     /// Parses the common plan envelope and retains the canonical request.
     fn plan<R>(body: serde_json::Value, request: R) -> Result<Option<Plan<R>>, OpsError> {
-        if !body
-            .get("confirmation_required")
-            .is_some_and(serde_json::Value::is_boolean)
-        {
+        if !Self::is_plan(&body) {
             return Ok(None);
         }
         let envelope: PlanEnvelope = serde_json::from_value(body).map_err(|error| {
@@ -776,46 +773,63 @@ impl HttpOps {
         })
     }
 
+    /// Whether a mutation response is a plan rather than an answer.
+    fn is_plan(body: &serde_json::Value) -> bool {
+        body.get("confirmation_required")
+            .is_some_and(serde_json::Value::is_boolean)
+    }
+
+    /// Decodes the plan a coordinated mutation (`submit`, `resume`) answers
+    /// with. The plan must name `action`, and one that asks for confirmation
+    /// must carry the coordinated run ID that confirmation is bound to.
+    fn coordinated_plan<R: Clone>(
+        body: serde_json::Value,
+        request: &R,
+        action: &str,
+        run_id: fn(&mut R) -> &mut Option<String>,
+    ) -> Result<Plan<R>, OpsError> {
+        let operation = format!("{action} plan");
+        let mut canonical = request.clone();
+        let selected = run_id(&mut canonical);
+        if body
+            .get("confirmation_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            *selected = Some(required_coordinated_run_id(
+                body.get("run_id").and_then(serde_json::Value::as_str),
+                selected.as_deref(),
+                &operation,
+            )?);
+        }
+        let mut plan = Self::plan(body, canonical)?.ok_or_else(|| {
+            OpsError::transport(
+                "invalid mutation plan response: required fields are missing",
+                false,
+            )
+        })?;
+        if plan.action != action {
+            return Err(OpsError::transport(
+                format!("invalid {operation} response: action {:?}", plan.action),
+                false,
+            ));
+        }
+        require_coordinated_run_id(
+            plan.run_id.as_deref(),
+            run_id(&mut plan.request).as_deref(),
+            &operation,
+        )?;
+        Ok(plan)
+    }
+
     /// Decodes a submit response after capability negotiation.
     fn submit_answer(
         body: serde_json::Value,
         request: &SubmitRequest,
     ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
-        if body
-            .get("confirmation_required")
-            .is_some_and(serde_json::Value::is_boolean)
-        {
-            let mut canonical = request.clone();
-            if body
-                .get("confirmation_required")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-            {
-                let run_id = required_coordinated_run_id(
-                    body.get("run_id").and_then(serde_json::Value::as_str),
-                    request.run_id.as_deref(),
-                    "submit plan",
-                )?;
-                canonical.run_id = Some(run_id);
-            }
-            let plan = Self::plan(body, canonical)?.ok_or_else(|| {
-                OpsError::transport(
-                    "invalid mutation plan response: required fields are missing",
-                    false,
-                )
-            })?;
-            if plan.action != "submit" {
-                return Err(OpsError::transport(
-                    format!("invalid submit plan response: action {:?}", plan.action),
-                    false,
-                ));
-            }
-            require_coordinated_run_id(
-                plan.run_id.as_deref(),
-                plan.request.run_id.as_deref(),
-                "submit plan",
-            )?;
-            return Ok(Gated::Plan(plan));
+        if Self::is_plan(&body) {
+            return Self::coordinated_plan(body, request, "submit", |request| &mut request.run_id)
+                .map(Gated::Plan);
         }
         let answer = if body.get("idempotent") == Some(&serde_json::Value::Bool(true)) {
             SubmitAnswer::Already(Self::decode(body, "submit")?)
@@ -835,41 +849,9 @@ impl HttpOps {
         body: serde_json::Value,
         request: &ResumeRequest,
     ) -> Result<Gated<ResumeAnswer, ResumeRequest>, OpsError> {
-        if body
-            .get("confirmation_required")
-            .is_some_and(serde_json::Value::is_boolean)
-        {
-            let mut canonical = request.clone();
-            if body
-                .get("confirmation_required")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-            {
-                let run_id = required_coordinated_run_id(
-                    body.get("run_id").and_then(serde_json::Value::as_str),
-                    request.run_id.as_deref(),
-                    "resume plan",
-                )?;
-                canonical.run_id = Some(run_id);
-            }
-            let plan = Self::plan(body, canonical)?.ok_or_else(|| {
-                OpsError::transport(
-                    "invalid mutation plan response: required fields are missing",
-                    false,
-                )
-            })?;
-            if plan.action != "resume" {
-                return Err(OpsError::transport(
-                    format!("invalid resume plan response: action {:?}", plan.action),
-                    false,
-                ));
-            }
-            require_coordinated_run_id(
-                plan.run_id.as_deref(),
-                plan.request.run_id.as_deref(),
-                "resume plan",
-            )?;
-            return Ok(Gated::Plan(plan));
+        if Self::is_plan(&body) {
+            return Self::coordinated_plan(body, request, "resume", |request| &mut request.run_id)
+                .map(Gated::Plan);
         }
         let answer = if body.get("placed_now").is_some() {
             ResumeAnswer::Preview(Self::decode(body, "resume")?)
@@ -1417,6 +1399,10 @@ struct JobDetailEnvelope {
 #[derive(Debug, serde::Deserialize)]
 struct SessionsEnvelope {
     sessions: Vec<SessionEnvelopeRow>,
+    /// Which hosts `summary.unreachable` counts, each with why.
+    /// Additive: a server that predates the array sends only the count.
+    #[serde(default)]
+    unreachable: Vec<crate::ops::CancelUnreachable>,
     summary: SessionsSummaryEnvelope,
 }
 
@@ -1968,21 +1954,30 @@ impl FleetOps for HttpOps {
     }
 
     fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
+        crate::ops::sessions_without_diagnostics(self)
+    }
+
+    fn sessions_with_diagnostics(
+        &self,
+    ) -> OpsFuture<'_, Result<crate::ops::SessionListing, OpsError>> {
         Box::pin(async move {
             let envelope: SessionsEnvelope =
                 Self::decode(self.get("/api/v1/sessions").await?, "sessions")?;
-            Ok(Listing {
-                rows: envelope
-                    .sessions
-                    .into_iter()
-                    .map(|session| SessionRow {
-                        host: session.host,
-                        name: session.name,
-                        backend: session.backend,
-                        exited: session.exited,
-                    })
-                    .collect(),
-                unreachable: envelope.summary.unreachable,
+            Ok(crate::ops::SessionListing {
+                listing: Listing {
+                    rows: envelope
+                        .sessions
+                        .into_iter()
+                        .map(|session| SessionRow {
+                            host: session.host,
+                            name: session.name,
+                            backend: session.backend,
+                            exited: session.exited,
+                        })
+                        .collect(),
+                    unreachable: envelope.summary.unreachable,
+                },
+                unreachable_hosts: envelope.unreachable,
             })
         })
     }

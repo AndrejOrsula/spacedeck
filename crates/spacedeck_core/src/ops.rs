@@ -1002,6 +1002,9 @@ pub struct SessionSweep {
     pub sightings: Vec<SessionSighting>,
     /// How many hosts did not answer.
     pub unreachable: usize,
+    /// Which hosts those are, each with why, in the row a jobs listing
+    /// names its own in.
+    pub unreachable_hosts: Vec<crate::listing::UnreachableHost>,
     /// How many of the sightings are exited sessions.
     pub exited: usize,
 }
@@ -1044,9 +1047,17 @@ pub async fn sessions(
     let answers = crate::fanout::buffered(pending, concurrency).await;
     let mut sweep = SessionSweep::default();
     for (host, found) in hosts.iter().zip(answers) {
-        let Ok(found) = found else {
-            sweep.unreachable += 1;
-            continue;
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                sweep.unreachable += 1;
+                sweep
+                    .unreachable_hosts
+                    .push(crate::listing::UnreachableHost::unanswered(
+                        &host.name, &error,
+                    ));
+                continue;
+            }
         };
         for session in found {
             if session.exited {

@@ -383,6 +383,53 @@ fn a_multi_line_poll_error_keeps_the_unpolled_strip_on_its_rows() {
     }
 }
 
+/// The Sessions view names the hosts its listing could not
+/// ask, as the Jobs view does, and says so when a later refresh failed. A
+/// source that only counted them gets no strip.
+#[test]
+fn sessions_view_names_each_host_the_listing_could_not_ask() {
+    let listed = |unreachable_hosts: Vec<CancelUnreachable>| {
+        let mut app = App::new(Vec::new());
+        app.view = View::Sessions;
+        app.absorb_sessions_with_diagnostics(crate::ops::SessionListing {
+            listing: Listing {
+                rows: vec![crate::ops::SessionRow {
+                    host: "edge".to_owned(),
+                    name: "train".to_owned(),
+                    backend: "tmux".to_owned(),
+                    exited: false,
+                }],
+                unreachable: 1,
+            },
+            unreachable_hosts,
+        });
+        app
+    };
+    let mut app = listed(vec![unpolled("nova", "connection refused", true)]);
+    let named = flat(&screen_sized(&app, 110, 20));
+    assert!(
+        named.contains(
+            "1 host(s) unreachable; their sessions are not listed — nova: connection refused"
+        ),
+        "{named}"
+    );
+    assert!(named.contains("train"), "the readable row stays: {named}");
+
+    app.load_failed(View::Sessions, "sessions refresh failed");
+    let stale = flat(&screen_sized(&app, 110, 20));
+    assert!(
+        stale.contains(
+            "1 host(s) unreachable (stale; last successful listing); their sessions are not \
+             listed"
+        ),
+        "{stale}"
+    );
+
+    let counted = flat(&screen_sized(&listed(Vec::new()), 110, 20));
+    assert!(!counted.contains("are not listed"), "{counted}");
+    assert!(counted.contains("train"), "{counted}");
+}
+
 #[test]
 fn jobs_view_bounds_the_unpolled_hosts_it_names_and_labels_them_stale() {
     // Two hosts are both named, nothing counted past them, and an error is

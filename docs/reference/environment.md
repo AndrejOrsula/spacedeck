@@ -56,7 +56,7 @@ Not part of the tool's surface: these gate tests when working on spacedeck itsel
 | Variable | Description | Read in |
 |----------|-------------|---------|
 | `LC_ALL` | Optional locale override retained in the live gang fixture's otherwise cleared CLI child environment. | `crates/spacedeck_cli/tests/live_gang.rs` |
-| `LLVM_PROFILE_FILE` | Coverage profile path that `cargo llvm-cov` sets. The native TUI local-success and local-remote tests forward it, when set, into their otherwise cleared child environments, so the child's `.profraw` files land beside the parent's rather than in the crate directory. | `crates/spacedeck_tui/tests/local_remote.rs`, `crates/spacedeck_tui/tests/local_success.rs` |
+| `LLVM_PROFILE_FILE` | Coverage profile path that `cargo llvm-cov` sets. Tests that clear a child's environment forward it, when set, through `spacedeck_test_support::coverage_profile`, so the child's `.profraw` files land beside the parent's rather than in the crate directory. | `crates/spacedeck_test_support/src/lib.rs` |
 | `SPACEDECK_APPROVAL_STORE` | Private temporary plan-store path passed only to approval subprocess tests; not an operator configuration setting. | `crates/spacedeck_core/tests/approval_contract.rs` |
 | `SPACEDECK_APPROVAL_TOKEN` | Synthetic approval token passed only to approval subprocess tests; never use an operator token. | `crates/spacedeck_core/tests/approval_contract.rs` |
 | `SPACEDECK_ATOMIC_REPLACE_FAULT_DONE` | Temporary completion marker written by the paused atomic-publication fault worker. | `crates/spacedeck_core/tests/state_integrity.rs` |

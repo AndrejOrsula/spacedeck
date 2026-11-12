@@ -400,6 +400,31 @@ impl SyncProfile {
         }
     }
 
+    /// Builds the transfer that previews one host's deletions.
+    ///
+    /// It is [`Self::transfer_for_host`]'s dry run with one more option,
+    /// [`PREVIEW_OUT_FORMAT`], placed after the profile's own `rsync_args`
+    /// so that an `--out-format` among them cannot replace the list
+    /// `TransferOutcome::deletion_preview` reads.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::transfer_for_host`].
+    pub fn preview_for_host(&self, name: &str, host: &Host) -> Result<Transfer, SyncError> {
+        let mut transfer = self.transfer_for_host(name, host, true)?;
+        // `rsync_args` cannot hold a `--` (`RsyncArgsOptionTerminator`), so
+        // the first one is the separator both builders push before the paths.
+        let separator = transfer
+            .argv
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(transfer.argv.len());
+        transfer
+            .argv
+            .insert(separator, PREVIEW_OUT_FORMAT.to_owned());
+        Ok(transfer)
+    }
+
     fn remote_transfer(
         &self,
         name: &str,
@@ -782,6 +807,10 @@ fn has_rsync_delete_option(args: &[String]) -> bool {
 fn is_named_user_tilde(path: &str) -> bool {
     path.starts_with('~') && path != "~" && !path.starts_with("~/")
 }
+
+/// The option a deletion preview adds: `--itemize-changes`' own format,
+/// spelt out so that it is the last `--out-format` rsync reads.
+pub const PREVIEW_OUT_FORMAT: &str = "--out-format=%i %n%L";
 
 /// Whether the effective rsync invocation is read-only.
 ///

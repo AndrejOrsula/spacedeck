@@ -1330,13 +1330,18 @@ fn controller_cancel_terminal_status_survives_disconnect_after_publish_barrier()
     let post_control = root.join("cancel-control-published");
     let supervisor_done = root.join("supervisor-status-done");
     let quote = |path: &std::path::Path| crate::render::sh_quote(path.to_str().unwrap());
+    // Each wait is fenced on this process: a test run that is killed must
+    // not leave these shells polling for a marker nobody will write.
+    let wait_for = |path: &std::path::Path| {
+        spacedeck_test_support::sh_wait_for(&quote(path), std::process::id())
+    };
     let supervisor_script = format!(
-        "set -eu\nwhile [ ! -e {barrier} ]; do sleep 0.01; done\nprintf 'exited:5\\n' >{status_tmp}\nmv {status_tmp} {status}\n: >{released}\nwhile [ ! -e {post_control} ]; do sleep 0.01; done\nprintf 'drained\\n' >{state_tmp}\nmv {state_tmp} {state}\nrm -f {active}\n: >{supervisor_done}\n",
-        barrier = quote(&barrier),
+        "set -eu\n{wait_barrier}\nprintf 'exited:5\\n' >{status_tmp}\nmv {status_tmp} {status}\n: >{released}\n{wait_post_control}\nprintf 'drained\\n' >{state_tmp}\nmv {state_tmp} {state}\nrm -f {active}\n: >{supervisor_done}\n",
+        wait_barrier = wait_for(&barrier),
+        wait_post_control = wait_for(&post_control),
         status_tmp = quote(&dir.join("status.supervisor.tmp")),
         status = quote(&dir.join("status")),
         released = quote(&released),
-        post_control = quote(&post_control),
         state_tmp = quote(&dir.join("controller_state.supervisor.tmp")),
         state = quote(&dir.join("controller_state")),
         active = quote(&active),
@@ -1358,9 +1363,9 @@ fn controller_cancel_terminal_status_survives_disconnect_after_publish_barrier()
     script.insert_str(
         status_end,
         &format!(
-            "\n: >{barrier}\nwhile [ ! -e {released} ]; do sleep 0.01; done",
+            "\n: >{barrier}\n{wait_released}",
             barrier = quote(&barrier),
-            released = quote(&released),
+            wait_released = wait_for(&released),
         ),
     );
     let control_marker = "mv \"$SD_TMP\" \"$SD_CONTROL\"";
@@ -1373,9 +1378,9 @@ fn controller_cancel_terminal_status_survives_disconnect_after_publish_barrier()
     script.insert_str(
         control_end,
         &format!(
-            "\n: >{post_control}\nwhile [ ! -e {kill_gate} ]; do sleep 0.01; done",
+            "\n: >{post_control}\n{wait_kill_gate}",
             post_control = quote(&post_control),
-            kill_gate = quote(&root.join("cancel-killed")),
+            wait_kill_gate = wait_for(&root.join("cancel-killed")),
         ),
     );
 

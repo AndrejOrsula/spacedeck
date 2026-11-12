@@ -333,6 +333,440 @@ mod sweep_tests {
         assert!(stuck.stopped.load(Ordering::Acquire));
     }
 
+    /// A terminal the event loop can be driven over without a tty.
+    struct TestScreen {
+        terminal: ratatui::Terminal<ratatui::backend::TestBackend>,
+        frames: usize,
+        /// `release` and `reclaim`, in the order the loop called them.
+        handed: Vec<&'static str>,
+    }
+
+    impl TestScreen {
+        fn new() -> Self {
+            Self {
+                terminal: ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
+                    .unwrap(),
+                frames: 0,
+                handed: Vec::new(),
+            }
+        }
+
+        fn text(&self) -> String {
+            let buffer = self.terminal.backend().buffer();
+            buffer
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect()
+        }
+    }
+
+    impl super::Screen for TestScreen {
+        fn draw(&mut self, app: &App) -> std::io::Result<()> {
+            self.frames += 1;
+            self.terminal
+                .draw(|frame| crate::view::draw(frame, app))
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        }
+
+        fn release(&mut self) -> std::io::Result<()> {
+            self.handed.push("release");
+            Ok(())
+        }
+
+        fn reclaim(&mut self) -> std::io::Result<()> {
+            self.handed.push("reclaim");
+            Ok(())
+        }
+    }
+
+    /// The canned fleet, with a foreground program that needs no terminal.
+    struct ForegroundOps {
+        canned: CannedOps,
+        program: &'static str,
+        started: Arc<Mutex<Vec<Vec<String>>>>,
+        revoked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FleetOps for ForegroundOps {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+            self.canned.fleet()
+        }
+
+        fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
+            self.canned.jobs(all)
+        }
+
+        fn logs<'a>(
+            &'a self,
+            job: &'a str,
+            offset: u64,
+            stderr: bool,
+        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
+            self.canned.logs(job, offset, stderr)
+        }
+
+        fn sync_profiles(&self) -> Vec<crate::ops::SyncRow> {
+            self.canned.sync_profiles()
+        }
+
+        fn run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+            cwd: Option<&'a str>,
+            env: &'a [String],
+        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+            self.canned.run(host_set, command, cwd, env)
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            request: &'a CancelRequest,
+        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
+            self.canned.cancel(request)
+        }
+
+        fn ssh_target(&self, host: &str) -> Option<String> {
+            self.canned.ssh_target(host)
+        }
+
+        fn foreground_command(
+            &self,
+            _host: &str,
+            argv: &[String],
+        ) -> Result<std::process::Command, String> {
+            self.started.lock().unwrap().push(argv.to_vec());
+            let mut command = std::process::Command::new(self.program);
+            command.stdin(std::process::Stdio::null());
+            Ok(command)
+        }
+
+        fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
+            self.revoked.lock().unwrap().push(token.to_owned());
+            Box::pin(async { Ok("revoked".to_owned()) })
+        }
+    }
+
+    /// A zellij pane and a suspended hand-over word the same three ends
+    /// differently: the label leads, and a failure to start carries why.
+    #[test]
+    fn a_hand_over_status_names_the_label_and_how_it_ended() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let pane = ["opened", "zellij exited", "could not ask zellij for a pane"];
+        let ok = std::process::ExitStatus::from_raw(0);
+        let failed = std::process::ExitStatus::from_raw(3 << 8);
+        assert_eq!(super::exec_status("edge", Ok(ok), pane), "edge: opened");
+        assert_eq!(
+            super::exec_status("edge", Ok(failed), pane),
+            format!("edge: zellij exited {failed}")
+        );
+        assert_eq!(
+            super::exec_status("edge", Err("no zellij".to_owned()), pane),
+            "edge: could not ask zellij for a pane: no zellij"
+        );
+    }
+
+    /// Ctrl-c quits an idle cockpit, and with a mutation out
+    /// it abandons that request, withdraws its approval and stays. A key
+    /// release is not a key.
+    #[tokio::test]
+    async fn ctrl_c_abandons_a_mutation_and_revokes_its_approval_before_it_quits() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        let ops = ForegroundOps {
+            canned: CannedOps::default(),
+            program: "true",
+            started: Arc::default(),
+            revoked: Arc::default(),
+        };
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut app = App::new(Vec::new());
+        let mut screen = TestScreen::new();
+        let input = idle_input();
+        let mut action = Some(super::InFlight {
+            ticket: app.begin_request(crate::RequestKind::Action, true),
+            approved_plan_token: Some("approved-token".to_owned()),
+            future: Box::pin(std::future::pending()),
+        });
+        let mut sweep = None;
+        let mut revoke_queue = std::collections::VecDeque::new();
+        macro_rules! press {
+            ($key:expr) => {{
+                let mut controls = super::TerminalControl {
+                    terminal: &mut screen,
+                    input: &input,
+                };
+                super::handle_key_event(
+                    &mut controls,
+                    &mut app,
+                    &ops,
+                    &mut action,
+                    &mut sweep,
+                    &mut revoke_queue,
+                    $key,
+                )
+                .await
+                .unwrap()
+            }};
+        }
+
+        assert!(!press!(ctrl_c), "it stays");
+        assert!(action.is_none(), "the request is dropped");
+        assert!(!app.quit);
+        assert!(!app.mutation_in_flight());
+        assert!(
+            app.status.starts_with("abandoned on ctrl-c"),
+            "{}",
+            app.status
+        );
+        assert_eq!(ops.revoked.lock().unwrap().as_slice(), ["approved-token"]);
+
+        let mut released = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        released.kind = KeyEventKind::Release;
+        assert!(!press!(released));
+        assert!(!app.quit, "a key release is not a second press");
+
+        assert!(press!(ctrl_c), "idle: it quits");
+        assert!(app.quit);
+        assert_eq!(ops.revoked.lock().unwrap().len(), 1);
+    }
+
+    fn scripted_key(code: crossterm::event::KeyCode) -> super::InputEvent {
+        super::InputEvent::Event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+        ))
+    }
+
+    fn idle_input() -> super::TerminalInput {
+        super::TerminalInput {
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gate: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Runs the loop proper over `screen` with `events` already queued,
+    /// for at most ten seconds.
+    async fn drive_scripted(
+        screen: &mut TestScreen,
+        app: &mut App,
+        ops: &dyn FleetOps,
+        events: Vec<super::InputEvent>,
+    ) -> Result<(), String> {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        for event in events {
+            sender.send(event).map_err(|_| "queue closed").unwrap();
+        }
+        let mut state = super::EventLoopState {
+            sweep: start_sweep(app, ops, false),
+            action: None,
+            revoke_queue: std::collections::VecDeque::new(),
+            retries: super::RevokeRetryClock::default(),
+        };
+        let mut signals = super::TerminalSignals::register().unwrap();
+        let mut input = idle_input();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::drive(
+                screen,
+                app,
+                ops,
+                &mut state,
+                &mut signals,
+                &mut input,
+                &mut receiver,
+            ),
+        )
+        .await
+        .expect("the scripted loop ended");
+        drop(sender);
+        outcome.map_err(|error| error.to_string())
+    }
+
+    /// Ctrl-T is read by the loop itself, not by the key map: it moves the
+    /// run view to its next field, and the loop goes on to the next key.
+    #[tokio::test]
+    async fn the_event_loop_switches_the_run_field_on_ctrl_t() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let first = app.run_field;
+        drive_scripted(
+            &mut TestScreen::new(),
+            &mut app,
+            &ops,
+            vec![
+                super::InputEvent::Event(Event::Key(KeyEvent::new(
+                    KeyCode::Char('t'),
+                    KeyModifiers::CONTROL,
+                ))),
+                scripted_key(KeyCode::Char('q')),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(app.quit, "the key after ctrl-t was read");
+        assert_eq!(app.run_field, first.next());
+        assert_ne!(app.run_field, first);
+    }
+
+    /// The loop draws, reads each scripted key in order and
+    /// ends on `q`, on a hangup, and with the error of a failed read.
+    #[tokio::test]
+    async fn the_event_loop_reads_scripted_keys_until_it_is_told_to_stop() {
+        use crossterm::event::KeyCode;
+
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let mut screen = TestScreen::new();
+        drive_scripted(
+            &mut screen,
+            &mut app,
+            &ops,
+            vec![
+                scripted_key(KeyCode::Char('2')),
+                scripted_key(KeyCode::Char('?')),
+                scripted_key(KeyCode::Esc),
+                scripted_key(KeyCode::Char('q')),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(app.quit);
+        assert_eq!(app.view, View::Jobs);
+        assert!(
+            matches!(app.overlay, crate::app::Overlay::None),
+            "esc closed the help the key before it opened"
+        );
+        // One frame before each key was read.
+        assert!(screen.frames >= 4, "{} frame(s)", screen.frames);
+        assert!(screen.text().contains("Jobs"), "{}", screen.text());
+        assert!(screen.handed.is_empty(), "{:?}", screen.handed);
+
+        let mut app = App::new(Vec::new());
+        drive_scripted(
+            &mut TestScreen::new(),
+            &mut app,
+            &ops,
+            vec![super::InputEvent::Hangup, scripted_key(KeyCode::Char('2'))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.view, View::Fleet, "nothing is read after a hangup");
+        assert!(!app.quit);
+
+        let failed = drive_scripted(
+            &mut TestScreen::new(),
+            &mut App::new(Vec::new()),
+            &ops,
+            vec![super::InputEvent::Error(std::io::Error::other(
+                "terminal gone",
+            ))],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failed, "terminal gone");
+    }
+
+    /// Lending the terminal pauses the reader, releases the
+    /// screen, runs the program, and takes both back whatever it returned.
+    /// A target that cannot be resolved never touches the terminal.
+    #[tokio::test]
+    async fn handing_the_terminal_over_takes_it_back_whatever_the_program_did() {
+        use std::sync::atomic::Ordering;
+
+        let shell = crate::ExecTarget::Shell {
+            host: "edge".to_owned(),
+        };
+        for (program, said) in [("true", "edge: closed"), ("false", "edge: exited ")] {
+            let ops = ForegroundOps {
+                canned: CannedOps::default(),
+                program,
+                started: Arc::default(),
+                revoked: Arc::default(),
+            };
+            let mut app = App::new(Vec::new());
+            let mut screen = TestScreen::new();
+            let input = idle_input();
+            let mut controls = super::TerminalControl {
+                terminal: &mut screen,
+                input: &input,
+            };
+            super::hand_over(
+                &mut controls,
+                &mut app,
+                &ops,
+                &shell,
+                crate::Placement::Suspend,
+            )
+            .await
+            .unwrap();
+            assert!(app.status.starts_with(said), "{program}: {}", app.status);
+            assert_eq!(screen.handed, ["release", "reclaim"], "{program}");
+            assert!(input.active.load(Ordering::Acquire), "{program}");
+            assert_eq!(
+                ops.started.lock().unwrap().as_slice(),
+                [vec!["ssh".to_owned(), "edge".to_owned()]],
+                "{program}"
+            );
+        }
+
+        // A program that cannot be started is reported, with the terminal
+        // taken back all the same.
+        let ops = ForegroundOps {
+            canned: CannedOps::default(),
+            program: "/nonexistent/spacedeck-test-program",
+            started: Arc::default(),
+            revoked: Arc::default(),
+        };
+        let mut app = App::new(Vec::new());
+        let mut screen = TestScreen::new();
+        let input = idle_input();
+        let mut controls = super::TerminalControl {
+            terminal: &mut screen,
+            input: &input,
+        };
+        super::hand_over(
+            &mut controls,
+            &mut app,
+            &ops,
+            &shell,
+            crate::Placement::Suspend,
+        )
+        .await
+        .unwrap();
+        assert!(
+            app.status.starts_with("edge: could not start it: "),
+            "{}",
+            app.status
+        );
+        assert_eq!(screen.handed, ["release", "reclaim"]);
+
+        // The canned backend has no configuration file: nothing to edit, so
+        // the terminal never changes hands.
+        let mut app = App::new(Vec::new());
+        let mut screen = TestScreen::new();
+        let mut controls = super::TerminalControl {
+            terminal: &mut screen,
+            input: &input,
+        };
+        super::hand_over(
+            &mut controls,
+            &mut app,
+            &ops,
+            &crate::ExecTarget::EditConfig,
+            crate::Placement::Suspend,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.status, "this backend has no configuration file to edit");
+        assert!(screen.handed.is_empty());
+    }
+
     #[test]
     fn failed_approved_submit_and_run_return_their_token_for_one_revocation() {
         let submit = Answer::Submit {

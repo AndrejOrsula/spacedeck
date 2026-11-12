@@ -290,6 +290,27 @@ pub struct JobListing {
     pub retention_warnings: Vec<String>,
 }
 
+/// A session listing and the hosts it could not ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionListing {
+    /// Readable session rows and how many hosts did not answer.
+    pub listing: Listing<SessionRow>,
+    /// Which hosts `listing.unreachable` counts, each with why.
+    ///
+    /// Empty when every host answered, and from a server that predates the
+    /// `GET /api/v1/sessions` `unreachable` array and sends only the count.
+    pub unreachable_hosts: Vec<CancelUnreachable>,
+}
+
+impl From<Listing<SessionRow>> for SessionListing {
+    fn from(listing: Listing<SessionRow>) -> Self {
+        Self {
+            listing,
+            unreachable_hosts: Vec::new(),
+        }
+    }
+}
+
 impl From<Listing<JobRow>> for JobListing {
     fn from(listing: Listing<JobRow>) -> Self {
         Self {

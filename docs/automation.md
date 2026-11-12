@@ -114,7 +114,11 @@ to configured policy: inspect the plan, then repeat the same arguments with its
 one-shot `plan_token`. Changed effective inputs invalidate approval. Plan tokens
 expire and can be revoked; they are distinct from submission idempotency tokens.
 
-For sync, `spacedeck sync PROFILE --plan` previews the rsync transfer. Sync
+For sync, `spacedeck sync PROFILE --plan` prints the rsync invocations
+without running them, and `spacedeck sync PROFILE --preview` runs that dry run
+on the hosts and lists every path the sync would delete there (`deletions` per
+host under `--json`; a host with `exact: false` has no usable list). Read the
+preview before any profile that deletes. Sync
 resolves the named profile and runs the transfer directly; scheduler-manifest
 window, unattended and disk-floor admission does not apply automatically.
 Separately satisfy the required host and workload preflight before running it.

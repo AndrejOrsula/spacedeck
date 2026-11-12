@@ -124,7 +124,7 @@ pub use error::SyncError;
 #[cfg(feature = "system")]
 pub use plan::alias_resolution_hint;
 pub(crate) use plan::bracket_ipv6;
-pub use plan::{Endpoint, LocalTransfer, Transfer, lookup};
+pub use plan::{Endpoint, LocalTransfer, PREVIEW_OUT_FORMAT, Transfer, lookup};
 #[cfg(feature = "system")]
 pub(crate) use plan::{is_dry_run, strip_brackets};
 #[cfg(feature = "system")]
@@ -132,8 +132,8 @@ use plan::{local_destination_parent, validate_local_transfer};
 pub use profile::{Direction, SyncProfile};
 #[cfg(feature = "system")]
 pub use run::{
-    TransferOutcome, can_run_concurrently, every_source_absent, execute, execute_all,
-    execute_all_with_cancel, execute_with_cancel,
+    DeletionPreview, TransferOutcome, can_run_concurrently, every_source_absent, execute,
+    execute_all, execute_all_with_cancel, execute_with_cancel,
 };
 #[cfg(feature = "system")]
 pub use watch::{DEBOUNCE, watch, watch_with_cancel};

@@ -263,6 +263,14 @@ pub struct SyncArgs {
     #[arg(long)]
     pub plan: bool,
 
+    /// List what the sync would delete on each host, without moving anything.
+    ///
+    /// Runs the dry run that `--plan` prints and reports the paths rsync
+    /// would remove. No hook or verify command runs. A host whose list may be
+    /// incomplete fails rather than showing a short one.
+    #[arg(long, conflicts_with_all = ["plan", "watch"])]
+    pub preview: bool,
+
     /// Re-sync whenever a watched source changes. Push profiles only.
     #[arg(long)]
     pub watch: bool,

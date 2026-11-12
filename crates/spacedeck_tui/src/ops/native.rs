@@ -14,11 +14,12 @@ use super::{
     CancelledJob, CapacityRow, CheckRow, ConfigHostRow, FinishedJob, FleetOps, GangWatchSnapshot,
     Gated, HistoryRow, IDLE_WINDOW_MS, JobDetail, JobListing, JobRow, LedgerRow, Listing, LogChunk,
     ManifestInput, OpsFuture, Plan, PlanRow, ResumeAnswer, ResumeLivenessError, ResumePreview,
-    ResumeRequest, Resumed, RunAnswer, RunRow, RunningJob, SessionRow, SetRow, SubmitAnswer,
-    SubmitRequest, Submitted, SyncAnswer, SyncRequest, SyncResult, SyncRow, SyncSummary, Synced,
-    UnplacedJob, WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS, WakeAnswer, WakeRequest, WakeSent,
-    WatchControlId, WatchControlRequest, WatchEventLog, WatchHeartbeat, WatchKind, WatchLifecycle,
-    WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStatus, WatchStopped, Woken,
+    ResumeRequest, Resumed, RunAnswer, RunRow, RunningJob, SessionListing, SessionRow, SetRow,
+    SubmitAnswer, SubmitRequest, Submitted, SyncAnswer, SyncRequest, SyncResult, SyncRow,
+    SyncSummary, Synced, UnplacedJob, WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS, WakeAnswer,
+    WakeRequest, WakeSent, WatchControlId, WatchControlRequest, WatchEventLog, WatchHeartbeat,
+    WatchKind, WatchLifecycle, WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStatus,
+    WatchStopped, Woken,
 };
 
 /// Maximum manifest paths retained by the native picker.
@@ -3411,6 +3412,10 @@ impl FleetOps for NativeOps {
     }
 
     fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
+        super::sessions_without_diagnostics(self)
+    }
+
+    fn sessions_with_diagnostics(&self) -> OpsFuture<'_, Result<SessionListing, OpsError>> {
         Box::pin(async move {
             let client = self.job_client();
             // The sweep is the core's; the rows are this view's. A host
@@ -3423,23 +3428,35 @@ impl FleetOps for NativeOps {
                 self.config.defaults.telemetry_timeout,
             )
             .await;
+            let silent: Vec<CancelUnreachable> = sweep
+                .unreachable_hosts
+                .iter()
+                .map(|host| CancelUnreachable {
+                    host: host.host.clone(),
+                    error: host.error.clone(),
+                    retryable: host.retryable,
+                })
+                .collect();
             if let Some(error) =
-                unanswered_listing("sessions", self.hosts.len(), sweep.unreachable, &[])
+                unanswered_listing("sessions", self.hosts.len(), sweep.unreachable, &silent)
             {
                 return Err(error);
             }
-            Ok(Listing {
-                rows: sweep
-                    .sightings
-                    .iter()
-                    .map(|sighting| SessionRow {
-                        host: sighting.host.clone(),
-                        name: sighting.session.name.clone(),
-                        backend: sighting.session.backend.as_str().to_owned(),
-                        exited: sighting.session.exited,
-                    })
-                    .collect(),
-                unreachable: sweep.unreachable,
+            Ok(SessionListing {
+                listing: Listing {
+                    rows: sweep
+                        .sightings
+                        .iter()
+                        .map(|sighting| SessionRow {
+                            host: sighting.host.clone(),
+                            name: sighting.session.name.clone(),
+                            backend: sighting.session.backend.as_str().to_owned(),
+                            exited: sighting.session.exited,
+                        })
+                        .collect(),
+                    unreachable: sweep.unreachable,
+                },
+                unreachable_hosts: silent,
             })
         })
     }
@@ -4828,6 +4845,57 @@ command = ["true"]
         assert!(down.retryable, "a refused connection may answer later");
     }
 
+    /// A session listing that read one host and could not ask
+    /// another names the silent one beside the count, as the jobs listing
+    /// does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_sessions_name_the_host_the_listing_could_not_ask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let state = spacedeck_test_support::scratch_root().join(format!(
+            "spacedeck-tui-native-unasked-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state);
+        let target = state.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        for dir in [&state, &target] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // `answering` is this machine under the private state root; `down`
+        // refuses at once (port 1 on loopback). A wide read deadline, so a
+        // loaded machine cannot turn the answering host into a second gap.
+        let (config, inventory) = Inventory::from_toml(&format!(
+            "[defaults]\ntelemetry_timeout = \"60s\"\n\n\
+             [hosts.answering]\nlocal = true\nstate_root = {:?}\n\n\
+             [hosts.down]\naddr = \"down\"\n",
+            target.to_string_lossy()
+        ))
+        .unwrap();
+        let transport = SshTransport::new(
+            SshConfigFile::parse("Host down\n  HostName 127.0.0.1\n  Port 1\n"),
+            "nobody".to_owned(),
+        )
+        .with_connect_timeout(std::time::Duration::from_millis(200))
+        .with_handshake_timeout(std::time::Duration::from_millis(200));
+        let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+        ops.plans = Some(spacedeck::plan::PlanStore::at(state.join("plans")));
+        ops.audit = None;
+
+        let result = ops.sessions_with_diagnostics().await;
+        std::fs::remove_dir_all(&state).unwrap();
+        assert!(!state.exists(), "{}", state.display());
+        let listing = result.expect("one host answered, so this is a listing");
+        assert_eq!(listing.listing.unreachable, 1, "{listing:?}");
+        let [down] = listing.unreachable_hosts.as_slice() else {
+            panic!("exactly the silent host is named: {listing:?}");
+        };
+        assert_eq!(down.host, "down", "{listing:?}");
+        assert!(down.error.contains("down"), "{down:?}");
+        assert!(down.retryable, "a refused connection may answer later");
+    }
+
     #[tokio::test]
     async fn native_cancel_with_an_unreachable_host_names_it_instead_of_not_found() {
         // The job may be running on exactly the host that was
@@ -5306,6 +5374,31 @@ command = ["true"]
         assert!(error.message.contains("5 of 5"), "{error}");
         assert!(super::unanswered_listing("jobs", 5, 4, &[]).is_none());
         assert!(super::unanswered_listing("sessions", 0, 0, &[]).is_none());
+    }
+
+    /// The Sessions view names who did not answer too, now that core's
+    /// sweep does.
+    #[tokio::test]
+    async fn a_sessions_listing_no_host_answered_names_the_host() {
+        let (config, inventory) = Inventory::from_toml("[hosts.down]\naddr = \"down\"\n").unwrap();
+        let transport = SshTransport::new(
+            SshConfigFile::parse("Host down\n  HostName 127.0.0.1\n  Port 1\n"),
+            "nobody".to_owned(),
+        )
+        .with_connect_timeout(std::time::Duration::from_millis(200))
+        .with_handshake_timeout(std::time::Duration::from_millis(200));
+        let ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+        let error = ops
+            .sessions()
+            .await
+            .expect_err("no host answered, so this is not a listing");
+        assert!(
+            error
+                .message
+                .starts_with("no host answered the sessions listing: 1 of 1"),
+            "{error}"
+        );
+        assert!(error.message.contains(" — down: "), "{error}");
     }
 
     /// The refresh that reached nobody says who, since the strip

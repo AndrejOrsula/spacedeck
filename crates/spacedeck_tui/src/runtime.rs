@@ -2,8 +2,8 @@ use crate::adapter;
 use crate::ops;
 use crate::view;
 use crate::{
-    App, Effect, ExecTarget, FleetOps, Key, Listing, LogChunk, Placement, RequestKind,
-    RequestTicket, View, counted_status, placed_argv,
+    App, Effect, ExecTarget, FleetOps, Key, LogChunk, Placement, RequestKind, RequestTicket, View,
+    counted_status, placed_argv,
 };
 #[cfg(test)]
 use crate::{placement_for, theme_for};
@@ -216,7 +216,7 @@ enum Answer {
         crate::ops::Trends,
     ),
     Jobs(Result<crate::ops::JobListing, ops::OpsError>),
-    Sessions(Result<Listing<ops::SessionRow>, ops::OpsError>),
+    Sessions(Result<crate::ops::SessionListing, ops::OpsError>),
     Logs {
         job: String,
         result: Result<LogChunk, ops::OpsError>,
@@ -558,7 +558,8 @@ fn start_sweep<'a>(app: &mut App, ops: &'a dyn FleetOps, repeek: bool) -> Option
             Some(attach_ticket(app, &Effect::FetchLogs, future, None))
         }
         View::Sessions => {
-            let future = Box::pin(async move { Answer::Sessions(ops.sessions().await) });
+            let future =
+                Box::pin(async move { Answer::Sessions(ops.sessions_with_diagnostics().await) });
             Some(attach_ticket(app, &Effect::RefreshSessions, future, None))
         }
         _ => None,
@@ -621,7 +622,9 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
         Effect::RefreshJobs => {
             Box::pin(async move { Answer::Jobs(ops.jobs_with_diagnostics(all).await) })
         }
-        Effect::RefreshSessions => Box::pin(async move { Answer::Sessions(ops.sessions().await) }),
+        Effect::RefreshSessions => {
+            Box::pin(async move { Answer::Sessions(ops.sessions_with_diagnostics().await) })
+        }
         Effect::FetchLogs => {
             let job = app.log_job.clone()?;
             let (offset, stderr) = (app.log_offset, app.log_stderr);
@@ -1217,10 +1220,10 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
         Answer::Jobs(Err(error)) => {
             app.load_failed(View::Jobs, fresh.stale(View::Jobs, error.message));
         }
-        Answer::Sessions(Ok(listing)) => {
+        Answer::Sessions(Ok(result)) => {
             fresh.mark(View::Sessions);
-            app.status = crate::app::sessions_summary(&listing);
-            app.absorb_sessions_listing(listing);
+            app.status = crate::app::sessions_summary(&result.listing);
+            app.absorb_sessions_with_diagnostics(result);
         }
         Answer::Sessions(Err(error)) => {
             app.load_failed(View::Sessions, fresh.stale(View::Sessions, error.message));
@@ -1851,9 +1854,39 @@ enum InputEvent {
 #[cfg(feature = "native")]
 type InputSender = tokio::sync::mpsc::UnboundedSender<InputEvent>;
 
+/// What the event loop needs from the terminal: a frame, and the two ends
+/// of lending it to a foreground program. The cockpit's is the real
+/// terminal; a test drives the same loop over one of its own.
+#[cfg(feature = "native")]
+trait Screen {
+    /// Draws the cockpit as `app` describes it.
+    fn draw(&mut self, app: &App) -> std::io::Result<()>;
+    /// Leaves raw mode and the alternate screen for a foreground program.
+    fn release(&mut self) -> std::io::Result<()>;
+    /// Takes the terminal back and clears what the program left on it.
+    fn reclaim(&mut self) -> std::io::Result<()>;
+}
+
+#[cfg(feature = "native")]
+impl Screen for ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>> {
+    fn draw(&mut self, app: &App) -> std::io::Result<()> {
+        ratatui::Terminal::draw(self, |frame| view::draw(frame, app)).map(|_| ())
+    }
+
+    fn release(&mut self) -> std::io::Result<()> {
+        restore_terminal()
+    }
+
+    fn reclaim(&mut self) -> std::io::Result<()> {
+        enable_raw_mode()?;
+        execute!(self.backend_mut(), EnterAlternateScreen)?;
+        self.clear()
+    }
+}
+
 #[cfg(feature = "native")]
 struct TerminalControl<'a> {
-    terminal: &'a mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    terminal: &'a mut dyn Screen,
     input: &'a TerminalInput,
 }
 
@@ -2039,7 +2072,7 @@ fn revocation_outcome(in_flight: &InFlight<'_>, answer: &Answer) -> Option<(Stri
 
 #[cfg(feature = "native")]
 async fn drive<'a>(
-    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut dyn Screen,
     app: &mut App,
     ops: &'a dyn FleetOps,
     state: &mut EventLoopState<'a>,
@@ -2052,82 +2085,16 @@ async fn drive<'a>(
     let mut watch_heartbeat_due =
         Instant::now() + std::time::Duration::from_secs(spacedeck::ops::WATCH_HEARTBEAT_SECS);
     loop {
+        begin_frame(app, ops);
+        terminal.draw(app)?;
+        settle_in_flight(app, &mut fresh, ops, state).await;
+        start_due_work(app, ops, state, &mut watch_heartbeat_due);
         let EventLoopState {
             action,
             sweep,
             revoke_queue,
-            retries,
+            ..
         } = state;
-        app.drain_live();
-        app.busy = app.request_state.busy() || app.live.is_some();
-        // Per frame rather than once: the cockpit stays open for hours, and a
-        // clock read at start-up would have the job table ageing backwards
-        // relative to the wall.
-        app.now_ms = wall_clock_ms();
-        if app.refresh_deadline_ms.is_none()
-            && let Some(now) = app.now_ms
-        {
-            app.schedule_refresh(now, ops.refresh_interval());
-        }
-        terminal.draw(|frame| view::draw(frame, app))?;
-
-        // Whatever is in flight is polled between frames instead of being
-        // awaited. Awaiting used to stop the loop dead: no redraw and no key
-        // read for the duration, so the `busy` marker the view already knew
-        // how to draw could never appear on screen, and a keypress during a
-        // refresh was noticed a second later.
-        if sweep.is_some() || action.is_some() {
-            tokio::select! {
-                biased;
-                answer = poll_slot(action) => {
-                    if let Some(in_flight) = action.take()
-                    {
-                        let outcome = revocation_outcome(&in_flight, &answer);
-                        revoke_queue.extend(finish_request(app, &mut fresh, ops, &in_flight, answer));
-                        retries.record(app, outcome, Instant::now());
-                    }
-                }
-                answer = poll_slot(sweep) => {
-                    // Sweeps carry reads, never plans; should one ever return
-                    // a plan, it must not displace an action still in flight.
-                    if let Some(in_flight) = sweep.take()
-                    {
-                        revoke_queue.extend(finish_request(app, &mut fresh, ops, &in_flight, answer));
-                    }
-                }
-                () = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
-            }
-        }
-        retries.release_due(Instant::now(), revoke_queue);
-        if action.is_none()
-            && let Some(token) = revoke_queue.pop_front()
-        {
-            *action = start_fenced(app, ops, &Effect::RevokePlan { token });
-        }
-
-        // Keep an attached watch alive without making the operator remember a
-        // lease protocol. The heartbeat also fetches the bounded status/event
-        // snapshot, so progress and a transition to unsupervised are visible
-        // on the Sync view even while no key is pressed.
-        if action.is_none()
-            && app.watch_operation.is_some()
-            && app.watch_lifecycle.is_some_and(|lifecycle| {
-                matches!(
-                    lifecycle,
-                    crate::ops::WatchLifecycle::Starting
-                        | crate::ops::WatchLifecycle::Running
-                        | crate::ops::WatchLifecycle::Stopping
-                )
-            })
-            && Instant::now() >= watch_heartbeat_due
-        {
-            let started = start_fenced(app, ops, &Effect::WatchHeartbeat);
-            if started.is_some() {
-                watch_heartbeat_due = Instant::now()
-                    + std::time::Duration::from_secs(spacedeck::ops::WATCH_HEARTBEAT_SECS);
-            }
-            *action = started;
-        }
 
         // Poll briefly while something is running so the frame rate stays
         // high enough for the marker to read as motion; the long poll is what
@@ -2137,7 +2104,10 @@ async fn drive<'a>(
         let incoming = wait_for_input(input_events, signals, poll_for).await;
         match incoming {
             Some(InputEvent::Event(Event::Key(key))) => {
-                let mut controls = TerminalControl { terminal, input };
+                let mut controls = TerminalControl {
+                    terminal: &mut *terminal,
+                    input,
+                };
                 if handle_key_event(&mut controls, app, ops, action, sweep, revoke_queue, key)
                     .await?
                 {
@@ -2156,12 +2126,130 @@ async fn drive<'a>(
         // The one overlay the timer may refresh under: a peek being watched
         // (`w` on the Sessions view), which is a detail pane by construction
         // and asks to be re-read.
-        let repeek = app.view == View::Sessions
-            && app.repeek
-            && matches!(app.overlay, crate::app::Overlay::Detail { .. })
-            && app.last_peek.is_some();
+        let repeek = repeek_wanted(app);
         refresh_if_due(app, ops, sweep, &mut last_refresh, repeek);
     }
+}
+
+#[cfg(feature = "native")]
+/// Starts a frame: drains live output, reads the clock and arms the refresh.
+fn begin_frame(app: &mut App, ops: &dyn FleetOps) {
+    app.drain_live();
+    app.busy = app.request_state.busy() || app.live.is_some();
+    // Per frame rather than once: the cockpit stays open for hours, and a
+    // clock read at start-up would have the job table ageing backwards
+    // relative to the wall.
+    app.now_ms = wall_clock_ms();
+    if app.refresh_deadline_ms.is_none()
+        && let Some(now) = app.now_ms
+    {
+        app.schedule_refresh(now, ops.refresh_interval());
+    }
+}
+
+#[cfg(feature = "native")]
+/// Waits one short tick on whatever is in flight and applies an answer that
+/// arrived.
+///
+/// Whatever is in flight is polled between frames instead of being awaited.
+/// Awaiting used to stop the loop dead: no redraw and no key read for the
+/// duration, so the `busy` marker the view already knew how to draw could
+/// never appear on screen, and a keypress during a refresh was noticed a
+/// second later.
+async fn settle_in_flight<'a>(
+    app: &mut App,
+    fresh: &mut Freshness,
+    ops: &'a dyn FleetOps,
+    state: &mut EventLoopState<'a>,
+) {
+    let EventLoopState {
+        action,
+        sweep,
+        revoke_queue,
+        retries,
+    } = state;
+    if sweep.is_none() && action.is_none() {
+        return;
+    }
+    tokio::select! {
+        biased;
+        answer = poll_slot(action) => {
+            if let Some(in_flight) = action.take()
+            {
+                let outcome = revocation_outcome(&in_flight, &answer);
+                revoke_queue.extend(finish_request(app, fresh, ops, &in_flight, answer));
+                retries.record(app, outcome, Instant::now());
+            }
+        }
+        answer = poll_slot(sweep) => {
+            // Sweeps carry reads, never plans; should one ever return
+            // a plan, it must not displace an action still in flight.
+            if let Some(in_flight) = sweep.take()
+            {
+                revoke_queue.extend(finish_request(app, fresh, ops, &in_flight, answer));
+            }
+        }
+        () = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
+    }
+}
+
+#[cfg(feature = "native")]
+/// Fills an empty action slot with the next queued revocation, or with a
+/// watch heartbeat that is due.
+fn start_due_work<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    state: &mut EventLoopState<'a>,
+    watch_heartbeat_due: &mut Instant,
+) {
+    let EventLoopState {
+        action,
+        revoke_queue,
+        retries,
+        ..
+    } = state;
+    retries.release_due(Instant::now(), revoke_queue);
+    if action.is_none()
+        && let Some(token) = revoke_queue.pop_front()
+    {
+        *action = start_fenced(app, ops, &Effect::RevokePlan { token });
+    }
+
+    // Keep an attached watch alive without making the operator remember a
+    // lease protocol. The heartbeat also fetches the bounded status/event
+    // snapshot, so progress and a transition to unsupervised are visible
+    // on the Sync view even while no key is pressed.
+    if action.is_none() && watch_heartbeat_wanted(app) && Instant::now() >= *watch_heartbeat_due {
+        let started = start_fenced(app, ops, &Effect::WatchHeartbeat);
+        if started.is_some() {
+            *watch_heartbeat_due = Instant::now()
+                + std::time::Duration::from_secs(spacedeck::ops::WATCH_HEARTBEAT_SECS);
+        }
+        *action = started;
+    }
+}
+
+#[cfg(feature = "native")]
+/// Whether an attached watch is in a state that needs its lease renewed.
+fn watch_heartbeat_wanted(app: &App) -> bool {
+    app.watch_operation.is_some()
+        && app.watch_lifecycle.is_some_and(|lifecycle| {
+            matches!(
+                lifecycle,
+                crate::ops::WatchLifecycle::Starting
+                    | crate::ops::WatchLifecycle::Running
+                    | crate::ops::WatchLifecycle::Stopping
+            )
+        })
+}
+
+#[cfg(feature = "native")]
+/// Whether the timer may re-read a peek that is being watched.
+fn repeek_wanted(app: &App) -> bool {
+    app.view == View::Sessions
+        && app.repeek
+        && matches!(app.overlay, crate::app::Overlay::Detail { .. })
+        && app.last_peek.is_some()
 }
 
 #[cfg(feature = "native")]
@@ -2222,55 +2310,86 @@ async fn handle_key_event<'a>(
     if key.kind == KeyEventKind::Release {
         return Ok(false);
     }
-    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    if control && key.code == KeyCode::Char('c') {
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && let Some(quit) = control_key(app, ops, action, key.code).await
+    {
+        return Ok(quit);
+    }
+    let Some(mapped) = map_key(&key) else {
+        return Ok(false);
+    };
+    match apply_key(app, ops, action, sweep, revoke_queue, mapped) {
+        KeyOutcome::Quit => Ok(true),
+        // The one effect the event loop performs itself: it needs the
+        // terminal, which `start` does not hold.
+        KeyOutcome::Exec { what, how } => hand_over(controls, app, ops, &what, how)
+            .await
+            .map(|()| false),
+        KeyOutcome::Done => Ok(false),
+    }
+}
+
+#[cfg(feature = "native")]
+/// The two control chords the loop reads itself; `Some(quit)` when `code`
+/// was one of them, `None` to leave the key to the key map.
+async fn control_key(
+    app: &mut App,
+    ops: &dyn FleetOps,
+    action: &mut Option<InFlight<'_>>,
+    code: KeyCode,
+) -> Option<bool> {
+    match code {
         // In raw mode Ctrl-C is a keystroke, not a signal, and before this it
         // was a keystroke nobody read. Dropping the future closes the SSH
         // channel; the remote outcome is unknown, so say so. With nothing in
         // flight it is the conventional way out, and quits.
-        if ctrl_c_quits(
-            action.as_ref().map(|in_flight| &in_flight.ticket),
-            app.live.is_some(),
-        ) {
-            // A read in the action slot is dropped as a sweep would be: its
-            // answer changes nothing, so there is nothing to warn about.
-            app.quit = true;
-            return Ok(true);
-        }
-        if let Some(in_flight) = action.take() {
-            app.finish_request(&in_flight.ticket, false);
-            if let Some(token) = in_flight.approved_plan_token {
-                // Ctrl-C drops the request channel. The server may not have
-                // consumed this approval, so revoke it before abandoning.
-                let _ = ops.revoke_plan(&token).await;
-            }
-            app.fail(
-                "abandoned on ctrl-c: whatever was started may still be \
-                 running, and the audit log has no entry for it",
-            );
-        } else if app.live.is_some() {
-            // Dropping the receiver asks the streaming worker to stop sending.
-            app.abandon_live_run();
-            app.fail(
-                "abandoned on ctrl-c: whatever was started may still be \
-                 running, and the audit log has no entry for it",
-            );
-        }
-    } else if control && key.code == KeyCode::Char('t') {
+        KeyCode::Char('c') => Some(abandon_on_ctrl_c(app, ops, action).await),
         // Ctrl-T switches field in the run view.
-        app.toggle_run_field();
-    } else if let Some(mapped) = map_key(&key) {
-        match apply_key(app, ops, action, sweep, revoke_queue, mapped) {
-            KeyOutcome::Quit => return Ok(true),
-            // The one effect the event loop performs itself: it needs the
-            // terminal, which `start` does not hold.
-            KeyOutcome::Exec { what, how } => {
-                hand_over(controls, app, ops, &what, how).await?;
-            }
-            KeyOutcome::Done => {}
+        KeyCode::Char('t') => {
+            app.toggle_run_field();
+            Some(false)
         }
+        _ => None,
     }
-    Ok(false)
+}
+
+#[cfg(feature = "native")]
+/// Ctrl-C: quits when nothing that mutates is out (returns `true`), else
+/// abandons the action or live run and says its outcome is unknown.
+async fn abandon_on_ctrl_c(
+    app: &mut App,
+    ops: &dyn FleetOps,
+    action: &mut Option<InFlight<'_>>,
+) -> bool {
+    if ctrl_c_quits(
+        action.as_ref().map(|in_flight| &in_flight.ticket),
+        app.live.is_some(),
+    ) {
+        // A read in the action slot is dropped as a sweep would be: its
+        // answer changes nothing, so there is nothing to warn about.
+        app.quit = true;
+        return true;
+    }
+    if let Some(in_flight) = action.take() {
+        app.finish_request(&in_flight.ticket, false);
+        if let Some(token) = in_flight.approved_plan_token {
+            // Ctrl-C drops the request channel. The server may not have
+            // consumed this approval, so revoke it before abandoning.
+            let _ = ops.revoke_plan(&token).await;
+        }
+        app.fail(
+            "abandoned on ctrl-c: whatever was started may still be \
+             running, and the audit log has no entry for it",
+        );
+    } else if app.live.is_some() {
+        // Dropping the receiver asks the streaming worker to stop sending.
+        app.abandon_live_run();
+        app.fail(
+            "abandoned on ctrl-c: whatever was started may still be \
+             running, and the audit log has no entry for it",
+        );
+    }
+    false
 }
 
 #[cfg(feature = "native")]
@@ -2467,44 +2586,53 @@ async fn hand_over(
     // A zellij pane runs beside the cockpit, so the terminal never changes
     // hands and there is nothing to restore.
     if !matches!(how, Placement::Suspend) {
-        let command = host.map_or_else(
-            || ops.foreground_command("", &argv),
-            |host| ops.foreground_command(host, &argv),
+        app.status = exec_status(
+            &label,
+            run_foreground(ops, host, &argv),
+            ["opened", "zellij exited", "could not ask zellij for a pane"],
         );
-        app.status = match command
-            .and_then(|mut command| command.status().map_err(|error| error.to_string()))
-        {
-            Ok(status) if status.success() => format!("{label}: opened"),
-            Ok(status) => format!("{label}: zellij exited {status}"),
-            Err(error) => format!("{label}: could not ask zellij for a pane: {error}"),
-        };
         return Ok(());
     }
 
     // The terminal changes hands: the same teardown as the end of the run,
     // and on the way back an error returns through `run`'s guard.
     controls.input.pause();
-    restore_terminal()?;
+    controls.terminal.release()?;
 
     println!("spacedeck: {label}  (exit to return to the cockpit)");
-    let outcome = host
-        .map_or_else(
-            || ops.foreground_command("", &argv),
-            |host| ops.foreground_command(host, &argv),
-        )
-        .and_then(|mut command| command.status().map_err(|error| error.to_string()));
+    let outcome = run_foreground(ops, host, &argv);
 
-    enable_raw_mode()?;
-    execute!(controls.terminal.backend_mut(), EnterAlternateScreen)?;
-    controls.terminal.clear()?;
+    controls.terminal.reclaim()?;
     controls.input.resume();
 
-    app.status = match outcome {
-        Ok(status) if status.success() => format!("{label}: closed"),
-        Ok(status) => format!("{label}: exited {status}"),
-        Err(error) => format!("{label}: could not start it: {error}"),
-    };
+    app.status = exec_status(&label, outcome, ["closed", "exited", "could not start it"]);
     Ok(())
+}
+
+#[cfg(feature = "native")]
+/// Runs the backend's foreground command to completion.
+fn run_foreground(
+    ops: &dyn FleetOps,
+    host: Option<&str>,
+    argv: &[String],
+) -> Result<std::process::ExitStatus, String> {
+    ops.foreground_command(host.unwrap_or(""), argv)
+        .and_then(|mut command| command.status().map_err(|error| error.to_string()))
+}
+
+#[cfg(feature = "native")]
+/// The status line for a finished hand-over; `words` are the phrases for
+/// success, a non-zero exit and a program that could not start.
+fn exec_status(
+    label: &str,
+    outcome: Result<std::process::ExitStatus, String>,
+    [done, exited, not_started]: [&str; 3],
+) -> String {
+    match outcome {
+        Ok(status) if status.success() => format!("{label}: {done}"),
+        Ok(status) => format!("{label}: {exited} {status}"),
+        Err(error) => format!("{label}: {not_started}: {error}"),
+    }
 }
 
 /// Turns a named intent into an argv and a label.

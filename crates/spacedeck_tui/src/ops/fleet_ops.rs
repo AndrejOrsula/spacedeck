@@ -5,8 +5,8 @@ use spacedeck::telemetry::HostSample;
 use super::{
     CancelAnswer, CancelRequest, CapacityRow, CheckRow, ConfigHostRow, Counted, Gated, HistoryRow,
     JobDetail, JobListing, JobRow, LedgerRow, Listing, LiveRun, LogChunk, OpsFuture, PlanRow,
-    ResumeAnswer, ResumeRequest, RunAnswer, SessionRow, SetRow, SubmitAnswer, SubmitRequest,
-    SyncAnswer, SyncRequest, SyncRow, Threadsafe, Trends, WakeAnswer, WakeRequest,
+    ResumeAnswer, ResumeRequest, RunAnswer, SessionListing, SessionRow, SetRow, SubmitAnswer,
+    SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Threadsafe, Trends, WakeAnswer, WakeRequest,
 };
 
 /// The failure every operation reports, which is the core's own.
@@ -268,6 +268,15 @@ pub trait FleetOps: Threadsafe {
     /// The terminal sessions on every host.
     fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
         Box::pin(async move { Err(OpsError::unsupported("sessions")) })
+    }
+
+    /// Sessions plus the hosts that could not be asked, when the backend can
+    /// name them.
+    ///
+    /// The default keeps existing implementations compatible: it names
+    /// nobody and preserves their sessions result.
+    fn sessions_with_diagnostics(&self) -> OpsFuture<'_, Result<SessionListing, OpsError>> {
+        Box::pin(async move { self.sessions().await.map(SessionListing::from) })
     }
 
     /// One session's visible pane, without attaching to it.
@@ -540,6 +549,17 @@ pub trait FleetOps: Threadsafe {
 /// [`FleetOps::jobs`] for a source whose real read is
 /// [`FleetOps::jobs_with_diagnostics`]: the same rows and unreachable count,
 /// without the names and warnings, so the two answers cannot disagree.
+/// `sessions` for a backend whose own read is `sessions_with_diagnostics`.
+pub(crate) fn sessions_without_diagnostics<O: FleetOps + ?Sized>(
+    ops: &O,
+) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
+    Box::pin(async move {
+        ops.sessions_with_diagnostics()
+            .await
+            .map(|result| result.listing)
+    })
+}
+
 pub(crate) fn jobs_without_diagnostics<O: FleetOps + ?Sized>(
     ops: &O,
     all: bool,

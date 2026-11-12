@@ -60,6 +60,12 @@ impl Drop for Sandbox {
 
 /// Releases a gated payload even when a fixture assertion fails.
 struct ReleaseOnDrop(PathBuf);
+/// A payload's wait for `path`, fenced on this test process: a run that is
+/// killed must not leave a supervised payload polling for a marker nobody
+/// will write.
+fn wait_for(path: &std::path::Path) -> String {
+    spacedeck_test_support::sh_wait_for(&format!("'{}'", path.display()), std::process::id())
+}
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
@@ -1085,8 +1091,8 @@ fn a_job_runs_detached_and_records_its_own_outcome() {
             "sh".to_owned(),
             "-c".to_owned(),
             format!(
-                "echo starting; while [ ! -e '{}' ]; do sleep 0.01; done; echo 'result: 0.42'; exit 7",
-                release.display()
+                "echo starting; {}; echo 'result: 0.42'; exit 7",
+                wait_for(&release)
             ),
         ]),
         meta(&id, Vec::new()),
@@ -1119,8 +1125,8 @@ fn a_job_runs_detached_and_records_its_own_outcome() {
     assert_eq!(
         read(&dir, "cmd"),
         format!(
-            r#"["sh","-c","echo starting; while [ ! -e '{}' ]; do sleep 0.01; done; echo 'result: 0.42'; exit 7"]"#,
-            release.display()
+            r#"["sh","-c","echo starting; {}; echo 'result: 0.42'; exit 7"]"#,
+            wait_for(&release)
         )
     );
 
@@ -1141,14 +1147,7 @@ fn a_detached_job_journal_is_versioned_private_and_env_free() {
     let mut spec = LaunchSpec::new(
         root.clone(),
         id.clone(),
-        RenderedCommand::Argv(vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            format!(
-                "while [ ! -e '{}' ]; do sleep 0.01; done",
-                release.display()
-            ),
-        ]),
+        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), wait_for(&release)]),
         meta(&id, Vec::new()),
     );
     spec.log_cap_bytes = 0;
@@ -1217,10 +1216,7 @@ fn terminal_status_survives_a_detached_journal_write_failure() {
         RenderedCommand::Argv(vec![
             "sh".to_owned(),
             "-c".to_owned(),
-            format!(
-                "while [ ! -e '{}' ]; do sleep 0.01; done; exit 7",
-                release.display()
-            ),
+            format!("{}; exit 7", wait_for(&release)),
         ]),
         meta(&id, Vec::new()),
     );
@@ -1270,14 +1266,7 @@ fn detached_journal_retention_stays_bounded() {
     let mut spec = LaunchSpec::new(
         root.clone(),
         id.clone(),
-        RenderedCommand::Argv(vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            format!(
-                "while [ ! -e '{}' ]; do sleep 0.01; done",
-                release.display()
-            ),
-        ]),
+        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), wait_for(&release)]),
         meta(&id, Vec::new()),
     );
     spec.log_cap_bytes = 0;

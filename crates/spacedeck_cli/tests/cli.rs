@@ -778,7 +778,6 @@ fn config_init_write_puts_the_written_path_on_stdout() {
         "the completed write is not narration: {narration}"
     );
     assert!(std::fs::read_to_string(&config).unwrap().contains("edge"));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Empty `SPACEDECK_CONFIG`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`
@@ -823,7 +822,6 @@ fn empty_config_and_xdg_values_fall_back_to_home() {
         stray.is_empty(),
         "nothing may be written relative to the working directory: {stray:?}"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1741,6 +1739,103 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
     );
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `sync --watch` pushes when a source changes and ends on Ctrl-C as
+/// cancelled: exit 4 and a closing `summary`, and a pull profile is refused
+/// before anything is watched.
+///
+/// Nothing ran this path through the binary: the callback, the interrupt and
+/// the closing line were covered only below the CLI.
+#[cfg(unix)]
+#[test]
+fn a_sync_watch_pushes_on_a_change_and_ends_on_an_interrupt_with_exit_four() {
+    use std::time::{Duration, Instant};
+
+    let scratch = scratch("sync-watch-run");
+    let dir = scratch.path();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // A real rsync would try to contact edge; this one records the call.
+    install_executable(
+        bin.join("rsync"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SPACEDECK_TEST_RSYNC_LOG\"\nexit 0\n",
+    );
+    let source = dir.join("source.txt");
+    std::fs::write(&source, "0").unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{CONFIG}\n[sync.watch]\ndirection = \"push\"\nsources = [\"{}\"]\nto = \"edge:~/sync-target\"\n\
+             [sync.back]\ndirection = \"pull\"\nfrom = \"edge:~/sync-target\"\ninto = \"{}\"\n",
+            source.display(),
+            dir.join("pulled").display(),
+        ),
+    )
+    .unwrap();
+    let log = dir.join("rsync.log");
+    let mut path = vec![bin.into_os_string()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path.extend(std::env::split_paths(&existing).map(std::path::PathBuf::into_os_string));
+    }
+    let path = std::env::join_paths(path).unwrap();
+    let spacedeck = |profile: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+        command
+            .env("SPACEDECK_CONFIG", &config)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("PATH", &path)
+            .env("SPACEDECK_TEST_RSYNC_LOG", &log)
+            .args(["--json", "sync", profile, "--on", "edge", "--watch"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    };
+
+    let refused = spacedeck("back").output().expect("sync back --watch");
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("push profiles only")
+            || String::from_utf8_lossy(&refused.stdout).contains("push profiles only"),
+        "{refused:?}"
+    );
+    assert!(!log.exists(), "a refused watch starts no rsync");
+
+    let mut child = spacedeck("watch").spawn().expect("sync watch --watch");
+    let pid = child.id();
+    let watchdog = Watchdog::arm(pid, Duration::from_secs(60));
+    // The watcher arms some time after the process starts, so keep changing
+    // the source until one change is seen and pushed.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut round = 0_u32;
+    while !log.exists() && Instant::now() < deadline {
+        round += 1;
+        std::fs::write(&source, round.to_string()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let pushed = log.exists();
+
+    let interrupted = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("failed to signal the watch");
+    assert!(interrupted.success(), "the signal was not delivered");
+    let status = watchdog.disarm_and_wait(&mut child);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(pushed, "no change was pushed\n{stdout}\n{stderr}");
+    assert_eq!(status.code(), Some(4), "{stdout}\n{stderr}");
+    let summary: serde_json::Value = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|line| line["type"] == "summary" && line["outcome"] == "cancelled")
+        .unwrap_or_else(|| panic!("no cancelled summary\n{stdout}\n{stderr}"));
+    assert_eq!(summary["ok"], false, "{summary}");
+    assert_eq!(summary["summary"]["cancelled"], 1, "{summary}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("source.txt"), "{calls}");
 }
 
 #[cfg(unix)]
@@ -2814,13 +2909,10 @@ fn serve_refuses_a_read_only_token_equal_to_the_full_one_before_binding() {
 
 // --- and the CLI usability review ----------
 
-/// A scratch directory of this test's own, removed first.
-fn scratch(name: &str) -> PathBuf {
-    let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-usab-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A scratch directory of this test's own, removed when the test passes
+/// and kept for inspection when it fails.
+fn scratch(name: &str) -> spacedeck_test_support::ScratchDir {
+    spacedeck_test_support::ScratchDir::new(&format!("usab-{name}"))
 }
 
 #[test]
@@ -2975,7 +3067,6 @@ fn a_missing_or_broken_inventory_is_classified_and_its_hint_keeps_the_config_fla
     let out = spacedeck(&["--json", "--config", path.to_str().unwrap(), "status"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(json_body(&out)["code"], "invalid_arguments");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2993,7 +3084,6 @@ fn a_gang_plan_that_reached_no_candidate_is_unreachable_not_a_bad_manifest() {
     let body = json_body(&out);
     assert_eq!(body["code"], "unreachable", "{body}");
     assert_eq!(body["retryable"], true, "{body}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3221,7 +3311,6 @@ fn config_init_follows_includes_and_keeps_bastions_and_negations_out_of_all() {
         !stdout(&out).contains("neither an ~/.ssh/config alias"),
         "{out:?}"
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Without `HOME` there is no user SSH configuration: `~/.ssh/config` used to
@@ -3251,7 +3340,6 @@ fn without_home_no_ssh_config_is_read_from_the_working_directory() {
         String::from_utf8_lossy(&init.stderr).contains("--ssh-config <PATH>"),
         "{init:?}"
     );
-    let _ = std::fs::remove_dir_all(&cwd);
 }
 
 /// An empty or relative `HOME` is no home: `~/x` used to become `/x` (or a
@@ -3282,7 +3370,6 @@ fn a_sync_source_under_tilde_is_refused_without_an_absolute_home() {
             "HOME={home:?}: {out:?}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3378,7 +3465,6 @@ fn a_prune_window_without_a_unit_is_refused_rather_than_read_as_seconds() {
         "{}",
         stdout(&out)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3465,7 +3551,6 @@ fn one_broken_include_does_not_hide_the_hosts_other_files_define() {
         "{out:?}"
     );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 // --- Review cycle 2 --------------------------------------------------------
@@ -3526,7 +3611,6 @@ fn malformed_flag_values_are_invalid_arguments() {
         assert_eq!(out.status.code(), Some(2), "{argv:?}: {out:?}");
         assert_eq!(json_body(&out)["code"], "invalid_arguments", "{argv:?}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3584,7 +3668,6 @@ fn an_unreadable_include_is_a_warning_that_nothing_will_connect() {
         text.contains("nothere") && text.contains("will not connect"),
         "{text}"
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -3671,7 +3754,6 @@ fn an_unreadable_include_is_named_in_json_config_check_and_in_doctor() {
             .unwrap()
             .contains("will not connect")
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[cfg(unix)]
@@ -3727,7 +3809,6 @@ fn a_workflow_copy_source_under_tilde_ignores_a_relative_home() {
         String::from_utf8_lossy(&out.stderr).contains("workflow source snapshot is unavailable"),
         "{out:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Kills a child that outlives `limit`, so a hung verb cannot hang the suite.
@@ -3788,5 +3869,230 @@ fn a_watchdog_kills_only_a_child_that_outlives_its_limit() {
     assert!(
         started.elapsed() < std::time::Duration::from_secs(20),
         "disarming joins the timer at once rather than after its limit"
+    );
+}
+
+/// `sync --preview` lists exactly what the same profile then deletes, with a
+/// real rsync between two local trees: an excluded destination file is
+/// protected and absent from the list, an extra option that deletes excluded
+/// files puts it on the list, and the preview itself changes nothing.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_sync_preview_lists_exactly_what_the_sync_then_deletes() {
+    let dir = scratch("sync-preview");
+    let source = dir.join("source");
+    let state = dir.join("target-state");
+    std::fs::create_dir_all(source.join("kept")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(source.join("kept").join("same.txt"), b"same").unwrap();
+    std::fs::write(source.join("new.txt"), b"new").unwrap();
+    let plant = |name: &str| {
+        let destination = dir.join(name);
+        std::fs::create_dir_all(destination.join("kept")).unwrap();
+        std::fs::create_dir_all(destination.join("gone dir")).unwrap();
+        std::fs::write(destination.join("kept").join("same.txt"), b"same").unwrap();
+        std::fs::write(destination.join("stale.txt"), b"stale").unwrap();
+        std::fs::write(destination.join("gone dir").join("inner.txt"), b"x").unwrap();
+        std::fs::write(destination.join("keep.log"), b"log").unwrap();
+        destination
+    };
+    let protected = plant("protected");
+    let unprotected = plant("unprotected");
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[hosts.local]\nlocal = true\nslots = 1\nstate_root = {state:?}\n\n\
+             [sync.protected]\ndirection = \"push\"\nsources = [\"{source}/\"]\n\
+             to = \"local:{protected}/\"\ndelete = true\nexclude = [\"*.log\"]\n\n\
+             [sync.unprotected]\ndirection = \"push\"\nsources = [\"{source}/\"]\n\
+             to = \"local:{unprotected}/\"\nexclude = [\"*.log\"]\n\
+             rsync_args = [\"--delete-excluded\"]\n",
+            source = source.display(),
+            protected = protected.display(),
+            unprotected = unprotected.display(),
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+        private_env().apply(&mut command);
+        command
+            .env("SPACEDECK_CONFIG", &config)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .args(args)
+            .output()
+            .expect("failed to run the spacedeck binary")
+    };
+    let names = |root: &std::path::Path| {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                if path.is_dir() {
+                    found.push(format!("{name}/"));
+                    pending.push(path);
+                } else {
+                    found.push(name);
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+
+    for (profile, destination, expected) in [
+        (
+            "protected",
+            &protected,
+            vec!["gone dir/", "gone dir/inner.txt", "stale.txt"],
+        ),
+        (
+            "unprotected",
+            &unprotected,
+            vec!["gone dir/", "gone dir/inner.txt", "keep.log", "stale.txt"],
+        ),
+    ] {
+        let before = names(destination);
+        let out = run(&["--json", "sync", profile, "--preview"]);
+        assert_eq!(out.status.code(), Some(0), "{profile}: {out:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["preview"], true, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
+        let result = &body["results"][0];
+        assert_eq!(result["host"], "local", "{body}");
+        assert_eq!(result["exact"], true, "{body}");
+        let mut listed: Vec<String> = result["deletions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap().to_owned())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, expected, "{profile}: {body}");
+        assert_eq!(body["summary"]["deletions"], expected.len(), "{body}");
+        assert_eq!(
+            names(destination),
+            before,
+            "{profile}: a preview changes nothing"
+        );
+
+        let human = run(&["sync", profile, "--preview"]);
+        assert_eq!(human.status.code(), Some(0), "{profile}: {human:?}");
+        let text = stdout(&human);
+        assert!(
+            text.contains(&format!("local: would delete {} path(s)", expected.len())),
+            "{text}"
+        );
+        for path in &expected {
+            assert!(text.contains(&format!("  {path}\n")), "{path}: {text}");
+        }
+
+        // The sync itself removes exactly the listed paths.
+        let synced = run(&["--json", "sync", profile]);
+        assert_eq!(synced.status.code(), Some(0), "{profile}: {synced:?}");
+        let after = names(destination);
+        let removed: Vec<&String> = before.iter().filter(|name| !after.contains(name)).collect();
+        assert_eq!(removed, expected, "{profile}");
+        let again = run(&["--json", "sync", profile, "--preview"]);
+        let body: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+        assert_eq!(
+            body["results"][0]["deletions"],
+            serde_json::json!([]),
+            "{body}"
+        );
+    }
+    assert!(protected.join("keep.log").is_file());
+
+    // Neither a plan nor a watch is a preview.
+    for other in ["--plan", "--watch"] {
+        let out = run(&["sync", "protected", "--preview", other]);
+        assert_eq!(out.status.code(), Some(2), "{other}: {out:?}");
+    }
+}
+
+/// A retention sweep that fails is said on stderr, and the listing it rode on
+/// stays one valid JSON document that answers the question asked.
+///
+/// The host is the local shell under a private state root, so nothing leaves
+/// this machine. The sweep fails on a finished directory old enough to prune
+/// whose identity cannot be verified, which the prune refuses to guess at.
+#[cfg(unix)]
+#[test]
+fn a_failed_retention_sweep_warns_and_keeps_the_listing_usable() {
+    const WARNING: &str = "warning: could not finish pruning finished job directories on local";
+
+    let dir = scratch("prune-failed");
+    let root = dir.join("target-state");
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .expect("the local backend reads /etc/machine-id")
+        .trim()
+        .to_owned();
+    let stale = root
+        .join(&machine_id)
+        .join("jobs")
+        .join("sd-01M789EGA0XY0VT9YHMJJ446V6");
+    std::fs::create_dir_all(&stale).unwrap();
+    let ended = std::fs::File::create(stale.join("ended")).unwrap();
+    ended
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400))
+        .unwrap();
+    drop(ended);
+    let config = dir.join("config.toml");
+    let write_config = |days: u32| {
+        std::fs::write(
+            &config,
+            format!(
+                "[defaults]\nconnect_timeout = \"2s\"\ntelemetry_timeout = \"60s\"\n\
+                 job_retention_days = {days}\n\n\
+                 [hosts.local]\nlocal = true\nslots = 1\nstate_root = {:?}\n",
+                root.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+    };
+    let jobs = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+        private_env().apply(&mut command);
+        command
+            .env("SPACEDECK_CONFIG", &config)
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .args(args)
+            .output()
+            .expect("failed to run the spacedeck binary")
+    };
+    write_config(7);
+    let out = jobs(&["--json", "jobs", "--on", "local"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["results"], serde_json::json!([]), "{body}");
+    assert_eq!(body["summary"]["unreachable"], 0, "{body}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches(WARNING).count(), 1, "{stderr}");
+    assert!(!stdout(&out).contains("warning"), "{out:?}");
+
+    let out = jobs(&["jobs", "--on", "local"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(stdout(&out).contains("no active jobs"), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(WARNING),
+        "{out:?}"
+    );
+    assert!(
+        stale.join("ended").is_file(),
+        "a directory the sweep could not identify is left alone"
+    );
+
+    // No retention window, no sweep, and so nothing to warn about.
+    write_config(0);
+    let out = jobs(&["--json", "jobs", "--on", "local"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("pruning"),
+        "{out:?}"
     );
 }

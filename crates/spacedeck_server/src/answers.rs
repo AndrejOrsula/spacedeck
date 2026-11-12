@@ -462,6 +462,10 @@ pub struct Sessions {
     pub error: Option<String>,
     /// Every session found, host by host.
     pub sessions: Vec<SessionRow>,
+    /// Hosts that could not be asked, sorted by name. Absent when every host
+    /// answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<CancelUnreachable>,
     /// What was seen and what was not.
     pub summary: SessionCounts,
 }
