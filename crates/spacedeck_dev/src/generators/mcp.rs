@@ -196,7 +196,21 @@ a JSON-RPC error whose \
 `data.code` names it (`not_found`, `unknown_host`, `plan_refused`, `unreachable` with `host` and \
 `retryable`, ...). A `job_status` or `list_sessions` listing that reached no host is an `isError` \
 result carrying its own listing with `ok: false` and `code: \"unreachable\"`; a partial answer is \
-`ok: false` without a `code` and is not an error.\n";
+`ok: false` without a `code` and is not an error.\n\n\
+## Large answers\n\n\
+A tool answer carries its JSON twice, as `structuredContent` and as a text block. A result that \
+would pass 15 MiB keeps `structuredContent` whole and replaces the text with the notice \
+`{\"notice\":\"text_omitted\",\"read\":\"structuredContent\",\"result_bytes\":N,\"limit_bytes\":15728640}`, \
+so a `run` whose output reached the 8 MiB bound fits the 16 MiB one message may have in the \
+official SDK clients. An answer whose structured content alone passes that limit does \
+not fit: narrow the hosts, or submit a job and read its log by offset.\n\n\
+## Browser origins over HTTP\n\n\
+The served mount (`/mcp`) checks the `Origin` header before the token. A client that \
+sends none, as the SDK clients do, is admitted. A browser page is admitted when its origin is \
+the address the request was sent to (`Origin: https://deck.example` with `Host: deck.example`), \
+or when the operator declared it with `serve --mcp-origin <ORIGIN>`, which a page needs behind a \
+proxy that rewrites `Host`. Any other origin, `null` included, gets 403 with code `refused` and a \
+message naming the origin. The bearer token is required in every case.\n";
 
 /// The table of contents, which is also the answer to "what can this thing do".
 fn render_index(out: &mut String, tools: &[rmcp::model::Tool]) {

@@ -51,6 +51,9 @@ use spacedeck::job::JobId;
 
 use crate::state::{FaceError, Grant, Spacedeck};
 
+pub mod origin;
+pub use origin::McpOrigin;
+
 /// How the listener is configured.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -75,6 +78,11 @@ pub struct ServeOptions {
     /// is what tells a visitor the bundle is absent, and it has to keep working
     /// when it is.
     pub cockpit_dir: Option<std::path::PathBuf>,
+    /// Browser origins admitted to `/mcp` beside the listener's own.
+    ///
+    /// Needed only behind a proxy that rewrites `Host`; a client that sends no
+    /// `Origin` is admitted without it.
+    pub mcp_origins: Vec<McpOrigin>,
 }
 
 /// Errors that stop the listener before it starts.
@@ -181,6 +189,8 @@ struct Api {
     deck: Spacedeck,
     token: Arc<String>,
     readonly_token: Arc<Option<String>>,
+    /// Origins the operator declared for `/mcp`.
+    mcp_origins: Arc<[McpOrigin]>,
     /// How many upgraded sockets are still waiting to prove who they are.
     ///
     /// The upgrade itself cannot be authenticated: a browser's `WebSocket`
@@ -987,7 +997,18 @@ pub fn router_with_tokens(
     readonly_token: Option<String>,
     cockpit_dir: Option<std::path::PathBuf>,
 ) -> Router {
-    build_router(deck, token, readonly_token, cockpit_dir).0
+    build_router(deck, token, readonly_token, cockpit_dir, Vec::new()).0
+}
+
+/// Builds the router with origins declared for `/mcp`.
+///
+/// Public so a test can stand where a `Host`-rewriting proxy would.
+pub fn router_with_mcp_origins(
+    deck: Spacedeck,
+    token: String,
+    mcp_origins: Vec<McpOrigin>,
+) -> Router {
+    build_router(deck, token, None, None, mcp_origins).0
 }
 
 /// Builds the router, optionally serving a built cockpit bundle from disk.
@@ -996,7 +1017,7 @@ pub fn router_with_cockpit(
     token: String,
     cockpit_dir: Option<std::path::PathBuf>,
 ) -> Router {
-    build_router(deck, token, None, cockpit_dir).0
+    build_router(deck, token, None, cockpit_dir, Vec::new()).0
 }
 
 /// What ends the streams a router holds open, so a drain need not wait them out.
@@ -1011,11 +1032,13 @@ fn build_router(
     token: String,
     readonly_token: Option<String>,
     cockpit_dir: Option<std::path::PathBuf>,
+    mcp_origins: Vec<McpOrigin>,
 ) -> (Router, ShutdownHook) {
     let api = Api {
         deck,
         token: Arc::new(token),
         readonly_token: Arc::new(readonly_token),
+        mcp_origins: mcp_origins.into(),
         unauthenticated_sockets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         authenticated_sockets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         pending_peers: PeerSlots::default(),
@@ -1428,28 +1451,15 @@ fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
     // handler without the grant this mount inserts is refused rather than run
     //
     let deck = api.deck.clone().served_over_http();
-    // The same `Host` and `Origin` policy as the REST routes beside this mount.
-    // rmcp's default config (3.2 through 3.9) admits only
-    // `localhost`, `127.0.0.1` and `::1` as `Host`, which refused the documented deployment — a tailnet
-    // address or a MagicDNS name — with 403 while `/api/v1/*` on the same
-    // listener answered. That allowlist is a DNS-rebinding defence, and every
-    // request through this mount already needs the bearer token `guard_mcp`
-    // checks, which a rebinding page cannot hold. `Origin` is left unchecked
-    // (rmcp's empty allowlist) because the REST face has no CORS layer and no
-    // `Origin` check either: both are token-gated, and neither sends CORS
-    // headers, so a cross-origin page still cannot read an answer.
-    //
-    // The MCP transport specification says a server must validate `Origin`,
-    // and this one does not; that is a known residual, not an oversight. It is
-    // not exploitable as served: a page can reach this mount only with the
-    // bearer token in `Authorization`, and a cross-origin request carrying that
-    // header is not a simple request, so the browser sends a CORS preflight
-    // first — which this listener answers with no `Access-Control-Allow-*`
-    // header, so the browser never sends the real request. What is not done
-    // is matching `Origin` against `Host`: behind `tailscale serve` or another
-    // proxy the `Host` this listener sees may be rewritten, and nobody has
-    // verified what each proxy sends, so the check would refuse the deployment
-    // it was meant to protect.
+    // rmcp's default config (3.2 through 3.9) admits only `localhost`,
+    // `127.0.0.1` and `::1` as `Host`, which refused the documented
+    // deployment — a tailnet address or a MagicDNS name — with 403 while
+    // `/api/v1/*` on the same listener answered. That allowlist is a
+    // DNS-rebinding defence, and every request through this mount already
+    // needs the bearer token `guard_mcp` checks, which a rebinding page cannot
+    // hold. rmcp's `Origin` allowlist is off too, because it is a fixed list:
+    // `guard_mcp` applies this server's own `Origin` policy, which
+    // also admits the origin the request was sent to.
     let config =
         rmcp::transport::streamable_http_server::tower::StreamableHttpServerConfig::default()
             // Duplicated text/structured run output can exceed the SDK's
@@ -1487,6 +1497,9 @@ async fn guard_mcp(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    if let Err(response) = origin_admitted(&request, &api.mcp_origins) {
+        return *response;
+    }
     let grant = match authorised(request.headers(), &api) {
         Ok(grant) => grant,
         Err(response) => return *response,
@@ -1520,6 +1533,48 @@ async fn guard_mcp(
         })),
     )
         .into_response()
+}
+
+/// Applies the `Origin` policy of the MCP mount.
+///
+/// Before the token, so a page elsewhere is told the same thing whether or
+/// not the token it sent was right. A header that is not text is still an
+/// origin, and one nobody declared.
+#[cfg(feature = "mcp-http")]
+fn origin_admitted(
+    request: &axum::extract::Request,
+    declared: &[McpOrigin],
+) -> Result<(), Box<Response>> {
+    let headers = request.headers();
+    let origins: Vec<&str> = headers
+        .get_all(axum::http::header::ORIGIN)
+        .iter()
+        .map(|value| value.to_str().unwrap_or("(not text)"))
+        .collect();
+    // HTTP/2 carries the authority in the request target, not in `Host`.
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            request
+                .uri()
+                .authority()
+                .map(axum::http::uri::Authority::as_str)
+        });
+    origin::admit(&origins, host, declared).map_err(|reason| {
+        Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "ok": false,
+                    "code": "refused",
+                    "error": reason,
+                })),
+            )
+                .into_response(),
+        )
+    })
 }
 
 #[cfg(not(feature = "mcp-http"))]
@@ -3287,6 +3342,7 @@ pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), Se
         options.token,
         options.readonly_token,
         options.cockpit_dir,
+        options.mcp_origins,
     );
     // Registered before the first accept, so a signal that arrives while the
     // first connection is being served is not the default "terminate now".

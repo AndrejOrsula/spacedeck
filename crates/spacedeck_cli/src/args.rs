@@ -733,6 +733,16 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "DIR")]
     pub(super) cockpit: Option<std::path::PathBuf>,
 
+    /// A browser origin admitted to `/mcp` beside this server's own.
+    ///
+    /// A request to `/mcp` that names an `Origin` is refused unless that
+    /// origin is the address the request was sent to. Behind a proxy that
+    /// rewrites `Host`, the page's origin is the proxy's public name: declare
+    /// it here, as in `https://deck.example`. Repeat for more than one. A
+    /// client that sends no `Origin`, as the MCP SDKs do, needs none.
+    #[arg(long = "mcp-origin", value_name = "ORIGIN")]
+    pub(super) mcp_origins: Vec<spacedeck_server::http::McpOrigin>,
+
     /// Bind to a public address anyway.
     ///
     /// This listener reaches every host in the inventory, so binding it to the

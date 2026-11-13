@@ -2907,6 +2907,31 @@ fn serve_refuses_a_read_only_token_equal_to_the_full_one_before_binding() {
     assert!(!stderr.contains("serving on"), "{stderr}");
 }
 
+#[test]
+fn serve_refuses_a_malformed_mcp_origin_before_binding() {
+    // An origin with a path could never equal what a browser sends, so
+    // it would admit nothing while looking configured.
+    let out = spacedeck_with_serve_env(
+        &[("SPACEDECK_SERVE_TOKEN", "SERVE-SECRET-VALUE")],
+        &[
+            "serve",
+            "--addr",
+            "127.0.0.1:0",
+            "--mcp-origin",
+            "https://deck.example/",
+        ],
+        std::time::Duration::from_secs(20),
+    )
+    .expect("serve with a malformed origin kept running");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("`https://deck.example/` is not an origin"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("serving on"), "{stderr}");
+}
+
 // --- and the CLI usability review ----------
 
 /// A scratch directory of this test's own, removed when the test passes

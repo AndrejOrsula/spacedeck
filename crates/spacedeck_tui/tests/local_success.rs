@@ -38,12 +38,6 @@ const EXERCISE_TIMEOUT: Duration = Duration::from_secs(180);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(120);
 const CHILD_TIMEOUT: Duration = Duration::from_secs(300);
 
-struct Sentinel {
-    path: PathBuf,
-    present: bool,
-    bytes: Vec<u8>,
-}
-
 struct Fixture {
     root: PathBuf,
     home: PathBuf,
@@ -1066,52 +1060,6 @@ async fn run_isolated_child() {
     std::fs::remove_dir_all(env.root()).expect("remove isolated child root");
 }
 
-fn operator_sentinels() -> Vec<Sentinel> {
-    let mut bases = Vec::new();
-    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-        bases.push(PathBuf::from(path));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        bases.push(PathBuf::from(home).join(".local/state"));
-    }
-    bases.sort();
-    bases.dedup();
-    bases
-        .into_iter()
-        .flat_map(|base| {
-            [
-                base.join("spacedeck/audit.jsonl"),
-                base.join("spacedeck/usage.tsv"),
-                base.join("spacedeck/ledger.jsonl"),
-            ]
-        })
-        .map(|path| Sentinel {
-            present: path.is_file(),
-            bytes: std::fs::read(&path).unwrap_or_default(),
-            path,
-        })
-        .collect()
-}
-
-fn assert_operator_sentinels(sentinels: &[Sentinel]) {
-    for sentinel in sentinels {
-        assert_eq!(
-            sentinel.present,
-            sentinel.path.is_file(),
-            "operator sentinel presence changed: {}",
-            sentinel.path.display()
-        );
-        if sentinel.present {
-            assert_eq!(
-                sentinel.bytes,
-                std::fs::read(&sentinel.path).expect("read operator sentinel"),
-                "operator sentinel changed: {}",
-                sentinel.path.display()
-            );
-        }
-    }
-}
-
 /// Installed by a child process so this process never holds a writable
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
@@ -1150,9 +1098,12 @@ fn toml_string(text: &str) -> String {
 #[tokio::test]
 async fn local_native_success_paths() {
     if std::env::var_os("SPACEDECK_TUI_NATIVE_LOCAL_CHILD").is_none() {
-        let sentinels = operator_sentinels();
+        // The account's real state: the child must not touch it. Another
+        // session may append its own records meanwhile, so only a rewrite or
+        // a removal fails.
+        let sentinels = spacedeck_test_support::Sentinels::capture_operator();
         run_isolated_child().await;
-        assert_operator_sentinels(&sentinels);
+        sentinels.assert_only_appended();
         return;
     }
 

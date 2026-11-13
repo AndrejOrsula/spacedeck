@@ -1410,11 +1410,65 @@ fn coded_tool_result(
             }) {
                 answer.is_error = Some(true);
             }
+            keep_within_answer_budget(&mut answer);
             Ok(rmcp::model::CallToolResponse::Complete(answer))
         }
         Ok(answer) => Ok(answer),
         Err(error) => Err(with_error_code(error)),
     }
+}
+
+/// The serialized size past which a tool result stops repeating its
+/// structured content as text.
+///
+/// The official SDK clients accept one message of at most 16 MiB; the
+/// difference is room for the JSON-RPC envelope and the transport's framing.
+const ANSWER_BUDGET_BYTES: usize = 15 * 1024 * 1024;
+
+/// Replaces the text blocks of an over-budget result with a short notice.
+///
+/// A tool answer travels twice in one result, as `structuredContent` and as
+/// the same JSON in a text block, so one stream at the 8 MiB output bound made
+/// a message no official client would read. The structured content is the
+/// contract and stays whole; the text says where to read it. A result with
+/// no structured content keeps its text, since nothing else carries it.
+fn keep_within_answer_budget(answer: &mut rmcp::model::CallToolResult) {
+    if answer.structured_content.is_none() {
+        return;
+    }
+    let result_bytes = serialized_len(answer);
+    if result_bytes <= ANSWER_BUDGET_BYTES {
+        return;
+    }
+    answer.content = vec![rmcp::model::ContentBlock::text(
+        serde_json::json!({
+            "notice": "text_omitted",
+            "read": "structuredContent",
+            "result_bytes": result_bytes,
+            "limit_bytes": ANSWER_BUDGET_BYTES,
+        })
+        .to_string(),
+    )];
+}
+
+/// The length of a value's compact JSON, counted without building it.
+fn serialized_len(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A value that fails to serialize here fails again when it is sent, and
+    // that failure is the one the caller sees; what was counted so far is
+    // only ever compared with the budget.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 /// The sentence of rmcp's argument-deserialization result, when that is what

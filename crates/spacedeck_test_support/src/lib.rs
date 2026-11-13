@@ -409,6 +409,47 @@ impl Sentinels {
             .collect()
     }
 
+    /// The files that vanished or whose earlier bytes changed since the
+    /// snapshot. A file that only grew, or that did not exist and now does,
+    /// is not listed: that is another session on the account appending its
+    /// own records.
+    ///
+    /// # Panics
+    ///
+    /// When a file exists but cannot be read.
+    #[must_use]
+    pub fn rewritten(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|(path, before)| match (before, read(path)) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(before), Some(now)) => !now.starts_with(before),
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Asserts that every snapshotted file still begins with the bytes it
+    /// had. For the account's live state, where [`Self::assert_unchanged`]
+    /// fails whenever anyone else uses the CLI meanwhile.
+    ///
+    /// # Panics
+    ///
+    /// Naming every file that vanished or was rewritten.
+    pub fn assert_only_appended(&self) {
+        let rewritten = self.rewritten();
+        assert!(
+            rewritten.is_empty(),
+            "state files rewritten or removed: {}",
+            rewritten
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
     /// Asserts that no snapshotted file changed.
     ///
     /// # Panics
@@ -917,6 +958,33 @@ mod tests {
             sentinels.changed(),
             ["audit.jsonl", "usage.tsv", "ledger.jsonl"].map(|name| state.join(name))
         );
+        let _ = std::fs::remove_dir_all(env.root());
+    }
+
+    /// Another session on the account appends records; nothing but an
+    /// append, or a file that did not exist yet, is taken for that.
+    #[test]
+    fn sentinels_tell_an_append_from_a_rewrite() {
+        let env = PrivateEnv::new("support-sentinels-append");
+        let state = env.state_home().join("spacedeck");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("audit.jsonl"), "one\n").unwrap();
+        std::fs::write(state.join("ledger.jsonl"), "kept\n").unwrap();
+        let sentinels = env.sentinels();
+
+        std::fs::write(state.join("audit.jsonl"), "one\ntwo\n").unwrap();
+        std::fs::write(state.join("usage.tsv"), "new\n").unwrap();
+        assert_eq!(sentinels.rewritten(), Vec::<PathBuf>::new());
+        sentinels.assert_only_appended();
+
+        std::fs::write(state.join("audit.jsonl"), "ONE\ntwo\n").unwrap();
+        assert_eq!(sentinels.rewritten(), [state.join("audit.jsonl")]);
+        std::fs::write(state.join("audit.jsonl"), "on").unwrap();
+        assert_eq!(sentinels.rewritten(), [state.join("audit.jsonl")]);
+        std::fs::write(state.join("audit.jsonl"), "one\n").unwrap();
+        std::fs::remove_file(state.join("ledger.jsonl")).unwrap();
+        assert_eq!(sentinels.rewritten(), [state.join("ledger.jsonl")]);
+        assert!(std::panic::catch_unwind(|| sentinels.assert_only_appended()).is_err());
         let _ = std::fs::remove_dir_all(env.root());
     }
 }

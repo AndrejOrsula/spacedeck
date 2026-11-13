@@ -77,6 +77,14 @@ merely because the watching client disappeared.
 
 Every refusal carries a `code` from `errors.md`. An argument that does not deserialize — a missing field, a misspelled one, a value of the wrong type — is a tool result with `isError: true`, the channel the MCP specification gives input validation so a model can correct its call; its text begins `invalid_arguments: ` and names the problem, and it carries no `structuredContent`, which would have to match the tool's `outputSchema`. Every other refusal is a JSON-RPC error whose `data.code` names it (`not_found`, `unknown_host`, `plan_refused`, `unreachable` with `host` and `retryable`, ...). A `job_status` or `list_sessions` listing that reached no host is an `isError` result carrying its own listing with `ok: false` and `code: "unreachable"`; a partial answer is `ok: false` without a `code` and is not an error.
 
+## Large answers
+
+A tool answer carries its JSON twice, as `structuredContent` and as a text block. A result that would pass 15 MiB keeps `structuredContent` whole and replaces the text with the notice `{"notice":"text_omitted","read":"structuredContent","result_bytes":N,"limit_bytes":15728640}`, so a `run` whose output reached the 8 MiB bound fits the 16 MiB one message may have in the official SDK clients. An answer whose structured content alone passes that limit does not fit: narrow the hosts, or submit a job and read its log by offset.
+
+## Browser origins over HTTP
+
+The served mount (`/mcp`) checks the `Origin` header before the token. A client that sends none, as the SDK clients do, is admitted. A browser page is admitted when its origin is the address the request was sent to (`Origin: https://deck.example` with `Host: deck.example`), or when the operator declared it with `serve --mcp-origin <ORIGIN>`, which a page needs behind a proxy that rewrites `Host`. Any other origin, `null` included, gets 403 with code `refused` and a message naming the origin. The bearer token is required in every case.
+
 ## The tools
 
 | Tool | Reads or writes | What it does |

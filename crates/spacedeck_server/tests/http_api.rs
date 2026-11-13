@@ -1783,6 +1783,139 @@ async fn a_malformed_job_id_is_refused_rather_than_becoming_a_path() {
     assert!(body["error"].as_str().unwrap().contains("job id"), "{body}");
 }
 
+/// An `initialize` for `/mcp` as a client behind `host` would send it, with a
+/// valid token unless `token` is false, and each `Origin` given.
+#[cfg(feature = "mcp-http")]
+fn mcp_initialize(host: &str, token: bool, origins: &[&str]) -> Request<Body> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "probe", "version": "1"}
+        }
+    });
+    let mut request = Request::builder()
+        .uri("/mcp")
+        .method("POST")
+        .header("Host", host)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+    if token {
+        request = request.header("Authorization", format!("Bearer {TOKEN}"));
+    }
+    for origin in origins {
+        request = request.header("Origin", *origin);
+    }
+    request.body(Body::from(body.to_string())).unwrap()
+}
+
+#[cfg(feature = "mcp-http")]
+async fn mcp_status(router: axum::Router, request: Request<Body>) -> (StatusCode, String) {
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(feature = "mcp-http")]
+#[tokio::test]
+async fn the_mcp_mount_admits_its_own_origin_and_a_client_that_sends_none() {
+    // A browser page served by this listener names the listener as its
+    // origin; an SDK client names nothing.
+    for (n, (case, host, origins)) in [
+        ("none", "localhost", &[][..]),
+        ("same", "localhost:7878", &["http://localhost:7878"][..]),
+        (
+            "same, other case",
+            "Edge.Example",
+            &["https://edge.example"][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, body) = mcp_status(
+            router(deck(&format!("mcp-origin-ok-{n}")), TOKEN.to_owned()),
+            mcp_initialize(host, true, origins),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    }
+}
+
+#[cfg(feature = "mcp-http")]
+#[tokio::test]
+async fn the_mcp_mount_refuses_another_sites_origin_whatever_the_token() {
+    // 403 `refused`, decided before the token is looked at, so a page
+    // elsewhere learns nothing about whether its token was right.
+    for (n, (case, token, origins)) in [
+        ("another site", true, &["https://evil.example"][..]),
+        ("another port", true, &["http://localhost:9999"][..]),
+        ("opaque", true, &["null"][..]),
+        (
+            "two headers",
+            true,
+            &["http://localhost:7878", "https://evil.example"][..],
+        ),
+        ("no token", false, &["https://evil.example"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, body) = mcp_status(
+            router(deck(&format!("mcp-origin-no-{n}")), TOKEN.to_owned()),
+            mcp_initialize("localhost:7878", token, origins),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["code"], "refused", "{case}: {body}");
+        assert_eq!(body["ok"], false, "{case}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("--mcp-origin"), "{case}: {error}");
+    }
+}
+
+#[cfg(feature = "mcp-http")]
+#[tokio::test]
+async fn a_declared_origin_is_admitted_behind_a_proxy_that_rewrites_host() {
+    // The proxy hands this listener `Host: 127.0.0.1:7878`, and the
+    // browser's origin is the proxy's public name.
+    let declared = || {
+        vec![
+            "https://edge.example"
+                .parse::<spacedeck_server::http::McpOrigin>()
+                .unwrap(),
+        ]
+    };
+    let served = |name: &str| {
+        spacedeck_server::http::router_with_mcp_origins(deck(name), TOKEN.to_owned(), declared())
+    };
+    let (status, body) = mcp_status(
+        served("mcp-origin-declared"),
+        mcp_initialize("127.0.0.1:7878", true, &["https://Edge.Example"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Declaring one origin admits that one, not its neighbours, and does not
+    // stand in for the token.
+    let (status, body) = mcp_status(
+        served("mcp-origin-neighbour"),
+        mcp_initialize("127.0.0.1:7878", true, &["http://edge.example"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = mcp_status(
+        served("mcp-origin-declared-no-token"),
+        mcp_initialize("127.0.0.1:7878", false, &["https://edge.example"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
 #[cfg(feature = "mcp-http")]
 #[tokio::test]
 async fn the_mcp_mount_needs_the_token_too() {

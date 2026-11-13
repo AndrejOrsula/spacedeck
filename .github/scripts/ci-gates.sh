@@ -196,6 +196,25 @@ cleanup_ci_roots() {
     return "$status"
 }
 
+# Names every Cargo configuration file above the checkout. Keys there that
+# the environment cannot outrank (profiles, aliases, `net`) still apply, and
+# the gate log is where a reader of its evidence can see that.
+report_parent_cargo_config() {
+    local dir file
+    dir="$(dirname -- "$ROOT")"
+    while :; do
+        for file in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
+            if [[ -f "$file" ]]; then
+                printf 'parent Cargo configuration in effect: %s\n' "$file"
+            fi
+        done
+        if [[ "$dir" == / ]]; then
+            break
+        fi
+        dir="$(dirname -- "$dir")"
+    done
+}
+
 setup_ci_environment() {
     if [[ -n "${SPACEDECK_CI_ROOT:-}" ]]; then
         [[ -d "$SPACEDECK_CI_ROOT" && -d "${TMPDIR:-}" ]] || {
@@ -250,6 +269,15 @@ setup_ci_environment() {
         export CARGO_TARGET_DIR="${SPACEDECK_CI_TARGET_DIR:-$CI_ROOT/target}"
     fi
     export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
+    # A checkout below an account's HOME also inherits that account's
+    # `.cargo/config.toml`: Cargo finds it by walking up from the working
+    # directory, whatever CARGO_HOME says. The environment outranks
+    # every config file, so an explicit RUSTFLAGS, empty unless the caller set
+    # one, keeps a parent's `rustflags` (a host-specific linker,
+    # `-Ctarget-cpu=native`) out of what the gate compiles. This workspace's
+    # own configuration sets none.
+    export RUSTFLAGS="${RUSTFLAGS-}"
+    report_parent_cargo_config
     export TMPDIR="$CI_TMPDIR" TMP="$CI_TMPDIR" TEMP="$CI_TMPDIR"
     export PATH="$(tool_root)/bin:$PATH"
     mkdir -p "$(tool_root)/bin"

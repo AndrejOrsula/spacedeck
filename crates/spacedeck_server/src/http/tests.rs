@@ -196,6 +196,7 @@ async fn a_public_bind_is_refused_and_an_empty_token_is_refused_first() {
             readonly_token: None,
             allow_public_bind: true,
             cockpit_dir: None,
+            mcp_origins: Vec::new(),
         },
     )
     .await
@@ -210,6 +211,7 @@ async fn a_public_bind_is_refused_and_an_empty_token_is_refused_first() {
             readonly_token: None,
             allow_public_bind: false,
             cockpit_dir: None,
+            mcp_origins: Vec::new(),
         },
     )
     .await
@@ -225,6 +227,7 @@ fn a_token_the_first_frame_cannot_carry_is_refused_before_binding() {
         readonly_token,
         allow_public_bind: false,
         cockpit_dir: None,
+        mcp_origins: Vec::new(),
     };
     let longest = "t".repeat(MAX_CLIENT_FRAME_BYTES);
     let longest_readonly = "r".repeat(MAX_CLIENT_FRAME_BYTES);
@@ -264,6 +267,7 @@ fn a_read_only_token_equal_to_the_full_one_is_refused_before_binding() {
         readonly_token: readonly_token.map(str::to_owned),
         allow_public_bind: false,
         cockpit_dir: None,
+        mcp_origins: Vec::new(),
     };
     assert_eq!(
         super::check_servable(&options(Some("full"))),

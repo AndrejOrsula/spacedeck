@@ -30,11 +30,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::process::Command as TokioCommand;
 
-// No case drives output at the 8 MiB bound: that answer carries the stream
-// twice, as text and as structured content, and passes the 16 MiB the SDK's
-// default limits accept for one message (stdio line and HTTP JSON body). The
-// server side of that bound is pinned in `spacedeck_server/tests/mcp_http.rs`.
-const FULL_STDIO_CASES: [&str; 10] = [
+// `bounded_8mib_output` drives output at the 8 MiB bound through the SDK's
+// default limits, which accept 16 MiB for one message (stdio line and HTTP
+// JSON body): the answer keeps the stream in its structured content and
+// carries a notice instead of repeating it as text.
+const FULL_STDIO_CASES: [&str; 11] = [
     "negotiation_catalog",
     "observations",
     "successful_run",
@@ -45,6 +45,7 @@ const FULL_STDIO_CASES: [&str; 10] = [
     "reconnect_resume",
     "cancellation",
     "positive_replay_missing_record_refusal",
+    "bounded_8mib_output",
 ];
 const READONLY_HTTP_CASES: [&str; 4] = [
     "negotiation_catalog",
@@ -52,7 +53,7 @@ const READONLY_HTTP_CASES: [&str; 4] = [
     "job_and_log_reads",
     "mutation_refusal",
 ];
-const FULL_HTTP_CASES: [&str; 10] = FULL_STDIO_CASES;
+const FULL_HTTP_CASES: [&str; 11] = FULL_STDIO_CASES;
 const TOKEN: &str = "packaged-mcp-full-grant-fixture-token";
 const READONLY_TOKEN: &str = "packaged-mcp-readonly-fixture-token";
 // An upper bound per SDK call; a submit took over 45 s on a loaded gate host.
@@ -513,6 +514,22 @@ async fn call(
     name: &str,
     arguments: Value,
 ) -> Value {
+    let (structured, text_json) = call_parts(client, schemas, name, arguments).await;
+    assert_eq!(
+        text_json, structured,
+        "{name}: text and structured answers differ"
+    );
+    structured
+}
+
+/// A successful tool call: its schema-checked structured content, and its
+/// text block parsed as JSON.
+async fn call_parts(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    schemas: &BTreeMap<String, Value>,
+    name: &str,
+    arguments: Value,
+) -> (Value, Value) {
     let schema_document = schemas
         .get(name)
         .unwrap_or_else(|| panic!("missing schema {name}"));
@@ -536,12 +553,8 @@ async fn call(
         .find_map(|content| content.as_text().map(|content| content.text.as_str()))
         .unwrap_or_else(|| panic!("{name} omitted text answer: {answer:?}"));
     let text_json: Value = serde_json::from_str(text)
-        .unwrap_or_else(|error| panic!("{name} text answer is not JSON: {error}: {text}"));
-    assert_eq!(
-        text_json, structured,
-        "{name}: text and structured answers differ"
-    );
-    structured
+        .unwrap_or_else(|error| panic!("{name} text answer is not JSON: {error}"));
+    (structured, text_json)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -864,6 +877,43 @@ async fn exercise_full_grant(
         transport,
         "positive_replay_missing_record_refusal",
         json!({"replayed":true,"missing_refused":true}),
+    ));
+
+    // Last, so the replay above repeats a small run rather than this one:
+    // output at the production 8 MiB boundary; command uses the isolated
+    // system Python and no network or external host. The stream arrives whole
+    // in the structured content; the text block names it instead of repeating
+    // it, which is what lets the answer through the SDK's default limits.
+    let (overflow, notice) = call_parts(
+        &client,
+        &schemas,
+        "run",
+        run_args(
+            json!("local"),
+            &["/usr/bin/python3", "-c", "print('X' * 8388609, end='')"],
+        ),
+    )
+    .await;
+    let row = overflow["folded"]
+        .as_array()
+        .and_then(|rows| rows.first())
+        .expect("folded run result");
+    assert_eq!(row["stdout"].as_str().unwrap().len(), 8 * 1024 * 1024);
+    assert!(
+        row["stderr"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("output passed 8388608 bytes"),
+        "expected visible output-bound notice; stdout bytes={}, stderr={:?}",
+        row["stdout"].as_str().map_or(0, str::len),
+        row["stderr"].as_str().unwrap_or_default()
+    );
+    assert_eq!(notice["notice"], "text_omitted", "{notice}");
+    assert_eq!(notice["read"], "structuredContent", "{notice}");
+    outcomes.push(case_record(
+        transport,
+        "bounded_8mib_output",
+        json!({"stdout_bytes":8*1024*1024,"schema_valid":true,"text":"notice"}),
     ));
 
     fixture.assert_preserved();
@@ -1576,7 +1626,7 @@ async fn sdk_acceptance() {
     actual_ids.sort();
     assert_eq!(
         actual_ids, expected_ids,
-        "all 24 explicit case identities ran once"
+        "all 26 explicit case identities ran once"
     );
     let evidence_dir = std::env::var_os("SPACEDECK_PACKAGED_MCP_EVIDENCE")
         .map_or_else(|| stdio_fixture.root.join("evidence"), PathBuf::from);
@@ -1602,7 +1652,7 @@ async fn sdk_acceptance() {
         "transcript_sha256":transcript_sha256,
         "transcript_entries":transcript.as_array().map_or(0,Vec::len),
         "outcomes":outcomes,
-        "limitations":["an answer over 16 MiB, which one stream at the 8 MiB output bound produces, is not accepted by the SDK default limits and is not exercised","large SSE events beyond the default limit are not accepted","intermediate first output behavior is not asserted","token retry/replay after an ambiguous transport failure is not exercised"]
+        "limitations":["an answer whose structured content alone passes 16 MiB (both streams at the 8 MiB output bound, or several hosts) is not accepted by the SDK default limits and is not exercised","large SSE events beyond the default limit are not accepted","intermediate first output behavior is not asserted","token retry/replay after an ambiguous transport failure is not exercised"]
     });
     std::fs::write(
         evidence_dir.join("packaged-mcp.json"),

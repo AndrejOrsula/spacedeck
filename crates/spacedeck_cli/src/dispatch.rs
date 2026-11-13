@@ -397,6 +397,7 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
         readonly_token,
         allow_public_bind: args.allow_public_bind,
         cockpit_dir: args.cockpit.clone(),
+        mcp_origins: args.mcp_origins.clone(),
     };
     // Checked before the configuration loads and before the banner: a
     // missing or doubled token and a public bind all stop the listener, and

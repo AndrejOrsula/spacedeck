@@ -40,7 +40,7 @@ if (( workspace_test )); then
     if [[ -d "${TMPDIR:-}" ]]; then
         tmp_mode="$(stat -c '%a' -- "$TMPDIR")"
     fi
-    printf 'args=%s|TMPDIR=%s|TMPDIR_MODE=%s|HOME=%s|CARGO_HOME=%s|RUSTUP_HOME=%s|CARGO_TARGET_DIR=%s|RUSTUP_TOOLCHAIN=%s|XDG_CONFIG_HOME=%s|XDG_CACHE_HOME=%s|XDG_STATE_HOME=%s|XDG_DATA_HOME=%s|XDG_RUNTIME_DIR=%s|XDG_CONFIG_DIRS=%s|XDG_DATA_DIRS=%s|SPACEDECK_CI_ROOT=%s|NPM_CONFIG_CACHE=%s|SCCACHE_DIR=%s|RUSTC_WRAPPER=%s|RUSTC_WORKSPACE_WRAPPER=%s\n' \
+    printf 'args=%s|TMPDIR=%s|TMPDIR_MODE=%s|HOME=%s|CARGO_HOME=%s|RUSTUP_HOME=%s|CARGO_TARGET_DIR=%s|RUSTUP_TOOLCHAIN=%s|XDG_CONFIG_HOME=%s|XDG_CACHE_HOME=%s|XDG_STATE_HOME=%s|XDG_DATA_HOME=%s|XDG_RUNTIME_DIR=%s|XDG_CONFIG_DIRS=%s|XDG_DATA_DIRS=%s|SPACEDECK_CI_ROOT=%s|NPM_CONFIG_CACHE=%s|SCCACHE_DIR=%s|RUSTC_WRAPPER=%s|RUSTC_WORKSPACE_WRAPPER=%s|RUSTFLAGS=%s\n' \
         "$*" "${TMPDIR-<absent>}" "$tmp_mode" "${HOME-<absent>}" \
         "${CARGO_HOME-<absent>}" "${RUSTUP_HOME-<absent>}" \
         "${CARGO_TARGET_DIR-<absent>}" "${RUSTUP_TOOLCHAIN-<absent>}" \
@@ -49,7 +49,8 @@ if (( workspace_test )); then
         "${XDG_RUNTIME_DIR-<absent>}" "${XDG_CONFIG_DIRS-<absent>}" \
         "${XDG_DATA_DIRS-<absent>}" "${SPACEDECK_CI_ROOT-<absent>}" \
         "${NPM_CONFIG_CACHE-<absent>}" "${SCCACHE_DIR-<absent>}" \
-        "${RUSTC_WRAPPER-<absent>}" "${RUSTC_WORKSPACE_WRAPPER-<absent>}" >> "$FAKE_CARGO_LOG"
+        "${RUSTC_WRAPPER-<absent>}" "${RUSTC_WORKSPACE_WRAPPER-<absent>}" \
+        "${RUSTFLAGS-<absent>}" >> "$FAKE_CARGO_LOG"
     if [[ -z "${TMPDIR:-}" || ! -d "$TMPDIR" ]]; then
         printf 'workspace test did not receive an existing TMPDIR\n' >&2
         exit 91
@@ -263,9 +264,12 @@ class CiGatesTests(unittest.TestCase):
                 finally:
                     self.cleanup_fixture(temporary, root)
 
-    def fixture(self) -> tuple[tempfile.TemporaryDirectory[str], Path, dict[str, str]]:
+    def fixture(
+        self, below: str = ""
+    ) -> tuple[tempfile.TemporaryDirectory[str], Path, dict[str, str]]:
+        """A fake checkout; `below` nests it under that path of the temporary root."""
         temporary = tempfile.TemporaryDirectory(prefix="spacedeck-ci-case-", dir="/tmp")
-        root = Path(temporary.name)
+        root = Path(temporary.name) / below
         script = root / ".github" / "scripts" / "ci-gates.sh"
         (root / ".github" / "scripts" / "tests").mkdir(parents=True)
         # The gate's own unittest discovery must find a test: Python 3.12 and
@@ -471,6 +475,37 @@ class CiGatesTests(unittest.TestCase):
         )
         for name in ("XDG_CONFIG_DIRS", "XDG_DATA_DIRS"):
             self.assertTrue(Path(environment[name]).is_dir())
+
+    def test_parent_cargo_rustflags_are_outranked_and_the_file_is_named(self) -> None:
+        """A checkout below an account's HOME inherits Cargo configuration from that HOME."""
+        temporary, root, environment = self.fixture(below="account/work/checkout")
+        try:
+            parent = root.parent.parent / ".cargo" / "config.toml"
+            parent.parent.mkdir()
+            parent.write_text(
+                '[target.x86_64-unknown-linux-gnu]\nrustflags = ["-Ctarget-cpu=native"]\n',
+                encoding="utf-8",
+            )
+            environment.pop("RUSTFLAGS", None)
+            result = self.run_gate(root, environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Set, and empty: Cargo ranks the variable above every config file.
+            self.assertEqual(self.workspace_record(environment)["RUSTFLAGS"], "")
+            self.assertIn(f"parent Cargo configuration in effect: {parent}\n", result.stdout)
+            self.assertNotIn(str(root / ".cargo"), result.stdout)
+        finally:
+            self.cleanup_fixture(temporary, root)
+
+    def test_a_callers_rustflags_are_kept(self) -> None:
+        temporary, root, environment = self.fixture()
+        try:
+            environment["RUSTFLAGS"] = "--cfg caller"
+            result = self.run_gate(root, environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.workspace_record(environment)["RUSTFLAGS"], "--cfg caller")
+            self.assertNotIn("parent Cargo configuration in effect", result.stdout)
+        finally:
+            self.cleanup_fixture(temporary, root)
 
     def test_absent_tmpdir_gets_private_short_mode_700_cleanup_and_context(self) -> None:
         temporary, root, environment = self.fixture()

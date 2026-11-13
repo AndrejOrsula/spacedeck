@@ -29,6 +29,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TOKEN: &str = "correct-horse-battery-staple";
 const OVERFLOW_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+/// The result size past which the text block stops repeating the structured
+/// content.
+const ANSWER_BUDGET_BYTES: u64 = 15 * 1024 * 1024;
+/// What the official Rust SDK accepts for one message.
+const SDK_MESSAGE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const OVERFLOW_MARKER: &str = "spacedeck: output passed 8388608 bytes and was truncated\n";
 
 #[derive(Clone)]
@@ -404,7 +409,8 @@ fn header(head: &str, name: &str) -> Option<String> {
 }
 
 /// The exact answer to the 8 MiB `run`: one JSON body, the stream whole in
-/// the structured content and again in the text block.
+/// the structured content, and a short notice as the text block because
+/// repeating the stream would pass the answer budget.
 fn check_eight_mib_answer(headers: &str, body: &[u8]) -> Result<(), String> {
     if header(headers, "content-type").as_deref() != Some("application/json") {
         return Err(format!("8 MiB run was not answered as JSON: {headers}"));
@@ -442,10 +448,21 @@ fn check_eight_mib_answer(headers: &str, body: &[u8]) -> Result<(), String> {
     let text = answer["content"][0]["text"]
         .as_str()
         .ok_or_else(|| "8 MiB run omitted its text JSON content".to_owned())?;
-    let text_value: serde_json::Value = serde_json::from_str(text)
+    let notice: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| format!("8 MiB text content was not JSON: {error}"))?;
-    if text_value != *structured {
-        return Err("full text JSON differed from structured content".to_owned());
+    let repeated = notice["result_bytes"].as_u64().unwrap_or(0);
+    if notice["notice"] != "text_omitted"
+        || notice["read"] != "structuredContent"
+        || notice["limit_bytes"] != ANSWER_BUDGET_BYTES
+        || repeated <= ANSWER_BUDGET_BYTES
+    {
+        return Err(format!("8 MiB text block was not the notice: {notice}"));
+    }
+    if body.len() >= SDK_MESSAGE_LIMIT_BYTES {
+        return Err(format!(
+            "8 MiB run answer is {} bytes, over the SDK's message limit",
+            body.len()
+        ));
     }
     Ok(())
 }
@@ -477,11 +494,10 @@ async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
     let uri = format!("http://{bound}/mcp");
 
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        // The answer is read off the socket rather than through rmcp's client:
-        // since 3.9 that client refuses a JSON body over 16 MiB
-        // (RUSTSEC-2026-0462), and this answer carries the 8 MiB twice, as
-        // text and as structured content. What is pinned here is what the
-        // server sends.
+        // First the exact bytes off the socket, then the same call through
+        // the official SDK client, which refuses a JSON body over 16 MiB
+        // (since 3.9, RUSTSEC-2026-0462) and so could not read this answer
+        // while it carried the 8 MiB twice.
         let address = uri
             .strip_prefix("http://")
             .and_then(|uri| uri.strip_suffix("/mcp"))
@@ -515,6 +531,20 @@ async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
             .await
             .map_err(|error| format!("handshake failed: {error}"))?;
         let result = async {
+            let mut arguments = serde_json::Map::new();
+            arguments.insert("hosts".to_owned(), serde_json::json!("h1"));
+            arguments.insert("command".to_owned(), serde_json::json!(["true"]));
+            let answer = client
+                .call_tool(CallToolRequestParams::new("run").with_arguments(arguments))
+                .await
+                .map_err(|error| format!("the SDK client did not get the 8 MiB run: {error}"))?;
+            let structured = serde_json::to_value(&answer.structured_content)
+                .map_err(|error| format!("structured content: {error}"))?;
+            if structured["folded"][0]["stdout"].as_str().map(str::len)
+                != Some(OVERFLOW_STDOUT_BYTES)
+            {
+                return Err("the SDK client did not receive the whole stream".to_owned());
+            }
             let tools = client
                 .list_tools(None)
                 .await

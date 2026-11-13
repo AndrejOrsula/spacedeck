@@ -3209,3 +3209,64 @@ async fn a_partial_cancel_is_not_ok_and_counts_what_did_not_stop() {
     assert!(json.get("unreachable").is_none(), "{json}");
     let _ = std::fs::remove_dir_all(base);
 }
+
+/// A structured result whose serialized size is exactly `bytes`, padded
+/// through its text block.
+fn result_of_size(bytes: usize) -> rmcp::model::CallToolResult {
+    let mut result = rmcp::model::CallToolResult::structured(serde_json::json!({"ok": true}));
+    result.content = vec![rmcp::model::ContentBlock::text(String::new())];
+    let padding = bytes - super::serialized_len(&result);
+    result.content = vec![rmcp::model::ContentBlock::text("X".repeat(padding))];
+    assert_eq!(super::serialized_len(&result), bytes);
+    result
+}
+
+/// The text block repeats the answer up to the budget and not one byte
+/// past it, and the structured content is never touched.
+#[test]
+fn an_answer_over_the_budget_keeps_its_structure_and_names_it_in_the_text() {
+    let budget = super::ANSWER_BUDGET_BYTES;
+    let Ok(rmcp::model::CallToolResponse::Complete(kept)) =
+        super::coded_tool_result(Ok(result_of_size(budget).into()))
+    else {
+        panic!("a tool result stays one");
+    };
+    assert_eq!(super::serialized_len(&kept), budget, "at the budget");
+
+    let Ok(rmcp::model::CallToolResponse::Complete(shortened)) =
+        super::coded_tool_result(Ok(result_of_size(budget + 1).into()))
+    else {
+        panic!("a tool result stays one");
+    };
+    assert_eq!(
+        shortened.structured_content,
+        Some(serde_json::json!({"ok": true}))
+    );
+    assert_eq!(shortened.content.len(), 1);
+    let notice: Value =
+        serde_json::from_str(&shortened.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        notice,
+        serde_json::json!({
+            "notice": "text_omitted",
+            "read": "structuredContent",
+            "result_bytes": budget + 1,
+            "limit_bytes": budget,
+        })
+    );
+}
+
+/// A refusal has only its text, so no size takes that away.
+#[test]
+fn a_result_without_structure_keeps_its_text_at_any_size() {
+    let text = "Y".repeat(super::ANSWER_BUDGET_BYTES + 1);
+    let Ok(rmcp::model::CallToolResponse::Complete(result)) =
+        super::coded_tool_result(Ok(rmcp::model::CallToolResult::error(vec![
+            rmcp::model::ContentBlock::text(text.clone()),
+        ])
+        .into()))
+    else {
+        panic!("a tool result stays one");
+    };
+    assert_eq!(result.content[0].as_text().unwrap().text, text);
+}
