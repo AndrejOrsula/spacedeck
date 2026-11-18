@@ -1,9 +1,21 @@
 //! Tests for the `job` detail view.
 
 use super::{JobDetailView, LIFECYCLE_ROWS};
-use crate::job_cmds::test_support::{FOLLOW_JOB_ID, test_host};
-use spacedeck::job::{JobId, JobStatus};
+use crate::job_cmds::test_support;
+use crate::job_cmds::test_support::FOLLOW_JOB_ID;
+use spacedeck::job;
+use spacedeck::job::{JobId, JobStatus, LifecycleEvent, LifecycleJournal};
+use spacedeck::job_diagnostics::TelemetryContext;
 use spacedeck::jobs::JobClient;
+use spacedeck::launch::JobOutcomeRecord;
+#[cfg(unix)]
+use spacedeck::transport::LocalTransport;
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::process;
 
 /// A job directory on a local state root holding `events.jsonl`, read
 /// back through the same `outcome` call `job <id>` makes.
@@ -13,30 +25,26 @@ use spacedeck::jobs::JobClient;
 async fn stored_job_outcome(
     label: &str,
     journal: Option<&str>,
-) -> (
-    spacedeck::launch::JobOutcomeRecord,
-    JobId,
-    std::path::PathBuf,
-) {
+) -> (JobOutcomeRecord, JobId, PathBuf) {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-cli-job-events-{label}-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("test root");
-    let mut host = test_host("local");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("test root");
+    let mut host = test_support::test_host("local");
     host.state_root = Some(root.join("state").to_string_lossy().into_owned());
     let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
 
-    let transport = spacedeck::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let context = client.context(&host).await.expect("local context");
-    let dir = std::path::PathBuf::from(context.state_root.job_dir(&id));
-    std::fs::create_dir_all(&dir).expect("job dir");
-    std::fs::write(dir.join("status"), "exited:0\n").expect("status");
-    std::fs::write(dir.join("result_line"), "loss=0.5\n").expect("result");
+    let dir = PathBuf::from(context.state_root.job_dir(&id));
+    fs::create_dir_all(&dir).expect("job dir");
+    fs::write(dir.join("status"), "exited:0\n").expect("status");
+    fs::write(dir.join("result_line"), "loss=0.5\n").expect("result");
     if let Some(text) = journal {
-        std::fs::write(dir.join("events.jsonl"), text).expect("journal");
+        fs::write(dir.join("events.jsonl"), text).expect("journal");
     }
     let outcome = client.outcome(&host, &id).await.expect("outcome");
     (outcome, id, root)
@@ -94,7 +102,7 @@ async fn job_answer_carries_the_lifecycle_journal_in_order() {
     assert!(
         events
             .iter()
-            .all(|e| e["schema"] == spacedeck::job::LIFECYCLE_EVENT_SCHEMA),
+            .all(|e| e["schema"] == job::LIFECYCLE_EVENT_SCHEMA),
         "every line carries its schema: {events:?}"
     );
     assert_eq!(body["events_skipped"], 2);
@@ -113,7 +121,7 @@ async fn job_answer_carries_the_lifecycle_journal_in_order() {
         ]
     );
 
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 /// A job from before the journal existed answers exactly as it always
@@ -143,14 +151,14 @@ async fn job_answer_says_nothing_about_an_empty_journal() {
     );
     assert_eq!(text.last().map(String::as_str), Some("result loss=0.5"));
 
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn job_detail_carries_liveness_unknown_without_rewriting_status() {
     let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
     let status = JobStatus::Running;
-    let outcome = spacedeck::launch::JobOutcomeRecord::default();
+    let outcome = JobOutcomeRecord::default();
     let view = JobDetailView {
         id: &id,
         host: "local",
@@ -177,12 +185,11 @@ fn job_detail_carries_liveness_unknown_without_rewriting_status() {
 fn job_detail_adds_diagnostic_context_and_bounded_stderr_without_changing_status() {
     let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
     let status = JobStatus::Exited(17);
-    let context =
-        spacedeck::job_diagnostics::TelemetryContext::unavailable("cli", "ring unavailable");
-    let outcome = spacedeck::launch::JobOutcomeRecord {
+    let context = TelemetryContext::unavailable("cli", "ring unavailable");
+    let outcome = JobOutcomeRecord {
         stderr_tail: Some("first\nsecond\n".to_owned()),
         stderr_tail_truncated: true,
-        ..spacedeck::launch::JobOutcomeRecord::default()
+        ..JobOutcomeRecord::default()
     };
     let view = JobDetailView {
         id: &id,
@@ -214,11 +221,11 @@ fn job_detail_adds_diagnostic_context_and_bounded_stderr_without_changing_status
 /// many are hidden and the last twelve keep their order.
 #[test]
 fn a_long_journal_shows_its_last_twelve_events() {
-    let journal = spacedeck::job::LifecycleJournal {
+    let journal = LifecycleJournal {
         events: (0..LIFECYCLE_ROWS + 3)
-            .map(|n| spacedeck::job::LifecycleEvent {
+            .map(|n| LifecycleEvent {
                 event: format!("event_{n}"),
-                schema: spacedeck::job::LIFECYCLE_EVENT_SCHEMA.to_owned(),
+                schema: job::LIFECYCLE_EVENT_SCHEMA.to_owned(),
             })
             .collect(),
         skipped: 0,
@@ -238,8 +245,8 @@ fn a_long_journal_shows_its_last_twelve_events() {
         format!("  event_{}", LIFECYCLE_ROWS + 2)
     );
 
-    let foreign = spacedeck::job::LifecycleJournal {
-        events: vec![spacedeck::job::LifecycleEvent {
+    let foreign = LifecycleJournal {
+        events: vec![LifecycleEvent {
             event: "killed".to_owned(),
             schema: "spacedeck/lifecycle-v9".to_owned(),
         }],

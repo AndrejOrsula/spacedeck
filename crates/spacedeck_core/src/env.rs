@@ -26,8 +26,12 @@
 //! page has to name is `defaults.env_passthrough`, which it does. Any other
 //! read in this file is still held to the literal-name rule.
 
+use crate::{render, token};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{Debug, Formatter};
+use std::{env, fmt};
 
 /// One captured view of the submitter's passthrough environment.
 ///
@@ -40,13 +44,13 @@ pub struct CapturedEnvironment {
     values: BTreeMap<String, Option<String>>,
 }
 
-impl fmt::Debug for CapturedEnvironment {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let states = self
+impl Debug for CapturedEnvironment {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let states: Vec<_> = self
             .values
             .iter()
             .map(|(name, value)| (name, value.is_some()))
-            .collect::<Vec<_>>();
+            .collect();
         formatter
             .debug_struct("CapturedEnvironment")
             .field("variables", &states)
@@ -62,7 +66,7 @@ impl CapturedEnvironment {
     pub fn capture(names: &[String]) -> Self {
         let values = names
             .iter()
-            .map(|name| (name.clone(), std::env::var(name).ok()))
+            .map(|name| (name.clone(), env::var(name).ok()))
             .collect();
         Self { values }
     }
@@ -88,7 +92,7 @@ impl CapturedEnvironment {
     /// unset variable from one set to the empty string.
     #[must_use]
     pub(crate) fn fingerprint(&self) -> String {
-        let fields = self
+        let fields: Vec<_> = self
             .values
             .iter()
             .map(|(name, value)| {
@@ -106,12 +110,12 @@ impl CapturedEnvironment {
                 }
                 (format!("env:{name}"), encoded)
             })
-            .collect::<Vec<_>>();
-        let references = fields
+            .collect();
+        let references: Vec<_> = fields
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_slice()))
-            .collect::<Vec<_>>();
-        crate::token::fingerprint_fields(&references)
+            .collect();
+        token::fingerprint_fields(&references)
     }
 }
 
@@ -127,7 +131,7 @@ impl CapturedEnvironment {
 pub fn lift(names: &[String]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for name in names {
-        if let Ok(value) = std::env::var(name) {
+        if let Ok(value) = env::var(name) {
             out.insert(name.clone(), value);
         }
     }
@@ -145,7 +149,7 @@ pub fn lift(names: &[String]) -> BTreeMap<String, String> {
 pub fn missing(names: &[String]) -> Vec<String> {
     names
         .iter()
-        .filter(|name| std::env::var(name).is_err())
+        .filter(|name| env::var(name).is_err())
         .cloned()
         .collect()
 }
@@ -175,6 +179,7 @@ pub fn carried(names: &[String]) -> Result<BTreeMap<String, String>, Vec<String>
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::env;
 
     fn captured(value: Option<&str>) -> CapturedEnvironment {
         CapturedEnvironment {
@@ -198,7 +203,7 @@ mod tests {
 
         assert_eq!(
             lifted.get(PRESENT),
-            std::env::var("PATH").ok().as_ref(),
+            env::var("PATH").ok().as_ref(),
             "the lifted value is this process's own"
         );
         // Skipped rather than exported empty. An empty credential is not an
@@ -285,8 +290,8 @@ impl SecretEnvironment {
         let mut environment = Self::default();
         let mut bytes = 0usize;
         for (name, value) in assignments {
-            if !crate::render::is_portable_env_name(&name)
-                || name.starts_with(crate::render::RESERVED_INTERNAL_ENV_PREFIX)
+            if !render::is_portable_env_name(&name)
+                || name.starts_with(render::RESERVED_INTERNAL_ENV_PREFIX)
             {
                 return Err(SecretEnvironmentError::InvalidName);
             }
@@ -324,8 +329,8 @@ impl SecretEnvironment {
     }
 }
 
-impl std::fmt::Debug for SecretEnvironment {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for SecretEnvironment {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SecretEnvironment")
             .field("names", &self.names().collect::<Vec<_>>())
@@ -333,48 +338,48 @@ impl std::fmt::Debug for SecretEnvironment {
     }
 }
 
-impl serde::Serialize for SecretEnvironment {
+impl Serialize for SecretEnvironment {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
-        serde::Serialize::serialize(&self.0, serializer)
+        Serialize::serialize(&self.0, serializer)
     }
 }
 
-impl<'de> serde::Deserialize<'de> for SecretEnvironment {
+impl<'de> Deserialize<'de> for SecretEnvironment {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         struct EnvironmentVisitor;
-        impl<'de> serde::de::Visitor<'de> for EnvironmentVisitor {
+        impl<'de> Visitor<'de> for EnvironmentVisitor {
             type Value = SecretEnvironment;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
                 formatter.write_str("an object mapping environment names to private string values")
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
             where
-                A: serde::de::MapAccess<'de>,
+                A: MapAccess<'de>,
             {
                 let mut assignments = Vec::new();
                 let mut bytes = 0usize;
                 while let Some((name, value)) = map.next_entry::<String, String>()? {
                     bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
                     if assignments.len() >= MAX_SECRET_ENV_ENTRIES || bytes > MAX_SECRET_ENV_BYTES {
-                        return Err(serde::de::Error::custom(SecretEnvironmentError::TooLarge));
+                        return Err(de::Error::custom(SecretEnvironmentError::TooLarge));
                     }
                     assignments.push((name, value));
                 }
-                SecretEnvironment::new(assignments).map_err(serde::de::Error::custom)
+                SecretEnvironment::new(assignments).map_err(de::Error::custom)
             }
         }
         // Deserializers may include an unexpected scalar's complete value in
         // their default error text. Replace that text at this private boundary.
         deserializer.deserialize_map(EnvironmentVisitor).map_err(|_| {
-            serde::de::Error::custom(
+            de::Error::custom(
                 "invalid explicit environment: require unique portable names and NUL-free string values within the input limits",
             )
         })

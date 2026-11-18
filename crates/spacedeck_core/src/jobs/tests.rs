@@ -15,13 +15,35 @@ use super::{
     SubmitRequest,
 };
 
-use super::cancel::controller_cancel_script;
-use super::clock::{civil_from_days, now_rfc3339};
 use super::meta::{META_UNREADABLE_EXIT, existing_job_probe_script, state_root_walk};
-use super::submit::{
-    SlotClaim, launch_not_started, metadata_matches, parse_slot_claim, prepare_workflow_command,
-    release_script, tenant_lease_path, workflow_fence_confirmed,
-};
+use super::submit::SlotClaim;
+use super::{cancel, clock, submit};
+use crate::capability::Capabilities;
+#[cfg(unix)]
+use crate::job;
+use crate::ops::ReadBounds;
+use crate::render::Script;
+use crate::transport::{BoxFuture, ExecOutcome};
+use crate::workflow::{Lease, Response};
+use crate::{contract, launch, render, workflow};
+use base64::engine::general_purpose;
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix;
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::sync::atomic;
+use std::sync::atomic::AtomicUsize;
+#[cfg(unix)]
+use std::thread;
+use std::time::Duration;
+use std::{fs, process, slice};
 
 mod logs;
 mod meta;
@@ -32,35 +54,35 @@ mod meta;
 #[test]
 fn a_cancel_names_exactly_one_thing() {
     assert_eq!(
-        CancelSelector::from_parts(None, None, None, false).unwrap_err(),
+        CancelSelector::try_from_parts(None, None, None, false).unwrap_err(),
         CancelError::Selector
     );
     assert_eq!(
-        CancelSelector::from_parts(None, Some("sweep"), Some("gang-1"), false).unwrap_err(),
+        CancelSelector::try_from_parts(None, Some("sweep"), Some("gang-1"), false).unwrap_err(),
         CancelError::Selector
     );
     assert_eq!(
-        CancelSelector::from_parts(None, Some("sweep"), None, true).unwrap_err(),
+        CancelSelector::try_from_parts(None, Some("sweep"), None, true).unwrap_err(),
         CancelError::Selector
     );
 
     assert_eq!(
-        CancelSelector::from_parts(None, Some("sweep"), None, false).unwrap(),
+        CancelSelector::try_from_parts(None, Some("sweep"), None, false).unwrap(),
         CancelSelector::Manifest("sweep".to_owned())
     );
     assert_eq!(
-        CancelSelector::from_parts(None, None, Some("g"), false).unwrap(),
+        CancelSelector::try_from_parts(None, None, Some("g"), false).unwrap(),
         CancelSelector::Gang("g".to_owned())
     );
     assert_eq!(
-        CancelSelector::from_parts(None, None, None, true).unwrap(),
+        CancelSelector::try_from_parts(None, None, None, true).unwrap(),
         CancelSelector::AllMine
     );
 
     // A job id is parsed here, so a face refuses "sd-oops" before it polls
     // a fleet for it.
     assert!(matches!(
-        CancelSelector::from_parts(Some("not-an-id"), None, None, false).unwrap_err(),
+        CancelSelector::try_from_parts(Some("not-an-id"), None, None, false).unwrap_err(),
         CancelError::Job(_)
     ));
 }
@@ -89,7 +111,7 @@ async fn cancel_manifest_and_gang_selectors_match_normalized_poll_labels() {
     let live = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
     let terminal = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEF").unwrap();
     let transport = NormalizedSelectorTransport {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
         live: live.clone(),
         terminal: terminal.clone(),
     };
@@ -106,34 +128,34 @@ async fn cancel_manifest_and_gang_selectors_match_normalized_poll_labels() {
     assert_eq!(manifest.describe(), "manifest manifest ");
     let resolution = super::resolve_cancel(
         &client,
-        std::slice::from_ref(&host),
+        slice::from_ref(&host),
         &manifest,
-        crate::ops::ReadBounds::new(1, std::time::Duration::ZERO),
+        ReadBounds::new(1, Duration::ZERO),
     )
     .await;
     assert!(resolution.unreachable.is_empty());
     assert_eq!(resolution.targets.len(), 1);
-    assert_eq!(resolution.targets[0].1, live);
+    assert_eq!(resolution.targets[0].job_id, live);
 
     let gang = CancelSelector::Gang("gang ".to_owned());
     assert_eq!(gang.describe(), "gang gang ");
     let resolution = super::resolve_cancel(
         &client,
-        std::slice::from_ref(&host),
+        slice::from_ref(&host),
         &gang,
-        crate::ops::ReadBounds::new(1, std::time::Duration::ZERO),
+        ReadBounds::new(1, Duration::ZERO),
     )
     .await;
     assert!(resolution.unreachable.is_empty());
     assert_eq!(resolution.targets.len(), 1);
-    assert_eq!(resolution.targets[0].1, live);
+    assert_eq!(resolution.targets[0].job_id, live);
 }
 
 /// Answers a probe, one poll naming three jobs — this manifest's, one
 /// whose poll label names another manifest while its `meta.json` names
 /// this one, and an unlabeled one — and one metadata batch for all three.
 struct StrictManifestTransport {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
     ids: [JobId; 3],
 }
 
@@ -143,16 +165,15 @@ impl Transport for StrictManifestTransport {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-    {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let call = self.calls.fetch_add(1, atomic::Ordering::SeqCst);
         let [ours, theirs, unlabeled] = self.ids.each_ref().map(JobId::as_str);
         let record = |id: &str, manifest: Option<&str>| {
             let mut meta: serde_json::Value = serde_json::from_str(&legacy_meta_json(id)).unwrap();
             if let Some(manifest) = manifest {
                 meta["manifest_id"] = serde_json::json!(manifest);
             }
-            base64::engine::general_purpose::STANDARD.encode(meta.to_string())
+            general_purpose::STANDARD.encode(meta.to_string())
         };
         let stdout = match call {
             0 => follow_probe().stdout,
@@ -172,7 +193,7 @@ impl Transport for StrictManifestTransport {
             _ => panic!("unexpected manifest transport request {call}"),
         };
         Box::pin(async move {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -185,7 +206,7 @@ impl Transport for StrictManifestTransport {
 #[tokio::test]
 async fn gang_approval_reads_every_record_in_one_batch_and_trusts_only_metadata() {
     let transport = StrictManifestTransport {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
         ids: [
             JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap(),
             JobId::parse("sd-01JTESTTESTTESTTESTTESTTEB").unwrap(),
@@ -194,20 +215,20 @@ async fn gang_approval_reads_every_record_in_one_batch_and_trusts_only_metadata(
     };
     let client = JobClient::new(&transport);
     let jobs = client
-        .jobs_of_manifest_strict(&[follow_host()], "sweep", std::time::Duration::ZERO)
+        .jobs_of_manifest_strict(&[follow_host()], "sweep", Duration::ZERO)
         .await
         .unwrap();
     // The mislabeled job is still a member: its record says so.
-    let members: Vec<_> = jobs.iter().map(|job| &job.1.job_id).collect();
+    let members: Vec<_> = jobs.iter().map(|job| &job.meta.job_id).collect();
     assert_eq!(members, [&transport.ids[0], &transport.ids[1]], "{jobs:?}");
     // Probe, poll, one metadata batch: no read per job.
-    assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(transport.calls.load(atomic::Ordering::SeqCst), 3);
 }
 
 /// Answers a probe, a poll naming one job, a metadata batch calling that
 /// job's record unreadable, and the single read that follows it.
 struct UnreadableManifestTransport {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
     id: JobId,
 }
 
@@ -217,9 +238,8 @@ impl Transport for UnreadableManifestTransport {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-    {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let call = self.calls.fetch_add(1, atomic::Ordering::SeqCst);
         let id = self.id.as_str();
         let (exit, stdout, stderr) = match call {
             0 => (Some(0), follow_probe().stdout, String::new()),
@@ -245,7 +265,7 @@ impl Transport for UnreadableManifestTransport {
             _ => panic!("unexpected manifest transport request {call}"),
         };
         Box::pin(async move {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit,
                 stdout,
                 stderr,
@@ -261,12 +281,12 @@ impl Transport for UnreadableManifestTransport {
 #[tokio::test]
 async fn gang_approval_reports_an_unreadable_record_as_its_own_read_does() {
     let transport = UnreadableManifestTransport {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
         id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap(),
     };
     let client = JobClient::new(&transport);
     let error = client
-        .jobs_of_manifest_strict(&[follow_host()], "sweep", std::time::Duration::ZERO)
+        .jobs_of_manifest_strict(&[follow_host()], "sweep", Duration::ZERO)
         .await
         .unwrap_err();
     let JobClientError::CorruptMetadata { id, message, .. } = &error else {
@@ -281,12 +301,12 @@ async fn gang_approval_reports_an_unreadable_record_as_its_own_read_does() {
             transport.id
         )
     );
-    assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(transport.calls.load(atomic::Ordering::SeqCst), 4);
 }
 
 /// Answers a probe, then each manifest read with `reply`.
 struct ManifestReplyTransport {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
     reply: &'static str,
 }
 
@@ -296,16 +316,15 @@ impl Transport for ManifestReplyTransport {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-    {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let call = self.calls.fetch_add(1, atomic::Ordering::SeqCst);
         let stdout = if call == 0 {
             follow_probe().stdout
         } else {
             self.reply.to_owned()
         };
         Box::pin(async move {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -327,7 +346,7 @@ async fn a_manifest_read_that_does_not_decode_is_unanswered_not_missing() {
         "something else\n",
     ] {
         let transport = ManifestReplyTransport {
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
             reply,
         };
         let client = JobClient::new(&transport);
@@ -338,10 +357,10 @@ async fn a_manifest_read_that_does_not_decode_is_unanswered_not_missing() {
             panic!("{reply:?}: expected an unanswered host, got {search:?}");
         };
         assert_eq!(unanswered.len(), 1, "{reply:?}: {unanswered:?}");
-        assert_eq!(unanswered[0].0, follow_host().name, "{reply:?}");
+        assert_eq!(unanswered[0].host, follow_host().name, "{reply:?}");
     }
     let transport = ManifestReplyTransport {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
         reply: "result=absent\n",
     };
     let client = JobClient::new(&transport);
@@ -355,13 +374,13 @@ async fn a_manifest_read_that_does_not_decode_is_unanswered_not_missing() {
 }
 
 struct NormalizedSelectorTransport {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
     live: JobId,
     terminal: JobId,
 }
 
 struct UnknownBootMissingMetaTransport {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
     id: JobId,
 }
 
@@ -371,13 +390,12 @@ impl Transport for UnknownBootMissingMetaTransport {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-    {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let call = self.calls.fetch_add(1, atomic::Ordering::SeqCst);
         let id = self.id.clone();
         Box::pin(async move {
             if call == 0 {
-                return Ok(crate::transport::ExecOutcome {
+                return Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: follow_probe().stdout,
                     stderr: String::new(),
@@ -387,7 +405,7 @@ impl Transport for UnknownBootMissingMetaTransport {
             if call == 2 {
                 // The batched metadata read: the target reports the record
                 // absent in its frame rather than merely answering nothing.
-                return Ok(crate::transport::ExecOutcome {
+                return Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: format!("meta-batch-v1\nrecord\t{id}\tabsent\ncount\t1\ncomplete\n"),
                     stderr: String::new(),
@@ -395,14 +413,14 @@ impl Transport for UnknownBootMissingMetaTransport {
                 });
             }
             if call != 1 && call != 3 {
-                return Ok(crate::transport::ExecOutcome {
+                return Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: String::new(),
                     stderr: String::new(),
                     truncated: false,
                 });
             }
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: format!(
                     "boot_id\tunknown\njob\t{id}\tlaunching\t\tno,no\tknown-boot 1234\tresume-gap\t\tno\t\tliveness=ok\npoll_complete\t1\n"
@@ -418,14 +436,14 @@ impl Transport for UnknownBootMissingMetaTransport {
 async fn unknown_poll_boot_keeps_missing_launch_metadata_unreadable() {
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
     let transport = UnknownBootMissingMetaTransport {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
         id: id.clone(),
     };
     let client = JobClient::new(&transport);
     let host = follow_host();
 
     let read = client
-        .jobs_of_manifest_counted(std::slice::from_ref(&host), "resume-gap", 1)
+        .jobs_of_manifest_counted(slice::from_ref(&host), "resume-gap", 1)
         .await;
     assert!(read.unreachable.is_empty(), "{:?}", read.unreachable);
     assert!(read.jobs.is_empty(), "{:?}", read.jobs);
@@ -443,18 +461,15 @@ impl Transport for NormalizedSelectorTransport {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-    {
-        let call = self
-            .calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let call = self.calls.fetch_add(1, atomic::Ordering::Relaxed);
         let live = self.live.clone();
         let terminal = self.terminal.clone();
         Box::pin(async move {
             if call == 0 {
                 return Ok(follow_probe());
             }
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: format!(
                     "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\njob\t{live}\tlaunching\t\tyes,yes\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365 1\tmanifest \tgang \tno\t\tliveness=ok\njob\t{terminal}\texited:0\t\tno,no\t\tmanifest \tgang \tno\t\tliveness=ok\npoll_complete\t2\n"
@@ -473,25 +488,25 @@ impl Transport for NormalizedSelectorTransport {
 fn only_a_pre_spawn_failure_proves_the_launch_never_started() {
     let host = "h".to_owned();
     let message = "boom".to_owned();
-    assert!(launch_not_started(&JobClientError::Transport(
+    assert!(submit::launch_not_started(&JobClientError::Transport(
         TransportError::ExecFailed {
             host: host.clone(),
             message: message.clone(),
         }
     )));
-    assert!(launch_not_started(&JobClientError::Transport(
+    assert!(submit::launch_not_started(&JobClientError::Transport(
         TransportError::ChannelOpenFailed {
             host: host.clone(),
             message: message.clone(),
         }
     )));
-    assert!(!launch_not_started(&JobClientError::Transport(
+    assert!(!submit::launch_not_started(&JobClientError::Transport(
         TransportError::PostSpawnFailed {
             host: host.clone(),
-            message: message.clone(),
+            message,
         }
     )));
-    assert!(!launch_not_started(&JobClientError::Transport(
+    assert!(!submit::launch_not_started(&JobClientError::Transport(
         TransportError::TimedOut {
             host,
             timeout_ms: 1,
@@ -501,7 +516,7 @@ fn only_a_pre_spawn_failure_proves_the_launch_never_started() {
 
 /// A transport that answers every probe with a host that has no machine id.
 struct NoIdentity {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
 impl Transport for NoIdentity {
@@ -510,12 +525,10 @@ impl Transport for NoIdentity {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-    {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.calls.fetch_add(1, atomic::Ordering::Relaxed);
         Box::pin(async move {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: "\
 uname=Linux x86_64
@@ -548,7 +561,7 @@ home=/home/user
 
 /// A transport that answers a probe and counts how often it was asked.
 struct CountingProbe {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
 impl Transport for CountingProbe {
@@ -557,12 +570,10 @@ impl Transport for CountingProbe {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-    {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.calls.fetch_add(1, atomic::Ordering::Relaxed);
         Box::pin(async move {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: "\
 uname=Linux x86_64
@@ -607,8 +618,7 @@ impl Transport for MissingPython3Probe {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-    {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let probe = self.inner.exec(host, command, stdin);
         Box::pin(async move {
             let mut outcome = probe.await?;
@@ -625,7 +635,7 @@ async fn a_second_client_over_a_shared_cache_probes_nothing() {
     // a cache per client, every request re-probed every host. The cache is
     // the thing that outlives the client.
     let transport = CountingProbe {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
     };
     let host = Host {
         name: "edge".to_owned(),
@@ -648,13 +658,13 @@ async fn a_second_client_over_a_shared_cache_probes_nothing() {
 
     let first = JobClient::new(&transport);
     first.context(&host).await.unwrap();
-    let after_first = transport.calls.load(std::sync::atomic::Ordering::Relaxed);
+    let after_first = transport.calls.load(atomic::Ordering::Relaxed);
     assert_eq!(after_first, 1, "the first request has to probe");
 
     let second = JobClient::with_contexts(&transport, first.contexts());
     second.context(&host).await.unwrap();
     assert_eq!(
-        transport.calls.load(std::sync::atomic::Ordering::Relaxed),
+        transport.calls.load(atomic::Ordering::Relaxed),
         after_first,
         "the second request re-probed a host the first had already probed"
     );
@@ -664,7 +674,7 @@ async fn a_second_client_over_a_shared_cache_probes_nothing() {
     second.forget("edge").await;
     second.context(&host).await.unwrap();
     assert_eq!(
-        transport.calls.load(std::sync::atomic::Ordering::Relaxed),
+        transport.calls.load(atomic::Ordering::Relaxed),
         after_first + 1
     );
 }
@@ -676,7 +686,7 @@ async fn a_host_with_no_machine_id_is_refused_rather_than_given_the_unknown_root
     // every other id-less host on the same shared filesystem into one slot
     // tree — and each would then declare the others' jobs `lost`.
     let transport = NoIdentity {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
     let host = Host {
@@ -716,10 +726,7 @@ async fn a_host_with_no_machine_id_is_refused_rather_than_given_the_unknown_root
         .await
         .expect("the successful unsupported probe is cached");
     assert_eq!(capabilities.job_support(), JobSupport::Unsupported);
-    assert_eq!(
-        transport.calls.load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(transport.calls.load(atomic::Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -752,8 +759,8 @@ fn a_cancel_result_parses() {
     );
 }
 
-fn workflow_test_context(host: &str) -> crate::workflow::Context {
-    crate::workflow::Context {
+fn workflow_test_context(host: &str) -> workflow::Context {
+    workflow::Context {
         host: host.to_owned(),
         state_base: None,
         machine_id: "machine".to_owned(),
@@ -792,7 +799,7 @@ fn workflow_test_host() -> Host {
 #[tokio::test]
 async fn invalid_workflow_context_is_refused_before_transport() {
     let transport = CountingProbe {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
     let request = SubmitRequest {
@@ -809,7 +816,7 @@ async fn invalid_workflow_context_is_refused_before_transport() {
         .expect_err("a context for another inventory host was accepted");
     assert!(matches!(error, JobClientError::WorkflowInvalid { .. }));
     assert_eq!(
-        transport.calls.load(std::sync::atomic::Ordering::Relaxed),
+        transport.calls.load(atomic::Ordering::Relaxed),
         0,
         "invalid workflow context reached the capability transport"
     );
@@ -819,7 +826,7 @@ async fn invalid_workflow_context_is_refused_before_transport() {
 async fn submit_refuses_missing_python3_with_a_named_degradation() {
     let transport = MissingPython3Probe {
         inner: CountingProbe {
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
         },
     };
     let client = JobClient::new(&transport);
@@ -840,10 +847,7 @@ async fn submit_refuses_missing_python3_with_a_named_degradation() {
         "{error}"
     );
     assert_eq!(
-        transport
-            .inner
-            .calls
-            .load(std::sync::atomic::Ordering::Relaxed),
+        transport.inner.calls.load(atomic::Ordering::Relaxed),
         1,
         "degraded refusal must happen after the probe and before launch"
     );
@@ -852,7 +856,7 @@ async fn submit_refuses_missing_python3_with_a_named_degradation() {
 #[tokio::test]
 async fn external_work_without_workflow_context_is_refused_before_transport() {
     let transport = CountingProbe {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
     let request = SubmitRequest {
@@ -871,7 +875,7 @@ async fn external_work_without_workflow_context_is_refused_before_transport() {
             if reason == "external-work policy requires a workflow context"
     ));
     assert_eq!(
-        transport.calls.load(std::sync::atomic::Ordering::Relaxed),
+        transport.calls.load(atomic::Ordering::Relaxed),
         0,
         "invalid external-work request reached the capability transport"
     );
@@ -887,12 +891,12 @@ async fn external_work_without_workflow_context_is_refused_before_transport() {
 #[test]
 fn the_unsupported_reason_names_the_deciding_finding_not_the_first_warning() {
     let context = HostContext {
-        capabilities: crate::capability::Capabilities {
+        capabilities: Capabilities {
             has_setsid: false,
             has_proc: true,
             gpu_tool: Some("rocm".to_owned()),
             base64_decode_flag: Some("-d".to_owned()),
-            ..crate::capability::Capabilities::default()
+            ..Capabilities::default()
         },
         state_root: StateRoot::new("/state", "machine"),
         wire: WireCommand::default(),
@@ -919,13 +923,13 @@ fn the_unsupported_reason_names_the_deciding_finding_not_the_first_warning() {
 
 #[test]
 fn degraded_reason_names_setsid_wait_and_python3_together() {
-    let mut capabilities = crate::capability::Capabilities {
+    let mut capabilities = Capabilities {
         has_setsid: true,
         has_proc: true,
         setsid_wait: false,
         machine_id: Some("machine".to_owned()),
         base64_decode_flag: Some("-d".to_owned()),
-        ..crate::capability::Capabilities::default()
+        ..Capabilities::default()
     };
     capabilities.tools.insert("python3".to_owned(), false);
     let context = HostContext {
@@ -945,7 +949,7 @@ fn degraded_reason_names_setsid_wait_and_python3_together() {
 
 fn workflow_test_meta(external_work: Option<bool>) -> JobMeta {
     JobMeta {
-        schema: crate::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
         manifest_id: None,
         run_id: None,
@@ -957,7 +961,7 @@ fn workflow_test_meta(external_work: Option<bool>) -> JobMeta {
         submitted_at: "2026-08-19T10:00:00Z".to_owned(),
         slots: Vec::new(),
         log_cap_bytes: 0,
-        axes: std::collections::BTreeMap::new(),
+        axes: BTreeMap::new(),
         workflow: Some(workflow_test_context("edge")),
         workflow_stage: Some("stage".to_owned()),
         workflow_external_work: external_work,
@@ -967,10 +971,10 @@ fn workflow_test_meta(external_work: Option<bool>) -> JobMeta {
 #[test]
 fn external_work_policy_is_retained_in_job_metadata() {
     let context = HostContext {
-        capabilities: crate::capability::Capabilities {
+        capabilities: Capabilities {
             setsid_wait: true,
             base64_decode_flag: Some("-d".to_owned()),
-            ..crate::capability::Capabilities::default()
+            ..Capabilities::default()
         },
         state_root: StateRoot::new("/state", "machine"),
         wire: WireCommand::default(),
@@ -995,9 +999,9 @@ fn deterministic_replay_rejects_an_external_work_policy_change() {
     let expected = workflow_test_meta(Some(true));
     let recorded = workflow_test_meta(Some(false));
 
-    assert!(metadata_matches(&expected, &expected, 0));
+    assert!(submit::metadata_matches(&expected, &expected, 0));
     assert!(
-        !metadata_matches(&recorded, &expected, 0),
+        !submit::metadata_matches(&recorded, &expected, 0),
         "a replay with a changed external-work policy must not reuse metadata"
     );
 }
@@ -1009,16 +1013,13 @@ fn workflow_guard_preserves_shell_quoting_and_environment_inputs() {
     let request = SubmitRequest {
         command: RenderedCommand::Shell(command.clone()),
         cwd: Some("/tmp/workflow".to_owned()),
-        env: std::collections::BTreeMap::from([(
-            "WF_VALUE".to_owned(),
-            "$(printf escaped)\n".to_owned(),
-        )]),
+        env: BTreeMap::from([("WF_VALUE".to_owned(), "$(printf escaped)\n".to_owned())]),
         workflow: Some(workflow_test_context("edge")),
         workflow_stage: Some("stage".to_owned()),
         slots: 0,
         ..SubmitRequest::default()
     };
-    let guarded = prepare_workflow_command(&host, &request)
+    let guarded = submit::prepare_workflow_command(&host, &request)
         .unwrap()
         .expect("workflow context should produce a guarded command");
     let RenderedCommand::Argv(argv) = guarded else {
@@ -1033,7 +1034,7 @@ fn workflow_guard_preserves_shell_quoting_and_environment_inputs() {
 #[test]
 fn guarded_workflow_launch_fits_script_and_wire_budgets() {
     let context = workflow_test_context("edge");
-    let argv = crate::workflow::guarded_argv(
+    let argv = workflow::guarded_argv(
         &context,
         "stage",
         &[
@@ -1049,7 +1050,7 @@ fn guarded_workflow_launch_fits_script_and_wire_budgets() {
         id,
         RenderedCommand::Argv(argv),
         JobMeta {
-            schema: crate::contract::SCHEMA.to_owned(),
+            schema: contract::SCHEMA.to_owned(),
             job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
             manifest_id: None,
             run_id: None,
@@ -1061,56 +1062,56 @@ fn guarded_workflow_launch_fits_script_and_wire_budgets() {
             submitted_at: "2026-08-19T10:00:00Z".to_owned(),
             slots: Vec::new(),
             log_cap_bytes: 0,
-            axes: std::collections::BTreeMap::new(),
+            axes: BTreeMap::new(),
             workflow: Some(context),
             workflow_stage: Some("stage".to_owned()),
             workflow_external_work: Some(false),
         },
     );
     spec.log_cap_bytes = 0;
-    let rendered = crate::launch::launch(&spec).unwrap();
+    let rendered = launch::launch(&spec).unwrap();
     assert!(
-        rendered.script.len() <= crate::render::SCRIPT_CEILING,
+        rendered.script.len() <= render::SCRIPT_CEILING,
         "guarded launch source is {} bytes, above {}",
         rendered.script.len(),
-        crate::render::SCRIPT_CEILING
+        render::SCRIPT_CEILING
     );
-    let wire = crate::render::WireCommand::default()
-        .render_script(&crate::render::Script::from_body(rendered.script))
+    let wire = WireCommand::default()
+        .render_script(&Script::from_body(rendered.script))
         .unwrap();
     assert!(
-        wire.len() <= crate::render::WIRE_ARG_CEILING,
+        wire.len() <= render::WIRE_ARG_CEILING,
         "guarded launch wire is {} bytes, above {}",
         wire.len(),
-        crate::render::WIRE_ARG_CEILING
+        render::WIRE_ARG_CEILING
     );
 }
 
 #[test]
 fn an_uncertain_workflow_fence_has_no_positive_quiescence_proof() {
     let context = workflow_test_context("edge");
-    let response = crate::workflow::Response {
-        schema: crate::workflow::SCHEMA.to_owned(),
+    let response = Response {
+        schema: workflow::SCHEMA.to_owned(),
         ok: true,
         host: "edge".to_owned(),
         machine_id: "machine".to_owned(),
         boot_id: "boot".to_owned(),
         capabilities: Vec::new(),
-        lease: Some(crate::workflow::Lease {
+        lease: Some(Lease {
             context,
             state: "uncertain".to_owned(),
             expires_at: 0.0,
             stages: Vec::new(),
         }),
     };
-    assert!(workflow_fence_confirmed(&response).is_err());
+    assert!(submit::workflow_fence_confirmed(&response).is_err());
 }
 
 #[test]
 fn controller_cancel_has_no_numeric_process_group_fallback() {
     let root = StateRoot::under("/state", "machine-a");
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
-    let script = controller_cancel_script(&root, &id, 10);
+    let script = cancel::controller_cancel_script(&root, &id, 10);
     assert!(script.contains("SPACDECK_CONTROL_V2"), "{script}");
     assert!(script.contains("controller_ready"), "{script}");
     assert!(!script.contains("kill -"), "{script}");
@@ -1149,72 +1150,65 @@ fn the_state_root_walk_names_every_directory_a_lookup_searches() {
 fn an_unsearchable_state_directory_is_not_an_absent_job() {
     use std::os::unix::fs::PermissionsExt;
     let root = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-probe-search-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+        .join(format!("spacedeck-probe-search-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
     let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
     let script = existing_job_probe_script(&state_root, &id);
     let probe = || {
-        let output = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
+        let output = Command::new("sh").args(["-c", &script]).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
     // No state root at all: a fresh host, where nothing ever launched.
     assert_eq!(probe(), "result=absent\n");
-    let jobs = std::path::PathBuf::from(state_root.path()).join("jobs");
-    std::fs::create_dir_all(&jobs).unwrap();
+    let jobs = PathBuf::from(state_root.path()).join("jobs");
+    fs::create_dir_all(&jobs).unwrap();
     assert_eq!(probe(), "result=absent\n");
-    std::fs::create_dir(state_root.job_dir(&id)).unwrap();
+    fs::create_dir(state_root.job_dir(&id)).unwrap();
     assert_eq!(probe(), "result=present\n");
     // The job is there, but its parent can no longer be searched.
-    std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&jobs, Permissions::from_mode(0o600)).unwrap();
     let hidden = probe();
-    std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&jobs, Permissions::from_mode(0o700)).unwrap();
     assert_eq!(hidden, "result=indeterminate\n");
     // A directory above the state root that can no longer be searched
     // hides the state root itself from `[ -d ]` and `[ -e ]`; the walk
     // starts at `/`, so that is indeterminate rather than a fresh host.
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let root_user = std::fs::metadata(state_root.path()).is_ok();
+    fs::set_permissions(&root, Permissions::from_mode(0o600)).unwrap();
+    let root_user = fs::metadata(state_root.path()).is_ok();
     let above = probe();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
     if !root_user {
         assert_eq!(above, "result=indeterminate\n");
     }
     assert_eq!(probe(), "result=present\n");
     // A state root replaced by a file is damage, not absence.
-    std::fs::remove_dir_all(state_root.path()).unwrap();
-    std::fs::write(state_root.path(), "").unwrap();
+    fs::remove_dir_all(state_root.path()).unwrap();
+    fs::write(state_root.path(), "").unwrap();
     assert_eq!(probe(), "result=indeterminate\n");
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
 fn controller_cancel_refuses_damaged_start_keys_before_publishing_control() {
     let root = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-cancel-start-key-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+        .join(format!("spacedeck-cancel-start-key-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
     let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
-    let dir = std::path::PathBuf::from(state_root.job_dir(&id));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("lifecycle_version"),
-        crate::job::LIFECYCLE_PROTOCOL,
-    )
-    .unwrap();
-    std::fs::write(dir.join("controller_ready"), "ready\n").unwrap();
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+    let dir = PathBuf::from(state_root.job_dir(&id));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lifecycle_version"), job::LIFECYCLE_PROTOCOL).unwrap();
+    fs::write(dir.join("controller_ready"), "ready\n").unwrap();
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .unwrap_or_else(|_| "unknown".to_owned());
     let prefix = format!("{} 1\n", boot.trim());
     let newline_padded = format!("{prefix}{}", "\n".repeat(300)).into_bytes();
     let mut nul_padded = prefix.into_bytes();
     nul_padded.extend_from_slice(&[0; 300]);
-    let script = controller_cancel_script(&state_root, &id, 0);
+    let script = cancel::controller_cancel_script(&state_root, &id, 0);
     for contents in [
         None,
         Some(Vec::new()),
@@ -1222,27 +1216,21 @@ fn controller_cancel_refuses_damaged_start_keys_before_publishing_control() {
         Some(nul_padded),
     ] {
         if let Some(contents) = contents {
-            std::fs::write(dir.join("start_key"), contents).unwrap();
+            fs::write(dir.join("start_key"), contents).unwrap();
         }
-        let output = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
+        let output = Command::new("sh").args(["-c", &script]).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"result=indeterminate\n");
         assert!(!dir.join("control").exists(), "control was published");
         assert!(!dir.join("status").exists(), "status was changed");
     }
-    std::fs::remove_file(dir.join("start_key")).unwrap();
-    std::os::unix::fs::symlink(dir.join("controller_ready"), dir.join("start_key")).unwrap();
-    let output = std::process::Command::new("sh")
-        .args(["-c", &script])
-        .output()
-        .unwrap();
+    fs::remove_file(dir.join("start_key")).unwrap();
+    unix::fs::symlink(dir.join("controller_ready"), dir.join("start_key")).unwrap();
+    let output = Command::new("sh").args(["-c", &script]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"result=indeterminate\n");
     assert!(!dir.join("control").exists());
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -1254,34 +1242,27 @@ fn controller_cancel_preserves_terminal_status_before_controller_drains() {
     // authoritative and must survive the late cancel request.
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-cancel-terminal-status-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
-    let dir = std::path::PathBuf::from(state_root.job_dir(&id));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("lifecycle_version"),
-        crate::job::LIFECYCLE_PROTOCOL,
-    )
-    .unwrap();
-    std::fs::write(dir.join("controller_ready"), "ready\n").unwrap();
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+    let dir = PathBuf::from(state_root.job_dir(&id));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lifecycle_version"), job::LIFECYCLE_PROTOCOL).unwrap();
+    fs::write(dir.join("controller_ready"), "ready\n").unwrap();
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .unwrap_or_else(|_| "unknown".to_owned());
-    std::fs::write(dir.join("start_key"), format!("{} 1\n", boot.trim())).unwrap();
-    std::fs::write(dir.join("controller_state"), "drained\n").unwrap();
-    std::fs::write(dir.join("status"), "exited:5\n").unwrap();
+    fs::write(dir.join("start_key"), format!("{} 1\n", boot.trim())).unwrap();
+    fs::write(dir.join("controller_state"), "drained\n").unwrap();
+    fs::write(dir.join("status"), "exited:5\n").unwrap();
 
-    let script = controller_cancel_script(&state_root, &id, 0);
-    let output = std::process::Command::new("sh")
-        .args(["-c", &script])
-        .output()
-        .unwrap();
+    let script = cancel::controller_cancel_script(&state_root, &id, 0);
+    let output = Command::new("sh").args(["-c", &script]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"result=already_gone\n");
     assert_eq!(
-        std::fs::read_to_string(dir.join("status")).unwrap(),
+        fs::read_to_string(dir.join("status")).unwrap(),
         "exited:5\n",
         "a late cancel overwrote the supervisor's terminal result"
     );
@@ -1289,7 +1270,7 @@ fn controller_cancel_preserves_terminal_status_before_controller_drains() {
         !dir.join("control").exists(),
         "late cancel published control"
     );
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -1302,39 +1283,33 @@ fn controller_cancel_terminal_status_survives_disconnect_after_publish_barrier()
     // the retained record at `killing` when the client disappears here.
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-cancel-terminal-publish-barrier-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
-    let dir = std::path::PathBuf::from(state_root.job_dir(&id));
-    let active = std::path::PathBuf::from(state_root.active_entry(&id));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(active.parent().unwrap()).unwrap();
-    std::fs::write(
-        dir.join("lifecycle_version"),
-        crate::job::LIFECYCLE_PROTOCOL,
-    )
-    .unwrap();
-    std::fs::write(dir.join("controller_ready"), "ready\n").unwrap();
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+    let dir = PathBuf::from(state_root.job_dir(&id));
+    let active = PathBuf::from(state_root.active_entry(&id));
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(active.parent().unwrap()).unwrap();
+    fs::write(dir.join("lifecycle_version"), job::LIFECYCLE_PROTOCOL).unwrap();
+    fs::write(dir.join("controller_ready"), "ready\n").unwrap();
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .unwrap_or_else(|_| "unknown".to_owned());
-    std::fs::write(dir.join("start_key"), format!("{} 1\n", boot.trim())).unwrap();
-    std::fs::write(dir.join("status"), "running\n").unwrap();
-    std::fs::write(dir.join("payload_done"), "5\n").unwrap();
-    std::fs::write(dir.join("controller_state"), "term_sent\n").unwrap();
-    std::fs::write(&active, "\n").unwrap();
+    fs::write(dir.join("start_key"), format!("{} 1\n", boot.trim())).unwrap();
+    fs::write(dir.join("status"), "running\n").unwrap();
+    fs::write(dir.join("payload_done"), "5\n").unwrap();
+    fs::write(dir.join("controller_state"), "term_sent\n").unwrap();
+    fs::write(&active, "\n").unwrap();
 
     let barrier = root.join("cancel-status-read");
     let released = root.join("supervisor-status-written");
     let post_control = root.join("cancel-control-published");
     let supervisor_done = root.join("supervisor-status-done");
-    let quote = |path: &std::path::Path| crate::render::sh_quote(path.to_str().unwrap());
+    let quote = |path: &Path| render::sh_quote(path.to_str().unwrap());
     // Each wait is fenced on this process: a test run that is killed must
     // not leave these shells polling for a marker nobody will write.
-    let wait_for = |path: &std::path::Path| {
-        spacedeck_test_support::sh_wait_for(&quote(path), std::process::id())
-    };
+    let wait_for = |path: &Path| spacedeck_test_support::sh_wait_for(&quote(path), process::id());
     let supervisor_script = format!(
         "set -eu\n{wait_barrier}\nprintf 'exited:5\\n' >{status_tmp}\nmv {status_tmp} {status}\n: >{released}\n{wait_post_control}\nprintf 'drained\\n' >{state_tmp}\nmv {state_tmp} {state}\nrm -f {active}\n: >{supervisor_done}\n",
         wait_barrier = wait_for(&barrier),
@@ -1347,14 +1322,14 @@ fn controller_cancel_terminal_status_survives_disconnect_after_publish_barrier()
         active = quote(&active),
         supervisor_done = quote(&supervisor_done),
     );
-    let mut supervisor = std::process::Command::new("sh")
+    let mut supervisor = Command::new("sh")
         .args(["-c", &supervisor_script])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
 
-    let mut script = controller_cancel_script(&state_root, &id, 0);
+    let mut script = cancel::controller_cancel_script(&state_root, &id, 0);
     let status_read = "SD_STATUS=$(cat \"$SD_D/status\" 2>/dev/null || echo '')";
     let status_offset = script
         .rfind(status_read)
@@ -1384,18 +1359,18 @@ fn controller_cancel_terminal_status_survives_disconnect_after_publish_barrier()
         ),
     );
 
-    let mut cancel = std::process::Command::new("sh")
+    let mut cancel = Command::new("sh")
         .args(["-c", &script])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let marker_seen = |marker: &std::path::Path| {
+    let marker_seen = |marker: &Path| {
         (0..200).any(|_| {
             if marker.exists() {
                 true
             } else {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(10));
                 false
             }
         })
@@ -1437,18 +1412,18 @@ fn controller_cancel_terminal_status_survives_disconnect_after_publish_barrier()
     );
     assert!(supervisor.wait_with_output().unwrap().status.success());
     assert_eq!(
-        std::fs::read_to_string(dir.join("status")).unwrap(),
+        fs::read_to_string(dir.join("status")).unwrap(),
         "exited:5\n",
         "a disconnected cancellation must not overwrite terminal status"
     );
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn malformed_slot_claim_cannot_supply_a_release_path() {
     let root = StateRoot::under("/state", "machine-a");
     assert!(
-        parse_slot_claim(
+        submit::parse_slot_claim(
             "result=claimed\nslot=/state/machine-a/slots/1\n",
             &root,
             1,
@@ -1457,12 +1432,12 @@ fn malformed_slot_claim_cannot_supply_a_release_path() {
         .is_ok()
     );
     assert!(matches!(
-        parse_slot_claim("result=existing\n", &root, 1, 2),
+        submit::parse_slot_claim("result=existing\n", &root, 1, 2),
         Ok(Some(SlotClaim::Existing))
     ));
-    assert!(parse_slot_claim("result=claimed\nslot=/tmp/other\n", &root, 1, 2,).is_err());
+    assert!(submit::parse_slot_claim("result=claimed\nslot=/tmp/other\n", &root, 1, 2,).is_err());
     assert!(
-        parse_slot_claim(
+        submit::parse_slot_claim(
             "result=claimed\nslot=/state/machine-a/slots/01\n",
             &root,
             1,
@@ -1470,18 +1445,16 @@ fn malformed_slot_claim_cannot_supply_a_release_path() {
         )
         .is_err()
     );
-    assert!(parse_slot_claim("result=insufficient\nheld=3\n", &root, 1, 2).is_err());
+    assert!(submit::parse_slot_claim("result=insufficient\nheld=3\n", &root, 1, 2).is_err());
 }
 
 #[tokio::test]
 async fn concurrent_same_id_submits_claim_one_gpu_before_launch() {
     use crate::transport::LocalTransport;
 
-    let base = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-same-id-submit-race-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-same-id-submit-race-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let host = Host {
         name: "same-id".to_owned(),
         addr: "same-id".to_owned(),
@@ -1541,7 +1514,7 @@ async fn concurrent_same_id_submits_claim_one_gpu_before_launch() {
     );
 
     let _ = first_client.cancel(&host, &id, 2).await;
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[tokio::test]
@@ -1552,7 +1525,7 @@ async fn memory_max_without_a_bound_is_a_typed_refusal_that_returns_its_lease() 
     // prlimit is there, and the launch probe looks on the payload's PATH.
     let base = spacedeck_test_support::scratch("memory-max-refusal");
     let tools = base.join("no-tools");
-    std::fs::create_dir(&tools).unwrap();
+    fs::create_dir(&tools).unwrap();
     let host = Host {
         name: "memory-max".to_owned(),
         addr: "memory-max".to_owned(),
@@ -1591,16 +1564,16 @@ async fn memory_max_without_a_bound_is_a_typed_refusal_that_returns_its_lease() 
         client.occupancy(&host).await.unwrap().held.is_empty(),
         "the refused launch kept its slot lease"
     );
-    let leftover_jobs = std::fs::read_dir(base.join("state"))
+    let leftover_jobs = fs::read_dir(base.join("state"))
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|machine| std::fs::read_dir(machine.path().join("jobs")).ok())
+        .filter_map(|machine| fs::read_dir(machine.path().join("jobs")).ok())
         .flat_map(Iterator::flatten)
         .count();
     assert_eq!(leftover_jobs, 0, "the refused launch left a job directory");
 
-    std::fs::remove_dir_all(&base).unwrap();
+    fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
@@ -1618,25 +1591,25 @@ fn free_capacity_never_underflows() {
 
 #[test]
 fn the_timestamp_is_a_real_rfc_3339_date() {
-    let stamp = now_rfc3339();
+    let stamp = clock::now_rfc3339();
     assert_eq!(stamp.len(), 20, "{stamp}");
     assert!(stamp.ends_with('Z'), "{stamp}");
     assert!(stamp.starts_with("20"), "{stamp}");
     // A date library is a heavy dependency for one field; a wrong date is a
     // job table that sorts wrongly, so the arithmetic is checked instead.
-    assert_eq!(civil_from_days(0), (1970, 1, 1));
-    assert_eq!(civil_from_days(19_782), (2024, 2, 29));
-    assert_eq!(civil_from_days(20_673), (2026, 8, 8));
+    assert_eq!(clock::civil_from_days(0), (1970, 1, 1));
+    assert_eq!(clock::civil_from_days(19_782), (2024, 2, 29));
+    assert_eq!(clock::civil_from_days(20_673), (2026, 8, 8));
     // The two dates every hand-rolled calendar gets wrong: a leap year
     // divisible by 400, and the day after a century that is not one.
-    assert_eq!(civil_from_days(11_016), (2000, 2, 29));
-    assert_eq!(civil_from_days(47_541), (2100, 3, 1));
+    assert_eq!(clock::civil_from_days(11_016), (2000, 2, 29));
+    assert_eq!(clock::civil_from_days(47_541), (2100, 3, 1));
 }
 
 #[test]
 fn releasing_a_lease_removes_the_owner_record_first() {
     let state_root = StateRoot::under("/state", "machine-a");
-    let script = release_script(
+    let script = submit::release_script(
         &state_root,
         &["/state/slots/0".to_owned()],
         &JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
@@ -1649,27 +1622,24 @@ fn releasing_a_lease_removes_the_owner_record_first() {
 #[test]
 fn a_delayed_same_id_metadata_keeps_the_winner_tenant_lease() {
     let root = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-tenant-release-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+        .join(format!("spacedeck-tenant-release-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
     let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
     let job_dir = state_root.job_dir(&id);
     let tenant = format!("{}/tenants/{id}", state_root.path());
-    std::fs::create_dir_all(&job_dir).unwrap();
-    std::fs::create_dir_all(&tenant).unwrap();
+    fs::create_dir_all(&job_dir).unwrap();
+    fs::create_dir_all(&tenant).unwrap();
 
     // The winner has atomically claimed the job directory and tenant slot,
     // but has not published metadata yet. A losing same-id retry must not
     // remove that reservation while reconciling the incomplete record.
-    let script = release_script(&state_root, &[tenant_lease_path(&state_root)], &id);
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(script)
-        .status()
-        .unwrap();
+    let script =
+        submit::release_script(&state_root, &[submit::tenant_lease_path(&state_root)], &id);
+    let status = Command::new("sh").arg("-c").arg(script).status().unwrap();
     assert!(status.success(), "{status:?}");
-    assert!(std::path::Path::new(&tenant).is_dir());
-    std::fs::remove_dir_all(root).unwrap();
+    assert!(Path::new(&tenant).is_dir());
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn follow_host() -> Host {
@@ -1695,7 +1665,7 @@ fn follow_host() -> Host {
 
 fn legacy_meta_json(id: &str) -> String {
     serde_json::json!({
-        "schema": crate::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "job_id": id,
         "host": "edge",
         "owner": "test",
@@ -1705,8 +1675,8 @@ fn legacy_meta_json(id: &str) -> String {
     .to_string()
 }
 
-fn follow_probe() -> crate::transport::ExecOutcome {
-    crate::transport::ExecOutcome {
+fn follow_probe() -> ExecOutcome {
+    ExecOutcome {
         exit: Some(0),
         stdout: "\
 uname=Linux x86_64
@@ -1733,4 +1703,27 @@ home=/home/user
         stderr: String::new(),
         truncated: false,
     }
+}
+
+#[test]
+fn a_manifest_jobs_liveness_diagnostic_is_found_by_host_and_job_id() {
+    let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap();
+    let other = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEB").unwrap();
+    let mut jobs = super::ManifestJobs::default();
+    jobs.liveness_errors.insert(
+        super::ManifestJobKey {
+            host: "alpha".to_owned(),
+            job_id: id.clone(),
+        },
+        "process_group_liveness_unknown".to_owned(),
+    );
+
+    assert_eq!(
+        jobs.liveness_error("alpha", &id),
+        Some("process_group_liveness_unknown")
+    );
+    // The same id on another host, and another id on the same host, are
+    // different jobs.
+    assert_eq!(jobs.liveness_error("beta", &id), None);
+    assert_eq!(jobs.liveness_error("alpha", &other), None);
 }

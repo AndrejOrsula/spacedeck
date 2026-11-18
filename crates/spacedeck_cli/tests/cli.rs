@@ -6,13 +6,30 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
-use std::sync::OnceLock;
+use spacedeck::audit::{AuditEntry, AuditLog, Face};
+use spacedeck::{ring, statedir};
+use spacedeck_test_support::{PrivateEnv, ScratchDir};
+#[cfg(unix)]
+use std::env;
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::io::{BufReader, BufWriter, ErrorKind};
+use std::net::TcpListener;
+#[cfg(unix)]
+use std::path;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{OnceLock, mpsc};
+use std::thread::JoinHandle;
+use std::time::Instant;
+#[cfg(unix)]
+use std::time::SystemTime;
+use std::{fs, process, thread, time};
 
-fn private_env() -> &'static spacedeck_test_support::PrivateEnv {
-    static ENV: OnceLock<spacedeck_test_support::PrivateEnv> = OnceLock::new();
-    ENV.get_or_init(|| spacedeck_test_support::PrivateEnv::new("cli-suite"))
+fn private_env() -> &'static PrivateEnv {
+    static ENV: OnceLock<PrivateEnv> = OnceLock::new();
+    ENV.get_or_init(|| PrivateEnv::new("cli-suite"))
 }
 
 const CONFIG: &str = r#"
@@ -52,10 +69,10 @@ fn config_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-cli-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+            .join(format!("spacedeck-cli-test-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, CONFIG).unwrap();
+        fs::write(&path, CONFIG).unwrap();
         path
     })
 }
@@ -72,12 +89,12 @@ fn state_dir() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-cli-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+            .join(format!("spacedeck-cli-state-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
         }
         dir
     })
@@ -99,7 +116,7 @@ fn spacedeck(args: &[&str]) -> Output {
 /// `plans` reads and garbage-collects the plan store, and the store's default
 /// location is the operator's own `~/.local/state`. A test that let it find the
 /// real one would delete a real token on the machine running `cargo test`.
-fn spacedeck_with_state(dir: &std::path::Path, args: &[&str]) -> Output {
+fn spacedeck_with_state(dir: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
     private_env().apply(&mut command);
     command
@@ -323,11 +340,11 @@ fn the_read_verbs_take_the_host_set_as_their_first_word_too() {
 
 #[test]
 fn a_script_file_is_sent_as_the_payload_and_the_plan_shows_it() {
-    let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-script-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-script-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
     let path = dir.join("deploy.sh");
-    std::fs::write(&path, "echo one\nfalse\necho never\n").unwrap();
+    fs::write(&path, "echo one\nfalse\necho never\n").unwrap();
     let path_str = path.to_str().unwrap();
 
     let out = spacedeck(&["run", "--plan", "--script", path_str, "@work"]);
@@ -365,14 +382,14 @@ fn a_script_file_is_sent_as_the_payload_and_the_plan_shows_it() {
 
     // The ceiling, and what to do instead.
     let big = dir.join("big.sh");
-    std::fs::write(&big, format!("# {}\n", "x".repeat(70 * 1024))).unwrap();
+    fs::write(&big, format!("# {}\n", "x".repeat(70 * 1024))).unwrap();
     let out = spacedeck(&["run", "--plan", "--script", big.to_str().unwrap(), "@work"]);
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("65536"), "{stderr}");
     assert!(stderr.contains("`sync` profile"), "{stderr}");
 
-    std::fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -387,9 +404,9 @@ fn a_script_can_come_from_standard_input() {
         .env("XDG_DATA_HOME", state_dir().join("data"))
         .env("XDG_STATE_HOME", state_dir())
         .args(["run", "--plan", "--script", "-", "@work"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(b"uptime\n").unwrap();
@@ -526,12 +543,12 @@ fn ping_wait_stops_at_its_deadline_rather_than_a_whole_round_later() {
     // The pause between rounds is clamped to what is left of `--wait`,
     // so a one-second wait on a dead host finishes in about a second and a
     // probe, never five seconds and a probe.
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let out = spacedeck(&["--json", "ping", "--on", "ghost1", "--wait", "1s"]);
     let took = started.elapsed();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(
-        took < std::time::Duration::from_secs(5),
+        took < time::Duration::from_secs(5),
         "a 1s wait must not sleep a full 5s round: took {took:?}"
     );
     let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
@@ -642,15 +659,15 @@ fn a_json_failure_carries_its_class_beside_the_sentence() {
 /// to drift against, and only the hosts named here.
 fn check_fixture(name: &str, config: &str) -> (PathBuf, PathBuf) {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-check-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+        .join(format!("spacedeck-check-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
-    std::fs::write(&path, config).unwrap();
+    fs::write(&path, config).unwrap();
     (dir, path)
 }
 
-fn spacedeck_check(home: &std::path::Path, config: &std::path::Path, args: &[&str]) -> Output {
+fn spacedeck_check(home: &Path, config: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("HOME", home)
         .env("SPACEDECK_CONFIG", config)
@@ -682,7 +699,7 @@ fn config_check_exits_with_its_worst_finding_when_the_hosts_cannot_be_reached() 
     let probed = body["probed"].as_array().unwrap();
     assert_eq!(probed.len(), 2);
     assert!(probed.iter().all(|p| p["error"].is_string()), "{body}");
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -705,7 +722,7 @@ fn config_check_without_a_probe_scores_its_local_findings() {
 
     // The same inventory with a cap below its size: the warning `config
     // check` has always printed is now the exit code too.
-    std::fs::write(
+    fs::write(
         &config,
         "[limits]\nmax_hosts_per_op = 1\n\n[hosts.\"ghost[1-2]\"]\naddr = \"ghost[1-2].invalid\"\n",
     )
@@ -714,7 +731,7 @@ fn config_check_without_a_probe_scores_its_local_findings() {
     assert_eq!(out.status.code(), Some(1));
     let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
     assert_eq!(body["verdict"], "warn");
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -739,7 +756,7 @@ fn config_init_write_puts_the_written_path_on_stdout() {
     let dir = scratch("config-write");
     let config = dir.join("config.toml");
     let ssh = dir.join("ssh_config");
-    std::fs::write(&ssh, "Host edge\n  HostName edge.example\n").unwrap();
+    fs::write(&ssh, "Host edge\n  HostName edge.example\n").unwrap();
     let config_arg = config.to_str().unwrap();
     let ssh_arg = ssh.to_str().unwrap();
 
@@ -777,7 +794,7 @@ fn config_init_write_puts_the_written_path_on_stdout() {
         !narration.contains("spacedeck: wrote"),
         "the completed write is not narration: {narration}"
     );
-    assert!(std::fs::read_to_string(&config).unwrap().contains("edge"));
+    assert!(fs::read_to_string(&config).unwrap().contains("edge"));
 }
 
 /// Empty `SPACEDECK_CONFIG`, `XDG_CONFIG_HOME` and `XDG_STATE_HOME`
@@ -788,10 +805,10 @@ fn empty_config_and_xdg_values_fall_back_to_home() {
     let dir = scratch("config-xdg-empty");
     let work = dir.join("work");
     let home = dir.join("home");
-    std::fs::create_dir_all(&work).unwrap();
-    std::fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&home).unwrap();
     let ssh = dir.join("ssh_config");
-    std::fs::write(&ssh, "Host edge\n  HostName edge.example\n").unwrap();
+    fs::write(&ssh, "Host edge\n  HostName edge.example\n").unwrap();
     let expected = home.join(".config/spacedeck/config.toml");
 
     let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
@@ -814,7 +831,7 @@ fn empty_config_and_xdg_values_fall_back_to_home() {
         "expected config at {}",
         expected.display()
     );
-    let stray: Vec<_> = std::fs::read_dir(&work)
+    let stray: Vec<_> = fs::read_dir(&work)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
@@ -829,12 +846,12 @@ fn config_init_never_imports_a_wildcard_as_a_grant() {
     // Its own directory, so it cannot collide with another test's fixture.
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-init-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
+        process::id(),
+        thread::current().id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let ssh = dir.join("ssh_config");
-    std::fs::write(
+    fs::write(
         &ssh,
         "Host edge\n  HostName edge.example\nHost *\n  ForwardAgent yes\n",
     )
@@ -853,10 +870,10 @@ fn plans_answers_when_no_plan_is_waiting() {
     // plan" was to wait out its TTL or go deleting files by hand.
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-plans-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
+        process::id(),
+        thread::current().id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
 
     let out = spacedeck_with_state(&dir, &["plans", "list"]);
     assert_eq!(out.status.code(), Some(0));
@@ -877,10 +894,10 @@ fn plans_answers_when_no_plan_is_waiting() {
 fn revoking_a_token_that_does_not_exist_is_an_error_rather_than_a_shrug() {
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-revoke-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
+        process::id(),
+        thread::current().id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
 
     let out = spacedeck_with_state(&dir, &["plans", "revoke", "plan-nosuchtoken"]);
     assert_ne!(out.status.code(), Some(0));
@@ -896,15 +913,15 @@ fn revoking_a_token_that_does_not_exist_is_an_error_rather_than_a_shrug() {
 /// a usage line, and this one can assert exact counts.
 fn counting_fixture(name: &str) -> (PathBuf, PathBuf) {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-cli-usage-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+        .join(format!("spacedeck-cli-usage-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let config = dir.join("config.toml");
-    std::fs::write(&config, format!("{CONFIG}\n[usage]\nenabled = true\n")).unwrap();
+    fs::write(&config, format!("{CONFIG}\n[usage]\nenabled = true\n")).unwrap();
     (config, dir.join("state"))
 }
 
-fn spacedeck_counting(config: &std::path::Path, state: &std::path::Path, args: &[&str]) -> Output {
+fn spacedeck_counting(config: &Path, state: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("SPACEDECK_CONFIG", config)
         .env("XDG_STATE_HOME", state)
@@ -916,8 +933,8 @@ fn spacedeck_counting(config: &std::path::Path, state: &std::path::Path, args: &
 #[test]
 fn usage_is_off_by_default_and_says_so_instead_of_counting_quietly() {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-cli-usage-off-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-cli-usage-off-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let out = spacedeck_with_state(&dir, &["config", "sets"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(
@@ -969,11 +986,13 @@ fn every_cli_verb_is_counted_once_by_name_when_counting_is_on() {
 
     // The file is what the documentation says it is: a date, a face and a
     // verb per line, and no more. Nothing typed after the verb is in it.
-    let text = std::fs::read_to_string(state.join("spacedeck").join("usage.tsv")).unwrap();
+    let text = fs::read_to_string(state.join("spacedeck").join("usage.tsv")).unwrap();
     for line in text.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
-        assert_eq!(fields.len(), 3, "{line:?}");
-        assert_eq!(fields[1], "cli");
+        let [_, face, _] = fields.as_slice() else {
+            panic!("expected 3 tab-separated fields: {line:?}");
+        };
+        assert_eq!(*face, "cli");
     }
     assert!(!text.contains("--json"), "{text}");
 }
@@ -1033,7 +1052,7 @@ fn an_mcp_tool_call_is_counted_under_the_mcp_face_by_its_tool_name() {
         "the tool call was not answered"
     );
 
-    let text = std::fs::read_to_string(state.join("spacedeck").join("usage.tsv")).unwrap();
+    let text = fs::read_to_string(state.join("spacedeck").join("usage.tsv")).unwrap();
     assert!(text.contains("\tmcp\tplans_list\n"), "{text:?}");
     // Starting the server is a CLI verb; the call inside it is not.
     assert!(text.contains("\tcli\tmcp\n"), "{text:?}");
@@ -1194,8 +1213,8 @@ fn run_diff_answers_with_the_envelope_plus_a_reference_and_diffs() {
 #[test]
 fn the_ring_readers_answer_from_an_empty_state_directory() {
     let dir = state_dir().join("empty-ring");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
 
     // No sweep has run here, so there is no summary to print — and nothing is
     // printed rather than a stale or invented figure.
@@ -1230,7 +1249,7 @@ fn the_ring_readers_answer_from_an_empty_state_directory() {
     // A prompt's read of the summary leaves no line in the usage counter, or
     // `status` would be ranked by how often a shell was used.
     let counting = dir.join("counting.toml");
-    std::fs::write(&counting, format!("{CONFIG}\n[usage]\nenabled = true\n")).unwrap();
+    fs::write(&counting, format!("{CONFIG}\n[usage]\nenabled = true\n")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("SPACEDECK_CONFIG", &counting)
         .env("XDG_STATE_HOME", &dir)
@@ -1274,8 +1293,8 @@ fn the_ring_readers_answer_from_an_empty_state_directory() {
 #[test]
 fn a_sweep_that_reaches_nothing_still_leaves_a_summary_and_no_points_to_judge() {
     let dir = state_dir().join("ghost-ring");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     // `status` on an empty ring is unchanged: the same envelope as before the
     // ring existed, and the sweep is what fills it.
     let out = spacedeck_with_state(&dir, &["--json", "status", "ghost[1-2]"]);
@@ -1303,10 +1322,10 @@ fn a_sweep_that_reaches_nothing_still_leaves_a_summary_and_no_points_to_judge() 
 
 #[test]
 fn doctor_names_every_missing_thing_under_a_scratch_home() {
-    let home = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-doctor-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).unwrap();
+    let home =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-doctor-{}", process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("HOME", &home)
         .env("XDG_STATE_HOME", home.join("state"))
@@ -1359,14 +1378,14 @@ fn doctor_names_every_missing_thing_under_a_scratch_home() {
     let text = stdout(&out);
     assert!(text.contains("ok    config"), "{text}");
     assert!(text.contains("5 host(s)"), "{text}");
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
 fn a_run_record_replays_with_its_argv_cwd_env_and_set_and_names_the_original() {
     let dir = state_dir().join("replay-run");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let out = spacedeck_with_state(
         &dir,
         &[
@@ -1455,7 +1474,7 @@ fn a_run_record_replays_with_its_argv_cwd_env_and_set_and_names_the_original() {
 #[test]
 fn a_record_that_is_not_there_is_not_found_and_exits_two() {
     let dir = state_dir().join("replay-not-found");
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let out = spacedeck_with_state(&dir, &["--json", "history", "--replay", "zzzz", "--plan"]);
     assert_eq!(
         out.status.code(),
@@ -1479,10 +1498,10 @@ fn a_record_that_is_not_there_is_not_found_and_exits_two() {
 #[test]
 fn an_unreadable_audit_log_is_invalid_arguments_and_exits_two() {
     let dir = state_dir().join("replay-unreadable");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let audit = dir.join("spacedeck").join("audit.jsonl");
-    std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
-    std::fs::create_dir(&audit).unwrap();
+    fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    fs::create_dir(&audit).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("HOME", &dir)
@@ -1505,7 +1524,7 @@ fn an_unreadable_audit_log_is_invalid_arguments_and_exits_two() {
             .contains(&format!("could not read {}", audit.display())),
         "{body}"
     );
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1514,10 +1533,10 @@ fn a_manifest_on_stdin_plans_what_the_same_file_would_and_a_set_narrows_it() {
     use std::process::Stdio;
 
     let dir = state_dir().join("submit-stdin");
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join("sweep.toml");
     let text = "[manifest]\nname = \"sweep\"\non = \"@work\"\n[matrix]\nseed = [1, 2, 3]\nalgo = [\"ppo\", \"sac\"]\n[job]\ncommand = [\"true\", \"{seed}\", \"{algo}\"]\n";
-    std::fs::write(&manifest, text).unwrap();
+    fs::write(&manifest, text).unwrap();
 
     let from_path = spacedeck_with_state(
         &dir,
@@ -1664,12 +1683,12 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
 
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-sync-watch-plan-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
+        process::id(),
+        thread::current().id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&bin).unwrap();
 
     // A real rsync would try to contact edge. This shim records each call and
     // exits successfully, so the test can distinguish one dry run from a
@@ -1681,7 +1700,7 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
     );
 
     let config = dir.join("config.toml");
-    std::fs::write(
+    fs::write(
         &config,
         format!(
             "{CONFIG}\n[sync.watch]\ndirection = \"push\"\nsources = [\"/etc/hostname\"]\nto = \"edge:~/sync-target\"\n"
@@ -1690,10 +1709,10 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
     .unwrap();
     let log = dir.join("rsync.log");
     let mut path = vec![bin.into_os_string()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        path.extend(std::env::split_paths(&existing).map(std::path::PathBuf::into_os_string));
+    if let Some(existing) = env::var_os("PATH") {
+        path.extend(env::split_paths(&existing).map(path::PathBuf::into_os_string));
     }
-    let path = std::env::join_paths(path).unwrap();
+    let path = env::join_paths(path).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("SPACEDECK_CONFIG", &config)
@@ -1701,8 +1720,8 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
         .env("PATH", &path)
         .env("SPACEDECK_TEST_RSYNC_LOG", &log)
         .args(["sync", "watch", "--on", "edge", "--watch", "--plan"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("failed to start sync --watch --plan");
 
@@ -1723,7 +1742,7 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     let out = child.wait_with_output().unwrap();
     assert_eq!(
@@ -1738,7 +1757,7 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
         "--plan must not start rsync, even for --watch"
     );
 
-    std::fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `sync --watch` pushes when a source changes and ends on Ctrl-C as
@@ -1755,16 +1774,16 @@ fn a_sync_watch_pushes_on_a_change_and_ends_on_an_interrupt_with_exit_four() {
     let scratch = scratch("sync-watch-run");
     let dir = scratch.path();
     let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&bin).unwrap();
     // A real rsync would try to contact edge; this one records the call.
     install_executable(
         bin.join("rsync"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SPACEDECK_TEST_RSYNC_LOG\"\nexit 0\n",
     );
     let source = dir.join("source.txt");
-    std::fs::write(&source, "0").unwrap();
+    fs::write(&source, "0").unwrap();
     let config = dir.join("config.toml");
-    std::fs::write(
+    fs::write(
         &config,
         format!(
             "{CONFIG}\n[sync.watch]\ndirection = \"push\"\nsources = [\"{}\"]\nto = \"edge:~/sync-target\"\n\
@@ -1776,10 +1795,10 @@ fn a_sync_watch_pushes_on_a_change_and_ends_on_an_interrupt_with_exit_four() {
     .unwrap();
     let log = dir.join("rsync.log");
     let mut path = vec![bin.into_os_string()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        path.extend(std::env::split_paths(&existing).map(std::path::PathBuf::into_os_string));
+    if let Some(existing) = env::var_os("PATH") {
+        path.extend(env::split_paths(&existing).map(path::PathBuf::into_os_string));
     }
-    let path = std::env::join_paths(path).unwrap();
+    let path = env::join_paths(path).unwrap();
     let spacedeck = |profile: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
         command
@@ -1788,8 +1807,8 @@ fn a_sync_watch_pushes_on_a_change_and_ends_on_an_interrupt_with_exit_four() {
             .env("PATH", &path)
             .env("SPACEDECK_TEST_RSYNC_LOG", &log)
             .args(["--json", "sync", profile, "--on", "edge", "--watch"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         command
     };
 
@@ -1811,8 +1830,8 @@ fn a_sync_watch_pushes_on_a_change_and_ends_on_an_interrupt_with_exit_four() {
     let mut round = 0_u32;
     while !log.exists() && Instant::now() < deadline {
         round += 1;
-        std::fs::write(&source, round.to_string()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        fs::write(&source, round.to_string()).unwrap();
+        thread::sleep(Duration::from_millis(100));
     }
     let pushed = log.exists();
 
@@ -1834,7 +1853,7 @@ fn a_sync_watch_pushes_on_a_change_and_ends_on_an_interrupt_with_exit_four() {
         .unwrap_or_else(|| panic!("no cancelled summary\n{stdout}\n{stderr}"));
     assert_eq!(summary["ok"], false, "{summary}");
     assert_eq!(summary["summary"]["cancelled"], 1, "{summary}");
-    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls = fs::read_to_string(&log).unwrap();
     assert!(calls.contains("source.txt"), "{calls}");
 }
 
@@ -1843,12 +1862,12 @@ fn a_sync_watch_pushes_on_a_change_and_ends_on_an_interrupt_with_exit_four() {
 fn sync_plan_intersects_the_profile_hosts_and_does_not_execute() {
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-sync-plan-narrow-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
+        process::id(),
+        thread::current().id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&bin).unwrap();
 
     let log = dir.join("rsync.log");
     let rsync = bin.join("rsync");
@@ -1858,7 +1877,7 @@ fn sync_plan_intersects_the_profile_hosts_and_does_not_execute() {
     );
 
     let config = dir.join("config.toml");
-    std::fs::write(
+    fs::write(
         &config,
         format!(
             "{CONFIG}\n[sync.scoped]\ndirection = \"push\"\nsources = [\"/etc/hostname\"]\nto = \"@work:~/sync-target\"\n"
@@ -1866,10 +1885,10 @@ fn sync_plan_intersects_the_profile_hosts_and_does_not_execute() {
     )
     .unwrap();
     let mut path = vec![bin.into_os_string()];
-    if let Some(existing) = std::env::var_os("PATH") {
-        path.extend(std::env::split_paths(&existing).map(std::path::PathBuf::into_os_string));
+    if let Some(existing) = env::var_os("PATH") {
+        path.extend(env::split_paths(&existing).map(path::PathBuf::into_os_string));
     }
-    let path = std::env::join_paths(path).unwrap();
+    let path = env::join_paths(path).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("SPACEDECK_CONFIG", &config)
@@ -1902,7 +1921,7 @@ fn sync_plan_intersects_the_profile_hosts_and_does_not_execute() {
     );
     assert!(!log.exists(), "an empty selection must not invoke rsync");
 
-    std::fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1951,9 +1970,9 @@ fn a_plan_names_a_sync_profile_this_configuration_does_not_define() {
     // something that cannot occur — and the shape of the mistake is a typo in
     // a profile name, which reads perfectly well.
     let dir = state_dir().join("plan-unknown-sync");
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join("gate.toml");
-    std::fs::write(
+    fs::write(
         &manifest,
         "[manifest]\nname = \"gate\"\non = \"@work\"\nsync_before = [\"push-cod\"]\n[job]\ncommand = [\"true\"]\n",
     )
@@ -1979,9 +1998,9 @@ fn a_plan_names_a_sync_profile_this_configuration_does_not_define() {
 #[test]
 fn submit_json_plan_applies_required_tags_like_text() {
     let dir = state_dir().join("submit-require-plan");
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join("required.toml");
-    std::fs::write(
+    fs::write(
         &manifest,
         "[manifest]\nname = \"required\"\non = \"@work\"\nrequire = [\"gpu\"]\n[job]\ncommand = [\"true\"]\n",
     )
@@ -2001,10 +2020,10 @@ fn submit_json_plan_applies_required_tags_like_text() {
 #[test]
 fn a_submit_record_replays_the_manifest_it_recorded_and_refuses_a_changed_file() {
     let dir = state_dir().join("replay-submit");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join("sweep.toml");
-    std::fs::write(
+    fs::write(
         &manifest,
         "[manifest]\nname = \"sweep\"\non = \"@work\"\n[matrix]\nseed = [1, 2]\n[job]\ncommand = [\"true\"]\n",
     )
@@ -2034,7 +2053,7 @@ fn a_submit_record_replays_the_manifest_it_recorded_and_refuses_a_changed_file()
     );
     assert!(stdout(&out).contains("2 job(s)"), "{}", stdout(&out));
 
-    std::fs::write(&manifest, "[manifest]\nname = \"sweep\"\non = \"@work\"\n[matrix]\nseed = [1, 2, 3]\n[job]\ncommand = [\"true\"]\n").unwrap();
+    fs::write(&manifest, "[manifest]\nname = \"sweep\"\non = \"@work\"\n[matrix]\nseed = [1, 2, 3]\n[job]\ncommand = [\"true\"]\n").unwrap();
     let out = spacedeck_with_state(&dir, &["history", "--replay", &id, "--plan"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("has changed since record"));
@@ -2211,15 +2230,15 @@ fn a_watch_ends_on_an_interrupt_with_exit_four() {
             "--interval",
             "1s",
         ])
-        .stdout(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .expect("failed to start the watch");
     let pid = child.id();
 
     // A watch that never emits anything would otherwise hang the suite.
-    let watchdog = Watchdog::arm(pid, std::time::Duration::from_secs(30));
+    let watchdog = Watchdog::arm(pid, time::Duration::from_secs(30));
 
-    let mut out = std::io::BufReader::new(child.stdout.take().expect("stdout was piped"));
+    let mut out = BufReader::new(child.stdout.take().expect("stdout was piped"));
     let mut first = String::new();
     out.read_line(&mut first)
         .expect("the watch emitted nothing");
@@ -2263,19 +2282,19 @@ fn a_watch_ends_on_an_interrupt_with_exit_four() {
 fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
     use std::io::Read as _;
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let home = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-ping-interrupt-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join(".ssh")).unwrap();
-    std::fs::write(
+        .join(format!("spacedeck-ping-interrupt-{}", process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::write(
         home.join(".ssh/config"),
         format!("Host stall\n  HostName 127.0.0.1\n  Port {port}\n"),
     )
     .unwrap();
     let config = home.join("config.toml");
-    std::fs::write(
+    fs::write(
         &config,
         "[defaults]\nconnect_timeout = \"60s\"\nhandshake_timeout = \"60s\"\n\n\
          [hosts.stall]\naddr = \"stall\"\n",
@@ -2287,29 +2306,29 @@ fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
         .env("SPACEDECK_CONFIG", &config)
         .env("XDG_STATE_HOME", home.join("state"))
         .args(["--json", "ping", "--on", "stall", "--wait", "120s"])
-        .stdout(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .expect("failed to start the wait");
     let pid = child.id();
     listener.set_nonblocking(true).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + time::Duration::from_secs(10);
     // The child is dialling: past configuration, inside the first probe.
     let stalled = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("the probe did not dial the listener: {error}");
             }
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the first probe did not start within ten seconds");
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(time::Duration::from_millis(10));
     };
 
     let interrupted = Command::new("kill")
@@ -2318,17 +2337,17 @@ fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
         .expect("failed to signal the wait");
     assert!(interrupted.success(), "the signal was not delivered");
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = Instant::now() + time::Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait().expect("inspect ping child") {
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             panic!("the interrupted ping did not exit within five seconds");
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(time::Duration::from_millis(10));
     };
     let mut out = String::new();
     let _ = child
@@ -2351,7 +2370,7 @@ fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
         "no round completed, so there is nothing to report: {body}"
     );
     assert_eq!(body["summary"]["total"], 0, "{body}");
-    std::fs::remove_dir_all(home).unwrap();
+    fs::remove_dir_all(home).unwrap();
 }
 
 /// The pause between rounds is covered by the same handler: an interrupt
@@ -2368,14 +2387,14 @@ fn a_wait_interrupted_between_rounds_exits_four_with_the_last_round() {
         .env("SPACEDECK_CONFIG", config_path())
         .env("XDG_STATE_HOME", state_dir())
         .args(["ping", "--on", "ghost1", "--wait", "120s"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("failed to start the wait");
     let pid = child.id();
-    let watchdog = Watchdog::arm(pid, std::time::Duration::from_secs(30));
+    let watchdog = Watchdog::arm(pid, time::Duration::from_secs(30));
 
-    let mut err = std::io::BufReader::new(child.stderr.take().expect("stderr was piped"));
+    let mut err = BufReader::new(child.stderr.take().expect("stderr was piped"));
     let mut line = String::new();
     loop {
         line.clear();
@@ -2422,27 +2441,25 @@ fn a_wait_interrupted_between_rounds_exits_four_with_the_last_round() {
 #[test]
 fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-prune-cli-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-prune-cli-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let state = dir.join("spacedeck");
-    std::fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&state).unwrap();
 
     // Written through the type that reads them, so the fixture cannot drift
     // from the record shape the way a hand-written line does.
     let trail = state.join("audit.jsonl");
-    let log = spacedeck::audit::AuditLog::at(trail.clone());
-    let now_ms = spacedeck::ring::now_unix_ms();
-    let mut old = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Cli, "run")
-        .on("@work")
-        .argv(["true"]);
+    let log = AuditLog::at(trail.clone());
+    let now_ms = ring::now_unix_ms();
+    let mut old = AuditEntry::new(Face::Cli, "run").on("@work").argv(["true"]);
     old.at_unix_ms = now_ms - 200 * 86_400_000;
-    let mut recent = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Cli, "run")
+    let mut recent = AuditEntry::new(Face::Cli, "run")
         .on("@work")
         .argv(["false"]);
     recent.at_unix_ms = now_ms - 86_400_000;
     log.append(&old).unwrap();
     log.append(&recent).unwrap();
-    let before = std::fs::read_to_string(&trail).unwrap();
+    let before = fs::read_to_string(&trail).unwrap();
 
     let out = spacedeck_with_state(&dir, &["history", "--prune", "--older-than", "90d"]);
     assert!(
@@ -2454,7 +2471,7 @@ fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
     assert!(said.contains("nothing was deleted"), "{said}");
     assert!(said.contains("1 record(s)"), "{said}");
     assert_eq!(
-        std::fs::read_to_string(&trail).unwrap(),
+        fs::read_to_string(&trail).unwrap(),
         before,
         "a prune without --yes rewrote the trail"
     );
@@ -2475,11 +2492,11 @@ fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let after = std::fs::read_to_string(&trail).unwrap();
+    let after = fs::read_to_string(&trail).unwrap();
     assert!(!after.contains(&old.id), "{after}");
     assert!(after.contains(&kept), "{after}");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A trail past the read budget is refused by `history`, which names the
@@ -2488,27 +2505,23 @@ fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
 fn an_oversized_trail_names_the_prune_and_the_prune_recovers_it() {
     use std::io::Write as _;
 
-    let dir = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-oversized-trail-cli-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-oversized-trail-cli-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let state = dir.join("spacedeck");
-    std::fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&state).unwrap();
     let trail = state.join("audit.jsonl");
-    let now_ms = spacedeck::ring::now_unix_ms();
-    let mut old = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Cli, "run")
-        .on("@work")
-        .argv(["true"]);
+    let now_ms = ring::now_unix_ms();
+    let mut old = AuditEntry::new(Face::Cli, "run").on("@work").argv(["true"]);
     old.at_unix_ms = now_ms - 200 * 86_400_000;
     let old_line = serde_json::to_string(&old).unwrap() + "\n";
-    let mut recent = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Cli, "run")
+    let mut recent = AuditEntry::new(Face::Cli, "run")
         .on("@work")
         .argv(["false"]);
     recent.at_unix_ms = now_ms - 86_400_000;
     {
-        let mut file = std::io::BufWriter::new(std::fs::File::create(&trail).unwrap());
-        let budget = usize::try_from(spacedeck::statedir::MAX_STATE_READ_BYTES).unwrap();
+        let mut file = BufWriter::new(File::create(&trail).unwrap());
+        let budget = usize::try_from(statedir::MAX_STATE_READ_BYTES).unwrap();
         for _ in 0..=budget / old_line.len() {
             file.write_all(old_line.as_bytes()).unwrap();
         }
@@ -2540,7 +2553,7 @@ fn an_oversized_trail_names_the_prune_and_the_prune_recovers_it() {
     assert!(listed.contains(&recent.id), "{listed}");
     assert!(!listed.contains(&old.id), "{listed}");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Parses the one `--json` document a failing or listing verb printed.
@@ -2636,9 +2649,9 @@ fn resume_rejects_a_noncanonical_run_id_before_contacting_hosts() {
 #[test]
 fn a_new_submit_without_pinned_authority_is_refused_before_host_contact() {
     let dir = state_dir().join("submit-without-authority");
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join("sweep.toml");
-    std::fs::write(
+    fs::write(
         &manifest,
         "[manifest]\nname = \"authority-required\"\non = \"edge\"\n\n[job]\ncommand = [\"true\"]\n",
     )
@@ -2698,19 +2711,19 @@ fn a_jobs_listing_that_reached_some_hosts_names_only_the_others() {
     // named with its reason. The answering host is the local shell under a
     // private state root, so nothing leaves this machine.
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-cli-partial-jobs-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-cli-partial-jobs-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let root = dir.join("target-state");
-    std::fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         for private in [&dir, &root] {
-            std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(private, Permissions::from_mode(0o700)).unwrap();
         }
     }
     let config = dir.join("config.toml");
-    std::fs::write(
+    fs::write(
         &config,
         format!(
             // A wide read deadline: the local read is the one under test,
@@ -2754,7 +2767,7 @@ fn a_jobs_listing_that_reached_some_hosts_names_only_the_others() {
         "{text}"
     );
     assert!(!text.contains("  local: "), "{text}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Runs the binary with a bearer token in the environment and kills it if it
@@ -2763,7 +2776,7 @@ fn a_jobs_listing_that_reached_some_hosts_names_only_the_others() {
 fn spacedeck_with_serve_env(
     env: &[(&str, &str)],
     args: &[&str],
-    deadline: std::time::Duration,
+    deadline: time::Duration,
 ) -> Option<Output> {
     let state = state_dir();
     let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
@@ -2774,14 +2787,14 @@ fn spacedeck_with_serve_env(
         .env("XDG_CACHE_HOME", state.join("cache"))
         .env_remove("SPACEDECK_SERVE_TOKEN")
         .env_remove("SPACEDECK_SERVE_READONLY_TOKEN")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (name, value) in env {
         command.env(name, value);
     }
     let mut child = command.args(args).spawn().unwrap();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     loop {
         if child.try_wait().unwrap().is_some() {
             return Some(child.wait_with_output().unwrap());
@@ -2791,7 +2804,7 @@ fn spacedeck_with_serve_env(
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(time::Duration::from_millis(20));
     }
 }
 
@@ -2800,7 +2813,7 @@ fn a_remote_cockpit_refuses_an_environment_token_that_differs_from_its_flag() {
     // The environment used to win silently, so the local mutating token
     // went to whatever server `--remote` named. A listener stands in for that
     // server; it must never see a connection.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let out = spacedeck_with_serve_env(
@@ -2812,7 +2825,7 @@ fn a_remote_cockpit_refuses_an_environment_token_that_differs_from_its_flag() {
             "--token",
             "token-for-the-other-server",
         ],
-        std::time::Duration::from_secs(20),
+        time::Duration::from_secs(20),
     )
     .expect("tui --remote with two different tokens should exit, not run");
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -2823,7 +2836,7 @@ fn a_remote_cockpit_refuses_an_environment_token_that_differs_from_its_flag() {
     assert!(!stderr.contains("LOCAL-FULL-TOKEN"), "{stderr}");
     assert!(!stderr.contains("token-for-the-other-server"), "{stderr}");
     assert!(
-        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        matches!(listener.accept(), Err(ref e) if e.kind() == ErrorKind::WouldBlock),
         "the remote server was contacted"
     );
 
@@ -2832,7 +2845,7 @@ fn a_remote_cockpit_refuses_an_environment_token_that_differs_from_its_flag() {
     let out = spacedeck_with_serve_env(
         &[("SPACEDECK_SERVE_TOKEN", "same-token")],
         &["tui", "--remote", &url, "--token", "same-token"],
-        std::time::Duration::from_secs(20),
+        time::Duration::from_secs(20),
     )
     .expect("tui --remote without a terminal should exit");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2866,7 +2879,7 @@ fn serve_refuses_an_environment_token_that_differs_from_its_flag_before_binding(
                 other_flag,
                 &other_value,
             ],
-            std::time::Duration::from_secs(20),
+            time::Duration::from_secs(20),
         )
         .unwrap_or_else(|| panic!("serve with a differing {env_name} and {flag} kept running"));
         assert_eq!(out.status.code(), Some(2), "{env_name}: {out:?}");
@@ -2894,7 +2907,7 @@ fn serve_refuses_a_read_only_token_equal_to_the_full_one_before_binding() {
             "--readonly-token",
             "SHARED-SECRET-VALUE",
         ],
-        std::time::Duration::from_secs(20),
+        time::Duration::from_secs(20),
     )
     .expect("serve with equal tokens kept running");
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -2920,7 +2933,7 @@ fn serve_refuses_a_malformed_mcp_origin_before_binding() {
             "--mcp-origin",
             "https://deck.example/",
         ],
-        std::time::Duration::from_secs(20),
+        time::Duration::from_secs(20),
     )
     .expect("serve with a malformed origin kept running");
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -2936,8 +2949,8 @@ fn serve_refuses_a_malformed_mcp_origin_before_binding() {
 
 /// A scratch directory of this test's own, removed when the test passes
 /// and kept for inspection when it fails.
-fn scratch(name: &str) -> spacedeck_test_support::ScratchDir {
-    spacedeck_test_support::ScratchDir::new(&format!("usab-{name}"))
+fn scratch(name: &str) -> ScratchDir {
+    ScratchDir::new(&format!("usab-{name}"))
 }
 
 #[test]
@@ -3088,7 +3101,7 @@ fn a_missing_or_broken_inventory_is_classified_and_its_hint_keeps_the_config_fla
         "{error}"
     );
 
-    std::fs::write(&path, "[hosts.a]\ntagz = []\n").unwrap();
+    fs::write(&path, "[hosts.a]\ntagz = []\n").unwrap();
     let out = spacedeck(&["--json", "--config", path.to_str().unwrap(), "status"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(json_body(&out)["code"], "invalid_arguments");
@@ -3098,7 +3111,7 @@ fn a_missing_or_broken_inventory_is_classified_and_its_hint_keeps_the_config_fla
 fn a_gang_plan_that_reached_no_candidate_is_unreachable_not_a_bad_manifest() {
     let dir = scratch("gang");
     let manifest = dir.join("gang.toml");
-    std::fs::write(
+    fs::write(
         &manifest,
         "[manifest]\nname = \"g\"\nkind = \"gang\"\nworkers = 2\non = \"ghost[1-2]\"\n\
          coord_port = 7000\n\n[job]\ncommand = [\"true\"]\n",
@@ -3306,13 +3319,13 @@ fn schema_examples_for_the_session_verbs_name_both_halves() {
 fn config_init_follows_includes_and_keeps_bastions_and_negations_out_of_all() {
     let home = scratch("init-include");
     let ssh = home.join(".ssh");
-    std::fs::create_dir_all(ssh.join("config.d")).unwrap();
-    std::fs::write(
+    fs::create_dir_all(ssh.join("config.d")).unwrap();
+    fs::write(
         ssh.join("config.d/extra"),
         "Host pi\n    HostName 192.0.2.50\n",
     )
     .unwrap();
-    std::fs::write(
+    fs::write(
         ssh.join("config"),
         "Include config.d/*\n\nHost bastion\n    HostName 192.0.2.1\n\n\
          Host queue1\n    ProxyJump bastion\n\nHost web1 !web-prod\n    User deploy\n",
@@ -3330,7 +3343,7 @@ fn config_init_follows_includes_and_keeps_bastions_and_negations_out_of_all() {
 
     // `config check` recognises the included alias rather than calling it an
     // unknown bare name.
-    std::fs::write(&config, "[hosts.pi]\naddr = \"pi\"\n").unwrap();
+    fs::write(&config, "[hosts.pi]\naddr = \"pi\"\n").unwrap();
     let out = spacedeck_check(&home, &config, &["config", "check", "--no-probe"]);
     assert!(
         !stdout(&out).contains("neither an ~/.ssh/config alias"),
@@ -3344,8 +3357,8 @@ fn config_init_follows_includes_and_keeps_bastions_and_negations_out_of_all() {
 #[test]
 fn without_home_no_ssh_config_is_read_from_the_working_directory() {
     let cwd = scratch("no-home-cwd");
-    std::fs::create_dir_all(cwd.join(".ssh")).unwrap();
-    std::fs::write(
+    fs::create_dir_all(cwd.join(".ssh")).unwrap();
+    fs::write(
         cwd.join(".ssh/config"),
         "Host planted\n    HostName 192.0.2.9\n",
     )
@@ -3373,7 +3386,7 @@ fn without_home_no_ssh_config_is_read_from_the_working_directory() {
 fn a_sync_source_under_tilde_is_refused_without_an_absolute_home() {
     let dir = scratch("sync-tilde-home");
     let config = dir.join("config.toml");
-    std::fs::write(
+    fs::write(
         &config,
         format!(
             "{CONFIG}\n[sync.tilde]\ndirection = \"push\"\nsources = [\"~/x\"]\nto = \"@work:~/sync-target\"\n"
@@ -3411,7 +3424,7 @@ fn config_check_refuses_a_port_in_addr_and_a_large_import_says_how_to_raise_the_
     );
 
     // A bare IPv6 literal has colons and no port.
-    std::fs::write(&config, "[hosts.v6]\naddr = \"2001:db8::1\"\n").unwrap();
+    fs::write(&config, "[hosts.v6]\naddr = \"2001:db8::1\"\n").unwrap();
     let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
     assert_ne!(json_body(&out)["verdict"], "fail");
 
@@ -3422,7 +3435,7 @@ fn config_check_refuses_a_port_in_addr_and_a_large_import_says_how_to_raise_the_
         acc.push('\n');
         acc
     });
-    std::fs::write(&ssh, hosts).unwrap();
+    fs::write(&ssh, hosts).unwrap();
     let out = spacedeck_check(
         &home,
         &config,
@@ -3432,7 +3445,7 @@ fn config_check_refuses_a_port_in_addr_and_a_large_import_says_how_to_raise_the_
         stdout(&out).contains("# [limits]\n# max_hosts_per_op = 70"),
         "{out:?}"
     );
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -3449,7 +3462,7 @@ fn the_served_faces_refuse_the_allowlist_override() {
             "127.0.0.1:0",
         ][..],
     ] {
-        let out = spacedeck_with_serve_env(&[], argv, std::time::Duration::from_secs(20))
+        let out = spacedeck_with_serve_env(&[], argv, time::Duration::from_secs(20))
             .unwrap_or_else(|| panic!("{argv:?} kept running"));
         assert_eq!(out.status.code(), Some(2), "{argv:?}: {out:?}");
         let body = json_body(&out);
@@ -3551,9 +3564,9 @@ fn a_misplaced_on_or_a_flag_missing_its_value_is_named() {
 fn one_broken_include_does_not_hide_the_hosts_other_files_define() {
     let home = scratch("include-broken");
     let ssh = home.join(".ssh");
-    std::fs::create_dir_all(ssh.join("real")).unwrap();
-    std::fs::write(ssh.join("real/r1"), "Host r1\n    HostName 192.0.2.60\n").unwrap();
-    std::fs::write(
+    fs::create_dir_all(ssh.join("real")).unwrap();
+    fs::write(ssh.join("real/r1"), "Host r1\n    HostName 192.0.2.60\n").unwrap();
+    fs::write(
         ssh.join("config"),
         "Include real/*\nInclude nothere\nHost m3\n    HostName 192.0.2.61\n",
     )
@@ -3568,8 +3581,8 @@ fn one_broken_include_does_not_hide_the_hosts_other_files_define() {
     assert!(text.contains("will not connect"), "{text}");
 
     // A zoned link-local address is an address, not an unknown bare name.
-    std::fs::write(ssh.join("config"), "Host m3\n").unwrap();
-    std::fs::write(&config, "[hosts.ll]\naddr = \"fe80::1%eth0\"\n").unwrap();
+    fs::write(ssh.join("config"), "Host m3\n").unwrap();
+    fs::write(&config, "[hosts.ll]\naddr = \"fe80::1%eth0\"\n").unwrap();
     let out = spacedeck_check(&home, &config, &["config", "check", "--no-probe"]);
     assert!(
         !stdout(&out).contains("neither an ~/.ssh/config alias"),
@@ -3668,8 +3681,8 @@ fn the_trailing_flag_note_is_on_stderr_with_or_without_json() {
 fn an_unreadable_include_is_a_warning_that_nothing_will_connect() {
     let home = scratch("include-warn");
     let ssh = home.join(".ssh");
-    std::fs::create_dir_all(&ssh).unwrap();
-    std::fs::write(
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(
         ssh.join("config"),
         "Include nothere\nHost nas2\n    HostName 127.0.0.1\n    Port 1\n",
     )
@@ -3683,7 +3696,7 @@ fn an_unreadable_include_is_a_warning_that_nothing_will_connect() {
         stdout(&out)
     );
 
-    std::fs::write(&config, "[hosts.nas2]\naddr = \"nas2\"\n").unwrap();
+    fs::write(&config, "[hosts.nas2]\naddr = \"nas2\"\n").unwrap();
     let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(json_body(&out)["verdict"], "warn");
@@ -3733,14 +3746,14 @@ fn no_trailing_flag_note_after_an_explicit_separator() {
 fn an_unreadable_include_is_named_in_json_config_check_and_in_doctor() {
     let home = scratch("include-json");
     let ssh = home.join(".ssh");
-    std::fs::create_dir_all(&ssh).unwrap();
-    std::fs::write(
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(
         ssh.join("config"),
         "Include nothere\nHost nas2\n    HostName 127.0.0.1\n",
     )
     .unwrap();
     let config = home.join("config.toml");
-    std::fs::write(&config, "[hosts.nas2]\naddr = \"nas2\"\n").unwrap();
+    fs::write(&config, "[hosts.nas2]\naddr = \"nas2\"\n").unwrap();
 
     let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -3786,14 +3799,14 @@ fn an_unreadable_include_is_named_in_json_config_check_and_in_doctor() {
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+fn install_executable(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
     let path = path.as_ref();
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = path::PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -3805,7 +3818,7 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -3815,9 +3828,9 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
 #[test]
 fn a_workflow_copy_source_under_tilde_ignores_a_relative_home() {
     let dir = scratch("workflow-copy-tilde-home");
-    std::fs::create_dir_all(dir.join("relative/snap")).unwrap();
+    fs::create_dir_all(dir.join("relative/snap")).unwrap();
     let config = dir.join("config.toml");
-    std::fs::write(&config, CONFIG).unwrap();
+    fs::write(&config, CONFIG).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("HOME", "relative")
         .env("SPACEDECK_CONFIG", &config)
@@ -3846,14 +3859,14 @@ fn a_workflow_copy_source_under_tilde_ignores_a_relative_home() {
 /// unreaped. A detached thread used to sleep its 30 s and then signal
 /// whatever held the id.
 struct Watchdog {
-    disarm: std::sync::mpsc::Sender<()>,
-    timer: std::thread::JoinHandle<()>,
+    disarm: mpsc::Sender<()>,
+    timer: JoinHandle<()>,
 }
 
 impl Watchdog {
-    fn arm(pid: u32, limit: std::time::Duration) -> Self {
-        let (disarm, disarmed) = std::sync::mpsc::channel::<()>();
-        let timer = std::thread::spawn(move || {
+    fn arm(pid: u32, limit: time::Duration) -> Self {
+        let (disarm, disarmed) = mpsc::channel::<()>();
+        let timer = thread::spawn(move || {
             // A message disarms; a timeout or a dropped sender kills.
             if disarmed.recv_timeout(limit).is_err() {
                 let _ = Command::new("kill")
@@ -3864,7 +3877,7 @@ impl Watchdog {
         Self { disarm, timer }
     }
 
-    fn disarm_and_wait(self, child: &mut std::process::Child) -> std::process::ExitStatus {
+    fn disarm_and_wait(self, child: &mut Child) -> ExitStatus {
         let _ = self.disarm.send(());
         self.timer.join().expect("the watchdog thread panicked");
         child.wait().expect("the child did not exit")
@@ -3879,20 +3892,20 @@ fn a_watchdog_kills_only_a_child_that_outlives_its_limit() {
     use std::os::unix::process::ExitStatusExt as _;
 
     let mut hung = Command::new("sleep").arg("60").spawn().unwrap();
-    let watchdog = Watchdog::arm(hung.id(), std::time::Duration::from_millis(100));
-    let started = std::time::Instant::now();
+    let watchdog = Watchdog::arm(hung.id(), time::Duration::from_millis(100));
+    let started = Instant::now();
     let status = hung.wait().unwrap();
     assert_eq!(status.signal(), Some(9), "{status:?}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert!(started.elapsed() < time::Duration::from_secs(30));
     drop(watchdog);
 
     let mut quick = Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap();
-    let watchdog = Watchdog::arm(quick.id(), std::time::Duration::from_secs(30));
-    let started = std::time::Instant::now();
+    let watchdog = Watchdog::arm(quick.id(), time::Duration::from_secs(30));
+    let started = Instant::now();
     let status = watchdog.disarm_and_wait(&mut quick);
     assert_eq!(status.code(), Some(7), "{status:?}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
+        started.elapsed() < time::Duration::from_secs(20),
         "disarming joins the timer at once rather than after its limit"
     );
 }
@@ -3908,24 +3921,24 @@ fn a_sync_preview_lists_exactly_what_the_sync_then_deletes() {
     let dir = scratch("sync-preview");
     let source = dir.join("source");
     let state = dir.join("target-state");
-    std::fs::create_dir_all(source.join("kept")).unwrap();
-    std::fs::create_dir_all(&state).unwrap();
-    std::fs::write(source.join("kept").join("same.txt"), b"same").unwrap();
-    std::fs::write(source.join("new.txt"), b"new").unwrap();
+    fs::create_dir_all(source.join("kept")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(source.join("kept").join("same.txt"), b"same").unwrap();
+    fs::write(source.join("new.txt"), b"new").unwrap();
     let plant = |name: &str| {
         let destination = dir.join(name);
-        std::fs::create_dir_all(destination.join("kept")).unwrap();
-        std::fs::create_dir_all(destination.join("gone dir")).unwrap();
-        std::fs::write(destination.join("kept").join("same.txt"), b"same").unwrap();
-        std::fs::write(destination.join("stale.txt"), b"stale").unwrap();
-        std::fs::write(destination.join("gone dir").join("inner.txt"), b"x").unwrap();
-        std::fs::write(destination.join("keep.log"), b"log").unwrap();
+        fs::create_dir_all(destination.join("kept")).unwrap();
+        fs::create_dir_all(destination.join("gone dir")).unwrap();
+        fs::write(destination.join("kept").join("same.txt"), b"same").unwrap();
+        fs::write(destination.join("stale.txt"), b"stale").unwrap();
+        fs::write(destination.join("gone dir").join("inner.txt"), b"x").unwrap();
+        fs::write(destination.join("keep.log"), b"log").unwrap();
         destination
     };
     let protected = plant("protected");
     let unprotected = plant("unprotected");
     let config = dir.join("config.toml");
-    std::fs::write(
+    fs::write(
         &config,
         format!(
             "[hosts.local]\nlocal = true\nslots = 1\nstate_root = {state:?}\n\n\
@@ -3950,11 +3963,11 @@ fn a_sync_preview_lists_exactly_what_the_sync_then_deletes() {
             .output()
             .expect("failed to run the spacedeck binary")
     };
-    let names = |root: &std::path::Path| {
+    let names = |root: &Path| {
         let mut found = Vec::new();
         let mut pending = vec![root.to_path_buf()];
         while let Some(next) = pending.pop() {
-            for entry in std::fs::read_dir(&next).unwrap() {
+            for entry in fs::read_dir(&next).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path.strip_prefix(root).unwrap().display().to_string();
                 if path.is_dir() {
@@ -4052,7 +4065,7 @@ fn a_failed_retention_sweep_warns_and_keeps_the_listing_usable() {
 
     let dir = scratch("prune-failed");
     let root = dir.join("target-state");
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .expect("the local backend reads /etc/machine-id")
         .trim()
         .to_owned();
@@ -4060,15 +4073,15 @@ fn a_failed_retention_sweep_warns_and_keeps_the_listing_usable() {
         .join(&machine_id)
         .join("jobs")
         .join("sd-01M789EGA0XY0VT9YHMJJ446V6");
-    std::fs::create_dir_all(&stale).unwrap();
-    let ended = std::fs::File::create(stale.join("ended")).unwrap();
+    fs::create_dir_all(&stale).unwrap();
+    let ended = File::create(stale.join("ended")).unwrap();
     ended
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400))
+        .set_modified(SystemTime::now() - time::Duration::from_secs(30 * 86_400))
         .unwrap();
     drop(ended);
     let config = dir.join("config.toml");
     let write_config = |days: u32| {
-        std::fs::write(
+        fs::write(
             &config,
             format!(
                 "[defaults]\nconnect_timeout = \"2s\"\ntelemetry_timeout = \"60s\"\n\

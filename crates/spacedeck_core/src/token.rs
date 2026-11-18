@@ -26,7 +26,13 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::env::CapturedEnvironment;
 use crate::inventory::{Host, LocalIdentity};
+use crate::job::JobId;
+use crate::manifest::ManifestKind;
+use crate::render;
+use base64::engine::general_purpose;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Version of the target-side token ownership protocol.
 ///
@@ -111,7 +117,7 @@ impl TokenAuthority {
     ///
     /// Returns [`AuthorityError`] when a component is missing or could be
     /// interpreted as a path, control record, or unbounded input.
-    pub fn new(
+    pub fn try_new(
         locator: impl Into<String>,
         machine_id: impl Into<String>,
         namespace: impl Into<String>,
@@ -289,8 +295,8 @@ impl TokenOwner {
     /// # Errors
     ///
     /// Returns [`AuthorityError`] for malformed owner or fingerprint data.
-    pub fn new(owner: &str, fingerprint: Option<&str>) -> Result<Self, AuthorityError> {
-        Self::new_at(owner, fingerprint, None)
+    pub fn try_new(owner: &str, fingerprint: Option<&str>) -> Result<Self, AuthorityError> {
+        Self::try_new_at(owner, fingerprint, None)
     }
 
     /// Frames an owner and records the authority's persisted creation time.
@@ -299,7 +305,7 @@ impl TokenOwner {
     ///
     /// Returns [`AuthorityError`] for malformed owner, fingerprint, or ULID
     /// timestamp data.
-    pub fn new_at(
+    pub fn try_new_at(
         owner: &str,
         fingerprint: Option<&str>,
         created_at_ms: Option<u64>,
@@ -400,7 +406,7 @@ pub fn stable_submission_id(
     clippy::missing_panics_doc,
     reason = "the fixed-width digest and generated JobId shape are internal invariants"
 )]
-pub fn stable_job_id(submission_id: &str, member: &str, created_at_ms: u64) -> crate::job::JobId {
+pub fn stable_job_id(submission_id: &str, member: &str, created_at_ms: u64) -> JobId {
     const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let digest = digest_bytes_raw(
         b"spacedeck/job-identity/v1\0",
@@ -420,7 +426,7 @@ pub fn stable_job_id(submission_id: &str, member: &str, created_at_ms: u64) -> c
     }
     // `JobId::parse` validates the shape and this construction is fixed-size,
     // so failure would indicate an internal regression rather than input.
-    crate::job::JobId::parse(&format!("sd-{}", String::from_utf8_lossy(&body)))
+    JobId::parse(&format!("sd-{}", String::from_utf8_lossy(&body)))
         .expect("stable job identity has a valid JobId shape")
 }
 
@@ -468,10 +474,10 @@ impl SubmissionOptions {
         if self.log_cap_bytes == 0 {
             return Err(invalid_submission_record("log_cap_bytes must be positive"));
         }
-        let mut names = std::collections::BTreeSet::new();
+        let mut names = BTreeSet::new();
         for name in &self.env_passthrough {
             if !is_submission_env_name(name)
-                || name.starts_with(crate::render::RESERVED_INTERNAL_ENV_PREFIX)
+                || name.starts_with(render::RESERVED_INTERNAL_ENV_PREFIX)
                 || !names.insert(name)
             {
                 return Err(invalid_submission_record(
@@ -512,10 +518,7 @@ impl SubmissionOptions {
     /// launch material and never become part of this serializable options
     /// structure or its debug representation.
     #[must_use]
-    pub fn fingerprint_with_environment(
-        &self,
-        environment: &crate::env::CapturedEnvironment,
-    ) -> String {
+    pub fn fingerprint_with_environment(&self, environment: &CapturedEnvironment) -> String {
         let options = self.fingerprint();
         let environment = environment.fingerprint();
         fingerprint_fields(&[
@@ -573,7 +576,7 @@ impl SubmissionCandidateHost {
     ///
     /// Returns an invalid-record error for an empty or unbounded identity
     /// component.
-    pub fn new(
+    pub fn try_new(
         name: impl Into<String>,
         addr: impl Into<String>,
         machine_id: impl Into<String>,
@@ -694,7 +697,7 @@ impl SubmissionAdmission {
     ///
     /// Returns an invalid-record error for duplicate, missing, or unpinned
     /// identities.
-    pub fn new(
+    pub fn try_new(
         hosts: Vec<String>,
         members: Vec<SubmissionMember>,
         fingerprint: impl Into<String>,
@@ -719,7 +722,7 @@ impl SubmissionAdmission {
                 "admission host list is empty or oversized",
             ));
         }
-        let mut hosts = std::collections::BTreeSet::<&str>::new();
+        let mut hosts = BTreeSet::<&str>::new();
         for host in &self.hosts {
             validate_submission_component("admission host", host)?;
             if !hosts.insert(host.as_str()) {
@@ -733,8 +736,8 @@ impl SubmissionAdmission {
                 "admission member list is empty or oversized",
             ));
         }
-        let mut ids = std::collections::BTreeSet::new();
-        let mut ordinals = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut ordinals = BTreeSet::new();
         for member in &self.members {
             member.validate()?;
             if !ids.insert(&member.id) || !ordinals.insert(member.ordinal) {
@@ -830,7 +833,7 @@ pub struct SubmissionRecord {
     /// Manifest identity stored on the authority.
     pub manifest_id: String,
     /// Matrix or gang.
-    pub kind: crate::manifest::ManifestKind,
+    pub kind: ManifestKind,
     /// Effective manifest and submission fingerprint.
     pub fingerprint: String,
     /// Timestamp from the winning authority claim.
@@ -902,16 +905,16 @@ impl SubmissionRecord {
     ///
     /// Returns an invalid-record error when identity, options, members, or
     /// timestamp are invalid.
-    pub fn new(
+    pub fn try_new(
         submission_id: impl Into<String>,
         manifest_id: impl Into<String>,
-        kind: crate::manifest::ManifestKind,
+        kind: ManifestKind,
         fingerprint: impl Into<String>,
         created_at_ms: u64,
         options: SubmissionOptions,
         member_ids: Vec<SubmissionMember>,
     ) -> Result<Self, AuthorityError> {
-        Self::new_with_candidates(
+        Self::try_new_with_candidates(
             submission_id,
             manifest_id,
             kind,
@@ -933,17 +936,17 @@ impl SubmissionRecord {
         clippy::too_many_arguments,
         reason = "the constructor mirrors the immutable fields of the wire record"
     )]
-    pub fn new_with_candidates(
+    pub fn try_new_with_candidates(
         submission_id: impl Into<String>,
         manifest_id: impl Into<String>,
-        kind: crate::manifest::ManifestKind,
+        kind: ManifestKind,
         fingerprint: impl Into<String>,
         created_at_ms: u64,
         options: SubmissionOptions,
         candidate_hosts: Vec<String>,
         member_ids: Vec<SubmissionMember>,
     ) -> Result<Self, AuthorityError> {
-        Self::new_with_candidates_and_identities(
+        Self::try_new_with_candidates_and_identities(
             submission_id,
             manifest_id,
             kind,
@@ -967,10 +970,10 @@ impl SubmissionRecord {
         clippy::too_many_arguments,
         reason = "the constructor mirrors the immutable fields of the wire record"
     )]
-    pub fn new_with_candidates_and_identities(
+    pub fn try_new_with_candidates_and_identities(
         submission_id: impl Into<String>,
         manifest_id: impl Into<String>,
-        kind: crate::manifest::ManifestKind,
+        kind: ManifestKind,
         fingerprint: impl Into<String>,
         created_at_ms: u64,
         options: SubmissionOptions,
@@ -1032,7 +1035,7 @@ impl SubmissionRecord {
                 "submission candidate host list is oversized",
             ));
         }
-        let mut candidate_hosts = std::collections::BTreeSet::new();
+        let mut candidate_hosts = BTreeSet::new();
         for host in &self.candidate_hosts {
             validate_submission_component("submission candidate host", host)?;
             if !candidate_hosts.insert(host.as_str()) {
@@ -1047,7 +1050,7 @@ impl SubmissionRecord {
                     "candidate host identities do not cover the candidate snapshot",
                 ));
             }
-            let mut identity_hosts = std::collections::BTreeSet::new();
+            let mut identity_hosts = BTreeSet::new();
             for (name, identity) in self
                 .candidate_hosts
                 .iter()
@@ -1066,8 +1069,8 @@ impl SubmissionRecord {
                 "submission member list is oversized",
             ));
         }
-        let mut ids = std::collections::BTreeSet::new();
-        let mut ordinals = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut ordinals = BTreeSet::new();
         for member in &self.member_ids {
             member.validate()?;
             if !ids.insert(&member.id) || !ordinals.insert(member.ordinal) {
@@ -1078,7 +1081,7 @@ impl SubmissionRecord {
         }
         if let Some(admission) = &self.admission {
             admission.validate()?;
-            let mut admission_ordinals = std::collections::BTreeSet::new();
+            let mut admission_ordinals = BTreeSet::new();
             for member in &admission.members {
                 let Some(immutable) = self.member_ids.iter().find(|candidate| {
                     candidate.id == member.id && candidate.ordinal == member.ordinal
@@ -1093,7 +1096,7 @@ impl SubmissionRecord {
                     ));
                 }
             }
-            let launched: std::collections::BTreeSet<&str> = self
+            let launched: BTreeSet<&str> = self
                 .progress
                 .launched_members
                 .iter()
@@ -1108,7 +1111,7 @@ impl SubmissionRecord {
                 ));
             }
         }
-        let launched: std::collections::BTreeSet<&str> = self
+        let launched: BTreeSet<&str> = self
             .progress
             .launched_members
             .iter()
@@ -1142,7 +1145,7 @@ impl SubmissionRecord {
                         .admission
                         .as_ref()
                         .map_or(0, |admission| admission.members.len())
-                    || (self.kind == crate::manifest::ManifestKind::Matrix
+                    || (self.kind == ManifestKind::Matrix
                         && self
                             .admission
                             .as_ref()
@@ -1296,7 +1299,7 @@ impl SubmissionRecord {
         }
         members.sort_by_key(|member| member.ordinal);
         let admission =
-            SubmissionAdmission::new(admission_hosts, members, self.fingerprint.clone())?;
+            SubmissionAdmission::try_new(admission_hosts, members, self.fingerprint.clone())?;
         if let Some(old) = &self.admission
             && old.members.iter().any(|old_member| {
                 admission
@@ -1372,8 +1375,7 @@ impl SubmissionRecord {
             .as_ref()
             .map_or(self.member_ids.len(), |admission| admission.members.len());
         if self.progress.launched_members.len() == complete_members
-            && (self.kind == crate::manifest::ManifestKind::Gang
-                || complete_members == self.member_ids.len())
+            && (self.kind == ManifestKind::Gang || complete_members == self.member_ids.len())
         {
             self.progress.launch = SubmissionLaunchPhase::Completed;
         }
@@ -1390,8 +1392,7 @@ impl SubmissionRecord {
         self.progress.hook == SubmissionHookPhase::Completed
             && self.progress.launch == SubmissionLaunchPhase::Completed
             && self.progress.launched_members.len() == complete_members
-            && (self.kind == crate::manifest::ManifestKind::Gang
-                || complete_members == self.member_ids.len())
+            && (self.kind == ManifestKind::Gang || complete_members == self.member_ids.len())
     }
 
     /// Encodes a validated record for atomic target publication.
@@ -1543,7 +1544,7 @@ pub struct LegacyClaim {
 #[serde(deny_unknown_fields)]
 pub struct LegacyScan {
     /// Authorities visited successfully by the scanner.
-    pub scanned_authorities: std::collections::BTreeSet<String>,
+    pub scanned_authorities: BTreeSet<String>,
     /// Claims read from those authorities.
     pub claims: Vec<LegacyClaim>,
 }
@@ -1579,7 +1580,7 @@ pub struct MigrationPlan {
     /// Authority that will own the migrated records after an explicit cutover.
     pub authority: TokenAuthority,
     /// Claims that were provably identical and can be merged.
-    pub claims: std::collections::BTreeMap<String, TokenOwner>,
+    pub claims: BTreeMap<String, TokenOwner>,
     /// Conflicting claims retained without choosing a winner.
     pub conflicts: Vec<LegacyConflict>,
     /// Whether the scan has enough evidence for an operator-approved cutover.
@@ -1675,9 +1676,8 @@ pub fn plan_legacy_migration_from_scan(
     scan: &LegacyScan,
     writers_fenced: bool,
 ) -> Result<MigrationPlan, MigrationError> {
-    let declared: std::collections::BTreeSet<&str> =
-        declared_authorities.iter().map(String::as_str).collect();
-    let observed: std::collections::BTreeSet<&str> = scan
+    let declared: BTreeSet<&str> = declared_authorities.iter().map(String::as_str).collect();
+    let observed: BTreeSet<&str> = scan
         .scanned_authorities
         .iter()
         .map(String::as_str)
@@ -1716,6 +1716,19 @@ pub fn plan_legacy_migration(
     writers_fenced: bool,
     scan_complete: bool,
 ) -> Result<MigrationPlan, MigrationError> {
+    let declared =
+        validate_migration_authorities(&authority, declared_authorities, writers_fenced)?;
+    validate_migration_evidence(&authority, &declared, claims, scan_complete)?;
+    let grouped = group_legacy_claims(claims)?;
+    Ok(build_migration_plan(authority, grouped))
+}
+
+/// Validates the target and declared legacy authority set.
+fn validate_migration_authorities(
+    authority: &TokenAuthority,
+    declared_authorities: &[String],
+    writers_fenced: bool,
+) -> Result<BTreeSet<String>, MigrationError> {
     authority
         .validate()
         .map_err(|error| MigrationError::InvalidAuthority {
@@ -1727,7 +1740,7 @@ pub fn plan_legacy_migration(
     if declared_authorities.is_empty() {
         return Err(MigrationError::NoDeclaredAuthorities);
     }
-    let mut declared = std::collections::BTreeSet::<String>::new();
+    let mut declared = BTreeSet::<String>::new();
     for locator in declared_authorities {
         validate_component("locator", locator).map_err(|error| {
             MigrationError::InvalidAuthority {
@@ -1740,6 +1753,16 @@ pub fn plan_legacy_migration(
             });
         }
     }
+    Ok(declared)
+}
+
+/// Checks completeness and integrity of scanner claims.
+fn validate_migration_evidence(
+    authority: &TokenAuthority,
+    declared: &BTreeSet<String>,
+    claims: &[LegacyClaim],
+    scan_complete: bool,
+) -> Result<(), MigrationError> {
     for claim in claims {
         if !declared.contains(&claim.authority) {
             return Err(MigrationError::UndeclaredAuthority {
@@ -1747,30 +1770,20 @@ pub fn plan_legacy_migration(
             });
         }
     }
-    // `scan_complete` is the scanner's attestation that every declared
-    // authority was visited. An authority with no claims has no `LegacyClaim`
-    // row, so deriving completeness from the set of claim rows would reject a
-    // valid empty authority and confuse "no records" with "not scanned".
+    // `scan_complete` attests that every declared authority was visited.
+    // Empty authorities have no claim row, so claims cannot prove completeness.
     if !scan_complete {
         return Err(MigrationError::IncompleteScan {
             expected: declared.len(),
             observed: claims
                 .iter()
                 .map(|claim| claim.authority.as_str())
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<BTreeSet<_>>()
                 .len(),
         });
     }
     for claim in claims {
-        if claim.digest.is_empty()
-            || claim.digest.len() > 256
-            || claim.digest == "."
-            || claim.digest == ".."
-            || claim
-                .digest
-                .chars()
-                .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')))
-        {
+        if !valid_legacy_digest(&claim.digest) {
             return Err(MigrationError::MalformedDigest {
                 digest: claim.digest.clone(),
             });
@@ -1782,9 +1795,25 @@ pub fn plan_legacy_migration(
             });
         }
     }
+    Ok(())
+}
 
-    let mut grouped: std::collections::BTreeMap<String, Vec<TokenOwner>> =
-        std::collections::BTreeMap::new();
+/// Reports whether a digest is a safe legacy token path component.
+fn valid_legacy_digest(digest: &str) -> bool {
+    !digest.is_empty()
+        && digest.len() <= 256
+        && digest != "."
+        && digest != ".."
+        && digest
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// Decodes and groups unique owners by legacy digest.
+fn group_legacy_claims(
+    claims: &[LegacyClaim],
+) -> Result<BTreeMap<String, Vec<TokenOwner>>, MigrationError> {
+    let mut grouped: BTreeMap<String, Vec<TokenOwner>> = BTreeMap::new();
     for claim in claims {
         // A frame is `owner-v1.<len>.<payload>` (see `frame_owner`), so only
         // the version *followed by its delimiter* marks one; a raw legacy
@@ -1796,7 +1825,7 @@ pub fn plan_legacy_migration(
         let owner = if is_frame {
             TokenOwner::from_frame(&claim.owner, claim.fingerprint.as_deref())
         } else {
-            TokenOwner::new(&claim.owner, claim.fingerprint.as_deref())
+            TokenOwner::try_new(&claim.owner, claim.fingerprint.as_deref())
         }
         .map_err(|_| MigrationError::MalformedOwner {
             digest: claim.digest.clone(),
@@ -1806,8 +1835,15 @@ pub fn plan_legacy_migration(
             owners.push(owner);
         }
     }
+    Ok(grouped)
+}
 
-    let mut merged = std::collections::BTreeMap::new();
+/// Merges unambiguous groups and retains owner conflicts.
+fn build_migration_plan(
+    authority: TokenAuthority,
+    grouped: BTreeMap<String, Vec<TokenOwner>>,
+) -> MigrationPlan {
+    let mut merged = BTreeMap::new();
     let mut conflicts = Vec::new();
     for (digest, owners) in grouped {
         if owners.len() == 1 {
@@ -1818,12 +1854,12 @@ pub fn plan_legacy_migration(
             conflicts.push(LegacyConflict { digest, owners });
         }
     }
-    Ok(MigrationPlan {
+    MigrationPlan {
         authority,
         ready_to_cutover: conflicts.is_empty(),
         claims: merged,
         conflicts,
-    })
+    }
 }
 
 /// Frames an owner identity as a bounded, path-safe value.
@@ -1842,7 +1878,7 @@ pub fn frame_owner(owner: &str) -> Result<String, AuthorityError> {
             reason: "owner must be non-empty and within the size limit",
         });
     }
-    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let encoded = general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     Ok(format!(
         "{TOKEN_OWNER_FRAME_VERSION}.{}.{}",
         bytes.len(),
@@ -1888,7 +1924,7 @@ pub fn unframe_owner(frame: &str) -> Result<String, AuthorityError> {
             reason: "owner frame length is outside the size limit",
         });
     }
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let bytes = general_purpose::URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| AuthorityError::InvalidOwner {
             reason: "owner frame payload is not URL-safe base64",
@@ -1898,7 +1934,7 @@ pub fn unframe_owner(frame: &str) -> Result<String, AuthorityError> {
             reason: "owner frame length does not match its payload",
         });
     }
-    let canonical = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
+    let canonical = general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
     if canonical != encoded {
         return Err(AuthorityError::InvalidOwner {
             reason: "owner frame payload is not canonically encoded",

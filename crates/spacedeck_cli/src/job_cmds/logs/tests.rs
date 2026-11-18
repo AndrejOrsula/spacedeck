@@ -1,11 +1,16 @@
 //! Tests for reading and following logs.
 
 use super::{LogCursor, LogSink, LogView};
-use crate::job_cmds::test_support::{FOLLOW_JOB_ID, RefusingTransport, test_host};
-use spacedeck::Host;
+use crate::job_cmds::test_support;
+use crate::job_cmds::test_support::{FOLLOW_JOB_ID, RefusingTransport};
+use crate::output::LogEvent;
 use spacedeck::contract::{ErrorCode, ExitCode, Stream};
-use spacedeck::job::{JobId, JobStatus};
-use spacedeck::jobs::JobClient;
+use spacedeck::job::{JobId, JobStatus, LogSlice};
+use spacedeck::jobs::{JobClient, LogFollowRecord};
+use spacedeck::transport::{BoxFuture, Chunk, ExecOutcome, Transport, TransportError};
+use spacedeck::{Host, job};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
 #[test]
 fn a_log_that_is_still_arriving_is_its_own_proof_the_job_is_running() {
@@ -47,14 +52,14 @@ fn a_log_generation_change_restarts_rendering_at_zero() {
     let id = JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap();
     let view = LogView::new(&cli, &id, &host, false);
     let mut cursor = LogCursor::new(9, false);
-    let record = |generation, data: &[u8], next_offset, size| spacedeck::jobs::LogFollowRecord {
-        slice: spacedeck::job::LogSlice {
+    let record = |generation, data: &[u8], next_offset, size| LogFollowRecord {
+        slice: LogSlice {
             data: data.to_vec(),
             next_offset,
             size,
             generation,
         },
-        status: spacedeck::job::JobStatus::Running,
+        status: job::JobStatus::Running,
     };
 
     super::render_follow_record(&view, record(1, b"new", 3, 3), &mut cursor);
@@ -69,13 +74,13 @@ fn a_log_generation_change_restarts_rendering_at_zero() {
 
 #[derive(Default)]
 struct CapturedLogSink {
-    events: std::sync::Mutex<Vec<crate::output::LogEvent>>,
-    lines: std::sync::Mutex<Vec<String>>,
-    diagnostics: std::sync::Mutex<Vec<String>>,
+    events: Mutex<Vec<LogEvent>>,
+    lines: Mutex<Vec<String>>,
+    diagnostics: Mutex<Vec<String>>,
 }
 
 impl LogSink for CapturedLogSink {
-    fn event(&self, event: &crate::output::LogEvent) {
+    fn event(&self, event: &LogEvent) {
         self.events
             .lock()
             .expect("captured log events lock")
@@ -104,7 +109,7 @@ impl LogSink for CapturedLogSink {
 /// a duplicated reconnect, or a skipped slice while exercising the real
 /// `JobClient` adapter and its wire parsers.
 struct ReconnectingLogTransport {
-    calls: std::sync::Arc<std::sync::Mutex<usize>>,
+    calls: Arc<Mutex<usize>>,
 }
 
 impl ReconnectingLogTransport {
@@ -116,16 +121,13 @@ impl ReconnectingLogTransport {
     }
 }
 
-impl spacedeck::transport::Transport for ReconnectingLogTransport {
+impl Transport for ReconnectingLogTransport {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = self.next_call();
         let stdout = match call {
             // Capability probe, before any log operation.
@@ -147,7 +149,7 @@ impl spacedeck::transport::Transport for ReconnectingLogTransport {
             _ => panic!("unexpected reconnecting log exec {call}"),
         };
         Box::pin(async move {
-            Ok(spacedeck::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -161,19 +163,16 @@ impl spacedeck::transport::Transport for ReconnectingLogTransport {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-        sender: tokio::sync::mpsc::Sender<spacedeck::transport::Chunk>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+        sender: mpsc::Sender<Chunk>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             let _ = sender
-                .send(spacedeck::transport::Chunk {
+                .send(Chunk {
                     stream: Stream::Stdout,
                     text: "slice\t1\t6\t0\trunning\tYWJj\n".to_owned(),
                 })
                 .await;
-            Ok(spacedeck::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 // No exit status is the transport evidence that selects
                 // the bounded polling fallback.
                 exit: None,
@@ -194,12 +193,12 @@ async fn a_log_follow_reconnects_by_cursor_without_duplicate_bytes() {
         command: None,
         implicit_tui: false,
     };
-    let host = test_host("edge");
+    let host = test_support::test_host("edge");
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
     let sink = CapturedLogSink::default();
     let view = LogView::with_sink(&cli, &id, &host, false, &sink);
     let transport = ReconnectingLogTransport {
-        calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+        calls: Arc::new(Mutex::new(0)),
     };
     let client = spacedeck::jobs::JobClient::new(&transport);
 
@@ -269,7 +268,7 @@ async fn a_log_follow_reconnects_by_cursor_without_duplicate_bytes() {
 async fn a_log_read_that_cannot_reach_its_host_is_a_transport_failure_not_a_usage_error() {
     let transport = RefusingTransport;
     let client = JobClient::new(&transport);
-    let host = test_host("edge");
+    let host = test_support::test_host("edge");
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
     let cli = crate::Cli {
         config: None,

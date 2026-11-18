@@ -1,9 +1,10 @@
-use super::{BUNDLE_OUTPUTS, build_at};
+use super::BUNDLE_OUTPUTS;
 use crate::error::Error;
-use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{env, fs, process};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -181,10 +182,10 @@ fn new_fixture_root() -> PathBuf {
     loop {
         let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let root = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-cockpit-{}-{id}", std::process::id()));
+            .join(format!("spacedeck-cockpit-{}-{id}", process::id()));
         match fs::create_dir(&root) {
             Ok(()) => return root,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => panic!("create cockpit fixture root {}: {error}", root.display()),
         }
     }
@@ -197,10 +198,10 @@ fn new_fixture_root() -> PathBuf {
 fn write_executable(path: &Path, text: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -212,7 +213,7 @@ fn write_executable(path: &Path, text: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -226,7 +227,7 @@ fn locked_child_refusal_does_not_touch_inputs_or_invoke_wasm_bindgen() {
     let source_before = fs::read(&fixture.source).expect("read source before build");
     let lock_before = fs::read(&fixture.lock).expect("read lock before build");
 
-    let error = build_at(&fixture.root, None, &fixture.cargo, &fixture.wasm_bindgen)
+    let error = super::build_at(&fixture.root, None, &fixture.cargo, &fixture.wasm_bindgen)
         .expect_err("locked child refusal must fail the bundle");
 
     assert!(matches!(error, Error::Unclassifiable { .. }));
@@ -254,7 +255,7 @@ fn decoded_target_directory_controls_explicit_and_default_outputs() {
             .clone()
             .unwrap_or_else(|| fixture.target.join("cockpit"));
 
-        build_at(&fixture.root, out, &fixture.cargo, &fixture.wasm_bindgen)
+        super::build_at(&fixture.root, out, &fixture.cargo, &fixture.wasm_bindgen)
             .expect("valid metadata and locked build should bundle");
 
         for name in ["cockpit.js", "cockpit_bg.wasm"] {
@@ -304,7 +305,7 @@ fn missing_or_empty_wasm_bindgen_outputs_fail_the_bundle() {
         for name in BUNDLE_OUTPUTS {
             fs::write(out.join(name), "stale").expect("plant a stale bundle output");
         }
-        let error = build_at(
+        let error = super::build_at(
             &fixture.root,
             Some(out.clone()),
             &fixture.cargo,
@@ -330,12 +331,12 @@ fn missing_or_empty_wasm_bindgen_outputs_fail_the_bundle() {
 fn relative_explicit_output_is_resolved_from_the_callers_working_directory() {
     const CHILD_CWD: &str = "SPACDECK_COCKPIT_RELATIVE_OUT_TEST_CWD";
     let relative_out = PathBuf::from("bundle output with spaces");
-    if let Some(caller_cwd) = std::env::var_os(CHILD_CWD) {
+    if let Some(caller_cwd) = env::var_os(CHILD_CWD) {
         let fixture = Fixture::new("__VALID_METADATA__", 0, BuildMode::CreateArtifact, false);
         let caller_out = PathBuf::from(caller_cwd).join(&relative_out);
         let repo_out = fixture.root.join(&relative_out);
 
-        build_at(
+        super::build_at(
             &fixture.root,
             Some(relative_out),
             &fixture.cargo,
@@ -360,7 +361,7 @@ fn relative_explicit_output_is_resolved_from_the_callers_working_directory() {
     let caller_cwd = owner.root.join("outside caller cwd");
     fs::create_dir(&caller_cwd).expect("create private caller working directory");
     let caller_out = caller_cwd.join(&relative_out).join("cockpit.js");
-    let output = Command::new(std::env::current_exe().expect("locate current test binary"))
+    let output = Command::new(env::current_exe().expect("locate current test binary"))
             .args([
                 "--exact",
                 "cockpit::tests::relative_explicit_output_is_resolved_from_the_callers_working_directory",
@@ -394,7 +395,7 @@ fn failed_or_malformed_metadata_cannot_bundle_a_stale_default_artifact() {
     ] {
         let fixture = Fixture::new(metadata, status, BuildMode::SucceedWithoutArtifact, true);
         let out = fixture.root.join("requested bundle");
-        let error = build_at(
+        let error = super::build_at(
             &fixture.root,
             Some(out.clone()),
             &fixture.cargo,

@@ -4,8 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{env, fs, process, thread};
 
 const CONFIG: &str = r#"
 [hosts.edge]
@@ -22,11 +22,11 @@ fn scratch_root() -> PathBuf {
         .as_nanos();
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-fish-completion-{}-{nanos}",
-        std::process::id()
+        process::id()
     ));
-    std::fs::create_dir_all(&root).expect("scratch root");
+    fs::create_dir_all(&root).expect("scratch root");
     for name in ["home", "config", "state", "cache", "data", "tmp"] {
-        std::fs::create_dir_all(root.join(name)).expect("scratch directory");
+        fs::create_dir_all(root.join(name)).expect("scratch directory");
     }
     root
 }
@@ -77,11 +77,11 @@ fn complete(script: &Path, line: &str, config: &Path) -> String {
     let binary_dir = Path::new(env!("CARGO_BIN_EXE_spacedeck"))
         .parent()
         .expect("binary parent");
-    let path = match std::env::var_os("PATH") {
+    let path = match env::var_os("PATH") {
         Some(path) => {
             let mut paths = vec![binary_dir.to_owned()];
-            paths.extend(std::env::split_paths(&path));
-            std::env::join_paths(paths).expect("PATH")
+            paths.extend(env::split_paths(&path));
+            env::join_paths(paths).expect("PATH")
         }
         None => binary_dir.as_os_str().to_owned(),
     };
@@ -136,9 +136,9 @@ fn fish_completion_parses_value_flags_before_host_and_payload() {
 
     let root = scratch_root();
     let config = root.join("config.toml");
-    std::fs::write(&config, CONFIG).expect("config");
+    fs::write(&config, CONFIG).expect("config");
     let script = root.join("spacedeck.fish");
-    std::fs::write(&script, generated_script(&config)).expect("fish script");
+    fs::write(&script, generated_script(&config)).expect("fish script");
 
     let host = complete(&script, "spacedeck run --cwd /tmp @w", &config);
     assert!(host.contains("@work"), "{host}");
@@ -181,7 +181,7 @@ fn fish_completion_parses_value_flags_before_host_and_payload() {
     let outside_run = complete(&script, "spacedeck completions f", &config);
     assert!(!outside_run.contains("@work"), "{outside_run}");
 
-    std::fs::remove_dir_all(root).expect("scratch cleanup");
+    fs::remove_dir_all(root).expect("scratch cleanup");
 }
 
 /// The dynamic values come from the file `--config` names, before or
@@ -196,16 +196,16 @@ fn fish_completion_reads_the_configuration_the_line_names() {
 
     let root = scratch_root();
     let config = root.join("config.toml");
-    std::fs::write(&config, CONFIG).expect("config");
+    fs::write(&config, CONFIG).expect("config");
     let other = root.join("other.toml");
-    std::fs::write(
+    fs::write(
         &other,
         "[hosts.edge]\naddr = \"edge\"\n\n[groups]\nelsewhere = [\"edge\"]\n\n\
          [sync.papers]\ndirection = \"push\"\nsources = [\"~/papers\"]\nto = \"@elsewhere:papers\"\n",
     )
     .expect("other config");
     let script = root.join("spacedeck.fish");
-    std::fs::write(&script, generated_script(&config)).expect("fish script");
+    fs::write(&script, generated_script(&config)).expect("fish script");
     let other = other.display();
 
     let before = complete(
@@ -243,5 +243,5 @@ fn fish_completion_reads_the_configuration_the_line_names() {
         "{default}"
     );
 
-    std::fs::remove_dir_all(root).expect("scratch cleanup");
+    fs::remove_dir_all(root).expect("scratch cleanup");
 }

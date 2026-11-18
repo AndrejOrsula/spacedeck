@@ -1,14 +1,36 @@
 //! Tests for `resume`.
 
 use super::gang;
+use super::gang::GangRanks;
 use crate::error::CliError;
-use crate::job_cmds::test_support::{FOLLOW_JOB_ID, test_host};
+use crate::job_cmds::test_support;
+use crate::job_cmds::test_support::FOLLOW_JOB_ID;
 use clap::Parser as _;
-use spacedeck::Host;
 use spacedeck::contract::{ErrorCode, ExitCode};
+#[cfg(unix)]
+use spacedeck::gang::GangPlan;
 use spacedeck::job::{JobId, JobStatus};
-use spacedeck::jobs::JobClient;
+#[cfg(unix)]
+use spacedeck::jobs::SubmitRequest;
+use spacedeck::jobs::{
+    JobClient, JobClientError, ManifestJob, ManifestJobKey, ManifestJobs, UnreachableManifestHost,
+    UnreadableJob,
+};
 use spacedeck::manifest::Manifest;
+#[cfg(unix)]
+use spacedeck::manifest::RenderedCommand;
+use spacedeck::schedule::Resumption;
+#[cfg(unix)]
+use spacedeck::transport::LocalTransport;
+use spacedeck::transport::TransportError;
+use spacedeck::{Host, contract};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::iter;
+#[cfg(unix)]
+use std::process;
 
 #[test]
 fn resume_run_id_is_optional_and_requires_canonical_lowercase_hex() {
@@ -39,10 +61,7 @@ fn resume_run_id_is_optional_and_requires_canonical_lowercase_hex() {
     let error = args
         .coordinated_run_id()
         .expect_err("uppercase is noncanonical");
-    assert_eq!(
-        error.code,
-        Some(spacedeck::contract::ErrorCode::InvalidArguments)
-    );
+    assert_eq!(error.code, Some(contract::ErrorCode::InvalidArguments));
 }
 
 /// `resume` without `--on` is no narrowing, so core places inside
@@ -73,20 +92,16 @@ fn resume_without_on_is_no_narrowing_and_searches_everywhere() {
 fn a_gang_resume_that_could_not_read_a_host_refuses_without_advising_a_new_token() {
     // A rank may still run on the host that did not answer, so
     // "submit it again with a new --token" would be a duplicate launch.
-    let unreachable = |host: &str| {
-        (
-            host.to_owned(),
-            spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
-                    host: host.to_owned(),
-                    message: "connection refused".to_owned(),
-                },
-            ),
-        )
+    let unreachable = |host: &str| UnreachableManifestHost {
+        host: host.to_owned(),
+        error: JobClientError::Transport(TransportError::Unreachable {
+            host: host.to_owned(),
+            message: "connection refused".to_owned(),
+        }),
     };
-    let read = spacedeck::jobs::ManifestJobs {
+    let read = ManifestJobs {
         unreachable: vec![unreachable("queue2"), unreachable("queue1")],
-        ..spacedeck::jobs::ManifestJobs::default()
+        ..ManifestJobs::default()
     };
     let error =
         gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
@@ -100,9 +115,9 @@ fn a_gang_resume_that_could_not_read_a_host_refuses_without_advising_a_new_token
     );
     assert!(!error.message.contains("--token"), "{error}");
 
-    let read = spacedeck::jobs::ManifestJobs {
+    let read = ManifestJobs {
         unreachable: vec![unreachable("queue1")],
-        ..spacedeck::jobs::ManifestJobs::default()
+        ..ManifestJobs::default()
     };
     let error =
         gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
@@ -110,13 +125,8 @@ fn a_gang_resume_that_could_not_read_a_host_refuses_without_advising_a_new_token
 
     // Every host answered and none holds a rank: the caller's error, and
     // only now is a fresh submission the advice.
-    let error = gang::retained_gang_ranks(
-        "llm",
-        "@queues",
-        spacedeck::jobs::ManifestJobs::default(),
-        None,
-    )
-    .expect_err("no ranks");
+    let error = gang::retained_gang_ranks("llm", "@queues", ManifestJobs::default(), None)
+        .expect_err("no ranks");
     assert_eq!(error.exit, ExitCode::Usage);
     assert_eq!(error.code, Some(ErrorCode::NotFound));
     assert!(error.message.contains("--token"), "{error}");
@@ -136,14 +146,12 @@ fn a_gang_resume_that_could_not_read_a_host_refuses_without_advising_a_new_token
 )]
 #[tokio::test]
 async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on() {
-    let root = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-cli-gang-resume-read-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    let mut a = test_host("a");
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-cli-gang-resume-read-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let mut a = test_support::test_host("a");
     a.state_root = Some(root.join("a").to_string_lossy().into_owned());
-    let mut b = test_host("b");
+    let mut b = test_support::test_host("b");
     b.state_root = Some(root.join("b").to_string_lossy().into_owned());
     let pool = [a.clone(), b.clone()];
     let resolve = move |expression: &str| -> Result<Vec<Host>, CliError> {
@@ -165,18 +173,18 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
     let text = "[manifest]\nname = \"g\"\nkind = \"gang\"\non = \"a,b\"\nworkers = 1\n\
                 coord_port = 29512\n\n[job]\ncommand = [\"true\"]\n";
     let manifest = Manifest::from_toml(text).expect("gang manifest");
-    let plan = spacedeck::gang::GangPlan::from_manifest(&manifest).expect("gang plan");
+    let plan = GangPlan::from_manifest(&manifest).expect("gang plan");
 
-    let transport = spacedeck::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let rank = client
         .submit(
             &b,
-            &spacedeck::jobs::SubmitRequest {
-                command: spacedeck::manifest::RenderedCommand::Argv(vec!["true".to_owned()]),
+            &SubmitRequest {
+                command: RenderedCommand::Argv(vec!["true".to_owned()]),
                 manifest_id: Some("g".to_owned()),
                 log_cap_bytes: 0,
-                ..spacedeck::jobs::SubmitRequest::default()
+                ..SubmitRequest::default()
             },
         )
         .await
@@ -197,14 +205,14 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
     .await
     .expect("the rank on b is read");
     assert_eq!(read.ranks.len(), 1);
-    assert_eq!(read.ranks[0].0, "b");
-    assert_eq!(read.ranks[0].1.job_id, rank);
+    assert_eq!(read.ranks[0].host, "b");
+    assert_eq!(read.ranks[0].meta.job_id, rank);
     assert!(read.unread_excluded.is_empty());
     let watched: Vec<_> = read.read_hosts.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(watched, vec!["a", "b"], "supervision sees every rank host");
 
     // `b` down: refused without a narrowing and inside one, never "no ranks".
-    let down = spacedeck::transport::LocalTransport::new().with_unreachable("b");
+    let down = LocalTransport::new().with_unreachable("b");
     let down_client = JobClient::new(&down);
     for narrowing in [None, Some("a,b")] {
         let Err(error) = gang::read_gang_ranks(
@@ -248,27 +256,32 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
         error.message.contains('b') && !error.message.contains("--token"),
         "{error}"
     );
-    let (ranks, excluded) = gang::retained_gang_ranks(
+    let GangRanks {
+        ranks,
+        unread_excluded: excluded,
+    } = gang::retained_gang_ranks(
         "g",
         "a",
-        spacedeck::jobs::ManifestJobs {
+        ManifestJobs {
             jobs: read
                 .ranks
                 .iter()
-                .map(|(host, meta, status, _)| (host.clone(), meta.clone(), status.clone()))
+                .map(|row| ManifestJob {
+                    host: row.host.clone(),
+                    meta: row.meta.clone(),
+                    status: row.status.clone(),
+                })
                 .collect(),
-            unreachable: vec![(
-                "b".to_owned(),
-                spacedeck::jobs::JobClientError::Transport(
-                    spacedeck::transport::TransportError::Unreachable {
-                        host: "b".to_owned(),
-                        message: "connection refused".to_owned(),
-                    },
-                ),
-            )],
-            ..spacedeck::jobs::ManifestJobs::default()
+            unreachable: vec![UnreachableManifestHost {
+                host: "b".to_owned(),
+                error: JobClientError::Transport(TransportError::Unreachable {
+                    host: "b".to_owned(),
+                    message: "connection refused".to_owned(),
+                }),
+            }],
+            ..ManifestJobs::default()
         },
-        Some(&std::iter::once("a".to_owned()).collect()),
+        Some(&iter::once("a".to_owned()).collect()),
     )
     .expect("b left out by --on");
     assert_eq!(ranks.len(), 1);
@@ -294,7 +307,7 @@ async fn a_gang_resume_narrowed_with_on_still_reads_every_host_of_the_stored_on(
     };
     assert_eq!(error.code, Some(ErrorCode::InvalidHostSet));
 
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 /// The resume `--json` head names the hosts `--on` left out unread, so an
@@ -308,11 +321,11 @@ fn a_resume_json_head_carries_unread_excluded() {
     .expect("matrix manifest");
     let planned = manifest.expand(16).expect("expands");
     let diagnostic_id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
-    let liveness_errors = std::collections::BTreeMap::from([(
+    let liveness_errors = BTreeMap::from([(
         ("a".to_owned(), diagnostic_id.clone()),
         "process_group_liveness_unknown".to_owned(),
     )]);
-    let found = spacedeck::schedule::Resumption {
+    let found = Resumption {
         found_on: "a".to_owned(),
         max_parallel: 1,
         remaining: planned.clone(),
@@ -320,9 +333,9 @@ fn a_resume_json_head_carries_unread_excluded() {
         manifest,
         existing: Vec::new(),
         liveness_errors,
-        hosts: vec![test_host("a")],
-        observation_hosts: vec![test_host("a"), test_host("b")],
-        host_sets: std::collections::BTreeMap::new(),
+        hosts: vec![test_support::test_host("a")],
+        observation_hosts: vec![test_support::test_host("a"), test_support::test_host("b")],
+        host_sets: BTreeMap::new(),
         unread_excluded: vec!["b".to_owned()],
     };
     let cli = crate::Cli::try_parse_from(["spacedeck", "resume", "sweep", "--on", "a"])
@@ -349,7 +362,7 @@ fn a_resume_json_head_carries_unread_excluded() {
         }])
     );
 
-    let found = spacedeck::schedule::Resumption {
+    let found = Resumption {
         unread_excluded: Vec::new(),
         ..found
     };
@@ -362,21 +375,26 @@ fn a_resume_json_head_carries_unread_excluded() {
 /// retryable: the first host's answer is not everyone's.
 #[test]
 fn a_gang_resume_is_retryable_only_when_every_unread_host_is() {
-    let refused = spacedeck::jobs::JobClientError::Transport(
-        spacedeck::transport::TransportError::AuthFailed {
-            host: "queue2".to_owned(),
-            message: "permission denied".to_owned(),
-        },
-    );
-    let down = spacedeck::jobs::JobClientError::Transport(
-        spacedeck::transport::TransportError::Unreachable {
-            host: "queue1".to_owned(),
-            message: "connection refused".to_owned(),
-        },
-    );
-    let read = spacedeck::jobs::ManifestJobs {
-        unreachable: vec![("queue2".to_owned(), refused), ("queue1".to_owned(), down)],
-        ..spacedeck::jobs::ManifestJobs::default()
+    let refused = JobClientError::Transport(TransportError::AuthFailed {
+        host: "queue2".to_owned(),
+        message: "permission denied".to_owned(),
+    });
+    let down = JobClientError::Transport(TransportError::Unreachable {
+        host: "queue1".to_owned(),
+        message: "connection refused".to_owned(),
+    });
+    let read = ManifestJobs {
+        unreachable: vec![
+            UnreachableManifestHost {
+                host: "queue2".to_owned(),
+                error: refused,
+            },
+            UnreachableManifestHost {
+                host: "queue1".to_owned(),
+                error: down,
+            },
+        ],
+        ..ManifestJobs::default()
     };
     let error =
         gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
@@ -389,16 +407,16 @@ fn a_gang_resume_is_retryable_only_when_every_unread_host_is() {
 /// so a caller reads one field the same way on both verbs.
 #[test]
 fn a_resume_refusal_of_unknown_retryability_is_not_retryable() {
-    let read = spacedeck::jobs::ManifestJobs {
-        unreachable: vec![(
-            "queue1".to_owned(),
-            spacedeck::jobs::JobClientError::NoSuchJob {
+    let read = ManifestJobs {
+        unreachable: vec![UnreachableManifestHost {
+            host: "queue1".to_owned(),
+            error: JobClientError::NoSuchJob {
                 id: FOLLOW_JOB_ID.to_owned(),
                 host: "queue1".to_owned(),
                 message: "no such job".to_owned(),
             },
-        )],
-        ..spacedeck::jobs::ManifestJobs::default()
+        }],
+        ..ManifestJobs::default()
     };
     let error =
         gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("incomplete read");
@@ -412,18 +430,18 @@ fn a_resume_refusal_of_unknown_retryability_is_not_retryable() {
 #[test]
 fn a_gang_resume_over_an_unreadable_record_names_the_directory() {
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
-    let read = spacedeck::jobs::ManifestJobs {
-        unreadable: vec![spacedeck::jobs::UnreadableJob {
+    let read = ManifestJobs {
+        unreadable: vec![UnreadableJob {
             host: "queue1".to_owned(),
             job_id: id.clone(),
             path: format!("/home/me/.local/state/spacedeck/m/jobs/{id}"),
-            error: spacedeck::jobs::JobClientError::CorruptMetadata {
+            error: JobClientError::CorruptMetadata {
                 id: id.to_string(),
                 host: "queue1".to_owned(),
                 message: "expected value".to_owned(),
             },
         }],
-        ..spacedeck::jobs::ManifestJobs::default()
+        ..ManifestJobs::default()
     };
     let error =
         gang::retained_gang_ranks("llm", "@queues", read, None).expect_err("unreadable record");
@@ -459,24 +477,36 @@ fn a_gang_resume_carries_the_manifest_liveness_sidecar_to_its_rows() {
         submitted_at: "2026-09-20T00:00:00Z".to_owned(),
         slots: Vec::new(),
         log_cap_bytes: 1 << 20,
-        axes: std::collections::BTreeMap::new(),
+        axes: BTreeMap::new(),
     };
-    let mut liveness_errors = std::collections::BTreeMap::new();
+    let mut liveness_errors = BTreeMap::new();
     liveness_errors.insert(
-        ("queue1".to_owned(), id.clone()),
+        ManifestJobKey {
+            host: "queue1".to_owned(),
+            job_id: id.clone(),
+        },
         "supervisor_liveness_unknown".to_owned(),
     );
-    let read = spacedeck::jobs::ManifestJobs {
-        jobs: vec![("queue1".to_owned(), meta, JobStatus::Running)],
+    let read = ManifestJobs {
+        jobs: vec![ManifestJob {
+            host: "queue1".to_owned(),
+            meta,
+            status: JobStatus::Running,
+        }],
         liveness_errors,
-        ..spacedeck::jobs::ManifestJobs::default()
+        ..ManifestJobs::default()
     };
 
-    let (rows, excluded) =
-        gang::retained_gang_ranks("llm", "@all", read, None).expect("complete retained read");
+    let GangRanks {
+        ranks: rows,
+        unread_excluded: excluded,
+    } = gang::retained_gang_ranks("llm", "@all", read, None).expect("complete retained read");
     assert!(excluded.is_empty());
-    assert_eq!(rows[0].0, "queue1");
-    assert_eq!(rows[0].1.job_id, id);
-    assert_eq!(rows[0].2, JobStatus::Running);
-    assert_eq!(rows[0].3.as_deref(), Some("supervisor_liveness_unknown"));
+    assert_eq!(rows[0].host, "queue1");
+    assert_eq!(rows[0].meta.job_id, id);
+    assert_eq!(rows[0].status, JobStatus::Running);
+    assert_eq!(
+        rows[0].liveness_error.as_deref(),
+        Some("supervisor_liveness_unknown")
+    );
 }

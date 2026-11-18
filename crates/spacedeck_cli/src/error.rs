@@ -9,17 +9,20 @@
 
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::exec::ExecError;
+use spacedeck::hostset;
 use spacedeck::hostset::HostSetError;
 use spacedeck::jobs::{CancelError, JobClientError};
 use spacedeck::ops::{FleetError, FleetErrorKind};
 use spacedeck::plan::{GateError, PlanError};
-use spacedeck::schedule::PrepareError;
+use spacedeck::schedule::{Exclusion, PrepareError};
 use spacedeck::session::SessionError;
 use spacedeck::token::MigrationError;
 use spacedeck::token_migration::LegacyScanError;
 use spacedeck::transport::TransportError;
 use spacedeck::wake::WakeError;
 use spacedeck::workflow::WorkflowError;
+use std::fmt;
+use std::fmt::{Display, Formatter, Write};
 
 /// A command-line failure with its class.
 #[must_use]
@@ -37,14 +40,14 @@ pub struct CliError {
     pub retryable: Option<bool>,
     /// The hosts a placement refusal set aside, each with its reason;
     /// empty for every other failure.
-    pub excluded: Vec<spacedeck::schedule::Exclusion>,
+    pub excluded: Vec<Exclusion>,
 }
 
 impl CliError {
     /// A usage or configuration error: nothing was executed (exit 2).
-    pub fn usage(message: impl Into<String>) -> Self {
+    pub fn usage(message: String) -> Self {
         Self {
-            message: message.into(),
+            message,
             exit: ExitCode::Usage,
             code: None,
             host: None,
@@ -60,8 +63,8 @@ impl CliError {
     }
 
     /// Names the one host the failure is about.
-    pub fn with_host(mut self, host: impl Into<String>) -> Self {
-        self.host = Some(host.into());
+    pub fn with_host(mut self, host: String) -> Self {
+        self.host = Some(host);
         self
     }
 
@@ -72,7 +75,7 @@ impl CliError {
     }
 
     /// Carries the hosts a placement refusal set aside, for the envelope.
-    pub fn with_excluded(mut self, excluded: Vec<spacedeck::schedule::Exclusion>) -> Self {
+    pub fn with_excluded(mut self, excluded: Vec<Exclusion>) -> Self {
         self.excluded = excluded;
         self
     }
@@ -84,7 +87,7 @@ impl CliError {
     }
 
     /// A failure after work started on every target it was asked about (exit 3).
-    pub fn total_failure(message: impl Into<String>) -> Self {
+    pub fn total_failure(message: String) -> Self {
         Self::usage(message).with_exit(ExitCode::TotalFailure)
     }
 
@@ -93,13 +96,13 @@ impl CliError {
     /// A job, manifest, profile or session that does not exist is the
     /// caller's error, the way the MCP `invalid_params` and HTTP 404 faces
     /// already classify it; nothing ran on its behalf.
-    pub fn not_found(message: impl Into<String>) -> Self {
+    pub fn not_found(message: String) -> Self {
         Self::usage(message).with_code(ErrorCode::NotFound)
     }
 }
 
-impl std::fmt::Display for CliError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for CliError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
@@ -112,7 +115,7 @@ impl From<String> for CliError {
 
 impl From<&str> for CliError {
     fn from(message: &str) -> Self {
-        Self::usage(message)
+        Self::usage(message.to_owned())
     }
 }
 
@@ -159,7 +162,7 @@ pub(crate) fn exit_for(code: ErrorCode) -> ExitCode {
 
 impl CliError {
     /// A failure classified by its code alone: the exit follows [`exit_for`].
-    pub(crate) fn classified(message: impl Into<String>, code: ErrorCode) -> Self {
+    pub(crate) fn classified(message: String, code: ErrorCode) -> Self {
         Self::usage(message)
             .with_exit(exit_for(code))
             .with_code(code)
@@ -253,7 +256,7 @@ impl From<&HostSetError> for CliError {
             HostSetError::UnknownHost { host, hint } => {
                 let mut message = out.message.clone();
                 if hint.is_empty() {
-                    let _ = std::fmt::Write::write_fmt(
+                    let _ = Write::write_fmt(
                         &mut message,
                         format_args!(
                             "; to allow it, add a [hosts.{host:?}] block to the inventory \
@@ -262,7 +265,7 @@ impl From<&HostSetError> for CliError {
                     );
                 }
                 message.push_str("; or ");
-                message.push_str(spacedeck::hostset::UNKNOWN_HOST_OVERRIDE_HINT);
+                message.push_str(hostset::UNKNOWN_HOST_OVERRIDE_HINT);
                 Self { message, ..out }.with_host(host.clone())
             }
             _ => out,

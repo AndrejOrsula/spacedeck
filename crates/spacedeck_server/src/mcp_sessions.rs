@@ -18,6 +18,7 @@ use rmcp::transport::streamable_http_server::session::{
 };
 use std::cell::Cell;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 /// How many legacy sessions the `/mcp` mount holds at once.
 ///
@@ -36,12 +37,23 @@ tokio::task_local! {
     static REFUSED: Cell<bool>;
 }
 
+/// What a guarded `/mcp` request produced and whether session admission refused it.
+pub(crate) struct AdmissionOutcome<T> {
+    /// The inner handler's response.
+    pub(crate) result: T,
+    /// `true` when `create_session` refused a session because the table is full.
+    pub(crate) over_limit: bool,
+}
+
 /// Runs `serve` and reports whether it was refused a session for being full.
-pub(crate) async fn watching_admission<T>(serve: impl Future<Output = T>) -> (T, bool) {
+pub(crate) async fn watching_admission<T>(serve: impl Future<Output = T>) -> AdmissionOutcome<T> {
     REFUSED
         .scope(Cell::new(false), async {
-            let answer = serve.await;
-            (answer, REFUSED.with(Cell::get))
+            let result = serve.await;
+            AdmissionOutcome {
+                result,
+                over_limit: REFUSED.with(Cell::get),
+            }
         })
         .await
 }
@@ -69,7 +81,7 @@ pub(crate) struct BoundedSessions {
     /// Serializes admission, so two `initialize` requests at the ceiling cannot
     /// both see room: the inner manager inserts before `create_session`
     /// returns, and closing only ever frees places.
-    admission: tokio::sync::Mutex<()>,
+    admission: Mutex<()>,
 }
 
 impl BoundedSessions {
@@ -78,7 +90,7 @@ impl BoundedSessions {
         Self {
             inner: LocalSessionManager::default(),
             limit,
-            admission: tokio::sync::Mutex::new(()),
+            admission: Mutex::new(()),
         }
     }
 }

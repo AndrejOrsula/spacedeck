@@ -1,10 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::{JobStatusForOutput, LogEvent, inventory_drift, one_host_lines};
+use super::{JobStatusForOutput, LogEvent};
+use crate::error::CliError;
 use spacedeck::capability::{Capabilities, HostCapabilities};
+use spacedeck::contract;
 use spacedeck::contract::{HostResult, HostStatus, Stream, Summary};
 use spacedeck::doctor::Verdict;
+use spacedeck::recovery::{CapacityPolicy, GpuRecovery, RecoveryCard, RecoveryState};
+use spacedeck::ssh::SshConfigFile;
 use spacedeck::telemetry::{GpuSample, HostSample};
+use spacedeck::transport::TransportError;
 
 fn result(stdout: &str, stderr: &str, error: Option<&str>) -> HostResult {
     HostResult {
@@ -94,7 +99,7 @@ fn a_fleet_that_worked_says_nothing_extra() {
 
 #[test]
 fn a_host_that_ran_and_said_nothing_still_appears() {
-    let (out, err) = one_host_lines("h", &result("", "", None));
+    let (out, err) = super::one_host_lines("h", &result("", "", None));
     assert_eq!(out, vec!["h:".to_owned()]);
     assert!(err.is_empty(), "{err:?}");
 }
@@ -110,7 +115,7 @@ fn log_line_is_ndjson_shaped_and_keeps_offset_fields() {
         3,
     );
     let value = serde_json::to_value(&event).unwrap();
-    assert_eq!(value["schema"], spacedeck::contract::SCHEMA);
+    assert_eq!(value["schema"], contract::SCHEMA);
     assert_eq!(value["type"], "line");
     assert_eq!(value["job_id"], "sd-01TEST");
     assert_eq!(value["host"], "edge");
@@ -237,7 +242,7 @@ fn log_summary_carries_the_class_of_its_read_error_when_it_has_one() {
     assert!(value.get("code").is_none(), "{value}");
     assert!(value.get("retryable").is_none(), "{value}");
 
-    let error = crate::error::CliError::from(spacedeck::transport::TransportError::TimedOut {
+    let error = CliError::from(TransportError::TimedOut {
         host: "edge".into(),
         timeout_ms: 1000,
     });
@@ -263,14 +268,14 @@ fn log_summary_carries_the_class_of_its_read_error_when_it_has_one() {
 
 #[test]
 fn output_is_prefixed_and_errors_go_to_the_error_half() {
-    let (out, err) = one_host_lines("h", &result("a\nb\n", "warn\n", None));
+    let (out, err) = super::one_host_lines("h", &result("a\nb\n", "warn\n", None));
     assert_eq!(out, vec!["h: a".to_owned(), "h: b".to_owned()]);
     assert_eq!(err, vec!["h: warn".to_owned()]);
 }
 
 #[test]
 fn an_unreachable_host_reports_its_reason_and_no_bare_label() {
-    let (out, err) = one_host_lines("h", &result("", "", Some("no answer")));
+    let (out, err) = super::one_host_lines("h", &result("", "", Some("no answer")));
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(err, vec!["h: no answer".to_owned()]);
 }
@@ -354,11 +359,11 @@ fn old_gpu_wire_status_is_supported_only_for_two_numeric_cells() {
 #[test]
 fn capacity_policy_projection_keeps_effective_slots_and_explicit_warning() {
     let mut sample = gpu_fixture("0, NVIDIA RTX, 24564, 7242, 38, 52");
-    sample.capacity_policy = Some(Box::new(spacedeck::recovery::CapacityPolicy {
+    sample.capacity_policy = Some(Box::new(CapacityPolicy {
         configured: 1,
         effective: 1,
-        recovery: spacedeck::recovery::GpuRecovery {
-            state: spacedeck::recovery::RecoveryState::Unhealthy,
+        recovery: GpuRecovery {
+            state: RecoveryState::Unhealthy,
             cards: Vec::new(),
             error: None,
         },
@@ -380,14 +385,14 @@ fn capacity_policy_projection_keeps_effective_slots_and_explicit_warning() {
 #[test]
 fn unknown_capacity_diagnostic_is_not_hidden_by_normal_capacity() {
     let mut sample = gpu_fixture("0, NVIDIA RTX, 24564, 7242, 38, 52");
-    sample.capacity_policy = Some(Box::new(spacedeck::recovery::CapacityPolicy {
+    sample.capacity_policy = Some(Box::new(CapacityPolicy {
         configured: 1,
         effective: 1,
-        recovery: spacedeck::recovery::GpuRecovery {
-            state: spacedeck::recovery::RecoveryState::Unknown,
-            cards: vec![spacedeck::recovery::RecoveryCard {
+        recovery: GpuRecovery {
+            state: RecoveryState::Unknown,
+            cards: vec![RecoveryCard {
                 id: "GPU-0".to_owned(),
-                state: spacedeck::recovery::RecoveryState::Unknown,
+                state: RecoveryState::Unknown,
                 reasons: vec!["remapped_rows.pending was unknown".to_owned()],
             }],
             error: Some("recovery CSV output was malformed".to_owned()),
@@ -426,8 +431,8 @@ fn host(gpus: u32, slots: u32) -> spacedeck::Host {
     }
 }
 
-fn caps(tool: Option<&str>, count: Option<u32>) -> spacedeck::capability::Capabilities {
-    let mut c = spacedeck::capability::Capabilities::parse("uname=Linux x86_64\nnproc=8\n");
+fn caps(tool: Option<&str>, count: Option<u32>) -> Capabilities {
+    let mut c = Capabilities::parse("uname=Linux x86_64\nnproc=8\n");
     c.gpu_tool = tool.map(ToOwned::to_owned);
     c.gpu_count = count;
     c
@@ -455,7 +460,7 @@ fn with_addr(addr: &str) -> spacedeck::Host {
 
 #[test]
 fn an_alias_is_what_an_addr_should_be() {
-    let ssh = spacedeck::ssh::SshConfigFile::parse(SSH);
+    let ssh = SshConfigFile::parse(SSH);
     assert!(super::addr_drift(&with_addr("fieldnode"), &ssh).is_none());
     assert!(super::addr_drift(&with_addr("edge"), &ssh).is_none());
     // A dotted name or an address is something a resolver can answer for,
@@ -466,7 +471,7 @@ fn an_alias_is_what_an_addr_should_be() {
 
 #[test]
 fn only_hosts_whose_ssh_configuration_names_a_jump_are_jumped() {
-    let ssh = spacedeck::ssh::SshConfigFile::parse(
+    let ssh = SshConfigFile::parse(
         "Host gpu-*\n    ProxyJump bastion\n\nHost bastion\n    HostName 10.254.0.2\n",
     );
     let mut behind = with_addr("gpu-1");
@@ -479,7 +484,7 @@ fn only_hosts_whose_ssh_configuration_names_a_jump_are_jumped() {
 fn writing_the_hostname_instead_of_the_alias_loses_the_alias() {
     // The mistake made here by hand: `fieldnode-1` connects, so nothing
     // looks broken, and the alias's User and Port go quietly missing.
-    let ssh = spacedeck::ssh::SshConfigFile::parse(SSH);
+    let ssh = SshConfigFile::parse(SSH);
     let note = super::addr_drift(&with_addr("fieldnode-1"), &ssh).unwrap();
     assert!(note.contains("fieldnode"), "{note}");
     assert!(note.contains("User, Port and ProxyJump"), "{note}");
@@ -487,7 +492,7 @@ fn writing_the_hostname_instead_of_the_alias_loses_the_alias() {
 
 #[test]
 fn a_bare_name_that_matches_nothing_is_named_as_such() {
-    let ssh = spacedeck::ssh::SshConfigFile::parse(SSH);
+    let ssh = SshConfigFile::parse(SSH);
     let note = super::addr_drift(&with_addr("typo"), &ssh).unwrap();
     assert!(note.contains("reaches DNS exactly as typed"), "{note}");
 }
@@ -496,7 +501,7 @@ fn a_bare_name_that_matches_nothing_is_named_as_such() {
 fn a_wildcard_block_is_settings_rather_than_a_name() {
     // `Host *-cluster` carries a User and a Port for a family of aliases.
     // It is not something to suggest connecting to.
-    let ssh = spacedeck::ssh::SshConfigFile::parse(SSH);
+    let ssh = SshConfigFile::parse(SSH);
     let note = super::addr_drift(&with_addr("hpc1-cluster"), &ssh);
     assert!(
         note.is_some_and(|n| n.contains("reaches DNS")),
@@ -506,15 +511,15 @@ fn a_wildcard_block_is_settings_rather_than_a_name() {
 
 #[test]
 fn an_inventory_that_matches_the_machine_says_nothing() {
-    assert!(inventory_drift(&host(2, 2), &caps(Some("nvidia"), Some(2))).is_empty());
+    assert!(super::inventory_drift(&host(2, 2), &caps(Some("nvidia"), Some(2))).is_empty());
     // A GPU-less host uses slots as plain concurrency, so four slots and no
     // cards is an ordinary configuration rather than a discrepancy.
-    assert!(inventory_drift(&host(0, 4), &caps(Some("none"), Some(0))).is_empty());
+    assert!(super::inventory_drift(&host(0, 4), &caps(Some("none"), Some(0))).is_empty());
 }
 
 #[test]
 fn a_stale_gpu_count_is_named() {
-    let drift = inventory_drift(&host(4, 4), &caps(Some("nvidia"), Some(1)));
+    let drift = super::inventory_drift(&host(4, 4), &caps(Some("nvidia"), Some(1)));
     assert!(drift.iter().any(|d| d.contains("gpus = 4")), "{drift:?}");
     assert!(drift.iter().any(|d| d.contains("reports 1")), "{drift:?}");
 }
@@ -524,7 +529,7 @@ fn more_slots_than_cards_is_the_hazard_03_names_by_example() {
     // "a client with a stale inventory claiming `slots/3` on a 1-GPU host
     // is permitted" — the mutex enforces exclusivity per index and has no
     // opinion about how many indices there are.
-    let drift = inventory_drift(&host(1, 3), &caps(Some("nvidia"), Some(1)));
+    let drift = super::inventory_drift(&host(1, 3), &caps(Some("nvidia"), Some(1)));
     assert!(drift.iter().any(|d| d.contains("slots = 3")), "{drift:?}");
     assert!(drift.iter().any(|d| d.contains("share cards")), "{drift:?}");
 }
@@ -534,7 +539,7 @@ fn a_vendor_we_cannot_count_is_not_reported_as_zero_gpus() {
     // The difference between "you claim GPUs and there are none" and "you
     // claim GPUs and I cannot count them" is the whole reason the probe
     // reports the tool separately from the number.
-    let drift = inventory_drift(&host(2, 2), &caps(Some("rocm"), None));
+    let drift = super::inventory_drift(&host(2, 2), &caps(Some("rocm"), None));
     assert_eq!(drift.len(), 1, "{drift:?}");
     assert!(drift[0].contains("cannot be counted"), "{drift:?}");
 }

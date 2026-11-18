@@ -11,14 +11,40 @@ use spacedeck::plan::PlanStore;
 use spacedeck::run::{RunId, RunRecord};
 use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::token::{
-    SubmissionCandidateHost, SubmissionMember, SubmissionOptions, TokenAuthority, stable_job_id,
+    SubmissionCandidateHost, SubmissionMember, SubmissionOptions, TokenAuthority,
 };
 use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
 use spacedeck::{Host, HostTransport, Inventory};
 
-use super::{
-    client_record, declared_capabilities, safety_capability, tool_is_read_only, tool_manifest,
+use super::tool_is_read_only;
+use crate::answers::{CancelUnreachable, Gated, ResumeAnswer};
+use crate::watch::WatchError;
+use crate::{operations, state, watch};
+use rmcp::model::{
+    CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock, ErrorCode,
+    Implementation, InitializeRequestParams, ProtocolVersion, SubscribeRequestParams,
+    UnsubscribeRequestParams,
 };
+use rmcp::service::ServiceError;
+use serde::de::DeserializeOwned;
+use spacedeck::gang::{Assignment, GangPlan};
+use spacedeck::inventory::LocalIdentity;
+use spacedeck::jobs::{JobClient, run};
+use spacedeck::manifest::Manifest;
+use spacedeck::run::RunPermitState;
+use spacedeck::sync::TransferOutcome;
+use spacedeck::token::{
+    AuthorityClaim, SubmissionAdmission, SubmissionRecord, TokenIdentity, TokenOwner,
+};
+use spacedeck::{capability, contract, gang, plan, token};
+use std::collections::BTreeSet;
+use std::fs::DirBuilder;
+use std::io::ErrorKind;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{fs, io, iter, process};
+use tokio::{io as tokio_io, time};
 
 #[test]
 fn replay_lookup_variants_preserve_served_error_codes() {
@@ -42,14 +68,14 @@ fn replay_lookup_variants_preserve_served_error_codes() {
         (
             AuditLookupError::Read {
                 path: "audit.jsonl".into(),
-                source: std::io::Error::other("fixture read failure"),
+                source: io::Error::other("fixture read failure"),
             },
             "internal",
         ),
     ];
     for (error, code) in cases {
         let message = error.to_string();
-        let mapped = rmcp::ErrorData::from(crate::operations::replay_lookup_error(&error));
+        let mapped = rmcp::ErrorData::from(operations::replay_lookup_error(&error));
         assert_eq!(mapped.message, message);
         assert_eq!(mapped.data.as_ref().unwrap()["code"], code);
     }
@@ -57,9 +83,7 @@ fn replay_lookup_variants_preserve_served_error_codes() {
 
 #[test]
 fn unavailable_watch_registry_keeps_the_mcp_internal_error_envelope() {
-    let error = rmcp::ErrorData::from(crate::watch::registry_error(
-        crate::watch::WatchError::Unavailable,
-    ));
+    let error = rmcp::ErrorData::from(watch::registry_error(WatchError::Unavailable));
     assert_eq!(error.data, Some(serde_json::json!({"code": "internal"})));
     assert_eq!(error.message, "watch state is unavailable");
 }
@@ -72,8 +96,8 @@ async fn legacy_unsubscribe_reports_a_poisoned_watcher_registry() {
     let base = scratch("legacy-unsubscribe-poison");
     let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
     let server_deck = deck.clone();
-    let (client_side, server_side) = tokio::io::duplex(1 << 16);
-    let (server_read, server_write) = tokio::io::split(server_side);
+    let (client_side, server_side) = tokio_io::duplex(1 << 16);
+    let (server_read, server_write) = tokio_io::split(server_side);
     let server = tokio::spawn(async move {
         let running = server_deck
             .serve((server_read, server_write))
@@ -82,37 +106,35 @@ async fn legacy_unsubscribe_reports_a_poisoned_watcher_registry() {
         running.waiting().await
     });
 
-    let mut client_info = rmcp::model::ClientConfig::new(
-        rmcp::model::ClientCapabilities::default(),
-        rmcp::model::Implementation::new("watch-poison-test", "0.0.1"),
+    let mut client_info = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("watch-poison-test", "0.0.1"),
     );
-    client_info.protocol_version = rmcp::model::ProtocolVersion::V_2025_11_25;
-    let (client_read, client_write) = tokio::io::split(client_side);
+    client_info.protocol_version = ProtocolVersion::V_2025_11_25;
+    let (client_read, client_write) = tokio_io::split(client_side);
     let mut client = client_info
         .serve((client_read, client_write))
         .await
         .unwrap();
 
     client
-        .subscribe(rmcp::model::SubscribeRequestParams::new("spacedeck://jobs"))
+        .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
         .await
         .unwrap();
-    crate::state::poison_legacy_watcher_registry(&deck);
+    state::poison_legacy_watcher_registry(&deck);
 
     let result = client
-        .unsubscribe(rmcp::model::UnsubscribeRequestParams::new(
-            "spacedeck://jobs",
-        ))
+        .unsubscribe(UnsubscribeRequestParams::new("spacedeck://jobs"))
         .await;
     let client_close = client.close().await;
     let server_close = server.await;
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 
     let error = result.expect_err("MCP unsubscribe must report unavailable registry state");
-    let rmcp::service::ServiceError::McpError(error) = error else {
+    let ServiceError::McpError(error) = error else {
         panic!("unsubscribe must return a JSON-RPC error, got {error}");
     };
-    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
     assert_eq!(error.message, "watch state is unavailable");
     assert_eq!(error.data, Some(serde_json::json!({"code": "internal"})));
     assert!(client_close.is_ok(), "client close: {client_close:?}");
@@ -244,10 +266,8 @@ impl Transport for ResumeTransport {
                     message: "synthetic unreachable host".to_owned(),
                 });
             }
-            let is_capability_probe = command
-                == spacedeck::capability::bootstrap_wire_command(
-                    spacedeck::capability::PROBE_SCRIPT,
-                );
+            let is_capability_probe =
+                command == capability::bootstrap_wire_command(capability::PROBE_SCRIPT);
             if !host.local && is_capability_probe {
                 return Ok(ExecOutcome {
                         exit: Some(0),
@@ -308,11 +328,7 @@ impl Transport for ResumeTransport {
     }
 }
 
-fn resume_deck(
-    base: &std::path::Path,
-    transport: ResumeTransport,
-    hosts: &[&str],
-) -> super::Spacedeck {
+fn resume_deck(base: &Path, transport: ResumeTransport, hosts: &[&str]) -> super::Spacedeck {
     let mut text = format!("[defaults]\nstate_root = {:?}\n\n", base.to_string_lossy());
     for host in hosts {
         write!(
@@ -335,7 +351,7 @@ fn resume_deck(
 }
 
 fn coordinated_resume_deck(
-    base: &std::path::Path,
+    base: &Path,
     transport: ResumeTransport,
     hosts: &[&str],
 ) -> super::Spacedeck {
@@ -365,7 +381,7 @@ fn coordinated_resume_deck(
     }
     let (mut config, inventory) = Inventory::from_toml(&text).unwrap();
     config.token_authority =
-        Some(TokenAuthority::new("h1", local_machine_id(), "mcp-resume-tests").unwrap());
+        Some(TokenAuthority::try_new("h1", local_machine_id(), "mcp-resume-tests").unwrap());
     super::Spacedeck::new_with_transport(
         config,
         inventory,
@@ -380,7 +396,7 @@ fn coordinated_resume_deck(
 const RESUME_RUN_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 async fn resume_candidate_identities(
-    client: &spacedeck::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     inventory: &[Host],
 ) -> Vec<SubmissionCandidateHost> {
     let mut candidates = Vec::with_capacity(inventory.len());
@@ -404,7 +420,7 @@ async fn resume_candidate_identities(
                     + "/resume-test-machine",
             ),
         };
-        let candidate = SubmissionCandidateHost::new(
+        let candidate = SubmissionCandidateHost::try_new(
             host.name.clone(),
             host.addr.clone(),
             machine_id,
@@ -417,7 +433,7 @@ async fn resume_candidate_identities(
             let uid = u32::try_from(approval["uid"].as_u64().unwrap()).unwrap();
             let hostname = approval["hostname"].as_str().unwrap().to_owned();
             candidate
-                .with_local_identity(spacedeck::inventory::LocalIdentity { uid, hostname })
+                .with_local_identity(LocalIdentity { uid, hostname })
                 .unwrap()
         } else {
             candidate
@@ -435,7 +451,7 @@ async fn register_resume_run(
     members: Vec<SubmissionMember>,
     submitted: &[(&str, &str)],
 ) -> RunRecord {
-    let authority = TokenAuthority::new("h1", local_machine_id(), "mcp-resume-tests").unwrap();
+    let authority = TokenAuthority::try_new("h1", local_machine_id(), "mcp-resume-tests").unwrap();
     let client = deck.job_client();
     let inventory = deck.inventory().hosts().to_vec();
     let pin = client
@@ -446,7 +462,7 @@ async fn register_resume_run(
     let (run_id, fingerprint, submission_identity, created_at_ms) =
         claim_resume_run_identity(&client, &authority, &inventory).await;
     let (run_members, admitted_members) = resume_run_members(kind, snapshot, members, submitted);
-    let mut record = RunRecord::new(
+    let mut record = RunRecord::try_new(
         run_id.clone(),
         manifest_id,
         kind,
@@ -461,7 +477,7 @@ async fn register_resume_run(
             log_cap_bytes: 1024,
             env_passthrough: Vec::new(),
         },
-        spacedeck::jobs::run::run_snapshot_digest(snapshot.as_bytes()),
+        run::run_snapshot_digest(snapshot.as_bytes()),
         pin,
         candidates,
         run_members,
@@ -494,10 +510,10 @@ async fn register_resume_run(
 }
 
 async fn claim_resume_run_identity(
-    client: &spacedeck::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     authority: &TokenAuthority,
     inventory: &[Host],
-) -> (RunId, String, spacedeck::token::TokenIdentity, u64) {
+) -> (RunId, String, TokenIdentity, u64) {
     let run_id = RunId::parse(RESUME_RUN_ID).unwrap();
     let fingerprint = "b".repeat(64);
     let raw_token = format!("spacedeck-internal-run-{}", run_id.as_str());
@@ -513,7 +529,7 @@ async fn claim_resume_run_identity(
         .await
         .unwrap()
     {
-        spacedeck::token::AuthorityClaim::Won(owner) => owner,
+        AuthorityClaim::Won(owner) => owner,
         claim => panic!("fresh isolated fixture must win its token claim: {claim:?}"),
     };
     let created_at_ms = owner
@@ -549,8 +565,8 @@ fn resume_run_members(
             (immutable, admitted)
         }
         ManifestKind::Gang => {
-            let manifest = spacedeck::manifest::Manifest::from_toml(snapshot).unwrap();
-            let plan = spacedeck::gang::GangPlan::from_manifest(&manifest).unwrap();
+            let manifest = Manifest::from_toml(snapshot).unwrap();
+            let plan = GangPlan::from_manifest(&manifest).unwrap();
             let immutable = plan
                 .ranks
                 .iter()
@@ -562,7 +578,7 @@ fn resume_run_members(
 }
 
 async fn register_resume_run_permits(
-    client: &spacedeck::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     authority: &TokenAuthority,
     inventory: &[Host],
     record: &mut RunRecord,
@@ -574,7 +590,7 @@ async fn register_resume_run_permits(
             .host
             .as_deref()
             .expect("admitted fixture member has a host");
-        let job_id = stable_job_id(record.run_id.as_str(), &member.id, record.created_at_ms);
+        let job_id = token::stable_job_id(record.run_id.as_str(), &member.id, record.created_at_ms);
         let expected = record.clone();
         let mut reserved = expected.clone();
         reserved
@@ -601,7 +617,7 @@ async fn register_resume_run_permits(
 }
 
 async fn persist_resume_run_transition(
-    client: &spacedeck::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     authority: &TokenAuthority,
     inventory: &[Host],
     expected: &RunRecord,
@@ -621,7 +637,7 @@ async fn persist_resume_run_transition(
 }
 
 async fn register_resume_submission_progress(
-    client: &spacedeck::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     authority: &TokenAuthority,
     inventory: &[Host],
     run: &RunRecord,
@@ -629,18 +645,18 @@ async fn register_resume_submission_progress(
     admitted_members: &[SubmissionMember],
 ) {
     let identity = run.token_identity.as_ref().unwrap();
-    let owner = spacedeck::token::TokenOwner::new_at(
+    let owner = TokenOwner::try_new_at(
         run.run_id.as_str(),
         Some(&run.fingerprint),
         Some(run.created_at_ms),
     )
     .unwrap();
-    let candidate_hosts = run
+    let candidate_hosts: Vec<_> = run
         .candidates
         .iter()
         .map(|candidate| candidate.name.clone())
-        .collect::<Vec<_>>();
-    let mut progress = spacedeck::token::SubmissionRecord::new_with_candidates_and_identities(
+        .collect();
+    let mut progress = SubmissionRecord::try_new_with_candidates_and_identities(
         run.run_id.as_str(),
         run.manifest_id.clone(),
         run.kind,
@@ -660,7 +676,7 @@ async fn register_resume_submission_progress(
                 progress
                     .mark_member_admitted(&permit.member_id, &permit.host, &candidate_hosts)
                     .unwrap();
-                if permit.state == spacedeck::run::RunPermitState::Submitted {
+                if permit.state == RunPermitState::Submitted {
                     progress.mark_member_launched(&permit.member_id).unwrap();
                 }
             }
@@ -669,7 +685,7 @@ async fn register_resume_submission_progress(
             let admission = resume_gang_submission_admission(snapshot, admitted_members, inventory);
             progress.mark_launch_ready(admission).unwrap();
             for permit in &run.permits {
-                if permit.state == spacedeck::run::RunPermitState::Submitted {
+                if permit.state == RunPermitState::Submitted {
                     progress.mark_member_launched(&permit.member_id).unwrap();
                 }
             }
@@ -697,7 +713,7 @@ fn matrix_members(hosts: &[Option<&str>]) -> Vec<SubmissionMember> {
 
 fn local_machine_id() -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();
@@ -713,8 +729,8 @@ fn local_machine_id() -> String {
     .hostname
 }
 
-fn create_private_test_dir(path: &std::path::Path) {
-    let mut builder = std::fs::DirBuilder::new();
+fn create_private_test_dir(path: &Path) {
+    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -728,7 +744,7 @@ fn create_private_test_dir(path: &std::path::Path) {
     });
 }
 
-fn resume_root(base: &std::path::Path, host: &str) -> std::path::PathBuf {
+fn resume_root(base: &Path, host: &str) -> PathBuf {
     let local_root = base.join(host).join(local_machine_id());
     if host == "h1" && local_root.is_dir() {
         local_root
@@ -741,23 +757,23 @@ fn resume_gang_submission_admission(
     snapshot: &str,
     members: &[SubmissionMember],
     inventory: &[Host],
-) -> spacedeck::token::SubmissionAdmission {
-    let manifest = spacedeck::manifest::Manifest::from_toml(snapshot).unwrap();
-    let plan = spacedeck::gang::GangPlan::from_manifest(&manifest).unwrap();
-    let mut assignments = members
+) -> SubmissionAdmission {
+    let manifest = Manifest::from_toml(snapshot).unwrap();
+    let plan = GangPlan::from_manifest(&manifest).unwrap();
+    let mut assignments: Vec<_> = members
         .iter()
         .map(|member| {
             let host = member.host.clone().unwrap();
-            spacedeck::gang::Assignment {
+            Assignment {
                 rank: member.ordinal,
                 host,
                 local_rank: member.local_rank,
                 slots: member.slots,
             }
         })
-        .collect::<Vec<_>>();
+        .collect();
     assignments.sort_by_key(|assignment| assignment.rank);
-    let addresses = assignments
+    let addresses: BTreeMap<_, _> = assignments
         .iter()
         .map(|assignment| {
             let host = inventory
@@ -766,15 +782,15 @@ fn resume_gang_submission_admission(
                 .expect("admitted member host is in fixture inventory");
             (
                 assignment.rank,
-                spacedeck::gang::peer_address(host).expect("fixture peer address"),
+                gang::peer_address(host).expect("fixture peer address"),
             )
         })
-        .collect::<BTreeMap<_, _>>();
-    let coord_addr = addresses.get(&0).unwrap().clone();
-    let peers = assignments
+        .collect();
+    let coord_addr = addresses[&0].clone();
+    let peers: Vec<_> = assignments
         .iter()
         .map(|assignment| format!("{}:{}", addresses[&assignment.rank], plan.coord_port))
-        .collect::<Vec<_>>();
+        .collect();
     let mut material = format!(
         "{}\0{}\0{}\0",
         assignments.len(),
@@ -792,11 +808,11 @@ fn resume_gang_submission_admission(
         material.push_str(peer);
         material.push('\0');
     }
-    let fingerprint = spacedeck::token::fingerprint(material.as_bytes());
+    let fingerprint = token::fingerprint(material.as_bytes());
     let hosts = assignments
         .iter()
         .map(|assignment| assignment.host.clone())
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let token_members = assignments
@@ -810,8 +826,7 @@ fn resume_gang_submission_admission(
             .with_admission_facts(assignment.local_rank, assignment.slots)
         })
         .collect();
-    let mut admission =
-        spacedeck::token::SubmissionAdmission::new(hosts, token_members, fingerprint).unwrap();
+    let mut admission = SubmissionAdmission::try_new(hosts, token_members, fingerprint).unwrap();
     admission.world_size = u32::try_from(assignments.len()).unwrap();
     admission.coord_addr = coord_addr;
     admission.coord_port = plan.coord_port;
@@ -819,10 +834,10 @@ fn resume_gang_submission_admission(
     admission
 }
 
-fn write_manifest(base: &std::path::Path, host: &str) {
+fn write_manifest(base: &Path, host: &str) {
     let path = resume_root(base, host).join("manifests/resume-gang/manifest.toml");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, GANG_MANIFEST).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, GANG_MANIFEST).unwrap();
 }
 
 #[derive(Clone, Copy)]
@@ -835,7 +850,7 @@ struct CoordinatedRankFixture<'a> {
 }
 
 fn write_coordinated_rank_for(
-    base: &std::path::Path,
+    base: &Path,
     state_host: &str,
     fixture: CoordinatedRankFixture<'_>,
     run: &RunRecord,
@@ -848,10 +863,10 @@ fn write_coordinated_rank_for(
         world_size,
     } = fixture;
     let member_id = format!("gang-rank:{rank}");
-    let id = stable_job_id(run.run_id.as_str(), &member_id, run.created_at_ms);
+    let id = token::stable_job_id(run.run_id.as_str(), &member_id, run.created_at_ms);
     let path = resume_root(base, state_host).join(format!("jobs/{id}"));
-    std::fs::create_dir_all(&path).unwrap();
-    std::fs::write(path.join("status"), "exited:0\n").unwrap();
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("status"), "exited:0\n").unwrap();
     let meta = JobMeta {
         run_id: Some(run.run_id.clone()),
         schema: JOB_META_V2_SCHEMA.to_owned(),
@@ -870,22 +885,22 @@ fn write_coordinated_rank_for(
         workflow_stage: None,
         workflow_external_work: None,
     };
-    std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
     id
 }
 
 fn write_coordinated_matrix_job(
-    base: &std::path::Path,
+    base: &Path,
     state_host: &str,
     seed: &str,
     member_ordinal: u32,
     run: &RunRecord,
 ) -> JobId {
     let member_id = format!("matrix:{member_ordinal}");
-    let id = stable_job_id(run.run_id.as_str(), &member_id, run.created_at_ms);
+    let id = token::stable_job_id(run.run_id.as_str(), &member_id, run.created_at_ms);
     let path = resume_root(base, state_host).join(format!("jobs/{id}"));
-    std::fs::create_dir_all(&path).unwrap();
-    std::fs::write(path.join("status"), "running\n").unwrap();
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("status"), "running\n").unwrap();
     let meta = JobMeta {
         run_id: Some(run.run_id.clone()),
         schema: JOB_META_V2_SCHEMA.to_owned(),
@@ -904,7 +919,7 @@ fn write_coordinated_matrix_job(
         workflow_stage: None,
         workflow_external_work: None,
     };
-    std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
     id
 }
 
@@ -936,7 +951,7 @@ const READ_ONLY: &[&str] = &[
 
 #[test]
 fn the_read_only_rail_opens_exactly_the_tools_that_only_read() {
-    let mut open: Vec<String> = tool_manifest()
+    let mut open: Vec<String> = super::tool_manifest()
         .iter()
         .map(|tool| tool.name.to_string())
         .filter(|name| tool_is_read_only(name))
@@ -957,7 +972,7 @@ fn a_tool_nobody_has_heard_of_is_not_read_only() {
 
 #[test]
 fn sync_plan_schema_only_advertises_preview_inputs() {
-    let tool = tool_manifest()
+    let tool = super::tool_manifest()
         .into_iter()
         .find(|tool| tool.name == "sync_plan")
         .expect("sync_plan is published");
@@ -984,14 +999,14 @@ fn sync_plan_schema_only_advertises_preview_inputs() {
 
 #[test]
 fn a_client_that_declares_nothing_declares_nothing() {
-    let capabilities = rmcp::model::ClientCapabilities::default();
-    assert!(declared_capabilities(&capabilities).is_empty());
+    let capabilities = ClientCapabilities::default();
+    assert!(super::declared_capabilities(&capabilities).is_empty());
 }
 
 #[test]
 fn safety_handshake_advertises_coordinated_run_support() {
     assert_eq!(
-        safety_capability()["features"]["coordinated_runs"],
+        super::safety_capability()["features"]["coordinated_runs"],
         Value::Bool(true)
     );
 }
@@ -1001,7 +1016,7 @@ fn the_capabilities_a_client_declares_are_named_the_way_the_wire_names_them() {
     // Built from the wire's own JSON rather than from a struct literal:
     // these types are `non_exhaustive`, and a test that goes through the
     // deserializer is testing what a client actually sends.
-    let capabilities: rmcp::model::ClientCapabilities = serde_json::from_value(
+    let capabilities: ClientCapabilities = serde_json::from_value(
         serde_json::json!({"elicitation": {"form": {}}, "roots": {"listChanged": false}}),
     )
     .expect("the wire shape of a client's capabilities");
@@ -1009,14 +1024,14 @@ fn the_capabilities_a_client_declares_are_named_the_way_the_wire_names_them() {
     // `sampling` absent because it was not offered. Capability recording
     // does not enable elicitation in the plan gate.
     assert_eq!(
-        declared_capabilities(&capabilities),
+        super::declared_capabilities(&capabilities),
         ["elicitation", "elicitation.form", "roots"]
     );
 }
 
 fn assert_unknown_field_is_rejected<T>(mut value: serde_json::Value)
 where
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
     let serde_json::Value::Object(object) = &mut value else {
         panic!("test request must be an object");
@@ -1163,12 +1178,10 @@ fn every_output_schema_is_an_object_at_the_root() {
 /// `outputSchema`.
 #[test]
 fn argument_failures_become_coded_refusals() {
-    let answer = rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+    let answer = CallToolResult::error(vec![ContentBlock::text(
         "failed to deserialize parameters: missing field `hosts`",
     )]);
-    let Ok(rmcp::model::CallToolResponse::Complete(result)) =
-        super::coded_tool_result(Ok(answer.into()))
-    else {
+    let Ok(CallToolResponse::Complete(result)) = super::coded_tool_result(Ok(answer.into())) else {
         panic!("an argument refusal is a tool result");
     };
     assert_eq!(result.is_error, Some(true));
@@ -1184,7 +1197,7 @@ fn argument_failures_become_coded_refusals() {
     // and a resume that could not read a host it was told to leave out.
     let partial_cancel = super::cancel_answer(
         Vec::new(),
-        vec![crate::answers::CancelUnreachable {
+        vec![CancelUnreachable {
             host: "down".to_owned(),
             error: "could not reach down".to_owned(),
             retryable: true,
@@ -1196,9 +1209,9 @@ fn argument_failures_become_coded_refusals() {
                                "unread_excluded": ["down"]}),
     ] {
         assert_eq!(partial["ok"], false);
-        let Ok(rmcp::model::CallToolResponse::Complete(result)) = super::coded_tool_result(Ok(
-            rmcp::model::CallToolResult::structured(partial.clone()).into(),
-        )) else {
+        let Ok(CallToolResponse::Complete(result)) =
+            super::coded_tool_result(Ok(CallToolResult::structured(partial.clone()).into()))
+        else {
             panic!("a partial answer is a tool result");
         };
         assert_ne!(result.is_error, Some(true), "{partial}");
@@ -1222,15 +1235,14 @@ fn argument_failures_become_coded_refusals() {
 #[test]
 fn a_failed_transfer_row_says_why_and_whether_to_retry() {
     use spacedeck::contract::HostStatus;
-    let outcome =
-        |exit: i32, stderr: &str, verify_exit: Option<i32>| spacedeck::sync::TransferOutcome {
-            host: "a".to_owned(),
-            exit,
-            stdout: String::new(),
-            stderr: stderr.to_owned(),
-            verify_exit,
-            truncated: false,
-        };
+    let outcome = |exit: i32, stderr: &str, verify_exit: Option<i32>| TransferOutcome {
+        host: "a".to_owned(),
+        exit,
+        stdout: String::new(),
+        stderr: stderr.to_owned(),
+        verify_exit,
+        truncated: false,
+    };
     assert_eq!(
         super::transfer_verdict(&outcome(0, "", None)),
         (HostStatus::Ok, None, None)
@@ -1256,7 +1268,7 @@ fn a_failed_transfer_row_says_why_and_whether_to_retry() {
 /// REV2-S6: a sync summary counts its unreachable hosts, as `run`'s does.
 #[test]
 fn a_sync_summary_counts_the_hosts_it_could_not_reach() {
-    let outcome = |exit: i32, stderr: &str| spacedeck::sync::TransferOutcome {
+    let outcome = |exit: i32, stderr: &str| TransferOutcome {
         host: "h".to_owned(),
         exit,
         stdout: String::new(),
@@ -1303,38 +1315,35 @@ fn a_client_speaking_a_protocol_this_server_does_not_know_is_recorded_as_the_lat
     // was negotiated is what rmcp will speak. For an invented version that is
     // the newest one that still has an `initialize` handshake, which since
     // rmcp 3.9 is no longer `LATEST`.
-    let latest = rmcp::model::ProtocolVersion::LATEST.to_string();
-    let info: rmcp::model::InitializeRequestParams = serde_json::from_value(serde_json::json!({
+    let latest = ProtocolVersion::LATEST.to_string();
+    let info: InitializeRequestParams = serde_json::from_value(serde_json::json!({
         "protocolVersion": latest,
         "capabilities": {},
         "clientInfo": {"name": "a-client", "version": "9.9.9"},
     }))
     .expect("the wire shape of an initialize request");
-    let known = client_record(&info);
+    let known = super::client_record(&info);
     assert_eq!(known.name, "a-client");
     assert_eq!(known.version, "9.9.9");
     assert_eq!(known.protocol, latest);
 
-    let invented: rmcp::model::InitializeRequestParams =
-        serde_json::from_value(serde_json::json!({
-            "protocolVersion": "1999-01-01",
-            "capabilities": {},
-            "clientInfo": {"name": "a-client", "version": "9.9.9"},
-        }))
-        .expect("a client may send any string here");
+    let invented: InitializeRequestParams = serde_json::from_value(serde_json::json!({
+        "protocolVersion": "1999-01-01",
+        "capabilities": {},
+        "clientInfo": {"name": "a-client", "version": "9.9.9"},
+    }))
+    .expect("a client may send any string here");
     assert_eq!(
-        client_record(&invented).protocol,
-        rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE.to_string()
+        super::client_record(&invented).protocol,
+        ProtocolVersion::LATEST_WITH_INITIALIZE.to_string()
     );
 }
 
 #[tokio::test]
 async fn partial_gang_resume_refuses_before_gate_or_workload_calls() {
-    let base = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-mcp-resume-partial-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-resume-partial-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let transport = ResumeTransport::new(&[]);
     let observed = transport.clone();
     let deck = coordinated_resume_deck(&base, transport, &["h1"]);
@@ -1383,20 +1392,15 @@ async fn partial_gang_resume_refuses_before_gate_or_workload_calls() {
     else {
         panic!("a partial gang must be refused");
     };
-    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     assert!(error.message.contains("partial gang resume is refused"));
-    assert!(
-        deck.plans()
-            .pending(spacedeck::plan::now_secs())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(deck.plans().pending(plan::now_secs()).unwrap().is_empty());
     assert!(observed.calls().iter().all(|host| host == "h1"), "{error}");
     assert!(
         !resume_root(&base, "h1")
             .join(format!(
                 "jobs/{}",
-                stable_job_id(run_id.run_id.as_str(), "gang-rank:1", run_id.created_at_ms)
+                token::stable_job_id(run_id.run_id.as_str(), "gang-rank:1", run_id.created_at_ms)
             ))
             .exists()
     );
@@ -1405,16 +1409,16 @@ async fn partial_gang_resume_refuses_before_gate_or_workload_calls() {
             .join(format!("jobs/{rank_id}"))
             .exists()
     );
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
 async fn unreachable_inventory_host_refuses_gang_resume() {
     let base = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-mcp-resume-unreachable-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base);
     let transport = ResumeTransport::new(&["down"]);
     let observed = transport.clone();
     let deck = coordinated_resume_deck(&base, transport, &["h1", "down"]);
@@ -1475,25 +1479,18 @@ async fn unreachable_inventory_host_refuses_gang_resume() {
     else {
         panic!("an unreachable inventory host must make the snapshot uncertain");
     };
-    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
     assert!(error.message.contains("down"), "{error}");
-    assert!(
-        deck.plans()
-            .pending(spacedeck::plan::now_secs())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(deck.plans().pending(plan::now_secs()).unwrap().is_empty());
     assert!(observed.calls().len() >= 4, "{error}");
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
 async fn complete_gang_resume_is_a_zero_mutation_preview() {
-    let base = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-mcp-resume-complete-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-resume-complete-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let transport = ResumeTransport::new(&[]);
     let observed = transport.clone();
     let deck = coordinated_resume_deck(&base, transport, &["h1", "h2"]);
@@ -1563,19 +1560,14 @@ async fn complete_gang_resume_is_a_zero_mutation_preview() {
     assert_eq!(preview.already_placed, 2);
     assert_eq!(preview.remaining, 0);
     assert_eq!(preview.placed_now, 0);
-    assert!(
-        deck.plans()
-            .pending(spacedeck::plan::now_secs())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(deck.plans().pending(plan::now_secs()).unwrap().is_empty());
     assert!(
         observed
             .calls()
             .iter()
             .all(|host| host == "h1" || host == "h2")
     );
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -1648,7 +1640,7 @@ async fn elastic_admitted_gang_is_complete_below_requested_workers() {
     assert_eq!(preview.already_placed, 2);
     assert_eq!(preview.remaining, 0);
     assert!(observed.calls().iter().all(|host| host == "h1"));
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -1700,11 +1692,11 @@ async fn partial_elastic_gang_counts_only_admitted_missing_ranks() {
         panic!("an incomplete admitted quorum must refuse resume");
     };
 
-    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     assert!(error.message.contains("partial gang resume is refused"));
     assert!(error.message.contains("1 rank(s) without"), "{error}");
     assert!(!error.message.contains("3 rank(s) without"), "{error}");
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -1773,7 +1765,7 @@ async fn narrowed_gang_read_ignores_unrelated_unreachable_inventory_hosts() {
         super::answers::Gated::Done(super::answers::ResumeAnswer::Preview(_))
     ));
     assert!(!observed.calls().iter().any(|host| host == "down"));
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -1843,7 +1835,7 @@ async fn missing_historical_rank_host_set_does_not_block_gang_resume() {
         answer.0,
         super::answers::Gated::Done(super::answers::ResumeAnswer::Preview(_))
     ));
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -1895,9 +1887,9 @@ async fn conflicting_rank_metadata_refuses_coordinated_gang_resume() {
     );
 
     let path = resume_root(&base, "h1").join(format!("jobs/{rank0}/meta.json"));
-    let mut meta: JobMeta = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut meta: JobMeta = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     meta.axes.insert("rank".to_owned(), "1".to_owned());
-    std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
 
     let Err(error) = deck
         .resume(Parameters(super::ResumeArgs {
@@ -1911,12 +1903,12 @@ async fn conflicting_rank_metadata_refuses_coordinated_gang_resume() {
     else {
         panic!("conflicting rank metadata must refuse");
     };
-    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
     assert!(
         error.message.contains("conflicting rank metadata"),
         "{error}"
     );
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 const MATRIX_MANIFEST: &str = r#"
@@ -1932,20 +1924,20 @@ command = ["true"]
 slots_per_job = 1
 "#;
 
-fn write_named_manifest(base: &std::path::Path, host: &str, name: &str, text: &str) {
+fn write_named_manifest(base: &Path, host: &str, name: &str, text: &str) {
     let path = resume_root(base, host).join(format!("manifests/{name}/manifest.toml"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> PathBuf {
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-mcp-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+        .join(format!("spacedeck-mcp-{name}-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     base
 }
 
-struct ScratchRoot(std::path::PathBuf);
+struct ScratchRoot(PathBuf);
 
 impl ScratchRoot {
     fn new(name: &str) -> Self {
@@ -1953,8 +1945,8 @@ impl ScratchRoot {
     }
 }
 
-impl std::ops::Deref for ScratchRoot {
-    type Target = std::path::Path;
+impl Deref for ScratchRoot {
+    type Target = Path;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -1963,7 +1955,7 @@ impl std::ops::Deref for ScratchRoot {
 
 impl Drop for ScratchRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1981,11 +1973,7 @@ fn cancel_args(manifest_id: &str) -> super::JobCancelArgs {
 
 /// The classification for a read that could not reach a host.
 fn assert_unreachable(error: &rmcp::ErrorData, hosts: &[&str]) {
-    assert_eq!(
-        error.code,
-        rmcp::model::ErrorCode::INTERNAL_ERROR,
-        "{error}"
-    );
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR, "{error}");
     let data = error.data.as_ref().expect("structured error data");
     assert_eq!(data["code"], "unreachable", "{data}");
     assert_eq!(data["hosts"], serde_json::json!(hosts), "{data}");
@@ -2011,7 +1999,7 @@ async fn bounded_lines_pass_lines_up_to_the_cap_and_refuse_a_longer_one() {
 
     let mut long = super::BoundedLines::new(&b"abcd\nefghi\n"[..], 4);
     let error = long.read_to_end(&mut Vec::new()).await.unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
 }
 
 // rmcp reads a stdio line with no bound: the session must end on an
@@ -2022,8 +2010,8 @@ async fn an_overlong_stdio_line_ends_the_session_instead_of_growing_it() {
     use tokio::io::AsyncWriteExt as _;
     let base = scratch("stdio-overlong");
     let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
-    let (mut client_side, server_side) = tokio::io::duplex(1 << 16);
-    let (server_read, server_write) = tokio::io::split(server_side);
+    let (mut client_side, server_side) = tokio_io::duplex(1 << 16);
+    let (server_read, server_write) = tokio_io::split(server_side);
     let serving = tokio::spawn(async move {
         if let Ok(running) = deck
             .serve((super::BoundedLines::new(server_read, 1024), server_write))
@@ -2038,12 +2026,12 @@ async fn an_overlong_stdio_line_ends_the_session_instead_of_growing_it() {
         let chunk = vec![b'x'; 4096];
         while client_side.write_all(&chunk).await.is_ok() {}
     });
-    tokio::time::timeout(std::time::Duration::from_secs(30), serving)
+    time::timeout(Duration::from_secs(30), serving)
         .await
         .expect("the session ended on the overlong line")
         .unwrap();
     writing.abort();
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A manifest whose only host is down is `unreachable`, never
@@ -2059,7 +2047,7 @@ async fn cancel_with_every_host_unanswered_is_unreachable_not_empty() {
         panic!("a cancel that asked nobody must not succeed");
     };
     assert_unreachable(&error, &["down"]);
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// Every host answered and nothing matched: still the caller's error.
@@ -2073,13 +2061,9 @@ async fn cancel_with_every_host_answering_and_nothing_matched_stays_invalid() {
     else {
         panic!("a cancel that matched nothing must be refused");
     };
-    assert_eq!(
-        error.code,
-        rmcp::model::ErrorCode::INVALID_PARAMS,
-        "{error}"
-    );
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{error}");
     assert!(error.message.contains("matched no running job"), "{error}");
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// The Done answer is partial when a row failed or a host was not asked,
@@ -2213,7 +2197,7 @@ async fn job_status_listings_count_the_hosts_they_could_not_read() {
         serde_json::json!(["down"]),
         "{json}"
     );
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A manifest listing says which retained records it could not
@@ -2241,7 +2225,7 @@ async fn job_status_for_a_manifest_counts_the_records_it_could_not_read() {
 
     let id = "sd-01JTESTTESTTESTTESTTESTTAB";
     let dir = resume_root(&base, "h1").join(format!("jobs/{id}"));
-    std::fs::write(dir.join("meta.json"), "{ not json").unwrap();
+    fs::write(dir.join("meta.json"), "{ not json").unwrap();
     let json =
         serde_json::to_value(deck.job_status(Parameters(status())).await.unwrap().0).unwrap();
     assert_eq!(json["jobs"].as_array().unwrap().len(), 0, "{json}");
@@ -2258,7 +2242,7 @@ async fn job_status_for_a_manifest_counts_the_records_it_could_not_read() {
             .ends_with(&format!("jobs/{id}")),
         "{json}"
     );
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A matrix resume that could not read every host refuses as
@@ -2289,19 +2273,14 @@ async fn matrix_resume_with_an_unanswered_host_is_unreachable() {
     else {
         panic!("a resume that could not read every host must refuse");
     };
-    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
     let data = error.data.as_ref().expect("structured error data");
     assert_eq!(data["code"], "unreachable", "{data}");
     assert_eq!(data["host"], "down", "{data}");
     assert!(data.get("hosts").is_none(), "{data}");
     assert_eq!(data["retryable"], true, "{data}");
-    assert!(
-        deck.plans()
-            .pending(spacedeck::plan::now_secs())
-            .unwrap()
-            .is_empty()
-    );
-    let _ = std::fs::remove_dir_all(base);
+    assert!(deck.plans().pending(plan::now_secs()).unwrap().is_empty());
+    let _ = fs::remove_dir_all(base);
 }
 
 /// Explicit narrowing may exclude an unreachable immutable run
@@ -2333,7 +2312,7 @@ async fn matrix_resume_narrowed_past_a_dead_host_proceeds() {
         }))
         .await
         .unwrap_or_else(|error| panic!("a narrowed resume must get past the refusal: {error}"));
-    let crate::answers::Gated::Plan(plan) = answer.0 else {
+    let Gated::Plan(plan) = answer.0 else {
         panic!("a plan-only resume answers with a plan");
     };
     assert_eq!(plan.hosts, vec!["h1".to_owned()], "{}", plan.summary);
@@ -2376,7 +2355,7 @@ async fn matrix_resume_narrowed_past_a_dead_host_proceeds() {
     else {
         panic!("an unnarrowed resume with a dead host must refuse");
     };
-    assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
     let data = error.data.as_ref().expect("structured error data");
     assert_eq!(data["code"], "unreachable", "{data}");
     assert_eq!(data["host"], "down", "{data}");
@@ -2386,7 +2365,7 @@ async fn matrix_resume_narrowed_past_a_dead_host_proceeds() {
         error.message.contains("synthetic unreachable host"),
         "{error}"
     );
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A matrix whose stored `on` is narrower than the inventory.
@@ -2425,8 +2404,8 @@ async fn matrix_resume_hosts_intersect_the_stored_on_and_never_widen_it() {
         &[],
     )
     .await;
-    let plan_hosts = |answer: crate::answers::Gated<crate::answers::ResumeAnswer>| {
-        let crate::answers::Gated::Plan(plan) = answer else {
+    let plan_hosts = |answer: Gated<ResumeAnswer>| {
+        let Gated::Plan(plan) = answer else {
             panic!("a plan-only resume answers with a plan");
         };
         plan.hosts
@@ -2473,7 +2452,7 @@ async fn matrix_resume_hosts_intersect_the_stored_on_and_never_widen_it() {
     // Not known, so not sent.
     assert!(data.get("retryable").is_none(), "{data}");
     assert!(error.message.contains("h3"), "{error}");
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A plan made with an explicit `hosts` is confirmed by the same
@@ -2502,7 +2481,7 @@ async fn matrix_resume_narrowed_by_hosts_confirms_with_the_same_arguments() {
         plan,
         plan_token,
     };
-    let crate::answers::Gated::Plan(plan) = deck
+    let Gated::Plan(plan) = deck
         .resume(Parameters(args(Some(true), None)))
         .await
         .unwrap()
@@ -2517,12 +2496,12 @@ async fn matrix_resume_narrowed_by_hosts_confirms_with_the_same_arguments() {
         .resume(Parameters(args(None, Some(plan.plan_token))))
         .await
         .unwrap_or_else(|error| panic!("the same arguments must confirm: {error}"));
-    let crate::answers::Gated::Done(crate::answers::ResumeAnswer::Placed(placed)) = answer.0 else {
+    let Gated::Done(ResumeAnswer::Placed(placed)) = answer.0 else {
         panic!("a confirmed resume places");
     };
     assert_eq!(placed.remaining, 2);
     assert_eq!(placed.run_id, run_id.run_id.as_str());
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -2556,7 +2535,7 @@ async fn matrix_resume_plan_surfaces_liveness_without_binding_it() {
         }))
         .await
         .expect("a resume plan with one retained job should answer");
-    let crate::answers::Gated::Plan(plan) = answer.0 else {
+    let Gated::Plan(plan) = answer.0 else {
         panic!("a plan-only resume answers with a plan");
     };
     assert_eq!(plan.liveness_errors.len(), 1, "{}", plan.summary);
@@ -2605,8 +2584,7 @@ async fn matrix_resume_plan_surfaces_liveness_without_binding_it() {
         }))
         .await
         .expect("volatile liveness diagnostics must not invalidate approval");
-    let crate::answers::Gated::Done(crate::answers::ResumeAnswer::Placed(placed)) = confirmed.0
-    else {
+    let Gated::Done(ResumeAnswer::Placed(placed)) = confirmed.0 else {
         panic!("confirmed resume should place the remaining point");
     };
     assert_eq!(placed.already_placed, 1);
@@ -2633,11 +2611,11 @@ async fn matrix_resume_plan_survives_a_finished_job_whose_on_names_a_removed_hos
         &[("matrix:0", "h1")],
     )
     .await;
-    let id = stable_job_id(run_id.run_id.as_str(), "matrix:0", run_id.created_at_ms);
+    let id = token::stable_job_id(run_id.run_id.as_str(), "matrix:0", run_id.created_at_ms);
     let path = resume_root(&base, "h1").join(format!("jobs/{id}"));
-    std::fs::create_dir_all(&path).unwrap();
-    std::fs::write(path.join("status"), "exited:0\n").unwrap();
-    std::fs::write(path.join("manifest"), "resume-matrix\n").unwrap();
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("status"), "exited:0\n").unwrap();
+    fs::write(path.join("manifest"), "resume-matrix\n").unwrap();
     let meta = JobMeta {
         run_id: Some(run_id.run_id.clone()),
         schema: JOB_META_V2_SCHEMA.to_owned(),
@@ -2651,12 +2629,12 @@ async fn matrix_resume_plan_survives_a_finished_job_whose_on_names_a_removed_hos
         submitted_at: "2026-09-08T00:00:00Z".to_owned(),
         slots: Vec::new(),
         log_cap_bytes: 1024,
-        axes: std::iter::once(("seed".to_owned(), "1".to_owned())).collect(),
+        axes: iter::once(("seed".to_owned(), "1".to_owned())).collect(),
         workflow: None,
         workflow_stage: None,
         workflow_external_work: None,
     };
-    std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
 
     let answer = deck
         .resume(Parameters(super::ResumeArgs {
@@ -2668,7 +2646,7 @@ async fn matrix_resume_plan_survives_a_finished_job_whose_on_names_a_removed_hos
         }))
         .await
         .unwrap_or_else(|error| panic!("a finished job's removed host must not fail: {error}"));
-    let crate::answers::Gated::Plan(plan) = answer.0 else {
+    let Gated::Plan(plan) = answer.0 else {
         panic!("a plan-only resume answers with a plan");
     };
     assert_eq!(plan.hosts, vec!["h1".to_owned()], "{}", plan.summary);
@@ -2677,7 +2655,7 @@ async fn matrix_resume_plan_survives_a_finished_job_whose_on_names_a_removed_hos
         "{}",
         plan.summary
     );
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A stored manifest not found while a host did not answer is
@@ -2717,7 +2695,7 @@ async fn resume_of_a_manifest_not_found_while_a_host_was_down_is_unreachable() {
         panic!("a manifest that may be on the unanswered host is not a resume");
     };
     assert_unreachable(&error, &["down"]);
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A gang resume whose rank read could not ask every host names
@@ -2784,7 +2762,7 @@ async fn gang_resume_with_unanswered_rank_hosts_names_every_one() {
         };
         assert_unreachable(&error, &["down1", "down2"]);
     }
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -2853,7 +2831,7 @@ async fn excluded_unanswered_hosts_do_not_make_a_partial_gang_complete() {
         data["unread_excluded"],
         serde_json::json!(["down1", "down2"])
     );
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -2924,15 +2902,14 @@ async fn gang_resume_narrowing_counts_answered_excluded_ranks() {
         }))
         .await
         .expect("excluded unanswered host does not hide the two observed ranks");
-    let crate::answers::Gated::Done(crate::answers::ResumeAnswer::Preview(preview)) = answer.0
-    else {
+    let Gated::Done(ResumeAnswer::Preview(preview)) = answer.0 else {
         panic!("complete gang is an observed preview, not a new placement");
     };
     assert_eq!(preview.already_placed, 2);
     assert_eq!(preview.remaining, 0);
     assert_eq!(preview.placed_now, 0);
     assert_eq!(preview.unread_excluded, ["down"]);
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A gang resume over a rank record whose metadata does not parse refuses
@@ -2985,7 +2962,7 @@ async fn gang_resume_over_an_unreadable_record_names_the_directory() {
         &run_id,
     );
     let dir = resume_root(&base, "h1").join(format!("jobs/{id}"));
-    std::fs::write(dir.join("meta.json"), "{ not json").unwrap();
+    fs::write(dir.join("meta.json"), "{ not json").unwrap();
     let Err(error) = deck
         .resume(Parameters(super::ResumeArgs {
             run_id: Some(run_id.run_id.to_string()),
@@ -3009,25 +2986,25 @@ async fn gang_resume_over_an_unreadable_record_names_the_directory() {
         "{data}"
     );
     assert!(error.message.contains("meta.json"), "{error}");
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A job still launching on `host`: no process group recorded yet, so a
 /// poll counts it as live and a cancel has nothing definite to signal.
-fn write_launching(base: &std::path::Path, host: &str, manifest: &str, gang: Option<&str>) {
+fn write_launching(base: &Path, host: &str, manifest: &str, gang: Option<&str>) {
     let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTAB").unwrap();
     let path = resume_root(base, host).join(format!("jobs/{id}"));
-    std::fs::create_dir_all(&path).unwrap();
-    std::fs::write(path.join("status"), "launching\n").unwrap();
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("status"), "launching\n").unwrap();
     // What a poll reads the selector from, as a launch writes them.
-    std::fs::write(path.join("manifest"), format!("{manifest}\n")).unwrap();
-    std::fs::write(path.join("gang"), format!("{}\n", gang.unwrap_or(""))).unwrap();
+    fs::write(path.join("manifest"), format!("{manifest}\n")).unwrap();
+    fs::write(path.join("gang"), format!("{}\n", gang.unwrap_or(""))).unwrap();
     let active = resume_root(base, host).join("active");
-    std::fs::create_dir_all(&active).unwrap();
-    std::fs::write(active.join(id.as_str()), "").unwrap();
+    fs::create_dir_all(&active).unwrap();
+    fs::write(active.join(id.as_str()), "").unwrap();
     let meta = JobMeta {
         run_id: None,
-        schema: spacedeck::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         job_id: id,
         manifest_id: Some(manifest.to_owned()),
         gang_id: gang.map(str::to_owned),
@@ -3043,7 +3020,7 @@ fn write_launching(base: &std::path::Path, host: &str, manifest: &str, gang: Opt
         workflow_stage: None,
         workflow_external_work: None,
     };
-    std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
 }
 
 /// A gang listing says which hosts it could not read, so a short
@@ -3088,7 +3065,7 @@ async fn job_status_for_a_gang_counts_the_hosts_it_could_not_read() {
     let json = serde_json::to_value(&gang).unwrap();
     assert_eq!(json["unreachable"], 0, "{json}");
     assert!(json.get("unreachable_hosts").is_none(), "{json}");
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// The poll writer and parser trim surrounding label whitespace. MCP
@@ -3102,7 +3079,7 @@ async fn job_status_for_a_gang_matches_a_normalized_poll_label() {
     write_launching(&base, "h1", "resume-gang", Some("stored-gang"));
     let id = "sd-01JTESTTESTTESTTESTTESTTAB";
     let gang_path = resume_root(&base, "h1").join(format!("jobs/{id}/gang"));
-    std::fs::write(gang_path, "stored-gang \n").unwrap();
+    fs::write(gang_path, "stored-gang \n").unwrap();
 
     let answer = deck
         .job_status(Parameters(super::JobStatusArgs {
@@ -3118,7 +3095,7 @@ async fn job_status_for_a_gang_matches_a_normalized_poll_label() {
     assert_eq!(json["gang_id"], "stored-gang ", "{json}");
     assert_eq!(json["ranks"].as_array().unwrap().len(), 1, "{json}");
     assert_eq!(json["ranks"][0]["job_id"], id, "{json}");
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A partial cancel's plan names the host it could not ask, in the
@@ -3170,7 +3147,7 @@ async fn a_partial_cancel_plan_binds_and_names_the_unanswered_host() {
         .unwrap()
         .0;
     assert!(matches!(done, super::answers::Gated::Done(_)));
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// The partial cancel itself stops what it reached and says which
@@ -3207,16 +3184,16 @@ async fn a_partial_cancel_is_not_ok_and_counts_what_did_not_stop() {
     assert_eq!(json["ok"], false, "{json}");
     assert_eq!(json["summary"]["not_stopped"], 1, "{json}");
     assert!(json.get("unreachable").is_none(), "{json}");
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A structured result whose serialized size is exactly `bytes`, padded
 /// through its text block.
-fn result_of_size(bytes: usize) -> rmcp::model::CallToolResult {
-    let mut result = rmcp::model::CallToolResult::structured(serde_json::json!({"ok": true}));
-    result.content = vec![rmcp::model::ContentBlock::text(String::new())];
+fn result_of_size(bytes: usize) -> CallToolResult {
+    let mut result = CallToolResult::structured(serde_json::json!({"ok": true}));
+    result.content = vec![ContentBlock::text(String::new())];
     let padding = bytes - super::serialized_len(&result);
-    result.content = vec![rmcp::model::ContentBlock::text("X".repeat(padding))];
+    result.content = vec![ContentBlock::text("X".repeat(padding))];
     assert_eq!(super::serialized_len(&result), bytes);
     result
 }
@@ -3226,14 +3203,14 @@ fn result_of_size(bytes: usize) -> rmcp::model::CallToolResult {
 #[test]
 fn an_answer_over_the_budget_keeps_its_structure_and_names_it_in_the_text() {
     let budget = super::ANSWER_BUDGET_BYTES;
-    let Ok(rmcp::model::CallToolResponse::Complete(kept)) =
+    let Ok(CallToolResponse::Complete(kept)) =
         super::coded_tool_result(Ok(result_of_size(budget).into()))
     else {
         panic!("a tool result stays one");
     };
     assert_eq!(super::serialized_len(&kept), budget, "at the budget");
 
-    let Ok(rmcp::model::CallToolResponse::Complete(shortened)) =
+    let Ok(CallToolResponse::Complete(shortened)) =
         super::coded_tool_result(Ok(result_of_size(budget + 1).into()))
     else {
         panic!("a tool result stays one");
@@ -3260,12 +3237,9 @@ fn an_answer_over_the_budget_keeps_its_structure_and_names_it_in_the_text() {
 #[test]
 fn a_result_without_structure_keeps_its_text_at_any_size() {
     let text = "Y".repeat(super::ANSWER_BUDGET_BYTES + 1);
-    let Ok(rmcp::model::CallToolResponse::Complete(result)) =
-        super::coded_tool_result(Ok(rmcp::model::CallToolResult::error(vec![
-            rmcp::model::ContentBlock::text(text.clone()),
-        ])
-        .into()))
-    else {
+    let Ok(CallToolResponse::Complete(result)) = super::coded_tool_result(Ok(
+        CallToolResult::error(vec![ContentBlock::text(text.clone())]).into(),
+    )) else {
         panic!("a tool result stays one");
     };
     assert_eq!(result.content[0].as_text().unwrap().text, text);

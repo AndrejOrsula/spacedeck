@@ -6,9 +6,12 @@ use base64::Engine as _;
 
 use crate::inventory::Host;
 use crate::job::{JobId, JobMeta, StateRoot};
-use crate::launch::{self, PruneCandidate, PruneIdentity};
+use crate::launch;
+use crate::launch::{PruneCandidate, PruneIdentity};
 
 use super::{HostContext, JobClient, JobClientError};
+use crate::contract;
+use base64::engine::general_purpose;
 
 fn prune_protocol_error(host: &Host, message: String) -> JobClientError {
     JobClientError::RemoteFailed {
@@ -124,7 +127,7 @@ impl JobClient<'_> {
             .collect();
         self.check_meta_records(host, &ids, |id, metadata| {
             if metadata.job_id != *id
-                || metadata.schema != crate::contract::SCHEMA
+                || metadata.schema != contract::SCHEMA
                 || metadata.run_id.is_some()
             {
                 return Err(prune_protocol_error(
@@ -402,7 +405,7 @@ fn state_root_walk_function(state_root: &StateRoot) -> String {
 /// or is not a directory, is indeterminate. A genuinely missing component is
 /// absent, because nothing under it can exist.
 pub(super) fn existing_job_probe_script(state_root: &StateRoot, id: &JobId) -> String {
-    use crate::render::sh_quote;
+    use crate::render;
     format!(
         "{walk}\
          sd_walk && SD_W=0 || SD_W=$?\n\
@@ -416,7 +419,7 @@ pub(super) fn existing_job_probe_script(state_root: &StateRoot, id: &JobId) -> S
          elif [ -e \"$SD_D\" ]; then printf 'result=indeterminate\\n'; \
          else printf 'result=absent\\n'; fi\n",
         walk = state_root_walk_function(state_root),
-        dir = sh_quote(&state_root.job_dir(id)),
+        dir = render::sh_quote(&state_root.job_dir(id)),
     )
 }
 
@@ -431,7 +434,7 @@ pub(super) fn existing_job_probe_script(state_root: &StateRoot, id: &JobId) -> S
 /// A record that is there but is not a regular file — a FIFO, a symbolic
 /// link — is unreadable and never opened: reading a FIFO would block.
 pub(super) fn meta_read_script(state_root: &StateRoot, id: &JobId) -> String {
-    use crate::render::sh_quote;
+    use crate::render;
     let job_dir = state_root.job_dir(id);
     format!(
         "SD_F={file}\n\
@@ -450,12 +453,12 @@ pub(super) fn meta_read_script(state_root: &StateRoot, id: &JobId) -> String {
          esac\n\
          printf '%s\\n' {marker} >&2\n\
          exit {absent}\n",
-        file = sh_quote(&format!("{job_dir}/meta.json")),
+        file = render::sh_quote(&format!("{job_dir}/meta.json")),
         walk = state_root_walk_function(state_root),
-        dir = sh_quote(&job_dir),
+        dir = render::sh_quote(&job_dir),
         unreadable = META_UNREADABLE_EXIT,
         absent = META_ABSENT_EXIT,
-        marker = sh_quote(META_ABSENT_MARKER),
+        marker = render::sh_quote(META_ABSENT_MARKER),
     )
 }
 
@@ -488,7 +491,7 @@ pub(super) fn parse_meta_record(
             id: id.to_string(),
             host: host.name.clone(),
             found: meta.schema,
-            expected: crate::contract::SCHEMA,
+            expected: contract::SCHEMA,
         });
     }
     // The directory names the job, and the record must agree: a copied or
@@ -538,7 +541,7 @@ pub(super) enum MetaRecord {
 /// POSIX sh, no `pipefail`: the only pipeline strips the line breaks GNU
 /// `base64` inserts, and it reads a variable.
 pub(super) fn meta_batch_read_script(state_root: &StateRoot, ids: &[JobId]) -> String {
-    use crate::render::sh_quote;
+    use crate::render;
     let budget = META_BATCH_BUDGET_BYTES;
     // The version line, and the largest count line this answer can carry.
     let envelope = "meta-batch-v1\n".len() + format!("count\t{}\ncomplete\n", ids.len()).len();
@@ -623,8 +626,8 @@ pub(super) fn meta_batch_read_script(state_root: &StateRoot, ids: &[JobId]) -> S
         let _ = writeln!(
             s,
             "sd_meta {} {}",
-            sh_quote(id.as_str()),
-            sh_quote(&state_root.job_dir(id))
+            render::sh_quote(id.as_str()),
+            render::sh_quote(&state_root.job_dir(id))
         );
     }
     let _ = writeln!(s, "sd_end");
@@ -682,7 +685,7 @@ pub(super) fn parse_meta_batch(stdout: &str, ids: &[JobId]) -> Result<Vec<MetaRe
         }
         let record = match (fields.next(), fields.next()) {
             (Some("present"), Some(data)) => {
-                let raw = base64::engine::general_purpose::STANDARD
+                let raw = general_purpose::STANDARD
                     .decode(data)
                     .map_err(|_| format!("meta batch record for {expected} is not base64"))?;
                 // Lossy, as the transport decodes a single read's stdout, so a

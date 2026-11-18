@@ -12,13 +12,19 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, ServiceExt as _};
 use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
+use spacedeck::telemetry::HostSample;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck_server::Spacedeck;
-use spacedeck_server::http::router;
+use spacedeck_server::answers::FreeHost;
+use spacedeck_server::{Spacedeck, http};
+use std::path::PathBuf;
+use std::{fs, process};
+use tokio::task::JoinHandle;
+use tokio::{io, time};
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "gpu-recovery-test-token";
@@ -196,21 +202,21 @@ fn combined_probe_output(host: &str) -> String {
     )
 }
 
-struct FixtureRoot(std::path::PathBuf);
+struct FixtureRoot(PathBuf);
 
 impl FixtureRoot {
     fn new(label: &str) -> Self {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
         Self(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-gpu-recovery-{}-{label}-{serial}",
-            std::process::id(),
+            process::id(),
         )))
     }
 }
 
 impl Drop for FixtureRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -238,9 +244,9 @@ fn deck(transport: RecoveryTransport, label: &str) -> (Spacedeck, FixtureRoot) {
 }
 
 async fn http_call(deck: &Spacedeck, path: &str) -> serde_json::Value {
-    let response = tokio::time::timeout(
+    let response = time::timeout(
         Duration::from_secs(5),
-        router(deck.clone(), TOKEN.to_owned()).oneshot(
+        http::router(deck.clone(), TOKEN.to_owned()).oneshot(
             Request::builder()
                 .uri(path)
                 .header("authorization", format!("Bearer {TOKEN}"))
@@ -264,14 +270,14 @@ async fn http_call(deck: &Spacedeck, path: &str) -> serde_json::Value {
 }
 
 struct McpFixture {
-    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>>,
-    server: Option<tokio::task::JoinHandle<()>>,
+    client: Option<RunningService<RoleClient, ClientConfig>>,
+    server: Option<JoinHandle<()>>,
 }
 
 impl McpFixture {
     async fn start(deck: Spacedeck) -> Self {
-        let (client_side, server_side) = tokio::io::duplex(1 << 16);
-        let (server_read, server_write) = tokio::io::split(server_side);
+        let (client_side, server_side) = io::duplex(1 << 16);
+        let (server_read, server_write) = io::split(server_side);
         let server = tokio::spawn(async move {
             let Ok(running) = deck.serve((server_read, server_write)).await else {
                 return;
@@ -282,8 +288,8 @@ impl McpFixture {
             ClientCapabilities::default(),
             Implementation::new("gpu-recovery-test", "0.0.1"),
         );
-        let (client_read, client_write) = tokio::io::split(client_side);
-        let client = tokio::time::timeout(
+        let (client_read, client_write) = io::split(client_side);
+        let client = time::timeout(
             Duration::from_secs(5),
             info.serve((client_read, client_write)),
         )
@@ -297,7 +303,7 @@ impl McpFixture {
     }
 
     async fn call(&self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
-        let answer = tokio::time::timeout(
+        let answer = time::timeout(
             Duration::from_secs(5),
             self.client.as_ref().expect("MCP client").call_tool(
                 CallToolRequestParams::new(name.to_owned())
@@ -311,7 +317,7 @@ impl McpFixture {
     }
 
     async fn schemas(&self) -> BTreeMap<String, serde_json::Value> {
-        let listed = tokio::time::timeout(
+        let listed = time::timeout(
             Duration::from_secs(5),
             self.client.as_ref().expect("MCP client").list_tools(None),
         )
@@ -334,11 +340,11 @@ impl McpFixture {
 
     async fn shutdown(mut self) {
         if let Some(client) = self.client.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), client.cancel()).await;
+            let _ = time::timeout(Duration::from_secs(5), client.cancel()).await;
         }
         if let Some(mut server) = self.server.take() {
             server.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
+            let _ = time::timeout(Duration::from_secs(5), &mut server).await;
         }
     }
 }
@@ -485,7 +491,7 @@ async fn fresh_recovery_changes_capacity_without_stale_telemetry() {
 
 #[test]
 fn old_wire_samples_and_free_rows_omit_unobserved_policy() {
-    let old: spacedeck::telemetry::HostSample = serde_json::from_value(serde_json::json!({
+    let old: HostSample = serde_json::from_value(serde_json::json!({
         "host": "legacy",
         "reachable": true,
         "slots": 1
@@ -495,7 +501,7 @@ fn old_wire_samples_and_free_rows_omit_unobserved_policy() {
     let encoded = serde_json::to_value(&old).expect("HostSample JSON");
     assert!(encoded.get("capacity_policy").is_none(), "{encoded}");
 
-    let free = spacedeck_server::answers::FreeHost {
+    let free = FreeHost {
         host: "legacy".to_owned(),
         free: 1,
         capacity: 1,

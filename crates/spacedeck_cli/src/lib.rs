@@ -44,13 +44,21 @@ use std::process::ExitCode as ProcessExitCode;
 #[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
+use dispatch::cancel_selector;
+#[cfg(test)]
+use dispatch::json_failure;
+#[cfg(test)]
+use dispatch::parse_prune_window;
+#[cfg(test)]
+use dispatch::ping_row;
+#[cfg(test)]
+use dispatch::resolve_secret;
+#[cfg(test)]
+use dispatch::write_proposal;
 use dispatch::{
     blocking_reads, invalid_arguments, load, parse_duration, parse_whole_seconds,
     parse_whole_seconds_u32, parse_window, record, transport, transport_for,
-};
-#[cfg(test)]
-use dispatch::{
-    cancel_selector, json_failure, parse_prune_window, ping_row, resolve_secret, write_proposal,
 };
 use parsing::dash_command_refusal;
 
@@ -61,29 +69,24 @@ use parsing::dash_command_refusal;
 /// mapping so that `src/main.rs` can be a single call.
 #[must_use]
 pub fn run() -> ProcessExitCode {
-    let mut cli = match parse_from(std::env::args_os()) {
+    let mut cli = match parse_from(env::args_os()) {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };
     if cli.command.is_none() {
         // Both ends: a cockpit whose keys arrive from a pipe reads nothing and
         // never quits, and `echo | spacedeck` is a script asking for help.
-        if std::io::IsTerminal::is_terminal(&std::io::stdout())
-            && std::io::IsTerminal::is_terminal(&std::io::stdin())
-        {
+        if IsTerminal::is_terminal(&io::stdout()) && IsTerminal::is_terminal(&io::stdin()) {
             cli.command = Some(Command::Tui(TuiArgs::default()));
             cli.implicit_tui = true;
         } else {
             // The pre-cockpit behaviour, kept for everything that is not a
             // person at a terminal.
-            let _ = <Cli as clap::CommandFactory>::command().print_help();
+            let _ = <Cli as CommandFactory>::command().print_help();
             return ProcessExitCode::from(0);
         }
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("spacedeck: could not start the async runtime: {e}");
@@ -94,7 +97,11 @@ pub fn run() -> ProcessExitCode {
     ProcessExitCode::from(u8::try_from(i32::from(code)).unwrap_or(2))
 }
 
+use clap::CommandFactory;
 pub use parsing::{parse_from, run_payload};
+use std::io::IsTerminal;
+use std::{env, io};
+use tokio::runtime;
 
 #[cfg(test)]
 #[path = "tests.rs"]

@@ -1,14 +1,26 @@
 //! Human-facing rendering. The machine-facing shapes live in
 //! [`spacedeck::contract`] and are printed verbatim.
 
-use spacedeck::capability::{HostCapabilities, JobSupport};
+use crate::config_file;
+use crate::error::CliError;
+use spacedeck::capability::{Capabilities, HostCapabilities, JobSupport};
 use spacedeck::contract::{
-    Envelope, ErrorCode, HostResult, HostStatus, SCHEMA, Stream, StreamEvent,
-    Summary as ResultSummary, fold_results,
+    Envelope, ErrorCode, ExcludedHost, ExitCode, HostResult, HostStatus, SCHEMA, Stream,
+    StreamEvent, Summary as ResultSummary,
 };
-use spacedeck::doctor::{self, Check, Verdict};
+use spacedeck::doctor::{Check, Verdict};
+use spacedeck::ledger::{By, LedgerEntry};
+use spacedeck::plan::Plan;
+use spacedeck::ring::{IdleHost, SweepSummary};
+use spacedeck::schedule::{Exclusion, Pick};
+use spacedeck::ssh::SshConfigFile;
 use spacedeck::telemetry::{GpuMemoryStatus, GpuSample, HostSample};
-use spacedeck::{Config, Host, Inventory};
+use spacedeck::{
+    Config, Host, Inventory, alias_root, contract, diff, doctor, env, ledger, plan, ssh, telemetry,
+};
+use std::net::IpAddr;
+use std::path::Path;
+use std::time::Duration;
 
 /// One machine-readable record from `logs` or `tail`.
 //
@@ -198,7 +210,7 @@ impl LogEvent {
     /// unchanged. The job follow attaches this when its read error is a
     /// classified `CliError`; a summary that closes cleanly never carries it.
     #[allow(dead_code)]
-    pub(crate) fn with_class(mut self, class: &crate::error::CliError) -> Self {
+    pub(crate) fn with_class(mut self, class: &CliError) -> Self {
         if let Self::Summary {
             code, retryable, ..
         } = &mut self
@@ -249,7 +261,7 @@ pub fn human(results: &[HostResult], no_fold: bool) {
             .filter(|r| r.status != HostStatus::Unreachable)
             .cloned()
             .collect();
-        for fold in fold_results(&ran) {
+        for fold in contract::fold_results(&ran) {
             let label = fold.label();
             let body = fold.output.trim_end_matches('\n');
             let errors = fold.stderr.trim_end_matches('\n');
@@ -342,12 +354,12 @@ pub fn diff(json: bool, results: &[HostResult]) {
         .filter(|r| r.status != HostStatus::Unreachable)
         .cloned()
         .collect();
-    let report = spacedeck::diff::diff_folds(&fold_results(&ran));
+    let report = diff::diff_folds(&contract::fold_results(&ran));
 
     if json {
         // The envelope, with the report beside the results: `reference` and
         // `diffs` are additive keys on the `run` envelope.
-        let envelope = spacedeck::contract::Envelope::new("run", results.to_vec());
+        let envelope = Envelope::new("run", results.to_vec());
         let mut body = serde_json::to_value(&envelope).unwrap_or_default();
         if let serde_json::Value::Object(map) = &mut body {
             let (reference, diffs) = report.as_ref().map_or(
@@ -417,14 +429,14 @@ pub fn diff(json: bool, results: &[HostResult]) {
 /// `gpus --idle`, including malformed ring records in machine output.
 pub fn idle_counted(
     json: bool,
-    rows: &[spacedeck::ring::IdleHost],
-    window: std::time::Duration,
+    rows: &[IdleHost],
+    window: Duration,
     threshold: u32,
     skipped: usize,
 ) {
     if json {
         envelope(&serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "gpus",
             "window_s": window.as_secs(),
@@ -466,10 +478,10 @@ pub fn idle_counted(
 }
 
 /// `status --last`.
-pub fn last(json: bool, summary: Option<&spacedeck::ring::SweepSummary>) {
+pub fn last(json: bool, summary: Option<&SweepSummary>) {
     if json {
         envelope(&serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "status",
             "last": summary,
@@ -484,25 +496,25 @@ pub fn last(json: bool, summary: Option<&spacedeck::ring::SweepSummary>) {
 /// `spacedeck ledger`, including malformed records in machine output.
 pub fn ledger_counted(
     json: bool,
-    entries: &[spacedeck::ledger::LedgerEntry],
-    by: spacedeck::ledger::By,
+    entries: &[LedgerEntry],
+    by: By,
     days: u32,
     jobs: bool,
-    path: &std::path::Path,
+    path: &Path,
     skipped: usize,
 ) {
-    let rows = spacedeck::ledger::tally(entries, by);
+    let rows = ledger::tally(entries, by);
     if json {
         envelope(&serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "ledger",
             "days": days,
             "skipped": skipped,
             "by": match by {
-                spacedeck::ledger::By::Manifest => "manifest",
-                spacedeck::ledger::By::Actor => "actor",
-                spacedeck::ledger::By::Host => "host",
+                By::Manifest => "manifest",
+                By::Actor => "actor",
+                By::Host => "host",
             },
             "totals": rows,
             "jobs": if jobs { serde_json::to_value(entries).unwrap_or_default() } else { serde_json::Value::Null },
@@ -538,9 +550,9 @@ pub fn ledger_counted(
     println!(
         "{:<28} {:>5} {:>5} {:>10}  last {days} day(s)",
         match by {
-            spacedeck::ledger::By::Manifest => "manifest",
-            spacedeck::ledger::By::Actor => "actor",
-            spacedeck::ledger::By::Host => "host",
+            By::Manifest => "manifest",
+            By::Actor => "actor",
+            By::Host => "host",
         },
         "jobs",
         "ok",
@@ -564,7 +576,7 @@ pub fn wake(
 ) {
     if json {
         envelope(&serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": ok,
             "command": "wake",
             "woken": local.iter().map(|(name, error)| serde_json::json!({
@@ -672,9 +684,9 @@ pub fn stream_event(event: &StreamEvent) {
 #[derive(Debug, Default)]
 pub struct SetAside {
     /// Hosts a reservation kept out of a broad set, without `--pick`.
-    pub reserved: Vec<spacedeck::schedule::Exclusion>,
+    pub reserved: Vec<Exclusion>,
     /// The `--pick` choice and its exclusions.
-    pub placement: Option<spacedeck::schedule::Pick>,
+    pub placement: Option<Pick>,
 }
 
 impl SetAside {
@@ -696,7 +708,7 @@ impl SetAside {
         let excluded = pick
             .excluded
             .iter()
-            .map(|e| spacedeck::contract::ExcludedHost {
+            .map(|e| ExcludedHost {
                 host: e.host.clone(),
                 reason: e.reason.clone(),
             })
@@ -744,7 +756,7 @@ pub fn plan(
             });
         }
         let body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "run",
             "plan": plan,
@@ -797,7 +809,7 @@ fn report_env_passthrough(config: &Config) {
     );
     // The architecture promises both of these are said here rather than discovered from a
     // job that ran for six hours and logged nowhere.
-    let missing = spacedeck::env::missing(&config.defaults.env_passthrough);
+    let missing = env::missing(&config.defaults.env_passthrough);
     if missing.is_empty() {
         println!("      all set in this environment.");
     } else {
@@ -859,7 +871,7 @@ pub fn check(
 
     if json {
         let body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             // As `doctor` scores it: the envelope and the exit code agree.
             "ok": verdict == Verdict::Ok,
             "command": "config check",
@@ -946,7 +958,7 @@ fn report_missing_peer_addresses(missing_remote_peer: &[&str], missing_local_pee
             missing_remote_peer.len(),
             // Folded as `run` folds hosts: 150 imported nodes were one
             // unbroken line in lexicographic order, `node1, node10, node100`.
-            spacedeck::contract::fold_hosts(
+            contract::fold_hosts(
                 &missing_remote_peer
                     .iter()
                     .map(|h| (*h).to_owned())
@@ -961,7 +973,7 @@ fn report_missing_peer_addresses(missing_remote_peer: &[&str], missing_local_pee
         println!(
             "\nnote: {} local host(s) have no peer_addr; gang peers require an explicit peer_addr: {}",
             missing_local_peer.len(),
-            spacedeck::contract::fold_hosts(
+            contract::fold_hosts(
                 &missing_local_peer
                     .iter()
                     .map(|h| (*h).to_owned())
@@ -1042,7 +1054,7 @@ fn check_findings(
     for entry in probed {
         // The core's own line for the host — `warn` when it could not be
         // reached or lacks something — plus what the inventory gets wrong.
-        checks.push(spacedeck::doctor::host_check(entry));
+        checks.push(doctor::host_check(entry));
         for drift in inventory
             .get(&entry.host)
             .zip(entry.capabilities.as_ref())
@@ -1097,7 +1109,7 @@ fn alias_root_finding(inventory: &Inventory, probed: &[HostCapabilities]) -> Opt
                 .map(|_| (*host, capabilities))
         })
         .collect();
-    if let Err(error) = spacedeck::alias_root::validate_alias_roots(known) {
+    if let Err(error) = alias_root::validate_alias_roots(known) {
         return Some(Check::fail("state roots", error.to_string()));
     }
 
@@ -1136,20 +1148,17 @@ fn telemetry_deadline_finding(config: &Config, inventory: &Inventory) -> Option<
         return None;
     }
     let ssh = user_ssh_config().unwrap_or_default();
-    spacedeck::doctor::telemetry_deadline_check(
-        &config.defaults,
-        &jumped_hosts(inventory.hosts(), &ssh),
-    )
+    doctor::telemetry_deadline_check(&config.defaults, &jumped_hosts(inventory.hosts(), &ssh))
 }
 
 /// The user's `~/.ssh/config`, leniently loaded; `None` without an absolute
 /// `HOME` or a readable file.
-fn user_ssh_config() -> Option<spacedeck::ssh::SshConfigFile> {
-    crate::config_file::load_ssh_config(&spacedeck::ssh::user_config_path()?)
+fn user_ssh_config() -> Option<SshConfigFile> {
+    config_file::load_ssh_config(&ssh::user_config_path()?)
 }
 
 /// The inventory names of hosts whose SSH configuration names a `ProxyJump`.
-fn jumped_hosts(hosts: &[spacedeck::Host], ssh: &spacedeck::ssh::SshConfigFile) -> Vec<String> {
+fn jumped_hosts(hosts: &[spacedeck::Host], ssh: &SshConfigFile) -> Vec<String> {
     hosts
         .iter()
         .filter(|host| !host.local)
@@ -1179,8 +1188,8 @@ fn addr_drifts(inventory: &Inventory) -> Vec<(String, String)> {
 /// include is unreadable. Without this line `config check --no-probe` was
 /// clean over a configuration on which every `ping` then failed.
 fn unreadable_includes() -> Vec<String> {
-    spacedeck::ssh::user_config_path()
-        .map(|path| spacedeck::doctor::ssh_include_checks(&path))
+    ssh::user_config_path()
+        .map(|path| doctor::ssh_include_checks(&path))
         .unwrap_or_default()
         .into_iter()
         .map(|check| check.detail)
@@ -1219,7 +1228,7 @@ fn addr_port_mistakes(inventory: &Inventory) -> Vec<(String, String)> {
 /// A bare IPv6 literal has colons and no port, and is not one.
 fn addr_port(addr: &str) -> Option<(&str, &str)> {
     let unzoned = addr.split_once('%').map_or(addr, |(ip, _)| ip);
-    if unzoned.parse::<std::net::IpAddr>().is_ok() {
+    if unzoned.parse::<IpAddr>().is_ok() {
         return None;
     }
     let (host, port) = if let Some(inner) = addr.strip_prefix('[') {
@@ -1242,7 +1251,7 @@ fn addr_port(addr: &str) -> Option<(&str, &str)> {
 /// state an inventory is usually in when it is wrong.
 fn report_addr_drift(inventory: &Inventory) {
     let drift = addr_drifts(inventory);
-    let Some(path) = spacedeck::ssh::user_config_path() else {
+    let Some(path) = ssh::user_config_path() else {
         return;
     };
     if drift.is_empty() {
@@ -1313,7 +1322,7 @@ fn report_capabilities(inventory: &Inventory, probed: &[HostCapabilities]) {
 ///
 /// No network. This compares two files, which is why it runs under `--no-probe`
 /// too — the case it exists for is a fleet you cannot reach yet.
-fn addr_drift(host: &spacedeck::Host, ssh: &spacedeck::ssh::SshConfigFile) -> Option<String> {
+fn addr_drift(host: &spacedeck::Host, ssh: &SshConfigFile) -> Option<String> {
     let addr = host.addr.as_str();
     let is_alias = ssh
         .entries
@@ -1347,7 +1356,7 @@ fn addr_drift(host: &spacedeck::Host, ssh: &spacedeck::ssh::SshConfigFile) -> Op
     // An IPv6 link-local address carries its interface as a zone,
     // `fe80::1%eth0`, which `IpAddr` does not parse and ssh accepts.
     let unzoned = addr.split_once('%').map_or(addr, |(ip, _)| ip);
-    let resolvable = addr.contains('.') || unzoned.parse::<std::net::IpAddr>().is_ok();
+    let resolvable = addr.contains('.') || unzoned.parse::<IpAddr>().is_ok();
     if resolvable {
         return None;
     }
@@ -1369,15 +1378,12 @@ fn addr_drift(host: &spacedeck::Host, ssh: &spacedeck::ssh::SshConfigFile) -> Op
 /// Reported rather than refused. An inventory is edited by a person who may
 /// know something the probe does not — a card that is about to be fitted, a
 /// host being reinstalled — and this is a check they asked to run.
-fn inventory_drift(
-    host: &spacedeck::Host,
-    caps: &spacedeck::capability::Capabilities,
-) -> Vec<String> {
+fn inventory_drift(host: &spacedeck::Host, caps: &Capabilities) -> Vec<String> {
     let mut out = Vec::new();
     let readable = caps
         .gpu_tool
         .as_deref()
-        .is_some_and(spacedeck::telemetry::gpu_tool_is_readable);
+        .is_some_and(telemetry::gpu_tool_is_readable);
 
     match caps.gpu_count {
         Some(found) => {
@@ -1416,7 +1422,7 @@ fn inventory_drift(
 pub fn hosts(json: bool, hosts: &[Host]) {
     if json {
         let body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "config hosts",
             "hosts": hosts,
@@ -1461,7 +1467,7 @@ impl Sweep {
     }
 
     /// The sweep's exit code, per the CLI spec's table.
-    pub fn exit_code(self) -> spacedeck::contract::ExitCode {
+    pub fn exit_code(self) -> ExitCode {
         use spacedeck::contract::ExitCode;
         if self.unreachable == 0 {
             ExitCode::Success
@@ -1483,11 +1489,11 @@ pub fn envelope(body: &serde_json::Value) {
 /// The token is printed in full because revoking one means typing it back, and
 /// the summary is printed because a token is not the thing a person recognises
 /// — "run rm -rf on 8 hosts" is.
-pub fn plans(json: bool, plans: &[spacedeck::plan::Plan], store: &std::path::Path) {
-    let now = spacedeck::plan::now_secs();
+pub fn plans(json: bool, plans: &[Plan], store: &Path) {
+    let now = plan::now_secs();
     if json {
         envelope(&serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "plans list",
             "store": store.display().to_string(),
@@ -1530,7 +1536,7 @@ pub fn status(json: bool, samples: &[HostSample], view: View, swept: Sweep) {
     let gpus_only = view.gpus_only;
     if json {
         let body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": swept.unreachable == 0,
             "command": if gpus_only { "gpus" } else { "status" },
             "hosts": samples,
@@ -1868,7 +1874,7 @@ pub fn host_sets(json: bool, inventory: &Inventory) {
         // wants an expression adds `@` or `%` itself, and one that wants to
         // look a name up does not have to strip them first.
         let body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "config sets",
             "hosts": names,

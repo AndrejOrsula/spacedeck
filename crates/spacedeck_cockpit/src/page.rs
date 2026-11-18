@@ -3,6 +3,7 @@
 #[cfg(target_arch = "wasm32")]
 use super::WATCH_CONTROL_ATTRIBUTE;
 use super::{PENDING_TOKEN_ATTRIBUTE, TOKEN_KEY};
+use spacedeck_tui::ops::WatchControlId;
 
 /// The value a query string gives for `key`, if it gives one.
 ///
@@ -233,16 +234,16 @@ pub(super) fn browser_storage_problem() -> Option<&'static str> {
 /// effects unavailable with a typed status instead of sending a predictable
 /// credential to the server.
 #[cfg(target_arch = "wasm32")]
-pub(super) fn browser_watch_control_id() -> Result<spacedeck_tui::ops::WatchControlId, String> {
+pub(super) fn browser_watch_control_id() -> Result<WatchControlId, String> {
     let value = web_sys::window()
         .and_then(|window| window.document())
         .and_then(|document| document.document_element())
         .and_then(|root| root.get_attribute(WATCH_CONTROL_ATTRIBUTE))
         .ok_or_else(|| "browser watch identity is unavailable".to_owned())?;
-    spacedeck_tui::ops::WatchControlId::new(value).map_err(|error| error.to_string())
+    WatchControlId::try_new(value).map_err(|error| error.to_string())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn browser_watch_control_id() -> Result<spacedeck_tui::ops::WatchControlId, String> {
+pub(super) fn browser_watch_control_id() -> Result<WatchControlId, String> {
     Err("browser watch identity is unavailable".to_owned())
 }

@@ -12,13 +12,33 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use spacedeck_core::inventory::Host;
+use base64::engine::general_purpose;
+use spacedeck_core::inventory::{Host, Limits};
 use spacedeck_core::job::{JobId, JobObservation, JobStatus, PollReport};
-use spacedeck_core::jobs::JobClient;
+use spacedeck_core::jobs::run::CoordinatedRun;
+use spacedeck_core::jobs::{JobClient, JobClientError, SubmitOrigin};
+use spacedeck_core::launch::PollScope;
 use spacedeck_core::local::HostTransport;
-use spacedeck_core::schedule::{DrainObserver, JobOutcome};
+use spacedeck_core::run::{RunId, RunPermitState, RunReserveResult};
+use spacedeck_core::schedule::{
+    DrainObserver, JobOutcome, PreparedSubmission, SilentObserver, SubmitError, SubmitOptions,
+    SubmittedCoordinated,
+};
 use spacedeck_core::ssh::{SshConfigFile, SshTransport};
+use spacedeck_core::token::{SubmissionLaunchPhase, SubmissionRecord, TokenAuthority, TokenOwner};
 use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use spacedeck_core::{schedule, token};
+use std::collections::BTreeMap;
+use std::fmt::{Debug, Display, Formatter};
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+use std::sync::atomic::AtomicUsize;
+use std::{fmt, fs, process, slice};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time;
 
 const PHASE_TIMEOUT: Duration = Duration::from_secs(20);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(35);
@@ -38,11 +58,11 @@ impl FixtureOwner {
         // root must remain available for process and state inspection.
         let root = Path::new("/tmp").join(format!(
             "spacedeck-resume-coordination-{}-{label}-{nonce}",
-            std::process::id()
+            process::id()
         ));
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        DirBuilderExt::mode(&mut builder, 0o700);
         builder
             .create(&root)
             .unwrap_or_else(|error| panic!("exclusive fixture root {}: {error}", root.display()));
@@ -72,7 +92,7 @@ impl FixtureOwner {
             for name in ["audit.jsonl", "usage.tsv", "ledger.jsonl"] {
                 let path = state.join(name);
                 let bytes = format!("fixture-sentinel:{name}\n").into_bytes();
-                std::fs::write(&path, &bytes).expect("write private sentinel");
+                fs::write(&path, &bytes).expect("write private sentinel");
                 sentinels.push((path, bytes));
             }
         }
@@ -115,7 +135,7 @@ impl FixtureOwner {
     fn worker_host(&self, name: &str, slots: u32) -> Host {
         let state = self.root.join(format!("target-{name}"));
         if state.exists() {
-            let metadata = std::fs::symlink_metadata(&state).expect("existing private target root");
+            let metadata = fs::symlink_metadata(&state).expect("existing private target root");
             assert!(
                 metadata.file_type().is_dir(),
                 "target root must remain a directory"
@@ -137,7 +157,7 @@ impl FixtureOwner {
     }
 
     fn cleanup_after_proof(&mut self) {
-        std::fs::remove_dir_all(&self.root).unwrap_or_else(|error| {
+        fs::remove_dir_all(&self.root).unwrap_or_else(|error| {
             panic!(
                 "remove proven fixture root {}: {error}",
                 self.root.display()
@@ -165,9 +185,9 @@ impl Drop for FixtureOwner {
 }
 
 fn create_private_dir(path: &Path) {
-    let mut builder = std::fs::DirBuilder::new();
+    let mut builder = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    DirBuilderExt::mode(&mut builder, 0o700);
     builder
         .create(path)
         .unwrap_or_else(|error| panic!("private directory {}: {error}", path.display()));
@@ -175,7 +195,7 @@ fn create_private_dir(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            std::fs::metadata(path)
+            fs::metadata(path)
                 .expect("private directory metadata")
                 .permissions()
                 .mode()
@@ -262,21 +282,21 @@ struct GateEvent {
 struct Gates {
     enabled: AtomicBool,
     watched: Mutex<Option<JobId>>,
-    events: tokio::sync::mpsc::UnboundedSender<GateEvent>,
-    active: tokio::sync::Semaphore,
-    capacity: tokio::sync::Semaphore,
+    events: UnboundedSender<GateEvent>,
+    active: Semaphore,
+    capacity: Semaphore,
 }
 
 impl Gates {
-    fn new() -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<GateEvent>) {
-        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    fn new() -> (Arc<Self>, UnboundedReceiver<GateEvent>) {
+        let (events, receiver) = mpsc::unbounded_channel();
         (
             Arc::new(Self {
                 enabled: AtomicBool::new(false),
                 watched: Mutex::new(None),
                 events,
-                active: tokio::sync::Semaphore::new(0),
-                capacity: tokio::sync::Semaphore::new(0),
+                active: Semaphore::new(0),
+                capacity: Semaphore::new(0),
             }),
             receiver,
         )
@@ -392,9 +412,7 @@ fn decode_script(command: &str) -> Option<String> {
     let encoded = command
         .split_whitespace()
         .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
+    let bytes = general_purpose::STANDARD.decode(encoded).ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -404,8 +422,8 @@ struct GateWaitFailure {
     other: Vec<GateEvent>,
 }
 
-impl std::fmt::Display for GateWaitFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for GateWaitFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
             "expected events: {:?}; other events: {:?}",
@@ -415,13 +433,13 @@ impl std::fmt::Display for GateWaitFailure {
 }
 
 async fn wait_pair(
-    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<GateEvent>,
+    receiver: &mut UnboundedReceiver<GateEvent>,
     kind: GateKind,
 ) -> Result<[GateEvent; 2], GateWaitFailure> {
     let mut expected = Vec::new();
     let mut other = Vec::new();
-    let result = tokio::time::timeout(PHASE_TIMEOUT, async {
-        let mut found = std::collections::BTreeMap::new();
+    let result = time::timeout(PHASE_TIMEOUT, async {
+        let mut found = BTreeMap::new();
         while found.len() < 2 {
             let event = receiver.recv().await.expect("gate event channel open");
             if event.kind == kind {
@@ -445,12 +463,12 @@ async fn wait_pair(
 }
 
 async fn wait_capacity_matrix(
-    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<GateEvent>,
+    receiver: &mut UnboundedReceiver<GateEvent>,
     hosts: &[&str],
 ) -> Result<Vec<GateEvent>, GateWaitFailure> {
     let mut expected = Vec::new();
     let mut other = Vec::new();
-    let result = tokio::time::timeout(PHASE_TIMEOUT, async {
+    let result = time::timeout(PHASE_TIMEOUT, async {
         let mut found = BTreeSet::new();
         while found.len() < hosts.len() * 2 {
             let event = receiver.recv().await.expect("gate event channel open");
@@ -473,29 +491,27 @@ async fn wait_capacity_matrix(
     }
 }
 
-async fn task_completion_diagnostic<T: std::fmt::Debug>(
-    task: &mut tokio::task::JoinHandle<T>,
-) -> String {
+async fn task_completion_diagnostic<T: Debug>(task: &mut JoinHandle<T>) -> String {
     if !task.is_finished() {
         return "unfinished".to_owned();
     }
-    match tokio::time::timeout(Duration::from_secs(1), task).await {
+    match time::timeout(Duration::from_secs(1), task).await {
         Ok(joined) => format!("finished; join={joined:?}"),
         Err(_) => "reported finished but join timed out".to_owned(),
     }
 }
 
 async fn wait_path(path: &Path) {
-    tokio::time::timeout(PHASE_TIMEOUT, async {
+    time::timeout(PHASE_TIMEOUT, async {
         while !path.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap_or_else(|_| panic!("payload did not reach barrier {}", path.display()));
 }
 
-async fn wait_path_or_task<T: std::fmt::Debug>(path: &Path, task: &mut tokio::task::JoinHandle<T>) {
+async fn wait_path_or_task<T: Debug>(path: &Path, task: &mut JoinHandle<T>) {
     let deadline = Instant::now() + PHASE_TIMEOUT;
     while Instant::now() < deadline {
         if path.exists() {
@@ -508,7 +524,7 @@ async fn wait_path_or_task<T: std::fmt::Debug>(path: &Path, task: &mut tokio::ta
                 path.display()
             );
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     let state = task_completion_diagnostic(task).await;
     panic!(
@@ -521,14 +537,14 @@ struct Releases(Vec<PathBuf>);
 
 impl Releases {
     fn release(&self, index: usize) {
-        std::fs::write(&self.0[index], b"release").expect("release payload barrier");
+        fs::write(&self.0[index], b"release").expect("release payload barrier");
     }
 }
 
 impl Drop for Releases {
     fn drop(&mut self) {
         for path in &self.0 {
-            let _ = std::fs::write(path, b"release");
+            let _ = fs::write(path, b"release");
         }
     }
 }
@@ -575,18 +591,18 @@ impl DrainObserver for Observer {
 
 fn sentinels_unchanged(owner: &FixtureOwner) -> bool {
     owner.sentinels.iter().all(|(path, expected)| {
-        std::fs::read(path).is_ok_and(|actual| actual.as_slice() == expected.as_slice())
+        fs::read(path).is_ok_and(|actual| actual.as_slice() == expected.as_slice())
     })
 }
 
 async fn await_started_count(path: &Path, count: usize) {
-    tokio::time::timeout(PHASE_TIMEOUT, async {
-        while std::fs::read_to_string(path)
+    time::timeout(PHASE_TIMEOUT, async {
+        while fs::read_to_string(path)
             .map(|text| text.lines().filter(|line| *line == "second").count())
             .unwrap_or_default()
             < count
         {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -594,9 +610,9 @@ async fn await_started_count(path: &Path, count: usize) {
 }
 
 async fn await_observer_count(observer: &Observer, count: usize) {
-    tokio::time::timeout(PHASE_TIMEOUT, async {
+    time::timeout(PHASE_TIMEOUT, async {
         while observer.0.lock().expect("observer lock").len() < count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -604,7 +620,7 @@ async fn await_observer_count(observer: &Observer, count: usize) {
 }
 
 async fn await_observer_tag(observers: &[&Observer], tag_piece: &str) -> JobOutcome {
-    tokio::time::timeout(PHASE_TIMEOUT, async {
+    time::timeout(PHASE_TIMEOUT, async {
         loop {
             if let Some(outcome) = observers
                 .iter()
@@ -618,7 +634,7 @@ async fn await_observer_tag(observers: &[&Observer], tag_piece: &str) -> JobOutc
             {
                 return outcome;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -649,10 +665,7 @@ async fn await_affirmatively_live(
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     let mut last = "no active poll attempted".to_owned();
     while Instant::now() < deadline {
-        match client
-            .poll_scoped(host, &[], spacedeck_core::launch::PollScope::Active)
-            .await
-        {
+        match client.poll_scoped(host, &[], PollScope::Active).await {
             Ok(report) => {
                 let matches: Vec<_> = report.jobs.iter().filter(|job| &job.id == id).collect();
                 if matches.len() == 1 && observation_affirmatively_live(matches[0]) {
@@ -662,7 +675,7 @@ async fn await_affirmatively_live(
             }
             Err(error) => last = format!("active poll failed: {error}"),
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
     Err(last)
 }
@@ -671,13 +684,10 @@ async fn await_quiescent(client: &JobClient<'_>, host: &Host, ids: &[JobId]) -> 
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     let mut last = "no poll attempted".to_owned();
     while Instant::now() < deadline {
-        match client
-            .poll_scoped(host, ids, spacedeck_core::launch::PollScope::All)
-            .await
-        {
+        match client.poll_scoped(host, ids, PollScope::All).await {
             Ok(report) => {
                 let expected: BTreeSet<_> = ids.iter().cloned().collect();
-                let mut counts = std::collections::BTreeMap::new();
+                let mut counts = BTreeMap::new();
                 for job in &report.jobs {
                     *counts.entry(&job.id).or_insert(0usize) += 1;
                 }
@@ -706,21 +716,17 @@ async fn await_quiescent(client: &JobClient<'_>, host: &Host, ids: &[JobId]) -> 
             }
             Err(error) => last = format!("poll failed: {error}"),
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
     Err(last)
 }
 
-async fn local_authority(
-    client: &JobClient<'_>,
-    host: &Host,
-    namespace: &str,
-) -> spacedeck_core::token::TokenAuthority {
+async fn local_authority(client: &JobClient<'_>, host: &Host, namespace: &str) -> TokenAuthority {
     let capabilities = client
         .capabilities(host)
         .await
         .expect("local authority capabilities");
-    spacedeck_core::token::TokenAuthority::new(
+    TokenAuthority::try_new(
         host.name.clone(),
         capabilities.machine_id.clone().expect("local machine id"),
         namespace,
@@ -728,13 +734,11 @@ async fn local_authority(
     .expect("private local token authority")
 }
 
-fn prepare_matrix(text: &str, hosts: &[Host]) -> spacedeck_core::schedule::PreparedSubmission {
-    let limits = spacedeck_core::inventory::Limits::default();
+fn prepare_matrix(text: &str, hosts: &[Host]) -> PreparedSubmission {
+    let limits = Limits::default();
     let hosts = hosts.to_vec();
-    spacedeck_core::schedule::prepare_submission(text, None, None, &limits, &|_: &str| {
-        Ok(hosts.clone())
-    })
-    .expect("prepare coordinated matrix")
+    schedule::prepare_submission(text, None, None, &limits, &|_: &str| Ok(hosts.clone()))
+        .expect("prepare coordinated matrix")
 }
 
 fn set_of_clients(events: &[GateEvent; 2], kind: GateKind) {
@@ -749,10 +753,8 @@ fn set_of_clients(events: &[GateEvent; 2], kind: GateKind) {
 )]
 #[tokio::test]
 async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_cap() {
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, find_coordinated_resumption,
-        resume_coordinated_manifest, select_coordinated_run, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let mut owner = FixtureOwner::new("coordinated-two-resumes");
     let host = owner.host.clone();
@@ -777,25 +779,25 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
     let (gates, mut events) = Gates::new();
     let transport_a = Arc::new(GatedLocal {
         inner: owner.transport(),
-        gates: gates.clone(),
+        gates: Arc::clone(&gates),
         client: 0,
     });
     let transport_b = Arc::new(GatedLocal {
         inner: owner.transport(),
-        gates: gates.clone(),
+        gates: Arc::clone(&gates),
         client: 1,
     });
     let client_a = JobClient::new(transport_a.as_ref());
     let client_b = JobClient::new(transport_b.as_ref());
     let authority = local_authority(&client_a, &host, "coord-resume-two").await;
     let submit_options = SubmitOptions::default();
-    let submitted = submit_prepared_with_run_authority(
+    let submitted = schedule::submit_prepared_with_run_authority(
         &client_a,
         &prepared,
         &submit_options,
         &authority,
         &inventory,
-        &spacedeck_core::schedule::SilentObserver,
+        &SilentObserver,
     )
     .await
     .expect("coordinated first placement");
@@ -812,10 +814,10 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
         .clone();
     wait_path(&first_started).await;
 
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let hosts_for = |_: &str| Ok(inventory.clone());
     let (found_a, found_b) = tokio::join!(
-        find_coordinated_resumption(
+        schedule::find_coordinated_resumption(
             &client_a,
             &authority,
             &inventory,
@@ -827,7 +829,7 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
             1,
             None,
         ),
-        find_coordinated_resumption(
+        schedule::find_coordinated_resumption(
             &client_b,
             &authority,
             &inventory,
@@ -848,7 +850,7 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
         assert_eq!(resumption.inner.remaining.len(), 2);
         assert_eq!(resumption.inner.max_parallel, 1);
     }
-    let selected = select_coordinated_run(
+    let selected = schedule::select_coordinated_run(
         &client_a,
         &authority,
         &inventory,
@@ -863,8 +865,8 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
     gates.enable(first_id.clone());
     let observer_a = Arc::new(Observer::default());
     let observer_b = Arc::new(Observer::default());
-    let task_transport_a = transport_a.clone();
-    let task_transport_b = transport_b.clone();
+    let task_transport_a = Arc::clone(&transport_a);
+    let task_transport_b = Arc::clone(&transport_b);
     let task_authority_a = authority.clone();
     let task_authority_b = authority.clone();
     let inventory_a = inventory.clone();
@@ -875,11 +877,11 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
         ..SubmitOptions::default()
     };
     let options_b = options_a.clone();
-    let observer_task_a = observer_a.clone();
-    let observer_task_b = observer_b.clone();
+    let observer_task_a = Arc::clone(&observer_a);
+    let observer_task_b = Arc::clone(&observer_b);
     let mut task_a = tokio::spawn(async move {
         let client = JobClient::new(task_transport_a.as_ref());
-        resume_coordinated_manifest(
+        schedule::resume_coordinated_manifest(
             &client,
             &resumption_a,
             &options_a,
@@ -891,7 +893,7 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
     });
     let mut task_b = tokio::spawn(async move {
         let client = JobClient::new(task_transport_b.as_ref());
-        resume_coordinated_manifest(
+        schedule::resume_coordinated_manifest(
             &client,
             &resumption_b,
             &options_b,
@@ -927,7 +929,7 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
     set_of_clients(&capacity, GateKind::CapacityRead);
     let readiness_transport = owner.transport();
     let readiness_client = JobClient::new(&readiness_transport);
-    await_quiescent(&readiness_client, &host, std::slice::from_ref(&first_id))
+    await_quiescent(&readiness_client, &host, slice::from_ref(&first_id))
         .await
         .unwrap_or_else(|last| {
             panic!("first permit member not quiescent before capacity release: {last}")
@@ -946,13 +948,13 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
     await_quiescent(
         &readiness_client,
         &host,
-        std::slice::from_ref(&second_outcome.id),
+        slice::from_ref(&second_outcome.id),
     )
     .await
     .unwrap_or_else(|last| panic!("second member not quiescent before third admission: {last}"));
     wait_path(&third_started).await;
     assert_eq!(
-        std::fs::read_to_string(&started_lines)
+        fs::read_to_string(&started_lines)
             .expect("launch trace")
             .lines()
             .filter(|line| *line == "third")
@@ -963,7 +965,7 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
     releases.release(2);
 
     let (report_a, report_b) =
-        tokio::time::timeout(SETTLE_TIMEOUT, async { tokio::join!(task_a, task_b) })
+        time::timeout(SETTLE_TIMEOUT, async { tokio::join!(task_a, task_b) })
             .await
             .expect("coordinated resumes settle");
     let report_a = report_a.expect("resume A join").expect("resume A");
@@ -989,7 +991,7 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
     await_quiescent(&readiness_client, &host, &ids)
         .await
         .unwrap_or_else(|last| panic!("coordinated jobs did not prove quiescent: {last}"));
-    let launches = std::fs::read_to_string(&started_lines).expect("payload launch trace");
+    let launches = fs::read_to_string(&started_lines).expect("payload launch trace");
     for point in ["first", "second", "third"] {
         assert_eq!(
             launches.lines().filter(|line| *line == point).count(),
@@ -1010,10 +1012,8 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
 )]
 #[tokio::test]
 async fn coordinated_original_drain_and_resume_share_one_member_permit() {
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, find_coordinated_resumption,
-        resume_coordinated_manifest, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let mut owner = FixtureOwner::new("coordinated-original-resume");
     let host = owner.host.clone();
@@ -1032,22 +1032,22 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
     let (gates, mut events) = Gates::new();
     let original_transport = Arc::new(GatedLocal {
         inner: owner.transport(),
-        gates: gates.clone(),
+        gates: Arc::clone(&gates),
         client: 0,
     });
     let resume_transport = Arc::new(GatedLocal {
         inner: owner.transport(),
-        gates: gates.clone(),
+        gates: Arc::clone(&gates),
         client: 1,
     });
     let setup_client = JobClient::new(original_transport.as_ref());
     let authority = local_authority(&setup_client, &host, "coord-original-resume").await;
     let observer_original = Arc::new(Observer::default());
-    let task_transport = original_transport.clone();
+    let task_transport = Arc::clone(&original_transport);
     let task_authority = authority.clone();
     let task_inventory = inventory.clone();
     let task_prepared = prepared.clone();
-    let task_observer = observer_original.clone();
+    let task_observer = Arc::clone(&observer_original);
     let original_options = SubmitOptions {
         drain_to_completion: true,
         ..SubmitOptions::default()
@@ -1055,7 +1055,7 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
     let options_for_task = original_options.clone();
     let mut original_task = tokio::spawn(async move {
         let client = JobClient::new(task_transport.as_ref());
-        submit_prepared_with_run_authority(
+        schedule::submit_prepared_with_run_authority(
             &client,
             &task_prepared,
             &options_for_task,
@@ -1078,9 +1078,9 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
 
     let readiness_transport = owner.transport();
     let readiness_client = JobClient::new(&readiness_transport);
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let hosts_for = |_: &str| Ok(inventory.clone());
-    let resumption = find_coordinated_resumption(
+    let resumption = schedule::find_coordinated_resumption(
         &readiness_client,
         &authority,
         &inventory,
@@ -1100,17 +1100,17 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
 
     gates.enable(first_id.clone());
     let observer_resume = Arc::new(Observer::default());
-    let task_transport = resume_transport.clone();
+    let task_transport = Arc::clone(&resume_transport);
     let task_authority = authority.clone();
     let task_inventory = inventory.clone();
-    let task_observer = observer_resume.clone();
+    let task_observer = Arc::clone(&observer_resume);
     let resume_options = SubmitOptions {
         drain_to_completion: true,
         ..SubmitOptions::default()
     };
     let mut resume_task = tokio::spawn(async move {
         let client = JobClient::new(task_transport.as_ref());
-        resume_coordinated_manifest(
+        schedule::resume_coordinated_manifest(
             &client,
             &resumption,
             &resume_options,
@@ -1145,7 +1145,7 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
         }
     };
     set_of_clients(&capacity, GateKind::CapacityRead);
-    await_quiescent(&readiness_client, &host, std::slice::from_ref(&first_id))
+    await_quiescent(&readiness_client, &host, slice::from_ref(&first_id))
         .await
         .unwrap_or_else(|last| {
             panic!("original member not quiescent before capacity release: {last}")
@@ -1155,7 +1155,7 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
     wait_path(&second_started).await;
     await_started_count(&started_lines, 1).await;
     assert_eq!(
-        std::fs::read_to_string(&started_lines)
+        fs::read_to_string(&started_lines)
             .expect("trace")
             .lines()
             .filter(|line| *line == "second")
@@ -1164,7 +1164,7 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
     );
     releases.release(1);
 
-    let (original, resumed) = tokio::time::timeout(SETTLE_TIMEOUT, async {
+    let (original, resumed) = time::timeout(SETTLE_TIMEOUT, async {
         tokio::join!(original_task, resume_task)
     })
     .await
@@ -1202,7 +1202,7 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
     await_quiescent(&readiness_client, &host, &ids)
         .await
         .unwrap_or_else(|last| panic!("original/resume jobs not quiescent: {last}"));
-    let launches = std::fs::read_to_string(&started_lines).expect("payload launch trace");
+    let launches = fs::read_to_string(&started_lines).expect("payload launch trace");
     assert_eq!(
         launches.lines().filter(|line| *line == "second").count(),
         1,
@@ -1221,10 +1221,8 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
 )]
 #[tokio::test]
 async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, find_coordinated_resumption,
-        resume_coordinated_manifest, select_coordinated_run, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let mut owner = FixtureOwner::new("coordinated-host-winner");
     let authority_host = owner.host.clone();
@@ -1251,23 +1249,23 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     let (gates, mut events) = Gates::new();
     let transport_a = Arc::new(GatedLocal {
         inner: owner.transport(),
-        gates: gates.clone(),
+        gates: Arc::clone(&gates),
         client: 0,
     });
     let transport_b = Arc::new(GatedLocal {
         inner: owner.transport(),
-        gates: gates.clone(),
+        gates: Arc::clone(&gates),
         client: 1,
     });
     let setup_client = JobClient::new(transport_a.as_ref());
     let authority = local_authority(&setup_client, &authority_host, "coord-host-winner").await;
-    let initial = submit_prepared_with_run_authority(
+    let initial = schedule::submit_prepared_with_run_authority(
         &setup_client,
         &prepared,
         &SubmitOptions::default(),
         &authority,
         &inventory,
-        &spacedeck_core::schedule::SilentObserver,
+        &SilentObserver,
     )
     .await
     .expect("coordinated first host placement");
@@ -1299,13 +1297,13 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     let inventory_b = vec![authority_host.clone(), alpha_b.clone(), beta_b.clone()];
     let workers_a = vec![alpha_a, beta_a];
     let workers_b = vec![alpha_b, beta_b];
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let resolve_a = |_: &str| Ok(workers_a.clone());
     let resolve_b = |_: &str| Ok(workers_b.clone());
     let client_a = JobClient::new(transport_a.as_ref());
     let client_b = JobClient::new(transport_b.as_ref());
     let (found_a, found_b) = tokio::join!(
-        find_coordinated_resumption(
+        schedule::find_coordinated_resumption(
             &client_a,
             &authority,
             &inventory_a,
@@ -1317,7 +1315,7 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
             2,
             None,
         ),
-        find_coordinated_resumption(
+        schedule::find_coordinated_resumption(
             &client_b,
             &authority,
             &inventory_b,
@@ -1376,7 +1374,7 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
             .slots,
         2
     );
-    let selected = select_coordinated_run(
+    let selected = schedule::select_coordinated_run(
         &client_a,
         &authority,
         &inventory_a,
@@ -1392,14 +1390,14 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     gates.enable(first_id.clone());
     let observer_a = Arc::new(Observer::default());
     let observer_b = Arc::new(Observer::default());
-    let task_transport_a = transport_a.clone();
-    let task_transport_b = transport_b.clone();
+    let task_transport_a = Arc::clone(&transport_a);
+    let task_transport_b = Arc::clone(&transport_b);
     let task_authority_a = authority.clone();
     let task_authority_b = authority.clone();
     let task_inventory_a = inventory_a.clone();
     let task_inventory_b = inventory_b.clone();
-    let task_observer_a = observer_a.clone();
-    let task_observer_b = observer_b.clone();
+    let task_observer_a = Arc::clone(&observer_a);
+    let task_observer_b = Arc::clone(&observer_b);
     let options_a = SubmitOptions {
         drain_to_completion: true,
         run_id: Some(run_id.clone()),
@@ -1408,7 +1406,7 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     let options_b = options_a.clone();
     let mut task_a = tokio::spawn(async move {
         let client = JobClient::new(task_transport_a.as_ref());
-        resume_coordinated_manifest(
+        schedule::resume_coordinated_manifest(
             &client,
             &resumption_a,
             &options_a,
@@ -1420,7 +1418,7 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     });
     let mut task_b = tokio::spawn(async move {
         let client = JobClient::new(task_transport_b.as_ref());
-        resume_coordinated_manifest(
+        schedule::resume_coordinated_manifest(
             &client,
             &resumption_b,
             &options_b,
@@ -1462,13 +1460,9 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     );
     let readiness_transport = owner.transport();
     let readiness_client = JobClient::new(&readiness_transport);
-    await_quiescent(
-        &readiness_client,
-        &first_host,
-        std::slice::from_ref(&first_id),
-    )
-    .await
-    .unwrap_or_else(|last| panic!("first host member not quiescent: {last}"));
+    await_quiescent(&readiness_client, &first_host, slice::from_ref(&first_id))
+        .await
+        .unwrap_or_else(|last| panic!("first host member not quiescent: {last}"));
     let candidates_a = vec![
         spacedeck_core::schedule::Candidate::new(
             &workers_a[0],
@@ -1507,12 +1501,10 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     ];
     let mut cursor_a = 0;
     let mut cursor_b = 0;
-    let proposal_a =
-        spacedeck_core::schedule::choose(&planned_a, &candidates_a, &mut cursor_a, None)
-            .expect("proposal A candidate");
-    let proposal_b =
-        spacedeck_core::schedule::choose(&planned_b, &candidates_b, &mut cursor_b, None)
-            .expect("proposal B candidate");
+    let proposal_a = schedule::choose(&planned_a, &candidates_a, &mut cursor_a, None)
+        .expect("proposal A candidate");
+    let proposal_b = schedule::choose(&planned_b, &candidates_b, &mut cursor_b, None)
+        .expect("proposal B candidate");
     assert_eq!(proposal_a.name, "alpha");
     assert_eq!(proposal_b.name, "beta");
     assert_ne!(
@@ -1526,7 +1518,7 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     releases.release(1);
 
     let (report_a, report_b) =
-        tokio::time::timeout(SETTLE_TIMEOUT, async { tokio::join!(task_a, task_b) })
+        time::timeout(SETTLE_TIMEOUT, async { tokio::join!(task_a, task_b) })
             .await
             .expect("competing host proposals settle");
     let report_a = report_a
@@ -1560,7 +1552,7 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
         launch_host == "alpha" || launch_host == "beta",
         "unexpected winner host {launch_host}"
     );
-    let selected_after = select_coordinated_run(
+    let selected_after = schedule::select_coordinated_run(
         &readiness_client,
         &authority,
         &inventory,
@@ -1581,25 +1573,17 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     );
     assert!(!pending.job_id.is_empty());
     let second_id = second_outcomes[0].id.clone();
-    await_quiescent(
-        &readiness_client,
-        &first_host,
-        std::slice::from_ref(&first_id),
-    )
-    .await
-    .unwrap_or_else(|last| panic!("first host member not quiescent: {last}"));
+    await_quiescent(&readiness_client, &first_host, slice::from_ref(&first_id))
+        .await
+        .unwrap_or_else(|last| panic!("first host member not quiescent: {last}"));
     let winning_host = workers
         .iter()
         .find(|host| host.name == *launch_host)
         .expect("winning permit host is an immutable candidate");
-    await_quiescent(
-        &readiness_client,
-        winning_host,
-        std::slice::from_ref(&second_id),
-    )
-    .await
-    .unwrap_or_else(|last| panic!("winning member not quiescent: {last}"));
-    let launches = std::fs::read_to_string(&started_lines).expect("payload launch trace");
+    await_quiescent(&readiness_client, winning_host, slice::from_ref(&second_id))
+        .await
+        .unwrap_or_else(|last| panic!("winning member not quiescent: {last}"));
+    let launches = fs::read_to_string(&started_lines).expect("payload launch trace");
     assert_eq!(
         launches.lines().filter(|line| *line == "second").count(),
         1,
@@ -1665,11 +1649,11 @@ async fn reserved_pin_excluded_during_coordinated_resume_does_not_block_later_me
         "excluded Reserved member launched on its pinned host"
     );
     releases.release(1);
-    await_quiescent(&setup_client, &beta, std::slice::from_ref(&later_id))
+    await_quiescent(&setup_client, &beta, slice::from_ref(&later_id))
         .await
         .unwrap_or_else(|last| panic!("later beta member did not become quiescent: {last}"));
     assert_eq!(
-        std::fs::read_to_string(&started_lines)
+        fs::read_to_string(&started_lines)
             .expect("launch trace")
             .lines()
             .filter(|line| *line == "second")
@@ -1687,31 +1671,30 @@ async fn reserved_pin_excluded_during_coordinated_resume_does_not_block_later_me
 async fn seed_reserved_resume_member(
     owner: &FixtureOwner,
     setup_client: &JobClient<'_>,
-    prepared: &spacedeck_core::schedule::PreparedSubmission,
+    prepared: &PreparedSubmission,
     inventory: &[Host],
-    authority: &spacedeck_core::token::TokenAuthority,
+    authority: &TokenAuthority,
     started_lines: &Path,
     observer: &Arc<Observer>,
-) -> spacedeck_core::run::RunId {
-    use spacedeck_core::schedule::{
-        SubmitOptions, select_coordinated_run, submit_prepared_with_run_authority,
-    };
+) -> RunId {
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::SubmitOptions;
 
     let (gates, mut events) = Gates::new();
     gates.enabled.store(true, Ordering::Release);
     let gated_transport = Arc::new(GatedLocal {
         inner: owner.transport(),
-        gates: gates.clone(),
+        gates: Arc::clone(&gates),
         client: 0,
     });
     let prepared_for_submit = prepared.clone();
     let options = SubmitOptions::default();
     let authority_for_submit = authority.clone();
     let inventory_for_submit = inventory.to_vec();
-    let observer_for_submit = observer.clone();
+    let observer_for_submit = Arc::clone(observer);
     let initial_submit = tokio::spawn(async move {
         let gated_client = JobClient::new(gated_transport.as_ref());
-        submit_prepared_with_run_authority(
+        schedule::submit_prepared_with_run_authority(
             &gated_client,
             &prepared_for_submit,
             &options,
@@ -1721,7 +1704,7 @@ async fn seed_reserved_resume_member(
         )
         .await
     });
-    let capacity_event = tokio::time::timeout(PHASE_TIMEOUT, async {
+    let capacity_event = time::timeout(PHASE_TIMEOUT, async {
         loop {
             let event = events
                 .recv()
@@ -1740,7 +1723,7 @@ async fn seed_reserved_resume_member(
         capacity_event.host
     );
 
-    let run = select_coordinated_run(
+    let run = schedule::select_coordinated_run(
         setup_client,
         authority,
         inventory,
@@ -1752,16 +1735,12 @@ async fn seed_reserved_resume_member(
     assert_eq!(run.record.members.len(), 2);
     let run_id = run.record.run_id.clone();
     let created_at_ms = run.record.created_at_ms;
-    let first_job_id =
-        spacedeck_core::token::stable_job_id(run_id.as_str(), "matrix:0", created_at_ms);
+    let first_job_id = token::stable_job_id(run_id.as_str(), "matrix:0", created_at_ms);
     let mut reserved = run.record.clone();
     let acquired = reserved
         .reserve_member("matrix:0", first_job_id.as_str(), "alpha", 2)
         .expect("seed legal crash-after-reservation state");
-    assert!(matches!(
-        acquired,
-        spacedeck_core::run::RunReserveResult::Acquired { .. }
-    ));
+    assert!(matches!(acquired, RunReserveResult::Acquired { .. }));
     setup_client
         .compare_exchange_run_with_authority(
             Some(authority),
@@ -1794,28 +1773,26 @@ async fn resume_after_reserved_pin(
     inventory: &[Host],
     workers: &[Host],
     beta: &Host,
-    authority: &spacedeck_core::token::TokenAuthority,
-    run_id: &spacedeck_core::run::RunId,
+    authority: &TokenAuthority,
+    run_id: &RunId,
     observer: &Arc<Observer>,
 ) -> JobId {
-    use spacedeck_core::schedule::{
-        SubmitOptions, find_coordinated_resumption, resume_coordinated_manifest,
-        select_coordinated_run,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::SubmitOptions;
 
     let hosts_for = |expression: &str| match expression {
         "workers" => Ok(workers.to_vec()),
         "beta" => Ok(vec![beta.clone()]),
         other => Err(format!("unexpected host expression {other:?}")),
     };
-    let selected = find_coordinated_resumption(
+    let selected = schedule::find_coordinated_resumption(
         setup_client,
         authority,
         inventory,
         "resume-excluded-reserved-pin",
         Some(run_id),
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &hosts_for,
         1,
         Some("beta"),
@@ -1823,7 +1800,7 @@ async fn resume_after_reserved_pin(
     .await
     .expect("discover run narrowed to beta");
     assert_eq!(selected.inner.remaining.len(), 2);
-    let report = resume_coordinated_manifest(
+    let report = schedule::resume_coordinated_manifest(
         setup_client,
         &selected,
         &SubmitOptions {
@@ -1853,7 +1830,7 @@ async fn resume_after_reserved_pin(
         .find(|outcome| outcome.index == 1)
         .expect("later eligible member must not be head-blocked");
     assert_eq!(later.host, "beta");
-    let after = select_coordinated_run(
+    let after = schedule::select_coordinated_run(
         setup_client,
         authority,
         inventory,
@@ -1871,7 +1848,7 @@ async fn resume_after_reserved_pin(
     assert_eq!(first_permit.host, "alpha");
     assert_eq!(
         first_permit.state,
-        spacedeck_core::run::RunPermitState::Reserved,
+        RunPermitState::Reserved,
         "narrowing must retain the excluded member permit"
     );
     assert_eq!(after.record.held_permits(), 2);
@@ -1902,15 +1879,15 @@ enum SubmissionLaunchAtBoundary {
 /// boundary itself, before the injected failure can unwind the gang.
 struct FailCoordinatedBetaGangLaunch {
     inner: IsolatedLocal,
-    authority: spacedeck_core::token::TokenAuthority,
+    authority: TokenAuthority,
     inventory: Vec<Host>,
-    run_id: spacedeck_core::run::RunId,
+    run_id: RunId,
     observer: Arc<Observer>,
-    beta_launch_attempts: std::sync::atomic::AtomicUsize,
+    beta_launch_attempts: AtomicUsize,
     fail_beta_once: AtomicBool,
     fail_beta_claim_once: AtomicBool,
-    retry_peer_fault: std::sync::atomic::AtomicUsize,
-    retry_peer_fault_observed: std::sync::atomic::AtomicUsize,
+    retry_peer_fault: AtomicUsize,
+    retry_peer_fault_observed: AtomicUsize,
     acknowledged_jobs: Mutex<Vec<(String, JobId)>>,
     boundary: Mutex<Option<GangProgressAtBetaBoundary>>,
 }
@@ -1934,14 +1911,14 @@ impl FailCoordinatedBetaGangLaunch {
     async fn read_submission_at_boundary(
         &self,
         client: &JobClient<'_>,
-        coordinated: &spacedeck_core::jobs::run::CoordinatedRun,
-    ) -> Result<Option<spacedeck_core::token::SubmissionRecord>, String> {
+        coordinated: &CoordinatedRun,
+    ) -> Result<Option<SubmissionRecord>, String> {
         let identity = coordinated
             .record
             .token_identity
             .as_ref()
             .ok_or_else(|| "coordinated run has no durable submission identity".to_owned())?;
-        let owner = spacedeck_core::token::TokenOwner::new_at(
+        let owner = TokenOwner::try_new_at(
             coordinated.record.run_id.as_str(),
             Some(&coordinated.record.fingerprint),
             Some(coordinated.record.created_at_ms),
@@ -2009,8 +1986,8 @@ impl FailCoordinatedBetaGangLaunch {
     }
 
     fn capture_boundary(
-        read: Result<spacedeck_core::jobs::run::CoordinatedRun, String>,
-        submission: Option<&Result<Option<spacedeck_core::token::SubmissionRecord>, String>>,
+        read: Result<CoordinatedRun, String>,
+        submission: Option<&Result<Option<SubmissionRecord>, String>>,
         alpha_observer_calls: usize,
         alpha_job_id: Option<String>,
     ) -> GangProgressAtBetaBoundary {
@@ -2050,10 +2027,7 @@ impl FailCoordinatedBetaGangLaunch {
             .and_then(|record| record.as_ref().ok())
             .and_then(Option::as_ref)
         {
-            Some(record)
-                if record.progress.launch
-                    != spacedeck_core::token::SubmissionLaunchPhase::Ready =>
-            {
+            Some(record) if record.progress.launch != SubmissionLaunchPhase::Ready => {
                 SubmissionLaunchAtBoundary::NotReady
             }
             Some(record)
@@ -2083,11 +2057,10 @@ impl FailCoordinatedBetaGangLaunch {
             alpha_permit_submitted: alpha.is_some_and(|permit| {
                 permit.host == "alpha"
                     && permit.job_id == alpha_job_id.as_deref().unwrap_or_default()
-                    && permit.state == spacedeck_core::run::RunPermitState::Submitted
+                    && permit.state == RunPermitState::Submitted
             }),
             beta_permit_reserved: beta.is_some_and(|permit| {
-                permit.host == "beta"
-                    && permit.state == spacedeck_core::run::RunPermitState::Reserved
+                permit.host == "beta" && permit.state == RunPermitState::Reserved
             }),
             submission_read_error,
             submission_launch,
@@ -2250,7 +2223,7 @@ impl FailCoordinatedBetaGangLaunch {
 /// One batch-framed `meta.json`, decoded, given a foreign run id, re-encoded.
 fn mismatched_run_metadata(data: &str) -> Option<String> {
     use base64::Engine as _;
-    let engine = base64::engine::general_purpose::STANDARD;
+    let engine = general_purpose::STANDARD;
     let raw = engine.decode(data).ok()?;
     let mut metadata = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
     metadata
@@ -2264,7 +2237,7 @@ fn is_managed_launch(command: &str) -> bool {
         .split_whitespace()
         .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
         .any(|encoded| {
-            base64::engine::general_purpose::STANDARD
+            general_purpose::STANDARD
                 .decode(encoded)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -2340,7 +2313,7 @@ async fn coordinated_gang_retry_refuses_after_unwind_makes_acknowledged_rank_ter
 }
 
 struct TerminalPeerRetryEvidence {
-    run_id: spacedeck_core::run::RunId,
+    run_id: RunId,
     alpha_job_id: Option<JobId>,
     initial_result: CoordinatedSubmitResult,
     rank_zero_quiescence: Option<Result<(), String>>,
@@ -2363,12 +2336,12 @@ async fn run_terminal_peer_retry(owner: &mut FixtureOwner) -> TerminalPeerRetryE
 
     let client = JobClient::new(&attempt.transport);
     let rank_zero_quiescence = match &alpha_job_id {
-        Some(id) => Some(await_quiescent(&client, &attempt.alpha, std::slice::from_ref(id)).await),
+        Some(id) => Some(await_quiescent(&client, &attempt.alpha, slice::from_ref(id)).await),
         None => None,
     };
     let retry = if rank_zero_quiescence.as_ref().is_some_and(Result::is_ok) {
         Some(
-            spacedeck_core::schedule::submit_prepared_with_run_authority(
+            schedule::submit_prepared_with_run_authority(
                 &client,
                 &attempt.prepared,
                 &attempt.options,
@@ -2470,7 +2443,7 @@ fn assert_terminal_peer_retry(evidence: TerminalPeerRetryEvidence) {
         .expect("rank zero must be proven quiescent before retry");
     assert_eq!(evidence.beta_launches, 0);
     assert!(
-        matches!(&retry, Err(spacedeck_core::schedule::SubmitError::RunProgressUnknown { run_id, .. }) if run_id == &evidence.run_id),
+        matches!(&retry, Err(SubmitError::RunProgressUnknown { run_id, .. }) if run_id == &evidence.run_id),
         "retry must refuse uncertain coordinated progress, got {retry:?}"
     );
 }
@@ -2496,7 +2469,7 @@ async fn coordinated_gang_retry_refuses_unread_peer_poll() {
 }
 
 struct RetryPeerFaultEvidence {
-    run_id: spacedeck_core::run::RunId,
+    run_id: RunId,
     alpha_job_id: Option<JobId>,
     initial_result: CoordinatedSubmitResult,
     rank_zero_live: Option<Result<JobObservation, String>>,
@@ -2531,7 +2504,7 @@ async fn run_retry_peer_fault(fault: RetryPeerFault) -> RetryPeerFaultEvidence {
         .transport
         .retry_peer_fault
         .store(fault.code(), Ordering::Release);
-    let retry = spacedeck_core::schedule::submit_prepared_with_run_authority(
+    let retry = schedule::submit_prepared_with_run_authority(
         &client,
         &attempt.prepared,
         &attempt.options,
@@ -2615,15 +2588,13 @@ async fn assert_retry_peer_fault(fault: RetryPeerFault) {
     assert_eq!(evidence.beta_launches, 0, "refused retry launched beta");
     assert!(matches!(
         evidence.retry,
-        Err(spacedeck_core::schedule::SubmitError::RunProgressUnknown { run_id, .. })
+        Err(SubmitError::RunProgressUnknown { run_id, .. })
             if run_id == evidence.run_id
     ));
 }
 
-type CoordinatedSubmitResult =
-    Result<spacedeck_core::schedule::SubmittedCoordinated, spacedeck_core::schedule::SubmitError>;
-type CoordinatedRunReadResult =
-    Result<spacedeck_core::jobs::run::CoordinatedRun, spacedeck_core::jobs::JobClientError>;
+type CoordinatedSubmitResult = Result<SubmittedCoordinated, SubmitError>;
+type CoordinatedRunReadResult = Result<CoordinatedRun, JobClientError>;
 
 struct LivePeerRetryEvidence {
     alpha_job_id: Option<JobId>,
@@ -2656,7 +2627,7 @@ async fn run_live_peer_retry(
     };
     let first_retry = if rank_zero_live.as_ref().is_some_and(Result::is_ok) {
         Some(
-            spacedeck_core::schedule::submit_prepared_with_run_authority(
+            schedule::submit_prepared_with_run_authority(
                 &client,
                 &attempt.prepared,
                 &attempt.options,
@@ -2689,7 +2660,7 @@ async fn run_live_peer_retry(
         .load(Ordering::Acquire);
     let completed_retry = if first_retry.as_ref().is_some_and(Result::is_ok) {
         Some(
-            spacedeck_core::schedule::submit_prepared_with_run_authority(
+            schedule::submit_prepared_with_run_authority(
                 &client,
                 &attempt.prepared,
                 &attempt.options,
@@ -2761,7 +2732,7 @@ fn assert_live_peer_retry(attempt: &CoordinatedGangAttempt, evidence: LivePeerRe
         .expect("rank zero must be affirmatively live before retry")
         .expect("live peer retry must submit the missing rank");
     assert_eq!(first_retry.run_id, attempt.run_id);
-    let spacedeck_core::schedule::SubmittedSubmission::Gang(report) = first_retry.outcome else {
+    let schedule::SubmittedSubmission::Gang(report) = first_retry.outcome else {
         panic!("live peer retry must return the gang submission");
     };
     assert_eq!(
@@ -2789,7 +2760,7 @@ fn assert_live_peer_retry(attempt: &CoordinatedGangAttempt, evidence: LivePeerRe
             .unwrap_or_else(|| panic!("missing retained permit for {member}"));
         assert_eq!(permit.host, host);
         assert_eq!(permit.job_id, report.launched[index].2.as_str());
-        assert_eq!(permit.state, spacedeck_core::run::RunPermitState::Submitted);
+        assert_eq!(permit.state, RunPermitState::Submitted);
     }
     assert_eq!(evidence.beta_launches_after_first_retry, 1);
     assert_eq!(evidence.beta_launches_after_completed_retry, 1);
@@ -2799,7 +2770,7 @@ fn assert_live_peer_retry(attempt: &CoordinatedGangAttempt, evidence: LivePeerRe
             .expect("completed retry should run")
             .expect("completed retry succeeds")
             .outcome,
-        spacedeck_core::schedule::SubmittedSubmission::AlreadyDone { .. }
+        schedule::SubmittedSubmission::AlreadyDone { .. }
     ));
     assert_eq!(evidence.observer_after_retries.len(), 2);
     assert_eq!(evidence.observer_after_retries[0].host, "alpha");
@@ -2809,18 +2780,12 @@ fn assert_live_peer_retry(attempt: &CoordinatedGangAttempt, evidence: LivePeerRe
     assert_eq!(evidence.observer_after_retries[1].id, report.launched[1].2);
 }
 
-fn assert_partial_gang_error(
-    error: spacedeck_core::schedule::SubmitError,
-    run_id: &spacedeck_core::run::RunId,
-    alpha_job_id: &str,
-) {
-    let spacedeck_core::schedule::SubmitError::Client(
-        spacedeck_core::jobs::JobClientError::PartialGangLaunch {
-            submission_id,
-            acknowledged,
-            source,
-        },
-    ) = error
+fn assert_partial_gang_error(error: SubmitError, run_id: &RunId, alpha_job_id: &str) {
+    let SubmitError::Client(JobClientError::PartialGangLaunch {
+        submission_id,
+        acknowledged,
+        source,
+    }) = error
     else {
         panic!("expected typed coordinated partial gang failure")
     };
@@ -2832,7 +2797,7 @@ fn assert_partial_gang_error(
     assert!(
         matches!(
             &*source,
-            spacedeck_core::jobs::JobClientError::LaunchIndeterminate {
+            JobClientError::LaunchIndeterminate {
                 host,
                 id,
                 reason,
@@ -2844,26 +2809,20 @@ fn assert_partial_gang_error(
     );
 }
 
-fn assert_partial_gang_capacity_failure(
-    error: &spacedeck_core::schedule::SubmitError,
-    run_id: &spacedeck_core::run::RunId,
-    alpha_job_id: &str,
-) {
+fn assert_partial_gang_capacity_failure(error: &SubmitError, run_id: &RunId, alpha_job_id: &str) {
     assert_partial_gang_capacity_failure_ref(error, run_id, alpha_job_id);
 }
 
 fn assert_partial_gang_capacity_failure_ref(
-    error: &spacedeck_core::schedule::SubmitError,
-    run_id: &spacedeck_core::run::RunId,
+    error: &SubmitError,
+    run_id: &RunId,
     alpha_job_id: &str,
 ) {
-    let spacedeck_core::schedule::SubmitError::Client(
-        spacedeck_core::jobs::JobClientError::PartialGangLaunch {
-            submission_id,
-            acknowledged,
-            source,
-        },
-    ) = error
+    let SubmitError::Client(JobClientError::PartialGangLaunch {
+        submission_id,
+        acknowledged,
+        source,
+    }) = error
     else {
         panic!("expected typed partial gang capacity failure")
     };
@@ -2872,14 +2831,11 @@ fn assert_partial_gang_capacity_failure_ref(
     assert_eq!(acknowledged[0].rank, 0);
     assert_eq!(acknowledged[0].host, "alpha");
     assert_eq!(acknowledged[0].job_id.to_string(), alpha_job_id);
-    assert_eq!(
-        acknowledged[0].origin,
-        spacedeck_core::jobs::SubmitOrigin::Created
-    );
+    assert_eq!(acknowledged[0].origin, SubmitOrigin::Created);
     assert!(
         matches!(
             &**source,
-            spacedeck_core::jobs::JobClientError::NoCapacity { host, wanted }
+            JobClientError::NoCapacity { host, wanted }
                 if host == "beta" && *wanted == 1
         ),
         "expected definite preclaim beta capacity refusal, got {source:?}"
@@ -2908,7 +2864,7 @@ async fn settle_gang_fixture(
         .lock()
         .expect("acknowledged gang jobs")
         .clone();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let acknowledged_jobs: Vec<_> = acknowledged_jobs
         .into_iter()
         .filter(|job| seen.insert(job.clone()))
@@ -2918,7 +2874,7 @@ async fn settle_gang_fixture(
         let host = if name == "alpha" { alpha } else { beta };
         let client = JobClient::new(transport);
         let _ = client.cancel(host, id, 1).await;
-        settled &= await_quiescent(&client, host, std::slice::from_ref(id))
+        settled &= await_quiescent(&client, host, slice::from_ref(id))
             .await
             .is_ok();
     }
@@ -2947,15 +2903,12 @@ struct CoordinatedGangAttempt {
     beta: Host,
     transport: FailCoordinatedBetaGangLaunch,
     observer: Arc<Observer>,
-    run_id: spacedeck_core::run::RunId,
-    prepared: spacedeck_core::schedule::PreparedSubmission,
-    options: spacedeck_core::schedule::SubmitOptions,
-    authority: spacedeck_core::token::TokenAuthority,
+    run_id: RunId,
+    prepared: PreparedSubmission,
+    options: SubmitOptions,
+    authority: TokenAuthority,
     inventory: Vec<Host>,
-    result: Result<
-        spacedeck_core::schedule::SubmittedCoordinated,
-        spacedeck_core::schedule::SubmitError,
-    >,
+    result: Result<SubmittedCoordinated, SubmitError>,
 }
 
 async fn start_coordinated_gang_attempt(
@@ -2963,9 +2916,8 @@ async fn start_coordinated_gang_attempt(
     on_worker_exit: &str,
     fail_beta_before_claim: bool,
 ) -> CoordinatedGangAttempt {
-    use spacedeck_core::schedule::{
-        SubmitOptions, prepare_submission, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::SubmitOptions;
 
     let authority_host = owner.host.clone();
     let mut alpha = owner.worker_host("alpha", 4);
@@ -2999,31 +2951,26 @@ on = "beta"
         "beta" => Ok(vec![beta.clone()]),
         other => Err(format!("unexpected host expression {other:?}")),
     };
-    let prepared = prepare_submission(
-        &manifest,
-        None,
-        None,
-        &spacedeck_core::inventory::Limits::default(),
-        &resolve,
-    )
-    .expect("prepare coordinated gang");
+    let prepared =
+        schedule::prepare_submission(&manifest, None, None, &Limits::default(), &resolve)
+            .expect("prepare coordinated gang");
 
     let inner = owner.transport();
     let setup_client = JobClient::new(&inner);
     let authority = local_authority(&setup_client, &authority_host, "gang-progress-order").await;
-    let run_id = spacedeck_core::run::RunId::parse("a".repeat(64)).expect("canonical run id");
+    let run_id = RunId::parse("a".repeat(64)).expect("canonical run id");
     let observer = Arc::new(Observer::default());
     let transport = FailCoordinatedBetaGangLaunch {
         inner,
         authority: authority.clone(),
         inventory: inventory.clone(),
         run_id: run_id.clone(),
-        observer: observer.clone(),
-        beta_launch_attempts: std::sync::atomic::AtomicUsize::new(0),
+        observer: Arc::clone(&observer),
+        beta_launch_attempts: AtomicUsize::new(0),
         fail_beta_once: AtomicBool::new(!fail_beta_before_claim),
         fail_beta_claim_once: AtomicBool::new(fail_beta_before_claim),
-        retry_peer_fault: std::sync::atomic::AtomicUsize::new(0),
-        retry_peer_fault_observed: std::sync::atomic::AtomicUsize::new(0),
+        retry_peer_fault: AtomicUsize::new(0),
+        retry_peer_fault_observed: AtomicUsize::new(0),
         acknowledged_jobs: Mutex::new(Vec::new()),
         boundary: Mutex::new(None),
     };
@@ -3032,7 +2979,7 @@ on = "beta"
         run_id: Some(run_id.clone()),
         ..SubmitOptions::default()
     };
-    let result = submit_prepared_with_run_authority(
+    let result = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &options,

@@ -38,12 +38,16 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 
-use crate::job::{JobId, JobMeta, StateRoot};
+use crate::job::{JobId, JobMeta, LifecycleJournal, StateRoot};
 use crate::manifest::RenderedCommand;
-use crate::render::{
-    RenderError, Script, append_process_group_pair_probe, append_process_group_probe, sh_quote,
-};
+use crate::render::{RenderError, Script};
 use crate::run::RunId;
+use crate::token::TokenClaim;
+use crate::{contract, job, render};
+use base64::engine::general_purpose;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fmt::{Debug, Formatter};
 
 /// The workflow guard is normally an argv wrapper. Launch payloads are
 /// persisted as shell scripts, though, so quoting this source inline would
@@ -156,8 +160,8 @@ pub struct LaunchSpec {
 
 /// Prints the environment's names only: its values take stdin because they
 /// may be secrets, and a `{:?}` must not undo that.
-impl std::fmt::Debug for LaunchSpec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for LaunchSpec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("LaunchSpec")
             .field("state_root", &self.state_root)
             .field("job_id", &self.job_id)
@@ -221,8 +225,8 @@ pub struct Launch {
 }
 
 /// Prints the stdin payload's length, not its bytes, which carry secrets.
-impl std::fmt::Debug for Launch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Launch {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Launch")
             .field("script", &self.script)
             .field("stdin_bytes", &self.stdin.len())
@@ -324,7 +328,7 @@ pub fn env_payload(env: &BTreeMap<String, String>) -> Result<Vec<u8>, LaunchErro
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         out.extend_from_slice(
-            base64::engine::general_purpose::STANDARD
+            general_purpose::STANDARD
                 .encode(value.as_bytes())
                 .as_bytes(),
         );
@@ -362,8 +366,8 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         });
     }
     let run_identity = match (spec.meta.schema.as_str(), spec.meta.run_id.as_ref()) {
-        (crate::contract::SCHEMA, None) => "legacy".to_owned(),
-        (crate::job::JOB_META_V2_SCHEMA, Some(run_id)) => {
+        (contract::SCHEMA, None) => "legacy".to_owned(),
+        (job::JOB_META_V2_SCHEMA, Some(run_id)) => {
             format!("v2:{}", run_id.as_str())
         }
         _ => {
@@ -400,9 +404,9 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     // Everything a job writes is private by default: the env file holds
     // secrets, and the logs hold whatever the payload printed.
     let _ = writeln!(s, "umask 077");
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(spec.state_root.path()));
-    let _ = writeln!(s, "SD_JOB={}", sh_quote(spec.job_id.as_str()));
-    let _ = writeln!(s, "SD_DIR={}", sh_quote(&dir));
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(spec.state_root.path()));
+    let _ = writeln!(s, "SD_JOB={}", render::sh_quote(spec.job_id.as_str()));
+    let _ = writeln!(s, "SD_DIR={}", render::sh_quote(&dir));
     if spec.memory_max_bytes.is_some() {
         // Refuse synchronously, before creating the job directory or handing
         // the process to the detached supervisor, so the caller can release
@@ -410,7 +414,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         // up on the inventory PATH, which is where the payload looks for them
         // too (`memory_backend_selection`).
         let path = spec.path.as_deref().map_or_else(String::new, |path| {
-            format!("export PATH={}; ", sh_quote(path))
+            format!("export PATH={}; ", render::sh_quote(path))
         });
         let _ = writeln!(
             s,
@@ -420,7 +424,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(
         s,
         "mkdir -p \"$SD_STATE/jobs\" \"$SD_STATE/{}\"",
-        crate::job::ACTIVE_DIR
+        job::ACTIVE_DIR
     );
     // `mkdir -p "$SD_DIR"` after a separate existence check let two
     // concurrent retries both populate the same job record. The directory is
@@ -465,7 +469,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(
         s,
         "    rm -f \"$SD_STATE/{}/$SD_JOB\" 2>/dev/null || :",
-        crate::job::ACTIVE_DIR
+        job::ACTIVE_DIR
     );
     // A failed pre-handoff launch owns the per-id claim as well as the slot
     // children. Remove that claim only after the terminal failure record has
@@ -480,7 +484,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(
         s,
         "chmod 700 \"$SD_DIR\" \"$SD_STATE\" \"$SD_STATE/{0}\"",
-        crate::job::ACTIVE_DIR
+        job::ACTIVE_DIR
     );
     // Read the env payload before anything else. The channel is drained even
     // when it is empty, which is what lets the client always send EOF and never
@@ -497,7 +501,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
             let _ = writeln!(
                 s,
                 "[ \"$(wc -c <\"$SD_DIR/env\" | tr -d '[:space:]')\" = {} ] || exit 1",
-                sh_quote(&env_len.to_string())
+                render::sh_quote(&env_len.to_string())
             );
         }
         let _ = writeln!(s, "IFS= read -r SD_WORKFLOW_HEADER || exit 1");
@@ -512,7 +516,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         let _ = writeln!(
             s,
             "[ \"$(wc -c <\"$SD_DIR/workflow_target.py.tmp\" | tr -d '[:space:]')\" = {} ] || exit 1",
-            sh_quote(&source_len.to_string())
+            render::sh_quote(&source_len.to_string())
         );
         let _ = writeln!(s, "IFS= read -r SD_WORKFLOW_END || exit 1");
         let _ = writeln!(
@@ -536,7 +540,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(
         s,
         "printf '%s\\n' {} >\"$SD_DIR/lifecycle_version\"",
-        sh_quote(crate::job::LIFECYCLE_PROTOCOL)
+        render::sh_quote(job::LIFECYCLE_PROTOCOL)
     );
     let _ = writeln!(s, ": >\"$SD_DIR/events.jsonl\"");
     let _ = writeln!(
@@ -555,16 +559,24 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(
         s,
         "printf '%s\\n' {} >\"$SD_DIR/meta.json.tmp\" && mv \"$SD_DIR/meta.json.tmp\" \"$SD_DIR/meta.json\"",
-        sh_quote(&meta)
+        render::sh_quote(&meta)
     );
     let _ = writeln!(
         s,
         "printf '%s\\n' {} >\"$SD_DIR/run_identity.tmp\" && mv \"$SD_DIR/run_identity.tmp\" \"$SD_DIR/run_identity\"",
-        sh_quote(&run_identity)
+        render::sh_quote(&run_identity)
     );
-    let _ = writeln!(s, "printf '%s\\n' {} >\"$SD_DIR/cmd\"", sh_quote(&cmd_json));
+    let _ = writeln!(
+        s,
+        "printf '%s\\n' {} >\"$SD_DIR/cmd\"",
+        render::sh_quote(&cmd_json)
+    );
     let slots = spec.meta.slots.join("\n");
-    let _ = writeln!(s, "printf '%s\\n' {} >\"$SD_DIR/slots\"", sh_quote(&slots));
+    let _ = writeln!(
+        s,
+        "printf '%s\\n' {} >\"$SD_DIR/slots\"",
+        render::sh_quote(&slots)
+    );
     // The label gets its own file so a poll can report it without reading
     // `meta.json`. Reading the metadata is one round trip *per job*, which is
     // exactly the cost the single-poll design exists to avoid, and `jobs`
@@ -572,7 +584,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(
         s,
         "printf '%s\\n' {} >\"$SD_DIR/tag\"",
-        sh_quote(spec.meta.tag.as_deref().unwrap_or(""))
+        render::sh_quote(spec.meta.tag.as_deref().unwrap_or(""))
     );
     // The manifest and the gang, for the same reason as the label: `cancel
     // --manifest` and `cancel --gang` have to know which jobs belong to what,
@@ -581,18 +593,18 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(
         s,
         "printf '%s\\n' {} >\"$SD_DIR/manifest\"",
-        sh_quote(spec.meta.manifest_id.as_deref().unwrap_or(""))
+        render::sh_quote(spec.meta.manifest_id.as_deref().unwrap_or(""))
     );
     let _ = writeln!(
         s,
         "printf '%s\\n' {} >\"$SD_DIR/gang\"",
-        sh_quote(spec.meta.gang_id.as_deref().unwrap_or(""))
+        render::sh_quote(spec.meta.gang_id.as_deref().unwrap_or(""))
     );
     let _ = writeln!(s, "printf '0\\n' >\"$SD_DIR/log_generation\"");
     let _ = writeln!(s, "printf 'launching\\n' >\"$SD_DIR/status\"");
     let _ = writeln!(s, ": >>\"$SD_DIR/stdout.log\"");
     let _ = writeln!(s, ": >>\"$SD_DIR/stderr.log\"");
-    let _ = writeln!(s, ": >\"$SD_STATE/{}/$SD_JOB\"", crate::job::ACTIVE_DIR);
+    let _ = writeln!(s, ": >\"$SD_STATE/{}/$SD_JOB\"", job::ACTIVE_DIR);
     // The three redirections are not decoration. The supervisor inherits the
     // SSH channel's descriptors, and sshd holds the channel open until they
     // reach EOF — so a supervisor that redirects nothing makes every `submit`
@@ -684,7 +696,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(
         s,
         "      rm -f \"$SD_STATE/{}/$SD_JOB\" 2>/dev/null || :",
-        crate::job::ACTIVE_DIR
+        job::ACTIVE_DIR
     );
     let _ = writeln!(
         s,
@@ -701,16 +713,16 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
 
     let wire_script = Script::from_body(s.clone()).render()?;
     let encoded_len = wire_script.len().div_ceil(3) * 4;
-    if wire_script.len() > crate::render::SCRIPT_CEILING {
+    if wire_script.len() > render::SCRIPT_CEILING {
         return Err(LaunchError::ScriptTooLarge {
             bytes: wire_script.len(),
-            ceiling: crate::render::SCRIPT_CEILING,
+            ceiling: render::SCRIPT_CEILING,
         });
     }
-    if encoded_len > crate::render::WIRE_ARG_CEILING {
+    if encoded_len > render::WIRE_ARG_CEILING {
         return Err(LaunchError::ScriptTooLarge {
             bytes: encoded_len,
-            ceiling: crate::render::WIRE_ARG_CEILING,
+            ceiling: render::WIRE_ARG_CEILING,
         });
     }
 
@@ -801,7 +813,7 @@ fn write_heredoc(out: &mut String, path: &str, terminator: &str, body: &str) {
 
 /// Appends one fixed lifecycle event and keeps the journal bounded.
 fn append_lifecycle_event(s: &mut String, event: &str) {
-    let schema = crate::job::LIFECYCLE_EVENT_SCHEMA;
+    let schema = job::LIFECYCLE_EVENT_SCHEMA;
     let _ = writeln!(
         s,
         "printf '{{\"schema\":\"{schema}\",\"event\":\"{event}\",\"job_id\":\"%s\"}}\\n' \"$SD_JOB\" >>\"$SD_DIR/events.jsonl\" 2>/dev/null || true"
@@ -814,7 +826,7 @@ fn append_lifecycle_event(s: &mut String, event: &str) {
     let _ = writeln!(
         s,
         "if [ \"$SD_EVENT_SIZE\" -gt {} ] 2>/dev/null; then",
-        crate::job::LIFECYCLE_EVENT_CAP_BYTES
+        job::LIFECYCLE_EVENT_CAP_BYTES
     );
     let _ = writeln!(
         s,
@@ -865,7 +877,7 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     let _ = writeln!(
         s,
         "printf '%s\\n' {} >\"$SD_DIR/lifecycle_version.tmp\" && chmod 600 \"$SD_DIR/lifecycle_version.tmp\" 2>/dev/null && mv \"$SD_DIR/lifecycle_version.tmp\" \"$SD_DIR/lifecycle_version\" 2>/dev/null || true",
-        sh_quote(crate::job::LIFECYCLE_PROTOCOL)
+        render::sh_quote(job::LIFECYCLE_PROTOCOL)
     );
     let _ = writeln!(s, "SD_CONTROL=\"$SD_DIR/control\"");
     let _ = writeln!(s, "SD_CONTROLLER=\"$SD_DIR/controller_pgid\"");
@@ -886,7 +898,7 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     let _ = writeln!(
         s,
         "sh -c {} spacedeck-controller \"$SD_CONTROL\" \"$SD_JOB\" \"$SD_READY\" \"$SD_CONTROLLER\" \"$SD_ACK\" \"$SD_DONE\" \"$SD_STATE\" \"$SD_EVENTS\" \"$SD_JOB\" \"$$\" >/dev/null 2>&1 &",
-        sh_quote(&crate::render::controller_script())
+        render::sh_quote(&render::controller_script())
     );
     append_lifecycle_event(&mut s, "payload_started");
     // The env file is data, never code. `export \"$k=$v\"` does not re-scan the
@@ -903,7 +915,7 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     // running and a job reporting `command not found`. The key was in the
     // inventory schema from the start and read by nothing.
     if let Some(path) = &spec.path {
-        let _ = writeln!(s, "export PATH={}", sh_quote(path));
+        let _ = writeln!(s, "export PATH={}", render::sh_quote(path));
     }
     if spec.memory_max_bytes.is_some() {
         // Choose the bound before the job's environment can change PATH, so
@@ -974,11 +986,11 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
             if let Some(args) = workflow_guard_args(&spec.command) {
                 let mut rendered = String::from("python3 \"$SD_DIR/workflow_target.py\"");
                 for arg in args {
-                    let _ = write!(rendered, " {}", sh_quote(arg));
+                    let _ = write!(rendered, " {}", render::sh_quote(arg));
                 }
                 rendered
             } else {
-                crate::render::render_argv(argv)
+                render::render_argv(argv)
             }
         }
         RenderedCommand::Shell(text) => {
@@ -1045,9 +1057,9 @@ fn cd_target(cwd: &str) -> String {
     if cwd == "~" {
         "\"$HOME\"".to_owned()
     } else if let Some(rest) = cwd.strip_prefix("~/") {
-        format!("\"$HOME\"/{}", sh_quote(rest))
+        format!("\"$HOME\"/{}", render::sh_quote(rest))
     } else {
-        sh_quote(cwd)
+        render::sh_quote(cwd)
     }
 }
 
@@ -1091,7 +1103,7 @@ fn memory_backend_selection() -> String {
 /// argument. The fragment then runs in its own `sh -c`, which sees the job's
 /// exported environment. Runs the tool [`memory_backend_selection`] chose.
 fn memory_limited_command(bytes: u64, command: &str) -> String {
-    let command = sh_quote(command);
+    let command = render::sh_quote(command);
     format!(
         "if [ -n \"$SD_MEM_SYSTEMD\" ]; then\n  \"$SD_MEM_SYSTEMD\" --user --scope -p MemoryMax={bytes} -- sh -c {command}\nelif [ -n \"$SD_MEM_PRLIMIT\" ]; then\n  \"$SD_MEM_PRLIMIT\" --as={bytes} -- sh -c {command}\nelse\n  {MEMORY_LIMIT_REFUSAL}\nfi"
     )
@@ -1223,7 +1235,7 @@ fn write_supervisor_drain(s: &mut String, has_watcher: bool) {
         s,
         "      case \"$SD_DRAIN_STATE\" in drained|terminated|killed) break ;; esac"
     );
-    append_process_group_probe(s, "SD_DRAIN_PROBE", "SD_PG", "      ");
+    render::append_process_group_probe(s, "SD_DRAIN_PROBE", "SD_PG", "      ");
     let _ = writeln!(s, "      [ \"$SD_DRAIN_PROBE\" = absent ] && break");
     let _ = writeln!(s, "      sleep 1");
     let _ = writeln!(s, "    done ;;");
@@ -1376,7 +1388,7 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
     let _ = writeln!(
         s,
         "rm -f \"$SD_STATE/{}/$SD_JOB\" 2>/dev/null || true",
-        crate::job::ACTIVE_DIR
+        job::ACTIVE_DIR
     );
     // Hold the claim through the job lifecycle. A retained job directory can
     // still reconcile retries; after retention removes it, this lets the id be
@@ -1509,7 +1521,7 @@ pub enum PollScope {
 )]
 pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(state_root.path()));
     let _ = writeln!(
         s,
         "SD_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
@@ -1558,12 +1570,12 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     let _ = writeln!(
         s,
         "      {}) [ -z \"$SD_META_RUN_ID_FIELD\" ] && SD_RUN_IDENTITY=legacy ;;",
-        sh_quote(crate::contract::SCHEMA)
+        render::sh_quote(contract::SCHEMA)
     );
     let _ = writeln!(
         s,
         "      {}) if [ -z \"$SD_META_RUN_ID\" ]; then SD_RUN_IDENTITY=v2:; else SD_RUN_IDENTITY=v2:$SD_META_RUN_ID; fi ;;",
-        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+        render::sh_quote(job::JOB_META_V2_SCHEMA)
     );
     let _ = writeln!(s, "      *) : ;;");
     let _ = writeln!(s, "    esac");
@@ -1651,7 +1663,7 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     );
     let _ = writeln!(s, "      ;;");
     let _ = writeln!(s, "  esac");
-    append_process_group_pair_probe(
+    render::append_process_group_pair_probe(
         &mut s,
         ("SD_GROUP_RESULT", "SD_PG", "SD_PG_VALID"),
         ("SD_SUPERVISOR_RESULT", "SD_SP", "SD_SP_VALID"),
@@ -1862,7 +1874,7 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     // exhaustive one. Listing `jobs/` is O(jobs) on a host that has run
     // thousands, which is exactly why it is not the default.
     let listing = match scope {
-        PollScope::Active => crate::job::ACTIVE_DIR,
+        PollScope::Active => job::ACTIVE_DIR,
         PollScope::All => "jobs",
     };
     let _ = writeln!(s, "if [ -d \"$SD_STATE/{listing}\" ]; then");
@@ -1875,7 +1887,7 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         // Reported unconditionally: the caller asked about a specific job, and
         // a duplicate line costs a client nothing while a missing one costs it
         // the exit code.
-        let _ = writeln!(s, "sd_report {}", sh_quote(id.as_str()));
+        let _ = writeln!(s, "sd_report {}", render::sh_quote(id.as_str()));
     }
     // The footer proves that every requested row was emitted. The transport
     // uses exit 75 only when at least one complete row carries uncertainty.
@@ -1898,8 +1910,8 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
 #[must_use]
 pub fn claim_slots_script(state_root: &StateRoot, id: &JobId, count: u32, capacity: u32) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
-    let _ = writeln!(s, "SD_JOB={}", sh_quote(id.as_str()));
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_JOB={}", render::sh_quote(id.as_str()));
     // The absent-job probe and this claim are separate client calls. Claim an
     // id before scanning slots so concurrent retries cannot each reserve a
     // different GPU while racing to create the same job directory later.
@@ -1982,8 +1994,12 @@ pub fn claim_slots_script(state_root: &StateRoot, id: &JobId, count: u32, capaci
 #[must_use]
 pub fn claim_token_script(state_root: &StateRoot, digest: &str, owner: &str) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_T={}", sh_quote(&state_root.token_dir(digest)));
-    let _ = writeln!(s, "SD_OWNER={}", sh_quote(owner));
+    let _ = writeln!(
+        s,
+        "SD_T={}",
+        render::sh_quote(&state_root.token_dir(digest))
+    );
+    let _ = writeln!(s, "SD_OWNER={}", render::sh_quote(owner));
     let _ = writeln!(s, "mkdir -p \"${{SD_T%/*}}\" 2>/dev/null || true");
     let _ = writeln!(s, "if mkdir \"$SD_T\" 2>/dev/null; then");
     let _ = writeln!(s, "  mkdir \"$SD_T/$SD_OWNER\" 2>/dev/null || true");
@@ -2004,7 +2020,7 @@ pub fn claim_token_script(state_root: &StateRoot, digest: &str, owner: &str) -> 
 
 /// Parses [`claim_token_script`] output.
 #[must_use]
-pub fn parse_token_claim(stdout: &str) -> crate::token::TokenClaim {
+pub fn parse_token_claim(stdout: &str) -> TokenClaim {
     use crate::token::TokenClaim;
 
     let mut owner = None;
@@ -2036,7 +2052,11 @@ pub fn parse_token_claim(stdout: &str) -> crate::token::TokenClaim {
 #[must_use]
 pub fn token_lookup_script(state_root: &StateRoot, digest: &str) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_T={}", sh_quote(&state_root.token_dir(digest)));
+    let _ = writeln!(
+        s,
+        "SD_T={}",
+        render::sh_quote(&state_root.token_dir(digest))
+    );
     let _ = writeln!(
         s,
         "[ -d \"$SD_T\" ] || {{ printf 'result=absent\\n'; exit 0; }}"
@@ -2070,11 +2090,11 @@ pub fn reclaim_slot_script(
     tomb_name: &str,
 ) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_S={}", sh_quote(slot));
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
-    let _ = writeln!(s, "SD_JOB={}", sh_quote(owner.as_str()));
-    let _ = writeln!(s, "SD_TOMB={}", sh_quote(&state_root.tomb_dir()));
-    let _ = writeln!(s, "SD_NAME={}", sh_quote(tomb_name));
+    let _ = writeln!(s, "SD_S={}", render::sh_quote(slot));
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_JOB={}", render::sh_quote(owner.as_str()));
+    let _ = writeln!(s, "SD_TOMB={}", render::sh_quote(&state_root.tomb_dir()));
+    let _ = writeln!(s, "SD_NAME={}", render::sh_quote(tomb_name));
     let _ = writeln!(
         s,
         "[ -d \"$SD_S\" ] || {{ printf 'result=absent\\n'; exit 0; }}"
@@ -2142,7 +2162,7 @@ pub fn reclaim_slot_script(
     let _ = writeln!(s, "    '') SD_GROUP_RESULT=missing ;;");
     let _ = writeln!(s, "    0*|*[!0-9]*) SD_GROUP_RESULT=malformed ;;");
     let _ = writeln!(s, "    *)");
-    append_process_group_probe(&mut s, "SD_GROUP_RESULT", "SD_PG", "      ");
+    render::append_process_group_probe(&mut s, "SD_GROUP_RESULT", "SD_PG", "      ");
     let _ = writeln!(s, "      ;;");
     let _ = writeln!(s, "  esac");
     let _ = writeln!(s, "fi");
@@ -2221,7 +2241,11 @@ pub fn parse_reclaim(stdout: &str) -> Reclaim {
 #[must_use]
 pub fn foreign_jobs_script(own_home: &str) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_MINE={}", sh_quote(own_home.trim_end_matches('/')));
+    let _ = writeln!(
+        s,
+        "SD_MINE={}",
+        render::sh_quote(own_home.trim_end_matches('/'))
+    );
     let _ = writeln!(s, "SD_DENIED=0");
     let _ = writeln!(s, "for SD_H in /home/*/ /Users/*/; do");
     let _ = writeln!(s, "  [ -d \"$SD_H\" ] || continue");
@@ -2264,10 +2288,20 @@ pub struct ForeignJob {
     pub status: String,
 }
 
+/// Foreign-user jobs found on a host and the count of unreadable home
+/// directories.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ForeignJobsRead {
+    /// Jobs reported under other users' homes.
+    pub jobs: Vec<ForeignJob>,
+    /// Number of home directories that refused a read.
+    pub denied: u32,
+}
+
 /// Parses [`foreign_jobs_script`] output: the jobs, and how many homes were
 /// unreadable.
 #[must_use]
-pub fn parse_foreign_jobs(stdout: &str) -> (Vec<ForeignJob>, u32) {
+pub fn parse_foreign_jobs(stdout: &str) -> ForeignJobsRead {
     let mut jobs = Vec::new();
     let mut denied = 0;
     for line in stdout.lines() {
@@ -2284,7 +2318,7 @@ pub fn parse_foreign_jobs(stdout: &str) -> (Vec<ForeignJob>, u32) {
             }
         }
     }
-    (jobs, denied)
+    ForeignJobsRead { jobs, denied }
 }
 
 /// Builds the complete stdin frame for manifest persistence.
@@ -2326,7 +2360,7 @@ pub fn store_manifest_script(
     let mut s = String::new();
     let _ = writeln!(s, "set -e");
     let _ = writeln!(s, "umask 077");
-    let _ = writeln!(s, "SD_M={}", sh_quote(&manifest_dir));
+    let _ = writeln!(s, "SD_M={}", render::sh_quote(&manifest_dir));
     let _ = writeln!(s, "SD_FILE=\"$SD_M/manifest.toml\"");
     let _ = writeln!(s, "SD_LEN={expected}");
     let _ = writeln!(s, "SD_MAX={MANIFEST_FRAME_CEILING}");
@@ -2503,7 +2537,7 @@ pub fn read_manifest_script(state_root: &StateRoot, manifest_id: &str) -> String
     let _ = writeln!(
         s,
         "SD_M={}",
-        sh_quote(&state_root.manifest_dir(manifest_id))
+        render::sh_quote(&state_root.manifest_dir(manifest_id))
     );
     let _ = writeln!(
         s,
@@ -2543,7 +2577,7 @@ pub fn parse_stored_manifest(stdout: &str) -> Result<Option<String>, String> {
     let encoded = lines
         .find_map(|l| l.strip_prefix("data="))
         .ok_or_else(|| "a found manifest without data".to_owned())?;
-    let bytes = base64::engine::general_purpose::STANDARD
+    let bytes = general_purpose::STANDARD
         .decode(encoded)
         .map_err(|e| format!("manifest data is not base64: {e}"))?;
     String::from_utf8(bytes)
@@ -2560,7 +2594,7 @@ pub fn parse_stored_manifest(stdout: &str) -> Result<Option<String>, String> {
 #[must_use]
 pub fn occupancy_script(state_root: &StateRoot) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(state_root.path()));
     let _ = writeln!(s, "if [ -d \"$SD_STATE/slots\" ]; then");
     let _ = writeln!(s, "  for SD_S in \"$SD_STATE/slots/\"*; do");
     let _ = writeln!(s, "    [ -d \"$SD_S\" ] || continue");
@@ -2595,8 +2629,8 @@ pub fn occupancy_script(state_root: &StateRoot) -> String {
 #[must_use]
 pub fn prune_script(state_root: &StateRoot, days: u32) -> String {
     let mut s = String::new();
-    let active_dir = crate::job::ACTIVE_DIR;
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let active_dir = job::ACTIVE_DIR;
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(state_root.path()));
     let _ = writeln!(s, "SD_N=0");
     let _ = writeln!(s, "SD_SEEN=0");
     append_legacy_prune_identity_check(&mut s);
@@ -2678,7 +2712,7 @@ fn append_legacy_prune_identity_check(s: &mut String) {
     let _ = writeln!(
         s,
         "  [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ] || return 1",
-        sh_quote(crate::contract::SCHEMA)
+        render::sh_quote(contract::SCHEMA)
     );
     let _ = writeln!(
         s,
@@ -2711,7 +2745,7 @@ pub fn parse_prune(stdout: &str) -> usize {
 #[must_use]
 pub(crate) fn prune_candidates_script(state_root: &StateRoot, days: u32) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(state_root.path()));
     let _ = writeln!(s, "SD_N=0");
     let _ = writeln!(s, "printf 'prune-candidates-v1\\n'");
     let _ = writeln!(s, "sd_identity() {{");
@@ -2753,24 +2787,24 @@ pub(crate) fn prune_candidates_script(state_root: &StateRoot, days: u32) -> Stri
     let _ = writeln!(
         s,
         "      legacy) [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ] && SD_ID=legacy ;;",
-        sh_quote(crate::contract::SCHEMA)
+        render::sh_quote(contract::SCHEMA)
     );
     let _ = writeln!(
         s,
         "      v2:*) SD_RAW=${{SD_MARK#v2:}}; case \"$SD_RAW\" in ''|*[!0-9a-f]*) : ;; *) [ \"${{#SD_RAW}}\" -eq 64 ] && [ \"$SD_SCHEMA\" = {} ] && [ \"$SD_RUN\" = \"$SD_RAW\" ] && SD_ID=coordinated:$SD_RAW ;; esac ;;",
-        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+        render::sh_quote(job::JOB_META_V2_SCHEMA)
     );
     let _ = writeln!(s, "      *) : ;; esac");
     let _ = writeln!(s, "  else");
     let _ = writeln!(
         s,
         "    if [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ]; then SD_ID=legacy; fi",
-        sh_quote(crate::contract::SCHEMA)
+        render::sh_quote(contract::SCHEMA)
     );
     let _ = writeln!(
         s,
         "    if [ \"$SD_SCHEMA\" = {} ] && [ -n \"$SD_RUN\" ]; then SD_RAW=$SD_RUN; case \"$SD_RAW\" in ''|*[!0-9a-f]*) : ;; *) [ \"${{#SD_RAW}}\" -eq 64 ] && SD_ID=coordinated:$SD_RAW ;; esac; fi",
-        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+        render::sh_quote(job::JOB_META_V2_SCHEMA)
     );
     let _ = writeln!(s, "  fi");
     let _ = writeln!(s, "  printf '%s\\n' \"$SD_ID\"");
@@ -2782,7 +2816,7 @@ pub(crate) fn prune_candidates_script(state_root: &StateRoot, days: u32) -> Stri
     let _ = writeln!(s, "  for SD_D in \"$SD_STATE/jobs/\"*; do");
     let _ = writeln!(s, "    [ -d \"$SD_D\" ] && [ ! -L \"$SD_D\" ] || continue");
     let _ = writeln!(s, "    SD_J=${{SD_D##*/}}");
-    let active_dir = crate::job::ACTIVE_DIR;
+    let active_dir = job::ACTIVE_DIR;
     let _ = writeln!(s, "    [ -e \"$SD_STATE/{active_dir}/$SD_J\" ] && continue");
     let _ = writeln!(
         s,
@@ -2826,13 +2860,13 @@ pub(crate) fn prune_selected_script(
         return None;
     }
     let mut s = String::new();
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(state_root.path()));
     let _ = writeln!(s, "SD_N=0");
     let _ = writeln!(
         s,
         "[ -d \"$SD_STATE/jobs\" ] && [ ! -L \"$SD_STATE/jobs\" ] || exit 75"
     );
-    let active_dir = crate::job::ACTIVE_DIR;
+    let active_dir = job::ACTIVE_DIR;
     let _ = writeln!(s, "sd_identity() {{");
     let _ = writeln!(s, "  SD_D=$1; SD_ID=unknown");
     let _ = writeln!(
@@ -2866,15 +2900,15 @@ pub(crate) fn prune_selected_script(
     let _ = writeln!(
         s,
         "    SD_MARK=$(cat \"$SD_D/run_identity\" 2>/dev/null); case \"$SD_MARK\" in legacy) [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ] && SD_ID=legacy ;; v2:*) SD_RAW=${{SD_MARK#v2:}}; case \"$SD_RAW\" in ''|*[!0-9a-f]*) : ;; *) [ \"${{#SD_RAW}}\" -eq 64 ] && [ \"$SD_SCHEMA\" = {} ] && [ \"$SD_RUN\" = \"$SD_RAW\" ] && SD_ID=coordinated:$SD_RAW ;; esac ;; esac",
-        sh_quote(crate::contract::SCHEMA),
-        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+        render::sh_quote(contract::SCHEMA),
+        render::sh_quote(job::JOB_META_V2_SCHEMA)
     );
     let _ = writeln!(s, "  else");
     let _ = writeln!(
         s,
         "    [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ] && SD_ID=legacy; if [ \"$SD_SCHEMA\" = {} ] && [ -n \"$SD_RUN\" ]; then SD_RAW=$SD_RUN; case \"$SD_RAW\" in ''|*[!0-9a-f]*) : ;; *) [ \"${{#SD_RAW}}\" -eq 64 ] && SD_ID=coordinated:$SD_RAW ;; esac; fi",
-        sh_quote(crate::contract::SCHEMA),
-        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+        render::sh_quote(contract::SCHEMA),
+        render::sh_quote(job::JOB_META_V2_SCHEMA)
     );
     let _ = writeln!(s, "  fi");
     let _ = writeln!(s, "  printf '%s\\n' \"$SD_ID\"; }}");
@@ -2890,8 +2924,8 @@ pub(crate) fn prune_selected_script(
         let _ = writeln!(
             s,
             "SD_J={}; SD_EXPECTED={}; SD_D=\"$SD_STATE/jobs/$SD_J\"",
-            sh_quote(candidate.job_id.as_str()),
-            sh_quote(&expected)
+            render::sh_quote(candidate.job_id.as_str()),
+            render::sh_quote(&expected)
         );
         let _ = writeln!(
             s,
@@ -3030,18 +3064,10 @@ pub const BUSY_RUNNER_SCRIPT: &str = "pgrep -x Runner.Worker\ntest \"$?\" -le 1"
 #[must_use]
 pub fn foreign_gpu_script(state_root: &StateRoot) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_STATE={}", render::sh_quote(state_root.path()));
     // This user's active jobs, by process group.
-    let _ = writeln!(
-        s,
-        "if [ -d \"$SD_STATE/{}\" ]; then",
-        crate::job::ACTIVE_DIR
-    );
-    let _ = writeln!(
-        s,
-        "  for SD_F in \"$SD_STATE/{}/\"*; do",
-        crate::job::ACTIVE_DIR
-    );
+    let _ = writeln!(s, "if [ -d \"$SD_STATE/{}\" ]; then", job::ACTIVE_DIR);
+    let _ = writeln!(s, "  for SD_F in \"$SD_STATE/{}/\"*; do", job::ACTIVE_DIR);
     let _ = writeln!(s, "    [ -e \"$SD_F\" ] || continue");
     let _ = writeln!(
         s,
@@ -3092,7 +3118,7 @@ pub fn foreign_gpu_script(state_root: &StateRoot) -> String {
 /// Counts the GPU process groups that are not this user's jobs.
 #[must_use]
 pub fn parse_foreign_gpu(stdout: &str) -> usize {
-    let mut mine = std::collections::BTreeSet::new();
+    let mut mine = BTreeSet::new();
     let mut on_card = Vec::new();
     for line in stdout.lines() {
         let line = line.trim();
@@ -3108,7 +3134,7 @@ pub fn parse_foreign_gpu(stdout: &str) -> usize {
     on_card
         .into_iter()
         .filter(|pgid| !mine.contains(pgid))
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect::<BTreeSet<_>>()
         .len()
 }
 
@@ -3131,7 +3157,7 @@ pub fn parse_foreign_gpu(stdout: &str) -> usize {
 #[must_use]
 pub fn outcome_script(state_root: &StateRoot, id: &JobId) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "SD_D={}", sh_quote(&state_root.job_dir(id)));
+    let _ = writeln!(s, "SD_D={}", render::sh_quote(&state_root.job_dir(id)));
     // Each value is base64-encoded: a result line is whatever the payload
     // printed, which is arbitrary bytes and routinely contains the delimiters
     // any plainer encoding would use.
@@ -3153,7 +3179,7 @@ pub fn outcome_script(state_root: &StateRoot, id: &JobId) -> String {
     // the damage. A file longer than the cap loses its first line, which the
     // cut may have split; a file within it is read whole, still through `tail`
     // so one that grows between the size check and the read stays bounded.
-    let cap = crate::job::LIFECYCLE_EVENT_CAP_BYTES;
+    let cap = job::LIFECYCLE_EVENT_CAP_BYTES;
     let _ = writeln!(s, "printf 'events='");
     let _ = writeln!(
         s,
@@ -3228,7 +3254,7 @@ pub struct JobOutcomeRecord {
     ///
     /// Empty when the target wrote none; never a reason to distrust the
     /// fields above.
-    pub events: crate::job::LifecycleJournal,
+    pub events: LifecycleJournal,
     /// The bounded trailing stderr diagnostic, when the target could read it.
     pub stderr_tail: Option<String>,
     /// Whether source bytes, lines, or output bytes were omitted from the tail.
@@ -3250,9 +3276,7 @@ fn parse_stderr_tail(stdout: &str) -> (Option<String>, bool) {
         return (None, false);
     }
     let mut bytes = [0_u8; STDERR_TAIL_SOURCE_BYTES];
-    let Ok(length) =
-        base64::engine::general_purpose::STANDARD.decode_slice(encoded.as_bytes(), &mut bytes)
-    else {
+    let Ok(length) = general_purpose::STANDARD.decode_slice(encoded.as_bytes(), &mut bytes) else {
         return (None, false);
     };
     let source_truncated = stdout.lines().find_map(|line| {
@@ -3331,9 +3355,7 @@ pub fn parse_outcome(stdout: &str, id: &JobId) -> JobOutcomeRecord {
         let encoded = stdout
             .lines()
             .find_map(|l| l.trim().strip_prefix(&format!("{key}=")))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded.trim())
-            .ok()?;
+        let bytes = general_purpose::STANDARD.decode(encoded.trim()).ok()?;
         let text = String::from_utf8_lossy(&bytes).trim_end().to_owned();
         (!text.is_empty()).then_some(text)
     };
@@ -3343,7 +3365,7 @@ pub fn parse_outcome(stdout: &str, id: &JobId) -> JobOutcomeRecord {
         started_at: read("started_at"),
         ended_at: read("ended_at"),
         events: read("events")
-            .map(|text| crate::job::LifecycleJournal::parse(&text, id))
+            .map(|text| LifecycleJournal::parse(&text, id))
             .unwrap_or_default(),
         stderr_tail,
         stderr_tail_truncated,
@@ -3368,7 +3390,7 @@ pub fn log_script(
     // Shell arithmetic is signed; no face asks for more than the follow chunk.
     let max_bytes = max_bytes.min(i64::MAX.unsigned_abs());
     let mut s = String::new();
-    let _ = writeln!(s, "SD_D={}", sh_quote(&state_root.job_dir(id)));
+    let _ = writeln!(s, "SD_D={}", render::sh_quote(&state_root.job_dir(id)));
     let _ = writeln!(s, "SD_F=\"$SD_D/{file}\"");
     let _ = writeln!(s, "SD_O={offset}");
     let _ = writeln!(s, "SD_WAIT=0");

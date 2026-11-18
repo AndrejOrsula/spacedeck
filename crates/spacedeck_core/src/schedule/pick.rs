@@ -7,8 +7,11 @@ use crate::inventory::Host;
 use crate::jobs::JobClient;
 use crate::manifest::{PlacementPolicy, PlannedJob, Prefer, Unattended, Window};
 
-use super::placement::{self, IdentityRefusal};
-use super::{Candidate, Exclusion};
+use super::placement::{AdmissionResult, IdentityRefusal};
+use super::{Candidate, Exclusion, placement};
+use crate::manifest;
+use crate::telemetry::Sampler;
+use jiff::Timestamp;
 
 /// What a pick weighs beyond the host set: the admission keys a
 /// manifest would carry, and the directory the command runs in.
@@ -36,7 +39,7 @@ impl PickOptions {
     ///
     /// The sentence a face refuses with as `invalid_arguments`, before any
     /// host is contacted.
-    pub fn from_keys(
+    pub fn try_from_keys(
         window: Option<Window>,
         min_disk_avail: Option<&str>,
         unattended: Option<Unattended>,
@@ -45,7 +48,7 @@ impl PickOptions {
     ) -> Result<Self, String> {
         if let Some(window) = &window {
             window
-                .contains(jiff::Timestamp::now())
+                .contains(Timestamp::now())
                 .map_err(|error| error.to_string())?;
             window
                 .validate()
@@ -53,7 +56,7 @@ impl PickOptions {
         }
         let min_disk_kib = min_disk_avail
             .map(|raw| {
-                crate::manifest::parse_size_kib(raw).ok_or_else(|| {
+                manifest::parse_size_kib(raw).ok_or_else(|| {
                     format!("min_disk_avail {raw:?} is not a size such as 200G or 512M")
                 })
             })
@@ -142,8 +145,8 @@ pub async fn pick_host(
     hosts: &[Host],
     expression: &str,
     options: &PickOptions,
-    sampler: Option<&crate::telemetry::Sampler>,
-    now: jiff::Timestamp,
+    sampler: Option<&Sampler>,
+    now: Timestamp,
 ) -> Pick {
     let (open, mut excluded) = open_hosts(hosts, expression, options.window.as_ref(), now);
     if open.is_empty() {
@@ -174,7 +177,7 @@ pub async fn pick_host_now(
     hosts: &[Host],
     expression: &str,
     options: &PickOptions,
-    sampler: Option<&crate::telemetry::Sampler>,
+    sampler: Option<&Sampler>,
 ) -> Pick {
     Box::pin(pick_host(
         client,
@@ -182,7 +185,7 @@ pub async fn pick_host_now(
         expression,
         options,
         sampler,
-        jiff::Timestamp::now(),
+        Timestamp::now(),
     ))
     .await
 }
@@ -193,7 +196,7 @@ pub(super) fn open_hosts(
     hosts: &[Host],
     expression: &str,
     window: Option<&Window>,
-    now: jiff::Timestamp,
+    now: Timestamp,
 ) -> (Vec<Host>, Vec<Exclusion>) {
     let mut open = Vec::with_capacity(hosts.len());
     let mut excluded = Vec::new();
@@ -239,7 +242,10 @@ pub(super) fn choose_one(
     let admitted = if !options.policy.is_active() {
         room.to_vec()
     } else if sampled {
-        let (admitted, rejected) = placement::admit(room, &options.policy, |_| None);
+        let AdmissionResult {
+            admitted,
+            excluded: rejected,
+        } = placement::admit(room, &options.policy, |_| None);
         excluded.extend(rejected);
         admitted
     } else {

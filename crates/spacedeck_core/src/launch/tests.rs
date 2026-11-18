@@ -9,21 +9,41 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine as _;
 
-use crate::render::sh_quote;
-
 use super::{
-    DEFAULT_LOG_CAP_BYTES, JobId, JobMeta, LaunchError, LaunchSpec, MAX_PRUNE_BATCH,
-    MEMORY_LIMIT_REFUSAL, MEMORY_LIMIT_UNAVAILABLE_EXIT, MEMORY_LIMIT_UNAVAILABLE_MARKER,
-    PollScope, PruneCandidate, PruneIdentity, Reclaim, RenderedCommand, RunId,
-    STDERR_TAIL_MAX_ENCODED_BYTES, STDERR_TAIL_OUTPUT_BYTES, STDERR_TAIL_SOURCE_BYTES, StateRoot,
-    cd_target, claim_slots_script, claim_token_script, env_payload, foreign_gpu_script,
-    foreign_jobs_script, launch, log_script, manifest_stdin_payload, memory_backend_selection,
-    outcome_script, parse_claim, parse_foreign_gpu, parse_foreign_jobs, parse_outcome,
-    parse_prune_candidates, parse_prune_selected, parse_reclaim, parse_stored_manifest,
-    parse_token_claim, payload_script, poll_script, prune_candidates_script, prune_script,
-    prune_selected_script, read_manifest_script, reclaim_slot_script, render_payload_command,
-    store_manifest_script, supervisor_script, token_lookup_script, write_supervisor_epilogue,
+    DEFAULT_LOG_CAP_BYTES, ForeignJobsRead, JobId, JobMeta, LaunchError, LaunchSpec,
+    MAX_PRUNE_BATCH, MEMORY_LIMIT_REFUSAL, MEMORY_LIMIT_UNAVAILABLE_EXIT,
+    MEMORY_LIMIT_UNAVAILABLE_MARKER, PollScope, PruneCandidate, PruneIdentity, Reclaim,
+    RenderedCommand, RunId, STDERR_TAIL_MAX_ENCODED_BYTES, STDERR_TAIL_OUTPUT_BYTES,
+    STDERR_TAIL_SOURCE_BYTES, StateRoot, launch, parse_claim,
 };
+use crate::job::LifecycleJournal;
+#[cfg(unix)]
+use crate::job::LogSlice;
+#[cfg(unix)]
+use crate::render;
+use crate::{contract, job, test_exec};
+use base64::engine::general_purpose;
+#[cfg(unix)]
+use std::env;
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::io::ErrorKind;
+use std::os::unix;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+#[cfg(unix)]
+use std::str;
+#[cfg(unix)]
+use std::time;
+#[cfg(unix)]
+use std::time::SystemTime;
+use std::time::{Duration, Instant};
+use std::{fs, process, thread};
 
 #[test]
 fn prune_candidate_protocol_requires_complete_exact_bounded_frame() {
@@ -34,26 +54,29 @@ fn prune_candidate_protocol_requires_complete_exact_bounded_frame() {
     );
     // Invalid job identifiers must fail the whole frame rather than
     // returning a partial success.
-    assert!(parse_prune_candidates(&frame).is_err());
+    assert!(super::parse_prune_candidates(&frame).is_err());
 
     let valid =
         format!("prune-candidates-v1\ncandidate\t{id}\tcoordinated:{run}\ncount\t1\ncomplete\n");
-    let parsed = parse_prune_candidates(&valid).unwrap();
+    let parsed = super::parse_prune_candidates(&valid).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(
         parsed[0].identity,
         PruneIdentity::Coordinated(RunId::parse(run).unwrap())
     );
-    assert!(parse_prune_candidates(&valid.replace("complete\n", "")).is_err());
-    assert!(parse_prune_candidates(&valid.replace("count\t1", "count\t16385")).is_err());
+    assert!(super::parse_prune_candidates(&valid.replace("complete\n", "")).is_err());
+    assert!(super::parse_prune_candidates(&valid.replace("count\t1", "count\t16385")).is_err());
 }
 
 #[test]
 fn prune_selected_protocol_requires_exact_deletion_count_and_end_frame() {
-    assert_eq!(parse_prune_selected("pruned-v1\t2\ncomplete\n", 2), Ok(2));
-    assert!(parse_prune_selected("pruned-v1\t1\ncomplete\n", 2).is_err());
-    assert!(parse_prune_selected("pruned-v1\t2\n", 2).is_err());
-    assert!(parse_prune_selected("pruned-v1\t2\ncomplete\nextra\n", 2).is_err());
+    assert_eq!(
+        super::parse_prune_selected("pruned-v1\t2\ncomplete\n", 2),
+        Ok(2)
+    );
+    assert!(super::parse_prune_selected("pruned-v1\t1\ncomplete\n", 2).is_err());
+    assert!(super::parse_prune_selected("pruned-v1\t2\n", 2).is_err());
+    assert!(super::parse_prune_selected("pruned-v1\t2\ncomplete\nextra\n", 2).is_err());
 }
 
 #[test]
@@ -64,22 +87,22 @@ fn prune_scripts_keep_identity_and_liveness_guards() {
         job_id: id.clone(),
         identity: PruneIdentity::Legacy,
     };
-    let scan = prune_candidates_script(&root, 7);
+    let scan = super::prune_candidates_script(&root, 7);
     assert!(scan.contains("prune-candidates-v1"));
     assert!(scan.contains("run_identity"));
     assert!(scan.contains("job_id"));
     assert!(scan.contains("-mtime +7"));
     assert!(scan.contains("active/"));
 
-    let selected = prune_selected_script(&root, 7, &[candidate]).unwrap();
+    let selected = super::prune_selected_script(&root, 7, &[candidate]).unwrap();
     assert!(selected.contains(&format!("SD_J='{}'", id.as_str())));
     assert!(selected.contains("[ ! -L \"$SD_D\" ]"));
     assert!(selected.contains("[ ! -e \"$SD_D\" ]"));
     assert!(selected.contains("[ ! -L \"$SD_STATE/jobs\" ]"));
     assert!(selected.contains("[ \"$(sd_identity \"$SD_D\")\" = \"$SD_EXPECTED\" ]"));
-    assert!(prune_selected_script(&root, 7, &[]).is_none());
+    assert!(super::prune_selected_script(&root, 7, &[]).is_none());
     assert!(
-        prune_selected_script(
+        super::prune_selected_script(
             &root,
             7,
             &vec![
@@ -110,21 +133,21 @@ impl InvalidRunMarker {
         }
     }
 
-    fn install(self, path: &std::path::Path) -> std::io::Result<()> {
+    fn install(self, path: &Path) -> io::Result<()> {
         match self {
-            Self::DanglingSymlink => std::os::unix::fs::symlink("missing-marker", path),
-            Self::Directory => std::fs::create_dir(path),
+            Self::DanglingSymlink => unix::fs::symlink("missing-marker", path),
+            Self::Directory => fs::create_dir(path),
         }
     }
 }
 
 #[cfg(unix)]
 struct PruneMarkerFixture {
-    base: std::path::PathBuf,
-    private_dirs: BTreeMap<&'static str, std::path::PathBuf>,
+    base: PathBuf,
+    private_dirs: BTreeMap<&'static str, PathBuf>,
     root: StateRoot,
     job_id: JobId,
-    job_dir: std::path::PathBuf,
+    job_dir: PathBuf,
 }
 
 #[cfg(unix)]
@@ -137,15 +160,15 @@ impl PruneMarkerFixture {
             "machine-a",
         );
         let job_id = job_id();
-        let job_dir = std::path::PathBuf::from(root.job_dir(&job_id));
-        std::fs::create_dir_all(&job_dir).unwrap();
-        std::fs::write(
+        let job_dir = PathBuf::from(root.job_dir(&job_id));
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(
             job_dir.join("meta.json"),
             serde_json::to_vec(&meta()).unwrap(),
         )
         .unwrap();
         let ended = job_dir.join("ended");
-        std::fs::write(&ended, "ended\n").unwrap();
+        fs::write(&ended, "ended\n").unwrap();
         run_fixture_touch(&private_dirs, &ended);
         marker_kind.install(&job_dir.join("run_identity")).unwrap();
         Self {
@@ -169,15 +192,15 @@ impl PruneMarkerFixture {
     }
 
     fn cleanup(self) {
-        std::fs::remove_dir_all(&self.base).expect("remove exclusively owned prune fixture");
+        fs::remove_dir_all(&self.base).expect("remove exclusively owned prune fixture");
         assert!(!self.base.exists(), "owned prune fixture root remains");
     }
 }
 
 #[cfg(unix)]
-fn private_prune_fixture_root(marker_kind: InvalidRunMarker) -> std::path::PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+fn private_prune_fixture_root(marker_kind: InvalidRunMarker) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let temp_root = spacedeck_test_support::scratch_root()
@@ -185,17 +208,16 @@ fn private_prune_fixture_root(marker_kind: InvalidRunMarker) -> std::path::PathB
         .expect("temporary directory must resolve without symlinks");
     let base = temp_root.join(format!(
         "spacedeck-prune-marker-{}-{nonce}-{}",
-        std::process::id(),
+        process::id(),
         marker_kind.label(),
     ));
-    std::fs::create_dir(&base).expect("exclusive private prune fixture root");
-    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
-        .expect("protect prune fixture root");
+    fs::create_dir(&base).expect("exclusive private prune fixture root");
+    fs::set_permissions(&base, Permissions::from_mode(0o700)).expect("protect prune fixture root");
     base
 }
 
 #[cfg(unix)]
-fn private_prune_environment(base: &std::path::Path) -> BTreeMap<&'static str, std::path::PathBuf> {
+fn private_prune_environment(base: &Path) -> BTreeMap<&'static str, PathBuf> {
     let mut private_dirs = BTreeMap::new();
     for (name, relative) in [
         ("HOME", "home"),
@@ -210,8 +232,8 @@ fn private_prune_environment(base: &std::path::Path) -> BTreeMap<&'static str, s
         ("SPACEDECK_TARGET_STATE", "target-state"),
     ] {
         let path = base.join(relative);
-        std::fs::create_dir(&path).expect("create private child environment root");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        fs::create_dir(&path).expect("create private child environment root");
+        fs::set_permissions(&path, Permissions::from_mode(0o700))
             .expect("protect private child environment root");
         private_dirs.insert(name, path);
     }
@@ -219,10 +241,7 @@ fn private_prune_environment(base: &std::path::Path) -> BTreeMap<&'static str, s
 }
 
 #[cfg(unix)]
-fn run_fixture_touch(
-    private_dirs: &BTreeMap<&'static str, std::path::PathBuf>,
-    ended: &std::path::Path,
-) {
+fn run_fixture_touch(private_dirs: &BTreeMap<&'static str, PathBuf>, ended: &Path) {
     let mut touch = Command::new("/usr/bin/touch");
     touch
         .env_clear()
@@ -262,7 +281,7 @@ fn assert_marker_scan_is_unknown(fixture: &PruneMarkerFixture, marker_kind: Inva
     fixture.configure_child(&mut command);
     let output = command
         .arg("-c")
-        .arg(prune_candidates_script(&fixture.root, 7))
+        .arg(super::prune_candidates_script(&fixture.root, 7))
         .output()
         .unwrap();
     assert!(
@@ -270,7 +289,8 @@ fn assert_marker_scan_is_unknown(fixture: &PruneMarkerFixture, marker_kind: Inva
         "{}: {output:?}",
         marker_kind.label()
     );
-    let candidates = parse_prune_candidates(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+    let candidates =
+        super::parse_prune_candidates(str::from_utf8(&output.stdout).unwrap()).unwrap();
     assert_eq!(candidates.len(), 1, "{}", marker_kind.label());
     assert_eq!(
         candidates[0].identity,
@@ -285,7 +305,7 @@ fn assert_marker_deletions_are_refused(
     fixture: &PruneMarkerFixture,
     marker_kind: InvalidRunMarker,
 ) {
-    let selected = prune_selected_script(
+    let selected = super::prune_selected_script(
         &fixture.root,
         7,
         &[PruneCandidate {
@@ -303,7 +323,7 @@ fn assert_marker_deletions_are_refused(
     assert_marker_script_refuses(
         fixture,
         marker_kind,
-        prune_script(&fixture.root, 7),
+        super::prune_script(&fixture.root, 7),
         "compatibility",
     );
     assert!(
@@ -339,29 +359,29 @@ fn job_id() -> JobId {
 #[test]
 fn a_log_read_stops_at_the_size_it_reports() {
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-log-read-grows-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+        .join(format!("spacedeck-log-read-grows-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
-    let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("stdout.log"), b"hello").unwrap();
+    let directory = PathBuf::from(root.job_dir(&job_id()));
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("stdout.log"), b"hello").unwrap();
     let bin = base.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    crate::test_exec::install_wc_that_grows(&bin, &directory.join("stdout.log"), "EXTRA");
+    fs::create_dir_all(&bin).unwrap();
+    test_exec::install_wc_that_grows(&bin, &directory.join("stdout.log"), "EXTRA");
 
-    let script = log_script(&root, &job_id(), false, 0, 4096);
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let script = super::log_script(&root, &job_id(), false, 0, 4096);
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap());
     let output = Command::new("sh")
         .arg("-c")
         .arg(&script)
         .env("PATH", path)
         .output()
         .unwrap();
-    let grew = std::fs::read(directory.join("stdout.log")).unwrap();
-    let _ = std::fs::remove_dir_all(&base);
+    let grew = fs::read(directory.join("stdout.log")).unwrap();
+    let _ = fs::remove_dir_all(&base);
 
     assert_eq!(grew, b"helloEXTRA", "the shim must have appended");
-    let slice = crate::job::LogSlice::parse(std::str::from_utf8(&output.stdout).unwrap(), 0)
+    let slice = LogSlice::parse(str::from_utf8(&output.stdout).unwrap(), 0)
         .expect("a slice of a growing log is well formed");
     assert_eq!(slice.size, 5);
     assert_eq!(slice.data, b"hello");
@@ -375,40 +395,40 @@ fn a_log_read_stops_at_the_size_it_reports() {
 #[test]
 fn a_log_read_waits_out_a_trim_in_progress() {
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-log-read-trim-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+        .join(format!("spacedeck-log-read-trim-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
-    let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("stdout.log"), b"old-head|kept").unwrap();
-    std::fs::write(directory.join("log_generation"), b"1\n").unwrap();
-    std::fs::write(directory.join("log_trimming"), b"").unwrap();
+    let directory = PathBuf::from(root.job_dir(&job_id()));
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("stdout.log"), b"old-head|kept").unwrap();
+    fs::write(directory.join("log_generation"), b"1\n").unwrap();
+    fs::write(directory.join("log_trimming"), b"").unwrap();
     // The watcher finishes while the reader waits: on the reader's first
     // `sleep`, which it reaches only by seeing the marker.
     let bin = base.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    crate::test_exec::install_then_once(
+    fs::create_dir_all(&bin).unwrap();
+    test_exec::install_then_once(
         &bin,
         "sleep",
         &format!(
             "printf kept >{}; rm -f {}",
-            crate::render::sh_quote(&directory.join("stdout.log").to_string_lossy()),
-            crate::render::sh_quote(&directory.join("log_trimming").to_string_lossy()),
+            render::sh_quote(&directory.join("stdout.log").to_string_lossy()),
+            render::sh_quote(&directory.join("log_trimming").to_string_lossy()),
         ),
     );
 
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap());
     let output = Command::new("sh")
         .arg("-c")
-        .arg(log_script(&root, &job_id(), false, 0, 4096))
+        .arg(super::log_script(&root, &job_id(), false, 0, 4096))
         .env("PATH", path)
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base);
 
-    let text = std::str::from_utf8(&output.stdout).unwrap();
+    let text = str::from_utf8(&output.stdout).unwrap();
     assert!(text.starts_with("generation=1\n"), "{text}");
-    let slice = crate::job::LogSlice::parse(text, 0).unwrap();
+    let slice = LogSlice::parse(text, 0).unwrap();
     assert_eq!(slice.data, b"kept", "{text}");
 }
 
@@ -419,39 +439,39 @@ fn a_log_read_waits_out_a_trim_in_progress() {
 #[test]
 fn a_log_read_the_generation_moved_under_is_read_again() {
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-log-read-moved-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+        .join(format!("spacedeck-log-read-moved-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
-    let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = PathBuf::from(root.job_dir(&job_id()));
+    fs::create_dir_all(&directory).unwrap();
     let log = directory.join("stdout.log");
     let generation = directory.join("log_generation");
-    std::fs::write(&log, b"old-head|kept").unwrap();
-    std::fs::write(&generation, b"1\n").unwrap();
+    fs::write(&log, b"old-head|kept").unwrap();
+    fs::write(&generation, b"1\n").unwrap();
     let bin = base.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    crate::test_exec::install_then_once(
+    fs::create_dir_all(&bin).unwrap();
+    test_exec::install_then_once(
         &bin,
         "wc",
         &format!(
             "printf 2 >{}; printf kept >{}",
-            crate::render::sh_quote(&generation.to_string_lossy()),
-            crate::render::sh_quote(&log.to_string_lossy()),
+            render::sh_quote(&generation.to_string_lossy()),
+            render::sh_quote(&log.to_string_lossy()),
         ),
     );
 
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap());
     let output = Command::new("sh")
         .arg("-c")
-        .arg(log_script(&root, &job_id(), false, 0, 4096))
+        .arg(super::log_script(&root, &job_id(), false, 0, 4096))
         .env("PATH", path)
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base);
 
-    let text = std::str::from_utf8(&output.stdout).unwrap();
+    let text = str::from_utf8(&output.stdout).unwrap();
     assert!(text.starts_with("generation=2\n"), "{text}");
-    let slice = crate::job::LogSlice::parse(text, 0).unwrap();
+    let slice = LogSlice::parse(text, 0).unwrap();
     assert_eq!(slice.size, 4, "{text}");
     assert_eq!(slice.data, b"kept", "{text}");
 }
@@ -463,7 +483,7 @@ fn a_log_read_at_the_top_of_the_offset_range_asks_for_the_end_and_not_the_start(
     // file — the request for "anything after the end" would have returned
     // the log from the beginning, on every face that takes an offset.
     let root = StateRoot::new("/home/a", "machine");
-    let script = log_script(&root, &job_id(), false, u64::MAX, 4096);
+    let script = super::log_script(&root, &job_id(), false, u64::MAX, 4096);
     assert!(
         script.contains(&format!("tail -c +{}", u64::MAX)),
         "{script}"
@@ -473,7 +493,7 @@ fn a_log_read_at_the_top_of_the_offset_range_asks_for_the_end_and_not_the_start(
 
 fn meta() -> JobMeta {
     JobMeta {
-        schema: crate::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         run_id: None,
         job_id: job_id(),
         manifest_id: None,
@@ -495,13 +515,13 @@ fn meta() -> JobMeta {
 #[test]
 fn a_tilde_cwd_resolves_against_the_target_home() {
     let home = spacedeck_test_support::scratch("cwd-home");
-    std::fs::create_dir_all(home.join("ws rs/it's")).unwrap();
+    fs::create_dir_all(home.join("ws rs/it's")).unwrap();
     let odd = "$HOME `false` \n $(false)";
-    std::fs::create_dir_all(home.join(odd)).unwrap();
+    fs::create_dir_all(home.join(odd)).unwrap();
     let resolve = |cwd: &str| {
         let output = Command::new("/bin/dash")
             .arg("-c")
-            .arg(format!("cd -- {} && pwd -P", cd_target(cwd)))
+            .arg(format!("cd -- {} && pwd -P", super::cd_target(cwd)))
             .env("HOME", &home)
             .current_dir(&home)
             .output()
@@ -530,7 +550,7 @@ fn a_tilde_cwd_resolves_against_the_target_home() {
     // `~user` and a tilde that is not leading stay literal.
     assert!(!resolve("~nobody-spacedeck").0);
     assert!(!resolve("ws rs/~").0);
-    std::fs::remove_dir_all(&home).unwrap();
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn spec() -> LaunchSpec {
@@ -543,25 +563,25 @@ fn spec() -> LaunchSpec {
 }
 
 /// Writes an executable fake tool `name` into `dir`.
-fn install_fake(dir: &std::path::Path, name: &str, body: &str) {
+fn install_fake(dir: &Path, name: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let file = dir.join(name);
-    std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o700)).unwrap();
 }
 
 /// The payload's own order: select on the inventory PATH, then let the
 /// job's environment replace PATH and enter the job's cwd, then run the
 /// bounded command.
-fn memory_payload(job_path: Option<&std::path::Path>) -> String {
+fn memory_payload(job_path: Option<&Path>) -> String {
     let job_path = job_path.map_or_else(String::new, |path| {
-        format!("export PATH={}\n", sh_quote(path.to_str().unwrap()))
+        format!("export PATH={}\n", render::sh_quote(path.to_str().unwrap()))
     });
     format!(
         "{}\n{job_path}cd /\n{}",
-        memory_backend_selection(),
-        render_payload_command(Some(1024 * 1024), "printf payload")
+        super::memory_backend_selection(),
+        super::render_payload_command(Some(1024 * 1024), "printf payload")
     )
 }
 
@@ -570,10 +590,10 @@ fn memory_payload(job_path: Option<&std::path::Path>) -> String {
 /// The chosen fake records its arguments in `$PATH_MARKER` and runs the
 /// wrapped `sh -c` with `/bin/sh` itself: the PATH it inherits holds only
 /// the fakes.
-fn memory_backends(root: &std::path::Path) -> [std::path::PathBuf; 3] {
+fn memory_backends(root: &Path) -> [PathBuf; 3] {
     let dirs = ["systemd", "fallback", "neither"].map(|name| root.join(name));
     for dir in &dirs {
-        std::fs::create_dir(dir).unwrap();
+        fs::create_dir(dir).unwrap();
     }
     let [systemd, fallback, _] = &dirs;
     install_fake(systemd, "systemctl", "exit 0");
@@ -599,13 +619,8 @@ fn memory_backends(root: &std::path::Path) -> [std::path::PathBuf; 3] {
 
 /// Runs `script` under dash with `path` as PATH from `cwd`; returns the
 /// output and the arguments the chosen fake recorded.
-fn run_memory_payload(
-    script: &str,
-    path: &std::ffi::OsStr,
-    cwd: &std::path::Path,
-    marker: &std::path::Path,
-) -> (std::process::Output, String) {
-    let _ = std::fs::remove_file(marker);
+fn run_memory_payload(script: &str, path: &OsStr, cwd: &Path, marker: &Path) -> (Output, String) {
+    let _ = fs::remove_file(marker);
     let output = Command::new("/bin/dash")
         .arg("-c")
         .arg(script)
@@ -614,7 +629,7 @@ fn run_memory_payload(
         .env("PATH_MARKER", marker)
         .output()
         .unwrap();
-    let recorded = std::fs::read_to_string(marker).unwrap_or_default();
+    let recorded = fs::read_to_string(marker).unwrap_or_default();
     (output, recorded)
 }
 
@@ -655,10 +670,10 @@ fn memory_limit_launch_renders_both_backends_and_refuses_without_either() {
         "{payload_refused:?}"
     );
     assert_eq!(
-        render_payload_command(None, "echo original"),
+        super::render_payload_command(None, "echo original"),
         "echo original"
     );
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -673,7 +688,7 @@ fn memory_limit_payload_prefers_systemd_and_falls_back_to_prlimit() {
         assert_eq!(output.stdout, b"payload");
         assert!(recorded.contains(expected), "{recorded}");
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -682,8 +697,8 @@ fn memory_limit_payload_keeps_the_tool_chosen_on_the_inventory_path() {
     let [_, fallback, _] = memory_backends(&root);
     let marker = root.join("called");
     let bare = root.join("bare");
-    std::fs::create_dir(&bare).unwrap();
-    std::os::unix::fs::symlink("/bin/sh", bare.join("sh")).unwrap();
+    fs::create_dir(&bare).unwrap();
+    unix::fs::symlink("/bin/sh", bare.join("sh")).unwrap();
     for (script, path) in [
         // A job that replaces PATH keeps the bound chosen on the inventory
         // PATH: the payload runs the chosen tool by absolute path rather
@@ -691,14 +706,14 @@ fn memory_limit_payload_keeps_the_tool_chosen_on_the_inventory_path() {
         (memory_payload(Some(&bare)), fallback.as_os_str()),
         // A tool found through a relative PATH entry still runs after the
         // payload has left the directory the lookup ran in.
-        (memory_payload(None), std::ffi::OsStr::new("fallback")),
+        (memory_payload(None), OsStr::new("fallback")),
     ] {
         let (output, recorded) = run_memory_payload(&script, path, &root, &marker);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"payload");
         assert!(recorded.contains("--as=1048576"), "{recorded}");
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -706,7 +721,7 @@ fn launch_spec_run_id_builder_sets_the_metadata_version_fence() {
     let run_id =
         RunId::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
     let spec = spec().with_run_id(run_id.clone());
-    assert_eq!(spec.meta.schema, crate::job::JOB_META_V2_SCHEMA);
+    assert_eq!(spec.meta.schema, job::JOB_META_V2_SCHEMA);
     assert_eq!(spec.meta.run_id.as_ref(), Some(&run_id));
     assert!(spec.meta.is_supported_version());
     let rendered = launch(&spec).unwrap();
@@ -720,12 +735,12 @@ fn launch_spec_run_id_builder_sets_the_metadata_version_fence() {
 fn dead_process_group() -> u32 {
     let marker = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-dead-pgid-{}-{}-{}",
-        std::process::id(),
+        process::id(),
         job_id().as_str(),
         DEAD_PGID_MARKER.fetch_add(1, Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_file(&marker);
-    let marker_text = sh_quote(marker.to_str().unwrap());
+    let _ = fs::remove_file(&marker);
+    let marker_text = render::sh_quote(marker.to_str().unwrap());
     let mut child = Command::new("setsid")
         .args([
             "sh",
@@ -734,11 +749,11 @@ fn dead_process_group() -> u32 {
         ])
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !marker.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
     }
-    let pgid = std::fs::read_to_string(&marker)
+    let pgid = fs::read_to_string(&marker)
         .unwrap()
         .trim()
         .parse::<u32>()
@@ -748,7 +763,7 @@ fn dead_process_group() -> u32 {
         .arg(format!("kill -KILL -{pgid}"))
         .status();
     let _ = child.wait();
-    std::fs::remove_file(marker).unwrap();
+    fs::remove_file(marker).unwrap();
     pgid
 }
 
@@ -760,9 +775,9 @@ fn dead_process_group() -> u32 {
 fn parses(script: &str) -> bool {
     let mut child = Command::new("sh")
         .arg("-n")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     {
@@ -798,7 +813,7 @@ fn the_poll_reads_a_job_s_status_after_its_liveness_and_not_before() {
     // Last is safe in a way first is not: a status only moves forwards, so
     // one read after the liveness checks is either the same or terminal,
     // and a terminal status is what `reconcile` trusts first.
-    let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
+    let script = super::poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
 
     let status_read = script.find("SD_ST=$(cat").expect("the poll reads a status");
     // One interpreter probes the group and then the supervisor, and the
@@ -837,19 +852,19 @@ fn a_gpu_process_of_ours_is_not_a_foreign_one() {
     // every one of our own workers a stranger and refuse the whole host.
     let mine_and_theirs = "mine\t100\nmine\t200\ngpu\t100\ngpu\t100\ngpu\t999\n";
     assert_eq!(
-        parse_foreign_gpu(mine_and_theirs),
+        super::parse_foreign_gpu(mine_and_theirs),
         1,
         "distinct groups, not processes: two workers of one neighbour are \
              one neighbour"
     );
 
     // Every card busy with our own work is not a reason to refuse a host.
-    assert_eq!(parse_foreign_gpu("mine\t100\ngpu\t100\n"), 0);
+    assert_eq!(super::parse_foreign_gpu("mine\t100\ngpu\t100\n"), 0);
     // A host with no GPUs, or an idle one, answers the same way.
-    assert_eq!(parse_foreign_gpu("mine\t100\n"), 0);
-    assert_eq!(parse_foreign_gpu(""), 0);
+    assert_eq!(super::parse_foreign_gpu("mine\t100\n"), 0);
+    assert_eq!(super::parse_foreign_gpu(""), 0);
     // And a card busy with nothing of ours is entirely foreign.
-    assert_eq!(parse_foreign_gpu("gpu\t7\ngpu\t8\n"), 2);
+    assert_eq!(super::parse_foreign_gpu("gpu\t7\ngpu\t8\n"), 2);
 }
 
 #[test]
@@ -859,16 +874,16 @@ fn the_foreign_gpu_probe_fails_when_nvidia_smi_does() {
     // group was read is simply gone, though, and must not fail the probe
     // by being the loop's last test.
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-gpu-probe-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+        .join(format!("spacedeck-gpu-probe-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::under(base.to_str().unwrap(), "machine");
     let probe = |name: &str, nvidia_smi: &str| {
         let bin = base.join(name);
-        std::fs::create_dir_all(&bin).unwrap();
-        crate::test_exec::install_executable(bin.join("nvidia-smi"), nvidia_smi);
+        fs::create_dir_all(&bin).unwrap();
+        test_exec::install_executable(bin.join("nvidia-smi"), nvidia_smi);
         Command::new("sh")
             .arg("-c")
-            .arg(foreign_gpu_script(&root))
+            .arg(super::foreign_gpu_script(&root))
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .output()
             .unwrap()
@@ -894,10 +909,10 @@ fn the_foreign_gpu_probe_fails_when_nvidia_smi_does() {
         String::from_utf8_lossy(&vanished.stderr)
     );
     assert_eq!(
-        parse_foreign_gpu(&String::from_utf8_lossy(&vanished.stdout)),
+        super::parse_foreign_gpu(&String::from_utf8_lossy(&vanished.stdout)),
         0
     );
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -908,18 +923,18 @@ fn the_outcome_read_decodes_what_the_payload_printed() {
     // which is arbitrary bytes and routinely contains the delimiters a
     // plainer encoding would use — `checkpoint: /path/with=signs`.
     let line = "result: 0.42\tcheckpoint=/tmp/a=b";
-    let encoded = base64::engine::general_purpose::STANDARD.encode(line);
+    let encoded = general_purpose::STANDARD.encode(line);
     let id = job_id();
-    let schema = crate::job::LIFECYCLE_EVENT_SCHEMA;
+    let schema = job::LIFECYCLE_EVENT_SCHEMA;
     let journal = format!(
         "{{\"schema\":\"{schema}\",\"event\":\"supervisor_started\",\"job_id\":\"{id}\"}}\n\
              garbage\n"
     );
-    let parsed = parse_outcome(
+    let parsed = super::parse_outcome(
         &format!(
             "result_line={encoded}\nstarted_at=\nended_at={}\nevents={}\n",
-            base64::engine::general_purpose::STANDARD.encode("2026-08-22T10:00:00Z"),
-            base64::engine::general_purpose::STANDARD.encode(journal),
+            general_purpose::STANDARD.encode("2026-08-22T10:00:00Z"),
+            general_purpose::STANDARD.encode(journal),
         ),
         &id,
     );
@@ -933,9 +948,9 @@ fn the_outcome_read_decodes_what_the_payload_printed() {
     assert_eq!(parsed.events.events.len(), 1);
     assert_eq!(parsed.events.events[0].event, "supervisor_started");
     assert_eq!(parsed.events.skipped, 1);
-    let empty = parse_outcome("", &id);
+    let empty = super::parse_outcome("", &id);
     assert_eq!(empty.result_line, None);
-    assert_eq!(empty.events, crate::job::LifecycleJournal::default());
+    assert_eq!(empty.events, LifecycleJournal::default());
     assert_eq!(empty.stderr_tail, None);
     assert!(!empty.stderr_tail_truncated);
 }
@@ -948,16 +963,16 @@ fn the_stderr_tail_parser_keeps_complete_bounded_lines() {
     let response = |bytes: &[u8], source_truncated: bool| {
         format!(
             "stderr_tail={}\nstderr_tail_truncated={}\n",
-            base64::engine::general_purpose::STANDARD.encode(bytes),
+            general_purpose::STANDARD.encode(bytes),
             usize::from(source_truncated)
         )
     };
 
-    let old = parse_outcome("started_at=\n", &id);
+    let old = super::parse_outcome("started_at=\n", &id);
     assert_eq!(old.stderr_tail, None);
     assert!(!old.stderr_tail_truncated);
 
-    let empty = parse_outcome(&response(b"", false), &id);
+    let empty = super::parse_outcome(&response(b"", false), &id);
     assert_eq!(empty.stderr_tail.as_deref(), Some(""));
     assert!(!empty.stderr_tail_truncated);
 
@@ -965,7 +980,7 @@ fn the_stderr_tail_parser_keeps_complete_bounded_lines() {
         writeln!(text, "diagnostic-{index}").unwrap();
         text
     });
-    let parsed = parse_outcome(&response(source.as_bytes(), false), &id);
+    let parsed = super::parse_outcome(&response(source.as_bytes(), false), &id);
     let expected: String = (1..21).fold(String::new(), |mut text, index| {
         writeln!(text, "diagnostic-{index}").unwrap();
         text
@@ -974,19 +989,19 @@ fn the_stderr_tail_parser_keeps_complete_bounded_lines() {
     assert!(parsed.stderr_tail_truncated);
 
     let exact = vec![b'x'; STDERR_TAIL_OUTPUT_BYTES];
-    let parsed = parse_outcome(&response(&exact, false), &id);
+    let parsed = super::parse_outcome(&response(&exact, false), &id);
     let expected_exact = "x".repeat(STDERR_TAIL_OUTPUT_BYTES);
     assert_eq!(parsed.stderr_tail.as_deref(), Some(expected_exact.as_str()));
     assert!(!parsed.stderr_tail_truncated);
 
     let over = vec![b'x'; STDERR_TAIL_SOURCE_BYTES];
-    let parsed = parse_outcome(&response(&over, false), &id);
+    let parsed = super::parse_outcome(&response(&over, false), &id);
     assert_eq!(parsed.stderr_tail.as_deref(), Some(""));
     assert!(parsed.stderr_tail_truncated);
 
     let mut invalid = vec![0xff; 1400];
     invalid.extend_from_slice(b"\nlast\n");
-    let parsed = parse_outcome(&response(&invalid, false), &id);
+    let parsed = super::parse_outcome(&response(&invalid, false), &id);
     assert_eq!(parsed.stderr_tail.as_deref(), Some("last\n"));
     assert!(parsed.stderr_tail_truncated);
     assert!(
@@ -996,7 +1011,7 @@ fn the_stderr_tail_parser_keeps_complete_bounded_lines() {
             .is_some_and(|tail| tail.len() <= STDERR_TAIL_OUTPUT_BYTES)
     );
 
-    let parsed = parse_outcome(&response(b"partial-leading\nknown\n", true), &id);
+    let parsed = super::parse_outcome(&response(b"partial-leading\nknown\n", true), &id);
     assert_eq!(parsed.stderr_tail.as_deref(), Some("known\n"));
     assert!(parsed.stderr_tail_truncated);
 
@@ -1004,7 +1019,7 @@ fn the_stderr_tail_parser_keeps_complete_bounded_lines() {
         "stderr_tail={}\nstderr_tail_truncated=0\n",
         "A".repeat(STDERR_TAIL_MAX_ENCODED_BYTES + 1)
     );
-    let parsed = parse_outcome(&oversized, &id);
+    let parsed = super::parse_outcome(&oversized, &id);
     assert_eq!(parsed.stderr_tail, None);
     assert!(!parsed.stderr_tail_truncated);
 }
@@ -1019,25 +1034,23 @@ fn the_outcome_script_reads_the_journal_as_a_bounded_tail() {
     use crate::render::WireCommand;
     use std::path::PathBuf;
 
-    let base = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-outcome-events-tail-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-outcome-events-tail-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::new(base.to_str().unwrap(), "machine");
     let id = job_id();
     let directory = PathBuf::from(root.job_dir(&id));
-    std::fs::create_dir_all(&directory).unwrap();
+    fs::create_dir_all(&directory).unwrap();
     let tmp = base.join("tmp");
-    std::fs::create_dir_all(&tmp).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
     let line = |event: &str| {
         format!(
             "{{\"schema\":\"{}\",\"event\":\"{event}\",\"job_id\":\"{id}\"}}\n",
-            crate::job::LIFECYCLE_EVENT_SCHEMA
+            job::LIFECYCLE_EVENT_SCHEMA
         )
     };
     let read = || {
-        let wire = WireCommand::default().render(&outcome_script(&root, &id));
+        let wire = WireCommand::default().render(&super::outcome_script(&root, &id));
         let output = Command::new("sh")
             .arg("-c")
             .arg(wire)
@@ -1049,31 +1062,31 @@ fn the_outcome_script_reads_the_journal_as_a_bounded_tail() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        parse_outcome(&String::from_utf8(output.stdout).unwrap(), &id).events
+        super::parse_outcome(&String::from_utf8(output.stdout).unwrap(), &id).events
     };
-    let cap = usize::try_from(crate::job::LIFECYCLE_EVENT_CAP_BYTES).unwrap();
+    let cap = usize::try_from(job::LIFECYCLE_EVENT_CAP_BYTES).unwrap();
 
     // One damaged line far longer than the cap, then a good one.
     let mut damaged = vec![b'x'; 2 * cap];
     damaged.push(b'\n');
     damaged.extend_from_slice(line("supervisor_started").as_bytes());
-    std::fs::write(directory.join("events.jsonl"), damaged).unwrap();
+    fs::write(directory.join("events.jsonl"), damaged).unwrap();
     let journal = read();
     let names: Vec<&str> = journal.events.iter().map(|e| e.event.as_str()).collect();
     assert_eq!(names, ["supervisor_started"]);
     assert_eq!(journal.skipped, 0, "the cut line must not reach the parser");
 
     let whole = format!("{}{}", line("supervisor_started"), line("payload_started"));
-    std::fs::write(directory.join("events.jsonl"), whole).unwrap();
+    fs::write(directory.join("events.jsonl"), whole).unwrap();
     let journal = read();
     assert_eq!(journal.events.len(), 2);
     assert_eq!(journal.skipped, 0);
 
-    std::fs::remove_file(directory.join("events.jsonl")).unwrap();
+    fs::remove_file(directory.join("events.jsonl")).unwrap();
     let journal = read();
     assert!(journal.events.is_empty() && journal.skipped == 0);
 
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[cfg(unix)]
@@ -1083,33 +1096,28 @@ fn the_isolated_outcome_script_reads_a_bounded_stderr_tail() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    let base = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-outcome-stderr-tail-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-outcome-stderr-tail-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::new(base.to_str().unwrap(), "machine");
     let id = job_id();
     let directory = PathBuf::from(root.job_dir(&id));
-    std::fs::create_dir_all(&directory).unwrap();
+    fs::create_dir_all(&directory).unwrap();
     let tmp = base.join("tmp");
-    std::fs::create_dir_all(&tmp).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
     let source: String = (0..25).fold(String::new(), |mut text, index| {
         writeln!(text, "diagnostic-{index}").unwrap();
         text
     });
-    std::fs::write(directory.join("stderr.log"), source).unwrap();
+    fs::write(directory.join("stderr.log"), source).unwrap();
     let sentinel = base.join("sentinel");
-    std::fs::write(&sentinel, b"untouched").unwrap();
-    let planted = directory.join(format!(
-        ".spacedeck-outcome-stderr-tail.{}",
-        std::process::id()
-    ));
-    std::os::unix::fs::symlink(&sentinel, &planted).unwrap();
-    std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o555)).unwrap();
+    fs::write(&sentinel, b"untouched").unwrap();
+    let planted = directory.join(format!(".spacedeck-outcome-stderr-tail.{}", process::id()));
+    unix::fs::symlink(&sentinel, &planted).unwrap();
+    fs::set_permissions(&directory, PermissionsExt::from_mode(0o555)).unwrap();
 
     let run = || {
-        let wire = WireCommand::default().render(&outcome_script(&root, &id));
+        let wire = WireCommand::default().render(&super::outcome_script(&root, &id));
         let output = Command::new("sh")
             .arg("-c")
             .arg(wire)
@@ -1124,29 +1132,29 @@ fn the_isolated_outcome_script_reads_a_bounded_stderr_tail() {
         String::from_utf8(output.stdout).unwrap()
     };
     let stdout = run();
-    let parsed = parse_outcome(&stdout, &id);
+    let parsed = super::parse_outcome(&stdout, &id);
     let expected: String = (5..25).fold(String::new(), |mut text, index| {
         writeln!(text, "diagnostic-{index}").unwrap();
         text
     });
     assert_eq!(parsed.stderr_tail.as_deref(), Some(expected.as_str()));
     assert!(parsed.stderr_tail_truncated);
-    assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
     assert!(planted.exists());
-    std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o755)).unwrap();
+    fs::set_permissions(&directory, PermissionsExt::from_mode(0o755)).unwrap();
 
-    std::fs::remove_file(directory.join("stderr.log")).unwrap();
-    let missing = parse_outcome(&run(), &id);
+    fs::remove_file(directory.join("stderr.log")).unwrap();
+    let missing = super::parse_outcome(&run(), &id);
     assert_eq!(missing.stderr_tail, None);
     assert!(!missing.stderr_tail_truncated);
 
-    std::fs::write(directory.join("stderr.log"), b"").unwrap();
-    let empty = parse_outcome(&run(), &id);
+    fs::write(directory.join("stderr.log"), b"").unwrap();
+    let empty = super::parse_outcome(&run(), &id);
     assert_eq!(empty.stderr_tail.as_deref(), Some(""));
     assert!(!empty.stderr_tail_truncated);
-    assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
+    assert!(fs::read_dir(&tmp).unwrap().next().is_none());
 
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 #[test]
@@ -1158,11 +1166,15 @@ fn every_generated_script_parses_as_posix_sh() {
     assert!(parses(&launch(&spec).unwrap().script));
     spec.log_cap_bytes = 0;
     assert!(parses(&launch(&spec).unwrap().script));
-    assert!(parses(&poll_script(&root, &[job_id()], PollScope::Active)));
-    assert!(parses(&poll_script(&root, &[], PollScope::All)));
-    assert!(parses(&claim_slots_script(&root, &job_id(), 2, 8)));
-    assert!(parses(&foreign_gpu_script(&root)));
-    assert!(parses(&outcome_script(&root, &job_id())));
+    assert!(parses(&super::poll_script(
+        &root,
+        &[job_id()],
+        PollScope::Active
+    )));
+    assert!(parses(&super::poll_script(&root, &[], PollScope::All)));
+    assert!(parses(&super::claim_slots_script(&root, &job_id(), 2, 8)));
+    assert!(parses(&super::foreign_gpu_script(&root)));
+    assert!(parses(&super::outcome_script(&root, &job_id())));
 }
 
 #[test]
@@ -1170,12 +1182,12 @@ fn the_generated_payload_and_supervisor_parse_on_their_own() {
     // They are written to files and run by a fresh `sh`, so a syntax error
     // in one of them would not be caught by parsing the launcher.
     let spec = spec();
-    assert!(parses(&payload_script(&spec).unwrap()));
-    assert!(parses(&supervisor_script(&spec)));
-    let mut degraded = spec.clone();
+    assert!(parses(&super::payload_script(&spec).unwrap()));
+    assert!(parses(&super::supervisor_script(&spec)));
+    let mut degraded = spec;
     degraded.setsid_wait = false;
-    assert!(parses(&payload_script(&degraded).unwrap()));
-    assert!(parses(&supervisor_script(&degraded)));
+    assert!(parses(&super::payload_script(&degraded).unwrap()));
+    assert!(parses(&super::supervisor_script(&degraded)));
 }
 
 #[test]
@@ -1186,14 +1198,14 @@ fn a_failed_supervisor_handoff_records_lost_and_returns_its_lease() {
     use std::path::PathBuf;
 
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-launch-failure-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
+        .join(format!("spacedeck-launch-failure-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
     let root = StateRoot::under(base.to_str().unwrap(), "machine");
     let id = job_id();
     let claim = Command::new("sh")
         .arg("-c")
-        .arg(claim_slots_script(&root, &id, 1, 1))
+        .arg(super::claim_slots_script(&root, &id, 1, 1))
         .output()
         .unwrap();
     assert!(
@@ -1211,9 +1223,9 @@ fn a_failed_supervisor_handoff_records_lost_and_returns_its_lease() {
     launch_spec.log_cap_bytes = 0;
 
     let fake_bin = base.join("bin");
-    std::fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
     let fake_setsid = fake_bin.join("setsid");
-    crate::test_exec::install_executable(&fake_setsid, "#!/bin/sh\nexit 1\n");
+    test_exec::install_executable(&fake_setsid, "#!/bin/sh\nexit 1\n");
     let path = format!("{}:/usr/bin:/bin", fake_bin.display());
     let out = Command::new("sh")
         .arg("-c")
@@ -1232,7 +1244,7 @@ fn a_failed_supervisor_handoff_records_lost_and_returns_its_lease() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert_eq!(
-        std::fs::read_to_string(PathBuf::from(root.job_dir(&id)).join("status")).unwrap(),
+        fs::read_to_string(PathBuf::from(root.job_dir(&id)).join("status")).unwrap(),
         "lost\n"
     );
     assert!(!PathBuf::from(root.active_entry(&id)).exists());
@@ -1247,7 +1259,7 @@ fn a_failed_supervisor_handoff_records_lost_and_returns_its_lease() {
             .join(id.as_str())
             .exists()
     );
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1262,11 +1274,11 @@ fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
     use std::time::{Duration, Instant};
 
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-same-id-gpu-race-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+        .join(format!("spacedeck-same-id-gpu-race-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::under(base.to_str().unwrap(), "machine");
     let id = job_id();
-    let claim = claim_slots_script(&root, &id, 1, 2);
+    let claim = super::claim_slots_script(&root, &id, 1, 2);
 
     let mut claimers = Vec::new();
     for _ in 0..2 {
@@ -1274,8 +1286,8 @@ fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
             Command::new("sh")
                 .arg("-c")
                 .arg(&claim)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
@@ -1323,9 +1335,9 @@ fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
     let mut winner = Command::new("sh")
         .arg("-c")
         .arg(delayed_script)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     winner.stdin.take().unwrap().write_all(&[]).unwrap();
@@ -1333,7 +1345,7 @@ fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
     let job_dir = PathBuf::from(root.job_dir(&id));
     let deadline = Instant::now() + Duration::from_secs(3);
     while !job_dir.is_dir() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     assert!(job_dir.is_dir(), "winner never claimed its job directory");
     assert!(
@@ -1347,10 +1359,10 @@ fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
         String::from_utf8_lossy(&loser.stdout).trim(),
         "result=existing"
     );
-    let held_children = std::fs::read_dir(root.path().to_owned() + "/slots")
+    let held_children = fs::read_dir(root.path().to_owned() + "/slots")
         .unwrap()
         .filter_map(Result::ok)
-        .filter_map(|slot| std::fs::read_dir(slot.path()).ok())
+        .filter_map(|slot| fs::read_dir(slot.path()).ok())
         .flat_map(|children| children.filter_map(Result::ok))
         .filter(|child| child.file_name() == id.as_str())
         .count();
@@ -1367,16 +1379,16 @@ fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
     assert!(winner_output.status.success(), "{winner_output:?}");
     let release_deadline = Instant::now() + Duration::from_secs(8);
     while slots[0].is_empty() && Instant::now() < release_deadline {
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     while PathBuf::from(&slots[0]).exists() && Instant::now() < release_deadline {
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     assert!(
         !PathBuf::from(&slots[0]).exists(),
         "winner lease was not released after terminal completion"
     );
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1392,7 +1404,7 @@ fn the_supervisor_detaches_its_standard_descriptors() {
 fn the_payload_runs_in_a_second_session() {
     // Cancellation kills the payload's group. A supervisor sharing that
     // group would be killed by the cancel it is meant to record.
-    let supervisor = supervisor_script(&spec());
+    let supervisor = super::supervisor_script(&spec());
     assert!(supervisor.contains("setsid --wait sh \"$SD_DIR/payload.sh\""));
 }
 
@@ -1403,10 +1415,10 @@ fn a_killing_record_without_a_code_never_writes_a_bare_exited() {
     // write `exited:` with nothing after the colon; it must demand a code,
     // exactly as the default arm does, and otherwise let the controller
     // state classify the outcome.
-    for supervisor in [supervisor_script(&spec()), {
+    for supervisor in [super::supervisor_script(&spec()), {
         let mut degraded = spec();
         degraded.setsid_wait = false;
-        supervisor_script(&degraded)
+        super::supervisor_script(&degraded)
     }] {
         assert!(
                 supervisor.contains(
@@ -1430,7 +1442,7 @@ fn the_drain_never_probes_group_zero_and_leaves_with_its_directory() {
     // controller state it can never read.
     let mut uncapped = spec();
     uncapped.log_cap_bytes = 0;
-    let supervisor = supervisor_script(&uncapped);
+    let supervisor = super::supervisor_script(&uncapped);
     assert!(
         supervisor.contains(
             "  ''|0*|*[!0-9]*) : ;;\n  *)\n    while :; do\n      [ -d \"$SD_DIR\" ] || exit 0\n"
@@ -1439,7 +1451,7 @@ fn the_drain_never_probes_group_zero_and_leaves_with_its_directory() {
     );
     let mut capped = spec();
     capped.log_cap_bytes = 4096;
-    let capped = supervisor_script(&capped);
+    let capped = super::supervisor_script(&capped);
     assert!(
             capped.contains("if [ ! -d \"$SD_DIR\" ]; then\n        trap '' TERM\n        kill -TERM 0 2>/dev/null || true\n        wait \"$SD_WATCH\" 2>/dev/null || true\n        trap - TERM\n        exit 0\n      fi"),
             "{capped}"
@@ -1451,7 +1463,7 @@ fn the_supervisor_never_asks_setsid_to_fork() {
     // `--fork` makes `wait` return immediately, so the supervisor records
     // exited:0 while the payload runs on and the slot is released under a
     // live GPU job.
-    let supervisor = supervisor_script(&spec());
+    let supervisor = super::supervisor_script(&spec());
     assert!(!supervisor.contains("--fork"), "{supervisor}");
 }
 
@@ -1459,7 +1471,7 @@ fn the_supervisor_never_asks_setsid_to_fork() {
 fn the_payload_is_never_a_pipeline() {
     // `$?` would become the filter's status. /bin/sh is dash on Debian and
     // Ubuntu, dash has no pipefail, and every job would record exited:0.
-    let payload = payload_script(&spec()).unwrap();
+    let payload = super::payload_script(&spec()).unwrap();
     assert!(
         payload.lines().any(|line| line.trim() == "'sleep' '1'"),
         "{payload}"
@@ -1472,7 +1484,7 @@ fn the_payload_resets_the_signal_dispositions_it_inherited() {
     // Backgrounding sets SIGINT and SIGQUIT to ignore in a POSIX shell, and
     // an ignored disposition survives exec — the payload would inherit a
     // permanently deaf Ctrl-C.
-    let payload = payload_script(&spec()).unwrap();
+    let payload = super::payload_script(&spec()).unwrap();
     assert!(payload.contains("trap - HUP INT QUIT"), "{payload}");
 }
 
@@ -1490,7 +1502,7 @@ fn secrets_never_appear_in_the_command_string() {
         "{}",
         launch.script
     );
-    let payload = String::from_utf8(launch.stdin.clone()).unwrap();
+    let payload = String::from_utf8(launch.stdin).unwrap();
     assert!(payload.starts_with("WANDB_API_KEY="));
     assert!(payload.ends_with('\0'));
     assert!(!payload.contains("s3cret-value"), "the value is encoded");
@@ -1499,12 +1511,12 @@ fn secrets_never_appear_in_the_command_string() {
 #[test]
 fn reclaim_parser_preserves_unknown_liveness_and_prepublication_results() {
     assert_eq!(
-        parse_reclaim("result=owner_unknown\n"),
+        super::parse_reclaim("result=owner_unknown\n"),
         Reclaim::OwnerUnknown
     );
-    assert_eq!(parse_reclaim("result=not_lost\n"), Reclaim::NotLost);
+    assert_eq!(super::parse_reclaim("result=not_lost\n"), Reclaim::NotLost);
     assert!(
-        reclaim_slot_script(&StateRoot::new("/h", "m"), "/h/slot", &job_id(), "tomb")
+        super::reclaim_slot_script(&StateRoot::new("/h", "m"), "/h/slot", &job_id(), "tomb")
             .contains("os.killpg")
     );
 }
@@ -1512,23 +1524,24 @@ fn reclaim_parser_preserves_unknown_liveness_and_prepublication_results() {
 #[test]
 fn reclaiming_a_lost_tenant_preserves_live_sibling_reservations() {
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-reclaim-tenant-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+        .join(format!("spacedeck-reclaim-tenant-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::under(base.to_str().unwrap(), "machine");
-    let tenants = std::path::Path::new(root.path()).join("tenants");
+    let tenants = Path::new(root.path()).join("tenants");
     let owner = job_id();
-    std::fs::create_dir_all(tenants.join(owner.as_str())).unwrap();
-    std::fs::create_dir_all(tenants.join("live-sibling")).unwrap();
+    fs::create_dir_all(tenants.join(owner.as_str())).unwrap();
+    fs::create_dir_all(tenants.join("live-sibling")).unwrap();
     let job_dir_path = root.job_dir(&owner);
-    let job_dir = std::path::Path::new(&job_dir_path);
-    std::fs::create_dir_all(job_dir).unwrap();
-    std::fs::write(job_dir.join("status"), "lost\n").unwrap();
-    std::fs::write(job_dir.join("pgid"), format!("{}\n", dead_process_group())).unwrap();
-    let script = reclaim_slot_script(&root, tenants.to_str().unwrap(), &owner, "tenant-tomb");
+    let job_dir = Path::new(&job_dir_path);
+    fs::create_dir_all(job_dir).unwrap();
+    fs::write(job_dir.join("status"), "lost\n").unwrap();
+    fs::write(job_dir.join("pgid"), format!("{}\n", dead_process_group())).unwrap();
+    let script =
+        super::reclaim_slot_script(&root, tenants.to_str().unwrap(), &owner, "tenant-tomb");
     let out = Command::new("sh").arg("-c").arg(script).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
-        parse_reclaim(&String::from_utf8_lossy(&out.stdout)),
+        super::parse_reclaim(&String::from_utf8_lossy(&out.stdout)),
         Reclaim::Reclaimed
     );
     assert!(!tenants.join(owner.as_str()).exists());
@@ -1536,33 +1549,33 @@ fn reclaiming_a_lost_tenant_preserves_live_sibling_reservations() {
         tenants.join("live-sibling").is_dir(),
         "reclaim removed a live tenant's reservation"
     );
-    std::fs::remove_dir_all(base).unwrap();
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
 fn reclaim_cannot_remove_a_new_owner_after_the_slot_parent_is_replaced() {
     let base = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-reclaim-replaced-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+        .join(format!("spacedeck-reclaim-replaced-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::under(base.to_str().unwrap(), "machine");
-    let slot = std::path::Path::new(root.path()).join("slots/0");
+    let slot = Path::new(root.path()).join("slots/0");
     let owner = job_id();
-    std::fs::create_dir_all(slot.join(owner.as_str())).unwrap();
+    fs::create_dir_all(slot.join(owner.as_str())).unwrap();
     let job_dir_path = root.job_dir(&owner);
-    let job_dir = std::path::Path::new(&job_dir_path);
-    std::fs::create_dir_all(job_dir).unwrap();
-    std::fs::write(job_dir.join("status"), "lost\n").unwrap();
-    std::fs::write(job_dir.join("pgid"), format!("{}\n", dead_process_group())).unwrap();
+    let job_dir = Path::new(&job_dir_path);
+    fs::create_dir_all(job_dir).unwrap();
+    fs::write(job_dir.join("status"), "lost\n").unwrap();
+    fs::write(job_dir.join("pgid"), format!("{}\n", dead_process_group())).unwrap();
     // Interpose exactly at the namespace mutation, after the generated
     // ownership check: normal cleanup releases the old slot and a new job
     // claims the same parent before this reclaimer resumes.
     let intercept = format!(
         "mv() {{ rmdir {old}; rmdir {slot}; mkdir -p {new}; command mv \"$@\"; }}\n",
-        old = sh_quote(slot.join(owner.as_str()).to_str().unwrap()),
-        slot = sh_quote(slot.to_str().unwrap()),
-        new = sh_quote(slot.join("new-owner").to_str().unwrap()),
+        old = render::sh_quote(slot.join(owner.as_str()).to_str().unwrap()),
+        slot = render::sh_quote(slot.to_str().unwrap()),
+        new = render::sh_quote(slot.join("new-owner").to_str().unwrap()),
     );
-    let script = reclaim_slot_script(&root, slot.to_str().unwrap(), &owner, "replaced-tomb");
+    let script = super::reclaim_slot_script(&root, slot.to_str().unwrap(), &owner, "replaced-tomb");
     let out = Command::new("sh")
         .arg("-c")
         .arg(format!("{intercept}{script}"))
@@ -1570,14 +1583,14 @@ fn reclaim_cannot_remove_a_new_owner_after_the_slot_parent_is_replaced() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
-        parse_reclaim(&String::from_utf8_lossy(&out.stdout)),
+        super::parse_reclaim(&String::from_utf8_lossy(&out.stdout)),
         Reclaim::Raced
     );
     assert!(
         slot.join("new-owner").is_dir(),
         "reclaim removed the replacement owner's reservation"
     );
-    std::fs::remove_dir_all(base).unwrap();
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
@@ -1586,9 +1599,9 @@ fn an_environment_value_round_trips_through_the_payload_and_the_shell() {
     // process sees the same bytes. Newlines and `$(...)` included — the
     // latter must arrive as text, not as an executed command.
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-env-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+        .join(format!("spacedeck-env-test-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
 
     let mut env = BTreeMap::new();
     env.insert("PLAIN".to_owned(), "hello world".to_owned());
@@ -1597,11 +1610,11 @@ fn an_environment_value_round_trips_through_the_payload_and_the_shell() {
         "TRICKY".to_owned(),
         "$(touch /tmp/pwned) 'q' \"d\"".to_owned(),
     );
-    let payload = env_payload(&env).unwrap();
-    std::fs::write(dir.join("env"), &payload).unwrap();
+    let payload = super::env_payload(&env).unwrap();
+    fs::write(dir.join("env"), &payload).unwrap();
 
     // The reader, lifted verbatim out of the generated payload script.
-    let generated = payload_script(&spec()).unwrap();
+    let generated = super::payload_script(&spec()).unwrap();
     let reader_start = generated.find("if [ -s").unwrap();
     // Stop before the lifecycle status guard; ending at its `printf`
     // would include the newly added `if` without its closing `fi`.
@@ -1609,7 +1622,7 @@ fn an_environment_value_round_trips_through_the_payload_and_the_shell() {
     let reader = &generated[reader_start..reader_end];
     let script = format!(
         "SD_DIR={}\n{reader}\nprintf '%s|%s|%s' \"$PLAIN\" \"$MULTI\" \"$TRICKY\"\n",
-        sh_quote(dir.to_str().unwrap())
+        render::sh_quote(dir.to_str().unwrap())
     );
     let out = Command::new("sh").arg("-c").arg(&script).output().unwrap();
     assert!(
@@ -1622,10 +1635,10 @@ fn an_environment_value_round_trips_through_the_payload_and_the_shell() {
         "hello world|line1\nline2\n|$(touch /tmp/pwned) 'q' \"d\""
     );
     assert!(
-        !std::path::Path::new("/tmp/pwned").exists(),
+        !Path::new("/tmp/pwned").exists(),
         "the value was executed rather than assigned"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1636,7 +1649,7 @@ fn a_hostile_argv_element_cannot_become_a_second_command() {
         "; rm -rf ~; echo".to_owned(),
         "$(whoami)".to_owned(),
     ]);
-    let payload = payload_script(&spec).unwrap();
+    let payload = super::payload_script(&spec).unwrap();
     assert!(
         payload
             .lines()
@@ -1649,7 +1662,7 @@ fn a_hostile_argv_element_cannot_become_a_second_command() {
 fn the_shell_form_is_emitted_without_exec_so_a_pipeline_still_works() {
     let mut spec = spec();
     spec.command = RenderedCommand::Shell("ls | wc -l".to_owned());
-    let payload = payload_script(&spec).unwrap();
+    let payload = super::payload_script(&spec).unwrap();
     assert!(payload.lines().any(|line| line.trim() == "ls | wc -l"));
     assert!(parses(&payload));
 }
@@ -1690,7 +1703,7 @@ fn the_supervisor_waits_for_the_group_and_not_only_for_the_leader() {
     // `train.sh` ending in `tensorboard --logdir . &` outlives its leader.
     // Releasing the slot when `wait` returns frees a busy card, and marking
     // the job terminal makes the survivor uncancellable.
-    let supervisor = supervisor_script(&spec());
+    let supervisor = super::supervisor_script(&spec());
     let wait = supervisor.find("SD_CODE=$?").unwrap();
     let drain = supervisor.find("SD_DRAIN_STATE=").unwrap();
     let release = supervisor.find("rmdir \"$SD_SLOT\"").unwrap();
@@ -1702,14 +1715,14 @@ fn the_supervisor_releases_slots_without_rm_rf() {
     // Between reading a lease's owner and deleting it, that owner may have
     // released and a new job claimed the slot; `rm -rf` would then destroy
     // a live lease.
-    let supervisor = supervisor_script(&spec());
+    let supervisor = super::supervisor_script(&spec());
     assert!(supervisor.contains("rmdir \"$SD_SLOT\""), "{supervisor}");
     assert!(!supervisor.contains("rm -rf"), "{supervisor}");
 }
 
 #[test]
 fn the_supervisor_leaves_the_active_index_after_writing_the_status() {
-    let supervisor = supervisor_script(&spec());
+    let supervisor = super::supervisor_script(&spec());
     let status = supervisor.find("mv \"$SD_DIR/status.tmp\"").unwrap();
     let index = supervisor.find("rm -f \"$SD_STATE/active").unwrap();
     assert!(
@@ -1727,11 +1740,9 @@ fn a_status_that_cannot_be_published_keeps_the_leases_and_the_index() {
     // failing and then with it succeeding.
     use std::path::PathBuf;
 
-    let base = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-status-unpublished-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-status-unpublished-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
     let root = StateRoot::under(base.to_str().unwrap(), "machine");
     let id = job_id();
     let dir = PathBuf::from(root.job_dir(&id));
@@ -1739,20 +1750,20 @@ fn a_status_that_cannot_be_published_keeps_the_leases_and_the_index() {
     let owner = slot.join(id.as_str());
     let active = PathBuf::from(root.active_entry(&id));
     let claim = PathBuf::from(root.path()).join("claims").join(id.as_str());
-    std::fs::create_dir_all(&owner).unwrap();
-    std::fs::create_dir_all(&claim).unwrap();
-    std::fs::create_dir_all(active.parent().unwrap()).unwrap();
-    std::fs::write(&active, "").unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("status"), "running\n").unwrap();
-    std::fs::write(dir.join("slots"), format!("{}\n", slot.display())).unwrap();
-    std::fs::write(dir.join("payload_done"), "").unwrap();
+    fs::create_dir_all(&owner).unwrap();
+    fs::create_dir_all(&claim).unwrap();
+    fs::create_dir_all(active.parent().unwrap()).unwrap();
+    fs::write(&active, "").unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("status"), "running\n").unwrap();
+    fs::write(dir.join("slots"), format!("{}\n", slot.display())).unwrap();
+    fs::write(dir.join("payload_done"), "").unwrap();
     // A directory where the temporary status goes fails the write the way
     // a full disk does.
-    std::fs::create_dir(dir.join("status.tmp")).unwrap();
+    fs::create_dir(dir.join("status.tmp")).unwrap();
 
     let mut script = "SD_DIR=\"$1\"\nSD_STATE=\"$2\"\nSD_JOB=\"$3\"\nSD_CODE=0\n".to_owned();
-    write_supervisor_epilogue(&mut script, false);
+    super::write_supervisor_epilogue(&mut script, false);
     let run = || {
         let out = Command::new("sh")
             .arg("-c")
@@ -1769,29 +1780,26 @@ fn a_status_that_cannot_be_published_keeps_the_leases_and_the_index() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    let events = || std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+    let events = || fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
 
     run();
-    assert_eq!(
-        std::fs::read_to_string(dir.join("status")).unwrap(),
-        "running\n"
-    );
+    assert_eq!(fs::read_to_string(dir.join("status")).unwrap(), "running\n");
     assert!(owner.exists(), "the lease was released");
     assert!(active.exists(), "the job left the active index");
     assert!(claim.exists(), "the claim was released");
     assert!(!events().contains("status_written"), "{}", events());
 
-    std::fs::remove_dir(dir.join("status.tmp")).unwrap();
+    fs::remove_dir(dir.join("status.tmp")).unwrap();
     run();
     assert_eq!(
-        std::fs::read_to_string(dir.join("status")).unwrap(),
+        fs::read_to_string(dir.join("status")).unwrap(),
         "exited:0\n"
     );
     assert!(!owner.exists() && !slot.exists());
     assert!(!active.exists());
     assert!(!claim.exists());
     assert!(events().contains("status_written"), "{}", events());
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1801,7 +1809,7 @@ fn the_supervisor_drains_on_the_controller_and_never_on_a_bare_probe() {
     let mut spec = spec();
     for setsid_wait in [true, false] {
         spec.setsid_wait = setsid_wait;
-        let supervisor = supervisor_script(&spec);
+        let supervisor = super::supervisor_script(&spec);
         assert!(
             !supervisor.contains("kill -0 -\"$SD_PG\""),
             "setsid_wait={setsid_wait}: {supervisor}"
@@ -1831,7 +1839,7 @@ fn the_supervisor_drains_on_the_controller_and_never_on_a_bare_probe() {
 // group and supervisor probes used to start two.
 #[test]
 fn the_poll_script_starts_one_interpreter_per_row() {
-    let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::All);
+    let script = super::poll_script(&StateRoot::new("/h", "m"), &[], PollScope::All);
     let starts = script.matches("python3 -c").count();
     // The row's pair probe, plus the start-key bound check, which only
     // runs for a 20-digit key.
@@ -1845,7 +1853,7 @@ fn the_poll_script_starts_one_interpreter_per_row() {
 
 #[test]
 fn the_poll_script_checks_the_group_and_not_the_leader() {
-    let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
+    let script = super::poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
     assert!(
         script.contains("SD_GROUP_RESULT=${SD_PAIR%%,*}")
             && script.contains("os.killpg(int(arg), 0)"),
@@ -1863,56 +1871,62 @@ fn the_poll_script_checks_the_group_and_not_the_leader() {
 #[test]
 fn the_token_and_foreign_scripts_parse_as_posix_sh() {
     let root = StateRoot::new("/h", "m");
-    assert!(parses(&claim_token_script(&root, "abc123", "sd-x")));
-    assert!(parses(&token_lookup_script(&root, "abc123")));
-    assert!(parses(&foreign_jobs_script("/home/user")));
-    assert!(parses(&store_manifest_script(
+    assert!(parses(&super::claim_token_script(&root, "abc123", "sd-x")));
+    assert!(parses(&super::token_lookup_script(&root, "abc123")));
+    assert!(parses(&super::foreign_jobs_script("/home/user")));
+    assert!(parses(&super::store_manifest_script(
         &root,
         "sweep",
         "[manifest]\nname = \"x\"\n",
         "-d"
     )));
-    assert!(parses(&store_manifest_script(
+    assert!(parses(&super::store_manifest_script(
         &root,
         "sweep",
         "[manifest]\nname = \"x\"\n",
         "-D"
     )));
-    assert!(parses(&read_manifest_script(&root, "sweep")));
+    assert!(parses(&super::read_manifest_script(&root, "sweep")));
 }
 
 #[test]
 fn a_token_claim_parses_all_three_outcomes() {
     use crate::token::TokenClaim;
 
-    assert_eq!(parse_token_claim("result=won\n"), TokenClaim::Won);
+    assert_eq!(super::parse_token_claim("result=won\n"), TokenClaim::Won);
     assert_eq!(
-        parse_token_claim("result=lost\nowner=sweep-a\n"),
+        super::parse_token_claim("result=lost\nowner=sweep-a\n"),
         TokenClaim::Lost {
             owner: "sweep-a".to_owned()
         }
     );
     // A claim with no owner recorded yet is pending, never lost: the caller
     // must retry rather than report "already submitted, id unknown".
-    assert_eq!(parse_token_claim("result=lost\n"), TokenClaim::Pending);
-    assert_eq!(parse_token_claim("result=pending\n"), TokenClaim::Pending);
-    assert_eq!(parse_token_claim(""), TokenClaim::Pending);
+    assert_eq!(
+        super::parse_token_claim("result=lost\n"),
+        TokenClaim::Pending
+    );
+    assert_eq!(
+        super::parse_token_claim("result=pending\n"),
+        TokenClaim::Pending
+    );
+    assert_eq!(super::parse_token_claim(""), TokenClaim::Pending);
 }
 
 #[test]
 fn a_stored_manifest_round_trips_through_its_encoding() {
     let root = StateRoot::new("/h", "m");
     let text = "[manifest]\nname = \"x\"\non = \"edge\"\n";
-    let script = store_manifest_script(&root, "x", text, "-d");
+    let script = super::store_manifest_script(&root, "x", text, "-d");
     // The text is encoded, never inlined: a manifest is user-authored and
     // could contain any here-document terminator this code might invent.
     assert!(!script.contains("[manifest]"), "{script}");
-    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let encoded = general_purpose::STANDARD.encode(text.as_bytes());
     assert_eq!(
-        parse_stored_manifest(&format!("result=found\ndata={encoded}\n")),
+        super::parse_stored_manifest(&format!("result=found\ndata={encoded}\n")),
         Ok(Some(text.to_owned()))
     );
-    assert_eq!(parse_stored_manifest("result=absent\n"), Ok(None));
+    assert_eq!(super::parse_stored_manifest("result=absent\n"), Ok(None));
 }
 
 #[test]
@@ -1920,14 +1934,14 @@ fn a_reply_with_more_than_one_result_line_is_not_an_answer() {
     // The script prints exactly one `result=` line. A reply with two was once
     // decided by whichever came first, so `absent` ahead of `found` read as a
     // manifest that was never stored, and a resume began from nothing.
-    let encoded = base64::engine::general_purpose::STANDARD.encode(b"x");
+    let encoded = general_purpose::STANDARD.encode(b"x");
     for reply in [
         format!("result=absent\nresult=found\ndata={encoded}\n"),
         format!("result=found\ndata={encoded}\nresult=absent\n"),
         "result=absent\nresult=absent\n".to_owned(),
     ] {
         assert_eq!(
-            parse_stored_manifest(&reply),
+            super::parse_stored_manifest(&reply),
             Err("more than one result line".to_owned()),
             "{reply:?}"
         );
@@ -1942,11 +1956,11 @@ fn storing_a_manifest_uses_the_probed_decoder_and_admits_failure() {
     // — so on macOS the store failed and reported success, and `resume`
     // went looking for a manifest that had never been written.
     let root = StateRoot::new("/h", "m");
-    let bsd = store_manifest_script(&root, "x", "[manifest]\n", "-D");
+    let bsd = super::store_manifest_script(&root, "x", "[manifest]\n", "-D");
     assert!(bsd.contains("base64 -D"), "{bsd}");
     assert!(!bsd.contains("base64 -d"), "{bsd}");
 
-    let gnu = store_manifest_script(&root, "x", "[manifest]\n", "-d");
+    let gnu = super::store_manifest_script(&root, "x", "[manifest]\n", "-d");
     assert!(gnu.contains("base64 -d"), "{gnu}");
 
     for script in [&gnu, &bsd] {
@@ -1965,33 +1979,30 @@ fn a_manifest_store_actually_writes_what_it_was_given() {
     // `sh -n` proves the script parses; this proves it does the thing.
     use std::io::Write as _;
 
-    let home = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-store-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).unwrap();
+    let home =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-store-{}", process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
     let root = StateRoot::new(home.to_str().unwrap(), "m");
     let text = "[manifest]\nname = \"x\"\non = \"edge\"\n";
 
     let mut child = Command::new("sh")
         .arg("-c")
-        .arg(store_manifest_script(&root, "sweep", text, "-d"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .arg(super::store_manifest_script(&root, "sweep", text, "-d"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(&manifest_stdin_payload(text))
+        .write_all(&super::manifest_stdin_payload(text))
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("result=stored"));
     assert_eq!(
-        std::fs::read_to_string(
-            std::path::Path::new(&root.manifest_dir("sweep")).join("manifest.toml")
-        )
-        .unwrap(),
+        fs::read_to_string(Path::new(&root.manifest_dir("sweep")).join("manifest.toml")).unwrap(),
         text
     );
 
@@ -1999,9 +2010,9 @@ fn a_manifest_store_actually_writes_what_it_was_given() {
     // file behind under a success report.
     let mut child = Command::new("sh")
         .arg("-c")
-        .arg(store_manifest_script(&root, "broken", text, "-d"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .arg(super::store_manifest_script(&root, "broken", text, "-d"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     child
@@ -2014,12 +2025,12 @@ fn a_manifest_store_actually_writes_what_it_was_given() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("result=failed"), "{stdout}");
     assert!(
-        !std::path::Path::new(&root.manifest_dir("broken"))
+        !Path::new(&root.manifest_dir("broken"))
             .join("manifest.toml")
             .exists()
     );
 
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -2028,43 +2039,48 @@ fn a_manifest_store_refuses_nuls_in_frame_boundaries() {
 
     let home = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-manifest-nul-boundaries-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).unwrap();
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
     let root = StateRoot::new(home.to_str().unwrap(), "m");
     let old_text = "[manifest]\nname = \"old α\"\n# old line\n";
     let new_text = "[manifest]\nname = \"new β\"\n# new line\n";
-    let manifest = std::path::Path::new(&root.manifest_dir("sweep")).join("manifest.toml");
+    let manifest = Path::new(&root.manifest_dir("sweep")).join("manifest.toml");
 
     let store = |manifest_id: &str, script_text: &str, frame: &[u8], prefix: &str| {
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(format!(
                 "{prefix}{}",
-                store_manifest_script(&root, manifest_id, script_text, "-d")
+                super::store_manifest_script(&root, manifest_id, script_text, "-d")
             ))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(frame).unwrap();
         child.wait_with_output().unwrap()
     };
 
-    let initial = store("sweep", old_text, &manifest_stdin_payload(old_text), "");
+    let initial = store(
+        "sweep",
+        old_text,
+        &super::manifest_stdin_payload(old_text),
+        "",
+    );
     assert!(
         initial.status.success(),
         "{}",
         String::from_utf8_lossy(&initial.stdout)
     );
-    assert_eq!(std::fs::read(&manifest).unwrap(), old_text.as_bytes());
+    assert_eq!(fs::read(&manifest).unwrap(), old_text.as_bytes());
 
-    let mut header_nul = manifest_stdin_payload(new_text);
+    let mut header_nul = super::manifest_stdin_payload(new_text);
     header_nul.insert("SPACEDECK_MANIFEST_V1 ".len(), 0);
-    let mut trailer_nul = manifest_stdin_payload(new_text);
+    let mut trailer_nul = super::manifest_stdin_payload(new_text);
     trailer_nul.insert(trailer_nul.len() - 1, 0);
-    let mut tail_nul = manifest_stdin_payload(new_text);
+    let mut tail_nul = super::manifest_stdin_payload(new_text);
     tail_nul.push(0);
 
     for (label, frame) in [
@@ -2079,28 +2095,29 @@ fn a_manifest_store_refuses_nuls_in_frame_boundaries() {
             "result=failed\n",
             "{label}: unexpected output"
         );
-        assert_eq!(
-            std::fs::read(&manifest).unwrap(),
-            old_text.as_bytes(),
-            "{label}"
-        );
+        assert_eq!(fs::read(&manifest).unwrap(), old_text.as_bytes(), "{label}");
         assert!(
-            std::fs::read_dir(manifest.parent().unwrap())
+            fs::read_dir(manifest.parent().unwrap())
                 .unwrap()
                 .all(|entry| entry.unwrap().file_name() == "manifest.toml"),
             "{label}: temporary frame remained"
         );
     }
 
-    let replacement = store("sweep", new_text, &manifest_stdin_payload(new_text), "");
+    let replacement = store(
+        "sweep",
+        new_text,
+        &super::manifest_stdin_payload(new_text),
+        "",
+    );
     assert!(
         replacement.status.success(),
         "{}",
         String::from_utf8_lossy(&replacement.stdout)
     );
-    assert_eq!(std::fs::read(&manifest).unwrap(), new_text.as_bytes());
+    assert_eq!(fs::read(&manifest).unwrap(), new_text.as_bytes());
 
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -2109,10 +2126,10 @@ fn a_manifest_store_refuses_colliding_frame_and_body_temps() {
 
     let home = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-manifest-temp-collision-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).unwrap();
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
     let root = StateRoot::new(home.to_str().unwrap(), "m");
     let old_text = "[manifest]\nname = \"old γ\"\n# old line\n";
     let new_text = "[manifest]\nname = \"new δ\"\n# new line\n";
@@ -2121,10 +2138,10 @@ fn a_manifest_store_refuses_colliding_frame_and_body_temps() {
             .arg("-c")
             .arg(format!(
                 "{prefix}{}",
-                store_manifest_script(&root, manifest_id, script_text, "-d")
+                super::store_manifest_script(&root, manifest_id, script_text, "-d")
             ))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(frame).unwrap();
@@ -2138,13 +2155,18 @@ fn a_manifest_store_refuses_colliding_frame_and_body_temps() {
 
     for (kind, manifest_id, sentinel) in cases {
         let manifest_dir_value = root.manifest_dir(manifest_id);
-        let manifest_dir = std::path::Path::new(&manifest_dir_value);
+        let manifest_dir = Path::new(&manifest_dir_value);
         let manifest = manifest_dir.join("manifest.toml");
-        let initial = store(manifest_id, old_text, &manifest_stdin_payload(old_text), "");
+        let initial = store(
+            manifest_id,
+            old_text,
+            &super::manifest_stdin_payload(old_text),
+            "",
+        );
         assert!(initial.status.success());
-        assert_eq!(std::fs::read(&manifest).unwrap(), old_text.as_bytes());
+        assert_eq!(fs::read(&manifest).unwrap(), old_text.as_bytes());
 
-        let quoted_dir = sh_quote(&manifest_dir_value);
+        let quoted_dir = render::sh_quote(&manifest_dir_value);
         let prefix = if kind == "frame" {
             format!("printf 'frame-sentinel\\n' > {quoted_dir}/.manifest.toml.frame.$$ && ")
         } else {
@@ -2153,7 +2175,7 @@ fn a_manifest_store_refuses_colliding_frame_and_body_temps() {
         let out = store(
             manifest_id,
             new_text,
-            &manifest_stdin_payload(new_text),
+            &super::manifest_stdin_payload(new_text),
             &prefix,
         );
         assert!(!out.status.success(), "{kind}: collision was accepted");
@@ -2163,14 +2185,14 @@ fn a_manifest_store_refuses_colliding_frame_and_body_temps() {
             "{kind}: unexpected output"
         );
         assert_eq!(
-            std::fs::read(&manifest).unwrap(),
+            fs::read(&manifest).unwrap(),
             old_text.as_bytes(),
             "{kind}: old manifest changed"
         );
 
         let mut sentinel_path = None;
         let mut entries = 0;
-        for entry in std::fs::read_dir(manifest_dir).unwrap() {
+        for entry in fs::read_dir(manifest_dir).unwrap() {
             let path = entry.unwrap().path();
             entries += 1;
             if path.file_name().unwrap() != "manifest.toml" {
@@ -2184,27 +2206,24 @@ fn a_manifest_store_refuses_colliding_frame_and_body_temps() {
             name.starts_with(&format!(".manifest.toml.{kind}.")),
             "{kind}: unexpected retained path {name:?}"
         );
-        assert_eq!(std::fs::read(&sentinel_path).unwrap(), sentinel, "{kind}");
+        assert_eq!(fs::read(&sentinel_path).unwrap(), sentinel, "{kind}");
 
-        let replacement = store(manifest_id, new_text, &manifest_stdin_payload(new_text), "");
+        let replacement = store(
+            manifest_id,
+            new_text,
+            &super::manifest_stdin_payload(new_text),
+            "",
+        );
         assert!(
             replacement.status.success(),
             "{kind}: valid replacement failed"
         );
-        assert_eq!(
-            std::fs::read(&manifest).unwrap(),
-            new_text.as_bytes(),
-            "{kind}"
-        );
-        assert_eq!(std::fs::read(&sentinel_path).unwrap(), sentinel, "{kind}");
-        assert_eq!(
-            std::fs::read_dir(manifest_dir).unwrap().count(),
-            2,
-            "{kind}"
-        );
+        assert_eq!(fs::read(&manifest).unwrap(), new_text.as_bytes(), "{kind}");
+        assert_eq!(fs::read(&sentinel_path).unwrap(), sentinel, "{kind}");
+        assert_eq!(fs::read_dir(manifest_dir).unwrap().count(), 2, "{kind}");
     }
 
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[cfg(unix)]
@@ -2215,46 +2234,46 @@ fn a_manifest_store_refuses_an_owner_mismatch_before_chmod_or_replace() {
 
     let home = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-manifest-owner-mismatch-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
     let root = StateRoot::new(home.to_str().unwrap(), "m");
     let manifest_dir_path = root.manifest_dir("sweep");
-    let manifest_dir = std::path::Path::new(&manifest_dir_path);
-    std::fs::create_dir_all(manifest_dir).unwrap();
+    let manifest_dir = Path::new(&manifest_dir_path);
+    fs::create_dir_all(manifest_dir).unwrap();
     let manifest = manifest_dir.join("manifest.toml");
     let old = b"old complete manifest\n";
-    std::fs::write(&manifest, old).unwrap();
-    std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let old_mode = std::fs::metadata(&manifest).unwrap().mode() & 0o777;
-    let old_dir_mode = std::fs::metadata(manifest_dir).unwrap().mode() & 0o777;
+    fs::write(&manifest, old).unwrap();
+    fs::set_permissions(&manifest, Permissions::from_mode(0o640)).unwrap();
+    let old_mode = fs::metadata(&manifest).unwrap().mode() & 0o777;
+    let old_dir_mode = fs::metadata(manifest_dir).unwrap().mode() & 0o777;
 
     let bin = home.join("fake-bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&bin).unwrap();
     let id = bin.join("id");
-    crate::test_exec::install_executable(&id, "#!/bin/sh\nprintf '1001\\n'\n");
+    test_exec::install_executable(&id, "#!/bin/sh\nprintf '1001\\n'\n");
     let stat = bin.join("stat");
-    crate::test_exec::install_executable(&stat, "#!/bin/sh\nprintf '2002\\n'\n");
+    test_exec::install_executable(&stat, "#!/bin/sh\nprintf '2002\\n'\n");
 
     let text = "[manifest]\nname = \"new\"\n";
     let mut child = Command::new("sh")
         .arg("-c")
-        .arg(store_manifest_script(&root, "sweep", text, "-d"))
+        .arg(super::store_manifest_script(&root, "sweep", text, "-d"))
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let write_result = child
         .stdin
         .take()
         .unwrap()
-        .write_all(&manifest_stdin_payload(text));
+        .write_all(&super::manifest_stdin_payload(text));
     let out = child.wait_with_output().unwrap();
     if let Err(error) = write_result {
         assert_eq!(
             error.kind(),
-            std::io::ErrorKind::BrokenPipe,
+            ErrorKind::BrokenPipe,
             "writing the valid manifest frame failed unexpectedly"
         );
     }
@@ -2264,34 +2283,34 @@ fn a_manifest_store_refuses_an_owner_mismatch_before_chmod_or_replace() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
-    assert_eq!(std::fs::read(&manifest).unwrap(), old);
+    assert_eq!(fs::read(&manifest).unwrap(), old);
     assert_eq!(
-        std::fs::metadata(&manifest).unwrap().mode() & 0o777,
+        fs::metadata(&manifest).unwrap().mode() & 0o777,
         old_mode,
         "owner refusal changed the existing file mode"
     );
     assert_eq!(
-        std::fs::metadata(manifest_dir).unwrap().mode() & 0o777,
+        fs::metadata(manifest_dir).unwrap().mode() & 0o777,
         old_dir_mode,
         "owner refusal changed the existing directory mode"
     );
-    let entries: Vec<_> = std::fs::read_dir(manifest_dir)
+    let entries: Vec<_> = fs::read_dir(manifest_dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(
         entries,
-        vec![std::ffi::OsString::from("manifest.toml")],
+        vec![OsString::from("manifest.toml")],
         "owner refusal changed the manifest directory contents"
     );
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
 fn foreign_jobs_report_the_homes_they_could_not_read() {
     // "No other users" and "I could not look" are the same output without
     // this count, and they mean opposite things on a shared lab host.
-    let (jobs, denied) = parse_foreign_jobs(
+    let ForeignJobsRead { jobs, denied } = super::parse_foreign_jobs(
         "foreign\talice\tsd-01\trunning\nforeign\tbob\tsd-02\tlaunching\ndenied\t3\n",
     );
     assert_eq!(jobs.len(), 2);
@@ -2302,7 +2321,7 @@ fn foreign_jobs_report_the_homes_they_could_not_read() {
 
 #[test]
 fn the_foreign_listing_never_reports_this_users_own_home() {
-    let script = foreign_jobs_script("/home/user");
+    let script = super::foreign_jobs_script("/home/user");
     assert!(script.contains("SD_MINE='/home/user'"), "{script}");
     assert!(script.contains("[ \"$SD_H\" != \"$SD_MINE\" ] || continue"));
 }
@@ -2336,7 +2355,7 @@ fn the_log_watcher_moves_the_generation_before_it_moves_the_bytes() {
     // which is precisely what the log generation exists to prevent. The other
     // order leaves a generation ahead of the file, which `log_trimming`
     // covers; this test pins both.
-    let script = supervisor_script(&spec());
+    let script = super::supervisor_script(&spec());
     let bump = script
         .find("log_generation.tmp")
         .expect("the watcher bumps the generation");

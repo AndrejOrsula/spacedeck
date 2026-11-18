@@ -9,6 +9,7 @@ use spacedeck::{Config, Host, Inventory};
 
 use crate::Cli;
 use crate::error::CliError;
+use spacedeck::{contract, token, token_migration};
 
 #[derive(Debug, Args)]
 pub(crate) struct MigrationArgs {
@@ -31,10 +32,8 @@ pub(crate) async fn run(cli: &Cli, args: &MigrationArgs) -> Result<ExitCode, Cli
     let (authority, hosts) = inputs(args, &config, &inventory)?;
     let transport = crate::transport(&config, false);
     let client = spacedeck::jobs::JobClient::new(&transport);
-    let scan =
-        spacedeck::token_migration::scan_legacy_authorities(&client, &hosts, &args.namespace)
-            .await?;
-    let plan = spacedeck::token::plan_legacy_migration_from_scan(
+    let scan = token_migration::scan_legacy_authorities(&client, &hosts, &args.namespace).await?;
+    let plan = token::plan_legacy_migration_from_scan(
         authority,
         &args.authorities,
         &scan,
@@ -42,7 +41,7 @@ pub(crate) async fn run(cli: &Cli, args: &MigrationArgs) -> Result<ExitCode, Cli
     )?;
     if cli.json {
         let mut answer = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": plan.ready_to_cutover,
             "command": "config token-migration-plan",
             "scan": scan,

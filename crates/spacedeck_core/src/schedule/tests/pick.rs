@@ -1,30 +1,39 @@
 //! `run --pick`'s selector: reservation, window, identity, admission
 //! and a free slot, then the matrix choice.
 
-use super::{host, sampled};
-use crate::inventory::Host;
+#[cfg(unix)]
+use crate::inventory::ExpectedIdentity;
+use crate::inventory::{Host, Reservation, Weekday};
 use crate::job::JobId;
 use crate::jobs::JobClient;
 use crate::manifest::{PlacementPolicy, Prefer, Unattended, Window};
 use crate::schedule::model::Exclusion;
+use crate::schedule::pick;
 use crate::schedule::pick::PickOptions;
+#[cfg(unix)]
+use crate::transport::LocalTransport;
+use crate::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use jiff::Timestamp;
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::atomic;
+use std::sync::atomic::AtomicUsize;
 
 /// A transport that answers nothing and counts how often it was asked.
-struct Unreachable(std::sync::atomic::AtomicUsize);
+struct Unreachable(AtomicUsize);
 
-impl crate::transport::Transport for Unreachable {
+impl Transport for Unreachable {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(crate::transport::TransportError::Unreachable {
+            self.0.fetch_add(1, atomic::Ordering::Relaxed);
+            Err(TransportError::Unreachable {
                 host: host.name.clone(),
                 message: "no route".to_owned(),
             })
@@ -42,22 +51,19 @@ fn night() -> Window {
 }
 
 /// 13:00 on Friday 2026-10-23 in Paris.
-fn friday_noon() -> jiff::Timestamp {
+fn friday_noon() -> Timestamp {
     "2026-10-23T11:00Z".parse().unwrap()
 }
 
 /// 23:30 on Friday 2026-10-23 in Paris.
-fn friday_night() -> jiff::Timestamp {
+fn friday_night() -> Timestamp {
     "2026-10-23T21:30Z".parse().unwrap()
 }
 
 fn weekend(mut target: Host) -> Host {
-    target.reserve = Some(crate::inventory::Reservation {
+    target.reserve = Some(Reservation {
         tz: "Europe/Paris".to_owned(),
-        days: vec![
-            crate::inventory::Weekday::Sat,
-            crate::inventory::Weekday::Sun,
-        ],
+        days: vec![Weekday::Sat, Weekday::Sun],
     });
     target
 }
@@ -71,8 +77,11 @@ fn reasons(excluded: &[Exclusion]) -> Vec<(&str, &str)> {
 
 #[test]
 fn a_reservation_excludes_a_broad_pick_and_yields_to_the_host_s_name() {
-    let hosts = [host("a", &[], 1), weekend(host("ops", &[], 1))];
-    let (open, excluded) = crate::schedule::pick::open_hosts(&hosts, "@all", None, friday_noon());
+    let hosts = [
+        super::host("a", &[], 1),
+        weekend(super::host("ops", &[], 1)),
+    ];
+    let (open, excluded) = pick::open_hosts(&hosts, "@all", None, friday_noon());
     assert_eq!(
         open.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
         ["a"]
@@ -85,17 +94,18 @@ fn a_reservation_excludes_a_broad_pick_and_yields_to_the_host_s_name() {
         excluded[0].reason
     );
 
-    let (open, excluded) =
-        crate::schedule::pick::open_hosts(&hosts[1..], "ops", None, friday_noon());
+    let (open, excluded) = pick::open_hosts(&hosts[1..], "ops", None, friday_noon());
     assert_eq!(open.len(), 1, "the host's own name is the explicit request");
     assert!(excluded.is_empty());
 }
 
 #[test]
 fn a_closed_window_excludes_every_host_it_did_not_already_exclude() {
-    let hosts = [host("a", &[], 1), weekend(host("ops", &[], 1))];
-    let (open, excluded) =
-        crate::schedule::pick::open_hosts(&hosts, "@all", Some(&night()), friday_noon());
+    let hosts = [
+        super::host("a", &[], 1),
+        weekend(super::host("ops", &[], 1)),
+    ];
+    let (open, excluded) = pick::open_hosts(&hosts, "@all", Some(&night()), friday_noon());
     assert!(open.is_empty());
     let excluded = reasons(&excluded);
     assert_eq!(excluded.len(), 2);
@@ -109,8 +119,7 @@ fn a_closed_window_excludes_every_host_it_did_not_already_exclude() {
         excluded[1].1
     );
 
-    let (open, excluded) =
-        crate::schedule::pick::open_hosts(&hosts, "@all", Some(&night()), friday_night());
+    let (open, excluded) = pick::open_hosts(&hosts, "@all", Some(&night()), friday_night());
     assert_eq!(
         open.len(),
         1,
@@ -124,16 +133,16 @@ fn admission_and_a_free_slot_decide_and_each_refusal_is_named() {
     use crate::telemetry::{SessionIdle, SessionSample};
 
     let (a, b, c, d) = (
-        host("a", &[], 2),
-        host("b", &[], 2),
-        host("c", &[], 2),
-        host("d", &[], 2),
+        super::host("a", &[], 2),
+        super::host("b", &[], 2),
+        super::host("c", &[], 2),
+        super::host("d", &[], 2),
     );
     let mut room = vec![
-        sampled(&a, 2, 0.0, None),
-        sampled(&b, 2, 0.0, None),
-        sampled(&c, 0, 0.0, None),
-        sampled(&d, 2, 0.0, None),
+        super::sampled(&a, 2, 0.0, None),
+        super::sampled(&b, 2, 0.0, None),
+        super::sampled(&c, 0, 0.0, None),
+        super::sampled(&d, 2, 0.0, None),
     ];
     for (candidate, disk) in room.iter_mut().zip([800, 300, 900, 600]) {
         let sample = candidate.sample.as_mut().unwrap();
@@ -159,7 +168,7 @@ fn admission_and_a_free_slot_decide_and_each_refusal_is_named() {
         ..PickOptions::default()
     };
 
-    let (chosen, excluded) = crate::schedule::pick::choose_one(&room, &options, "@all", true);
+    let (chosen, excluded) = pick::choose_one(&room, &options, "@all", true);
     assert_eq!(chosen.as_deref(), Some("a"));
     assert_eq!(
         reasons(&excluded),
@@ -171,7 +180,7 @@ fn admission_and_a_free_slot_decide_and_each_refusal_is_named() {
     );
 
     // Without a sampler an active policy has no evidence for anyone.
-    let (chosen, excluded) = crate::schedule::pick::choose_one(&room, &options, "@all", false);
+    let (chosen, excluded) = pick::choose_one(&room, &options, "@all", false);
     assert_eq!(chosen, None);
     assert!(excluded.iter().all(|e| e.reason == "no sampler attached"));
     assert_eq!(excluded.len(), 4);
@@ -179,19 +188,21 @@ fn admission_and_a_free_slot_decide_and_each_refusal_is_named() {
 
 #[test]
 fn the_choice_is_fill_first_then_the_preference_then_the_name() {
-    let (a, b, c) = (host("a", &[], 4), host("b", &[], 4), host("c", &[], 4));
+    let (a, b, c) = (
+        super::host("a", &[], 4),
+        super::host("b", &[], 4),
+        super::host("c", &[], 4),
+    );
     let mut room = vec![
-        sampled(&c, 3, 0.5, None),
-        sampled(&b, 3, 0.1, None),
-        sampled(&a, 4, 0.0, None),
+        super::sampled(&c, 3, 0.5, None),
+        super::sampled(&b, 3, 0.1, None),
+        super::sampled(&a, 4, 0.0, None),
     ];
     let plain = PickOptions::default();
     for _ in 0..3 {
         // No cursor carries over: the same room gives the same host.
         assert_eq!(
-            crate::schedule::pick::choose_one(&room, &plain, "@all", false)
-                .0
-                .as_deref(),
+            pick::choose_one(&room, &plain, "@all", false).0.as_deref(),
             Some("b")
         );
     }
@@ -201,33 +212,31 @@ fn the_choice_is_fill_first_then_the_preference_then_the_name() {
     };
     room[0].sample.as_mut().unwrap().load = Some([0.0; 3]);
     assert_eq!(
-        crate::schedule::pick::choose_one(&room, &least_loaded, "@all", true)
+        pick::choose_one(&room, &least_loaded, "@all", true)
             .0
             .as_deref(),
         Some("c")
     );
     room.truncate(0);
     assert_eq!(
-        crate::schedule::pick::choose_one(&room, &plain, "@all", false),
+        pick::choose_one(&room, &plain, "@all", false),
         (None, Vec::new())
     );
 }
 
 #[tokio::test]
 async fn a_closed_window_contacts_no_host() {
-    let transport = Unreachable(std::sync::atomic::AtomicUsize::new(0));
+    let transport = Unreachable(AtomicUsize::new(0));
     let client = JobClient::new(&transport);
-    let hosts = [host("a", &[], 1), host("b", &[], 1)];
+    let hosts = [super::host("a", &[], 1), super::host("b", &[], 1)];
     let options = PickOptions {
         window: Some(night()),
         ..PickOptions::default()
     };
-    let pick =
-        crate::schedule::pick::pick_host(&client, &hosts, "@all", &options, None, friday_noon())
-            .await;
+    let pick = pick::pick_host(&client, &hosts, "@all", &options, None, friday_noon()).await;
     assert_eq!(pick.chosen, None);
     assert_eq!(pick.excluded.len(), 2);
-    assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(transport.0.load(atomic::Ordering::Relaxed), 0);
     assert!(
         pick.refusal("@all")
             .starts_with("no host \"@all\" reaches is admitted now, so nothing ran (a: outside"),
@@ -238,10 +247,10 @@ async fn a_closed_window_contacts_no_host() {
 
 #[tokio::test]
 async fn an_unreachable_host_is_named_with_the_transport_s_reason() {
-    let transport = Unreachable(std::sync::atomic::AtomicUsize::new(0));
+    let transport = Unreachable(AtomicUsize::new(0));
     let client = JobClient::new(&transport);
-    let hosts = [host("a", &[], 1)];
-    let pick = crate::schedule::pick::pick_host(
+    let hosts = [super::host("a", &[], 1)];
+    let pick = pick::pick_host(
         &client,
         &hosts,
         "a",
@@ -266,25 +275,25 @@ async fn an_unreachable_host_is_named_with_the_transport_s_reason() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_impostor_is_excluded_and_an_honest_host_is_chosen() {
-    fn scratch(name: &str) -> (Host, std::path::PathBuf) {
+    fn scratch(name: &str) -> (Host, PathBuf) {
         let root = spacedeck_test_support::scratch_root()
             .join(format!("spacedeck-pick-{name}-{}", JobId::mint()));
-        std::fs::create_dir(&root).unwrap();
-        let mut target = host(name, &[], 1);
+        fs::create_dir(&root).unwrap();
+        let mut target = super::host(name, &[], 1);
         target.state_root = Some(root.to_string_lossy().into_owned());
         (target, root)
     }
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let (mut impostor, impostor_root) = scratch("p1");
-    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+    impostor.identity = Some(ExpectedIdentity {
         machine_id: Some("00000000000000000000000000000000".to_owned()),
         hostname: None,
     });
     let (honest, honest_root) = scratch("p2");
     let hosts = [impostor, honest];
 
-    let pick = Box::pin(crate::schedule::pick::pick_host(
+    let pick = Box::pin(pick::pick_host(
         &client,
         &hosts,
         "@all",
@@ -303,6 +312,6 @@ async fn an_impostor_is_excluded_and_an_honest_host_is_chosen() {
         "{}",
         pick.excluded[0].reason
     );
-    std::fs::remove_dir_all(impostor_root).unwrap();
-    std::fs::remove_dir_all(honest_root).unwrap();
+    fs::remove_dir_all(impostor_root).unwrap();
+    fs::remove_dir_all(honest_root).unwrap();
 }

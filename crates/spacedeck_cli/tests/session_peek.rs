@@ -18,6 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use spacedeck_test_support::ProcStat;
+use std::fs::{File, Permissions};
+use std::io::ErrorKind;
+use std::{fs, process, thread};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -76,7 +80,7 @@ impl Fixture {
             .as_nanos();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-cli-session-peek-{}-{stamp}-{}",
-            std::process::id(),
+            process::id(),
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
         private_root(&root);
@@ -103,7 +107,7 @@ impl Fixture {
 
         install_fake_tools(&bin, &mode, &calls, &helpers);
 
-        let machine_id = std::fs::read_to_string("/etc/machine-id")
+        let machine_id = fs::read_to_string("/etc/machine-id")
             .expect("machine-id")
             .trim()
             .to_owned();
@@ -137,7 +141,7 @@ namespace = "session-peek-test"
             target_state = target_state.display().to_string(),
             machine_id = machine_id,
         );
-        std::fs::write(&config, config_text).expect("write private config");
+        fs::write(&config, config_text).expect("write private config");
 
         Self {
             root,
@@ -183,7 +187,7 @@ namespace = "session-peek-test"
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
         self.run_owned(&args)
     }
 
@@ -204,7 +208,7 @@ namespace = "session-peek-test"
                     discard_output(&spawned);
                     panic!("spacedeck exceeded {CHILD_TIMEOUT:?}");
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
                 Err(error) => {
                     terminate(&mut spawned);
                     discard_output(&spawned);
@@ -245,7 +249,7 @@ namespace = "session-peek-test"
     }
 
     fn set_mode(&self, mode: &str) {
-        std::fs::write(&self.mode, format!("{mode}\n")).expect("write fake mode");
+        fs::write(&self.mode, format!("{mode}\n")).expect("write fake mode");
     }
 
     fn spawn_watch(&self, mode: &str) -> Spawned {
@@ -258,7 +262,7 @@ namespace = "session-peek-test"
     }
 
     fn tool_calls(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.calls)
+        fs::read_to_string(&self.calls)
             .expect("read fake tool calls")
             .lines()
             .map(str::to_owned)
@@ -268,12 +272,12 @@ namespace = "session-peek-test"
     fn assert_sentinels_unchanged(&self) {
         for sentinel in &self.sentinels {
             assert_eq!(
-                std::fs::read(&sentinel.path).expect("read sentinel"),
+                fs::read(&sentinel.path).expect("read sentinel"),
                 sentinel.bytes.as_slice(),
                 "{}",
                 sentinel.path.display()
             );
-            let mode = std::fs::metadata(&sentinel.path)
+            let mode = fs::metadata(&sentinel.path)
                 .expect("stat sentinel")
                 .permissions()
                 .mode()
@@ -308,14 +312,14 @@ namespace = "session-peek-test"
                 Instant::now() < deadline,
                 "fake helper did not become ready for {phase:?}"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
     fn wait_for_json_type(spawned: &Spawned, kind: &str) {
         let deadline = Instant::now() + INTERRUPT_TIMEOUT;
         loop {
-            let body = std::fs::read(&spawned.stdout_path).expect("read child stdout");
+            let body = fs::read(&spawned.stdout_path).expect("read child stdout");
             let text = String::from_utf8_lossy(&body);
             if text.lines().any(|line| {
                 serde_json::from_str::<Value>(line)
@@ -328,7 +332,7 @@ namespace = "session-peek-test"
                 Instant::now() < deadline,
                 "watch did not emit JSON event type {kind:?}"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -354,7 +358,7 @@ namespace = "session-peek-test"
             match spawned.child.try_wait() {
                 Ok(Some(status)) => return status,
                 Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Ok(None) => {
                     terminate(spawned);
@@ -399,7 +403,7 @@ namespace = "session-peek-test"
                 && started.iter().all(|pid| done.contains(pid))
                 && started
                     .iter()
-                    .all(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists());
+                    .all(|pid| !Path::new(&format!("/proc/{pid}")).exists());
             if finished {
                 return;
             }
@@ -408,12 +412,12 @@ namespace = "session-peek-test"
                 "owned fake helper did not become quiescent: {}",
                 self.helpers.display()
             );
-            std::thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
     fn helper_lines(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.helpers)
+        fs::read_to_string(&self.helpers)
             .expect("read fake helper markers")
             .lines()
             .map(str::to_owned)
@@ -538,7 +542,7 @@ fn make_sentinels(home: &Path, state: &Path, target_state: &Path) -> Vec<Sentine
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let panicking = std::thread::panicking();
+        let panicking = thread::panicking();
         if panicking {
             eprintln!(
                 "retained failed session-peek fixture: {}",
@@ -546,7 +550,7 @@ impl Drop for Fixture {
             );
             return;
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.root) {
+        if let Err(error) = fs::remove_dir_all(&self.root) {
             panic!(
                 "session-peek fixture cleanup failed {}: {error}",
                 self.root.display()
@@ -839,10 +843,10 @@ fn json_lines(output: &Output) -> Vec<Value> {
 fn write_executable(path: &Path, text: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = process::Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -854,7 +858,7 @@ fn write_executable(path: &Path, text: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -863,15 +867,13 @@ fn shell_quote(path: &Path) -> String {
 }
 
 fn private_root(path: &Path) {
-    std::fs::create_dir(path).expect("create private root");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .expect("restrict private root");
+    fs::create_dir(path).expect("create private root");
+    fs::set_permissions(path, Permissions::from_mode(0o700)).expect("restrict private root");
 }
 
 fn private_dir(path: &Path) -> PathBuf {
-    std::fs::create_dir(path).expect("create private directory");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .expect("restrict private directory");
+    fs::create_dir(path).expect("create private directory");
+    fs::set_permissions(path, Permissions::from_mode(0o700)).expect("restrict private directory");
     path.to_owned()
 }
 
@@ -881,13 +883,12 @@ fn private_file(path: &Path, bytes: &[u8]) {
         "private file parent must already be owned: {}",
         path.display()
     );
-    std::fs::write(path, bytes).expect("write private file");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .expect("restrict private file");
+    fs::write(path, bytes).expect("write private file");
+    fs::set_permissions(path, Permissions::from_mode(0o600)).expect("restrict private file");
 }
 
 fn read_bounded(path: &Path) -> Vec<u8> {
-    let file = std::fs::File::open(path).expect("open child output");
+    let file = File::open(path).expect("open child output");
     let mut bytes = Vec::new();
     file.take((MAX_CHILD_OUTPUT + 1) as u64)
         .read_to_end(&mut bytes)
@@ -902,7 +903,7 @@ fn read_bounded(path: &Path) -> Vec<u8> {
 fn output_exceeded(spawned: &Spawned) -> bool {
     [&spawned.stdout_path, &spawned.stderr_path]
         .into_iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
+        .filter_map(|path| fs::metadata(path).ok())
         .any(|metadata| metadata.len() > MAX_CHILD_OUTPUT as u64)
 }
 
@@ -923,23 +924,23 @@ fn wait_for_process_group_quiescence(group: u32) {
             Instant::now() < deadline,
             "owned session-peek process group {group} did not quiesce"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 fn process_group_has_live_process(group: u32) -> bool {
-    let owner_uid = std::fs::metadata("/proc/self")
+    let owner_uid = fs::metadata("/proc/self")
         .expect("stat own proc entry")
         .uid();
-    for entry in std::fs::read_dir("/proc").expect("read proc for owned process group") {
+    for entry in fs::read_dir("/proc").expect("read proc for owned process group") {
         let entry = entry.expect("read proc entry");
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
         let process_dir = entry.path();
-        let process_uid = match std::fs::metadata(&process_dir) {
+        let process_uid = match fs::metadata(&process_dir) {
             Ok(metadata) => metadata.uid(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => panic!("stat {}: {error}", process_dir.display()),
         };
         // Fixture children inherit and keep the test runner's UID, so other-UID
@@ -948,12 +949,12 @@ fn process_group_has_live_process(group: u32) -> bool {
             continue;
         }
         let stat_path = entry.path().join("stat");
-        let stat = match std::fs::read(&stat_path) {
+        let stat = match fs::read(&stat_path) {
             Ok(stat) => stat,
             Err(error) if spacedeck_test_support::process_gone(&error) => continue,
             Err(error) => panic!("read {}: {error}", stat_path.display()),
         };
-        let record = spacedeck_test_support::ProcStat::parse(&stat).unwrap_or_else(|| {
+        let record = ProcStat::parse(&stat).unwrap_or_else(|| {
             panic!(
                 "parse {} for owned process {pid}: {:?}",
                 stat_path.display(),
@@ -962,9 +963,9 @@ fn process_group_has_live_process(group: u32) -> bool {
         });
         // Recheck ownership in case the PID exited and was reused during the
         // stat read. An indeterminate candidate remains a hard failure.
-        let current_uid = match std::fs::metadata(&process_dir) {
+        let current_uid = match fs::metadata(&process_dir) {
             Ok(metadata) => metadata.uid(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => panic!("restat {}: {error}", process_dir.display()),
         };
         if current_uid != owner_uid {
@@ -978,15 +979,15 @@ fn process_group_has_live_process(group: u32) -> bool {
 }
 
 fn discard_output(spawned: &Spawned) {
-    let _ = std::fs::remove_file(&spawned.stdout_path);
-    let _ = std::fs::remove_file(&spawned.stderr_path);
+    let _ = fs::remove_file(&spawned.stdout_path);
+    let _ = fs::remove_file(&spawned.stderr_path);
 }
 
 fn finish_captured(status: ExitStatus, spawned: &Spawned) -> Output {
     let stdout = read_bounded(&spawned.stdout_path);
     let stderr = read_bounded(&spawned.stderr_path);
-    let _ = std::fs::remove_file(&spawned.stdout_path);
-    let _ = std::fs::remove_file(&spawned.stderr_path);
+    let _ = fs::remove_file(&spawned.stdout_path);
+    let _ = fs::remove_file(&spawned.stderr_path);
     Output {
         status,
         stdout,

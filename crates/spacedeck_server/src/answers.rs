@@ -29,15 +29,16 @@ use serde::Serialize;
 
 use spacedeck::audit::AuditEntry;
 use spacedeck::capability::HostCapabilities;
-use spacedeck::contract::{ErrorCode, HostStatus, SCHEMA, Summary};
+use spacedeck::contract::{ErrorCode, HostResult, HostStatus, SCHEMA, Summary};
 use spacedeck::doctor::{Check, Verdict};
 use spacedeck::job::{JobId, JobMeta, LifecycleEvent};
+use spacedeck::job_diagnostics::TelemetryContext;
 use spacedeck::ledger::TallyRow;
 use spacedeck::manifest::JobPreview;
 use spacedeck::ops::{FleetErrorKind, PingReport};
 use spacedeck::recovery::CapacityPolicy;
 use spacedeck::ring::IdleHost;
-use spacedeck::schedule::Pick;
+use spacedeck::schedule::{Exclusion, Pick};
 use spacedeck::telemetry::HostSample;
 
 /// The contract version every answer carries.
@@ -635,7 +636,7 @@ pub struct JobDetail {
     pub meta: Option<JobMeta>,
     /// Historical observations from this server's ring, not job resource attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub telemetry_context: Option<spacedeck::job_diagnostics::TelemetryContext>,
+    pub telemetry_context: Option<TelemetryContext>,
     /// At most 20 logical lines and 4 KiB from the job's stderr.
     ///
     /// Absent when unavailable; an empty string is a readable empty log.
@@ -868,7 +869,7 @@ pub struct SkippedHost {
 impl SkippedHost {
     /// Every exclusion as the answer carries it.
     #[must_use]
-    pub fn all(excluded: &[spacedeck::schedule::Exclusion]) -> Vec<Self> {
+    pub fn all(excluded: &[Exclusion]) -> Vec<Self> {
         excluded
             .iter()
             .map(|e| Self {
@@ -1031,7 +1032,7 @@ pub struct Wake {
     /// What this machine sent, and to whom.
     pub sent: Vec<WakeSent>,
     /// What each relay peer answered, where `via` named any.
-    pub relayed: Vec<spacedeck::contract::HostResult>,
+    pub relayed: Vec<HostResult>,
     /// The relays' counts.
     pub summary: Summary,
 }

@@ -1,14 +1,17 @@
 //! Tests for gang admission output.
 
+use super::CapacityObservation;
+use spacedeck::recovery::{CapacityPolicy, GpuRecovery, RecoveryState};
+
 #[test]
 fn gang_capacity_plan_line_keeps_explicit_warning_and_unknown_diagnostic() {
-    let observation = super::CapacityObservation {
+    let observation = CapacityObservation {
         host: "gpu".to_owned(),
-        policy: spacedeck::recovery::CapacityPolicy {
+        policy: CapacityPolicy {
             configured: 2,
             effective: 2,
-            recovery: spacedeck::recovery::GpuRecovery {
-                state: spacedeck::recovery::RecoveryState::Unknown,
+            recovery: GpuRecovery {
+                state: RecoveryState::Unknown,
                 cards: Vec::new(),
                 error: Some("recovery probe failed".to_owned()),
             },

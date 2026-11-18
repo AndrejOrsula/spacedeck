@@ -2,13 +2,16 @@
 
 use std::sync::Arc;
 
-use crate::capability::{self, Capabilities};
+use crate::capability;
+use crate::capability::Capabilities;
 use crate::inventory::Host;
 use crate::job::StateRoot;
 use crate::token::TokenAuthority;
 use crate::transport::Transport;
 
 use super::{ContextCache, ContextEntry, HostContext, JobClient, JobClientError};
+use crate::recovery;
+use crate::recovery::{CapacityPolicy, GpuRecovery};
 
 impl<'a> JobClient<'a> {
     /// Creates a client over a transport, with a cache of its own.
@@ -137,18 +140,16 @@ impl<'a> JobClient<'a> {
     /// gets a recovery read when the cached capability probe measured GPUs;
     /// the returned policy always applies to the original inventory host so a
     /// measured count cannot silently change configured capacity.
-    pub async fn capacity_policy(&self, host: &Host) -> crate::recovery::CapacityPolicy {
+    pub async fn capacity_policy(&self, host: &Host) -> CapacityPolicy {
         let recovery = if host.gpus > 0 {
-            crate::recovery::probe(self.transport, host).await
+            recovery::probe(self.transport, host).await
         } else {
             let capabilities = match self.capabilities(host).await {
                 Ok(capabilities) => capabilities,
                 Err(error) => {
-                    return crate::recovery::CapacityPolicy::for_host(
+                    return CapacityPolicy::for_host(
                         host,
-                        crate::recovery::GpuRecovery::unknown(format!(
-                            "GPU count capability probe failed: {error}"
-                        )),
+                        GpuRecovery::unknown(format!("GPU count capability probe failed: {error}")),
                     );
                 }
             };
@@ -156,18 +157,16 @@ impl<'a> JobClient<'a> {
                 Some(count) if count > 0 => {
                     let mut measured = host.clone();
                     measured.gpus = count;
-                    crate::recovery::probe(self.transport, &measured).await
+                    recovery::probe(self.transport, &measured).await
                 }
-                Some(_) => crate::recovery::GpuRecovery::unsupported(),
-                None if capabilities.gpu_tool.is_none() => {
-                    crate::recovery::GpuRecovery::unsupported()
+                Some(_) => GpuRecovery::unsupported(),
+                None if capabilities.gpu_tool.is_none() => GpuRecovery::unsupported(),
+                None => {
+                    GpuRecovery::unknown("GPU count capability probe did not establish a count")
                 }
-                None => crate::recovery::GpuRecovery::unknown(
-                    "GPU count capability probe did not establish a count",
-                ),
             }
         };
-        crate::recovery::CapacityPolicy::for_host(host, recovery)
+        CapacityPolicy::for_host(host, recovery)
     }
 
     /// The per-host context, probing on first use.

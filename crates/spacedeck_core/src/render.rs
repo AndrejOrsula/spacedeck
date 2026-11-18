@@ -27,7 +27,11 @@
 
 use std::fmt::Write as _;
 
+use crate::job;
 use base64::Engine as _;
+use base64::engine::general_purpose;
+use std::fmt;
+use std::fmt::{Debug, Formatter};
 
 /// Name of the environment variable carrying the encoded script to the target.
 pub const SCRIPT_ENV_VAR: &str = "SPACEDECK_SCRIPT_B64";
@@ -238,8 +242,8 @@ pub struct Script {
 
 /// Names the secret variables and never prints their values, so a `{:?}` in
 /// a log or a panic message cannot carry what the design keeps off every argv.
-impl std::fmt::Debug for Script {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Script {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Script")
             .field("cwd", &self.cwd)
             .field("env", &self.env)
@@ -342,7 +346,7 @@ impl Script {
             if value.contains('\0') {
                 return Err(RenderError::InvalidEnvValue { name: key.clone() });
             }
-            let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
+            let encoded = general_purpose::STANDARD.encode(value.as_bytes());
             let _ = writeln!(out, "{key} {encoded}");
         }
         out.push_str(STDIN_ENV_END);
@@ -1359,7 +1363,7 @@ done
 "#
     .replace(
         LIFECYCLE_EVENT_SCHEMA_MARKER,
-        crate::job::LIFECYCLE_EVENT_SCHEMA,
+        job::LIFECYCLE_EVENT_SCHEMA,
     )
 }
 
@@ -1571,7 +1575,7 @@ fn supervision_broker_script() -> String {
     // old `kill_sent` value would classify a successful KILL as controller loss
     // and leave the outer wrapper without an exit marker.
     let _ = writeln!(s, "  __sd_state_value=killed");
-    let schema = crate::job::LIFECYCLE_EVENT_SCHEMA;
+    let schema = job::LIFECYCLE_EVENT_SCHEMA;
     let _ = writeln!(
         s,
         "  printf '{{\"schema\":\"{schema}\",\"event\":\"killed\",\"job_id\":\"%s\"}}\\n' \"$__sd_job\" >>\"$__sd_events\" 2>/dev/null || :"
@@ -2004,7 +2008,7 @@ impl WireCommand {
     /// Encodes a rendered script into the string to hand to SSH `exec`.
     #[must_use]
     pub fn render(&self, script: &str) -> String {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+        let encoded = general_purpose::STANDARD.encode(script.as_bytes());
         // Checked before it is spliced, because the result is wrapped in single
         // quotes and a decoder containing one would close them — the exact
         // failure this module exists to make impossible, in the one place where

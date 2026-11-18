@@ -1,7 +1,23 @@
 use super::{
     Envelope, ErrorCode, ExitCode, Fold, HostResult, HostStatus, SCHEMA, Stream, StreamEvent,
-    StreamRefusal, Summary, fold_hosts, fold_results,
+    StreamRefusal, Summary,
 };
+use crate::hostset;
+#[cfg(feature = "system")]
+use crate::job::JobId;
+#[cfg(feature = "system")]
+use crate::jobs::GangRankAcknowledgement;
+#[cfg(feature = "system")]
+use crate::jobs::JobClientError;
+#[cfg(feature = "system")]
+use crate::jobs::SubmitOrigin;
+#[cfg(feature = "system")]
+use crate::run::RunId;
+#[cfg(feature = "system")]
+use crate::schedule::SubmitError;
+use crate::telemetry::HostSample;
+#[cfg(feature = "system")]
+use crate::transport::TransportError;
 
 fn results() -> Vec<HostResult> {
     vec![
@@ -14,7 +30,7 @@ fn results() -> Vec<HostResult> {
 
 #[test]
 fn identical_output_folds_into_one_row_per_distinct_answer() {
-    let folds = fold_results(&results());
+    let folds = super::fold_results(&results());
     assert_eq!(folds.len(), 2);
     assert_eq!(folds[0].label(), "queue[1-3]");
     assert_eq!(folds[0].output, "aarch64\n");
@@ -33,7 +49,7 @@ fn hosts_that_failed_differently_do_not_fold_into_one_answer() {
     b.status = HostStatus::Failed;
     b.stderr = "sh: rocm-smi: not found\n".to_owned();
 
-    let folds = fold_results(&[a, b]);
+    let folds = super::fold_results(&[a, b]);
     assert_eq!(folds.len(), 2, "{folds:#?}");
     assert_eq!(folds[0].stderr, "sh: nvidia-smi: not found\n");
     assert_eq!(folds[1].stderr, "sh: rocm-smi: not found\n");
@@ -60,7 +76,10 @@ fn hosts_with_different_outcomes_do_not_fold_into_one_answer() {
         quiet("queue5", HostStatus::Cancelled, None),
     ];
 
-    let labels: Vec<String> = fold_results(&results).iter().map(Fold::label).collect();
+    let labels: Vec<String> = super::fold_results(&results)
+        .iter()
+        .map(Fold::label)
+        .collect();
     assert_eq!(labels, ["queue1", "queue[2,5]", "queue3", "queue4"]);
 }
 
@@ -70,7 +89,7 @@ fn folding_host_names_produces_rangeset_notation() {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    assert_eq!(fold_hosts(&hosts), "queue[1-3,6]");
+    assert_eq!(super::fold_hosts(&hosts), "queue[1-3,6]");
 }
 
 #[test]
@@ -79,32 +98,32 @@ fn folding_keeps_padded_and_unpadded_names_apart() {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    assert_eq!(fold_hosts(&hosts), "node[08-09],node8");
+    assert_eq!(super::fold_hosts(&hosts), "node[08-09],node8");
 }
 
 #[test]
 fn folding_leaves_a_name_without_digits_alone() {
     let hosts: Vec<String> = ["edge", "relay01"].into_iter().map(str::to_owned).collect();
-    assert_eq!(fold_hosts(&hosts), "edge,relay01");
+    assert_eq!(super::fold_hosts(&hosts), "edge,relay01");
 }
 
 #[test]
 fn a_repeated_name_folds_to_one_entry() {
     let hosts = vec!["edge".to_owned(), "edge".to_owned(), "relay01".to_owned()];
-    assert_eq!(fold_hosts(&hosts), "edge,relay01");
+    assert_eq!(super::fold_hosts(&hosts), "edge,relay01");
 }
 
 #[test]
 fn a_single_host_does_not_grow_brackets() {
-    assert_eq!(fold_hosts(&["queue1".to_owned()]), "queue1");
+    assert_eq!(super::fold_hosts(&["queue1".to_owned()]), "queue1");
 }
 
 #[test]
 fn folding_round_trips_through_expansion() {
     let hosts: Vec<String> = (1..=10).map(|n| format!("queue{n}")).collect();
-    let folded = fold_hosts(&hosts);
+    let folded = super::fold_hosts(&hosts);
     assert_eq!(folded, "queue[1-10]");
-    assert_eq!(crate::hostset::expand_rangeset(&folded).unwrap(), hosts);
+    assert_eq!(hostset::expand_rangeset(&folded).unwrap(), hosts);
 }
 
 #[test]
@@ -296,7 +315,7 @@ fn every_object_in_both_shapes_carries_the_schema_key() {
     for event in [
         StreamEvent::line("a", Stream::Stderr, "x"),
         StreamEvent::host_done(&HostResult::ok("a", 0, String::new(), 1)),
-        StreamEvent::sample(crate::telemetry::HostSample::default()),
+        StreamEvent::sample(HostSample::default()),
         StreamEvent::summary(Summary::default()),
     ] {
         assert_eq!(serde_json::to_value(&event).unwrap()["schema"], SCHEMA);
@@ -395,7 +414,7 @@ fn a_host_set_refusal_carries_which_kind_it_was() {
 fn coordinated_run_selection_errors_keep_existing_error_codes() {
     use crate::schedule::{ResumeError as R, SubmitError};
 
-    let run_id = crate::run::RunId::parse("a".repeat(64)).unwrap();
+    let run_id = RunId::parse("a".repeat(64)).unwrap();
     let cases = [
         (
             R::AmbiguousRuns {
@@ -440,17 +459,15 @@ fn coordinated_run_selection_errors_keep_existing_error_codes() {
 #[cfg(feature = "system")]
 #[test]
 fn acknowledged_run_progress_preserves_its_source_error_code() {
-    let error = crate::jobs::JobClientError::AcknowledgedRunProgress {
-        run_id: crate::run::RunId::parse("a".repeat(64)).expect("valid run ID"),
+    let error = JobClientError::AcknowledgedRunProgress {
+        run_id: RunId::parse("a".repeat(64)).expect("valid run ID"),
         member_id: "member-1".to_owned(),
         job_id: "job-1".to_owned(),
         host: "target".to_owned(),
-        source: Box::new(crate::jobs::JobClientError::Transport(
-            crate::transport::TransportError::Unreachable {
-                host: "authority".to_owned(),
-                message: "connection refused".to_owned(),
-            },
-        )),
+        source: Box::new(JobClientError::Transport(TransportError::Unreachable {
+            host: "authority".to_owned(),
+            message: "connection refused".to_owned(),
+        })),
     };
 
     assert_eq!(ErrorCode::from(&error), ErrorCode::Unreachable);
@@ -459,21 +476,18 @@ fn acknowledged_run_progress_preserves_its_source_error_code() {
 #[cfg(feature = "system")]
 #[test]
 fn partial_gang_launch_preserves_its_source_error_code() {
-    let error = crate::jobs::JobClientError::PartialGangLaunch {
+    let error = JobClientError::PartialGangLaunch {
         submission_id: "sweep-1".to_owned(),
-        acknowledged: vec![crate::jobs::GangRankAcknowledgement {
+        acknowledged: vec![GangRankAcknowledgement {
             rank: 0,
             host: "rank-host".to_owned(),
-            job_id: crate::job::JobId::parse("sd-00000000000000000000000000")
-                .expect("valid job ID"),
-            origin: crate::jobs::SubmitOrigin::Created,
+            job_id: JobId::parse("sd-00000000000000000000000000").expect("valid job ID"),
+            origin: SubmitOrigin::Created,
         }],
-        source: Box::new(crate::jobs::JobClientError::Transport(
-            crate::transport::TransportError::Unreachable {
-                host: "failure-host".to_owned(),
-                message: "connection refused".to_owned(),
-            },
-        )),
+        source: Box::new(JobClientError::Transport(TransportError::Unreachable {
+            host: "failure-host".to_owned(),
+            message: "connection refused".to_owned(),
+        })),
     };
 
     assert_eq!(ErrorCode::from(&error), ErrorCode::Unreachable);
@@ -497,7 +511,7 @@ fn a_launch_the_caller_shaped_wrong_is_invalid_arguments() {
     assert_eq!(ErrorCode::from(&metadata), ErrorCode::Internal);
     // A gang that fitted but lost its reservations is not the caller's.
     assert_eq!(
-        ErrorCode::from(&crate::schedule::SubmitError::GangReservationRefused),
+        ErrorCode::from(&SubmitError::GangReservationRefused),
         ErrorCode::Internal
     );
 }
@@ -522,21 +536,18 @@ fn partial_gang_cleanup_keeps_the_existing_internal_classification() {
 
     let error = E::PartialGangLaunch {
         submission_id: "sweep-1".to_owned(),
-        acknowledged: vec![crate::jobs::GangRankAcknowledgement {
+        acknowledged: vec![GangRankAcknowledgement {
             rank: 0,
             host: "rank-host".to_owned(),
-            job_id: crate::job::JobId::parse("sd-00000000000000000000000000")
-                .expect("valid job ID"),
-            origin: crate::jobs::SubmitOrigin::Created,
+            job_id: JobId::parse("sd-00000000000000000000000000").expect("valid job ID"),
+            origin: SubmitOrigin::Created,
         }],
         source: Box::new(E::GangCleanupUnresolved {
             submission_id: "sweep-1".to_owned(),
-            source: Box::new(E::Transport(
-                crate::transport::TransportError::Unreachable {
-                    host: "failure-host".to_owned(),
-                    message: "connection refused".to_owned(),
-                },
-            )),
+            source: Box::new(E::Transport(TransportError::Unreachable {
+                host: "failure-host".to_owned(),
+                message: "connection refused".to_owned(),
+            })),
             unresolved: 1,
             first_job_id: "rank-0-job".to_owned(),
             reason: "cancel was not confirmed".to_owned(),
@@ -603,7 +614,7 @@ fn peek_wrapped_session_errors_keep_their_error_code_classification() {
     let transport = JobClientError::Session(SessionError::Transport {
         host: "edge".to_owned(),
         name: "pane".to_owned(),
-        source: crate::transport::TransportError::Unreachable {
+        source: TransportError::Unreachable {
             host: "edge".to_owned(),
             message: "offline".to_owned(),
         },

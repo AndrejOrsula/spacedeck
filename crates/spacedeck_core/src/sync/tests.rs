@@ -4,9 +4,26 @@ use crate::inventory::Host;
 
 #[cfg(feature = "system")]
 use super::Transfer;
-use super::{SyncError, SyncProfile, only_missing_source_diagnostics};
 #[cfg(feature = "system")]
-use super::{TransferOutcome, alias_resolution_hint};
+use super::TransferOutcome;
+use super::{SyncError, SyncProfile};
+#[cfg(feature = "system")]
+use crate::manifest::Window;
+#[cfg(feature = "system")]
+use crate::ssh::SshConfigFile;
+use std::env;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::path::Path;
+#[cfg(feature = "system")]
+use std::path::PathBuf;
+#[cfg(feature = "system")]
+use std::process;
+#[cfg(feature = "system")]
+use std::time;
+#[cfg(feature = "system")]
+use std::time::SystemTime;
 
 #[cfg(feature = "system")]
 fn outcome(exit: i32, stderr: &str) -> TransferOutcome {
@@ -65,18 +82,17 @@ fn a_name_ssh_could_not_resolve_is_told_apart_from_a_machine_that_is_off() {
 #[cfg(feature = "system")]
 #[test]
 fn the_hint_is_given_only_when_the_two_host_tables_actually_disagree() {
-    let ssh =
-        crate::ssh::SshConfigFile::parse("Host bare-box\n  HostName 127.0.0.1\n  Port 2222\n");
-    let path = std::path::Path::new("/scratch/.ssh/config");
+    let ssh = SshConfigFile::parse("Host bare-box\n  HostName 127.0.0.1\n  Port 2222\n");
+    let path = Path::new("/scratch/.ssh/config");
 
-    let hint = alias_resolution_hint("bare-box", &ssh, path)
+    let hint = super::alias_resolution_hint("bare-box", &ssh, path)
         .expect("spacedeck resolves this alias and rsync's ssh did not");
     assert!(hint.contains("/scratch/.ssh/config"), "{hint}");
     assert!(hint.contains("bare-box is 127.0.0.1"), "{hint}");
 
     // A name neither side knows is a typo. rsync has already said so, and a
     // second sentence blaming the configuration would be wrong.
-    assert_eq!(alias_resolution_hint("typo", &ssh, path), None);
+    assert_eq!(super::alias_resolution_hint("typo", &ssh, path), None);
 }
 
 #[cfg(feature = "system")]
@@ -216,7 +232,7 @@ fn a_missing_source_is_recognised_from_either_rsync_message() {
                  {line}\n{EXIT_23_SUMMARY}"
         );
         assert!(outcome(23, &stderr).source_absent(), "{stderr}");
-        assert!(only_missing_source_diagnostics(&stderr), "{stderr}");
+        assert!(super::only_missing_source_diagnostics(&stderr), "{stderr}");
         // Exit 23 is still required.
         assert!(!outcome(24, &stderr).source_absent(), "{stderr}");
     }
@@ -226,35 +242,35 @@ fn a_missing_source_is_recognised_from_either_rsync_message() {
 fn the_missing_source_classifier_accepts_nothing_it_cannot_name() {
     let missing = "rsync: [sender] link_stat \"/srv/logs\" failed: No such file or directory (2)\n";
     let summary = "rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1338) [generator=3.2.7]\n";
-    assert!(only_missing_source_diagnostics(&format!(
+    assert!(super::only_missing_source_diagnostics(&format!(
         "{missing}{summary}"
     )));
-    assert!(only_missing_source_diagnostics(missing));
+    assert!(super::only_missing_source_diagnostics(missing));
 
     // A summary alone names no missing source.
-    assert!(!only_missing_source_diagnostics(summary));
-    assert!(!only_missing_source_diagnostics(""));
+    assert!(!super::only_missing_source_diagnostics(summary));
+    assert!(!super::only_missing_source_diagnostics(""));
     // An unrelated 23.
-    assert!(!only_missing_source_diagnostics(&format!(
+    assert!(!super::only_missing_source_diagnostics(&format!(
         "rsync: [receiver] mkstemp \"/data/.x.abc\" failed: Permission denied (13)\n{summary}"
     )));
     // A missing source beside a permission fault on another file.
-    assert!(!only_missing_source_diagnostics(&format!(
+    assert!(!super::only_missing_source_diagnostics(&format!(
         "{missing}rsync: [sender] send_files failed to open \"/srv/out\": Permission denied (13)\n{summary}"
     )));
     // A localized rsync, whose wording this cannot read.
-    assert!(!only_missing_source_diagnostics(&format!(
+    assert!(!super::only_missing_source_diagnostics(&format!(
         "rsync: [sender] link_stat \"/srv/logs\" a échoué: Aucun fichier ou dossier de ce nom (2)\n{summary}"
     )));
     // The words without the shape: a missing *destination* directory, and
     // a different exit summary.
-    assert!(!only_missing_source_diagnostics(
+    assert!(!super::only_missing_source_diagnostics(
         "rsync: [Receiver] change_dir#3 \"/data/out\" failed: No such file or directory (2)\n"
     ));
-    assert!(!only_missing_source_diagnostics(&format!(
+    assert!(!super::only_missing_source_diagnostics(&format!(
         "{missing}rsync error: error in file IO (code 11) at receiver.c(381) [receiver=3.2.7]\n"
     )));
-    assert!(!only_missing_source_diagnostics(&format!(
+    assert!(!super::only_missing_source_diagnostics(&format!(
         "{missing}rsync warning: some files vanished before they could be transferred (code 24)\n"
     )));
 }
@@ -287,15 +303,15 @@ fn stub_rsync(code: i32, writes: bool) -> Vec<String> {
 }
 
 #[cfg(feature = "system")]
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> PathBuf {
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-sync-{}-{}-{name}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     dir
 }
 
@@ -328,7 +344,7 @@ async fn a_pull_creates_its_destination_and_verifies_what_landed() {
     assert_eq!(outcome.verify_exit, Some(0));
     assert!(outcome.ok());
     assert!(destination.join("fetched").exists(), "the transfer ran");
-    std::fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir).ok();
 }
 
 /// A host that never answered must not leave an empty directory behind: an
@@ -357,7 +373,7 @@ async fn a_failed_pull_takes_back_the_directory_it_created() {
         !destination.exists(),
         "an empty directory left behind reads as an empty result"
     );
-    std::fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir).ok();
 }
 
 /// Only a directory this transfer created is a directory it may take away
@@ -368,7 +384,7 @@ async fn a_failed_pull_takes_back_the_directory_it_created() {
 async fn a_destination_that_was_already_there_is_not_ours_to_remove() {
     let dir = scratch("existing");
     let destination = dir.join("mine");
-    std::fs::create_dir_all(&destination).unwrap();
+    fs::create_dir_all(&destination).unwrap();
     let mut argv = stub_rsync(23, false);
     argv.push(destination.display().to_string());
 
@@ -386,7 +402,7 @@ async fn a_destination_that_was_already_there_is_not_ours_to_remove() {
         destination.exists(),
         "the operator's own directory survives"
     );
-    std::fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir).ok();
 }
 
 /// A verify hook on a failed transfer would check a knowingly incomplete
@@ -411,7 +427,7 @@ async fn a_failed_transfer_is_not_verified() {
     };
     let outcome = super::execute(&transfer, &verify).await.unwrap();
     assert_eq!(outcome.verify_exit, None);
-    std::fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir).ok();
 }
 
 /// `rsync` missing is named as such: the alternative is a fleet-wide sync
@@ -430,7 +446,7 @@ async fn a_missing_rsync_is_not_a_fleet_of_failures() {
     };
     let error = super::execute(&transfer, &[]).await.unwrap_err();
     assert!(matches!(error, SyncError::NotRunnable { .. }), "{error}");
-    std::fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir).ok();
 }
 
 /// A local destination setup failure is returned before the mocked rsync
@@ -441,7 +457,7 @@ async fn a_missing_rsync_is_not_a_fleet_of_failures() {
 async fn a_pull_reports_local_destination_creation_failure_truthfully() {
     let dir = scratch("destination-error");
     let blocker = dir.join("parent-file");
-    std::fs::write(&blocker, "not a directory").unwrap();
+    fs::write(&blocker, "not a directory").unwrap();
     let destination = blocker.join("logs").join("edge");
     let marker = dir.join("rsync-started");
     let transfer = Transfer {
@@ -475,7 +491,7 @@ async fn a_pull_reports_local_destination_creation_failure_truthfully() {
         "{error}"
     );
     assert!(!marker.exists(), "rsync must not start after setup fails");
-    std::fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir).ok();
 }
 
 #[cfg(feature = "system")]
@@ -521,7 +537,7 @@ fn a_push_to_a_host_outside_its_window_is_refused_and_a_pull_is_not() {
         state_root: None,
         mac: None,
         reserve: None,
-        window: Some(crate::manifest::Window::closed_now()),
+        window: Some(Window::closed_now()),
         identity: None,
     };
     let push = SyncProfile::copy("closed", vec!["/tmp/source".to_owned()], "/tmp/destination");
@@ -756,7 +772,7 @@ fn a_push_sends_local_sources_to_the_remote_root() {
     // The local source must not. rsync is spawned without a shell, so a
     // tilde left in place is resolved against rsync's working directory and
     // the push dies with `change_dir "<cwd>/~/ws/code" failed`.
-    let home = std::env::var("HOME").unwrap();
+    let home = env::var("HOME").unwrap();
     assert!(
         transfer
             .argv
@@ -840,7 +856,7 @@ fn a_pull_keeps_hosts_in_separate_directories() {
     let two = pull()
         .transfer("pull-logs", "queue1", "queue1", false)
         .unwrap();
-    let home = std::env::var("HOME").unwrap();
+    let home = env::var("HOME").unwrap();
     // Expanded, because this destination is created on this machine: an
     // unexpanded one made a directory literally named `~` under whatever
     // the working directory happened to be.
@@ -1406,7 +1422,7 @@ rsync_args = ["--out-format=%n", "--delete-excluded"]
     let separator = preview.argv.iter().position(|arg| arg == "--").unwrap();
     assert_eq!(preview.argv[separator - 1], "--out-format=%i %n%L");
     assert!(preview.argv.contains(&"--dry-run".to_owned()));
-    let mut without = preview.argv.clone();
+    let mut without = preview.argv;
     without.remove(separator - 1);
     assert_eq!(without, planned.argv, "otherwise the argv `--plan` prints");
 }

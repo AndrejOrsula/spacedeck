@@ -1,8 +1,10 @@
 //! State and records shared by job command implementations.
 
-use spacedeck::Host;
-use spacedeck::contract::ExitCode;
+use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::schedule::{DrainObserver, JobOutcome};
+use spacedeck::{Host, contract, paths};
+use std::sync::atomic;
+use std::sync::atomic::AtomicUsize;
 
 /// Prints a drain's progress as it happens.
 pub(super) struct Printer {
@@ -15,13 +17,13 @@ pub(super) struct Printer {
     /// executed", which is the promise `docs/automation.md` makes to callers
     /// deciding whether a retry is safe; a drain that dies after placing three
     /// jobs has executed something, so its failure is never 2.
-    pub(super) placed: std::sync::atomic::AtomicUsize,
+    pub(super) placed: AtomicUsize,
 }
 
 impl Printer {
     /// Whether anything reached a host during this drain.
     pub(super) fn anything_placed(&self) -> bool {
-        self.placed.load(std::sync::atomic::Ordering::Relaxed) > 0
+        self.placed.load(atomic::Ordering::Relaxed) > 0
     }
 
     /// The exit code for a drain that failed outright, given the class the
@@ -53,7 +55,8 @@ impl Printer {
 impl DrainObserver for Printer {
     fn held(&self, reason: &str) {
         if self.json {
-            let mut body = serde_json::json!({"schema": spacedeck::contract::SCHEMA, "type": "held", "reason": reason});
+            let mut body =
+                serde_json::json!({"schema": contract::SCHEMA, "type": "held", "reason": reason});
             super::drain::attach_run_id(&mut body, self.run_id.as_deref());
             println!("{body}");
         } else {
@@ -63,7 +66,7 @@ impl DrainObserver for Printer {
 
     fn waiting(&self, index: usize, reason: &str) {
         if self.json {
-            let mut body = serde_json::json!({"schema": spacedeck::contract::SCHEMA, "type": "waiting", "index": index, "reason": reason});
+            let mut body = serde_json::json!({"schema": contract::SCHEMA, "type": "waiting", "index": index, "reason": reason});
             super::drain::attach_run_id(&mut body, self.run_id.as_deref());
             println!("{body}");
         } else {
@@ -72,11 +75,10 @@ impl DrainObserver for Printer {
     }
 
     fn placed(&self, outcome: &JobOutcome) {
-        self.placed
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.placed.fetch_add(1, atomic::Ordering::Relaxed);
         if self.json {
             let mut body = serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "type": "job_placed",
                 "job_id": outcome.id,
                 "host": outcome.host,
@@ -97,7 +99,7 @@ impl DrainObserver for Printer {
     fn finished(&self, outcome: &JobOutcome) {
         if self.json {
             let mut body = serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "type": "job_finished",
                 "job_id": outcome.id,
                 "host": outcome.host,
@@ -149,7 +151,7 @@ impl Placement {
 /// nothing, and spacedeck spawns it without a shell. A local path therefore has
 /// to arrive expanded, which `SyncProfile::transfer_for_host` now does.
 pub(super) fn expand_tilde(path: &str) -> String {
-    spacedeck::paths::expand_tilde(path)
+    paths::expand_tilde(path)
 }
 
 /// How often a `submit --drain` polls the gang it is supervising.
@@ -198,7 +200,7 @@ pub(crate) enum GangWatchEvent {
         error: Option<String>,
         /// The failure's machine-readable class, when it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        code: Option<spacedeck::contract::ErrorCode>,
+        code: Option<ErrorCode>,
         /// The one host the failure is about, when there is exactly one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,

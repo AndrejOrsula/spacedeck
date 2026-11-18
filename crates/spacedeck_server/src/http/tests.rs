@@ -6,18 +6,34 @@ use super::{
     MAX_UNAUTHENTICATED_SOCKETS, PeerKey, PeerSlots, ResumeBody, RunBody, SendResult, ServeError,
     ServeLimits, ServeOptions, SubmitBody, SyncBody, WakeBody, WatchControlBody,
 };
+use crate::state::Spacedeck;
+use crate::watch;
+use crate::watch::WatchError;
+use axum::extract::ws::Message;
+use axum::http::StatusCode;
+use futures::Sink;
+#[cfg(unix)]
+use rustix::process as rustix_process;
+#[cfg(unix)]
+use rustix::process::Resource;
+use serde::de::DeserializeOwned;
+use spacedeck::plan::PlanStore;
+use spacedeck::ssh::SshTransport;
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr};
+use std::pin::Pin;
+use std::sync::atomic;
+use std::sync::atomic::AtomicUsize;
+use std::task::Poll;
+use std::{process, task, thread};
 
 #[tokio::test]
 async fn unavailable_watch_registry_keeps_the_http_internal_error_envelope() {
     use axum::response::IntoResponse as _;
     use http_body_util::BodyExt as _;
 
-    let response =
-        crate::watch::registry_error(crate::watch::WatchError::Unavailable).into_response();
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR
-    );
+    let response = watch::registry_error(WatchError::Unavailable).into_response();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(envelope["ok"], false, "{envelope}");
@@ -48,7 +64,7 @@ fn a_token_comparison_does_not_leak_its_prefix() {
 
 fn assert_unknown_field_is_rejected<T>(mut value: serde_json::Value)
 where
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
     let serde_json::Value::Object(object) = &mut value else {
         panic!("test request must be an object");
@@ -175,13 +191,13 @@ fn the_carrier_grade_nat_range_is_its_real_boundaries() {
 
 #[tokio::test]
 async fn a_public_bind_is_refused_and_an_empty_token_is_refused_first() {
-    let deck = crate::state::Spacedeck::new(
+    let deck = Spacedeck::new(
         spacedeck::Config::default(),
         spacedeck::Inventory::default(),
-        spacedeck::ssh::SshTransport::from_user_config("nobody".to_owned()),
-        spacedeck::plan::PlanStore::at(
+        SshTransport::from_user_config("nobody".to_owned()),
+        PlanStore::at(
             spacedeck_test_support::scratch_root()
-                .join(format!("spacedeck-serve-test-{}", std::process::id())),
+                .join(format!("spacedeck-serve-test-{}", process::id())),
         ),
         None,
         None,
@@ -280,8 +296,8 @@ fn a_read_only_token_equal_to_the_full_one_is_refused_before_binding() {
 #[test]
 fn a_peer_quota_is_per_address_and_given_back() {
     let slots = PeerSlots::default();
-    let one: std::net::IpAddr = "100.64.0.1".parse().unwrap();
-    let two: std::net::IpAddr = "100.64.0.2".parse().unwrap();
+    let one: IpAddr = "100.64.0.1".parse().unwrap();
+    let two: IpAddr = "100.64.0.2".parse().unwrap();
 
     let held: Vec<_> = (0..4)
         .map(|_| slots.try_acquire(one, 4, None).unwrap())
@@ -307,13 +323,13 @@ fn a_peer_quota_is_per_address_and_given_back() {
 #[test]
 fn a_poisoned_peer_quota_refuses_admission_and_skips_cleanup() {
     let slots = PeerSlots::default();
-    let peer: std::net::IpAddr = "100.64.0.9".parse().unwrap();
+    let peer: IpAddr = "100.64.0.9".parse().unwrap();
     let permit = slots
         .try_acquire(peer, 2, None)
         .expect("healthy peer quota admits a place");
 
     let poison_slots = slots.clone();
-    let panic = std::thread::spawn(move || {
+    let panic = thread::spawn(move || {
         let _guard = poison_slots.0.lock().unwrap();
         panic!("poison the peer quota map");
     })
@@ -343,15 +359,15 @@ fn every_loopback_peer_shares_one_key() {
         "::1",
         "::ffff:127.0.0.1",
     ] {
-        let peer: std::net::IpAddr = text.parse().unwrap();
+        let peer: IpAddr = text.parse().unwrap();
         assert_eq!(super::peer_key(peer), PeerKey::Loopback, "{text}");
     }
     for text in ["100.64.0.1", "192.168.1.5", "8.8.8.8"] {
-        let peer: std::net::IpAddr = text.parse().unwrap();
+        let peer: IpAddr = text.parse().unwrap();
         assert_eq!(super::peer_key(peer), PeerKey::Address(peer), "{text}");
     }
     // A v4 peer through a dual-stack socket is still that v4 peer.
-    let mapped: std::net::IpAddr = "::ffff:100.64.0.1".parse().unwrap();
+    let mapped: IpAddr = "::ffff:100.64.0.1".parse().unwrap();
     assert_eq!(
         super::peer_key(mapped),
         PeerKey::Address("100.64.0.1".parse().unwrap())
@@ -360,9 +376,9 @@ fn every_loopback_peer_shares_one_key() {
 
 #[test]
 fn a_global_unicast_ipv6_peer_is_counted_by_its_slash_64() {
-    let one: std::net::IpAddr = "2001:db8:a1e0:ab12:4843:cd96:6258:b240".parse().unwrap();
-    let same_64: std::net::IpAddr = "2001:db8:a1e0:ab12::1".parse().unwrap();
-    let other_64: std::net::IpAddr = "2001:db8:a1e0:ab13::1".parse().unwrap();
+    let one: IpAddr = "2001:db8:a1e0:ab12:4843:cd96:6258:b240".parse().unwrap();
+    let same_64: IpAddr = "2001:db8:a1e0:ab12::1".parse().unwrap();
+    let other_64: IpAddr = "2001:db8:a1e0:ab13::1".parse().unwrap();
     assert_eq!(
         super::peer_key(one),
         PeerKey::Address("2001:db8:a1e0:ab12::".parse().unwrap())
@@ -396,8 +412,8 @@ fn a_unique_local_or_link_local_ipv6_peer_is_counted_by_its_full_address() {
         ("fe80::1", "fe80::2"),
         ("febf:ffff::1", "febf:ffff::2"),
     ] {
-        let one: std::net::IpAddr = one.parse().unwrap();
-        let other: std::net::IpAddr = other.parse().unwrap();
+        let one: IpAddr = one.parse().unwrap();
+        let other: IpAddr = other.parse().unwrap();
         assert_eq!(super::peer_key(one), PeerKey::Address(one), "{one}");
         assert_ne!(
             super::peer_key(one),
@@ -406,21 +422,21 @@ fn a_unique_local_or_link_local_ipv6_peer_is_counted_by_its_full_address() {
         );
     }
     // Global unicast is still counted by its /64.
-    let global: std::net::IpAddr = "2001:db8:1:2:3:4:5:6".parse().unwrap();
+    let global: IpAddr = "2001:db8:1:2:3:4:5:6".parse().unwrap();
     assert_eq!(
         super::peer_key(global),
         PeerKey::Address("2001:db8:1:2::".parse().unwrap())
     );
     // Just outside fe80::/10 and fc00::/7 is not local.
-    let outside: std::net::IpAddr = "fec0::1:2:3:4".parse().unwrap();
+    let outside: IpAddr = "fec0::1:2:3:4".parse().unwrap();
     assert_eq!(
         super::peer_key(outside),
         PeerKey::Address("fec0::".parse().unwrap())
     );
 
     let slots = PeerSlots::default();
-    let one: std::net::IpAddr = "fd00:aa55::1".parse().unwrap();
-    let two: std::net::IpAddr = "fd00:aa55::2".parse().unwrap();
+    let one: IpAddr = "fd00:aa55::1".parse().unwrap();
+    let two: IpAddr = "fd00:aa55::2".parse().unwrap();
     let held = slots.try_acquire(one, 1, None).unwrap();
     assert!(slots.try_acquire(one, 1, None).is_none());
     let other = slots
@@ -432,7 +448,7 @@ fn a_unique_local_or_link_local_ipv6_peer_is_counted_by_its_full_address() {
 #[test]
 fn a_loopback_peer_is_never_refused_a_per_peer_place_and_counts_nothing() {
     let slots = PeerSlots::default();
-    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let held: Vec<_> = (0..8)
         .map(|_| {
             slots
@@ -454,9 +470,9 @@ fn a_loopback_peer_is_never_refused_a_per_peer_place_and_counts_nothing() {
 #[test]
 fn loopback_peers_share_one_counted_bucket_when_given_a_limit() {
     let slots = PeerSlots::default();
-    let v4: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-    let other_v4: std::net::IpAddr = "127.0.0.2".parse().unwrap();
-    let v6: std::net::IpAddr = "::1".parse().unwrap();
+    let v4: IpAddr = "127.0.0.1".parse().unwrap();
+    let other_v4: IpAddr = "127.0.0.2".parse().unwrap();
+    let v6: IpAddr = "::1".parse().unwrap();
     // Three addresses, one bucket: a local account cannot multiply its
     // share by switching loopback address.
     let held = vec![
@@ -479,8 +495,8 @@ fn loopback_peers_share_one_counted_bucket_when_given_a_limit() {
 #[test]
 fn a_full_loopback_bucket_leaves_pending_places_for_other_peers() {
     let peers = PeerSlots::default();
-    let global = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let global = Arc::new(AtomicUsize::new(0));
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
 
     let held: Vec<_> = (0..MAX_LOOPBACK_UNAUTHENTICATED_SOCKETS)
         .map(|_| {
@@ -494,7 +510,7 @@ fn a_full_loopback_bucket_leaves_pending_places_for_other_peers() {
     assert!(refusal.contains("loopback"), "{refusal}");
     // The refused socket took no global place.
     assert_eq!(
-        global.load(std::sync::atomic::Ordering::Acquire),
+        global.load(atomic::Ordering::Acquire),
         MAX_LOOPBACK_UNAUTHENTICATED_SOCKETS
     );
 
@@ -504,18 +520,13 @@ fn a_full_loopback_bucket_leaves_pending_places_for_other_peers() {
     assert!(remaining > 0);
     let tailnet: Vec<_> = (0..remaining)
         .map(|index| {
-            let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                100,
-                64,
-                0,
-                u8::try_from(index + 1).unwrap(),
-            ));
+            let peer = IpAddr::V4(Ipv4Addr::new(100, 64, 0, u8::try_from(index + 1).unwrap()));
             super::admit_pending_socket(&peers, &global, Some((peer, 1)))
                 .expect("a tailnet peer is admitted beside a full loopback bucket")
         })
         .collect();
     // The global ceiling still holds over all of them.
-    let peer: std::net::IpAddr = "100.64.1.1".parse().unwrap();
+    let peer: IpAddr = "100.64.1.1".parse().unwrap();
     let refusal = super::admit_pending_socket(&peers, &global, Some((peer, 1)))
         .err()
         .expect("past the global ceiling");
@@ -523,7 +534,7 @@ fn a_full_loopback_bucket_leaves_pending_places_for_other_peers() {
 
     drop(held);
     drop(tailnet);
-    assert_eq!(global.load(std::sync::atomic::Ordering::Acquire), 0);
+    assert_eq!(global.load(atomic::Ordering::Acquire), 0);
     assert!(peers.0.lock().unwrap().is_empty());
 }
 
@@ -585,7 +596,7 @@ fn the_connection_cap_leaves_a_quarter_of_the_descriptors() {
 #[cfg(unix)]
 #[test]
 fn raising_the_descriptor_limit_never_lowers_it() {
-    let before = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let before = rustix_process::getrlimit(Resource::Nofile).current;
     let after = super::raise_descriptor_limit();
     match (before, after) {
         (Some(before), Some(after)) => assert!(after >= before, "{before} -> {after}"),
@@ -596,35 +607,32 @@ fn raising_the_descriptor_limit_never_lowers_it() {
 
 struct NeverReadySink;
 
-impl futures::Sink<axum::extract::ws::Message> for NeverReadySink {
-    type Error = std::convert::Infallible;
+impl Sink<Message> for NeverReadySink {
+    type Error = Infallible;
 
     fn poll_ready(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::Poll::Pending
+        self: Pin<&mut Self>,
+        _cx: &mut task::Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        Poll::Pending
     }
 
-    fn start_send(
-        self: std::pin::Pin<&mut Self>,
-        _item: axum::extract::ws::Message,
-    ) -> Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
         Ok(())
     }
 
     fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::Poll::Pending
+        self: Pin<&mut Self>,
+        _cx: &mut task::Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        Poll::Pending
     }
 
     fn poll_close(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::Poll::Pending
+        self: Pin<&mut Self>,
+        _cx: &mut task::Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        Poll::Pending
     }
 }
 

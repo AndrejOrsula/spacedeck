@@ -1,11 +1,19 @@
 //! Tests for `cancel`.
 
 use super::{CancelArgs, CancelResult, UnansweredHost};
-use crate::job_cmds::test_support::{FOLLOW_JOB_ID, RefusingTransport, test_host};
+use crate::job_cmds::test_support;
+use crate::job_cmds::test_support::{FOLLOW_JOB_ID, RefusingTransport};
 use spacedeck::Host;
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::job::JobId;
-use spacedeck::jobs::{CancelOutcome, JobClient};
+use spacedeck::jobs::{CancelOutcome, JobClient, JobClientError};
+use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use std::collections::HashMap;
+use std::str;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::Barrier;
+use tokio::time;
 
 #[test]
 fn an_indeterminate_cancel_is_reported_as_unconfirmed() {
@@ -16,20 +24,16 @@ fn an_indeterminate_cancel_is_reported_as_unconfirmed() {
 
 #[test]
 fn ambiguous_cancel_errors_are_explicitly_classified() {
-    let timeout = spacedeck::jobs::JobClientError::Transport(
-        spacedeck::transport::TransportError::TimedOut {
-            host: "edge".to_owned(),
-            timeout_ms: 1_000,
-        },
-    );
+    let timeout = JobClientError::Transport(TransportError::TimedOut {
+        host: "edge".to_owned(),
+        timeout_ms: 1_000,
+    });
     assert!(super::cancel_error_is_indeterminate(&timeout));
     assert!(!super::cancel_error_is_indeterminate(
-        &spacedeck::jobs::JobClientError::Transport(
-            spacedeck::transport::TransportError::AuthFailed {
-                host: "edge".to_owned(),
-                message: "no key".to_owned(),
-            }
-        )
+        &JobClientError::Transport(TransportError::AuthFailed {
+            host: "edge".to_owned(),
+            message: "no key".to_owned(),
+        })
     ));
 }
 
@@ -79,7 +83,7 @@ fn a_selector_reads_as_a_sentence_whichever_form_it_took() {
         id: Some("01M1EGR1".to_owned()),
         ..base()
     };
-    let resolved = spacedeck::job::JobId::parse("sd-01M1EGR1YHKYJP90VW9KK3DS2K").unwrap();
+    let resolved = JobId::parse("sd-01M1EGR1YHKYJP90VW9KK3DS2K").unwrap();
     assert_eq!(
         super::selector_description(&typed, Some(&resolved)),
         "job sd-01M1EGR1YHKYJP90VW9KK3DS2K"
@@ -92,7 +96,7 @@ fn a_selector_reads_as_a_sentence_whichever_form_it_took() {
 async fn a_cancel_that_cannot_reach_its_host_names_it_and_never_exits_two() {
     let transport = RefusingTransport;
     let client = JobClient::new(&transport);
-    let host = test_host("edge");
+    let host = test_support::test_host("edge");
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
 
     let results = super::cancel_targets(&client, &[(&host, id)], 5, 4)
@@ -117,20 +121,17 @@ async fn a_cancel_that_cannot_reach_its_host_names_it_and_never_exits_two() {
 /// refuses every call for `down`. With `meet`, each cancel waits there
 /// until as many hosts have reached their own.
 struct SplitCancelTransport {
-    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    meet: Option<tokio::sync::Barrier>,
+    calls: Mutex<HashMap<String, usize>>,
+    meet: Option<Barrier>,
 }
 
-impl spacedeck::transport::Transport for SplitCancelTransport {
+impl Transport for SplitCancelTransport {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = {
             let mut calls = self.calls.lock().expect("split transport lock");
             let count = calls.entry(host.name.clone()).or_default();
@@ -139,7 +140,7 @@ impl spacedeck::transport::Transport for SplitCancelTransport {
         };
         Box::pin(async move {
             if host.name == "down" {
-                return Err(spacedeck::transport::TransportError::Unreachable {
+                return Err(TransportError::Unreachable {
                     host: host.name.clone(),
                     message: "connection refused".to_owned(),
                 });
@@ -148,7 +149,7 @@ impl spacedeck::transport::Transport for SplitCancelTransport {
             // it: exit 72 with its marker on stderr), then the identity
             // probe, then the cancel itself.
             if call == 2 {
-                return Ok(spacedeck::transport::ExecOutcome {
+                return Ok(ExecOutcome {
                     exit: Some(72),
                     stdout: String::new(),
                     stderr: "spacedeck-meta=absent\n".to_owned(),
@@ -168,7 +169,7 @@ impl spacedeck::transport::Transport for SplitCancelTransport {
                 3 => "result=absent\n".to_owned(),
                 _ => "result=already_gone\n".to_owned(),
             };
-            Ok(spacedeck::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -181,14 +182,14 @@ impl spacedeck::transport::Transport for SplitCancelTransport {
 /// Answers the cancellation preparation reads, then loses the response after
 /// the cancel script has started on `uncertain`.
 struct PostSpawnCancelTransport {
-    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    calls: Mutex<HashMap<String, usize>>,
 }
 
 /// Checks for a script marker on the encoded wire without adding a decoder
 /// dependency. One three-byte window starts on a base64 group boundary.
 fn wire_command_contains_script_marker(command: &str, marker: &str) -> bool {
     marker.as_bytes().windows(3).any(|window| {
-        let fragment = std::str::from_utf8(window).expect("script marker is ASCII");
+        let fragment = str::from_utf8(window).expect("script marker is ASCII");
         let wire = spacedeck::WireCommand::default().render(fragment);
         let encoded = wire
             .split_once("SPACEDECK_SCRIPT_B64=")
@@ -197,16 +198,13 @@ fn wire_command_contains_script_marker(command: &str, marker: &str) -> bool {
     })
 }
 
-impl spacedeck::transport::Transport for PostSpawnCancelTransport {
+impl Transport for PostSpawnCancelTransport {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = {
             let mut calls = self.calls.lock().expect("post-spawn transport lock");
             let count = calls.entry(host.name.clone()).or_default();
@@ -215,13 +213,13 @@ impl spacedeck::transport::Transport for PostSpawnCancelTransport {
         };
         Box::pin(async move {
             if host.name == "uncertain" && wire_command_contains_script_marker(command, "SD_ACK") {
-                return Err(spacedeck::transport::TransportError::PostSpawnFailed {
+                return Err(TransportError::PostSpawnFailed {
                     host: host.name.clone(),
                     message: "wait failed after the cancel command started".to_owned(),
                 });
             }
             if call == 2 {
-                return Ok(spacedeck::transport::ExecOutcome {
+                return Ok(ExecOutcome {
                     exit: Some(72),
                     stdout: String::new(),
                     stderr: "spacedeck-meta=absent\n".to_owned(),
@@ -236,7 +234,7 @@ impl spacedeck::transport::Transport for PostSpawnCancelTransport {
                 3 => "result=absent\n".to_owned(),
                 _ => "result=already_gone\n".to_owned(),
             };
-            Ok(spacedeck::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -249,11 +247,11 @@ impl spacedeck::transport::Transport for PostSpawnCancelTransport {
 #[tokio::test]
 async fn a_post_spawn_cancel_failure_is_indeterminate_beside_a_known_outcome() {
     let transport = PostSpawnCancelTransport {
-        calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
     };
     let client = JobClient::new(&transport);
-    let known = test_host("known");
-    let uncertain = test_host("uncertain");
+    let known = test_support::test_host("known");
+    let uncertain = test_support::test_host("uncertain");
     let first = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
     let second = JobId::mint();
 
@@ -294,12 +292,12 @@ async fn a_post_spawn_cancel_failure_is_indeterminate_beside_a_known_outcome() {
 #[tokio::test]
 async fn a_cancel_that_fails_on_its_second_target_keeps_the_first_row_and_is_partial() {
     let transport = SplitCancelTransport {
-        calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
         meet: None,
     };
     let client = JobClient::new(&transport);
-    let up = test_host("up");
-    let down = test_host("down");
+    let up = test_support::test_host("up");
+    let down = test_support::test_host("down");
     let first = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
     let second = JobId::mint();
 
@@ -333,17 +331,17 @@ async fn a_cancel_that_fails_on_its_second_target_keeps_the_first_row_and_is_par
 #[tokio::test]
 async fn a_multi_host_cancel_asks_the_hosts_at_once_and_keeps_the_rows_in_order() {
     let transport = SplitCancelTransport {
-        calls: std::sync::Mutex::new(std::collections::HashMap::new()),
-        meet: Some(tokio::sync::Barrier::new(2)),
+        calls: Mutex::new(HashMap::new()),
+        meet: Some(Barrier::new(2)),
     };
     let client = JobClient::new(&transport);
-    let first = test_host("first");
-    let second = test_host("second");
+    let first = test_support::test_host("first");
+    let second = test_support::test_host("second");
     let a = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
     let b = JobId::mint();
 
-    let results = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+    let results = time::timeout(
+        Duration::from_secs(30),
         super::cancel_targets(&client, &[(&first, a.clone()), (&second, b.clone())], 5, 4),
     )
     .await
@@ -362,12 +360,12 @@ async fn a_cancel_that_stopped_every_reached_job_is_partial_while_a_host_went_un
     // asked. A host whose poll failed may run jobs the selector names, so
     // the cancel is partial and the host gets its own `unreachable` row.
     let transport = SplitCancelTransport {
-        calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
         meet: None,
     };
     let client = JobClient::new(&transport);
-    let up = test_host("up");
-    let down = test_host("down");
+    let up = test_support::test_host("up");
+    let down = test_support::test_host("down");
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
 
     let results = super::cancel_targets(&client, &[(&up, id)], 5, 4)
@@ -378,12 +376,10 @@ async fn a_cancel_that_stopped_every_reached_job_is_partial_while_a_host_went_un
 
     let unanswered = vec![UnansweredHost::new(
         &down,
-        spacedeck::jobs::JobClientError::Transport(
-            spacedeck::transport::TransportError::Unreachable {
-                host: "down".to_owned(),
-                message: "connection refused".to_owned(),
-            },
-        ),
+        JobClientError::Transport(TransportError::Unreachable {
+            host: "down".to_owned(),
+            message: "connection refused".to_owned(),
+        }),
     )];
     assert_eq!(
         super::cancel_exit_code(&results, unanswered.len()),
@@ -459,24 +455,20 @@ fn every_cancel_row_is_ok_exactly_when_the_exit_code_counts_it_stopped() {
 fn unanswered_hosts_are_retryable_only_when_every_one_is() {
     let refused = |name: &str| {
         UnansweredHost::new(
-            &test_host(name),
-            spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
-                    host: name.to_owned(),
-                    message: "connection refused".to_owned(),
-                },
-            ),
+            &test_support::test_host(name),
+            JobClientError::Transport(TransportError::Unreachable {
+                host: name.to_owned(),
+                message: "connection refused".to_owned(),
+            }),
         )
     };
     let denied = |name: &str| {
         UnansweredHost::new(
-            &test_host(name),
-            spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::AuthFailed {
-                    host: name.to_owned(),
-                    message: "permission denied".to_owned(),
-                },
-            ),
+            &test_support::test_host(name),
+            JobClientError::Transport(TransportError::AuthFailed {
+                host: name.to_owned(),
+                message: "permission denied".to_owned(),
+            }),
         )
     };
 
@@ -496,8 +488,8 @@ fn unanswered_hosts_are_retryable_only_when_every_one_is() {
     // A failure whose retryability is unknown is not retryable, and the
     // plan row still says so as a bool rather than null.
     let unknown = UnansweredHost::new(
-        &test_host("odd"),
-        spacedeck::jobs::JobClientError::NoSuchJob {
+        &test_support::test_host("odd"),
+        JobClientError::NoSuchJob {
             id: FOLLOW_JOB_ID.to_owned(),
             host: "odd".to_owned(),
             message: "no job directory on this host".to_owned(),

@@ -30,10 +30,42 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{AuditEntry, AuditLog, Face};
+use crate::contract;
 #[cfg(feature = "system")]
-use hmac::{Hmac, KeyInit as _, Mac as _};
+use crate::exec::RunOptions;
+#[cfg(feature = "system")]
+use crate::inventory::Limits;
+#[cfg(feature = "system")]
+use crate::render;
+#[cfg(feature = "system")]
+use crate::render::Script;
+#[cfg(feature = "system")]
+use crate::schedule::PickOptions;
+#[cfg(feature = "system")]
+use crate::statedir;
+#[cfg(feature = "system")]
+use crate::statedir::StateLock;
+#[cfg(feature = "system")]
+use crate::transport;
+#[cfg(feature = "system")]
+use hmac::Hmac;
+#[cfg(feature = "system")]
+use hmac::KeyInit as _;
+#[cfg(feature = "system")]
+use hmac::Mac as _;
 #[cfg(feature = "system")]
 use sha2::Sha256;
+#[cfg(feature = "system")]
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fmt::{Debug, Display, Formatter};
+use std::fs::File;
+use std::io::ErrorKind;
+#[cfg(feature = "system")]
+use std::time::Duration;
+use std::time::SystemTime;
+use std::{fmt, fs, time};
 
 /// How long a minted plan stays valid.
 ///
@@ -79,8 +111,8 @@ struct EffectiveRunLimits {
 }
 
 #[cfg(feature = "system")]
-impl From<&crate::inventory::Limits> for EffectiveRunLimits {
-    fn from(limits: &crate::inventory::Limits) -> Self {
+impl From<&Limits> for EffectiveRunLimits {
+    fn from(limits: &Limits) -> Self {
         Self {
             max_hosts_per_op: limits.max_hosts_per_op,
             max_jobs_per_manifest: limits.max_jobs_per_manifest,
@@ -100,8 +132,8 @@ impl From<&crate::inventory::Limits> for EffectiveRunLimits {
 /// order supplied to the gate.
 #[cfg(feature = "system")]
 pub struct RunApproval<'a> {
-    script: &'a crate::render::Script,
-    options: &'a crate::exec::RunOptions,
+    script: &'a Script,
+    options: &'a RunOptions,
     limits: EffectiveRunLimits,
     target_identities: &'a [serde_json::Value],
     pick: Option<serde_json::Value>,
@@ -113,9 +145,9 @@ impl<'a> RunApproval<'a> {
     /// will be sent to the targets.
     #[must_use]
     pub fn new(
-        script: &'a crate::render::Script,
-        options: &'a crate::exec::RunOptions,
-        limits: &'a crate::inventory::Limits,
+        script: &'a Script,
+        options: &'a RunOptions,
+        limits: &'a Limits,
         target_identities: &'a [serde_json::Value],
     ) -> Self {
         Self {
@@ -132,8 +164,8 @@ impl<'a> RunApproval<'a> {
     /// match its token, and the chosen host is bound as every run's hosts
     /// are. Without a pick the payload is what it was, byte for byte.
     #[must_use]
-    pub fn with_pick(mut self, pick: Option<&crate::schedule::PickOptions>) -> Self {
-        self.pick = pick.map(crate::schedule::PickOptions::approval);
+    pub fn with_pick(mut self, pick: Option<&PickOptions>) -> Self {
+        self.pick = pick.map(PickOptions::approval);
         self
     }
 
@@ -147,7 +179,7 @@ impl<'a> RunApproval<'a> {
             .iter()
             .chain(&self.script.secret_env)
             .map(|(name, _)| name.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
         let directory = self
@@ -157,7 +189,7 @@ impl<'a> RunApproval<'a> {
             .map_or_else(|| "target default".to_owned(), |cwd| format!("{cwd:?}"));
         format!(
             "run {} on {} host(s): {}; directory: {}; environment names: {:?}; timeout: {}; concurrency: {}; retries: {}",
-            crate::render::sh_display(recorded),
+            render::sh_display(recorded),
             hosts.len(),
             hosts.join(", "),
             directory,
@@ -211,9 +243,9 @@ impl<'a> RunApproval<'a> {
                 "autoconfirm_max_hosts": self.limits.autoconfirm_max_hosts,
             },
             "output_bounds": {
-                "per_host_bytes": crate::transport::OUTPUT_CEILING_BYTES,
-                "stream_chunk_bytes": crate::transport::STREAM_CHUNK_CEILING_BYTES,
-                "line_remainder_bytes": crate::transport::LINE_REMAINDER_CEILING_BYTES,
+                "per_host_bytes": transport::OUTPUT_CEILING_BYTES,
+                "stream_chunk_bytes": transport::STREAM_CHUNK_CEILING_BYTES,
+                "line_remainder_bytes": transport::LINE_REMAINDER_CEILING_BYTES,
             },
             "target_identities": self.target_identities,
         });
@@ -225,7 +257,7 @@ impl<'a> RunApproval<'a> {
 }
 
 #[cfg(feature = "system")]
-fn duration_value(duration: std::time::Duration) -> serde_json::Value {
+fn duration_value(duration: Duration) -> serde_json::Value {
     serde_json::json!({
         "secs": duration.as_secs(),
         "nanos": duration.subsec_nanos(),
@@ -320,8 +352,8 @@ struct StoredPlan {
     approved_remaining: Option<Vec<u64>>,
 }
 
-impl std::fmt::Debug for StoredPlan {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for StoredPlan {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("StoredPlan")
             .field("version", &self.version)
@@ -360,7 +392,7 @@ impl StoredPlan {
         let binding_fingerprint = sign_binding(&binding, &binding_key)?;
         Ok(Self {
             version: STORED_PLAN_VERSION,
-            schema: crate::contract::SCHEMA.to_owned(),
+            schema: contract::SCHEMA.to_owned(),
             token: mint_token(),
             action: input.action.to_owned(),
             summary: input.summary.to_owned(),
@@ -382,7 +414,7 @@ impl StoredPlan {
                 format!("version {}", self.version),
             ));
         }
-        if self.schema != crate::contract::SCHEMA {
+        if self.schema != contract::SCHEMA {
             // Never echo an untrusted stored string through a public error:
             // the old record may itself contain material a caller must not
             // receive.
@@ -522,7 +554,7 @@ fn canonical_binding_parts(
         "hosts": hosts,
         "on": on,
         "payload": payload,
-        "schema": crate::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "version": APPROVAL_BINDING_VERSION,
     });
     canonical_json(&value).map_err(|error| PlanError::Io {
@@ -719,7 +751,7 @@ impl PlanStore {
     /// The conventional location, beside the audit log.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        crate::audit::AuditLog::default_path()
+        AuditLog::default_path()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .map(|p| p.join("plans"))
     }
@@ -760,7 +792,7 @@ impl PlanStore {
         self.dir.join("plans")
     }
 
-    fn io_error(&self, error: impl std::fmt::Display) -> PlanError {
+    fn io_error(&self, error: impl Display) -> PlanError {
         PlanError::Io {
             path: self.dir.display().to_string(),
             message: error.to_string(),
@@ -768,18 +800,17 @@ impl PlanStore {
     }
 
     fn directory_exists(&self) -> Result<bool, PlanError> {
-        match std::fs::metadata(&self.dir) {
+        match fs::metadata(&self.dir) {
             Ok(metadata) if metadata.is_dir() => Ok(true),
             Ok(_) => Err(self.io_error("plan store path is not a directory")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(self.io_error(error)),
         }
     }
 
     #[cfg(feature = "system")]
-    fn acquire_lock(&self) -> Result<crate::statedir::StateLock, PlanError> {
-        crate::statedir::StateLock::acquire(&self.lock_target())
-            .map_err(|error| self.io_error(error))
+    fn acquire_lock(&self) -> Result<StateLock, PlanError> {
+        StateLock::acquire(&self.lock_target()).map_err(|error| self.io_error(error))
     }
 
     #[cfg(feature = "system")]
@@ -822,8 +853,8 @@ impl PlanStore {
         use std::io::Read as _;
 
         let path = self.file(token)?;
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
                 PlanError::Unknown {
                     token: token.to_owned(),
                 }
@@ -841,8 +872,8 @@ impl PlanStore {
         if metadata.len() > read_limit {
             return Err(self.io_error("plan record exceeds the remaining input budget"));
         }
-        let file = std::fs::File::open(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+        let file = File::open(&path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
                 PlanError::Unknown {
                     token: token.to_owned(),
                 }
@@ -870,12 +901,12 @@ impl PlanStore {
         if body.len() as u64 > MAX_STORED_PLAN_BYTES {
             return Err(self.io_error("plan record exceeds the 8 MiB input budget"));
         }
-        crate::statedir::create_private_dir(&self.dir).map_err(|error| self.io_error(error))?;
+        statedir::create_private_dir(&self.dir).map_err(|error| self.io_error(error))?;
         self.with_lock(|| {
             // The stable store lock is held by this function. No-clobber
             // publication also protects the record if an older/uncooperating
             // writer races the token filename during publication.
-            crate::statedir::publish_private_noclobber(&path, &body)
+            statedir::publish_private_noclobber(&path, &body)
                 .map_err(|error| self.io_error(error))?;
             Ok(stored.public())
         })
@@ -1044,8 +1075,8 @@ impl PlanStore {
     #[cfg(feature = "system")]
     fn remove_locked(&self, token: &str) -> Result<(), PlanError> {
         let path = self.file(token)?;
-        std::fs::remove_file(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+        fs::remove_file(&path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
                 PlanError::Unknown {
                     token: token.to_owned(),
                 }
@@ -1056,7 +1087,7 @@ impl PlanStore {
         // Removing the name is the one-shot boundary. Flush the directory
         // entry before reporting success so a crash cannot resurrect a token
         // that this call already consumed or revoked.
-        crate::statedir::sync_parent_dir(&self.dir).map_err(|error| self.io_error(error))
+        statedir::sync_parent_dir(&self.dir).map_err(|error| self.io_error(error))
     }
 
     /// Removes a plan without using it.
@@ -1088,7 +1119,7 @@ impl PlanStore {
             return Ok(Vec::new());
         }
         self.with_lock(|| {
-            let entries = std::fs::read_dir(&self.dir).map_err(|error| self.io_error(error))?;
+            let entries = fs::read_dir(&self.dir).map_err(|error| self.io_error(error))?;
             let mut out = Vec::new();
             let mut remaining = MAX_PENDING_PLAN_BYTES;
             for (index, entry) in entries.enumerate() {
@@ -1096,10 +1127,10 @@ impl PlanStore {
                     return Err(self.io_error("pending-plan directory entry budget exhausted"));
                 }
                 let path = entry.map_err(|error| self.io_error(error))?.path();
-                if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+                if path.extension().and_then(OsStr::to_str) != Some("json") {
                     continue;
                 }
-                let Some(token) = path.file_stem().and_then(std::ffi::OsStr::to_str) else {
+                let Some(token) = path.file_stem().and_then(OsStr::to_str) else {
                     continue;
                 };
                 let stored = match self.read_stored_with_budget(token, &mut remaining) {
@@ -1140,7 +1171,7 @@ impl PlanStore {
 #[derive(Clone)]
 pub struct Gate<'a> {
     /// Which face is asking.
-    pub face: crate::audit::Face,
+    pub face: Face,
     /// The verb, as it appears in the audit trail and in the token's scope.
     pub action: &'a str,
     /// A token from a previous plan, if this is the confirming call.
@@ -1162,8 +1193,8 @@ pub struct Gate<'a> {
     pub plan_only: bool,
 }
 
-impl std::fmt::Debug for Gate<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Gate<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Gate")
             .field("face", &self.face)
@@ -1209,12 +1240,12 @@ pub enum Gated {
         /// Boxed like the other variant's: an `AuditEntry` is large, and a
         /// caller matching on this enum should not carry that size on the
         /// common path.
-        entry: Option<Box<crate::audit::AuditEntry>>,
+        entry: Option<Box<AuditEntry>>,
     },
     /// The caller must read the plan and call again with the token.
     Confirm {
         /// The plan-only record to append.
-        entry: Box<crate::audit::AuditEntry>,
+        entry: Box<AuditEntry>,
         /// The minted plan.
         plan: Box<Plan>,
     },
@@ -1288,7 +1319,7 @@ pub fn check(
             });
         }
         let plan = store.mint_for_gate(request, autoconfirm_max_hosts, now)?;
-        let entry = crate::audit::AuditEntry::new(request.face, request.action)
+        let entry = AuditEntry::new(request.face, request.action)
             .on(request.on)
             .hosts(request.hosts.to_vec())
             .argv(request.argv.clone())
@@ -1319,9 +1350,9 @@ pub fn check(
             })?;
         return Ok(Gated::Proceed {
             entry: Some(Box::new(
-                crate::audit::AuditEntry::new(request.face, request.action)
+                AuditEntry::new(request.face, request.action)
                     .on(request.on)
-                    .hosts(plan.hosts.clone())
+                    .hosts(plan.hosts)
                     .argv(request.argv.clone()),
             )),
         });
@@ -1338,7 +1369,7 @@ pub fn check(
     // record used to hold `hosts` and `plan_only` and nothing else — no `on`,
     // no `argv` — so the trail could say that somebody looked but not what
     // they looked at.
-    let entry = crate::audit::AuditEntry::new(request.face, request.action)
+    let entry = AuditEntry::new(request.face, request.action)
         .on(request.on)
         .hosts(request.hosts.to_vec())
         .argv(request.argv.clone())
@@ -1389,8 +1420,8 @@ fn mint_token() -> String {
 /// The current time in Unix seconds.
 #[must_use]
 pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 

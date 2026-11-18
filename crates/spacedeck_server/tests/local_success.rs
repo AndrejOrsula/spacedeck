@@ -15,22 +15,32 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt as _;
-use rmcp::ServiceExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
 };
-use spacedeck::HostTransport;
-use spacedeck::Inventory;
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, ServiceExt as _};
 use spacedeck::audit::AuditLog;
+use spacedeck::capability::JobSupport;
+use spacedeck::job::StateRoot;
+use spacedeck::launch::PollScope;
 use spacedeck::plan::PlanStore;
 use spacedeck::ring::Ring;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::token::TokenAuthority;
 use spacedeck::usage::UsageCounter;
-use spacedeck_server::Spacedeck;
+use spacedeck::{HostTransport, Inventory, capability};
+use spacedeck_server::{Spacedeck, http};
+use std::fs::{DirBuilder, Permissions};
+use std::io::ErrorKind;
+use std::time::SystemTime;
+use std::{env, fs, path, process, time};
+use tokio::task::JoinHandle;
+use tokio::{io, time as tokio_time};
 use tower::ServiceExt as _;
 
 const API_TOKEN: &str = "x2-local-success-token";
@@ -61,12 +71,11 @@ impl Fixture {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-x2-local-success-{}-{name}-{serial}",
-            std::process::id()
+            process::id()
         ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("fixture root");
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .expect("restrict fixture root");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("fixture root");
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("restrict fixture root");
         let target_root = root.join("target-state");
         let source_root = root.join("source");
         let target_data_root = root.join("target-data");
@@ -75,30 +84,27 @@ impl Fixture {
         // AF_UNIX paths cap at 108 bytes. The isolated child TMPDIR is
         // intentionally nested, so own a short, mode-0700 socket directory
         // under /tmp and remove that directory with the fixture.
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let stamp = SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let tmux_root = PathBuf::from(format!(
-            "/tmp/.sd-x2-{}-{serial}-{stamp}",
-            std::process::id()
-        ));
-        let mut tmux_builder = std::fs::DirBuilder::new();
+        let tmux_root = PathBuf::from(format!("/tmp/.sd-x2-{}-{serial}-{stamp}", process::id()));
+        let mut tmux_builder = DirBuilder::new();
         tmux_builder.mode(0o700);
         tmux_builder
             .create(&tmux_root)
             .expect("served tmux socket directory");
         let tmux_socket = tmux_root.join("tmux.sock");
-        std::fs::create_dir_all(&target_root).expect("target state root");
-        std::fs::set_permissions(&target_root, std::fs::Permissions::from_mode(0o700))
+        fs::create_dir_all(&target_root).expect("target state root");
+        fs::set_permissions(&target_root, Permissions::from_mode(0o700))
             .expect("restrict target state root");
         for directory in [&source_root, &target_data_root, &pull_root, &bin] {
-            std::fs::create_dir_all(directory).expect("transfer fixture directory");
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            fs::create_dir_all(directory).expect("transfer fixture directory");
+            fs::set_permissions(directory, Permissions::from_mode(0o700))
                 .expect("restrict transfer fixture directory");
         }
-        std::fs::write(source_root.join("payload.txt"), b"served-sync-payload\n")
+        fs::write(source_root.join("payload.txt"), b"served-sync-payload\n")
             .expect("served sync source");
-        std::fs::write(source_root.join("copy.txt"), b"served-copy-payload\n")
+        fs::write(source_root.join("copy.txt"), b"served-copy-payload\n")
             .expect("served copy source");
         write_executable(
             &bin.join("tmux"),
@@ -115,9 +121,8 @@ impl Fixture {
         let machine_id = local_machine_id();
         // The production derivation, so the fixture's root is the one a job
         // on this machine actually writes.
-        let target_state_root = PathBuf::from(
-            spacedeck::job::StateRoot::under(&target_root.to_string_lossy(), &machine_id).path(),
-        );
+        let target_state_root =
+            PathBuf::from(StateRoot::under(&target_root.to_string_lossy(), &machine_id).path());
         let target_path = format!("{}:/usr/bin:/bin", bin.display());
 
         // `telemetry_timeout` bounds each host's read in a job lookup; the
@@ -136,11 +141,11 @@ impl Fixture {
         );
         let (mut config, inventory) = Inventory::from_toml(&config_text).expect("fixture config");
         config.token_authority = Some(
-            TokenAuthority::new("target", machine_id, format!("x2-{name}-{serial}"))
+            TokenAuthority::try_new("target", machine_id, format!("x2-{name}-{serial}"))
                 .expect("fixture token authority"),
         );
 
-        let user = std::env::var("USER").unwrap_or_else(|_| "spacedeck-fixture".to_owned());
+        let user = env::var("USER").unwrap_or_else(|_| "spacedeck-fixture".to_owned());
         let transport = HostTransport::from_ssh(SshTransport::new(SshConfigFile::default(), user));
         let deck = Spacedeck::new_with_transport(
             config,
@@ -171,12 +176,9 @@ impl Fixture {
             .iter()
             .find(|host| host.name == "target")
             .expect("target fixture host");
-        let probe = tokio::time::timeout(
-            OP_TIMEOUT,
-            spacedeck::capability::probe(self.deck.transport(), host),
-        )
-        .await
-        .expect("local capability probe timed out");
+        let probe = tokio_time::timeout(OP_TIMEOUT, capability::probe(self.deck.transport(), host))
+            .await
+            .expect("local capability probe timed out");
         match probe {
             Ok(capabilities) if capabilities.wire_command_if_supported().is_none() => {
                 eprintln!(
@@ -184,11 +186,7 @@ impl Fixture {
                 );
                 false
             }
-            Ok(capabilities)
-                if capabilities.job_support() == spacedeck::capability::JobSupport::Supported =>
-            {
-                true
-            }
+            Ok(capabilities) if capabilities.job_support() == JobSupport::Supported => true,
             Ok(capabilities) => {
                 eprintln!(
                     "skip: local job operations require supported detached jobs; target reports {:?}: {}",
@@ -214,13 +212,10 @@ impl Fixture {
             .find(|host| host.name == "target")
             .expect("target fixture host");
         let client = self.deck.job_client();
-        let report = tokio::time::timeout(
-            OP_TIMEOUT,
-            client.poll_scoped(host, &[], spacedeck::launch::PollScope::All),
-        )
-        .await
-        .expect("target quiescence poll timed out")
-        .expect("target quiescence poll");
+        let report = tokio_time::timeout(OP_TIMEOUT, client.poll_scoped(host, &[], PollScope::All))
+            .await
+            .expect("target quiescence poll timed out")
+            .expect("target quiescence poll");
         let active: Vec<_> = report
             .jobs
             .iter()
@@ -251,7 +246,7 @@ impl Fixture {
         let usage = self.root.join("usage.tsv");
         let ledger = self.root.join("ledger.jsonl");
         for path in [&audit, &usage, &ledger] {
-            let metadata = std::fs::metadata(path)
+            let metadata = fs::metadata(path)
                 .unwrap_or_else(|error| panic!("store sentinel {}: {error}", path.display()));
             assert!(
                 metadata.is_file(),
@@ -264,7 +259,7 @@ impl Fixture {
                 path.display()
             );
         }
-        let audit = std::fs::read_to_string(audit).expect("audit sentinel contents");
+        let audit = fs::read_to_string(audit).expect("audit sentinel contents");
         for action in actions {
             assert!(
                 audit.contains(&format!("\"action\":\"{action}\"")),
@@ -278,50 +273,50 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = Command::new("/usr/bin/tmux")
             .env_clear()
-            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-            .env("TMPDIR", std::env::var_os("TMPDIR").unwrap_or_default())
+            .env("HOME", env::var_os("HOME").unwrap_or_default())
+            .env("TMPDIR", env::var_os("TMPDIR").unwrap_or_default())
             .args([
                 "-S",
                 self.tmux_socket.to_string_lossy().as_ref(),
                 "kill-server",
             ])
             .output();
-        let _ = std::fs::remove_dir_all(&self.tmux_root);
+        let _ = fs::remove_dir_all(&self.tmux_root);
         let active = self.target_state_root.join("active");
-        let active_entries = std::fs::read_dir(active)
+        let active_entries = fs::read_dir(active)
             .ok()
             .is_some_and(|mut entries| entries.next().is_some());
         if active_entries {
             eprintln!("fixture dropped with active target jobs; payload cleanup is bounded");
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
-fn directory_entries(path: &std::path::Path) -> Vec<PathBuf> {
-    match std::fs::read_dir(path) {
+fn directory_entries(path: &Path) -> Vec<PathBuf> {
+    match fs::read_dir(path) {
         Ok(entries) => entries
             .map(|entry| entry.expect("fixture state directory entry").path())
             .collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
         Err(error) => panic!("read fixture state directory {}: {error}", path.display()),
     }
 }
 
-fn directory_has_entries(path: &std::path::Path) -> bool {
+fn directory_has_entries(path: &Path) -> bool {
     !directory_entries(path).is_empty()
 }
 
 fn local_machine_id() -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();
             }
         }
     }
-    std::process::Command::new("uname")
+    Command::new("uname")
         .arg("-n")
         .output()
         .expect("target machine identity")
@@ -335,46 +330,45 @@ fn local_machine_id() -> String {
 }
 
 async fn run_isolated_child(test_name: &str) -> bool {
-    if std::env::var_os("SPACEDECK_LOCAL_SUCCESS_CHILD").is_some() {
+    if env::var_os("SPACEDECK_LOCAL_SUCCESS_CHILD").is_some() {
         return false;
     }
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-x2-local-success-env-{}-{test_name}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     for directory in ["home", "state", "config", "cache", "tmp"] {
-        std::fs::create_dir_all(root.join(directory)).expect("isolated child directory");
-        std::fs::set_permissions(root.join(directory), std::fs::Permissions::from_mode(0o700))
+        fs::create_dir_all(root.join(directory)).expect("isolated child directory");
+        fs::set_permissions(root.join(directory), Permissions::from_mode(0o700))
             .expect("restrict isolated child directory");
     }
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+    fs::set_permissions(&root, Permissions::from_mode(0o700))
         .expect("restrict isolated child root");
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     let result_marker = root.join("child-result");
-    let mut child =
-        std::process::Command::new(std::env::current_exe().expect("local success test executable"))
-            .args(["--exact", test_name, "--nocapture"])
-            .env_clear()
-            .env("SPACEDECK_LOCAL_SUCCESS_CHILD", "1")
-            .env("PATH", path)
-            .env("HOME", root.join("home"))
-            .env("XDG_STATE_HOME", root.join("state"))
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("TMPDIR", root.join("tmp"))
-            .env("SPACEDECK_LOCAL_SUCCESS_MARKER", &result_marker)
-            .spawn()
-            .expect("spawn isolated local success child");
+    let mut child = Command::new(env::current_exe().expect("local success test executable"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env_clear()
+        .env("SPACEDECK_LOCAL_SUCCESS_CHILD", "1")
+        .env("PATH", path)
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("SPACEDECK_LOCAL_SUCCESS_MARKER", &result_marker)
+        .spawn()
+        .expect("spawn isolated local success child");
     let deadline = Instant::now() + EXERCISE_TIMEOUT;
     loop {
         match child.try_wait().expect("poll isolated local success child") {
             Some(status) => {
                 if !status.success() {
-                    tokio::time::sleep(PAYLOAD_LIFETIME + Duration::from_secs(1)).await;
+                    tokio_time::sleep(PAYLOAD_LIFETIME + Duration::from_secs(1)).await;
                 }
-                let result = std::fs::read_to_string(&result_marker).unwrap_or_default();
-                let _ = std::fs::remove_dir_all(&root);
+                let result = fs::read_to_string(&result_marker).unwrap_or_default();
+                let _ = fs::remove_dir_all(&root);
                 assert!(
                     status.success(),
                     "isolated local success child failed: {status}"
@@ -388,23 +382,23 @@ async fn run_isolated_child(test_name: &str) -> bool {
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                tokio::time::sleep(PAYLOAD_LIFETIME + Duration::from_secs(1)).await;
-                let _ = std::fs::remove_dir_all(&root);
+                tokio_time::sleep(PAYLOAD_LIFETIME + Duration::from_secs(1)).await;
+                let _ = fs::remove_dir_all(&root);
                 panic!("isolated local success child exceeded {EXERCISE_TIMEOUT:?}");
             }
-            None => tokio::time::sleep(Duration::from_millis(50)).await,
+            None => tokio_time::sleep(Duration::from_millis(50)).await,
         }
     }
 }
 
 fn record_isolated_child_result(result: &str) {
-    if let Some(marker) = std::env::var_os("SPACEDECK_LOCAL_SUCCESS_MARKER") {
-        std::fs::write(marker, result).expect("write isolated local success result marker");
+    if let Some(marker) = env::var_os("SPACEDECK_LOCAL_SUCCESS_MARKER") {
+        fs::write(marker, result).expect("write isolated local success result marker");
     }
 }
 
 async fn rest_call(
-    app: &axum::Router,
+    app: &Router,
     method: Method,
     uri: &str,
     body: Option<serde_json::Value>,
@@ -420,7 +414,7 @@ async fn rest_call(
             .expect("REST JSON request"),
         None => builder.body(Body::empty()).expect("REST request"),
     };
-    let (status, bytes) = tokio::time::timeout(OP_TIMEOUT, async {
+    let (status, bytes) = tokio_time::timeout(OP_TIMEOUT, async {
         let response = app.clone().oneshot(request).await.expect("REST response");
         let status = response.status();
         let bytes = response
@@ -447,7 +441,7 @@ fn assert_ok(status: StatusCode, body: &serde_json::Value) {
     assert_eq!(body["schema"], "spacedeck/v1", "{body}");
 }
 
-async fn wait_rest_terminal(app: &axum::Router, job_id: &str) -> serde_json::Value {
+async fn wait_rest_terminal(app: &Router, job_id: &str) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let (status, body) = rest_call(
@@ -465,12 +459,12 @@ async fn wait_rest_terminal(app: &axum::Router, job_id: &str) -> serde_json::Val
             return body;
         }
         assert!(Instant::now() < deadline, "job did not finish: {body}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio_time::sleep(Duration::from_millis(30)).await;
     }
 }
 
 async fn wait_rest_watch_event(
-    app: &axum::Router,
+    app: &Router,
     operation_id: &str,
     control_id: &str,
     kind: &str,
@@ -495,12 +489,12 @@ async fn wait_rest_watch_event(
             Instant::now() < deadline,
             "watch did not emit {kind}: {body}"
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio_time::sleep(Duration::from_millis(30)).await;
     }
 }
 
 async fn wait_rest_watch_stopped(
-    app: &axum::Router,
+    app: &Router,
     operation_id: &str,
     control_id: &str,
 ) -> serde_json::Value {
@@ -522,19 +516,19 @@ async fn wait_rest_watch_stopped(
             return body;
         }
         assert!(Instant::now() < deadline, "watch did not stop: {body}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio_time::sleep(Duration::from_millis(30)).await;
     }
 }
 
 struct McpSession {
-    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>>,
-    server_task: Option<tokio::task::JoinHandle<()>>,
+    client: Option<RunningService<RoleClient, ClientConfig>>,
+    server_task: Option<JoinHandle<()>>,
 }
 
 impl McpSession {
     async fn start(deck: Spacedeck) -> Self {
-        let (client_side, server_side) = tokio::io::duplex(1 << 16);
-        let (server_read, server_write) = tokio::io::split(server_side);
+        let (client_side, server_side) = io::duplex(1 << 16);
+        let (server_read, server_write) = io::split(server_side);
         let server_task = tokio::spawn(async move {
             let running = deck
                 .serve((server_read, server_write))
@@ -542,14 +536,14 @@ impl McpSession {
                 .expect("MCP stdio server");
             let _ = running.waiting().await;
         });
-        let (client_read, client_write) = tokio::io::split(client_side);
+        let (client_read, client_write) = io::split(client_side);
         let mut info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("x2-local-success", "0.0.1"),
         );
         info.protocol_version = ProtocolVersion::V_2026_07_28;
         let client =
-            match tokio::time::timeout(OP_TIMEOUT, info.serve((client_read, client_write))).await {
+            match tokio_time::timeout(OP_TIMEOUT, info.serve((client_read, client_write))).await {
                 Ok(Ok(client)) => client,
                 Ok(Err(error)) => {
                     server_task.abort();
@@ -570,7 +564,7 @@ impl McpSession {
 
     async fn call(&self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
         let arguments = arguments.as_object().expect("MCP arguments object").clone();
-        let answer = tokio::time::timeout(
+        let answer = tokio_time::timeout(
             OP_TIMEOUT,
             self.client
                 .as_ref()
@@ -586,12 +580,12 @@ impl McpSession {
 
     async fn close(mut self) {
         let client = self.client.take().expect("MCP client");
-        tokio::time::timeout(OP_TIMEOUT, client.cancel())
+        tokio_time::timeout(OP_TIMEOUT, client.cancel())
             .await
             .expect("MCP client close timed out")
             .expect("MCP client close");
         let mut server_task = self.server_task.take().expect("MCP server task handle");
-        if let Ok(result) = tokio::time::timeout(OP_TIMEOUT, &mut server_task).await {
+        if let Ok(result) = tokio_time::timeout(OP_TIMEOUT, &mut server_task).await {
             result.expect("MCP server task");
         } else {
             server_task.abort();
@@ -642,10 +636,10 @@ fn gang_manifest(name: &str) -> String {
 fn write_executable(path: &Path, text: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = path::PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -657,7 +651,7 @@ fn write_executable(path: &Path, text: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -690,11 +684,11 @@ fn start_private_tmux(fixture: &Fixture) {
 
 fn wake_sync_watch(fixture: &Fixture) {
     let source = fixture.source_root.join("payload.txt");
-    let contents = std::fs::read(&source).expect("served sync watch source");
+    let contents = fs::read(&source).expect("served sync watch source");
     // The core watcher waits on a filesystem notification while idle. A
     // same-content write is harmless fixture activity that wakes that wait so
     // the already-published cancellation can be reaped deterministically.
-    std::fs::write(source, contents).expect("wake served sync watch");
+    fs::write(source, contents).expect("wake served sync watch");
 }
 
 #[tokio::test]
@@ -707,7 +701,7 @@ async fn rest_local_success_paths_use_real_target_state() {
         record_isolated_child_result("capability-skip: target does not support detached jobs\n");
         return;
     }
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
 
     let (status, body) = rest_call(
         &app,
@@ -933,7 +927,7 @@ async fn rest_local_transfers_and_sync_watch_use_real_paths() {
     }
     let fixture = Fixture::new("rest-transfer");
     assert!(fixture.require_supported_jobs().await);
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
 
     let (status, plan) = rest_call(
         &app,
@@ -973,7 +967,7 @@ async fn rest_local_transfers_and_sync_watch_use_real_paths() {
     assert_eq!(body["results"][0]["host"], "target", "{body}");
     assert_eq!(body["results"][0]["ok"], true, "{body}");
     assert_eq!(
-        std::fs::read_to_string(&pushed).expect("served sync output"),
+        fs::read_to_string(&pushed).expect("served sync output"),
         "served-sync-payload\n"
     );
 
@@ -1016,11 +1010,11 @@ async fn rest_local_transfers_and_sync_watch_use_real_paths() {
     assert_eq!(body["results"][0]["host"], "target", "{body}");
     assert_eq!(body["results"][0]["ok"], true, "{body}");
     assert_eq!(
-        std::fs::read_to_string(&pulled).expect("served pull sync output"),
+        fs::read_to_string(&pulled).expect("served pull sync output"),
         "served-sync-payload\n"
     );
     assert_eq!(
-        std::fs::read_to_string(&verified).expect("served pull sync verify artifact"),
+        fs::read_to_string(&verified).expect("served pull sync verify artifact"),
         "served-sync-verified"
     );
 
@@ -1067,7 +1061,7 @@ async fn rest_local_transfers_and_sync_watch_use_real_paths() {
     assert_ok(status, &body);
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(
-        std::fs::read_to_string(&copied).expect("served copy output"),
+        fs::read_to_string(&copied).expect("served copy output"),
         "served-copy-payload\n"
     );
 
@@ -1108,7 +1102,7 @@ async fn rest_local_transfers_and_sync_watch_use_real_paths() {
     assert_ok(status, &body);
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(
-        std::fs::read_to_string(&fetched).expect("served fetch output"),
+        fs::read_to_string(&fetched).expect("served fetch output"),
         "served-sync-payload\n"
     );
 
@@ -1432,7 +1426,7 @@ async fn mcp_local_transfers_and_sync_watch_use_real_paths() {
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(body["results"][0]["host"], "target", "{body}");
     assert_eq!(
-        std::fs::read_to_string(&pushed).expect("MCP sync output"),
+        fs::read_to_string(&pushed).expect("MCP sync output"),
         "served-sync-payload\n"
     );
 
@@ -1473,11 +1467,11 @@ async fn mcp_local_transfers_and_sync_watch_use_real_paths() {
     assert_eq!(body["results"][0]["host"], "target", "{body}");
     assert_eq!(body["results"][0]["ok"], true, "{body}");
     assert_eq!(
-        std::fs::read_to_string(&pulled).expect("MCP pull sync output"),
+        fs::read_to_string(&pulled).expect("MCP pull sync output"),
         "served-sync-payload\n"
     );
     assert_eq!(
-        std::fs::read_to_string(&verified).expect("MCP pull sync verify artifact"),
+        fs::read_to_string(&verified).expect("MCP pull sync verify artifact"),
         "served-sync-verified"
     );
 
@@ -1521,7 +1515,7 @@ async fn mcp_local_transfers_and_sync_watch_use_real_paths() {
         .await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(
-        std::fs::read_to_string(&copied).expect("MCP copy output"),
+        fs::read_to_string(&copied).expect("MCP copy output"),
         "served-copy-payload\n"
     );
 
@@ -1559,7 +1553,7 @@ async fn mcp_local_transfers_and_sync_watch_use_real_paths() {
         .await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(
-        std::fs::read_to_string(&fetched).expect("MCP fetch output"),
+        fs::read_to_string(&fetched).expect("MCP fetch output"),
         "served-sync-payload\n"
     );
 
@@ -1658,7 +1652,7 @@ async fn wait_mcp_terminal(session: &McpSession, job_id: &str) -> serde_json::Va
             return body;
         }
         assert!(Instant::now() < deadline, "MCP job did not finish: {body}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio_time::sleep(Duration::from_millis(30)).await;
     }
 }
 
@@ -1690,7 +1684,7 @@ async fn wait_mcp_watch_event(
             Instant::now() < deadline,
             "MCP watch did not emit {kind}: {body}"
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio_time::sleep(Duration::from_millis(30)).await;
     }
 }
 
@@ -1718,7 +1712,7 @@ async fn wait_mcp_watch_stopped(
             return body;
         }
         assert!(Instant::now() < deadline, "MCP watch did not stop: {body}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio_time::sleep(Duration::from_millis(30)).await;
     }
 }
 
@@ -1733,7 +1727,7 @@ async fn gang_watch_cross_face_stop_leaves_rank_alive_for_explicit_cleanup() {
         record_isolated_child_result("capability-skip: target does not support detached jobs\n");
         return;
     }
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let gang_id = "x2-gang-watch";
     let control_id = "x2-gang-watch-caller";
 

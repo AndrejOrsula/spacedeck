@@ -1,20 +1,24 @@
 //! Shared deterministic history and stderr evidence for served job detail.
 
+use spacedeck::ring::Ring;
+use spacedeck::telemetry::HostSample;
 use std::fmt::Write as _;
+use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 /// Writes a private outcome and a sparse ring with mixed writer provenance.
-pub fn record(root: &Path, job_dir: &Path, host: &spacedeck::Host) -> spacedeck::ring::Ring {
-    std::fs::write(job_dir.join("started_at"), "1970-01-01T00:00:01Z\n").unwrap();
-    std::fs::write(job_dir.join("ended_at"), "1970-01-01T00:00:03Z\n").unwrap();
+pub fn record(root: &Path, job_dir: &Path, host: &spacedeck::Host) -> Ring {
+    fs::write(job_dir.join("started_at"), "1970-01-01T00:00:01Z\n").unwrap();
+    fs::write(job_dir.join("ended_at"), "1970-01-01T00:00:03Z\n").unwrap();
     let stderr = diagnostic_lines(0..25);
-    std::fs::write(job_dir.join("stderr.log"), stderr).unwrap();
-    let ring = spacedeck::ring::Ring::at(root.join("telemetry"), 16).with_sampled_by("cli");
-    let first = spacedeck::telemetry::HostSample::parse(
+    fs::write(job_dir.join("stderr.log"), stderr).unwrap();
+    let ring = Ring::at(root.join("telemetry"), 16).with_sampled_by("cli");
+    let first = HostSample::parse(
         host,
         "load=1 0 0\nmem_total=100\nmem_avail=80\ngpu=0, fixture, 100, 20, 10, 30, fixture-gpu\ngpu_procs=1\ngpu_proc=fixture-gpu, 123, 20, fixture-process, fixture-user\n",
     );
-    let second = spacedeck::telemetry::HostSample::parse(
+    let second = HostSample::parse(
         host,
         "load=3 0 0\nmem_total=100\nmem_avail=60\ngpu=0, fixture, 100, 40, 90, 40, fixture-gpu\ngpu_procs=0\n",
     );
@@ -68,7 +72,7 @@ pub fn assert_tail(body: &serde_json::Value) {
     );
 }
 
-fn diagnostic_lines(indices: std::ops::Range<u32>) -> String {
+fn diagnostic_lines(indices: Range<u32>) -> String {
     indices.fold(String::new(), |mut text, index| {
         writeln!(text, "diagnostic-{index}").unwrap();
         text

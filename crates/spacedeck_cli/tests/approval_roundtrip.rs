@@ -5,11 +5,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::Write as _;
+use std::fs::Permissions;
+use std::io::{ErrorKind, Write as _};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::time::SystemTime;
+use std::{fs, process, thread, time};
 
 struct Fixture {
     root: PathBuf,
@@ -19,14 +22,14 @@ struct Fixture {
 /// Match the capability probe's machine identity source order for local authority.
 fn local_machine_id() -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();
             }
         }
     }
-    let output = std::process::Command::new("uname")
+    let output = Command::new("uname")
         .arg("-n")
         .output()
         .expect("run uname for local fixture machine identity");
@@ -60,10 +63,10 @@ impl Fixture {
     fn new_with_hosts(name: &str, hosts: &str) -> Self {
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-approval-roundtrip-{}-{name}",
-            std::process::id()
+            process::id()
         ));
-        std::fs::create_dir(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
         for directory in [
             "tmp",
             "config",
@@ -75,12 +78,12 @@ impl Fixture {
             "data-dirs",
         ] {
             let path = root.join(directory);
-            std::fs::create_dir(&path).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
         }
-        std::fs::create_dir(root.join(".ssh")).unwrap();
+        fs::create_dir(root.join(".ssh")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        std::fs::write(
+        fs::write(
             root.join(".ssh/config"),
             format!(
                 "Host approval-fixture\n  HostName 127.0.0.1\n  Port {}\n",
@@ -89,7 +92,7 @@ impl Fixture {
         )
         .unwrap();
         listener.set_nonblocking(true).unwrap();
-        std::fs::write(
+        fs::write(
             root.join("config.toml"),
             format!(
                 r#"[defaults]
@@ -114,7 +117,7 @@ command_timeout = "50ms"
                     drop(stream);
                     count += 1;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return count,
                 Err(error) => panic!("could not inspect fixture listener: {error}"),
             }
         }
@@ -288,22 +291,22 @@ command_timeout = "50ms"
             .join("state/spacedeck/plans")
             .join(format!("{token}.json"));
         let mut stored: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         stored["expires_at"] = 0.into();
-        std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if thread::panicking() {
             eprintln!(
                 "retaining failed approval fixture root: {}",
                 self.root.display()
             );
             return;
         }
-        std::fs::remove_dir_all(&self.root).unwrap();
+        fs::remove_dir_all(&self.root).unwrap();
         assert!(
             !self.root.exists(),
             "fixture root remains: {}",
@@ -361,7 +364,7 @@ fn cli_revoke_does_not_persist_the_plan_token_in_audit_or_history() {
     );
 
     let audit_path = fixture.root.join("state/spacedeck/audit.jsonl");
-    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let audit = fs::read_to_string(&audit_path).unwrap();
     assert!(
         !audit.contains(&token),
         "token leaked into {audit_path:?}: {audit}"
@@ -416,8 +419,8 @@ fn changing_the_resolved_ssh_target_invalidates_an_mcp_approval() {
     let fixture = Fixture::new("destination");
     let token = fixture.mint(None);
     let path = fixture.root.join(".ssh/config");
-    let config = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, config.replace("127.0.0.1", "127.0.0.2")).unwrap();
+    let config = fs::read_to_string(&path).unwrap();
+    fs::write(&path, config.replace("127.0.0.1", "127.0.0.2")).unwrap();
     let output = fixture.confirm(&token, &[], None);
     assert_eq!(output.status.code(), Some(2));
 }
@@ -475,12 +478,12 @@ fn changed_native_environment_cannot_reuse_an_explicit_mcp_context_approval() {
 fn changed_server_passthrough_values_invalidate_a_submit_approval_after_restart() {
     let fixture = Fixture::new("passthrough-restart");
     let state_root = fixture.root.join("target-state");
-    std::fs::create_dir(&state_root).unwrap();
-    std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&state_root).unwrap();
+    fs::set_permissions(&state_root, Permissions::from_mode(0o700)).unwrap();
     let config_path = fixture.root.join("config.toml");
-    let config = std::fs::read_to_string(&config_path).unwrap();
+    let config = fs::read_to_string(&config_path).unwrap();
     let machine_id = local_machine_id();
-    std::fs::write(
+    fs::write(
         config_path,
         format!(
             "{}\n[token_authority]\nlocator = \"node\"\nmachine_id = {machine_id:?}\nnamespace = \"fixture\"\n",
@@ -592,8 +595,8 @@ fn an_mcp_pick_approval_is_spent_only_by_the_same_cli_pick() {
         "[hosts.node]\nlocal = true\nslots = 1\nstate_root = \"@ROOT@/target-state\"\n",
     );
     let state = fixture.root.join("target-state");
-    std::fs::create_dir(&state).unwrap();
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, Permissions::from_mode(0o700)).unwrap();
     // An explicit timeout on both faces, so a loaded machine cannot turn the
     // fixture's 50 ms default into a failed run.
     let mint = |pick: bool| {
@@ -612,8 +615,8 @@ fn an_mcp_pick_approval_is_spent_only_by_the_same_cli_pick() {
         plan["plan_token"].as_str().unwrap().to_owned()
     };
     let window = {
-        let minute = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let minute = SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_secs()
             / 60;

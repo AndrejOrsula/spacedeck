@@ -529,7 +529,6 @@ fn object_mismatch(
 
 #[cfg(test)]
 mod tests {
-    use super::{conforms, mismatch};
     use serde_json::json;
 
     #[test]
@@ -548,38 +547,38 @@ mod tests {
             },
             "additionalProperties": false
         });
-        assert!(conforms(&schema, &schema, &json!({"answer": 3})));
-        assert!(conforms(&schema, &schema, &json!({"answer": "ok"})));
-        assert!(!conforms(&schema, &schema, &json!({"answer": 1})));
-        assert!(!conforms(&schema, &schema, &json!({"answer": "x"})));
+        assert!(super::conforms(&schema, &schema, &json!({"answer": 3})));
+        assert!(super::conforms(&schema, &schema, &json!({"answer": "ok"})));
+        assert!(!super::conforms(&schema, &schema, &json!({"answer": 1})));
+        assert!(!super::conforms(&schema, &schema, &json!({"answer": "x"})));
     }
 
     #[test]
     fn unresolved_ambiguous_and_false_schemas_fail_closed() {
         let unresolved = json!({"$ref": "#/$defs/missing"});
-        assert!(mismatch(&unresolved, &unresolved, &json!(1), "$").is_some());
+        assert!(super::mismatch(&unresolved, &unresolved, &json!(1), "$").is_some());
 
         let ambiguous = json!({
             "oneOf": [{"type": "integer"}, {"minimum": 2}]
         });
         assert!(
-            mismatch(&ambiguous, &ambiguous, &json!(3), "$")
+            super::mismatch(&ambiguous, &ambiguous, &json!(3), "$")
                 .is_some_and(|reason| reason.contains("exactly one"))
         );
 
-        assert!(mismatch(&json!(false), &json!(false), &json!(null), "$").is_some());
-        assert!(mismatch(&json!(true), &json!(true), &json!(null), "$").is_none());
+        assert!(super::mismatch(&json!(false), &json!(false), &json!(null), "$").is_some());
+        assert!(super::mismatch(&json!(true), &json!(true), &json!(null), "$").is_none());
     }
 
     #[test]
     fn unsupported_assertions_and_bad_types_do_not_pass_vacuously() {
         let pattern = json!({"type": "string", "pattern": "^ok$"});
         assert!(
-            mismatch(&pattern, &pattern, &json!("bad"), "$")
+            super::mismatch(&pattern, &pattern, &json!("bad"), "$")
                 .is_some_and(|reason| reason.contains("unsupported schema keyword `pattern`"))
         );
 
         let bad_type = json!({"type": "mystery"});
-        assert!(mismatch(&bad_type, &bad_type, &json!(null), "$").is_some());
+        assert!(super::mismatch(&bad_type, &bad_type, &json!(null), "$").is_some());
     }
 }

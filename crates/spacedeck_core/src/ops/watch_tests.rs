@@ -1,31 +1,104 @@
 #[cfg(feature = "system")]
-use super::validate_gang_snapshot_members;
+use super::GangWatchMember;
 #[cfg(feature = "system")]
-use super::{GangWatchMember, MISSING_RANK_SAMPLE_LIMIT, emit_bounded, missing_rank_sample};
+use super::MISSING_RANK_SAMPLE_LIMIT;
 use super::{
-    WATCH_EVENT_BYTES_CAP, WatchControlId, WatchEventLog, WatchSurvivorCancellation,
-    WatchWorkerExit,
+    WATCH_EVENT_BYTES_CAP, WatchControlId, WatchEventLog, WatchEventSnapshot,
+    WatchSurvivorCancellation, WatchWorkerExit,
 };
+#[cfg(feature = "system")]
+use crate::contract;
+#[cfg(feature = "system")]
+use crate::gang::GangPlan;
+#[cfg(feature = "system")]
+use crate::job;
+#[cfg(feature = "system")]
+use crate::job::JobId;
+#[cfg(feature = "system")]
+use crate::job::JobMeta;
+#[cfg(feature = "system")]
+use crate::job::JobObservation;
+#[cfg(feature = "system")]
+use crate::job::JobStatus;
+#[cfg(feature = "system")]
+use crate::job::PollReport;
+#[cfg(feature = "system")]
+use crate::jobs::JobClient;
+#[cfg(feature = "system")]
+use crate::launch::PollScope;
+#[cfg(feature = "system")]
+use crate::manifest::Manifest;
+#[cfg(feature = "system")]
+use crate::render;
+#[cfg(feature = "system")]
+use crate::run::RunId;
+#[cfg(feature = "system")]
+use crate::token;
+#[cfg(feature = "system")]
+use crate::transport::BoxFuture;
+#[cfg(feature = "system")]
+use crate::transport::ExecOutcome;
+#[cfg(feature = "system")]
+use crate::transport::Transport;
+#[cfg(feature = "system")]
+use crate::transport::TransportError;
+#[cfg(feature = "system")]
+use base64::engine::general_purpose;
+#[cfg(feature = "system")]
+use std::collections::BTreeMap;
+#[cfg(feature = "system")]
+use std::collections::HashMap;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::fs::DirBuilder;
+#[cfg(feature = "system")]
+use std::future;
+#[cfg(all(feature = "system", unix))]
+use std::os::unix::fs::DirBuilderExt;
+#[cfg(feature = "system")]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(feature = "system")]
+use std::path::Path;
+#[cfg(feature = "system")]
+use std::path::PathBuf;
+#[cfg(feature = "system")]
+use std::process;
+#[cfg(feature = "system")]
+use std::slice;
+#[cfg(feature = "system")]
+use std::sync::Mutex;
+#[cfg(feature = "system")]
+use std::sync::atomic;
+#[cfg(feature = "system")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "system")]
+use std::time::Duration;
+#[cfg(feature = "system")]
+use std::time::Instant;
+#[cfg(feature = "system")]
+use tokio::sync::Barrier;
+#[cfg(feature = "system")]
+use tokio::sync::watch;
+#[cfg(feature = "system")]
+use tokio::time;
 
 /// Answers each host like an idle target whose job directory is gone, and
 /// holds every cancel until as many hosts have reached their own.
 #[cfg(feature = "system")]
 struct MeetingCancelTransport {
-    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    meet: tokio::sync::Barrier,
+    calls: Mutex<HashMap<String, usize>>,
+    meet: Barrier,
 }
 
 #[cfg(feature = "system")]
-impl crate::transport::Transport for MeetingCancelTransport {
+impl Transport for MeetingCancelTransport {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = {
             let mut calls = self.calls.lock().unwrap();
             let count = calls.entry(host.name.clone()).or_default();
@@ -51,7 +124,7 @@ impl crate::transport::Transport for MeetingCancelTransport {
                     (0, "result=already_gone\n".to_owned(), String::new())
                 }
             };
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(exit),
                 stdout,
                 stderr,
@@ -69,8 +142,8 @@ impl crate::transport::Transport for MeetingCancelTransport {
 #[tokio::test]
 async fn gang_survivors_on_different_hosts_are_cancelled_at_once_and_reported_in_order() {
     let transport = MeetingCancelTransport {
-        calls: std::sync::Mutex::new(std::collections::HashMap::new()),
-        meet: tokio::sync::Barrier::new(2),
+        calls: Mutex::new(HashMap::new()),
+        meet: Barrier::new(2),
     };
     let client = crate::jobs::JobClient::new(&transport);
     let host = |name: &str| crate::Host {
@@ -95,13 +168,13 @@ async fn gang_survivors_on_different_hosts_are_cancelled_at_once_and_reported_in
         .into_iter()
         .enumerate()
         .map(|(rank, name)| {
-            let id = crate::job::JobId::mint();
+            let id = JobId::mint();
             let member = GangWatchMember {
                 job_id: id.to_string(),
                 host: name.to_owned(),
                 rank: Some(u32::try_from(rank).unwrap()),
             };
-            (member, name.to_owned(), id, crate::job::JobStatus::Running)
+            (member, name.to_owned(), id, JobStatus::Running)
         })
         .collect();
     let ids: Vec<String> = alive.iter().map(|(m, ..)| m.job_id.clone()).collect();
@@ -112,8 +185,8 @@ async fn gang_survivors_on_different_hosts_are_cancelled_at_once_and_reported_in
         Ok(())
     };
     let hosts = vec![host("first"), host("second")];
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+    time::timeout(
+        Duration::from_secs(30),
         super::cancel_surviving_gang_members(&client, &hosts, alive, 5, &mut history, &mut emit),
     )
     .await
@@ -135,7 +208,7 @@ async fn gang_survivors_on_different_hosts_are_cancelled_at_once_and_reported_in
 }
 
 #[cfg(feature = "system")]
-fn poll_observation(id: &str, status: &str, diagnostic: &str) -> crate::job::JobObservation {
+fn poll_observation(id: &str, status: &str, diagnostic: &str) -> JobObservation {
     let liveness = if diagnostic.is_empty() {
         "liveness=ok".to_owned()
     } else {
@@ -145,7 +218,7 @@ fn poll_observation(id: &str, status: &str, diagnostic: &str) -> crate::job::Job
         "boot_id\tboot-test\njob\t{id}\t{status}\t42\tyes,yes\t\tmanifest\tmanifest\tno\t\t{liveness}\tv2:{}\npoll_complete\t1\n",
         "a".repeat(64)
     );
-    crate::job::PollReport::parse_complete(&row)
+    PollReport::parse_complete(&row)
         .unwrap()
         .jobs
         .into_iter()
@@ -161,9 +234,9 @@ fn coordinated_poll_accepts_identical_active_and_explicit_rows_only() {
         "running",
         "process_group_liveness_unknown",
     );
-    let mut observations = std::collections::BTreeMap::new();
+    let mut observations = BTreeMap::new();
     super::insert_poll_observation(&mut observations, first.clone()).unwrap();
-    super::insert_poll_observation(&mut observations, first.clone()).unwrap();
+    super::insert_poll_observation(&mut observations, first).unwrap();
     assert_eq!(observations.len(), 1);
 
     let conflict = poll_observation("sd-00000000000000000000000000", "exited:1", "");
@@ -172,11 +245,11 @@ fn coordinated_poll_accepts_identical_active_and_explicit_rows_only() {
 
 #[cfg(feature = "system")]
 struct ScriptedWatchTransport {
-    dead_id: crate::job::JobId,
-    survivor_id: crate::job::JobId,
-    run_id: crate::run::RunId,
-    polls: std::sync::atomic::AtomicUsize,
-    cancel_requests: std::sync::atomic::AtomicUsize,
+    dead_id: JobId,
+    survivor_id: JobId,
+    run_id: RunId,
+    polls: AtomicUsize,
+    cancel_requests: AtomicUsize,
     hold_membership_poll: bool,
     held_host: Option<String>,
     unreadable_metadata: bool,
@@ -184,12 +257,7 @@ struct ScriptedWatchTransport {
 
 #[cfg(feature = "system")]
 impl ScriptedWatchTransport {
-    fn row(
-        id: &crate::job::JobId,
-        status: &str,
-        liveness: &str,
-        run_id: &crate::run::RunId,
-    ) -> String {
+    fn row(id: &JobId, status: &str, liveness: &str, run_id: &RunId) -> String {
         let (group, supervisor) = if status == "running" {
             ("yes", "yes")
         } else {
@@ -201,14 +269,11 @@ impl ScriptedWatchTransport {
         )
     }
 
-    fn poll_output(&self) -> crate::transport::ExecOutcome {
+    fn poll_output(&self) -> ExecOutcome {
         use std::fmt::Write as _;
 
-        let poll = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let cancelled = self
-            .cancel_requests
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0;
+        let poll = self.polls.fetch_add(1, atomic::Ordering::SeqCst);
+        let cancelled = self.cancel_requests.load(atomic::Ordering::SeqCst) > 0;
         let (survivor_status, survivor_liveness, rows) = if self.hold_membership_poll {
             ("running", "liveness=ok", 2)
         } else if cancelled {
@@ -250,7 +315,7 @@ impl ScriptedWatchTransport {
             stdout.push_str(&survivor_row);
         }
         writeln!(stdout, "poll_complete\t{rows}").expect("write to String");
-        crate::transport::ExecOutcome {
+        ExecOutcome {
             exit: Some(if survivor_liveness.starts_with("liveness=unknown:") {
                 75
             } else {
@@ -266,8 +331,8 @@ impl ScriptedWatchTransport {
         if self.unreadable_metadata {
             return "{unreadable metadata".to_owned();
         }
-        serde_json::to_string(&crate::job::JobMeta {
-            schema: crate::job::JOB_META_V2_SCHEMA.to_owned(),
+        serde_json::to_string(&JobMeta {
+            schema: job::JOB_META_V2_SCHEMA.to_owned(),
             run_id: Some(self.run_id.clone()),
             job_id: self.survivor_id.clone(),
             manifest_id: Some("watch-gang".to_owned()),
@@ -279,7 +344,7 @@ impl ScriptedWatchTransport {
             submitted_at: "2026-10-11T00:00:00Z".to_owned(),
             slots: Vec::new(),
             log_cap_bytes: 0,
-            axes: std::collections::BTreeMap::new(),
+            axes: BTreeMap::new(),
             workflow: None,
             workflow_stage: None,
             workflow_external_work: None,
@@ -289,31 +354,24 @@ impl ScriptedWatchTransport {
 }
 
 #[cfg(feature = "system")]
-impl crate::transport::Transport for ScriptedWatchTransport {
+impl Transport for ScriptedWatchTransport {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         use base64::Engine as _;
 
         let mut hold = false;
         let result = (|| {
             let encoded = command
-                .split_once(&format!("{}=", crate::render::SCRIPT_ENV_VAR))?
+                .split_once(&format!("{}=", render::SCRIPT_ENV_VAR))?
                 .1
                 .split_whitespace()
                 .next()?;
-            let decoded = String::from_utf8(
-                base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .ok()?,
-            )
-            .ok()?;
+            let decoded =
+                String::from_utf8(general_purpose::STANDARD.decode(encoded).ok()?).ok()?;
             if self.hold_membership_poll
                 && ((self.held_host.as_deref() == Some(host.name.as_str())
                     && decoded.contains("poll_complete"))
@@ -326,23 +384,22 @@ impl crate::transport::Transport for ScriptedWatchTransport {
             Some(if decoded.contains("poll_complete") {
                 self.poll_output()
             } else if decoded.contains("meta.json") {
-                crate::transport::ExecOutcome {
+                ExecOutcome {
                     exit: Some(0),
                     stdout: self.metadata(),
                     stderr: String::new(),
                     truncated: false,
                 }
             } else if decoded.contains("SD_CONTROL=") {
-                self.cancel_requests
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                crate::transport::ExecOutcome {
+                self.cancel_requests.fetch_add(1, atomic::Ordering::SeqCst);
+                ExecOutcome {
                     exit: Some(0),
                     stdout: "result=terminated\n".to_owned(),
                     stderr: String::new(),
                     truncated: false,
                 }
             } else if decoded.contains("uname=") {
-                crate::transport::ExecOutcome {
+                ExecOutcome {
                     exit: Some(0),
                     stdout: concat!(
                         "uname=Linux x86_64\nhost=watch-host\nsetsid=yes\n",
@@ -360,9 +417,9 @@ impl crate::transport::Transport for ScriptedWatchTransport {
         })();
         Box::pin(async move {
             if hold {
-                std::future::pending().await
+                future::pending().await
             } else {
-                result.ok_or_else(|| crate::transport::TransportError::ExecFailed {
+                result.ok_or_else(|| TransportError::ExecFailed {
                     host: "watch-host".to_owned(),
                     message: "unexpected scripted watcher request".to_owned(),
                 })
@@ -373,28 +430,28 @@ impl crate::transport::Transport for ScriptedWatchTransport {
 
 #[cfg(feature = "system")]
 struct WatchTestFixture {
-    root: std::path::PathBuf,
-    sentinels: Vec<(std::path::PathBuf, Vec<u8>)>,
+    root: PathBuf,
+    sentinels: Vec<(PathBuf, Vec<u8>)>,
     host: crate::Host,
 }
 
 #[cfg(feature = "system")]
 async fn capture_gang_watch(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
     snapshot: &super::GangWatchSnapshot,
     timeout_secs: u64,
     detach_on_poll_error: bool,
 ) -> (super::GangWatchResult, Vec<super::WatchEvent>) {
-    let (detach_tx, mut detach_rx) = tokio::sync::watch::channel(false);
+    let (detach_tx, mut detach_rx) = watch::channel(false);
     let mut events = Vec::new();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
+    let result = time::timeout(
+        Duration::from_secs(timeout_secs),
         super::run_gang_watch(
             client,
             hosts.to_vec(),
             snapshot.clone(),
-            std::time::Duration::from_secs(1),
+            Duration::from_secs(1),
             &mut detach_rx,
             |event| {
                 let should_detach = detach_on_poll_error && event.kind == "polling_error";
@@ -414,17 +471,17 @@ async fn capture_gang_watch(
 
 #[cfg(feature = "system")]
 struct CountedReadEvidenceTransport {
-    dead_id: crate::job::JobId,
-    survivor_id: crate::job::JobId,
-    extra_id: crate::job::JobId,
+    dead_id: JobId,
+    survivor_id: JobId,
+    extra_id: JobId,
     unreadable_extra: bool,
     survivor_liveness_error: bool,
-    cancel_requests: std::sync::atomic::AtomicUsize,
+    cancel_requests: AtomicUsize,
 }
 
 #[cfg(feature = "system")]
 impl CountedReadEvidenceTransport {
-    fn meta(&self, id: &crate::job::JobId) -> String {
+    fn meta(&self, id: &JobId) -> String {
         let rank = if id == &self.dead_id {
             0
         } else if id == &self.survivor_id {
@@ -432,8 +489,8 @@ impl CountedReadEvidenceTransport {
         } else {
             2
         };
-        serde_json::to_string(&crate::job::JobMeta {
-            schema: crate::contract::SCHEMA.to_owned(),
+        serde_json::to_string(&JobMeta {
+            schema: contract::SCHEMA.to_owned(),
             run_id: None,
             job_id: id.clone(),
             manifest_id: Some("watch-gang".to_owned()),
@@ -445,7 +502,7 @@ impl CountedReadEvidenceTransport {
             submitted_at: "2026-10-11T00:00:00Z".to_owned(),
             slots: Vec::new(),
             log_cap_bytes: 0,
-            axes: std::collections::BTreeMap::new(),
+            axes: BTreeMap::new(),
             workflow: None,
             workflow_stage: None,
             workflow_external_work: None,
@@ -468,7 +525,7 @@ impl CountedReadEvidenceTransport {
             } else {
                 self.meta(id)
             };
-            let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+            let encoded = general_purpose::STANDARD.encode(text);
             writeln!(out, "record\t{id}\tpresent\t{encoded}").unwrap();
             count += 1;
         }
@@ -476,11 +533,8 @@ impl CountedReadEvidenceTransport {
         out
     }
 
-    fn poll(&self) -> crate::transport::ExecOutcome {
-        let cancelled = self
-            .cancel_requests
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0;
+    fn poll(&self) -> ExecOutcome {
+        let cancelled = self.cancel_requests.load(atomic::Ordering::SeqCst) > 0;
         let survivor_status = if cancelled { "killed" } else { "running" };
         let liveness = if self.survivor_liveness_error && !cancelled {
             "liveness=unknown:process_group_liveness_unknown"
@@ -497,7 +551,7 @@ impl CountedReadEvidenceTransport {
             ),
             self.dead_id, self.survivor_id, survivor_status, liveness, self.extra_id,
         );
-        crate::transport::ExecOutcome {
+        ExecOutcome {
             exit: Some(if liveness.starts_with("liveness=unknown:") {
                 75
             } else {
@@ -511,32 +565,25 @@ impl CountedReadEvidenceTransport {
 }
 
 #[cfg(feature = "system")]
-impl crate::transport::Transport for CountedReadEvidenceTransport {
+impl Transport for CountedReadEvidenceTransport {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         use base64::Engine as _;
 
         let script = command
-            .split_once(&format!("{}=", crate::render::SCRIPT_ENV_VAR))
+            .split_once(&format!("{}=", render::SCRIPT_ENV_VAR))
             .and_then(|(_, value)| value.split_whitespace().next())
-            .and_then(|encoded| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .ok()
-            })
+            .and_then(|encoded| general_purpose::STANDARD.decode(encoded).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let output = script.and_then(|script| {
             if script.contains("poll_complete") {
                 Some(self.poll())
             } else if script.contains("sd_meta ") {
-                Some(crate::transport::ExecOutcome {
+                Some(ExecOutcome {
                     exit: Some(0),
                     stdout: self.meta_batch(&script),
                     stderr: String::new(),
@@ -548,23 +595,22 @@ impl crate::transport::Transport for CountedReadEvidenceTransport {
                 } else {
                     &self.survivor_id
                 };
-                Some(crate::transport::ExecOutcome {
+                Some(ExecOutcome {
                     exit: Some(0),
                     stdout: self.meta(id),
                     stderr: String::new(),
                     truncated: false,
                 })
             } else if script.contains("SD_CONTROL=") {
-                self.cancel_requests
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Some(crate::transport::ExecOutcome {
+                self.cancel_requests.fetch_add(1, atomic::Ordering::SeqCst);
+                Some(ExecOutcome {
                     exit: Some(0),
                     stdout: "result=terminated\n".to_owned(),
                     stderr: String::new(),
                     truncated: false,
                 })
             } else if script.contains("uname=") {
-                Some(crate::transport::ExecOutcome {
+                Some(ExecOutcome {
                     exit: Some(0),
                     stdout: concat!(
                         "uname=Linux x86_64\nhost=counted-host\nsetsid=yes\n",
@@ -583,12 +629,12 @@ impl crate::transport::Transport for CountedReadEvidenceTransport {
         let unreachable = host.name == "counted-unreachable";
         Box::pin(async move {
             if unreachable {
-                Err(crate::transport::TransportError::ExecFailed {
+                Err(TransportError::ExecFailed {
                     host: host.name.clone(),
                     message: "scripted host is unreachable".to_owned(),
                 })
             } else {
-                output.ok_or_else(|| crate::transport::TransportError::ExecFailed {
+                output.ok_or_else(|| TransportError::ExecFailed {
                     host: host.name.clone(),
                     message: "unexpected counted-read request".to_owned(),
                 })
@@ -604,17 +650,17 @@ async fn run_counted_read_evidence_watch(
     detach_on_poll_error: bool,
 ) -> (super::GangWatchResult, Vec<super::WatchEvent>, usize) {
     let fixture = WatchTestFixture::new();
-    let dead = crate::job::JobId::mint();
-    let survivor = crate::job::JobId::mint();
-    let extra = crate::job::JobId::mint();
-    let unavailable = crate::job::JobId::mint();
+    let dead = JobId::mint();
+    let survivor = JobId::mint();
+    let extra = JobId::mint();
+    let unavailable = JobId::mint();
     let transport = CountedReadEvidenceTransport {
         dead_id: dead.clone(),
         survivor_id: survivor.clone(),
         extra_id: extra,
         unreadable_extra,
         survivor_liveness_error,
-        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        cancel_requests: AtomicUsize::new(0),
     };
     let client = crate::jobs::JobClient::new(&transport);
     let mut unreachable = fixture.host.clone();
@@ -652,40 +698,36 @@ async fn run_counted_read_evidence_watch(
         detach_on_poll_error,
     )
     .await;
-    let requests = transport
-        .cancel_requests
-        .load(std::sync::atomic::Ordering::SeqCst);
+    let requests = transport.cancel_requests.load(atomic::Ordering::SeqCst);
     fixture.cleanup();
     (result, events, requests)
 }
 
 #[cfg(feature = "system")]
 impl WatchTestFixture {
-    fn create_private_dir(path: &std::path::Path) {
-        let mut builder = std::fs::DirBuilder::new();
+    fn create_private_dir(path: &Path) {
+        let mut builder = DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        DirBuilderExt::mode(&mut builder, 0o700);
         builder
             .create(path)
             .unwrap_or_else(|error| panic!("create private directory {}: {error}", path.display()));
     }
 
     fn new() -> Self {
-        let root = std::path::Path::new("/tmp").join(format!(
+        let root = Path::new("/tmp").join(format!(
             "spacedeck-gang-watch-controlled-{}-{}",
-            std::process::id(),
-            crate::job::JobId::mint()
+            process::id(),
+            JobId::mint()
         ));
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        DirBuilderExt::mode(&mut builder, 0o700);
         builder
             .create(&root)
             .expect("exclusive private watcher fixture");
         assert_eq!(
-            std::os::unix::fs::PermissionsExt::mode(
-                &std::fs::metadata(&root).unwrap().permissions()
-            ) & 0o777,
+            PermissionsExt::mode(&fs::metadata(&root).unwrap().permissions()) & 0o777,
             0o700,
             "fixture root permissions"
         );
@@ -708,7 +750,7 @@ impl WatchTestFixture {
             for name in ["audit.jsonl", "usage.tsv", "ledger.jsonl"] {
                 let path = state.join(name);
                 let contents = format!("watch-fixture-sentinel:{name}\n").into_bytes();
-                std::fs::write(&path, &contents).expect("write private sentinel");
+                fs::write(&path, &contents).expect("write private sentinel");
                 sentinels.push((path, contents));
             }
         }
@@ -739,13 +781,13 @@ impl WatchTestFixture {
 
     fn assert_sentinels_unchanged(&self) {
         for (path, expected) in &self.sentinels {
-            assert_eq!(std::fs::read(path).unwrap(), *expected, "sentinel {path:?}");
+            assert_eq!(fs::read(path).unwrap(), *expected, "sentinel {path:?}");
         }
     }
 
     fn cleanup(self) {
         self.assert_sentinels_unchanged();
-        std::fs::remove_dir_all(&self.root).expect("remove completed private fixture");
+        fs::remove_dir_all(&self.root).expect("remove completed private fixture");
         assert!(!self.root.exists(), "fixture root remains after cleanup");
     }
 }
@@ -768,9 +810,7 @@ fn assert_diagnostic_defers_policy(
         "uncertain liveness authorized cancellation: {events:?}"
     );
     assert_eq!(
-        transport
-            .cancel_requests
-            .load(std::sync::atomic::Ordering::SeqCst),
+        transport.cancel_requests.load(atomic::Ordering::SeqCst),
         0,
         "diagnostic liveness must not authorize a cancellation request"
     );
@@ -780,15 +820,15 @@ fn assert_diagnostic_defers_policy(
 #[tokio::test]
 async fn run_watch_defers_diagnostic_survivor_then_kills_when_poll_is_attributable() {
     let fixture = WatchTestFixture::new();
-    let dead = crate::job::JobId::mint();
-    let survivor = crate::job::JobId::mint();
-    let run_id = crate::run::RunId::new("a".repeat(64)).unwrap();
+    let dead = JobId::mint();
+    let survivor = JobId::mint();
+    let run_id = RunId::try_new("a".repeat(64)).unwrap();
     let transport = ScriptedWatchTransport {
         dead_id: dead.clone(),
         survivor_id: survivor.clone(),
         run_id: run_id.clone(),
-        polls: std::sync::atomic::AtomicUsize::new(0),
-        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        polls: AtomicUsize::new(0),
+        cancel_requests: AtomicUsize::new(0),
         hold_membership_poll: false,
         held_host: None,
         unreadable_metadata: false,
@@ -827,16 +867,14 @@ async fn run_watch_defers_diagnostic_survivor_then_kills_when_poll_is_attributab
         "events: {later_events:?}"
     );
     assert_eq!(
-        transport
-            .cancel_requests
-            .load(std::sync::atomic::Ordering::SeqCst),
+        transport.cancel_requests.load(atomic::Ordering::SeqCst),
         1,
         "the known dead rank permits exactly one survivor cancellation"
     );
 
     let ids = [dead.clone(), survivor.clone()];
     let settled = client
-        .poll_scoped(&fixture.host, &ids, crate::launch::PollScope::Active)
+        .poll_scoped(&fixture.host, &ids, PollScope::Active)
         .await
         .unwrap();
     assert_eq!(settled.jobs.len(), 2, "only exact selected IDs observed");
@@ -907,15 +945,15 @@ async fn clean_counted_read_allows_partial_policy_with_unreachable_host() {
 #[tokio::test]
 async fn held_membership_poll_does_not_delay_worker_exit_policy() {
     let fixture = WatchTestFixture::new();
-    let dead = crate::job::JobId::mint();
-    let survivor = crate::job::JobId::mint();
-    let run_id = crate::run::RunId::new("a".repeat(64)).unwrap();
+    let dead = JobId::mint();
+    let survivor = JobId::mint();
+    let run_id = RunId::try_new("a".repeat(64)).unwrap();
     let transport = ScriptedWatchTransport {
         dead_id: dead.clone(),
         survivor_id: survivor.clone(),
         run_id,
-        polls: std::sync::atomic::AtomicUsize::new(0),
-        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        polls: AtomicUsize::new(0),
+        cancel_requests: AtomicUsize::new(0),
         hold_membership_poll: true,
         held_host: None,
         unreadable_metadata: false,
@@ -940,16 +978,16 @@ async fn held_membership_poll_does_not_delay_worker_exit_policy() {
         policy: super::WatchPolicy::Kill,
         grace_secs: 1,
     };
-    let started = std::time::Instant::now();
-    let (detach_tx, mut detach_rx) = tokio::sync::watch::channel(false);
+    let started = Instant::now();
+    let (detach_tx, mut detach_rx) = watch::channel(false);
     let mut events = Vec::new();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+    let result = time::timeout(
+        Duration::from_secs(10),
         super::run_gang_watch(
             &client,
             vec![fixture.host.clone()],
             snapshot,
-            std::time::Duration::from_secs(1),
+            Duration::from_secs(1),
             &mut detach_rx,
             |event| {
                 events.push(event);
@@ -961,15 +999,13 @@ async fn held_membership_poll_does_not_delay_worker_exit_policy() {
     .unwrap_or_else(|_| {
         panic!(
             "watch exceeded bound; polls={}, cancel_requests={}, events={events:?}",
-            transport.polls.load(std::sync::atomic::Ordering::SeqCst),
-            transport
-                .cancel_requests
-                .load(std::sync::atomic::Ordering::SeqCst)
+            transport.polls.load(atomic::Ordering::SeqCst),
+            transport.cancel_requests.load(atomic::Ordering::SeqCst)
         )
     })
     .expect("watch callback succeeds");
     let _ = detach_tx;
-    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    assert!(started.elapsed() < Duration::from_secs(8));
     assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
     assert!(
         result.summary.contains("membership poll"),
@@ -977,9 +1013,7 @@ async fn held_membership_poll_does_not_delay_worker_exit_policy() {
         result.summary
     );
     assert_eq!(
-        transport
-            .cancel_requests
-            .load(std::sync::atomic::Ordering::SeqCst),
+        transport.cancel_requests.load(atomic::Ordering::SeqCst),
         1,
         "known survivor must be cancelled after the independent exit observation"
     );
@@ -991,10 +1025,10 @@ async fn held_membership_poll_does_not_delay_worker_exit_policy() {
 #[tokio::test]
 async fn coordinated_pinned_host_timeout_allows_partial_kill_after_remote_exit() {
     let fixture = WatchTestFixture::new();
-    let run_id = crate::run::RunId::new("d".repeat(64)).unwrap();
-    let dead = crate::token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
-    let survivor = crate::token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
-    let unavailable = crate::token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
+    let run_id = RunId::try_new("d".repeat(64)).unwrap();
+    let dead = token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let unavailable = token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
     let mut pinned = fixture.host.clone();
     pinned.name = "pinned-host".to_owned();
     pinned.addr = "pinned-host".to_owned();
@@ -1002,8 +1036,8 @@ async fn coordinated_pinned_host_timeout_allows_partial_kill_after_remote_exit()
         dead_id: dead.clone(),
         survivor_id: survivor.clone(),
         run_id: run_id.clone(),
-        polls: std::sync::atomic::AtomicUsize::new(0),
-        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        polls: AtomicUsize::new(0),
+        cancel_requests: AtomicUsize::new(0),
         hold_membership_poll: true,
         held_host: Some(pinned.name.clone()),
         unreadable_metadata: false,
@@ -1033,16 +1067,16 @@ async fn coordinated_pinned_host_timeout_allows_partial_kill_after_remote_exit()
         policy: super::WatchPolicy::Kill,
         grace_secs: 1,
     };
-    let (detach_tx, mut detach_rx) = tokio::sync::watch::channel(false);
+    let (detach_tx, mut detach_rx) = watch::channel(false);
     let mut events = Vec::new();
-    let started = std::time::Instant::now();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+    let started = Instant::now();
+    let result = time::timeout(
+        Duration::from_secs(10),
         super::run_gang_watch(
             &client,
             vec![fixture.host.clone(), pinned],
             snapshot,
-            std::time::Duration::from_secs(1),
+            Duration::from_secs(1),
             &mut detach_rx,
             |event| {
                 events.push(event);
@@ -1054,7 +1088,7 @@ async fn coordinated_pinned_host_timeout_allows_partial_kill_after_remote_exit()
     .unwrap_or_else(|_| panic!("coordinated watch exceeded bound; events={events:?}"))
     .expect("watch callback succeeds");
     let _ = detach_tx;
-    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    assert!(started.elapsed() < Duration::from_secs(8));
     assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
     assert!(
         result.summary.contains("pinned-host"),
@@ -1062,9 +1096,7 @@ async fn coordinated_pinned_host_timeout_allows_partial_kill_after_remote_exit()
         result.summary
     );
     assert_eq!(
-        transport
-            .cancel_requests
-            .load(std::sync::atomic::Ordering::SeqCst),
+        transport.cancel_requests.load(atomic::Ordering::SeqCst),
         1,
         "observed dead rank must trigger cancellation of the unavailable survivor"
     );
@@ -1104,7 +1136,10 @@ fn structured_worker_exit_survives_event_ring_serialization() {
             .map(|worker| worker.job_id.as_str()),
         Some("job-1")
     );
-    let (events, dropped) = log.snapshot();
+    let WatchEventSnapshot {
+        events,
+        dropped_events: dropped,
+    } = log.snapshot();
     assert_eq!(dropped, 0);
     assert_eq!(events, vec![event]);
     let encoded = serde_json::to_string(&events[0]).unwrap();
@@ -1124,7 +1159,10 @@ fn event_bytes_include_kind_text_and_structured_fields() {
             status: "failed".to_owned(),
         }),
     );
-    let (events, dropped) = log.snapshot();
+    let WatchEventSnapshot {
+        events,
+        dropped_events: dropped,
+    } = log.snapshot();
     assert_eq!(dropped, 0);
     assert_eq!(events, vec![event]);
     assert!(events[0].truncated);
@@ -1141,7 +1179,10 @@ fn event_bytes_include_kind_text_and_structured_fields() {
             outcome: "Terminated".to_owned(),
         }),
     );
-    let (events, dropped) = log.snapshot();
+    let WatchEventSnapshot {
+        events,
+        dropped_events: dropped,
+    } = log.snapshot();
     assert_eq!(dropped, 0);
     assert_eq!(events, vec![event]);
     assert!(events[0].total_bytes() <= WATCH_EVENT_BYTES_CAP);
@@ -1164,7 +1205,10 @@ fn oversized_structured_identity_is_returned_exactly_but_not_retained() {
     assert_eq!(event.worker_exit.as_ref().unwrap().job_id, job_id);
     assert!(event.text.is_empty());
     assert!(event.truncated);
-    let (events, dropped) = log.snapshot();
+    let WatchEventSnapshot {
+        events,
+        dropped_events: dropped,
+    } = log.snapshot();
     assert!(events.is_empty());
     assert_eq!(dropped, 1);
 }
@@ -1185,13 +1229,13 @@ fn oversized_structured_event_never_reaches_live_observer() {
         }),
     );
     let mut observed = Vec::new();
-    emit_bounded(event, &mut |event| {
+    super::emit_bounded(event, &mut |event| {
         observed.push(event);
         Ok(())
     })
     .unwrap();
     assert!(observed.is_empty());
-    assert_eq!(log.snapshot().1, 1);
+    assert_eq!(log.snapshot().dropped_events, 1);
 }
 
 #[cfg(feature = "system")]
@@ -1201,18 +1245,18 @@ fn gang_meta(
     rank: Option<u32>,
     rank_axis: Option<&str>,
     world_size: Option<&str>,
-) -> crate::job::JobMeta {
-    let mut axes = std::collections::BTreeMap::new();
+) -> JobMeta {
+    let mut axes = BTreeMap::new();
     if let Some(rank) = rank_axis {
         axes.insert("rank".to_owned(), rank.to_owned());
     }
     if let Some(world_size) = world_size {
         axes.insert("world_size".to_owned(), world_size.to_owned());
     }
-    crate::job::JobMeta {
-        schema: crate::contract::SCHEMA.to_owned(),
+    JobMeta {
+        schema: contract::SCHEMA.to_owned(),
         run_id: None,
-        job_id: crate::job::JobId::parse(id).unwrap(),
+        job_id: JobId::parse(id).unwrap(),
         manifest_id: Some("gang".to_owned()),
         gang_id: gang_id.map(str::to_owned),
         rank,
@@ -1230,9 +1274,9 @@ fn gang_meta(
 }
 
 #[cfg(feature = "system")]
-fn gang_plan() -> crate::gang::GangPlan {
-    crate::gang::GangPlan::from_manifest(
-            &crate::manifest::Manifest::from_toml(
+fn gang_plan() -> GangPlan {
+    GangPlan::from_manifest(
+            &Manifest::from_toml(
                 "[manifest]\nname = \"gang\"\nkind = \"gang\"\non = \"edge\"\nworkers = 4\nmin_workers = 2\ncoord_port = 5555\n\n[job]\ncommand = [\"true\"]\n",
             )
             .unwrap(),
@@ -1243,10 +1287,10 @@ fn gang_plan() -> crate::gang::GangPlan {
 #[cfg(feature = "system")]
 #[test]
 fn coordinated_watch_targets_only_the_selected_same_name_run() {
-    let run_a = crate::run::RunId::parse("a".repeat(64)).unwrap();
-    let run_b = crate::run::RunId::parse("b".repeat(64)).unwrap();
-    let job_a = crate::token::stable_job_id(run_a.as_str(), "gang-rank:0", 1).to_string();
-    let job_b = crate::token::stable_job_id(run_b.as_str(), "gang-rank:0", 1).to_string();
+    let run_a = RunId::parse("a".repeat(64)).unwrap();
+    let run_b = RunId::parse("b".repeat(64)).unwrap();
+    let job_a = token::stable_job_id(run_a.as_str(), "gang-rank:0", 1).to_string();
+    let job_b = token::stable_job_id(run_b.as_str(), "gang-rank:0", 1).to_string();
     let selected = super::GangWatchSnapshot {
         manifest_id: "gang".to_owned(),
         run_id: Some(run_a.clone()),
@@ -1264,21 +1308,21 @@ fn coordinated_watch_targets_only_the_selected_same_name_run() {
     assert_eq!(targets[0].0.job_id, job_a);
     assert_ne!(targets[0].0.job_id, job_b);
 
-    let mut by_id = std::collections::BTreeMap::new();
+    let mut by_id = BTreeMap::new();
     by_id.insert(
         targets[0].0.job_id.clone(),
         (
             "edge".to_owned(),
-            crate::job::JobId::parse(&targets[0].0.job_id).unwrap(),
-            crate::job::JobStatus::Running,
+            JobId::parse(&targets[0].0.job_id).unwrap(),
+            JobStatus::Running,
         ),
     );
     by_id.insert(
         job_b.clone(),
         (
             "edge".to_owned(),
-            crate::job::JobId::parse(&job_b).unwrap(),
-            crate::job::JobStatus::Running,
+            JobId::parse(&job_b).unwrap(),
+            JobStatus::Running,
         ),
     );
     let observed = super::observed_snapshot_members(&selected, &by_id);
@@ -1314,7 +1358,7 @@ fn coordinated_watch_targets_only_the_selected_same_name_run() {
 fn explicit_run_id_cannot_fall_back_to_legacy_manifest_discovery() {
     let spec = super::GangWatchSpec {
         gang_id: "gang".to_owned(),
-        run_id: Some(crate::run::RunId::parse("c".repeat(64)).unwrap()),
+        run_id: Some(RunId::parse("c".repeat(64)).unwrap()),
         on: "@all".to_owned(),
         interval_secs: 2,
         grace_secs: 1,
@@ -1334,14 +1378,14 @@ fn explicit_run_id_cannot_fall_back_to_legacy_manifest_discovery() {
 #[cfg(feature = "system")]
 #[test]
 fn name_selection_requires_one_coordinated_run() {
-    let first = crate::run::RunId::parse("d".repeat(64)).unwrap();
-    let second = crate::run::RunId::parse("e".repeat(64)).unwrap();
+    let first = RunId::parse("d".repeat(64)).unwrap();
+    let second = RunId::parse("e".repeat(64)).unwrap();
     assert!(matches!(
         super::select_unambiguous_gang_run("gang", &[]),
         Err(super::GangWatchError::NoCoordinatedRun { .. })
     ));
     assert_eq!(
-        super::select_unambiguous_gang_run("gang", std::slice::from_ref(&first)).unwrap(),
+        super::select_unambiguous_gang_run("gang", slice::from_ref(&first)).unwrap(),
         first
     );
     assert!(matches!(
@@ -1353,7 +1397,7 @@ fn name_selection_requires_one_coordinated_run() {
 #[cfg(feature = "system")]
 #[test]
 fn legacy_name_watch_excludes_coordinated_job_metadata() {
-    let run_id = crate::run::RunId::parse("f".repeat(64)).unwrap();
+    let run_id = RunId::parse("f".repeat(64)).unwrap();
     let legacy = gang_meta(
         "sd-01M1HCZPRJTK0RXK0JM3BKNJQ0",
         Some("gang"),
@@ -1386,7 +1430,7 @@ fn snapshot_rejects_missing_rank_instead_of_accepting_a_smaller_world() {
                 Some("0"),
                 Some("3"),
             ),
-            crate::job::JobStatus::Exited(0),
+            JobStatus::Exited(0),
         ),
         (
             "edge".to_owned(),
@@ -1397,10 +1441,10 @@ fn snapshot_rejects_missing_rank_instead_of_accepting_a_smaller_world() {
                 Some("2"),
                 Some("3"),
             ),
-            crate::job::JobStatus::Exited(0),
+            JobStatus::Exited(0),
         ),
     ];
-    let error = validate_gang_snapshot_members("gang", &gang_plan(), records).unwrap_err();
+    let error = super::validate_gang_snapshot_members("gang", &gang_plan(), records).unwrap_err();
     assert!(matches!(
         error,
         super::GangWatchError::MembershipUncertain { .. }
@@ -1421,7 +1465,7 @@ fn snapshot_uses_elastic_world_size_and_legacy_rank_axis() {
                 Some("0"),
                 Some("2"),
             ),
-            crate::job::JobStatus::Running,
+            JobStatus::Running,
         ),
         (
             "edge".to_owned(),
@@ -1432,10 +1476,10 @@ fn snapshot_uses_elastic_world_size_and_legacy_rank_axis() {
                 Some("1"),
                 Some("2"),
             ),
-            crate::job::JobStatus::Running,
+            JobStatus::Running,
         ),
     ];
-    let members = validate_gang_snapshot_members("gang", &gang_plan(), records).unwrap();
+    let members = super::validate_gang_snapshot_members("gang", &gang_plan(), records).unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(members[0].rank, Some(0));
     assert_eq!(members[1].rank, Some(1));
@@ -1444,7 +1488,7 @@ fn snapshot_uses_elastic_world_size_and_legacy_rank_axis() {
 #[cfg(feature = "system")]
 #[test]
 fn snapshot_missing_rank_diagnostic_is_bounded_for_huge_world() {
-    let mut by_rank = std::collections::BTreeMap::new();
+    let mut by_rank = BTreeMap::new();
     by_rank.insert(
         0,
         GangWatchMember {
@@ -1453,7 +1497,7 @@ fn snapshot_missing_rank_diagnostic_is_bounded_for_huge_world() {
             rank: Some(0),
         },
     );
-    let missing = missing_rank_sample(u32::MAX, &by_rank);
+    let missing = super::missing_rank_sample(u32::MAX, &by_rank);
     assert_eq!(missing.len(), MISSING_RANK_SAMPLE_LIMIT);
     assert_eq!(
         missing,
@@ -1470,37 +1514,29 @@ struct ApprovedRowsTransport {
     row_count: usize,
     hold_membership_scan: bool,
     metadata: Option<String>,
-    cancel_requests: std::sync::atomic::AtomicUsize,
+    cancel_requests: AtomicUsize,
 }
 
 #[cfg(feature = "system")]
-impl crate::transport::Transport for ApprovedRowsTransport {
+impl Transport for ApprovedRowsTransport {
     fn exec<'a>(
         &'a self,
         _host: &'a crate::Host,
         command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         use base64::Engine as _;
 
         let mut hold = false;
         let output = command
-            .split_once(&format!("{}=", crate::render::SCRIPT_ENV_VAR))
+            .split_once(&format!("{}=", render::SCRIPT_ENV_VAR))
             .and_then(|(_, value)| value.split_whitespace().next())
-            .and_then(|encoded| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .ok()
-            })
+            .and_then(|encoded| general_purpose::STANDARD.decode(encoded).ok())
             .and_then(|decoded| String::from_utf8(decoded).ok())
             .map(|script| {
                 if script.contains("SD_CONTROL=") {
-                    self.cancel_requests
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    crate::transport::ExecOutcome {
+                    self.cancel_requests.fetch_add(1, atomic::Ordering::SeqCst);
+                    ExecOutcome {
                         exit: Some(0),
                         stdout: "result=terminated\n".to_owned(),
                         stderr: String::new(),
@@ -1510,14 +1546,14 @@ impl crate::transport::Transport for ApprovedRowsTransport {
                     && script.contains("for SD_F in \"$SD_STATE/jobs/\"*")
                 {
                     hold = true;
-                    crate::transport::ExecOutcome {
+                    ExecOutcome {
                         exit: Some(0),
                         stdout: String::new(),
                         stderr: String::new(),
                         truncated: false,
                     }
                 } else if script.contains("poll_complete") {
-                    crate::transport::ExecOutcome {
+                    ExecOutcome {
                         exit: Some(0),
                         stdout: format!(
                             "boot_id\tboot-approved\n{}poll_complete\t{}\n",
@@ -1527,14 +1563,14 @@ impl crate::transport::Transport for ApprovedRowsTransport {
                         truncated: false,
                     }
                 } else if script.contains("meta.json") {
-                    crate::transport::ExecOutcome {
+                    ExecOutcome {
                         exit: Some(0),
                         stdout: self.metadata.clone().unwrap_or_default(),
                         stderr: String::new(),
                         truncated: false,
                     }
                 } else {
-                    crate::transport::ExecOutcome {
+                    ExecOutcome {
                         exit: Some(0),
                         stdout: concat!(
                             "uname=Linux x86_64\nhost=approved-host\nsetsid=yes\n",
@@ -1548,13 +1584,13 @@ impl crate::transport::Transport for ApprovedRowsTransport {
                     }
                 }
             })
-            .ok_or_else(|| crate::transport::TransportError::ExecFailed {
+            .ok_or_else(|| TransportError::ExecFailed {
                 host: "approved-host".to_owned(),
                 message: "invalid scripted poll command".to_owned(),
             });
         Box::pin(async move {
             if hold {
-                std::future::pending().await
+                future::pending().await
             } else {
                 output
             }
@@ -1563,7 +1599,7 @@ impl crate::transport::Transport for ApprovedRowsTransport {
 }
 
 #[cfg(feature = "system")]
-fn approved_row(id: &crate::job::JobId, status: &str, identity: &str) -> String {
+fn approved_row(id: &JobId, status: &str, identity: &str) -> String {
     let (group, supervisor) = if status == "running" {
         ("yes", "yes")
     } else {
@@ -1600,13 +1636,13 @@ fn approved_test_host() -> crate::Host {
 async fn run_approved_identity_watch(
     identity: String,
 ) -> (super::GangWatchResult, Vec<super::WatchEvent>, usize) {
-    let member = crate::job::JobId::mint();
+    let member = JobId::mint();
     let transport = ApprovedRowsTransport {
         rows: approved_row(&member, "running", &identity),
         row_count: 1,
         hold_membership_scan: true,
         metadata: None,
-        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        cancel_requests: AtomicUsize::new(0),
     };
     let client = crate::jobs::JobClient::new(&transport);
     let host = approved_test_host();
@@ -1623,16 +1659,14 @@ async fn run_approved_identity_watch(
         grace_secs: 1,
     };
     let (result, events) = capture_gang_watch(&client, &[host], &snapshot, 12, true).await;
-    let cancel_requests = transport
-        .cancel_requests
-        .load(std::sync::atomic::Ordering::SeqCst);
+    let cancel_requests = transport.cancel_requests.load(atomic::Ordering::SeqCst);
     (result, events, cancel_requests)
 }
 
 #[cfg(feature = "system")]
 async fn run_approved_pair_watch(
-    dead: crate::job::JobId,
-    survivor: crate::job::JobId,
+    dead: JobId,
+    survivor: JobId,
 ) -> (super::GangWatchResult, Vec<super::WatchEvent>, usize) {
     let transport = ApprovedRowsTransport {
         rows: format!(
@@ -1643,8 +1677,8 @@ async fn run_approved_pair_watch(
         row_count: 2,
         hold_membership_scan: true,
         metadata: Some(
-            serde_json::to_string(&crate::job::JobMeta {
-                schema: crate::contract::SCHEMA.to_owned(),
+            serde_json::to_string(&JobMeta {
+                schema: contract::SCHEMA.to_owned(),
                 run_id: None,
                 job_id: survivor.clone(),
                 manifest_id: Some("manifest".to_owned()),
@@ -1656,14 +1690,14 @@ async fn run_approved_pair_watch(
                 submitted_at: "2026-10-11T00:00:00Z".to_owned(),
                 slots: Vec::new(),
                 log_cap_bytes: 0,
-                axes: std::collections::BTreeMap::new(),
+                axes: BTreeMap::new(),
                 workflow: None,
                 workflow_stage: None,
                 workflow_external_work: None,
             })
             .unwrap(),
         ),
-        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        cancel_requests: AtomicUsize::new(0),
     };
     let client = crate::jobs::JobClient::new(&transport);
     let host = approved_test_host();
@@ -1687,17 +1721,15 @@ async fn run_approved_pair_watch(
         grace_secs: 1,
     };
     let (result, events) = capture_gang_watch(&client, &[host], &snapshot, 12, false).await;
-    let cancel_requests = transport
-        .cancel_requests
-        .load(std::sync::atomic::Ordering::SeqCst);
+    let cancel_requests = transport.cancel_requests.load(atomic::Ordering::SeqCst);
     (result, events, cancel_requests)
 }
 
 #[cfg(feature = "system")]
 #[tokio::test]
 async fn approved_host_report_uses_only_the_exact_requested_row() {
-    let dead = crate::job::JobId::mint();
-    let survivor = crate::job::JobId::mint();
+    let dead = JobId::mint();
+    let survivor = JobId::mint();
     let (result, events, _cancel_requests) =
         run_approved_pair_watch(dead.clone(), survivor.clone()).await;
     assert_eq!(result.lifecycle, super::WatchLifecycle::Failed);
@@ -1732,7 +1764,7 @@ async fn approved_host_report_uses_only_the_exact_requested_row() {
 #[cfg(feature = "system")]
 #[tokio::test]
 async fn approved_legacy_row_with_run_id_defers_policy() {
-    let run_id = crate::run::RunId::new("a".repeat(64)).unwrap();
+    let run_id = RunId::try_new("a".repeat(64)).unwrap();
     let (result, events, cancel_requests) =
         run_approved_identity_watch(format!("v2:{}", run_id.as_str())).await;
     assert_eq!(result.lifecycle, super::WatchLifecycle::Detached);
@@ -1779,16 +1811,16 @@ async fn approved_legacy_row_with_run_id_error_defers_policy() {
 #[tokio::test]
 async fn unavailable_coordinated_host_allows_partial_action_after_observed_worker_exit() {
     let fixture = WatchTestFixture::new();
-    let run_id = crate::run::RunId::new("9".repeat(64)).unwrap();
-    let dead = crate::token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
-    let survivor = crate::token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
-    let unavailable = crate::token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
+    let run_id = RunId::try_new("9".repeat(64)).unwrap();
+    let dead = token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let unavailable = token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
     let transport = ScriptedWatchTransport {
         dead_id: dead.clone(),
         survivor_id: survivor.clone(),
         run_id: run_id.clone(),
-        polls: std::sync::atomic::AtomicUsize::new(1),
-        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        polls: AtomicUsize::new(1),
+        cancel_requests: AtomicUsize::new(0),
         hold_membership_poll: false,
         held_host: None,
         unreadable_metadata: false,
@@ -1821,7 +1853,7 @@ async fn unavailable_coordinated_host_allows_partial_action_after_observed_worke
 
     let (result, events) = capture_gang_watch(
         &client,
-        std::slice::from_ref(&fixture.host),
+        slice::from_ref(&fixture.host),
         &snapshot,
         10,
         false,
@@ -1845,12 +1877,7 @@ async fn unavailable_coordinated_host_allows_partial_action_after_observed_worke
         summary.text.contains("unavailable-host"),
         "event: {summary:?}"
     );
-    assert_eq!(
-        transport
-            .cancel_requests
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(transport.cancel_requests.load(atomic::Ordering::SeqCst), 1);
     fixture.cleanup();
 }
 
@@ -1858,11 +1885,11 @@ async fn unavailable_coordinated_host_allows_partial_action_after_observed_worke
 #[tokio::test]
 async fn coordinated_reconcile_unread_defers_policy_in_both_host_orders() {
     let fixture = WatchTestFixture::new();
-    let run_id = crate::run::RunId::new("8".repeat(64)).unwrap();
-    let dead = crate::token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
-    let survivor = crate::token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
-    let missing = crate::token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
-    let unavailable = crate::token::stable_job_id(run_id.as_str(), "gang-rank:3", 1);
+    let run_id = RunId::try_new("8".repeat(64)).unwrap();
+    let dead = token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let missing = token::stable_job_id(run_id.as_str(), "gang-rank:2", 1);
+    let unavailable = token::stable_job_id(run_id.as_str(), "gang-rank:3", 1);
     let mut missing_host = fixture.host.clone();
     missing_host.name = "missing-host".to_owned();
     missing_host.addr = "missing-host".to_owned();
@@ -1904,8 +1931,8 @@ async fn coordinated_reconcile_unread_defers_policy_in_both_host_orders() {
             dead_id: dead.clone(),
             survivor_id: survivor.clone(),
             run_id: run_id.clone(),
-            polls: std::sync::atomic::AtomicUsize::new(1),
-            cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+            polls: AtomicUsize::new(1),
+            cancel_requests: AtomicUsize::new(0),
             hold_membership_poll: false,
             held_host: None,
             unreadable_metadata: false,
@@ -1935,12 +1962,7 @@ async fn coordinated_reconcile_unread_defers_policy_in_both_host_orders() {
                 .iter()
                 .all(|event| event.kind != "survivor_cancelled")
         );
-        assert_eq!(
-            transport
-                .cancel_requests
-                .load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
+        assert_eq!(transport.cancel_requests.load(atomic::Ordering::SeqCst), 0);
     }
     fixture.cleanup();
 }
@@ -1949,15 +1971,15 @@ async fn coordinated_reconcile_unread_defers_policy_in_both_host_orders() {
 #[tokio::test]
 async fn coordinated_watch_with_all_pinned_hosts_present_applies_policy() {
     let fixture = WatchTestFixture::new();
-    let run_id = crate::run::RunId::new("7".repeat(64)).unwrap();
-    let dead = crate::token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
-    let survivor = crate::token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let run_id = RunId::try_new("7".repeat(64)).unwrap();
+    let dead = token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
     let transport = ScriptedWatchTransport {
         dead_id: dead.clone(),
         survivor_id: survivor.clone(),
         run_id: run_id.clone(),
-        polls: std::sync::atomic::AtomicUsize::new(1),
-        cancel_requests: std::sync::atomic::AtomicUsize::new(0),
+        polls: AtomicUsize::new(1),
+        cancel_requests: AtomicUsize::new(0),
         hold_membership_poll: false,
         held_host: None,
         unreadable_metadata: false,
@@ -1984,7 +2006,7 @@ async fn coordinated_watch_with_all_pinned_hosts_present_applies_policy() {
     };
     let (result, events) = capture_gang_watch(
         &client,
-        std::slice::from_ref(&fixture.host),
+        slice::from_ref(&fixture.host),
         &snapshot,
         10,
         false,
@@ -1998,12 +2020,7 @@ async fn coordinated_watch_with_all_pinned_hosts_present_applies_policy() {
             .any(|event| event.kind == "survivor_cancelled")
     );
     assert!(events.iter().any(|event| event.kind == "summary"));
-    assert_eq!(
-        transport
-            .cancel_requests
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(transport.cancel_requests.load(atomic::Ordering::SeqCst), 1);
     fixture.cleanup();
 }
 

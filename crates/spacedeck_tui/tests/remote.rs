@@ -11,8 +11,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::routing::{any, get, post};
-use axum::{Json, Router};
+use axum::{Json, Router, routing};
 use base64::Engine as _;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -24,15 +23,33 @@ use spacedeck_tui::ops::{
     SubmitRequest, SyncRequest, WakeRequest,
 };
 mod common;
-use common::require_private_local_state;
 
-use spacedeck_tui::{App, FleetOps, HttpOps, RunAnswer, View};
+use axum::http::StatusCode;
+use base64::engine::general_purpose;
+use spacedeck::audit::AuditLog;
+use spacedeck::env::SecretEnvironment;
+use spacedeck::job::{JobId, StateRoot};
+use spacedeck::job_diagnostics::TelemetryContext;
+use spacedeck::ops::FleetErrorKind;
+use spacedeck::render::WireCommand;
+use spacedeck::run::RunId;
+use spacedeck::ssh::SshConfigFile;
+use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use spacedeck::{capability, render};
+use spacedeck_server::http;
+use spacedeck_tui::ops::OpsErrorKind;
+use spacedeck_tui::{App, FleetOps, HttpOps, RunAnswer, View, view};
+use std::fs::DirBuilder;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+use std::{env, fs, io, process, time};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 
 fn live_target_state_root() -> String {
-    format!(
-        "/tmp/spacedeck-live-tui-http-{}",
-        spacedeck::job::JobId::mint()
-    )
+    format!("/tmp/spacedeck-live-tui-http-{}", JobId::mint())
 }
 
 fn live_config_text(addr: &str, state_root: &str) -> String {
@@ -45,7 +62,7 @@ fn live_config_text(addr: &str, state_root: &str) -> String {
 fn live_http_fixture_config_uses_private_target_root_and_disables_retention() {
     let root = live_target_state_root();
     let id = root.strip_prefix("/tmp/spacedeck-live-tui-http-").unwrap();
-    spacedeck::job::JobId::parse(id).expect("private target root contains a minted job id");
+    JobId::parse(id).expect("private target root contains a minted job id");
     let (config, inventory) = Inventory::from_toml(&live_config_text("host.example", &root))
         .expect("parse private live HTTP fixture config");
     assert_eq!(config.defaults.job_retention_days, 0);
@@ -58,9 +75,7 @@ fn live_http_fixture_config_uses_private_target_root_and_disables_retention() {
 fn screen(app: &App) -> String {
     let backend = TestBackend::new(110, 20);
     let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
-        .unwrap();
+    terminal.draw(|frame| view::draw(frame, app)).unwrap();
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
         .map(|y| {
@@ -77,8 +92,8 @@ fn screen(app: &App) -> String {
 async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
     // Spacedeck's native data source discovers local stores during startup.
     // Require their HOME/XDG/TMP containment before any host IO.
-    require_private_local_state();
-    let addr = std::env::var("SPACEDECK_LIVE_HOST")
+    common::require_private_local_state();
+    let addr = env::var("SPACEDECK_LIVE_HOST")
         .expect("SPACEDECK_LIVE_HOST is required when this ignored test is selected");
     assert!(
         !addr.trim().is_empty(),
@@ -88,33 +103,33 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
     let (mut config, inventory) =
         Inventory::from_toml(&live_config_text(&addr, &state_root)).unwrap();
     config.defaults.job_retention_days = 0;
-    let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+    let user = env::var("USER").unwrap_or_else(|_| "root".to_owned());
     let transport =
         SshTransport::from_user_config(user).with_host_key_policy(HostKeyPolicy::Strict);
     let plan_root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-remote-live-plans-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .expect("system clock is after Unix epoch")
             .as_nanos()
     ));
-    std::fs::create_dir(&plan_root).expect("create this test's private plan root");
+    fs::create_dir(&plan_root).expect("create this test's private plan root");
     let mut plan_guard = OfflinePlanRoot(Some(plan_root.clone()));
     let plans = PlanStore::at(plan_root.clone());
     let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans, None, None);
 
     // A port the operating system chooses, so two runs of this suite cannot
     // collide on a fixed one.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let router = spacedeck_server::http::router(deck, "test-token".to_owned());
+    let router = http::router(deck, "test-token".to_owned());
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
     let mut server = AbortTask(Some(server));
 
-    let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "test-token").unwrap();
 
     let hosts = ops.fleet().await.unwrap();
     assert_eq!(hosts.len(), 1, "{hosts:?}");
@@ -134,7 +149,7 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
     assert!(screen(&app).contains("Jobs"));
 
     // And a wrong token is a message a person can act on, not a parse error.
-    let bad = HttpOps::new(&format!("http://{bound}"), "wrong").unwrap();
+    let bad = HttpOps::try_new(&format!("http://{bound}"), "wrong").unwrap();
     let error = bad.fleet().await.unwrap_err();
     assert!(error.message.contains("token"), "{error}");
 
@@ -158,14 +173,14 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
 /// agree about one.
 static SERVED_SERIAL: AtomicUsize = AtomicUsize::new(0);
 
-struct OfflinePlanRoot(Option<std::path::PathBuf>);
+struct OfflinePlanRoot(Option<PathBuf>);
 
 impl OfflinePlanRoot {
-    fn remove(&mut self) -> std::io::Result<()> {
+    fn remove(&mut self) -> io::Result<()> {
         let Some(path) = self.0.as_ref() else {
             return Ok(());
         };
-        std::fs::remove_dir_all(path)?;
+        fs::remove_dir_all(path)?;
         self.0 = None;
         Ok(())
     }
@@ -174,7 +189,7 @@ impl OfflinePlanRoot {
 impl Drop for OfflinePlanRoot {
     fn drop(&mut self) {
         if let Some(path) = self.0.take()
-            && let Err(error) = std::fs::remove_dir_all(&path)
+            && let Err(error) = fs::remove_dir_all(&path)
         {
             eprintln!(
                 "cannot remove owned plan fixture {}: {error}",
@@ -184,7 +199,7 @@ impl Drop for OfflinePlanRoot {
     }
 }
 
-struct AbortTask(Option<tokio::task::JoinHandle<()>>);
+struct AbortTask(Option<JoinHandle<()>>);
 
 impl AbortTask {
     async fn stop(&mut self) {
@@ -207,12 +222,12 @@ impl Drop for AbortTask {
     }
 }
 
-async fn served() -> (String, tokio::task::JoinHandle<()>) {
+async fn served() -> (String, JoinHandle<()>) {
     let (base, server, _) = served_with_plan_root().await;
     (base, server)
 }
 
-async fn served_with_plan_root() -> (String, tokio::task::JoinHandle<()>, std::path::PathBuf) {
+async fn served_with_plan_root() -> (String, JoinHandle<()>, PathBuf) {
     let serial = SERVED_SERIAL.fetch_add(1, Ordering::Relaxed);
     let authority = private_authority_root();
     let state_root = authority.path.join("state");
@@ -222,7 +237,7 @@ async fn served_with_plan_root() -> (String, tokio::task::JoinHandle<()>, std::p
         .expect("temporary authority state root must be UTF-8 for TOML")
         .to_owned();
     let local = Arc::new(spacedeck::HostTransport::from_ssh(SshTransport::new(
-        spacedeck::ssh::SshConfigFile::default(),
+        SshConfigFile::default(),
         "spacedeck-fixture".to_owned(),
     )));
     let identity = local
@@ -231,10 +246,9 @@ async fn served_with_plan_root() -> (String, tokio::task::JoinHandle<()>, std::p
     assert_private_owned_directory(&authority.path, identity.uid);
     assert_private_owned_directory(&state_root, identity.uid);
     let machine_id = local_machine_id(&identity.hostname);
-    let authority_physical_state_root =
-        spacedeck::job::StateRoot::under(&authority_state_root, &machine_id)
-            .path()
-            .to_owned();
+    let authority_physical_state_root = StateRoot::under(&authority_state_root, &machine_id)
+        .path()
+        .to_owned();
     let state_root_text = state_root
         .to_str()
         .expect("temporary authority state root must be UTF-8 for TOML");
@@ -266,7 +280,7 @@ direction = "push"
 sources = ["~/code"]
 into = "~/code"
 "#,
-        std::process::id()
+        process::id()
     );
     let (config, inventory) = Inventory::from_toml(&text).unwrap();
     let transport = Arc::new(OfflineFleetTransport {
@@ -280,18 +294,18 @@ into = "~/code"
     // `plans` listing.
     let plan_root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-remote-offline-plans-{}-{}",
-        std::process::id(),
+        process::id(),
         serial
     ));
-    std::fs::create_dir(&plan_root).expect("exclusively create offline plan fixture");
+    fs::create_dir(&plan_root).expect("exclusively create offline plan fixture");
     let plan_guard = OfflinePlanRoot(Some(plan_root.clone()));
     let plans = PlanStore::at(plan_root.clone());
     let deck = spacedeck_server::Spacedeck::new_with_transport(
         config, inventory, transport, plans, None, None, None,
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let router = spacedeck_server::http::router(deck, "test-token".to_owned());
+    let router = http::router(deck, "test-token".to_owned());
     let server = tokio::spawn(async move {
         let _plan_guard = plan_guard;
         let _ = axum::serve(listener, router).await;
@@ -302,7 +316,7 @@ into = "~/code"
 #[tokio::test]
 async fn offline_server_shutdown_removes_its_private_pending_plans() {
     let (base, server, root) = served_with_plan_root().await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let answer = ops
         .run("h1,h2,h3", &["true".to_owned()], None, &[])
         .await
@@ -495,12 +509,7 @@ fn endpoint_path(operation: AdapterOperation) -> &'static str {
 async fn fixture_server(
     operation: AdapterOperation,
     body: serde_json::Value,
-) -> (
-    String,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>, JoinHandle<()>) {
     let capability_calls = Arc::new(AtomicUsize::new(0));
     let endpoint_calls = Arc::new(AtomicUsize::new(0));
     let capability_calls_in_handler = Arc::clone(&capability_calls);
@@ -510,7 +519,7 @@ async fn fixture_server(
     let router = Router::new()
         .route(
             "/api/v1/capabilities",
-            get(move || {
+            routing::get(move || {
                 let calls = Arc::clone(&capability_calls_in_handler);
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -531,7 +540,7 @@ async fn fixture_server(
         )
         .route(
             endpoint_path(operation),
-            any(move || {
+            routing::any(move || {
                 let calls = Arc::clone(&endpoint_calls_in_handler);
                 let body = Arc::clone(&body_in_handler);
                 async move {
@@ -540,7 +549,7 @@ async fn fixture_server(
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
@@ -599,7 +608,7 @@ async fn http_200_missing_required_adapter_fields_fail_once() {
     for (name, operation) in cases {
         let (base, capability_calls, endpoint_calls, server) =
             fixture_server(operation, malformed_body(operation)).await;
-        let ops = HttpOps::new(&base, "test-token").unwrap();
+        let ops = HttpOps::try_new(&base, "test-token").unwrap();
         let error = call_adapter_operation(&ops, operation)
             .await
             .expect_err(name);
@@ -638,7 +647,7 @@ async fn http_200_additive_adapter_fields_are_tolerated() {
     for (name, operation) in cases {
         let (base, capability_calls, endpoint_calls, server) =
             fixture_server(operation, valid_body(operation)).await;
-        let ops = HttpOps::new(&base, "test-token").unwrap();
+        let ops = HttpOps::try_new(&base, "test-token").unwrap();
         call_adapter_operation(&ops, operation)
             .await
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -676,7 +685,7 @@ async fn http_200_ping_without_a_host_or_naming_another_host_fails_once() {
     for (name, body, expected) in cases {
         let (base, capability_calls, endpoint_calls, server) =
             fixture_server(AdapterOperation::Ping, body).await;
-        let ops = HttpOps::new(&base, "test-token").unwrap();
+        let ops = HttpOps::try_new(&base, "test-token").unwrap();
         let error = ops.ping("h1").await.expect_err(name);
         assert!(error.message.contains(expected), "{name}: {error}");
         assert!(!error.retryable, "{name}: {error}");
@@ -691,7 +700,7 @@ async fn http_200_ping_without_a_host_or_naming_another_host_fails_once() {
 
     let (base, _, endpoint_calls, server) =
         fixture_server(AdapterOperation::Ping, valid_body(AdapterOperation::Ping)).await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let answer = ops.ping("h1").await.unwrap();
     assert!(answer.contains("h1"), "{answer}");
     assert!(answer.contains("3 ms"), "{answer}");
@@ -705,7 +714,7 @@ async fn the_http_data_source_reads_the_api_this_server_serves() {
     // catches what a fixture cannot — a field the API spells differently from
     // the struct that reads it — and it needs no fleet to do it.
     let (base, server) = served().await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
 
     // Every inventory host is a row, whether or not it answered. A backend
     // that dropped the unreachable ones would show a shrinking fleet as
@@ -781,7 +790,7 @@ async fn assert_submit_plan_is_listed_and_revoked(ops: &HttpOps) {
     );
     let planned_run_id = plan.run_id.as_deref().expect("submit plan run ID");
     assert_eq!(plan.request.run_id.as_deref(), Some(planned_run_id));
-    spacedeck::run::RunId::parse(planned_run_id.to_owned()).expect("canonical submit run ID");
+    RunId::parse(planned_run_id.to_owned()).expect("canonical submit run ID");
     let plan_token = plan.token.clone();
     let pending_plans = ops.plans().await.unwrap();
     assert!(
@@ -797,7 +806,7 @@ async fn assert_submit_plan_is_listed_and_revoked(ops: &HttpOps) {
 #[tokio::test]
 async fn every_view_the_cockpit_draws_is_answered_over_http() {
     let (base, server, _) = served_with_plan_root().await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     assert_submit_plan_is_listed_and_revoked(&ops).await;
 
     // No host answers capacity reads, so none may be reported free on the
@@ -861,12 +870,12 @@ async fn every_view_the_cockpit_draws_is_answered_over_http() {
 }
 
 struct PrivateAuthorityRoot {
-    path: std::path::PathBuf,
+    path: PathBuf,
 }
 
 impl Drop for PrivateAuthorityRoot {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+        if let Err(error) = fs::remove_dir_all(&self.path) {
             eprintln!(
                 "cannot remove owned local authority fixture {}: {error}",
                 self.path.display()
@@ -878,11 +887,8 @@ impl Drop for PrivateAuthorityRoot {
 fn private_authority_root() -> PrivateAuthorityRoot {
     let temp = spacedeck_test_support::scratch_root();
     loop {
-        let path = temp.join(format!(
-            "spacedeck-remote-authority-{}",
-            spacedeck::job::JobId::mint()
-        ));
-        let mut builder = std::fs::DirBuilder::new();
+        let path = temp.join(format!("spacedeck-remote-authority-{}", JobId::mint()));
+        let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
@@ -890,14 +896,14 @@ fn private_authority_root() -> PrivateAuthorityRoot {
         }
         match builder.create(&path) {
             Ok(()) => return PrivateAuthorityRoot { path },
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => panic!("create private authority root {}: {error}", path.display()),
         }
     }
 }
 
-fn create_private_subdir(path: &std::path::Path) {
-    let mut builder = std::fs::DirBuilder::new();
+fn create_private_subdir(path: &Path) {
+    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -908,8 +914,8 @@ fn create_private_subdir(path: &std::path::Path) {
     });
 }
 
-fn assert_private_owned_directory(path: &std::path::Path, owner: u32) {
-    let metadata = std::fs::metadata(path).expect("inspect private authority directory");
+fn assert_private_owned_directory(path: &Path, owner: u32) {
+    let metadata = fs::metadata(path).expect("inspect private authority directory");
     assert!(
         metadata.is_dir(),
         "authority path is not a directory: {}",
@@ -937,7 +943,7 @@ fn assert_private_owned_directory(path: &std::path::Path, owner: u32) {
 
 fn local_machine_id(hostname: &str) -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();
@@ -971,24 +977,21 @@ impl OfflineFleetTransport {
         run_catalog_list_rejection_stage(command, &self.authority_physical_state_root).err()
     }
 
-    fn unreachable(host: &spacedeck::Host) -> spacedeck::transport::TransportError {
-        spacedeck::transport::TransportError::Unreachable {
+    fn unreachable(host: &spacedeck::Host) -> TransportError {
+        TransportError::Unreachable {
             host: host.name.clone(),
             message: "offline HTTP fixture does not contact remote hosts".to_owned(),
         }
     }
 }
 
-impl spacedeck::transport::Transport for OfflineFleetTransport {
+impl Transport for OfflineFleetTransport {
     fn exec<'a>(
         &'a self,
         host: &'a spacedeck::Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if let Some(stage) = self.rejection_stage(host, command) {
             let authority = host.name == "authority";
             let message = if authority {
@@ -999,7 +1002,7 @@ impl spacedeck::transport::Transport for OfflineFleetTransport {
                 "offline HTTP fixture does not contact remote hosts".to_owned()
             };
             Box::pin(async move {
-                Err(spacedeck::transport::TransportError::Unreachable {
+                Err(TransportError::Unreachable {
                     host: host.name.clone(),
                     message,
                 })
@@ -1012,17 +1015,15 @@ impl spacedeck::transport::Transport for OfflineFleetTransport {
     fn approval_identity(
         &self,
         host: &spacedeck::Host,
-    ) -> Result<serde_json::Value, spacedeck::transport::TransportError> {
+    ) -> Result<serde_json::Value, TransportError> {
         if self.is_authority(host) {
             self.local.approval_identity(host)
         } else if host.local {
             Err(Self::unreachable(host))
         } else {
-            serde_json::to_value(host).map_err(|error| {
-                spacedeck::transport::TransportError::ExecFailed {
-                    host: host.name.clone(),
-                    message: format!("could not serialize fixture host identity: {error}"),
-                }
+            serde_json::to_value(host).map_err(|error| TransportError::ExecFailed {
+                host: host.name.clone(),
+                message: format!("could not serialize fixture host identity: {error}"),
             })
         }
     }
@@ -1030,11 +1031,8 @@ impl spacedeck::transport::Transport for OfflineFleetTransport {
     fn wire_command_for<'a>(
         &'a self,
         host: &'a spacedeck::Host,
-        wire: &'a spacedeck::render::WireCommand,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::render::WireCommand, spacedeck::transport::TransportError>,
-    > {
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
         if self.is_authority(host) {
             self.local.wire_command_for(host, wire)
         } else if host.local {
@@ -1049,13 +1047,12 @@ impl spacedeck::transport::Transport for OfflineFleetTransport {
 fn is_authority_probe(command: &str) -> bool {
     // Capability discovery uses the bootstrap's dual-decoder envelope, before
     // a WireCommand can be learned; the UID check uses the measured decoder.
-    if command == spacedeck::capability::bootstrap_wire_command(spacedeck::capability::PROBE_SCRIPT)
-    {
+    if command == capability::bootstrap_wire_command(capability::PROBE_SCRIPT) {
         return true;
     }
     let uid_probe = "python3 -c 'import json,os; print(json.dumps({\"uid\":os.getuid()}))'";
     ["-d", "-D"].into_iter().any(|decoder| {
-        spacedeck::render::WireCommand {
+        WireCommand {
             decoder: vec!["base64".to_owned(), decoder.to_owned()],
         }
         .render(uid_probe)
@@ -1078,8 +1075,7 @@ fn run_catalog_list_rejection_stage(command: &str, state_root: &str) -> Result<(
     };
     let helper_argument = &arguments[..mode_start];
     let tail = &arguments[mode_start + " 'list' ".len()..];
-    let Some(tail) = tail.strip_prefix(&format!("{} ", spacedeck::render::sh_quote(state_root)))
-    else {
+    let Some(tail) = tail.strip_prefix(&format!("{} ", render::sh_quote(state_root))) else {
         return Err("root");
     };
     let Some(digest) = unquote_shell_word(tail) else {
@@ -1105,7 +1101,7 @@ fn run_catalog_list_rejection_stage(command: &str, state_root: &str) -> Result<(
 }
 
 fn decode_wire_script(command: &str) -> Result<String, &'static str> {
-    let prefix = format!("env {}=", spacedeck::render::SCRIPT_ENV_VAR);
+    let prefix = format!("env {}=", render::SCRIPT_ENV_VAR);
     let Some(command) = command.strip_prefix(&prefix) else {
         return Err("envelope-shape");
     };
@@ -1113,7 +1109,7 @@ fn decode_wire_script(command: &str) -> Result<String, &'static str> {
     for decoder in ["-d", "-D"] {
         let suffix = format!(
             " sh -c 'eval \"$(printf %s \"${}\" | base64 {})\"'",
-            spacedeck::render::SCRIPT_ENV_VAR,
+            render::SCRIPT_ENV_VAR,
             decoder
         );
         let Some(candidate) = command.strip_suffix(&suffix) else {
@@ -1125,7 +1121,7 @@ fn decode_wire_script(command: &str) -> Result<String, &'static str> {
     let Some(encoded) = encoded else {
         return Err("envelope-shape");
     };
-    let bytes = base64::engine::general_purpose::STANDARD
+    let bytes = general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| "base64")?;
     String::from_utf8(bytes).map_err(|_| "base64")
@@ -1134,13 +1130,13 @@ fn decode_wire_script(command: &str) -> Result<String, &'static str> {
 fn unquote_shell_word(word: &str) -> Option<String> {
     let body = word.strip_prefix('\'')?.strip_suffix('\'')?;
     let unquoted = body.replace(r"'\''", "'");
-    (spacedeck::render::sh_quote(&unquoted) == word).then_some(unquoted)
+    (render::sh_quote(&unquoted) == word).then_some(unquoted)
 }
 
 #[tokio::test]
 async fn a_wrong_token_is_a_sentence_and_not_a_parse_error() {
     let (base, server) = served().await;
-    let bad = HttpOps::new(&base, "wrong").unwrap();
+    let bad = HttpOps::try_new(&base, "wrong").unwrap();
     let error = bad.fleet().await.unwrap_err();
     // The person holding the phone has to be able to act on this.
     assert!(error.message.to_lowercase().contains("token"), "{error}");
@@ -1153,7 +1149,7 @@ async fn a_run_over_the_autoconfirm_count_comes_back_as_a_plan() {
     // rather than with a refusal telling a browser to go and find a shell: the
     // summary and the token come back so the cockpit can confirm in place.
     let (base, server) = served().await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     // Three hosts, because `autoconfirm_max_hosts` is two by default and a
     // two-host run is executed without a plan by design.
     let answer = ops
@@ -1203,7 +1199,7 @@ async fn a_run_over_the_autoconfirm_count_comes_back_as_a_plan() {
 #[tokio::test]
 async fn remote_run_carries_client_directory_and_environment_into_the_plan() {
     let (base, server) = served().await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let command = ["true".to_owned()];
     let environment = ["PATH".to_owned()];
     for (directory, names, should_confirm) in [
@@ -1233,7 +1229,7 @@ async fn remote_run_carries_client_directory_and_environment_into_the_plan() {
             assert!(matches!(confirmed.unwrap(), RunAnswer::Rows(_)));
         } else {
             let error = confirmed.expect_err("changed context must refuse approval");
-            assert_eq!(error.kind, spacedeck::ops::FleetErrorKind::Refused);
+            assert_eq!(error.kind, FleetErrorKind::Refused);
         }
     }
     server.abort();
@@ -1241,19 +1237,16 @@ async fn remote_run_carries_client_directory_and_environment_into_the_plan() {
 
 struct ExpiryCountingTransport(Arc<AtomicUsize>);
 
-impl spacedeck::transport::Transport for ExpiryCountingTransport {
+impl Transport for ExpiryCountingTransport {
     fn exec<'a>(
         &'a self,
         host: &'a spacedeck::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            Err(spacedeck::transport::TransportError::Unreachable {
+            Err(TransportError::Unreachable {
                 host: host.name.clone(),
                 message: "expiry fixture must never contact a target".to_owned(),
             })
@@ -1266,10 +1259,10 @@ async fn explicit_run_environment_stays_private_and_binds_confirmation() {
     let (config, inventory) = Inventory::from_toml("[hosts.\"h[1-3]\"]\n").unwrap();
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-explicit-env-{}-{}",
-        std::process::id(),
+        process::id(),
         SERVED_SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let guard = OfflinePlanRoot(Some(root.clone()));
     let calls = Arc::new(AtomicUsize::new(0));
     let deck = spacedeck_server::Spacedeck::new_with_transport(
@@ -1277,26 +1270,26 @@ async fn explicit_run_environment_stays_private_and_binds_confirmation() {
         inventory,
         Arc::new(ExpiryCountingTransport(Arc::clone(&calls))),
         PlanStore::at(root.join("plans")),
-        Some(spacedeck::audit::AuditLog::at(root.join("audit.jsonl"))),
+        Some(AuditLog::at(root.join("audit.jsonl"))),
         None,
         None,
     );
-    let router = spacedeck_server::http::router(deck, "private-env-test".to_owned());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router = http::router(deck, "private-env-test".to_owned());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let _guard = guard;
         axum::serve(listener, router).await
     });
-    let ops = HttpOps::new(&base, "private-env-test").unwrap();
+    let ops = HttpOps::try_new(&base, "private-env-test").unwrap();
     let command = ["true".to_owned()];
     let secret = "browser-only $ ' = value";
-    let environment = spacedeck::env::SecretEnvironment::new(vec![
+    let environment = SecretEnvironment::new(vec![
         ("TOKEN".to_owned(), secret.to_owned()),
         ("EMPTY".to_owned(), String::new()),
     ])
     .unwrap();
-    let changed = spacedeck::env::SecretEnvironment::new(vec![
+    let changed = SecretEnvironment::new(vec![
         ("TOKEN".to_owned(), "changed-private-value".to_owned()),
         ("EMPTY".to_owned(), String::new()),
     ])
@@ -1327,13 +1320,13 @@ async fn explicit_run_environment_stays_private_and_binds_confirmation() {
             assert!(calls.load(Ordering::SeqCst) > 0);
         } else {
             let error = result.expect_err("changed private values must refuse");
-            assert_eq!(error.kind, spacedeck::ops::FleetErrorKind::Refused);
+            assert_eq!(error.kind, FleetErrorKind::Refused);
             assert!(!error.message.contains(secret));
             assert!(!error.message.contains("changed-private-value"));
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
     }
-    let audit = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
+    let audit = fs::read_to_string(root.join("audit.jsonl")).unwrap();
     assert!(!audit.contains(secret));
     assert!(!audit.contains("changed-private-value"));
     server.abort();
@@ -1346,9 +1339,9 @@ async fn an_expired_remote_confirmation_is_refused_without_target_work() {
     let (config, inventory) = Inventory::from_toml("[hosts.\"h[1-3]\"]\n").unwrap();
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-remote-expiry-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
@@ -1358,15 +1351,15 @@ async fn an_expired_remote_confirmation_is_refused_without_target_work() {
         inventory,
         Arc::new(ExpiryCountingTransport(Arc::clone(&calls))),
         PlanStore::at(root.join("plans")),
-        Some(spacedeck::audit::AuditLog::at(root.join("audit.jsonl"))),
+        Some(AuditLog::at(root.join("audit.jsonl"))),
         None,
         None,
     );
-    let router = spacedeck_server::http::router(deck.clone(), "expiry-token".to_owned());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router = http::router(deck.clone(), "expiry-token".to_owned());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let ops = HttpOps::new(&base, "expiry-token").unwrap();
+    let ops = HttpOps::try_new(&base, "expiry-token").unwrap();
     let command = ["true".to_owned()];
     let answer = ops.run("h1,h2,h3", &command, None, &[]).await.unwrap();
     let RunAnswer::NeedsConfirmation { token, .. } = answer else {
@@ -1377,16 +1370,15 @@ async fn an_expired_remote_confirmation_is_refused_without_target_work() {
     // Advance only this private approval's metadata, without sleeping through
     // the TTL or changing the canonical request/HMAC binding.
     let path = deck.plans().path().join(format!("{token}.json"));
-    let mut stored: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     stored["expires_at"] = serde_json::json!(0);
-    std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
 
     let error = ops
         .confirm_run("h1,h2,h3", &command, &token)
         .await
         .expect_err("an expired remote approval cannot execute");
-    assert_eq!(error.kind, spacedeck::ops::FleetErrorKind::Refused);
+    assert_eq!(error.kind, FleetErrorKind::Refused);
     assert!(error.message.contains("expired"), "{error}");
     assert!(
         !error.retryable,
@@ -1395,7 +1387,7 @@ async fn an_expired_remote_confirmation_is_refused_without_target_work() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     server.abort();
     let _ = server.await;
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// `history` carries the count of audit lines the server could not read, and
@@ -1412,7 +1404,7 @@ async fn remote_history_carries_the_skipped_line_count_and_tolerates_its_absence
         }),
     )
     .await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let history = ops.history().await.unwrap();
     assert!(history.rows.is_empty(), "{history:?}");
     assert_eq!(history.skipped, 3, "{history:?}");
@@ -1424,7 +1416,7 @@ async fn remote_history_carries_the_skipped_line_count_and_tolerates_its_absence
         serde_json::json!({"schema": "spacedeck/v1", "records": []}),
     )
     .await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let history = ops.history().await.unwrap();
     assert_eq!(history.skipped, 0, "{history:?}");
     server.abort();
@@ -1434,8 +1426,7 @@ async fn remote_history_carries_the_skipped_line_count_and_tolerates_its_absence
 /// and an older server that answers without it still decodes.
 #[tokio::test]
 async fn remote_job_detail_carries_the_lifecycle_journal_and_tolerates_its_absence() {
-    let context =
-        spacedeck::job_diagnostics::TelemetryContext::unavailable("server", "ring unavailable");
+    let context = TelemetryContext::unavailable("server", "ring unavailable");
     let (base, _capabilities, calls, server) = fixture_server(
         AdapterOperation::Status,
         serde_json::json!({
@@ -1456,7 +1447,7 @@ async fn remote_job_detail_carries_the_lifecycle_journal_and_tolerates_its_absen
         }),
     )
     .await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let detail = ops.job_detail("job").await.unwrap();
     // The status is the server's word, whatever the journal says.
     assert_eq!(detail.status, "killed", "{detail:?}");
@@ -1487,7 +1478,7 @@ async fn remote_job_detail_carries_the_lifecycle_journal_and_tolerates_its_absen
         detail
             .telemetry_context
             .as_ref()
-            .map(spacedeck::job_diagnostics::TelemetryContext::text_lines),
+            .map(TelemetryContext::text_lines),
         Some(context.text_lines()),
         "{detail:?}"
     );
@@ -1509,7 +1500,7 @@ async fn remote_job_detail_carries_the_lifecycle_journal_and_tolerates_its_absen
         valid_body(AdapterOperation::Status),
     )
     .await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let detail = ops.job_detail("job").await.unwrap();
     assert!(detail.events.is_empty(), "{detail:?}");
     assert_eq!(detail.events_skipped, 0, "{detail:?}");
@@ -1537,7 +1528,7 @@ async fn remote_jobs_carries_liveness_diagnostics_and_tolerates_old_rows() {
         }),
     )
     .await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let listing = ops.jobs(false).await.unwrap();
     assert_eq!(
         listing.rows[0].liveness_error.as_deref(),
@@ -1558,7 +1549,7 @@ async fn remote_jobs_carries_liveness_diagnostics_and_tolerates_old_rows() {
         }),
     )
     .await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let listing = ops.jobs(false).await.unwrap();
     assert_eq!(listing.rows[0].liveness_error, None);
     server.abort();
@@ -1583,7 +1574,7 @@ async fn remote_jobs_with_diagnostics_preserves_retention_warnings_with_partial_
     )
     .await;
     let mut server = AbortTask(Some(server));
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let result = ops.jobs_with_diagnostics(false).await.unwrap();
 
     assert_eq!(result.listing.rows.len(), 1, "{result:?}");
@@ -1611,7 +1602,7 @@ async fn remote_jobs_with_diagnostics_defaults_old_retention_summary_to_empty() 
     )
     .await;
     let mut server = AbortTask(Some(server));
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let result = ops.jobs_with_diagnostics(false).await.unwrap();
 
     assert!(result.listing.rows.is_empty(), "{result:?}");
@@ -1635,13 +1626,13 @@ async fn remote_jobs_with_diagnostics_rejects_malformed_retention_summary() {
     )
     .await;
     let mut server = AbortTask(Some(server));
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let error = ops
         .jobs_with_diagnostics(false)
         .await
         .expect_err("malformed retention diagnostics must fail protocol decoding");
 
-    assert_eq!(error.kind, spacedeck_tui::ops::OpsErrorKind::Transport);
+    assert_eq!(error.kind, OpsErrorKind::Transport);
     assert!(error.message.contains("invalid jobs response"), "{error}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.stop().await;
@@ -1669,7 +1660,7 @@ async fn remote_resume_carries_liveness_diagnostics_and_tolerates_old_responses(
         }]
     });
     let (base, _capabilities, calls, server) = fixture_server(AdapterOperation::Resume, body).await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let answer = ops.resume(&ResumeRequest::new("manifest")).await.unwrap();
     let Gated::Completed(ResumeAnswer::Preview(preview)) = answer else {
         panic!("expected resume preview: {answer:?}");
@@ -1699,7 +1690,7 @@ async fn remote_resume_carries_liveness_diagnostics_and_tolerates_old_responses(
     });
     let (base, _capabilities, _calls, server) =
         fixture_server(AdapterOperation::Resume, old_body).await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let answer = ops.resume(&ResumeRequest::new("manifest")).await.unwrap();
     let Gated::Completed(ResumeAnswer::Preview(preview)) = answer else {
         panic!("expected old resume preview: {answer:?}");
@@ -1711,7 +1702,7 @@ async fn remote_resume_carries_liveness_diagnostics_and_tolerates_old_responses(
 #[tokio::test]
 async fn remote_resume_omits_absent_selector_and_binds_resolved_plan_run() {
     let run_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let requests_in_handler = Arc::clone(&requests);
     let plan = serde_json::json!({
         "confirmation_required": true,
@@ -1728,7 +1719,7 @@ async fn remote_resume_omits_absent_selector_and_binds_resolved_plan_run() {
     let router = Router::new()
         .route(
             "/api/v1/capabilities",
-            get(|| async {
+            routing::get(|| async {
                 Json(serde_json::json!({
                     "schema": "spacedeck/v1",
                     "api_version": "spacedeck/http/v1",
@@ -1745,7 +1736,7 @@ async fn remote_resume_omits_absent_selector_and_binds_resolved_plan_run() {
         )
         .route(
             "/api/v1/resume",
-            post(move |Json(body): Json<serde_json::Value>| {
+            routing::post(move |Json(body): Json<serde_json::Value>| {
                 let requests = Arc::clone(&requests_in_handler);
                 let plan = Arc::clone(&plan_in_handler_clone);
                 async move {
@@ -1754,12 +1745,12 @@ async fn remote_resume_omits_absent_selector_and_binds_resolved_plan_run() {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "test-token").unwrap();
 
     let answer = ops.resume(&ResumeRequest::new("manifest")).await.unwrap();
     let Gated::Plan(plan) = answer else {
@@ -1788,7 +1779,7 @@ async fn remote_resume_refuses_legacy_server_before_sending_a_run_selector() {
     let router = Router::new()
         .route(
             "/api/v1/capabilities",
-            get(|| async {
+            routing::get(|| async {
                 Json(serde_json::json!({
                     "schema": "spacedeck/v1",
                     "api_version": "spacedeck/http/v1",
@@ -1804,7 +1795,7 @@ async fn remote_resume_refuses_legacy_server_before_sending_a_run_selector() {
         )
         .route(
             "/api/v1/resume",
-            post(move || {
+            routing::post(move || {
                 let calls = Arc::clone(&calls_in_handler);
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -1812,12 +1803,12 @@ async fn remote_resume_refuses_legacy_server_before_sending_a_run_selector() {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "test-token").unwrap();
     let mut request = ResumeRequest::new("manifest");
     request.run_id =
         Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned());
@@ -1826,7 +1817,7 @@ async fn remote_resume_refuses_legacy_server_before_sending_a_run_selector() {
         .resume(&request)
         .await
         .expect_err("legacy server cannot authorize coordinated resume");
-    assert_eq!(error.kind, spacedeck_tui::ops::OpsErrorKind::Unsupported);
+    assert_eq!(error.kind, OpsErrorKind::Unsupported);
     assert!(error.message.contains("coordinated manifest run support"));
     assert_eq!(endpoint_calls.load(Ordering::SeqCst), 0);
     server.abort();
@@ -1835,12 +1826,12 @@ async fn remote_resume_refuses_legacy_server_before_sending_a_run_selector() {
 #[tokio::test]
 async fn remote_submit_plan_binds_and_confirms_its_run_identity() {
     let run_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let requests_in_handler = Arc::clone(&requests);
     let router = Router::new()
         .route(
             "/api/v1/capabilities",
-            get(|| async {
+            routing::get(|| async {
                 Json(serde_json::json!({
                     "schema": "spacedeck/v1",
                     "api_version": "spacedeck/http/v1",
@@ -1857,7 +1848,7 @@ async fn remote_submit_plan_binds_and_confirms_its_run_identity() {
         )
         .route(
             "/api/v1/submit",
-            post(move |Json(body): Json<serde_json::Value>| {
+            routing::post(move |Json(body): Json<serde_json::Value>| {
                 let requests = Arc::clone(&requests_in_handler);
                 async move {
                     let planning = body["plan"] == true;
@@ -1889,12 +1880,12 @@ async fn remote_submit_plan_binds_and_confirms_its_run_identity() {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "test-token").unwrap();
     let mut request = SubmitRequest::text(
         "[manifest]\nname = \"m\"\non = \"h1\"\n\n[job]\ncommand = [\"true\"]\n",
         "token-1",
@@ -1938,7 +1929,7 @@ async fn remote_jobs_preserve_optional_coordinated_run_identity() {
         "summary": {"unreachable": 0}
     });
     let (base, _capabilities, _calls, server) = fixture_server(AdapterOperation::Jobs, body).await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let listing = ops.jobs(false).await.unwrap();
     assert_eq!(listing.rows[0].run_id.as_deref(), Some(run_id));
     server.abort();
@@ -1965,7 +1956,7 @@ async fn remote_cancel_carries_unreachable_rows_and_tolerates_their_absence() {
     });
     let (base, _capabilities, calls, server) =
         fixture_server(AdapterOperation::Cancel, partial).await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let answer = ops.cancel(&CancelRequest::new("job")).await.unwrap();
     let Gated::Completed(cancelled) = answer else {
         panic!("a completed cancel was read as a plan: {answer:?}");
@@ -1988,7 +1979,7 @@ async fn remote_cancel_carries_unreachable_rows_and_tolerates_their_absence() {
         valid_body(AdapterOperation::Cancel),
     )
     .await;
-    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&base, "test-token").unwrap();
     let Gated::Completed(cancelled) = ops.cancel(&CancelRequest::new("job")).await.unwrap() else {
         panic!("a completed cancel was read as a plan");
     };
@@ -2004,7 +1995,7 @@ async fn remote_cancel_that_reached_nothing_is_a_retryable_unreachable_failure()
     let router = Router::new()
         .route(
             "/api/v1/capabilities",
-            get(|| async {
+            routing::get(|| async {
                 Json(serde_json::json!({
                     "schema": "spacedeck/v1",
                     "api_version": "spacedeck/http/v1",
@@ -2020,9 +2011,9 @@ async fn remote_cancel_that_reached_nothing_is_a_retryable_unreachable_failure()
         )
         .route(
             "/api/v1/jobs/{id}/cancel",
-            any(|| async {
+            routing::any(|| async {
                 (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({
                         "ok": false,
                         "code": "unreachable",
@@ -2033,17 +2024,17 @@ async fn remote_cancel_that_reached_nothing_is_a_retryable_unreachable_failure()
                 )
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "test-token").unwrap();
     let error: OpsError = ops
         .cancel(&CancelRequest::new("job"))
         .await
         .expect_err("a 503 cancel must fail");
-    assert_eq!(error.kind, spacedeck_tui::ops::OpsErrorKind::Transport);
+    assert_eq!(error.kind, OpsErrorKind::Transport);
     assert!(error.retryable, "{error:?}");
     assert!(error.message.contains("could not ask host b"), "{error}");
     server.abort();
@@ -2056,7 +2047,7 @@ async fn remote_mutations_recheck_capabilities_after_server_replacement() {
     let caps = Arc::clone(&capability_calls);
     let posts = Arc::clone(&post_calls);
     let router = Router::new()
-        .route("/api/v1/capabilities", get(move || {
+        .route("/api/v1/capabilities", routing::get(move || {
             let caps = Arc::clone(&caps);
             async move {
                 let call = caps.fetch_add(1, Ordering::SeqCst);
@@ -2069,7 +2060,7 @@ async fn remote_mutations_recheck_capabilities_after_server_replacement() {
                 }))
             }
         }))
-        .route("/api/v1/wake", post(move || {
+        .route("/api/v1/wake", routing::post(move || {
             let posts = Arc::clone(&posts);
             async move {
                 posts.fetch_add(1, Ordering::SeqCst);
@@ -2080,12 +2071,12 @@ async fn remote_mutations_recheck_capabilities_after_server_replacement() {
                 }))
             }
         }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let ops = HttpOps::new(&base, "fixture-token").unwrap();
+    let ops = HttpOps::try_new(&base, "fixture-token").unwrap();
     let mut request = WakeRequest::new("fixture");
     request.plan_only = true;
     let Gated::Plan(plan) = ops.wake(&request).await.unwrap() else {

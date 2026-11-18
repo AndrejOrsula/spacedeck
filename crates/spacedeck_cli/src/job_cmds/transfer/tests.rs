@@ -1,7 +1,8 @@
 //! Tests for `copy`, `fetch` and transfer plans.
 
-use super::safe_transfer_argv;
 use clap::Parser as _;
+use spacedeck::contract;
+use spacedeck::sync::{Direction, SyncProfile, TransferOutcome};
 
 #[test]
 fn copy_mkpath_is_a_one_off_flag_and_fetch_keeps_default() {
@@ -29,7 +30,7 @@ fn copy_mkpath_is_a_one_off_flag_and_fetch_keeps_default() {
 
 #[test]
 fn transfer_plan_redacts_private_options_and_mkpath_wrapper() {
-    let mut profile = spacedeck::sync::SyncProfile::copy(
+    let mut profile = SyncProfile::copy(
         "edge",
         vec!["/private/source".to_owned()],
         "~/nested/destination",
@@ -40,7 +41,7 @@ fn transfer_plan_redacts_private_options_and_mkpath_wrapper() {
         .transfer("copy", "edge", "edge.example", false)
         .expect("transfer");
 
-    let (argv, redacted) = safe_transfer_argv(&profile, &transfer, false);
+    let (argv, redacted) = super::safe_transfer_argv(&profile, &transfer, false);
     assert!(redacted);
     assert!(
         argv.iter()
@@ -62,14 +63,13 @@ fn transfer_plan_redacts_private_options_and_mkpath_wrapper() {
 
 #[test]
 fn transfer_plan_redacts_private_options_when_source_is_separator_token() {
-    let mut profile =
-        spacedeck::sync::SyncProfile::copy("edge", vec!["--".to_owned()], "~/nested/destination");
+    let mut profile = SyncProfile::copy("edge", vec!["--".to_owned()], "~/nested/destination");
     profile.rsync_args = vec!["--rsh".to_owned(), "PRIVATE_OPTION_VALUE".to_owned()];
     let transfer = profile
         .transfer("copy", "edge", "edge.example", true)
         .expect("transfer");
 
-    let (argv, redacted) = safe_transfer_argv(&profile, &transfer, true);
+    let (argv, redacted) = super::safe_transfer_argv(&profile, &transfer, true);
     assert!(redacted);
     assert!(!argv.join(" ").contains("PRIVATE_OPTION_VALUE"));
     assert!(
@@ -82,14 +82,13 @@ fn transfer_plan_redacts_private_options_when_source_is_separator_token() {
 
 #[test]
 fn transfer_plan_fails_closed_for_malformed_argv() {
-    let profile =
-        spacedeck::sync::SyncProfile::copy("edge", vec!["source".to_owned()], "~/destination");
+    let profile = SyncProfile::copy("edge", vec!["source".to_owned()], "~/destination");
     let mut transfer = profile
         .transfer("copy", "edge", "edge.example", true)
         .expect("transfer");
     transfer.argv.pop();
 
-    let (argv, redacted) = safe_transfer_argv(&profile, &transfer, true);
+    let (argv, redacted) = super::safe_transfer_argv(&profile, &transfer, true);
     assert!(redacted);
     assert_eq!(argv, vec!["<redacted-transfer-argv>"]);
 }
@@ -97,7 +96,7 @@ fn transfer_plan_fails_closed_for_malformed_argv() {
 #[test]
 fn transfer_plan_expands_home_before_checking_source_exists() {
     let absent = "~/spacedeck-source-that-does-not-exist";
-    let mut profile = spacedeck::sync::SyncProfile::copy(
+    let mut profile = SyncProfile::copy(
         "edge",
         vec!["~/.".to_owned(), absent.to_owned()],
         "edge:~/destination",
@@ -105,17 +104,12 @@ fn transfer_plan_expands_home_before_checking_source_exists() {
     assert_eq!(super::missing_sources(&profile), [absent]);
 
     // A pull's sources are on the remote host, so nothing local can judge them.
-    profile.direction = spacedeck::sync::Direction::Pull;
+    profile.direction = Direction::Pull;
     assert!(super::missing_sources(&profile).is_empty());
 }
 
-fn previewed(
-    exit: i32,
-    stdout: &str,
-    stderr: &str,
-    truncated: bool,
-) -> spacedeck::sync::TransferOutcome {
-    spacedeck::sync::TransferOutcome {
+fn previewed(exit: i32, stdout: &str, stderr: &str, truncated: bool) -> TransferOutcome {
+    TransferOutcome {
         host: "relay01".to_owned(),
         exit,
         stdout: stdout.to_owned(),
@@ -129,9 +123,8 @@ fn previewed(
 /// otherwise the reason there is no list, never a short one.
 #[test]
 fn a_preview_host_prints_its_paths_or_why_it_has_no_list() {
-    let lines = |outcome: &spacedeck::sync::TransferOutcome| {
-        super::preview_lines(outcome, &outcome.deletion_preview())
-    };
+    let lines =
+        |outcome: &TransferOutcome| super::preview_lines(outcome, &outcome.deletion_preview());
     let listed = "*deleting   old/\n*deleting   stale.txt\nNumber of deleted files: 2\n";
 
     assert_eq!(
@@ -190,7 +183,7 @@ fn a_preview_body_counts_exact_lists_only() {
     ];
     let previews: Vec<_> = outcomes
         .iter()
-        .map(spacedeck::sync::TransferOutcome::deletion_preview)
+        .map(TransferOutcome::deletion_preview)
         .collect();
     let body = super::preview_body("p", "push", &outcomes, &previews);
     assert_eq!(body["ok"], false);
@@ -209,16 +202,10 @@ fn a_preview_body_counts_exact_lists_only() {
     assert_eq!(body["results"][1]["stderr"], "rsync: boom");
     assert_eq!(
         super::fan_out_code(1, 2),
-        spacedeck::contract::ExitCode::PartialFailure
+        contract::ExitCode::PartialFailure
     );
-    assert_eq!(
-        super::fan_out_code(2, 2),
-        spacedeck::contract::ExitCode::TotalFailure
-    );
-    assert_eq!(
-        super::fan_out_code(0, 2),
-        spacedeck::contract::ExitCode::Success
-    );
+    assert_eq!(super::fan_out_code(2, 2), contract::ExitCode::TotalFailure);
+    assert_eq!(super::fan_out_code(0, 2), contract::ExitCode::Success);
 }
 
 /// A watch that ends reports how: finished, cancelled by Ctrl-C (with or

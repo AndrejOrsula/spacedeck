@@ -7,6 +7,7 @@ use spacedeck::jobs::JobClient;
 use spacedeck::session::Session;
 
 use crate::error::CliError;
+use spacedeck::{contract, ops};
 
 /// Arguments for `sessions`.
 #[derive(Debug, Args)]
@@ -75,7 +76,7 @@ pub async fn list(
     // the fan-out keeps the hosts' order. Each host's read is bounded by the
     // read-sweep deadline, so one wedged multiplexer is an unreachable host
     // rather than a listing that never ends.
-    let sweep = spacedeck::ops::sessions(
+    let sweep = ops::sessions(
         &client,
         hosts,
         config.defaults.max_concurrent.max(1),
@@ -98,7 +99,7 @@ pub async fn list(
         println!(
             "{}",
             serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 // The body agrees with the exit code, as `jobs` and the
                 // `Envelope` verbs do: no host answered is not an
                 // empty, complete listing.

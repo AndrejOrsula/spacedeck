@@ -3,18 +3,48 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use spacedeck::gang::Admission;
+use spacedeck::hostset::{Allowlist, Usage};
+use spacedeck::inventory::{Inventory, Limits};
+#[cfg(target_os = "linux")]
+use spacedeck::manifest;
+use spacedeck::manifest::{JobPreview, Manifest, ManifestKind, Prefer, RenderedCommand};
+use spacedeck::schedule::{AdmissionResult, Candidate, Prepared, PreparedGang, PreparedSubmission};
+use spacedeck::{hostset, schedule};
+use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", unix))]
+use std::fs::Permissions;
+#[cfg(target_os = "linux")]
+use std::io;
+#[cfg(target_os = "linux")]
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::path;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Child;
 use std::process::{Command, Output};
+#[cfg(target_os = "linux")]
+use std::sync;
 use std::sync::OnceLock;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::thread;
+#[cfg(target_os = "linux")]
+use std::thread::JoinHandle;
+#[cfg(target_os = "linux")]
+use std::time;
 use std::time::Duration;
+use std::{env, fs, process};
 
 static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn fixture_dir(kind: &str) -> PathBuf {
     spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-manifests-{kind}-{}-{}",
-        std::process::id(),
+        process::id(),
         FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
     ))
 }
@@ -33,16 +63,15 @@ fn private_cli_command(kind: &str) -> (PathBuf, Command) {
         ("TMPDIR", "tmp"),
     ];
     for (_, name) in paths {
-        std::fs::create_dir_all(dir.join(name)).unwrap();
+        fs::create_dir_all(dir.join(name)).unwrap();
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.join("runtime"), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+        fs::set_permissions(dir.join("runtime"), Permissions::from_mode(0o700)).unwrap();
     }
 
-    let path = std::env::var_os("PATH").expect("test runner PATH");
+    let path = env::var_os("PATH").expect("test runner PATH");
     let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
     command
         .env_clear()
@@ -138,10 +167,10 @@ fn config_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-manifests-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+            .join(format!("spacedeck-manifests-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, CONFIG).unwrap();
+        fs::write(&path, CONFIG).unwrap();
         path
     })
 }
@@ -165,11 +194,11 @@ fn release_gate_config_path() -> &'static PathBuf {
     PATH.get_or_init(|| {
         let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-manifests-release-gate-{}",
-            std::process::id()
+            process::id()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, release_gate_config_text()).unwrap();
+        fs::write(&path, release_gate_config_text()).unwrap();
         path
     })
 }
@@ -199,7 +228,7 @@ fn plan_output(config: &Path, name: &str, extra: &[&str]) -> Output {
         .args(&args)
         .output()
         .expect("failed to run the spacedeck binary");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     out
 }
 
@@ -228,7 +257,7 @@ fn transfer_plan(args: &[&str], paths: &[String]) -> serde_json::Value {
         String::from_utf8_lossy(&out.stderr)
     );
     let body = serde_json::from_slice(&out.stdout).expect("the transfer plan is not JSON");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     body
 }
 
@@ -242,9 +271,9 @@ fn candidates(plan: &serde_json::Value) -> Vec<String> {
 }
 
 fn assert_queue_inference_recipe(
-    prepared: &spacedeck::schedule::PreparedGang,
-    previews: &[spacedeck::manifest::JobPreview],
-    admission: &spacedeck::gang::Admission,
+    prepared: &PreparedGang,
+    previews: &[JobPreview],
+    admission: &Admission,
 ) {
     assert_eq!(prepared.plan.workers, 2);
     // The CI node is never a rank. A gang takes no disk floor, so the Queue
@@ -264,7 +293,7 @@ fn assert_queue_inference_recipe(
             .plan
             .ranks
             .iter()
-            .all(|rank| { rank.require.len() == 1 && rank.require[0] == "gpu" })
+            .all(|rank| rank.require.as_slice() == ["gpu"])
     );
     assert_eq!(admission.coord_addr, "queue1.example");
     assert_eq!(admission.world_size, 2);
@@ -274,8 +303,8 @@ fn assert_queue_inference_recipe(
     assert_eq!(rendezvous["coord"], "queue1.example:6379");
 
     let coordinator = match &previews[0].command {
-        spacedeck::manifest::RenderedCommand::Argv(argv) => argv,
-        spacedeck::manifest::RenderedCommand::Shell(_) => {
+        RenderedCommand::Argv(argv) => argv,
+        RenderedCommand::Shell(_) => {
             panic!("queue coordinator must retain argv boundaries")
         }
     };
@@ -292,8 +321,8 @@ fn assert_queue_inference_recipe(
     );
 
     let worker = match &previews[1].command {
-        spacedeck::manifest::RenderedCommand::Argv(argv) => argv,
-        spacedeck::manifest::RenderedCommand::Shell(_) => {
+        RenderedCommand::Argv(argv) => argv,
+        RenderedCommand::Shell(_) => {
             panic!("queue worker must retain argv boundaries")
         }
     };
@@ -310,43 +339,37 @@ fn queue_coordinator_passes_the_model_as_one_container_argument() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = fixture_dir("queue-model-handoff");
-    std::fs::create_dir(&dir).expect("create unique model-handoff fixture root");
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+    fs::create_dir(&dir).expect("create unique model-handoff fixture root");
+    fs::set_permissions(&dir, Permissions::from_mode(0o700))
         .expect("restrict model-handoff fixture root");
     let mut cleanup = RemoveFixture::new(dir.clone());
     let fake_bin = dir.join("bin");
-    std::fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
 
     let model = format!(
         "org/model with spaces; '$HOME' $(touch {}) [literal]*",
         dir.join("shell-injection-marker").display()
     );
-    let mut manifest = spacedeck::manifest::Manifest::from_toml(
-        &std::fs::read_to_string(manifest("distributed-service.toml")).unwrap(),
-    )
-    .unwrap();
+    let mut manifest =
+        Manifest::from_toml(&fs::read_to_string(manifest("distributed-service.toml")).unwrap())
+            .unwrap();
     manifest.job.env.insert("MODEL".to_owned(), model.clone());
     let manifest_text = toml::to_string(&manifest).unwrap();
 
-    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
-    let prepared = spacedeck::schedule::prepare_submission(
-        &manifest_text,
-        None,
-        None,
-        &config.limits,
-        &|expression| {
-            spacedeck::hostset::resolve_hosts(
+    let (config, inventory) = Inventory::from_toml(CONFIG).unwrap();
+    let prepared =
+        schedule::prepare_submission(&manifest_text, None, None, &config.limits, &|expression| {
+            hostset::resolve_hosts(
                 expression,
                 &inventory,
-                spacedeck::hostset::Allowlist::Enforced,
+                Allowlist::Enforced,
                 &config.limits,
-                spacedeck::hostset::Usage::Exec,
+                Usage::Exec,
             )
             .map_err(|error| error.to_string())
-        },
-    )
-    .unwrap();
-    let spacedeck::schedule::PreparedSubmission::Gang(prepared) = prepared else {
+        })
+        .unwrap();
+    let PreparedSubmission::Gang(prepared) = prepared else {
         panic!("distributed-service must prepare as a gang");
     };
     let candidates: Vec<_> = prepared
@@ -367,10 +390,9 @@ fn queue_coordinator_passes_the_model_as_one_container_argument() {
     vars.insert("job_id".to_owned(), "queue-model-rank0".to_owned());
     vars.insert("host".to_owned(), "queue1.example".to_owned());
     let rendered =
-        spacedeck::manifest::render_job(&prepared.plan.ranks[0].job, &prepared.plan.name, vars)
-            .unwrap();
+        manifest::render_job(&prepared.plan.ranks[0].job, &prepared.plan.name, vars).unwrap();
     assert_eq!(rendered.env.get("MODEL"), Some(&model));
-    let spacedeck::manifest::RenderedCommand::Argv(command) = rendered.command else {
+    let RenderedCommand::Argv(command) = rendered.command else {
         panic!("queue coordinator must retain argv boundaries");
     };
 
@@ -389,7 +411,7 @@ fn queue_coordinator_passes_the_model_as_one_container_argument() {
         "fake container invocation failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let actual: Vec<_> = std::fs::read_to_string(&capture)
+    let actual: Vec<_> = fs::read_to_string(&capture)
         .expect("vLLM stub must run inside fake container")
         .lines()
         .map(str::to_owned)
@@ -398,7 +420,7 @@ fn queue_coordinator_passes_the_model_as_one_container_argument() {
         actual,
         vec![
             "serve".to_owned(),
-            model.clone(),
+            model,
             "--tensor-parallel-size".to_owned(),
             "2".to_owned(),
             "--distributed-executor-backend".to_owned(),
@@ -460,13 +482,13 @@ impl RemoveFixture {
         self.child_quiescent = true;
     }
 
-    fn preserve(&mut self, reason: impl Into<String>) {
-        self.preserve_reason = Some(reason.into());
+    fn preserve(&mut self, reason: String) {
+        self.preserve_reason = Some(reason);
     }
 
     fn remove_and_assert_absent(&mut self) {
         assert!(self.child_quiescent, "fixture child cleanup is unproven");
-        std::fs::remove_dir_all(&self.path).expect("remove model-handoff fixture root");
+        fs::remove_dir_all(&self.path).expect("remove model-handoff fixture root");
         assert!(
             !self.path.exists(),
             "model-handoff fixture root remains after removal: {}",
@@ -496,7 +518,7 @@ impl Drop for RemoveFixture {
             );
             return;
         }
-        match std::fs::remove_dir_all(&self.path) {
+        match fs::remove_dir_all(&self.path) {
             Ok(()) if !self.path.exists() => {}
             Ok(()) => eprintln!(
                 "retained model-handoff fixture {}; absence check failed",
@@ -514,7 +536,7 @@ impl Drop for RemoveFixture {
 fn run_fixture_command(
     mut command: Command,
     fixture: &mut RemoveFixture,
-    timeout: std::time::Duration,
+    timeout: time::Duration,
     output_limit: usize,
 ) -> Result<Output, String> {
     use std::os::unix::process::CommandExt;
@@ -562,7 +584,7 @@ fn run_fixture_command(
                 break status;
             }
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
                 terminate_fixture_group(&mut child, process_group, fixture)?;
@@ -594,12 +616,12 @@ fn run_fixture_command(
 fn capture_fixture_pipe<R>(
     mut reader: R,
     limit: usize,
-    overflow: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>>
+    overflow: sync::Arc<AtomicBool>,
+) -> JoinHandle<io::Result<Vec<u8>>>
 where
-    R: std::io::Read + Send + 'static,
+    R: Read + Send + 'static,
 {
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         use std::sync::atomic::Ordering;
 
         let mut captured = Vec::with_capacity(limit.min(1024));
@@ -621,7 +643,7 @@ where
 
 #[cfg(target_os = "linux")]
 fn terminate_fixture_group(
-    child: &mut std::process::Child,
+    child: &mut Child,
     process_group: u32,
     fixture: &mut RemoveFixture,
 ) -> Result<(), String> {
@@ -659,7 +681,7 @@ fn terminate_fixture_group(
                         fixture.child_quiescence_proven();
                         return Ok(());
                     }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
                     Err(poll_error) => {
                         fixture.preserve(format!(
                             "could not poll child {} after {error}: {poll_error}",
@@ -709,7 +731,7 @@ fn terminate_fixture_group(
                 ));
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     fixture.preserve(format!(
         "could not prove child {} and group {process_group} stopped",
@@ -721,10 +743,7 @@ fn terminate_fixture_group(
 }
 
 #[cfg(target_os = "linux")]
-fn wait_fixture_group_absent(
-    process_group: u32,
-    timeout: std::time::Duration,
-) -> Result<(), String> {
+fn wait_fixture_group_absent(process_group: u32, timeout: time::Duration) -> Result<(), String> {
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
@@ -735,13 +754,13 @@ fn wait_fixture_group_absent(
         if Instant::now() >= deadline {
             return Err(format!("process group {process_group} is still present"));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_process_group_present(process_group: u32) -> Result<bool, String> {
-    let entries = std::fs::read_dir("/proc").map_err(|error| format!("read /proc: {error}"))?;
+    let entries = fs::read_dir("/proc").map_err(|error| format!("read /proc: {error}"))?;
     for entry in entries {
         let entry = entry.map_err(|error| format!("read /proc entry: {error}"))?;
         if !entry
@@ -753,7 +772,7 @@ fn linux_process_group_present(process_group: u32) -> Result<bool, String> {
             continue;
         }
         let stat_path = entry.path().join("stat");
-        let stat = match std::fs::read(&stat_path) {
+        let stat = match fs::read(&stat_path) {
             Ok(stat) => stat,
             Err(error) if spacedeck_test_support::process_gone(&error) => continue,
             Err(error) => return Err(format!("read {}: {error}", stat_path.display())),
@@ -851,7 +870,7 @@ fn the_seed_sweep_plans_five_seeds_by_two_algorithms_onto_the_gpu_hosts() {
 #[test]
 fn copy_mkpath_and_named_profile_plans_expose_the_effective_boolean() {
     let source = fixture_dir("transfer-source");
-    std::fs::write(&source, "payload").unwrap();
+    fs::write(&source, "payload").unwrap();
     let one_off = transfer_plan(
         &["--json", "copy", "--plan", "--mkpath"],
         &[
@@ -897,16 +916,14 @@ fn copy_mkpath_and_named_profile_plans_expose_the_effective_boolean() {
         ],
     );
     assert!(!fetch["mkpath"].as_bool().unwrap_or(true));
-    let _ = std::fs::remove_file(source);
+    let _ = fs::remove_file(source);
 }
 
 /// Admission under a Queue recipe's own policy, against fixture telemetry for
 /// every prepared host: 2 TiB free and nobody else logged in, except `queue5`
 /// another account's session idle ten hours. Returns the admitted host names
 /// and each exclusion as `(host, reason)`.
-fn admitted_by_fixture_policy(
-    prepared: &spacedeck::schedule::Prepared,
-) -> (Vec<String>, Vec<(String, String)>) {
+fn admitted_by_fixture_policy(prepared: &Prepared) -> (Vec<String>, Vec<(String, String)>) {
     use spacedeck::telemetry::{DiskPathSample, HostSample, SessionIdle, SessionSample};
     const GIB_IN_KIB: u64 = 1024 * 1024;
     let paths = prepared.manifest.placement_disk_paths();
@@ -945,8 +962,8 @@ fn admitted_by_fixture_policy(
             }
         })
         .collect();
-    let (admitted, excluded) =
-        spacedeck::schedule::admit(&candidates, &prepared.manifest.manifest.policy(), |_| None);
+    let AdmissionResult { admitted, excluded } =
+        schedule::admit(&candidates, &prepared.manifest.manifest.policy(), |_| None);
     (
         admitted.iter().map(|c| c.host.name.clone()).collect(),
         excluded.into_iter().map(|e| (e.host, e.reason)).collect(),
@@ -974,8 +991,8 @@ fn assert_full_and_occupied_queues_excluded(admitted: &[String], excluded: &[(St
 
 #[test]
 fn the_cross_arch_lane_plans_one_job_per_repository_and_only_onto_arm64() {
-    let text = std::fs::read_to_string(manifest("cross-arch-lane.toml")).unwrap();
-    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
+    let text = fs::read_to_string(manifest("cross-arch-lane.toml")).unwrap();
+    let (config, inventory) = Inventory::from_toml(CONFIG).unwrap();
     let prepared = prepare_matrix(&text, None, &inventory, &config.limits).unwrap();
     let meta = &prepared.manifest.manifest;
     assert_eq!(prepared.planned.len(), 5);
@@ -1014,7 +1031,7 @@ fn the_cross_arch_lane_plans_one_job_per_repository_and_only_onto_arm64() {
     // because interactive runs need none.
     assert_eq!(meta.min_disk_avail.as_deref(), Some("200G"));
     assert_eq!(meta.unattended.as_ref().map(|u| u.idle_hours), Some(0));
-    assert_eq!(meta.prefer, Some(spacedeck::manifest::Prefer::MostDisk));
+    assert_eq!(meta.prefer, Some(Prefer::MostDisk));
     assert!(meta.window.is_none());
     let (admitted, excluded) = admitted_by_fixture_policy(&prepared);
     assert_full_and_occupied_queues_excluded(&admitted, &excluded);
@@ -1048,9 +1065,8 @@ fn the_release_gate_places_both_suites_on_the_qualification_host_and_none_on_edg
     // Even when `--on` widens the set to the GPU workstation, the requirement
     // keeps every suite off it: placement runs each job through `choose` with
     // free slots everywhere, as a drain round would see them.
-    let (config, inventory) =
-        spacedeck::inventory::Inventory::from_toml(&release_gate_config_text()).unwrap();
-    let text = std::fs::read_to_string(manifest("release-gate.toml")).unwrap();
+    let (config, inventory) = Inventory::from_toml(&release_gate_config_text()).unwrap();
+    let text = fs::read_to_string(manifest("release-gate.toml")).unwrap();
     let prepared = prepare_matrix(
         &text,
         Some("edge,qualification"),
@@ -1061,7 +1077,7 @@ fn the_release_gate_places_both_suites_on_the_qualification_host_and_none_on_edg
     assert_eq!(prepared.planned.len(), 2);
     let hosts: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(hosts, ["edge", "qualification"]);
-    let pool: Vec<spacedeck::schedule::Candidate<'_>> = prepared
+    let pool: Vec<Candidate<'_>> = prepared
         .hosts
         .iter()
         .map(|host| spacedeck::schedule::Candidate {
@@ -1072,11 +1088,11 @@ fn the_release_gate_places_both_suites_on_the_qualification_host_and_none_on_edg
         .collect();
     let mut cursor = 0;
     for job in &prepared.planned {
-        let chosen = spacedeck::schedule::choose(job, &pool, &mut cursor, None)
+        let chosen = schedule::choose(job, &pool, &mut cursor, None)
             .unwrap_or_else(|| panic!("suite {:?} placed nowhere", job.axes));
         assert_eq!(chosen.name, "qualification", "suite {:?}", job.axes);
         assert_eq!(
-            spacedeck::schedule::no_room(job, &pool[0]).as_deref(),
+            schedule::no_room(job, &pool[0]).as_deref(),
             Some("lacks required tag \"release-gate\"")
         );
     }
@@ -1108,31 +1124,31 @@ fn the_backup_matrix_plans_three_trees_onto_hosts_with_no_gpu_in_sight() {
 fn prepare_matrix(
     text: &str,
     on: Option<&str>,
-    inventory: &spacedeck::inventory::Inventory,
-    limits: &spacedeck::inventory::Limits,
-) -> Result<spacedeck::schedule::Prepared, String> {
-    let prepared = spacedeck::schedule::prepare_submission(text, on, None, limits, &|expression| {
-        spacedeck::hostset::resolve_hosts(
+    inventory: &Inventory,
+    limits: &Limits,
+) -> Result<Prepared, String> {
+    let prepared = schedule::prepare_submission(text, on, None, limits, &|expression| {
+        hostset::resolve_hosts(
             expression,
             inventory,
-            spacedeck::hostset::Allowlist::Enforced,
+            Allowlist::Enforced,
             limits,
-            spacedeck::hostset::Usage::Exec,
+            Usage::Exec,
         )
         .map_err(|error| error.to_string())
     })
     .map_err(|error| error.to_string())?;
     match prepared {
-        spacedeck::schedule::PreparedSubmission::Matrix(prepared) => Ok(prepared),
-        spacedeck::schedule::PreparedSubmission::Gang(_) => Err("expected a matrix".to_owned()),
+        PreparedSubmission::Matrix(prepared) => Ok(prepared),
+        PreparedSubmission::Gang(_) => Err("expected a matrix".to_owned()),
     }
 }
 
 #[test]
 fn the_vector_lane_runs_locked_workspace_tests_from_the_fleet_slot_under_the_night_policy() {
     // locks, from the S1 slot that holds the pinned siblings beside it.
-    let text = std::fs::read_to_string(manifest("locked-arch-lane.toml")).unwrap();
-    let parsed = spacedeck::manifest::Manifest::from_toml(&text).unwrap();
+    let text = fs::read_to_string(manifest("locked-arch-lane.toml")).unwrap();
+    let parsed = Manifest::from_toml(&text).unwrap();
     let meta = &parsed.manifest;
     assert_eq!(meta.require, ["aarch64"]);
     assert_eq!(meta.sync_before, ["upload-workspace"]);
@@ -1150,13 +1166,13 @@ fn the_vector_lane_runs_locked_workspace_tests_from_the_fleet_slot_under_the_nig
     assert_eq!(meta.min_disk_avail.as_deref(), Some("200G"));
     // Zero idle hours: any other account's session keeps a Queue out.
     assert_eq!(meta.unattended.as_ref().map(|u| u.idle_hours), Some(0));
-    assert_eq!(meta.prefer, Some(spacedeck::manifest::Prefer::MostDisk));
+    assert_eq!(meta.prefer, Some(Prefer::MostDisk));
     assert!(meta.policy().is_active());
 
     // Every Queue but queue2 (Vector's CI node, tagged `ci`) is a candidate;
     // queue5 (short of disk) too, until the floor judges it at placement.
     assert_eq!(meta.on, "%queue!%ci");
-    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
+    let (config, inventory) = Inventory::from_toml(CONFIG).unwrap();
     let prepared = prepare_matrix(&text, None, &inventory, &config.limits).unwrap();
     let names: Vec<&str> = prepared.hosts.iter().map(|h| h.name.as_str()).collect();
     assert_eq!(
@@ -1176,7 +1192,7 @@ fn the_vector_lane_runs_locked_workspace_tests_from_the_fleet_slot_under_the_nig
         .unwrap();
     assert_eq!(rendered.cwd.as_deref(), Some("~/src/example-project"));
     assert_eq!(rendered.tag.as_deref(), Some("arm64-workspace-tests"));
-    let spacedeck::manifest::RenderedCommand::Argv(argv) = &rendered.command else {
+    let RenderedCommand::Argv(argv) = &rendered.command else {
         panic!("the lane runs an argv command, not {:?}", rendered.command);
     };
     // No `--wait`: Vector's rule 5 takes both locks with `flock -n`, so a busy
@@ -1200,20 +1216,20 @@ fn every_documented_manifest_parses_and_expands() {
     // Matrices retain CLI preview coverage. Gang planning and admission use
     // only the core's pure APIs and declared fixture occupancy; the documented
     // `.example` addresses are never contacted.
-    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
+    let (config, inventory) = Inventory::from_toml(CONFIG).unwrap();
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manifests");
     let mut checked = 0;
-    for entry in std::fs::read_dir(docs).unwrap() {
+    for entry in fs::read_dir(docs).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "toml") {
             continue;
         }
-        let text = std::fs::read_to_string(&path).unwrap();
-        let parsed = spacedeck::manifest::Manifest::from_toml(&text)
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed = Manifest::from_toml(&text)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         match parsed.manifest.kind {
             // so a manifest with one expands through the pure preparation
-            spacedeck::manifest::ManifestKind::Matrix if parsed.manifest.policy().is_active() => {
+            ManifestKind::Matrix if parsed.manifest.policy().is_active() => {
                 let prepared = prepare_matrix(
                     &text,
                     Some("edge,queue[1-4],archive[1-3]"),
@@ -1227,7 +1243,7 @@ fn every_documented_manifest_parses_and_expands() {
                     path.display()
                 );
             }
-            spacedeck::manifest::ManifestKind::Matrix => {
+            ManifestKind::Matrix => {
                 let name = path.file_name().unwrap().to_str().unwrap();
                 let body = plan(name, &["--on", "edge,queue[1-4],archive[1-3]"]);
                 let jobs = body["jobs"]
@@ -1235,25 +1251,25 @@ fn every_documented_manifest_parses_and_expands() {
                     .unwrap_or_else(|| panic!("{}: no matrix jobs in {body}", path.display()));
                 assert!(!jobs.is_empty(), "{}: expanded to no jobs", path.display());
             }
-            spacedeck::manifest::ManifestKind::Gang => {
-                let prepared = spacedeck::schedule::prepare_submission(
+            ManifestKind::Gang => {
+                let prepared = schedule::prepare_submission(
                     &text,
                     None,
                     None,
                     &config.limits,
                     &|expression| {
-                        spacedeck::hostset::resolve_hosts(
+                        hostset::resolve_hosts(
                             expression,
                             &inventory,
-                            spacedeck::hostset::Allowlist::Enforced,
+                            Allowlist::Enforced,
                             &config.limits,
-                            spacedeck::hostset::Usage::Exec,
+                            Usage::Exec,
                         )
                         .map_err(|error| error.to_string())
                     },
                 )
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-                let spacedeck::schedule::PreparedSubmission::Gang(prepared) = prepared else {
+                let PreparedSubmission::Gang(prepared) = prepared else {
                     panic!("{}: expected a gang", path.display());
                 };
                 let previews = prepared
@@ -1282,7 +1298,7 @@ fn every_documented_manifest_parses_and_expands() {
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
                 assert_eq!(admission.world_size, prepared.plan.workers);
                 assert_eq!(admission.assignments.len(), prepared.plan.workers as usize);
-                let placed: std::collections::BTreeSet<_> = admission
+                let placed: BTreeSet<_> = admission
                     .assignments
                     .iter()
                     .map(|assignment| assignment.host.as_str())
@@ -1303,14 +1319,14 @@ fn every_documented_manifest_parses_and_expands() {
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+fn install_executable(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
     let path = path.as_ref();
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = path::PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -1322,7 +1338,7 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -1333,8 +1349,8 @@ fn policy_plan_reads_private_local_hosts_and_reports_exclusions() {
     let config = dir.join("policy-config.toml");
     let source = dir.join("policy.toml");
     let target_state = dir.join("target-state");
-    std::fs::create_dir(&target_state).unwrap();
-    std::fs::write(
+    fs::create_dir(&target_state).unwrap();
+    fs::write(
         &config,
         format!(
             "[hosts.fixture]\nlocal = true\nslots = 2\nstate_root = {:?}\n",
@@ -1343,7 +1359,7 @@ fn policy_plan_reads_private_local_hosts_and_reports_exclusions() {
     )
     .unwrap();
     for (floor, rejected) in [("18446744073709551615", true), ("0", false)] {
-        std::fs::write(&source, format!("[manifest]\nname = 'policy-plan'\non = 'fixture'\nmin_disk_avail = '{floor}'\nprefer = 'most-disk'\nwindow = {{ tz = 'Europe/Paris', open = '22:00', close = '06:00' }}\n[job]\ncommand = ['true']\n")).unwrap();
+        fs::write(&source, format!("[manifest]\nname = 'policy-plan'\non = 'fixture'\nmin_disk_avail = '{floor}'\nprefer = 'most-disk'\nwindow = {{ tz = 'Europe/Paris', open = '22:00', close = '06:00' }}\n[job]\ncommand = ['true']\n")).unwrap();
         let mut command = Command::new(base.get_program());
         command
             .env_clear()
@@ -1386,12 +1402,12 @@ fn policy_plan_reads_private_local_hosts_and_reports_exclusions() {
         }
     }
     assert!(!contains_job_record(&target_state));
-    std::fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(target_os = "linux")]
 fn contains_job_record(path: &Path) -> bool {
-    std::fs::read_dir(path).unwrap().any(|entry| {
+    fs::read_dir(path).unwrap().any(|entry| {
         let entry = entry.unwrap();
         entry.file_name() == "meta.json"
             || (entry.file_type().unwrap().is_dir() && contains_job_record(&entry.path()))

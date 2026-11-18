@@ -1,6 +1,10 @@
 //! Scheduling errors shared by the public API and implementation.
 
-use crate::jobs::JobClientError;
+use crate::job::JobId;
+use crate::jobs::{JobClientError, ManifestJobs, UnreachableManifestHost, UnreadableJob};
+use crate::run::RunId;
+use crate::transport::TransportError;
+use std::mem;
 
 /// Errors from preparing a manifest for submission.
 ///
@@ -33,7 +37,7 @@ pub enum CoordinatedResumeError {
         /// Manifest identity.
         manifest_id: String,
         /// Run identity.
-        run_id: crate::run::RunId,
+        run_id: RunId,
         /// Refusal detail.
         detail: String,
     },
@@ -43,7 +47,7 @@ pub enum CoordinatedResumeError {
     )]
     CapIncrease {
         /// Run identity.
-        run_id: crate::run::RunId,
+        run_id: RunId,
         /// Persisted cap.
         persisted: usize,
         /// Requested cap.
@@ -74,7 +78,7 @@ pub enum SubmitError {
     )]
     RunCapIncrease {
         /// Stable run identity.
-        run_id: crate::run::RunId,
+        run_id: RunId,
         /// Persisted run cap.
         persisted: usize,
         /// New requested ceiling.
@@ -84,7 +88,7 @@ pub enum SubmitError {
     #[error("coordinated run {run_id:?} has uncertain execution progress: {detail}")]
     RunProgressUnknown {
         /// Stable run identity.
-        run_id: crate::run::RunId,
+        run_id: RunId,
         /// Reconciliation detail.
         detail: String,
     },
@@ -207,7 +211,7 @@ pub enum ResumeError {
         /// Manifest name.
         name: String,
         /// Selectable durable run identities.
-        run_ids: Vec<crate::run::RunId>,
+        run_ids: Vec<RunId>,
     },
     /// An explicit run selector did not match the authority catalog.
     #[error("coordinated run {run_id:?} for manifest {name:?} does not exist")]
@@ -215,7 +219,7 @@ pub enum ResumeError {
         /// Manifest name.
         name: String,
         /// Requested durable run identity.
-        run_id: crate::run::RunId,
+        run_id: RunId,
     },
     /// A legacy name-path manifest has no coordinated authority record and
     /// cannot authorize new placement.
@@ -230,7 +234,7 @@ pub enum ResumeError {
     )]
     RunCapIncrease {
         /// Selected run identity.
-        run_id: crate::run::RunId,
+        run_id: RunId,
         /// Persisted run cap.
         persisted: usize,
         /// Requested cap.
@@ -325,14 +329,14 @@ pub enum ResumeError {
         /// The host holding the first unreadable record.
         host: String,
         /// The first unreadable record's job id.
-        job_id: crate::job::JobId,
+        job_id: JobId,
         /// The first unreadable record's job directory on `host`.
         path: String,
         /// Why the first record could not be read.
         detail: String,
         /// Every unreadable record, the first included, sorted by host name
         /// and then job id. Never empty.
-        records: Vec<crate::jobs::UnreadableJob>,
+        records: Vec<UnreadableJob>,
     },
 }
 
@@ -344,29 +348,29 @@ impl ResumeError {
     /// that will not come back by itself makes the whole resume one that
     /// retrying unchanged will not fix.
     #[must_use]
-    pub fn unreachable(name: &str, mut unanswered: Vec<(String, JobClientError)>) -> Option<Self> {
+    pub fn unreachable(name: &str, mut unanswered: Vec<UnreachableManifestHost>) -> Option<Self> {
         if unanswered.is_empty() {
             return None;
         }
-        unanswered.sort_by(|a, b| a.0.cmp(&b.0));
-        let hosts = unanswered.iter().map(|(host, _)| host.clone()).collect();
+        unanswered.sort_by(|a, b| a.host.cmp(&b.host));
+        let hosts = unanswered.iter().map(|entry| entry.host.clone()).collect();
         let transport = |error: &JobClientError| match error {
             JobClientError::Transport(transport) => Some(transport.is_retryable()),
             _ => None,
         };
         let retryable = if unanswered
             .iter()
-            .all(|(_, error)| transport(error).is_none())
+            .all(|entry| transport(&entry.error).is_none())
         {
             None
         } else {
             Some(
                 unanswered
                     .iter()
-                    .all(|(_, error)| transport(error) == Some(true)),
+                    .all(|entry| transport(&entry.error) == Some(true)),
             )
         };
-        let source = unanswered.swap_remove(0).1;
+        let source = unanswered.swap_remove(0).error;
         Some(Self::Unreachable {
             name: name.to_owned(),
             hosts,
@@ -381,11 +385,11 @@ impl ResumeError {
     /// [`ResumeError::UnreadableRecord`] when a record could not be read,
     /// otherwise `None`, and `read.jobs` is the complete answer.
     #[must_use]
-    pub fn incomplete_read(name: &str, read: &mut crate::jobs::ManifestJobs) -> Option<Self> {
-        if let Some(error) = Self::unreachable(name, std::mem::take(&mut read.unreachable)) {
+    pub fn incomplete_read(name: &str, read: &mut ManifestJobs) -> Option<Self> {
+        if let Some(error) = Self::unreachable(name, mem::take(&mut read.unreachable)) {
             return Some(error);
         }
-        let records = std::mem::take(&mut read.unreadable);
+        let records = mem::take(&mut read.unreadable);
         let first = records.first()?;
         Some(Self::UnreadableRecord {
             name: name.to_owned(),
@@ -431,8 +435,8 @@ impl ResumeError {
 
 /// A read under [`crate::transport::within`] that ran out of time is a
 /// transport failure of the client, as one the transport reported itself.
-impl From<crate::transport::TransportError> for ResumeError {
-    fn from(error: crate::transport::TransportError) -> Self {
+impl From<TransportError> for ResumeError {
+    fn from(error: TransportError) -> Self {
         Self::Client(JobClientError::Transport(error))
     }
 }

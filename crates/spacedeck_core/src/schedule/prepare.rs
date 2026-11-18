@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 use crate::inventory::Host;
 use crate::manifest::Manifest;
 
-use super::placement;
-use super::{PrepareError, Prepared, PreparedGang, PreparedSubmission};
+use super::{PlacementScope, PrepareError, Prepared, PreparedGang, PreparedSubmission, placement};
+use crate::gang::GangPlan;
+use crate::inventory::Limits;
+use crate::manifest::{AxisValue, ManifestKind};
 
 /// Reads, overrides, expands and resolves a manifest, and decides nothing else.
 ///
@@ -30,7 +32,7 @@ pub fn prepare_submit(
     text: &str,
     on: Option<&str>,
     max_parallel: Option<usize>,
-    limits: &crate::inventory::Limits,
+    limits: &Limits,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
 ) -> Result<Prepared, PrepareError> {
     prepare_submit_with(text, on, &[], max_parallel, limits, hosts_for)
@@ -51,11 +53,38 @@ pub fn prepare_submit(
 pub fn prepare_submit_with(
     text: &str,
     on: Option<&str>,
-    axes: &[(String, Vec<crate::manifest::AxisValue>)],
+    axes: &[(String, Vec<AxisValue>)],
     max_parallel: Option<usize>,
-    limits: &crate::inventory::Limits,
+    limits: &Limits,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
 ) -> Result<Prepared, PrepareError> {
+    let (manifest, text) = manifest_with_overrides(text, on, axes)?;
+    let expression = manifest.manifest.on.clone();
+    let planned = manifest
+        .expand(limits.max_jobs_per_manifest)
+        .map_err(|e| PrepareError::Expand(e.to_string()))?;
+    let manifest_hosts = hosts_for(&expression).map_err(PrepareError::Hosts)?;
+    let PlacementScope { hosts, host_sets } =
+        placement::resolve_job_host_sets(&planned, &manifest_hosts, &expression, hosts_for)
+            .map_err(PrepareError::Hosts)?;
+    Ok(Prepared {
+        max_parallel: bounded_parallelism(max_parallel, &manifest, limits),
+        manifest,
+        planned,
+        hosts,
+        host_sets,
+        expression,
+        text,
+        limits: limits.clone(),
+    })
+}
+
+/// Parses a manifest, applies overrides and serializes the effective text.
+fn manifest_with_overrides(
+    text: &str,
+    on: Option<&str>,
+    axes: &[(String, Vec<AxisValue>)],
+) -> Result<(Manifest, String), PrepareError> {
     let mut manifest = Manifest::from_toml(text).map_err(|e| PrepareError::Parse(e.to_string()))?;
     if let Some(on) = on {
         on.clone_into(&mut manifest.manifest.on);
@@ -81,24 +110,7 @@ pub fn prepare_submit_with(
     } else {
         text.to_owned()
     };
-    let expression = manifest.manifest.on.clone();
-    let planned = manifest
-        .expand(limits.max_jobs_per_manifest)
-        .map_err(|e| PrepareError::Expand(e.to_string()))?;
-    let manifest_hosts = hosts_for(&expression).map_err(PrepareError::Hosts)?;
-    let (hosts, host_sets) =
-        placement::resolve_job_host_sets(&planned, &manifest_hosts, &expression, hosts_for)
-            .map_err(PrepareError::Hosts)?;
-    Ok(Prepared {
-        max_parallel: bounded_parallelism(max_parallel, &manifest, limits),
-        manifest,
-        planned,
-        hosts,
-        host_sets,
-        expression,
-        text,
-        limits: limits.clone(),
-    })
+    Ok((manifest, text))
 }
 
 /// Reads, overrides and prepares either a matrix or a gang.
@@ -115,7 +127,7 @@ pub fn prepare_submission(
     text: &str,
     on: Option<&str>,
     max_parallel: Option<usize>,
-    limits: &crate::inventory::Limits,
+    limits: &Limits,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
 ) -> Result<PreparedSubmission, PrepareError> {
     prepare_submission_with(text, on, &[], max_parallel, limits, hosts_for)
@@ -133,9 +145,9 @@ pub fn prepare_submission(
 pub fn prepare_submission_with(
     text: &str,
     on: Option<&str>,
-    axes: &[(String, Vec<crate::manifest::AxisValue>)],
+    axes: &[(String, Vec<AxisValue>)],
     max_parallel: Option<usize>,
-    limits: &crate::inventory::Limits,
+    limits: &Limits,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
 ) -> Result<PreparedSubmission, PrepareError> {
     let mut manifest = Manifest::from_toml(text).map_err(|e| PrepareError::Parse(e.to_string()))?;
@@ -148,7 +160,7 @@ pub fn prepare_submission_with(
             .map_err(|e| PrepareError::Parse(e.to_string()))?;
     }
 
-    if manifest.manifest.kind == crate::manifest::ManifestKind::Matrix {
+    if manifest.manifest.kind == ManifestKind::Matrix {
         let effective_text =
             text_with_overrides(&manifest, text, on.is_some() || !axes.is_empty())?;
         return prepare_submit_with(&effective_text, None, &[], max_parallel, limits, hosts_for)
@@ -164,8 +176,8 @@ pub fn prepare_submission_with(
             "gang submissions cannot carry matrix axis overrides".to_owned(),
         ));
     }
-    let plan = crate::gang::GangPlan::from_manifest(&manifest)
-        .map_err(|e| PrepareError::Expand(e.to_string()))?;
+    let plan =
+        GangPlan::from_manifest(&manifest).map_err(|e| PrepareError::Expand(e.to_string()))?;
     if usize::try_from(plan.workers).unwrap_or(usize::MAX) > limits.max_jobs_per_manifest {
         return Err(PrepareError::Expand(format!(
             "gang {:?} has {} workers, above max_jobs_per_manifest {}",
@@ -220,7 +232,7 @@ fn text_with_overrides(
 pub(super) fn bounded_parallelism(
     requested: Option<usize>,
     manifest: &Manifest,
-    limits: &crate::inventory::Limits,
+    limits: &Limits,
 ) -> usize {
     requested
         .or(manifest.manifest.max_parallel)

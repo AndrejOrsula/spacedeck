@@ -3,6 +3,7 @@
 use super::{GangWatchEvent, GangWatchSummary, WatchEnd};
 use crate::error::CliError;
 use clap::Parser as _;
+use spacedeck::contract;
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::gang::OnWorkerExit;
 
@@ -24,16 +25,13 @@ fn watch_run_id_is_optional_and_uses_the_same_canonical_selector() {
     let error = args
         .coordinated_run_id()
         .expect_err("uppercase is noncanonical");
-    assert_eq!(
-        error.code,
-        Some(spacedeck::contract::ErrorCode::InvalidArguments)
-    );
+    assert_eq!(error.code, Some(ErrorCode::InvalidArguments));
 }
 
 #[test]
 fn gang_watch_typed_records_preserve_the_existing_json_fields() {
     let worker = GangWatchEvent::WorkerExited {
-        schema: spacedeck::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         gang_id: "gang".to_owned(),
         job_id: "worker".to_owned(),
         host: "node".to_owned(),
@@ -44,13 +42,13 @@ fn gang_watch_typed_records_preserve_the_existing_json_fields() {
     assert_eq!(
         serde_json::to_value(worker).unwrap(),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "worker_exited", "gang_id": "gang", "job_id": "worker",
             "host": "node", "rank": "0", "status": "finished(0)", "policy": "Kill"
         })
     );
     let summary = GangWatchEvent::Summary {
-        schema: spacedeck::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         ok: false,
         gang_id: "gang".to_owned(),
         outcome: "cancelled".to_owned(),
@@ -64,7 +62,7 @@ fn gang_watch_typed_records_preserve_the_existing_json_fields() {
     assert_eq!(
         serde_json::to_value(summary).unwrap(),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary", "ok": false, "gang_id": "gang",
             "outcome": "cancelled", "summary": { "total": 2 }
         })
@@ -77,10 +75,11 @@ fn gang_watch_typed_records_preserve_the_existing_json_fields() {
 /// close without a failure is the record it always was.
 #[test]
 fn a_failed_gang_watch_closes_with_its_class() {
-    let failure = CliError::total_failure("gang watch polling failed: node: connection refused")
-        .with_code(ErrorCode::Unreachable)
-        .with_host("node")
-        .with_retryable(true);
+    let failure =
+        CliError::total_failure("gang watch polling failed: node: connection refused".to_owned())
+            .with_code(ErrorCode::Unreachable)
+            .with_host("node".to_owned())
+            .with_retryable(true);
     assert_eq!(
         super::gang_summary_body(
             "gang",
@@ -92,7 +91,7 @@ fn a_failed_gang_watch_closes_with_its_class() {
             None
         ),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary", "ok": false, "gang_id": "gang",
             "outcome": "polling_failed", "summary": { "total": 2 },
             "error": "gang watch polling failed: node: connection refused",
@@ -103,7 +102,7 @@ fn a_failed_gang_watch_closes_with_its_class() {
     assert_eq!(
         super::gang_summary_body("gang", 2, "complete", true, None, None, None),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary", "ok": true, "gang_id": "gang",
             "outcome": "complete", "summary": { "total": 2 }
         })
@@ -239,7 +238,7 @@ fn a_gang_summary_carries_the_sentence_that_names_unread_hosts() {
             Some(sentence)
         ),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary", "ok": false, "gang_id": "g",
             "outcome": "finished_with_failures", "summary": { "total": 2 },
             "detail": sentence, "run_id": "r1"

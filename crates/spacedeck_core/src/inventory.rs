@@ -10,11 +10,26 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hostset::{HostCatalog, HostSetError, expand_rangeset};
+use crate::hostset::{HostCatalog, HostSetError};
 use crate::manifest::Window;
 
 // Preserve the public path after sharing weekdays with windows.
 pub use crate::manifest::Weekday;
+use crate::sync::SyncProfile;
+use crate::token::TokenAuthority;
+use crate::usage::Usage;
+use crate::{hostset, telemetry, wake};
+#[cfg(feature = "system")]
+use jiff::tz::TimeZone;
+use std::fmt::{Display, Formatter};
+use std::net::Ipv6Addr;
+#[cfg(feature = "system")]
+use std::process::Command;
+#[cfg(feature = "system")]
+use std::process::Stdio;
+#[cfg(feature = "system")]
+use std::thread;
+use std::{fmt, time};
 
 /// The tag that removes a host from `@all` and from every exec verb.
 ///
@@ -48,7 +63,7 @@ pub struct Config {
     /// These live beside the inventory because a profile names a host set, and
     /// a host set only means something against this file's hosts.
     #[serde(default)]
-    pub sync: BTreeMap<String, crate::sync::SyncProfile>,
+    pub sync: BTreeMap<String, SyncProfile>,
     /// Local commands run by whichever client observed an event.
     #[serde(default)]
     pub hooks: Hooks,
@@ -57,13 +72,13 @@ pub struct Config {
     pub tui: Tui,
     /// The read-path counter, off unless enabled.
     #[serde(default)]
-    pub usage: crate::usage::Usage,
+    pub usage: Usage,
     /// Stable target authority for idempotency tokens, shared by every client.
     ///
     /// No implicit authority is selected from placement candidates. Omitting
     /// this block disables new token claims without affecting untokened work.
     #[serde(default)]
-    pub token_authority: Option<crate::token::TokenAuthority>,
+    pub token_authority: Option<TokenAuthority>,
 }
 
 /// Substitutes a hook's template variables and runs it, locally, best effort.
@@ -86,15 +101,15 @@ pub fn fire_hook(argv: &[String], vars: &[(&str, &str)]) -> Option<String> {
         return None;
     }
     let rendered: Vec<String> = argv.iter().map(|a| expand_hook(a, vars)).collect();
-    match std::process::Command::new(&rendered[0])
+    match Command::new(&rendered[0])
         .args(&rendered[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
     {
         Ok(mut child) => {
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let _ = child.wait();
             });
             None
@@ -400,7 +415,7 @@ fn default_sampler_ttl() -> Duration {
     Duration::from_secs(5)
 }
 fn default_telemetry_timeout() -> Duration {
-    crate::telemetry::DEFAULT_PROBE_DEADLINE
+    telemetry::DEFAULT_PROBE_DEADLINE
 }
 
 fn default_ring_samples() -> u32 {
@@ -620,7 +635,7 @@ impl Reservation {
     /// Returns jiff's error when the system has no such timezone.
     #[cfg(feature = "system")]
     pub fn is_open_at(&self, now: jiff::Timestamp) -> Result<bool, jiff::Error> {
-        let local = now.to_zoned(jiff::tz::TimeZone::get(&self.tz)?);
+        let local = now.to_zoned(TimeZone::get(&self.tz)?);
         let today = Weekday::from_civil(local.weekday());
         Ok(self.days.contains(&today))
     }
@@ -630,7 +645,7 @@ impl Reservation {
             return Err("tz cannot be empty".to_owned());
         }
         #[cfg(feature = "system")]
-        if let Err(error) = jiff::tz::TimeZone::get(&self.tz) {
+        if let Err(error) = TimeZone::get(&self.tz) {
             return Err(format!("tz {:?}: {error}", self.tz));
         }
         if self.days.is_empty() {
@@ -668,8 +683,8 @@ pub struct IdentityMismatch {
     pub probed: String,
 }
 
-impl std::fmt::Display for IdentityMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for IdentityMismatch {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{} expected {:?}, the host reports {:?}",
@@ -1124,7 +1139,7 @@ impl Inventory {
 
         validate_tags(config)?;
         for (pattern, spec) in &config.hosts {
-            let names = expand_rangeset(pattern)?;
+            let names = hostset::expand_rangeset(pattern)?;
             validate_host_names(pattern, &names)?;
             if spec.local && spec.addr.is_some() {
                 return Err(InventoryError::LocalWithAddress {
@@ -1138,7 +1153,7 @@ impl Inventory {
                 });
             }
             if let Some(mac) = &spec.mac {
-                crate::wake::parse_mac(mac).map_err(|reason| InventoryError::BadMac {
+                wake::parse_mac(mac).map_err(|reason| InventoryError::BadMac {
                     pattern: pattern.clone(),
                     reason,
                 })?;
@@ -1251,7 +1266,7 @@ impl Inventory {
                 });
             }
             for member in members {
-                for host in expand_rangeset(member)? {
+                for host in hostset::expand_rangeset(member)? {
                     if !self.index.contains_key(&host) {
                         return Err(InventoryError::GroupNamesUnknownHost {
                             group: group.clone(),
@@ -1287,7 +1302,7 @@ impl Inventory {
 /// The host-set parser trims each term and splits on `,` and `!` outside
 /// brackets.
 fn selectable_name(name: &str) -> bool {
-    !name.is_empty() && name.trim() == name && crate::hostset::is_one_term(name)
+    !name.is_empty() && name.trim() == name && hostset::is_one_term(name)
 }
 
 /// At load, so that `config check` says it and every face inherits the
@@ -1418,7 +1433,7 @@ fn expand_field(
                 value: value.to_owned(),
             });
         }
-        AddressShape::NameOrRangeset => expand_rangeset(value)?,
+        AddressShape::NameOrRangeset => hostset::expand_rangeset(value)?,
     };
     if expanded.len() == names.len() {
         return Ok(expanded);
@@ -1480,7 +1495,7 @@ fn is_ipv6_literal(value: &str) -> bool {
         Some((address, zone)) => (address, Some(zone)),
         None => (value, None),
     };
-    if address.parse::<std::net::Ipv6Addr>().is_err() {
+    if address.parse::<Ipv6Addr>().is_err() {
         return false;
     }
     zone.is_none_or(|zone| {
@@ -1495,7 +1510,7 @@ fn is_ipv6_literal(value: &str) -> bool {
 mod duration_str {
     use std::time::Duration;
 
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer, de};
 
     pub(super) fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
         if d.is_zero() {
@@ -1512,7 +1527,7 @@ mod duration_str {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
         let raw = String::deserialize(d)?;
         parse(&raw).ok_or_else(|| {
-            serde::de::Error::custom(format!(
+            de::Error::custom(format!(
                 "expected a duration such as \"15s\", \"250ms\", \"2m\" or \"0\", got {raw:?}"
             ))
         })
@@ -1530,7 +1545,7 @@ mod duration_str {
 /// thing by `2h`, and three copies of a small parser is how they stop meaning
 /// it.
 #[must_use]
-pub fn parse_duration(raw: &str) -> Option<std::time::Duration> {
+pub fn parse_duration(raw: &str) -> Option<time::Duration> {
     use std::time::Duration;
 
     let raw = raw.trim();

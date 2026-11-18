@@ -4,12 +4,18 @@ use std::collections::BTreeMap;
 
 use super::{CancelError, JobClientError};
 use crate::capability::Capabilities;
+use crate::env::CapturedEnvironment;
+use crate::gang::{Admission, GangPlan};
 use crate::inventory::Host;
 use crate::job::{JobId, JobMeta, JobStatus, LogSlice, StateRoot};
-use crate::launch;
 use crate::manifest::RenderedCommand;
+use crate::recovery::CapacityPolicy;
 use crate::render::WireCommand;
+use crate::run::RunId;
 use crate::transport::BoxFuture;
+use crate::{launch, workflow};
+use std::fmt;
+use std::fmt::{Display, Formatter};
 
 /// Maximum bytes returned by one log read or one frame in a follow stream.
 ///
@@ -85,7 +91,31 @@ pub struct GangLaunchOptions {
     /// Cap on zero-slot jobs per host. Gangs routinely have a zero-slot rank.
     pub max_tenants: Option<usize>,
     /// Coordinated run identity shared by every rank's launch metadata.
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
+}
+
+/// Outcome of launching one gang rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedGangRank {
+    /// Zero-based rank index.
+    pub rank: u32,
+    /// Inventory name of the host running the rank.
+    pub host: String,
+    /// Assigned job identifier.
+    pub job_id: JobId,
+}
+
+/// Outcome of launching or reconciling one gang rank, including its origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchedGangRankWithOrigin {
+    /// Zero-based rank index.
+    pub(crate) rank: u32,
+    /// Inventory name of the host running the rank.
+    pub(crate) host: String,
+    /// Assigned job identifier.
+    pub(crate) job_id: JobId,
+    /// Whether this invocation created the rank or reconciled an existing one.
+    pub(crate) origin: SubmitOrigin,
 }
 
 /// One rank acknowledgement retained when a later gang launch fails.
@@ -103,8 +133,8 @@ pub struct GangRankAcknowledgement {
 
 pub(super) struct GangAcknowledgementDisplay<'a>(pub(super) &'a [GangRankAcknowledgement]);
 
-impl std::fmt::Display for GangAcknowledgementDisplay<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for GangAcknowledgementDisplay<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         for (index, acknowledgement) in self.0.iter().enumerate() {
             if index > 0 {
                 formatter.write_str(", ")?;
@@ -137,13 +167,13 @@ pub(crate) trait GangAcknowledgementSink: Send {
 /// gang launch.
 pub(crate) struct GangLaunchRequest<'a> {
     pub(crate) hosts: &'a [Host],
-    pub(crate) plan: &'a crate::gang::GangPlan,
-    pub(crate) admission: &'a crate::gang::Admission,
+    pub(crate) plan: &'a GangPlan,
+    pub(crate) admission: &'a Admission,
     pub(crate) gang_id: &'a str,
     pub(crate) submission_id: &'a str,
     pub(crate) created_at_ms: u64,
     pub(crate) options: &'a GangLaunchOptions,
-    pub(crate) effective_environment: &'a crate::env::CapturedEnvironment,
+    pub(crate) effective_environment: &'a CapturedEnvironment,
     /// The caller's last check before the first rank submits, run once every
     /// awaited preparation and the hostfile publication have returned. A
     /// refusal launches no rank in this invocation and is returned as is.
@@ -163,13 +193,13 @@ pub struct SubmitRequest {
     /// Working directory on the target.
     pub cwd: Option<String>,
     /// Environment. Values travel on stdin.
-    pub env: std::collections::BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
     /// Human label.
     pub tag: Option<String>,
     /// The manifest this job came from, if any.
     pub manifest_id: Option<String>,
     /// Coordinated run identity for a manifest member, when present.
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
     /// The gang this job is a rank of, if any.
     ///
     /// Submit sets this field and `rank` for each gang member. Without them,
@@ -179,10 +209,10 @@ pub struct SubmitRequest {
     /// This job's rank within its gang, if any.
     pub rank: Option<u32>,
     /// The axis values that produced it.
-    pub axes: std::collections::BTreeMap<String, String>,
+    pub axes: BTreeMap<String, String>,
     /// Target-owned workflow authority attributable to this job, when it is a
     /// guarded zero-slot stage.
-    pub workflow: Option<crate::workflow::Context>,
+    pub workflow: Option<workflow::Context>,
     /// Stable target workflow stage identity, when [`Self::workflow`] exists.
     pub workflow_stage: Option<String>,
     /// Whether this workflow stage delegates completion to an external daemon.
@@ -220,13 +250,13 @@ impl Default for SubmitRequest {
         Self {
             command: RenderedCommand::Argv(Vec::new()),
             cwd: None,
-            env: std::collections::BTreeMap::new(),
+            env: BTreeMap::new(),
             tag: None,
             manifest_id: None,
             run_id: None,
             gang_id: None,
             rank: None,
-            axes: std::collections::BTreeMap::new(),
+            axes: BTreeMap::new(),
             workflow: None,
             workflow_stage: None,
             workflow_external_work: false,
@@ -312,7 +342,7 @@ pub struct Occupancy {
     /// keeps inventories honest; the lease is not.
     pub capacity: u32,
     /// Fresh GPU-derived capacity policy, when the host has a GPU inventory.
-    pub capacity_policy: Option<crate::recovery::CapacityPolicy>,
+    pub capacity_policy: Option<CapacityPolicy>,
 }
 
 impl Occupancy {
@@ -371,7 +401,7 @@ impl CancelSelector {
     ///
     /// [`CancelError::Selector`] when the count is not exactly one, and
     /// [`CancelError::Job`] when a job id does not parse.
-    pub fn from_parts(
+    pub fn try_from_parts(
         job: Option<&str>,
         manifest: Option<&str>,
         gang: Option<&str>,
@@ -408,6 +438,44 @@ impl CancelSelector {
     }
 }
 
+/// One job of a manifest on a host that was read completely.
+#[derive(Debug, Clone)]
+pub struct ManifestJob {
+    /// Inventory name of the host holding the job.
+    pub host: String,
+    /// Stored job metadata.
+    pub meta: JobMeta,
+    /// Job status, reconciled against the host's boot id.
+    pub status: JobStatus,
+}
+
+/// A host whose manifest read failed with a typed client error.
+#[derive(Debug, Clone)]
+pub struct UnreachableManifestHost {
+    /// Inventory name of the host.
+    pub host: String,
+    /// The first error from polling or reading the host.
+    pub error: JobClientError,
+}
+
+/// Map key identifying a job on a specific host.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ManifestJobKey {
+    /// Inventory name of the host.
+    pub host: String,
+    /// The job's identifier.
+    pub job_id: JobId,
+}
+
+/// A stored manifest read from a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundManifest {
+    /// Inventory name of the host holding the copy that was read.
+    pub host: String,
+    /// The stored manifest text.
+    pub text: String,
+}
+
 /// Every retained job from one manifest, the hosts that could not be read, and
 /// the records that could not be read.
 ///
@@ -416,12 +484,12 @@ impl CancelSelector {
 /// `jobs` beside a non-empty `unreachable` is "could not look", not "none".
 #[derive(Debug, Default)]
 pub struct ManifestJobs {
-    /// `(host, meta, status)` for every job of the manifest on a host that was
-    /// read completely, in the order the hosts were given.
-    pub jobs: Vec<(String, JobMeta, JobStatus)>,
+    /// Every job of the manifest on a host that was read completely, in the
+    /// order the hosts were given.
+    pub jobs: Vec<ManifestJob>,
     /// Hosts whose poll or retained-metadata read failed, each with the first
     /// error, sorted by host name.
-    pub unreachable: Vec<(String, JobClientError)>,
+    pub unreachable: Vec<UnreachableManifestHost>,
     /// Retained jobs on hosts that answered whose metadata could not be read,
     /// so which manifest they belong to is not known. Sorted by host name and
     /// then job id.
@@ -432,10 +500,9 @@ pub struct ManifestJobs {
     /// is never read.
     pub unreadable: Vec<UnreadableJob>,
     /// Liveness diagnostics for records whose metadata confirmed membership
-    /// in the requested manifest, keyed by host and job id. The public job
-    /// tuple remains unchanged for compatibility; callers that need the
-    /// diagnostic use [`Self::liveness_error`].
-    pub liveness_errors: BTreeMap<(String, JobId), String>,
+    /// in the requested manifest, keyed by host and job id; callers that need
+    /// the diagnostic use [`Self::liveness_error`].
+    pub liveness_errors: BTreeMap<ManifestJobKey, String>,
 }
 
 /// A retained job directory whose `meta.json` could not be read.
@@ -468,7 +535,7 @@ impl ManifestJobs {
     pub fn unreachable_hosts(&self) -> Vec<String> {
         self.unreachable
             .iter()
-            .map(|(host, _)| host.clone())
+            .map(|entry| entry.host.clone())
             .collect()
     }
 
@@ -477,7 +544,10 @@ impl ManifestJobs {
     #[must_use]
     pub fn liveness_error(&self, host: &str, id: &JobId) -> Option<&str> {
         self.liveness_errors
-            .get(&(host.to_owned(), id.clone()))
+            .get(&ManifestJobKey {
+                host: host.to_owned(),
+                job_id: id.clone(),
+            })
             .map(String::as_str)
     }
 }
@@ -500,7 +570,25 @@ pub enum ManifestSearch {
     /// No host that answered holds the manifest, and these did not answer,
     /// each with its error, sorted by host name. The manifest may be on any of
     /// them.
-    Unanswered(Vec<(String, JobClientError)>),
+    Unanswered(Vec<UnreachableManifestHost>),
+}
+
+/// One job matched by a cancel selector on a host that answered.
+#[derive(Debug)]
+pub struct CancelTarget<'h> {
+    /// The host holding the job.
+    pub host: &'h Host,
+    /// The job to cancel.
+    pub job_id: JobId,
+}
+
+/// A host whose poll failed while resolving a cancel selector.
+#[derive(Debug)]
+pub struct UnreachableCancelHost<'h> {
+    /// The host that could not be polled.
+    pub host: &'h Host,
+    /// Why polling failed.
+    pub error: JobClientError,
 }
 
 /// What a cancel selector resolved to, including the hosts that could not say.
@@ -515,13 +603,13 @@ pub enum ManifestSearch {
 pub struct CancelResolution<'h> {
     /// The jobs the selector names on hosts that answered, sorted by host name
     /// and then by job id.
-    pub targets: Vec<(&'h Host, JobId)>,
+    pub targets: Vec<CancelTarget<'h>>,
     /// The hosts whose poll failed, each with its typed error, sorted by host
     /// name.
     ///
     /// Empty for a single job id that an answering host reported: once the job
     /// has been found, a host that did not answer cannot change the answer.
-    pub unreachable: Vec<(&'h Host, JobClientError)>,
+    pub unreachable: Vec<UnreachableCancelHost<'h>>,
 }
 
 impl CancelResolution<'_> {
@@ -537,7 +625,7 @@ impl CancelResolution<'_> {
     pub fn unreachable_hosts(&self) -> Vec<String> {
         self.unreachable
             .iter()
-            .map(|(host, _)| host.name.clone())
+            .map(|entry| entry.host.name.clone())
             .collect()
     }
 }

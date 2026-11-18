@@ -20,15 +20,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::future;
+use spacedeck_core::gang::GangPlan;
 use spacedeck_core::inventory::Host;
 use spacedeck_core::job::{JobId, JobStatus};
-use spacedeck_core::jobs::{CancelOutcome, JobClient, JobClientError, SubmitRequest};
+use spacedeck_core::jobs::{
+    CancelOutcome, GangLaunchOptions, JobClient, JobClientError, SubmitRequest,
+};
 use spacedeck_core::manifest::{Manifest, RenderedCommand};
-use spacedeck_core::schedule::{DrainOptions, SilentObserver, drain};
+use spacedeck_core::schedule::{DrainOptions, SilentObserver};
 use spacedeck_core::token::TokenClaim;
 use spacedeck_core::transport::{
     BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,
 };
+use spacedeck_core::{capability, schedule};
+use std::path::Path;
+use std::process::Command;
+use std::{fs, process, slice, str};
+use tokio::time;
 
 /// A scratch directory standing in for a target's `$HOME`.
 struct Fixture {
@@ -39,9 +48,9 @@ struct Fixture {
 impl Fixture {
     fn new(name: &str, slots: u32) -> Self {
         let root = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-chaos-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+            .join(format!("spacedeck-chaos-{}-{name}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
         Self {
             host: Host {
                 name: "sandbox".to_owned(),
@@ -68,7 +77,7 @@ impl Fixture {
     /// The job directory the recipe wrote, found by walking past the machine-id
     /// component the client derived.
     fn job_dir(&self, id: &JobId) -> PathBuf {
-        std::fs::read_dir(&self.root)
+        fs::read_dir(&self.root)
             .unwrap()
             .flatten()
             .map(|e| e.path().join("jobs").join(id.to_string()))
@@ -79,7 +88,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -193,15 +202,15 @@ fn degraded(argv: &[&str]) -> SubmitRequest {
     }
 }
 
-fn read(dir: &std::path::Path, name: &str) -> String {
-    std::fs::read_to_string(dir.join(name))
+fn read(dir: &Path, name: &str) -> String {
+    fs::read_to_string(dir.join(name))
         .unwrap_or_default()
         .trim_end()
         .to_owned()
 }
 
 fn kill(spec: &str) {
-    let _ = std::process::Command::new("sh")
+    let _ = Command::new("sh")
         .arg("-c")
         .arg(format!("kill -KILL {spec}"))
         .status();
@@ -223,7 +232,7 @@ async fn await_status(
                 return last;
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     // A caller that only waits used to go on with whatever status was last
     // read, so a job that never got there failed later, or not at all.
@@ -260,7 +269,7 @@ async fn a_job_whose_supervisor_is_killed_becomes_lost_rather_than_pinned() {
 
     // Kill the bookkeeper, leave the work running.
     kill(&supervisor);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
 
     // Still running: the group is alive, and a live group is a live job
     // whatever happened to the process that was going to report on it.
@@ -365,7 +374,7 @@ tag = "s{seed}"
 
     let flip = Arc::clone(&down);
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        time::sleep(Duration::from_millis(400)).await;
         flip.store(true, Ordering::SeqCst);
     });
 
@@ -376,9 +385,9 @@ tag = "s{seed}"
         ..DrainOptions::default()
     };
     let hosts = vec![fixture.host.clone()];
-    let report = tokio::time::timeout(
+    let report = time::timeout(
         Duration::from_secs(30),
-        drain(
+        schedule::drain(
             &client,
             &hosts,
             &manifest,
@@ -445,7 +454,7 @@ async fn concurrent_claims_of_one_token_produce_exactly_one_winner() {
                 .await
         }
     });
-    let results = futures::future::join_all(attempts).await;
+    let results = future::join_all(attempts).await;
 
     let won = results
         .iter()
@@ -523,7 +532,7 @@ async fn a_job_directory_wiped_underneath_is_reported_as_absent_not_running() {
 
     let dir = fixture.job_dir(&id);
     let pgid = read(&dir, "pgid");
-    std::fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
 
     let error = client.status(&fixture.host, &id).await.unwrap_err();
     assert!(
@@ -568,8 +577,8 @@ async fn a_truncated_log_changes_generation_so_a_follower_knows() {
 
     // Simulate the trim: shorter content, bumped generation.
     let dir = fixture.job_dir(&id);
-    std::fs::write(dir.join("stdout.log"), "tail\n").unwrap();
-    std::fs::write(dir.join("log_generation"), "1\n").unwrap();
+    fs::write(dir.join("stdout.log"), "tail\n").unwrap();
+    fs::write(dir.join("log_generation"), "1\n").unwrap();
 
     let after = client
         .log(&fixture.host, &id, false, before.next_offset, 4096)
@@ -610,7 +619,7 @@ async fn a_reboot_makes_a_running_job_lost_and_stops_the_signal() {
     let dir = fixture.job_dir(&id);
     let key = read(&dir, "start_key");
     let ticks = key.split_once(' ').unwrap().1.to_owned();
-    std::fs::write(dir.join("start_key"), format!("a-previous-boot {ticks}\n")).unwrap();
+    fs::write(dir.join("start_key"), format!("a-previous-boot {ticks}\n")).unwrap();
 
     assert_eq!(
         client.status(&fixture.host, &id).await.unwrap(),
@@ -622,7 +631,7 @@ async fn a_reboot_makes_a_running_job_lost_and_stops_the_signal() {
     );
 
     let pgid = read(&dir, "pgid");
-    let alive = std::process::Command::new("sh")
+    let alive = Command::new("sh")
         .arg("-c")
         .arg(format!("kill -0 -{pgid}"))
         .status()
@@ -813,14 +822,14 @@ struct NoSetsidWait {
 }
 
 impl NoSetsidWait {
-    fn new(root: &std::path::Path) -> Self {
+    fn new(root: &Path) -> Self {
         let bin = root.join("mask-bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&bin).unwrap();
         // The real one is found now rather than hardcoded: `setsid` is
         // `/usr/bin` on Debian and `/bin` elsewhere, and a shim that cannot
         // find it would degrade the host past what this test means to mask.
         let real = String::from_utf8(
-            std::process::Command::new("sh")
+            Command::new("sh")
                 .args(["-c", "command -v setsid"])
                 .output()
                 .unwrap()
@@ -869,9 +878,7 @@ async fn a_host_without_setsid_wait_still_reports_a_real_exit_code() {
 
     // The probe reaches its own conclusion through the mask; nothing here told
     // it what to think.
-    let capabilities = spacedeck_core::capability::probe(&transport, &fixture.host)
-        .await
-        .unwrap();
+    let capabilities = capability::probe(&transport, &fixture.host).await.unwrap();
     assert!(
         capabilities.has_setsid && !capabilities.setsid_wait,
         "the mask has to leave `setsid` present and only `--wait` missing, \
@@ -991,7 +998,7 @@ impl Transport for HostfileFails {
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let is_hostfile = stdin
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|bytes| str::from_utf8(bytes).ok())
             .is_some_and(|text| {
                 !text.trim().is_empty()
                     && text.lines().all(|line| {
@@ -1046,19 +1053,18 @@ placement = "pack"
 command = ["sh", "-c", "sleep 30"]
 slots_per_job = 1
 "#;
-    let plan =
-        spacedeck_core::gang::GangPlan::from_manifest(&Manifest::from_toml(text).unwrap()).unwrap();
+    let plan = GangPlan::from_manifest(&Manifest::from_toml(text).unwrap()).unwrap();
     let admission = plan
         .admit(&[(fixture.host.clone(), 2)], &|_, _| true)
         .unwrap();
 
     let error = client
         .launch_gang(
-            std::slice::from_ref(&fixture.host),
+            slice::from_ref(&fixture.host),
             &plan,
             &admission,
             "gang-hostfile-test",
-            &spacedeck_core::jobs::GangLaunchOptions::default(),
+            &GangLaunchOptions::default(),
         )
         .await
         .expect_err("a gang launched with no hostfile its rank 0 was told to read");
@@ -1081,14 +1087,14 @@ slots_per_job = 1
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+fn install_executable(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
     let path = path.as_ref();
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -1100,6 +1106,6 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

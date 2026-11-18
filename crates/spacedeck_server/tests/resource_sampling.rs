@@ -18,6 +18,9 @@ use spacedeck::transport::TransportError;
 use spacedeck_server::resources::{
     LogRequest, ResourceFuture, ResourcePoller, ResourceScope, ResourceSource,
 };
+use std::slice;
+use tokio::sync::Notify;
+use tokio::task;
 
 const JOB_ID: &str = "sd-01JTESTTESTTESTTESTTESTTES";
 
@@ -29,8 +32,8 @@ struct ScriptedSource {
     max_active_polls: Arc<AtomicUsize>,
     active_logs: Arc<AtomicUsize>,
     max_active_logs: Arc<AtomicUsize>,
-    release_slow_poll: Arc<tokio::sync::Notify>,
-    release_slow_log: Arc<tokio::sync::Notify>,
+    release_slow_poll: Arc<Notify>,
+    release_slow_log: Arc<Notify>,
     slow_poll: Arc<AtomicBool>,
     slow_log: Arc<AtomicBool>,
     fail_next_poll: Arc<AtomicBool>,
@@ -46,8 +49,8 @@ impl Default for ScriptedSource {
             max_active_polls: Arc::new(AtomicUsize::new(0)),
             active_logs: Arc::new(AtomicUsize::new(0)),
             max_active_logs: Arc::new(AtomicUsize::new(0)),
-            release_slow_poll: Arc::new(tokio::sync::Notify::new()),
-            release_slow_log: Arc::new(tokio::sync::Notify::new()),
+            release_slow_poll: Arc::new(Notify::new()),
+            release_slow_log: Arc::new(Notify::new()),
             slow_poll: Arc::new(AtomicBool::new(false)),
             slow_log: Arc::new(AtomicBool::new(false)),
             fail_next_poll: Arc::new(AtomicBool::new(false)),
@@ -91,7 +94,7 @@ impl ScriptedSource {
 
 impl ResourceSource for ScriptedSource {
     fn poll_jobs(&self, host: Host) -> ResourceFuture<'_, Result<PollReport, JobClientError>> {
-        let name = host.name.clone();
+        let name = host.name;
         let calls = Arc::clone(&self.poll_calls);
         let active = Arc::clone(&self.active_polls);
         let maximum = Arc::clone(&self.max_active_polls);
@@ -126,8 +129,7 @@ impl ResourceSource for ScriptedSource {
         id: JobId,
         _stderr: bool,
     ) -> ResourceFuture<'_, Result<LogSlice, JobClientError>> {
-        let host_name = host.name.clone();
-        let id = id.clone();
+        let host_name = host.name;
         let calls = Arc::clone(&self.log_calls);
         let active = Arc::clone(&self.active_logs);
         let maximum = Arc::clone(&self.max_active_logs);
@@ -189,7 +191,7 @@ async fn wait_for_call(source: &ScriptedSource, logs: bool, expected: &str) {
         if source.calls(logs).iter().any(|name| name == expected) {
             return;
         }
-        tokio::task::yield_now().await;
+        task::yield_now().await;
     }
     panic!("adapter call {expected:?} did not start");
 }
@@ -240,7 +242,7 @@ async fn overlapping_subscribers_share_one_poll_per_host() {
         let selected_scope = selected_scope.clone();
         tokio::spawn(async move { poller.poll_jobs(&source, &selected_scope, &hosts, 2).await })
     };
-    tokio::task::yield_now().await;
+    task::yield_now().await;
     assert_eq!(source.calls(false).len(), 1);
     source.release_slow_poll.notify_one();
     first.await.expect("first subscriber");
@@ -273,10 +275,10 @@ async fn cancelling_queued_subscribers_cleans_the_host_turnstile() {
     };
     for _ in 0..128 {
         if source.calls(false).len() == 1 && poller.stats().job_turnstiles == 1 {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
             break;
         }
-        tokio::task::yield_now().await;
+        task::yield_now().await;
     }
     first.abort();
     second.abort();
@@ -315,7 +317,7 @@ async fn overlapping_log_subscribers_share_metadata_and_bound_per_host_work() {
                 .await
         })
     };
-    tokio::task::yield_now().await;
+    task::yield_now().await;
     assert_eq!(source.calls(true).len(), 1);
     assert_eq!(source.max_active_logs.load(Ordering::SeqCst), 1);
     source.release_slow_log.notify_one();
@@ -380,7 +382,7 @@ async fn shared_poller_bounds_work_across_disjoint_scopes() {
         tokio::spawn(async move { poller.poll_jobs(&source, &fast_scope, &fast_hosts, 1).await })
     };
     for _ in 0..16 {
-        tokio::task::yield_now().await;
+        task::yield_now().await;
     }
     assert_eq!(source.calls(false), vec!["slow"]);
     assert_eq!(source.max_active_polls.load(Ordering::SeqCst), 1);
@@ -413,7 +415,7 @@ async fn a_zero_configured_read_bound_still_makes_serial_progress() {
     });
 
     wait_for_call(&source, false, "slow").await;
-    tokio::task::yield_now().await;
+    task::yield_now().await;
     assert_eq!(source.max_active_polls.load(Ordering::SeqCst), 1);
     assert_eq!(source.calls(false), vec!["slow"]);
     source.release_slow_poll.notify_one();
@@ -452,7 +454,7 @@ async fn failures_are_retried_and_scopes_do_not_cross_cache_boundaries() {
     let full_scope = ResourceScope::new("one", "full");
     let readonly_scope = ResourceScope::new("one", "readonly");
     poller
-        .poll_logs(&source, &full_scope, std::slice::from_ref(&request), 1)
+        .poll_logs(&source, &full_scope, slice::from_ref(&request), 1)
         .await;
     poller
         .poll_logs(&source, &readonly_scope, &[request], 1)

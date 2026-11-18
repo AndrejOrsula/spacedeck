@@ -1,13 +1,23 @@
 //! Gang discovery, rank filtering, and supervision for `resume`.
 
+use super::super::drain::Interrupt;
 use super::super::{DEFAULT_GANG_WATCH_INTERVAL_SECS, WatchArgs, classify, drain, watch};
 use super::ResumeContext;
 use crate::error::CliError;
-use spacedeck::Host;
+use serde_json::Value;
 use spacedeck::contract::{ErrorCode, ExitCode};
-use spacedeck::job::JobStatus;
-use spacedeck::jobs::JobClient;
+use spacedeck::gang::GangPlan;
+use spacedeck::job::{JobMeta, JobStatus};
+use spacedeck::jobs::{
+    JobClient, ManifestJob, ManifestJobKey, ManifestJobs, UnreachableManifestHost,
+};
 use spacedeck::manifest::Manifest;
+use spacedeck::ops::ReadBounds;
+use spacedeck::run::{RunId, RunRecord};
+use spacedeck::schedule::{ResumeError, SubmitError};
+use spacedeck::token::TokenAuthority;
+use spacedeck::{Host, contract};
+use std::collections::BTreeSet;
 
 /// Re-adopts an already stored gang without inventing replacement ranks.
 ///
@@ -18,34 +28,38 @@ use spacedeck::manifest::Manifest;
 fn report_gang_resume_plan(
     cli: &crate::Cli,
     manifest: &Manifest,
-    run_id: Option<&spacedeck::run::RunId>,
-    existing: &[(String, spacedeck::job::JobMeta, JobStatus, Option<String>)],
+    run_id: Option<&RunId>,
+    existing: &[GangRankRow],
     unread_excluded: &[String],
 ) {
     if cli.json {
+        let ranks: Vec<Value> = existing
+            .iter()
+            .map(|row| {
+                let mut json_row = serde_json::json!({
+                    "rank": row.meta.rank.or_else(|| row.meta.axes.get("rank").and_then(|rank| rank.parse().ok())),
+                    "host": row.host,
+                    "job_id": row.meta.job_id,
+                    "status": row.status.to_string(),
+                });
+                if let Some(error) = row.liveness_error.as_deref() {
+                    json_row["liveness_error"] = serde_json::json!(error);
+                }
+                json_row
+            })
+            .collect();
         let mut body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "resume",
             "kind": "gang",
             "manifest": manifest.manifest.name,
             "plan": true,
-            "ranks": existing.iter().map(|(host, meta, status, liveness_error)| {
-                let mut row = serde_json::json!({
-                    "rank": meta.rank.or_else(|| meta.axes.get("rank").and_then(|rank| rank.parse().ok())),
-                    "host": host,
-                    "job_id": meta.job_id,
-                    "status": status.to_string(),
-                });
-                if let Some(error) = liveness_error.as_deref() {
-                    row["liveness_error"] = serde_json::json!(error);
-                }
-                row
-            }).collect::<Vec<_>>(),
+            "ranks": ranks,
             "unread_excluded": unread_excluded,
             "note": "resume re-attaches supervision; it does not add ranks to a co-scheduled gang",
         });
-        drain::attach_run_id(&mut body, run_id.map(spacedeck::run::RunId::as_str));
+        drain::attach_run_id(&mut body, run_id.map(RunId::as_str));
         println!("{body}");
     } else {
         if let Some(run_id) = run_id {
@@ -56,15 +70,18 @@ fn report_gang_resume_plan(
             manifest.manifest.name,
             existing.len()
         );
-        for (host, meta, status, liveness_error) in existing {
+        for row in existing {
             println!(
-                "  rank {:>2}  {host:<12}  {}  {status}",
-                meta.rank
-                    .or_else(|| meta.axes.get("rank").and_then(|rank| rank.parse().ok()))
+                "  rank {:>2}  {:<12}  {}  {}",
+                row.meta
+                    .rank
+                    .or_else(|| row.meta.axes.get("rank").and_then(|rank| rank.parse().ok()))
                     .map_or_else(|| "?".to_owned(), |rank| rank.to_string()),
-                meta.job_id
+                row.host,
+                row.meta.job_id,
+                row.status
             );
-            if let Some(error) = liveness_error.as_deref() {
+            if let Some(error) = row.liveness_error.as_deref() {
                 println!("    liveness unknown: {error}");
             }
         }
@@ -73,8 +90,8 @@ fn report_gang_resume_plan(
 
 pub(super) async fn resume_gang(
     context: &ResumeContext<'_, '_>,
-    authority: Option<&spacedeck::token::TokenAuthority>,
-    selected_run: Option<&spacedeck::run::RunRecord>,
+    authority: Option<&TokenAuthority>,
+    selected_run: Option<&RunRecord>,
     manifest: &Manifest,
     hosts: &[Host],
 ) -> Result<ExitCode, CliError> {
@@ -87,7 +104,7 @@ pub(super) async fn resume_gang(
         hosts_for,
     } = context;
     let run_id = selected_run.map(|record| &record.run_id);
-    let plan = spacedeck::gang::GangPlan::from_manifest(manifest)
+    let plan = GangPlan::from_manifest(manifest)
         .map_err(|e| CliError::classified(e.to_string(), ErrorCode::InvalidManifest))?;
     let GangRead {
         ranks: existing,
@@ -124,12 +141,10 @@ pub(super) async fn resume_gang(
     // has begun and a refusal could no longer answer as an error envelope.
     let authority = authority
         .or(config.token_authority.as_ref())
-        .ok_or_else(|| {
-            classify::classify_submit(&spacedeck::schedule::SubmitError::RunCoordinationRequired)
-        })?;
+        .ok_or_else(|| classify::classify_submit(&SubmitError::RunCoordinationRequired))?;
     // Listening from the head record, which begins the stream, through the
     // watch, so a Ctrl-C anywhere after it closes the stream.
-    let mut interrupt = drain::Interrupt::listen();
+    let mut interrupt = Interrupt::listen();
     report_gang_resume_head(cli, manifest, run_id);
 
     let watch_args = WatchArgs {
@@ -154,7 +169,7 @@ pub(super) async fn resume_gang(
         inventory,
         inventory,
         run_id,
-        spacedeck::ops::ReadBounds::of(config),
+        ReadBounds::of(config),
         &mut interrupt,
     )
     .await
@@ -173,12 +188,12 @@ pub(super) async fn resume_gang(
 }
 
 /// Writes a gang resume's head record, which begins its stream.
-fn report_gang_resume_head(cli: &crate::Cli, manifest: &Manifest, run_id: &spacedeck::run::RunId) {
+fn report_gang_resume_head(cli: &crate::Cli, manifest: &Manifest, run_id: &RunId) {
     if cli.json {
         println!(
             "{}",
             serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "type": "manifest",
                 "ok": true,
                 "command": "resume",
@@ -192,11 +207,25 @@ fn report_gang_resume_head(cli: &crate::Cli, manifest: &Manifest, run_id: &space
     }
 }
 
+/// One retained gang rank together with its host, status, and optional
+/// liveness diagnostic.
+#[derive(Debug)]
+pub(super) struct GangRankRow {
+    /// Inventory name of the host holding the rank.
+    pub(super) host: String,
+    /// Stored metadata for the rank's job.
+    pub(super) meta: JobMeta,
+    /// Reconciled job status.
+    pub(super) status: JobStatus,
+    /// Liveness diagnostic when supervisor or process-group state is unknown.
+    pub(super) liveness_error: Option<String>,
+}
+
 /// What a gang resume read: the retained ranks, the hosts that were read
 /// and answered, and the unanswered hosts an explicit `--on` left out.
 pub(super) struct GangRead {
-    /// `(host, meta, status, liveness_error)` for every retained rank.
-    pub(super) ranks: Vec<(String, spacedeck::job::JobMeta, JobStatus, Option<String>)>,
+    /// Retained rank rows.
+    pub(super) ranks: Vec<GangRankRow>,
     /// Every host read, minus [`GangRead::unread_excluded`]: where `watch`
     /// looks for the manifest and the ranks.
     pub(super) read_hosts: Vec<Host>,
@@ -227,65 +256,25 @@ pub(super) async fn read_gang_ranks(
     client: &JobClient<'_>,
     manifest_id: &str,
     manifest: &Manifest,
-    plan: &spacedeck::gang::GangPlan,
+    plan: &GangPlan,
     search_hosts: &[Host],
     narrowing: Option<&str>,
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
     concurrency: usize,
-    selected_run: Option<&spacedeck::run::RunRecord>,
+    selected_run: Option<&RunRecord>,
 ) -> Result<GangRead, CliError> {
-    let narrowed: Option<std::collections::BTreeSet<String>> = narrowing
-        .map(|expression| {
-            hosts_for(expression).map(|hosts| hosts.into_iter().map(|host| host.name).collect())
-        })
-        .transpose()?;
-    let mut read_hosts = hosts_for(&manifest.manifest.on)?;
-    let rank_ons: std::collections::BTreeSet<&str> = plan
-        .ranks
-        .iter()
-        .filter_map(|rank| rank.on.as_deref())
-        .collect();
-    let extra = rank_ons
-        .into_iter()
-        .filter_map(|on| hosts_for(on).ok())
-        .flatten()
-        .chain(search_hosts.iter().cloned())
-        .collect::<Vec<_>>();
-    for host in extra {
-        if !read_hosts.iter().any(|h| h.name == host.name) {
-            read_hosts.push(host);
-        }
-    }
+    let (mut read_hosts, narrowed) =
+        gang_read_host_sets(manifest, plan, search_hosts, narrowing, hosts_for)?;
     let mut read = client
         .jobs_of_manifest_counted(&read_hosts, manifest_id, concurrency)
         .await;
     if let Some(record) = selected_run {
-        read.jobs.retain(|(host, meta, _)| {
-            let Some(rank) = meta.rank.or_else(|| {
-                meta.axes
-                    .get("rank")
-                    .and_then(|value| value.parse::<u32>().ok())
-            }) else {
-                return false;
-            };
-            let member_id = format!("gang-rank:{rank}");
-            record.members.iter().any(|member| member.id == member_id)
-                && record.permits.iter().any(|permit| {
-                    permit.member_id == member_id
-                        && permit.job_id == meta.job_id.as_str()
-                        && permit.host == host.as_str()
-                })
-                && meta.run_id.as_ref() == Some(&record.run_id)
-        });
-        let retained_jobs: std::collections::BTreeSet<_> = read
-            .jobs
-            .iter()
-            .map(|(host, meta, _)| (host.clone(), meta.job_id.clone()))
-            .collect();
-        read.liveness_errors
-            .retain(|identity, _| retained_jobs.contains(identity));
+        retain_selected_run_jobs(&mut read, record);
     }
-    let (ranks, unread_excluded) = retained_gang_ranks(
+    let GangRanks {
+        ranks,
+        unread_excluded,
+    } = retained_gang_ranks(
         manifest_id,
         narrowing.unwrap_or("@all"),
         read,
@@ -297,6 +286,86 @@ pub(super) async fn read_gang_ranks(
         read_hosts,
         unread_excluded,
     })
+}
+
+/// Resolves the complete read set and the optional narrowing used to classify
+/// unanswered hosts.
+fn gang_read_host_sets(
+    manifest: &Manifest,
+    plan: &GangPlan,
+    search_hosts: &[Host],
+    narrowing: Option<&str>,
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
+) -> Result<(Vec<Host>, Option<BTreeSet<String>>), CliError> {
+    let narrowed = resolve_narrowed_hosts(narrowing, hosts_for)?;
+    let mut read_hosts = hosts_for(&manifest.manifest.on)?;
+    let rank_ons: BTreeSet<&str> = plan
+        .ranks
+        .iter()
+        .filter_map(|rank| rank.on.as_deref())
+        .collect();
+    let extra: Vec<_> = rank_ons
+        .into_iter()
+        .filter_map(|on| hosts_for(on).ok())
+        .flatten()
+        .chain(search_hosts.iter().cloned())
+        .collect();
+    for host in extra {
+        if !read_hosts.iter().any(|h| h.name == host.name) {
+            read_hosts.push(host);
+        }
+    }
+    Ok((read_hosts, narrowed))
+}
+
+/// Resolves an explicit `--on` set, preserving the distinction between no
+/// narrowing and an empty narrowed set.
+fn resolve_narrowed_hosts(
+    narrowing: Option<&str>,
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
+) -> Result<Option<BTreeSet<String>>, CliError> {
+    narrowing
+        .map(|expression| {
+            hosts_for(expression).map(|hosts| hosts.into_iter().map(|host| host.name).collect())
+        })
+        .transpose()
+}
+
+/// Keeps only jobs whose rank, member, permit, and run identity belong to the
+/// selected coordinated run. Liveness diagnostics follow the same job set.
+fn retain_selected_run_jobs(read: &mut ManifestJobs, record: &RunRecord) {
+    read.jobs
+        .retain(|job| selected_run_contains_job(record, job));
+    let retained_jobs: BTreeSet<ManifestJobKey> = read
+        .jobs
+        .iter()
+        .map(|job| ManifestJobKey {
+            host: job.host.clone(),
+            job_id: job.meta.job_id.clone(),
+        })
+        .collect();
+    read.liveness_errors
+        .retain(|identity, _| retained_jobs.contains(identity));
+}
+
+/// Checks a single stored job against the selected run's exact identities.
+fn selected_run_contains_job(record: &RunRecord, job: &ManifestJob) -> bool {
+    let Some(rank) = job.meta.rank.or_else(|| {
+        job.meta
+            .axes
+            .get("rank")
+            .and_then(|value| value.parse::<u32>().ok())
+    }) else {
+        return false;
+    };
+    let member_id = format!("gang-rank:{rank}");
+    record.members.iter().any(|member| member.id == member_id)
+        && record.permits.iter().any(|permit| {
+            permit.member_id == member_id
+                && permit.job_id == job.meta.job_id.as_str()
+                && permit.host == job.host.as_str()
+        })
+        && job.meta.run_id.as_ref() == Some(&record.run_id)
 }
 
 /// The retained ranks of a gang being resumed, read completely or refused,
@@ -311,15 +380,15 @@ pub(super) async fn read_gang_ranks(
 pub(super) fn retained_gang_ranks(
     manifest_id: &str,
     on: &str,
-    mut read: spacedeck::jobs::ManifestJobs,
-    narrowed: Option<&std::collections::BTreeSet<String>>,
+    mut read: ManifestJobs,
+    narrowed: Option<&BTreeSet<String>>,
 ) -> Result<GangRanks, CliError> {
     let mut unread_excluded = Vec::new();
     if let Some(narrowed) = narrowed {
-        read.unreachable.retain(|(host, _)| {
-            let inside = narrowed.contains(host);
+        read.unreachable.retain(|entry| {
+            let inside = narrowed.contains(&entry.host);
             if !inside {
-                unread_excluded.push(host.clone());
+                unread_excluded.push(entry.host.clone());
             }
             inside
         });
@@ -327,21 +396,29 @@ pub(super) fn retained_gang_ranks(
     unread_excluded.sort();
     // An unanswered host first, then an unreadable record: either may hide a
     // rank, and neither is "no ranks".
-    if let Some(error) = spacedeck::schedule::ResumeError::incomplete_read(manifest_id, &mut read) {
+    if let Some(error) = ResumeError::incomplete_read(manifest_id, &mut read) {
         return Err(classify::classify_resume(error, on));
     }
     let liveness_errors = read.liveness_errors;
-    let jobs: Vec<(String, spacedeck::job::JobMeta, JobStatus, Option<String>)> = read
+    let ranks: Vec<GangRankRow> = read
         .jobs
         .into_iter()
-        .map(|(host, meta, status)| {
+        .map(|job| {
             let liveness_error = liveness_errors
-                .get(&(host.clone(), meta.job_id.clone()))
+                .get(&ManifestJobKey {
+                    host: job.host.clone(),
+                    job_id: job.meta.job_id.clone(),
+                })
                 .cloned();
-            (host, meta, status, liveness_error)
+            GangRankRow {
+                host: job.host,
+                meta: job.meta,
+                status: job.status,
+                liveness_error,
+            }
         })
         .collect();
-    if jobs.is_empty() {
+    if ranks.is_empty() {
         if !unread_excluded.is_empty() {
             return Err(CliError::not_found(format!(
                 "gang {manifest_id} has no retained ranks on the hosts that answered; \
@@ -353,14 +430,20 @@ pub(super) fn retained_gang_ranks(
             "gang {manifest_id} has no retained ranks to resume; submit it again with a new --token"
         )));
     }
-    Ok((jobs, unread_excluded))
+    Ok(GangRanks {
+        ranks,
+        unread_excluded,
+    })
 }
 
 /// Retained ranks and the unanswered hosts a narrowing left out.
-pub(super) type GangRanks = (
-    Vec<(String, spacedeck::job::JobMeta, JobStatus, Option<String>)>,
-    Vec<String>,
-);
+#[derive(Debug)]
+pub(super) struct GangRanks {
+    /// Retained rank rows.
+    pub(super) ranks: Vec<GangRankRow>,
+    /// Unanswered hosts excluded by `--on`, sorted by name.
+    pub(super) unread_excluded: Vec<String>,
+}
 
 /// Names the hosts a narrowed gang resume could not read and left out by
 /// choice, on stderr and under `--plan` too.
@@ -384,9 +467,9 @@ fn warn_gang_unread_excluded(hosts: &[String]) {
 pub(super) fn unanswered_resume(
     manifest_id: &str,
     on: &str,
-    unanswered: Vec<(String, spacedeck::jobs::JobClientError)>,
+    unanswered: Vec<UnreachableManifestHost>,
 ) -> CliError {
-    match spacedeck::schedule::ResumeError::unreachable(manifest_id, unanswered) {
+    match ResumeError::unreachable(manifest_id, unanswered) {
         Some(error) => classify::classify_resume(error, on),
         // Not reachable from the callers, which only build this for a
         // non-empty list; a refusal is still the safe answer.

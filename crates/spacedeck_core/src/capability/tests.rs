@@ -7,6 +7,8 @@ use super::{Capabilities, JobSupport, PYTHON3_LIVENESS_WARNING};
 use crate::inventory::Host;
 #[cfg(feature = "system")]
 use crate::transport::LocalTransport;
+use std::process::{Command, Stdio};
+use std::{env, fs, process};
 
 const LINUX: &str = "\
 uname=Linux x86_64
@@ -169,21 +171,17 @@ fn a_host_without_machine_id_is_unsupported_and_names_the_refusal() {
 
 #[test]
 fn empty_primary_machine_id_uses_the_fallback() {
-    let root = std::env::temp_dir().join(format!("sd-machine-id-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir(&root).unwrap();
+    let root = env::temp_dir().join(format!("sd-machine-id-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
     let primary = root.join("machine-id");
     let fallback = root.join("dbus-machine-id");
-    std::fs::write(&primary, "").unwrap();
-    std::fs::write(&fallback, "fallback-machine\n").unwrap();
+    fs::write(&primary, "").unwrap();
+    fs::write(&fallback, "fallback-machine\n").unwrap();
     let script = super::PROBE_SCRIPT
         .replace("/etc/machine-id", primary.to_str().unwrap())
         .replace("/var/lib/dbus/machine-id", fallback.to_str().unwrap());
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(script)
-        .output()
-        .unwrap();
+    let output = Command::new("sh").arg("-c").arg(script).output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -192,7 +190,7 @@ fn empty_primary_machine_id_uses_the_fallback() {
             .any(|line| line == "machine_id=fallback-machine"),
         "{stdout}"
     );
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -262,10 +260,10 @@ fn capability_probe_bootstrap_selects_a_decoder_before_running_the_script() {
     assert!(command.contains("sh -c '"));
     // Run through a real shell with stdin. The bootstrap must leave stdin
     // for the decoded script; piping the payload to `sh` would consume it.
-    let output = std::process::Command::new("sh")
+    let output = Command::new("sh")
         .args(["-c", &command])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .and_then(|mut child| {
             use std::io::Write;

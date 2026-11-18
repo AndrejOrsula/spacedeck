@@ -19,9 +19,49 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "system")]
-use sha2::{Digest as _, Sha256};
+use sha2::Digest as _;
+#[cfg(feature = "system")]
+use sha2::Sha256;
 
+#[cfg(feature = "system")]
+use crate::paths;
+#[cfg(feature = "system")]
+use crate::statedir;
+#[cfg(feature = "system")]
+use crate::statedir::StateLock;
 use crate::telemetry::{GpuProcess, HostSample};
+use serde::Deserializer;
+use std::collections::BTreeMap;
+#[cfg(feature = "system")]
+use std::collections::BTreeSet;
+#[cfg(feature = "system")]
+use std::collections::HashMap;
+#[cfg(feature = "system")]
+use std::collections::VecDeque;
+#[cfg(feature = "system")]
+use std::ffi::OsStr;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::fs::File;
+#[cfg(feature = "system")]
+use std::io;
+#[cfg(feature = "system")]
+use std::io::ErrorKind;
+#[cfg(feature = "system")]
+use std::io::SeekFrom;
+#[cfg(feature = "system")]
+use std::path::Path;
+#[cfg(feature = "system")]
+use std::path::PathBuf;
+#[cfg(feature = "system")]
+use std::sync::Arc;
+#[cfg(feature = "system")]
+use std::sync::Mutex;
+#[cfg(feature = "system")]
+use std::time;
+#[cfg(feature = "system")]
+use std::time::SystemTime;
 
 /// Maximum process records retained in one new ring point.
 pub const MAX_POINT_PROCESSES: usize = 8;
@@ -202,7 +242,7 @@ fn bounded_process(process: &GpuProcess) -> GpuProcess {
 
 fn deserialize_sampled_by<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
     let value = Option::<String>::deserialize(deserializer)?;
     Ok(value
@@ -212,7 +252,7 @@ where
 
 fn deserialize_processes<'de, D>(deserializer: D) -> Result<Option<Vec<GpuProcess>>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
     let value = Option::<Vec<GpuProcess>>::deserialize(deserializer)?;
     Ok(value.map(|processes| {
@@ -256,8 +296,7 @@ pub struct IdleGpu {
 /// is a placeholder, not a measurement.
 #[must_use]
 pub fn idle_gpus(points: &[Point], threshold: u32) -> Vec<IdleGpu> {
-    let mut seen: std::collections::BTreeMap<u32, (usize, u32, bool)> =
-        std::collections::BTreeMap::new();
+    let mut seen: BTreeMap<u32, (usize, u32, bool)> = BTreeMap::new();
     for point in points.iter().filter(|p| p.reachable) {
         for gpu in &point.gpus {
             let entry = seen.entry(gpu.index).or_insert((0, 0, false));
@@ -401,8 +440,8 @@ impl SweepSummary {
 #[cfg(feature = "system")]
 #[must_use]
 pub fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -462,7 +501,7 @@ pub fn idle_over_result(
     window_ms: u64,
     threshold: u32,
     now_unix_ms: u64,
-) -> std::io::Result<IdleReport> {
+) -> io::Result<IdleReport> {
     let floor = now_unix_ms.saturating_sub(window_ms);
     let mut report = IdleReport::default();
     for host in hosts {
@@ -512,11 +551,11 @@ pub const MAX_RING_READ_POINTS: usize = 4096;
 #[cfg(feature = "system")]
 #[derive(Debug, Clone)]
 pub struct Ring {
-    dir: std::path::PathBuf,
+    dir: PathBuf,
     keep: usize,
     sampled_by: Option<String>,
     /// Line counts this ring (and its clones) last observed per host file.
-    tallies: std::sync::Arc<std::sync::Mutex<LineTallies>>,
+    tallies: Arc<Mutex<LineTallies>>,
 }
 
 /// The per-file line counts a [`Ring`] carries between appends.
@@ -527,7 +566,7 @@ pub struct Ring {
 #[cfg(feature = "system")]
 #[derive(Debug, Default)]
 struct LineTallies {
-    files: std::collections::HashMap<std::path::PathBuf, LineTally>,
+    files: HashMap<PathBuf, LineTally>,
     /// Appends that had to read a whole host file only to count its lines.
     #[cfg(test)]
     full_counts: usize,
@@ -602,7 +641,7 @@ impl LineTally {
         reason = "only Unix names a file by device and inode"
     )
 )]
-fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn file_identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -641,12 +680,12 @@ pub struct RingDiagnostics {
 impl Ring {
     /// A ring under `dir`, keeping `keep` points per host.
     #[must_use]
-    pub fn at(dir: impl Into<std::path::PathBuf>, keep: usize) -> Self {
+    pub fn at(dir: impl Into<PathBuf>, keep: usize) -> Self {
         Self {
             dir: dir.into(),
             keep,
             sampled_by: None,
-            tallies: std::sync::Arc::default(),
+            tallies: Arc::default(),
         }
     }
 
@@ -664,8 +703,8 @@ impl Ring {
 
     /// The conventional location, `~/.local/state/spacedeck/telemetry/`.
     #[must_use]
-    pub fn default_dir() -> Option<std::path::PathBuf> {
-        let base = crate::paths::state_home()?;
+    pub fn default_dir() -> Option<PathBuf> {
+        let base = paths::state_home()?;
         Some(base.join("spacedeck").join("telemetry"))
     }
 
@@ -682,14 +721,14 @@ impl Ring {
 
     /// Where this ring keeps its files.
     #[must_use]
-    pub fn dir(&self) -> &std::path::Path {
+    pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    fn validate_read_limit(&self) -> std::io::Result<()> {
+    fn validate_read_limit(&self) -> io::Result<()> {
         if self.keep > MAX_RING_READ_POINTS {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
                 format!(
                     "ring retention requests {} points, but the maximum retained read is {}",
                     self.keep, MAX_RING_READ_POINTS
@@ -706,12 +745,12 @@ impl Ring {
     /// every read or write, so a digest collision or a damaged directory entry
     /// cannot silently merge two histories. The digest also keeps every valid
     /// host name well below common filesystem filename limits.
-    fn file(&self, host: &str) -> std::path::PathBuf {
+    fn file(&self, host: &str) -> PathBuf {
         self.dir.join(format!("host-v2~{}.jsonl", digest_hex(host)))
     }
 
     /// The exact host identity stored beside a v2 ring file.
-    fn identity_file(&self, host: &str) -> std::path::PathBuf {
+    fn identity_file(&self, host: &str) -> PathBuf {
         self.dir
             .join(format!("host-v2~{}.identity", digest_hex(host)))
     }
@@ -720,13 +759,13 @@ impl Ring {
     ///
     /// It remains readable and appendable so an operator can upgrade without
     /// losing samples written before the bounded-name format was introduced.
-    fn v1_file(&self, host: &str) -> std::path::PathBuf {
+    fn v1_file(&self, host: &str) -> PathBuf {
         self.dir
             .join(format!("host-v1~{}.jsonl", hex_encode(host.as_bytes())))
     }
 
     /// The pre-sanitised path, retained only for explicit migration.
-    fn legacy_file(&self, host: &str) -> std::path::PathBuf {
+    fn legacy_file(&self, host: &str) -> PathBuf {
         let safe: String = host
             .chars()
             .map(|c| {
@@ -741,7 +780,7 @@ impl Ring {
     }
 
     /// The migration claim beside a legacy file.
-    fn legacy_owner_file(&self, host: &str) -> std::path::PathBuf {
+    fn legacy_owner_file(&self, host: &str) -> PathBuf {
         let mut path = self.legacy_file(host);
         path.set_extension("jsonl.owner");
         path
@@ -752,7 +791,7 @@ impl Ring {
     /// A v1 or legacy name can itself exceed a filesystem's filename limit for
     /// a long host. Such a path cannot exist on that filesystem and must not
     /// prevent the bounded v2 path from being used.
-    fn candidate_paths(&self, host: &str) -> Vec<std::path::PathBuf> {
+    fn candidate_paths(&self, host: &str) -> Vec<PathBuf> {
         let mut paths = vec![self.file(host), self.identity_file(host)];
         let v1 = self.v1_file(host);
         if path_name_fits(&v1) {
@@ -760,7 +799,7 @@ impl Ring {
         }
         let legacy = self.legacy_file(host);
         if path_name_fits(&legacy) {
-            paths.push(legacy.clone());
+            paths.push(legacy);
             let owner = self.legacy_owner_file(host);
             if path_name_fits(&owner) {
                 paths.push(owner);
@@ -770,13 +809,13 @@ impl Ring {
     }
 
     /// Acquires all state locks used by a host transaction in one order.
-    fn acquire_host_locks(&self, host: &str) -> std::io::Result<Vec<crate::statedir::StateLock>> {
+    fn acquire_host_locks(&self, host: &str) -> io::Result<Vec<StateLock>> {
         acquire_locks(self.candidate_paths(host))
     }
 
     /// Selects the destination for an append while all candidate locks are
     /// held. A v2 identity is published before a new data file is opened.
-    fn record_path_locked(&self, host: &str) -> std::io::Result<std::path::PathBuf> {
+    fn record_path_locked(&self, host: &str) -> io::Result<PathBuf> {
         let current = self.file(host);
         let identity = self.identity_file(host);
         let current_exists = path_exists(&current)?;
@@ -803,9 +842,9 @@ impl Ring {
             return Err(legacy_requires_migration(&legacy));
         }
 
-        match crate::statedir::publish_private_noclobber(&identity, host.as_bytes()) {
+        match statedir::publish_private_noclobber(&identity, host.as_bytes()) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 verify_identity(&identity, host)?;
             }
             Err(error) => return Err(error),
@@ -814,7 +853,7 @@ impl Ring {
     }
 
     /// Selects the source for a read while all candidate locks are held.
-    fn read_path_locked(&self, host: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+    fn read_path_locked(&self, host: &str) -> io::Result<Option<PathBuf>> {
         let current = self.file(host);
         let identity = self.identity_file(host);
         let current_exists = path_exists(&current)?;
@@ -825,8 +864,8 @@ impl Ring {
             }
             verify_identity(&identity, host)?;
             if !current_exists {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
                     format!("ring identity for {host:?} has no data file; interrupted publication"),
                 ));
             }
@@ -847,18 +886,13 @@ impl Ring {
 
     /// Appends and compacts one selected file. The lock vector is kept alive
     /// by this function for the whole transaction, including replacement.
-    fn append_locked(
-        &self,
-        path: &std::path::Path,
-        line: &[u8],
-        _locks: Vec<crate::statedir::StateLock>,
-    ) -> std::io::Result<()> {
+    fn append_locked(&self, path: &Path, line: &[u8], _locks: Vec<StateLock>) -> io::Result<()> {
         use std::io::Write as _;
 
-        let ceiling = usize::try_from(crate::statedir::MAX_STATE_READ_BYTES).unwrap_or(usize::MAX);
+        let ceiling = usize::try_from(statedir::MAX_STATE_READ_BYTES).unwrap_or(usize::MAX);
         if line.len() > ceiling {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
                 format!("ring point is {} bytes; maximum is {ceiling}", line.len()),
             ));
         }
@@ -867,20 +901,19 @@ impl Ring {
         // cross the existing 8 MiB state-file ceiling. This preserves a
         // suffix of complete newline-terminated rows and keeps the file
         // within the reader budget at every observable point in the write.
-        let existing_len = match std::fs::metadata(path) {
+        let existing_len = match fs::metadata(path) {
             Ok(metadata) => usize::try_from(metadata.len()).unwrap_or(usize::MAX),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) if error.kind() == ErrorKind::NotFound => 0,
             Err(error) => return Err(error),
         };
         if existing_len > ceiling.saturating_sub(line.len()) {
-            let bytes =
-                crate::statedir::read_bytes_bounded(path, crate::statedir::MAX_STATE_READ_BYTES)?;
+            let bytes = statedir::read_bytes_bounded(path, statedir::MAX_STATE_READ_BYTES)?;
             let kept = compact_suffix(
                 &bytes,
                 ceiling.saturating_sub(line.len()),
                 self.keep.saturating_sub(1),
             )?;
-            crate::statedir::replace_private(path, &kept)?;
+            statedir::replace_private(path, &kept)?;
         }
         {
             // One `write_all` of one line into an `O_APPEND` file, as the audit
@@ -888,7 +921,7 @@ impl Ring {
             // writer land its record between the point and its newline, and
             // `serve`, the cockpit and `status --watch` sample the same hosts
             // from three processes.
-            let mut file = crate::statedir::open_private(path, true)?;
+            let mut file = statedir::open_private(path, true)?;
             file.write_all(line)?;
         }
         // Telemetry is a best-effort trend. It accepts a crash-loss window so
@@ -907,7 +940,7 @@ impl Ring {
             .keep
             .saturating_mul(2)
             .saturating_mul(MIN_POINT_LINE_BYTES);
-        if std::fs::metadata(path)?.len() < threshold as u64 {
+        if fs::metadata(path)?.len() < threshold as u64 {
             return Ok(());
         }
         // Real rows are several times that floor, so a file passes the size
@@ -925,8 +958,7 @@ impl Ring {
         {
             tallies.full_counts += 1;
         }
-        let text =
-            crate::statedir::read_to_string_bounded(path, crate::statedir::MAX_STATE_READ_BYTES)?;
+        let text = statedir::read_to_string_bounded(path, statedir::MAX_STATE_READ_BYTES)?;
         let lines = text.lines().count();
         if lines > due {
             let mut kept: String =
@@ -942,7 +974,7 @@ impl Ring {
             // this replaces had a window in which the file was empty: a crash
             // inside it lost every point for that host, and a concurrent reader
             // saw a host with no history at all.
-            crate::statedir::replace_private(path, kept.as_bytes())?;
+            statedir::replace_private(path, kept.as_bytes())?;
             self.remember_lines(path, kept.as_bytes())?;
         } else {
             self.remember_lines(path, text.as_bytes())?;
@@ -961,7 +993,7 @@ impl Ring {
     /// counted in full again. An in-place edit that keeps all three is not
     /// detected, and only shifts when compaction runs: reads still keep the
     /// last `keep` rows, and the byte ceiling still bounds the file.
-    fn tallied_lines(&self, path: &std::path::Path) -> std::io::Result<Option<usize>> {
+    fn tallied_lines(&self, path: &Path) -> io::Result<Option<usize>> {
         use std::io::{Read as _, Seek as _};
 
         let tally = match self.tallies.lock() {
@@ -971,19 +1003,19 @@ impl Ring {
         let Some(tally) = tally else {
             return Ok(None);
         };
-        let mut file = std::fs::File::open(path)?;
+        let mut file = File::open(path)?;
         let metadata = file.metadata()?;
         let len = metadata.len();
         if !metadata.is_file()
             || file_identity(&metadata) != Some(tally.identity)
             || len < tally.len
-            || len > crate::statedir::MAX_STATE_READ_BYTES
+            || len > statedir::MAX_STATE_READ_BYTES
         {
             self.forget_lines(path);
             return Ok(None);
         }
         let start = tally.len.saturating_sub(tally.tail.len() as u64);
-        file.seek(std::io::SeekFrom::Start(start))?;
+        file.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
         file.take(len - start).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != len - start || !bytes.starts_with(&tally.tail) {
@@ -999,8 +1031,8 @@ impl Ring {
     }
 
     /// Records that `path` now holds exactly `bytes`, for the next append.
-    fn remember_lines(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-        let metadata = std::fs::metadata(path)?;
+    fn remember_lines(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let metadata = fs::metadata(path)?;
         match file_identity(&metadata) {
             Some(identity) if metadata.is_file() && metadata.len() == bytes.len() as u64 => {
                 if let Ok(mut tallies) = self.tallies.lock() {
@@ -1014,7 +1046,7 @@ impl Ring {
         Ok(())
     }
 
-    fn forget_lines(&self, path: &std::path::Path) {
+    fn forget_lines(&self, path: &Path) {
         if let Ok(mut tallies) = self.tallies.lock() {
             tallies.files.remove(path);
         }
@@ -1025,7 +1057,7 @@ impl Ring {
     /// # Errors
     ///
     /// The file could not be created, written or, when it was time, rewritten.
-    pub fn record(&self, sample: &HostSample) -> std::io::Result<()> {
+    pub fn record(&self, sample: &HostSample) -> io::Result<()> {
         self.record_at(sample, now_unix_ms())
     }
 
@@ -1034,20 +1066,20 @@ impl Ring {
     /// # Errors
     ///
     /// As [`Ring::record`].
-    pub fn record_at(&self, sample: &HostSample, at: u64) -> std::io::Result<()> {
+    pub fn record_at(&self, sample: &HostSample, at: u64) -> io::Result<()> {
         self.validate_read_limit()?;
         let mut point = Point::of(sample, at);
         point.sampled_by.clone_from(&self.sampled_by);
-        let mut line = serde_json::to_vec(&point).map_err(std::io::Error::other)?;
+        let mut line = serde_json::to_vec(&point).map_err(io::Error::other)?;
         line.push(b'\n');
-        let ceiling = usize::try_from(crate::statedir::MAX_STATE_READ_BYTES).unwrap_or(usize::MAX);
+        let ceiling = usize::try_from(statedir::MAX_STATE_READ_BYTES).unwrap_or(usize::MAX);
         if line.len() > ceiling {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
                 format!("ring point is {} bytes; maximum is {ceiling}", line.len()),
             ));
         }
-        crate::statedir::create_private_dir(&self.dir)?;
+        statedir::create_private_dir(&self.dir)?;
         let locks = self.acquire_host_locks(&sample.host)?;
         let path = self.record_path_locked(&sample.host)?;
         self.append_locked(&path, &line, locks)
@@ -1067,10 +1099,8 @@ impl Ring {
     /// host's history is damaged", which are the same picture on a sparkline
     /// and different facts.
     #[must_use]
-    pub fn read_counted(&self, host: &str) -> (Vec<Point>, usize) {
-        self.read_report(host)
-            .map(|read| (read.points, read.skipped))
-            .unwrap_or_default()
+    pub fn read_counted(&self, host: &str) -> RingRead {
+        self.read_report(host).unwrap_or_default()
     }
 
     /// Reads one host file while preserving I/O and identity failures.
@@ -1090,7 +1120,7 @@ impl Ring {
     /// The lock or read error, or [`std::io::ErrorKind::InvalidData`] for an
     /// identity mismatch, interrupted publication, an unverifiable v2 file, or a legacy file that has
     /// not been explicitly migrated.
-    pub fn read_report(&self, host: &str) -> std::io::Result<RingRead> {
+    pub fn read_report(&self, host: &str) -> io::Result<RingRead> {
         self.validate_read_limit()?;
         let locks = self.acquire_host_locks(host)?;
         let path = self.read_path_locked(host)?;
@@ -1115,31 +1145,28 @@ impl Ring {
     ///
     /// I/O, a conflicting owner marker, an unverifiable current file, or
     /// `AlreadyExists` when a new file was created by another migration.
-    pub fn migrate_legacy(&self, host: &str) -> std::io::Result<()> {
-        crate::statedir::create_private_dir(&self.dir)?;
+    pub fn migrate_legacy(&self, host: &str) -> io::Result<()> {
+        statedir::create_private_dir(&self.dir)?;
         let legacy = self.legacy_file(host);
         if !path_name_fits(&legacy) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
                 format!("legacy ring filename for host {host:?} is too long"),
             ));
         }
         let owner = self.legacy_owner_file(host);
         if !path_name_fits(&owner) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
                 format!("legacy ring owner filename for host {host:?} is too long"),
             ));
         }
         let mut paths = self.candidate_paths(host);
         paths.push(owner.clone());
         let locks = acquire_locks(paths)?;
-        let bytes = match crate::statedir::read_bytes_bounded(
-            &legacy,
-            crate::statedir::MAX_STATE_READ_BYTES,
-        ) {
+        let bytes = match statedir::read_bytes_bounded(&legacy, statedir::MAX_STATE_READ_BYTES) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
         verify_or_publish_owner(&owner, &legacy, host)?;
@@ -1152,7 +1179,7 @@ impl Ring {
         if current_exists || identity_exists {
             verify_identity_state(&current, &identity, host, current_exists)?;
             if !current_exists {
-                crate::statedir::publish_private_noclobber(&current, &bytes)?;
+                statedir::publish_private_noclobber(&current, &bytes)?;
             }
         } else if path_name_fits(&v1) && path_exists(&v1)? {
             // A v1 file may already hold samples written by the previous
@@ -1160,12 +1187,11 @@ impl Ring {
             // destination so migration does not hide its history. The owner
             // marker makes the operation repeatable after a crash or an
             // operator retry: the same legacy bytes are not appended twice.
-            let existing =
-                crate::statedir::read_bytes_bounded(&v1, crate::statedir::MAX_STATE_READ_BYTES)?;
+            let existing = statedir::read_bytes_bounded(&v1, statedir::MAX_STATE_READ_BYTES)?;
             if !existing.ends_with(&bytes) {
                 use std::io::Write as _;
 
-                let mut file = crate::statedir::open_private(&v1, true)?;
+                let mut file = statedir::open_private(&v1, true)?;
                 file.write_all(&bytes)?;
                 file.sync_all()?;
             }
@@ -1173,16 +1199,16 @@ impl Ring {
             // Publish the identity first. If the process dies before the data
             // publication, a later writer can safely finish the empty file;
             // data without an identity is never accepted.
-            match crate::statedir::publish_private_noclobber(&identity, host.as_bytes()) {
+            match statedir::publish_private_noclobber(&identity, host.as_bytes()) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     verify_identity(&identity, host)?;
                 }
                 Err(error) => return Err(error),
             }
-            match crate::statedir::publish_private_noclobber(&current, &bytes) {
+            match statedir::publish_private_noclobber(&current, &bytes) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     verify_identity(&identity, host)?;
                 }
                 Err(error) => return Err(error),
@@ -1199,20 +1225,20 @@ impl Ring {
     /// # Errors
     ///
     /// The directory, lock or file I/O error.
-    pub fn diagnostics(&self) -> std::io::Result<RingDiagnostics> {
-        let entries = match std::fs::read_dir(&self.dir) {
+    pub fn diagnostics(&self) -> io::Result<RingDiagnostics> {
+        let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Ok(RingDiagnostics::default());
             }
             Err(error) => return Err(error),
         };
         let mut diagnostics = RingDiagnostics::default();
         let mut data = Vec::new();
-        let mut identities = std::collections::BTreeSet::new();
+        let mut identities = BTreeSet::new();
         for entry in entries {
             let path = entry?.path();
-            let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
                 continue;
             };
             if is_v2_name(name) || is_v1_name(name) {
@@ -1232,7 +1258,7 @@ impl Ring {
         }
 
         for path in data {
-            let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
                 continue;
             };
             diagnostics.files += 1;
@@ -1243,16 +1269,13 @@ impl Ring {
             }
             let _locks = acquire_locks(lock_paths)?;
             if let Some(identity) = &identity {
-                let valid = match crate::statedir::read_to_string_bounded(
+                let valid = match statedir::read_to_string_bounded(
                     identity,
-                    crate::statedir::MAX_STATE_READ_BYTES,
+                    statedir::MAX_STATE_READ_BYTES,
                 ) {
                     Ok(host) => identity_matches_path(name, &host),
                     Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
-                        ) =>
+                        if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) =>
                     {
                         false
                     }
@@ -1264,12 +1287,10 @@ impl Ring {
                     continue;
                 }
             }
-            let text = match crate::statedir::read_to_string_bounded(
-                &path,
-                crate::statedir::MAX_STATE_READ_BYTES,
-            ) {
+            let text = match statedir::read_to_string_bounded(&path, statedir::MAX_STATE_READ_BYTES)
+            {
                 Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
             for line in text.lines() {
@@ -1309,16 +1330,16 @@ impl Ring {
     /// # Errors
     ///
     /// The file could not be written.
-    pub fn write_summary(&self, summary: &SweepSummary) -> std::io::Result<()> {
-        crate::statedir::create_private_dir(&self.dir)?;
-        let mut text = serde_json::to_string(summary).map_err(std::io::Error::other)?;
+    pub fn write_summary(&self, summary: &SweepSummary) -> io::Result<()> {
+        statedir::create_private_dir(&self.dir)?;
+        let mut text = serde_json::to_string(summary).map_err(io::Error::other)?;
         text.push('\n');
         let path = self.dir.join("summary.json");
-        let _lock = crate::statedir::StateLock::acquire(&path)?;
+        let _lock = StateLock::acquire(&path)?;
         // Replaced whole, atomically: a summary half-written by an interrupted
         // sweep is a parse error for every later reader, and the reader's own
         // fallback is "no sweep has ever run".
-        crate::statedir::replace_private(&path, text.as_bytes())
+        statedir::replace_private(&path, text.as_bytes())
     }
 
     /// The last sweep summary, if one was written.
@@ -1332,27 +1353,24 @@ impl Ring {
     /// # Errors
     ///
     /// The lock or read error, or `InvalidData` when the summary is malformed.
-    pub fn read_summary_result(&self) -> std::io::Result<Option<SweepSummary>> {
+    pub fn read_summary_result(&self) -> io::Result<Option<SweepSummary>> {
         let path = self.dir.join("summary.json");
-        let _lock = crate::statedir::StateLock::acquire(&path)?;
-        let text = match crate::statedir::read_to_string_bounded(
-            &path,
-            crate::statedir::MAX_STATE_READ_BYTES,
-        ) {
+        let _lock = StateLock::acquire(&path)?;
+        let text = match statedir::read_to_string_bounded(&path, statedir::MAX_STATE_READ_BYTES) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         serde_json::from_str(&text)
             .map(Some)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
     }
 }
 
 #[cfg(feature = "system")]
-fn path_name_fits(path: &std::path::Path) -> bool {
+fn path_name_fits(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name.len() <= 255)
-        && crate::statedir::lock_path(path)
+        && statedir::lock_path(path)
             .file_name()
             .is_some_and(|name| name.len() <= 255)
 }
@@ -1362,7 +1380,7 @@ fn path_name_fits(path: &std::path::Path) -> bool {
 /// point, and receives its missing newline during replacement.
 /// Rows outside the retained point budget are expired without validation.
 #[cfg(feature = "system")]
-fn compact_suffix(bytes: &[u8], max_bytes: usize, max_rows: usize) -> std::io::Result<Vec<u8>> {
+fn compact_suffix(bytes: &[u8], max_bytes: usize, max_rows: usize) -> io::Result<Vec<u8>> {
     if max_bytes == 0 || max_rows == 0 {
         return Ok(Vec::new());
     }
@@ -1380,8 +1398,8 @@ fn compact_suffix(bytes: &[u8], max_bytes: usize, max_rows: usize) -> std::io::R
             if unterminated {
                 continue;
             }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
                 "ring byte compaction refused: malformed row would hide damaged history",
             ));
         }
@@ -1404,30 +1422,28 @@ fn compact_suffix(bytes: &[u8], max_bytes: usize, max_rows: usize) -> std::io::R
 }
 
 #[cfg(feature = "system")]
-fn path_exists(path: &std::path::Path) -> std::io::Result<bool> {
-    match std::fs::metadata(path) {
+fn path_exists(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
 
 #[cfg(feature = "system")]
-fn acquire_locks(
-    mut paths: Vec<std::path::PathBuf>,
-) -> std::io::Result<Vec<crate::statedir::StateLock>> {
-    paths.sort_by_key(|path| crate::statedir::lock_path(path));
+fn acquire_locks(mut paths: Vec<PathBuf>) -> io::Result<Vec<StateLock>> {
+    paths.sort_by_key(|path| statedir::lock_path(path));
     paths.dedup();
     paths
         .into_iter()
-        .map(|path| crate::statedir::StateLock::acquire(&path))
+        .map(|path| StateLock::acquire(&path))
         .collect()
 }
 
 #[cfg(feature = "system")]
-fn unverified_file_error(path: &std::path::Path, host: &str) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
+fn unverified_file_error(path: &Path, host: &str) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidData,
         format!(
             "ring file {} for host {:?} has no verifiable identity sidecar",
             path.display(),
@@ -1437,9 +1453,9 @@ fn unverified_file_error(path: &std::path::Path, host: &str) -> std::io::Error {
 }
 
 #[cfg(feature = "system")]
-fn legacy_requires_migration(path: &std::path::Path) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
+fn legacy_requires_migration(path: &Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidData,
         format!(
             "legacy ring file {} has no verifiable host identity; migrate it before reading or recording",
             path.display()
@@ -1448,15 +1464,11 @@ fn legacy_requires_migration(path: &std::path::Path) -> std::io::Error {
 }
 
 #[cfg(feature = "system")]
-fn verify_existing_legacy_owner(
-    owner: &std::path::Path,
-    legacy: &std::path::Path,
-    host: &str,
-) -> std::io::Result<()> {
-    match crate::statedir::read_to_string_bounded(owner, crate::statedir::MAX_STATE_READ_BYTES) {
+fn verify_existing_legacy_owner(owner: &Path, legacy: &Path, host: &str) -> io::Result<()> {
+    match statedir::read_to_string_bounded(owner, statedir::MAX_STATE_READ_BYTES) {
         Ok(identity) if identity == host => Ok(()),
-        Ok(identity) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        Ok(identity) => Err(io::Error::new(
+            ErrorKind::InvalidData,
             format!(
                 "legacy ring file {} is already assigned to host {:?}, not {:?}",
                 legacy.display(),
@@ -1464,19 +1476,17 @@ fn verify_existing_legacy_owner(
                 host
             ),
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(legacy_requires_migration(legacy))
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(legacy_requires_migration(legacy)),
         Err(error) => Err(error),
     }
 }
 
 #[cfg(feature = "system")]
-fn verify_identity(path: &std::path::Path, host: &str) -> std::io::Result<()> {
-    match crate::statedir::read_to_string_bounded(path, crate::statedir::MAX_STATE_READ_BYTES) {
+fn verify_identity(path: &Path, host: &str) -> io::Result<()> {
+    match statedir::read_to_string_bounded(path, statedir::MAX_STATE_READ_BYTES) {
         Ok(identity) if identity == host => Ok(()),
-        Ok(identity) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        Ok(identity) => Err(io::Error::new(
+            ErrorKind::InvalidData,
             format!(
                 "ring identity {} names host {:?}, not {:?}",
                 path.display(),
@@ -1484,24 +1494,22 @@ fn verify_identity(path: &std::path::Path, host: &str) -> std::io::Result<()> {
                 host
             ),
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(unverified_file_error(path, host))
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(unverified_file_error(path, host)),
         Err(error) => Err(error),
     }
 }
 
 #[cfg(feature = "system")]
 fn verify_identity_state(
-    current: &std::path::Path,
-    identity: &std::path::Path,
+    current: &Path,
+    identity: &Path,
     host: &str,
     current_exists: bool,
-) -> std::io::Result<()> {
-    match crate::statedir::read_to_string_bounded(identity, crate::statedir::MAX_STATE_READ_BYTES) {
+) -> io::Result<()> {
+    match statedir::read_to_string_bounded(identity, statedir::MAX_STATE_READ_BYTES) {
         Ok(stored) if stored == host => Ok(()),
-        Ok(stored) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        Ok(stored) => Err(io::Error::new(
+            ErrorKind::InvalidData,
             format!(
                 "ring identity {} names host {:?}, not {:?}",
                 identity.display(),
@@ -1509,7 +1517,7 @@ fn verify_identity_state(
                 host
             ),
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(unverified_file_error(
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(unverified_file_error(
             if current_exists { current } else { identity },
             host,
         )),
@@ -1518,15 +1526,11 @@ fn verify_identity_state(
 }
 
 #[cfg(feature = "system")]
-fn verify_or_publish_owner(
-    owner: &std::path::Path,
-    legacy: &std::path::Path,
-    host: &str,
-) -> std::io::Result<()> {
-    match crate::statedir::read_to_string_bounded(owner, crate::statedir::MAX_STATE_READ_BYTES) {
+fn verify_or_publish_owner(owner: &Path, legacy: &Path, host: &str) -> io::Result<()> {
+    match statedir::read_to_string_bounded(owner, statedir::MAX_STATE_READ_BYTES) {
         Ok(identity) if identity == host => Ok(()),
-        Ok(identity) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        Ok(identity) => Err(io::Error::new(
+            ErrorKind::InvalidData,
             format!(
                 "legacy ring file {} is already assigned to host {:?}, not {:?}",
                 legacy.display(),
@@ -1534,10 +1538,10 @@ fn verify_or_publish_owner(
                 host
             ),
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match crate::statedir::publish_private_noclobber(owner, host.as_bytes()) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            match statedir::publish_private_noclobber(owner, host.as_bytes()) {
                 Ok(()) => Ok(()),
-                Err(publish_error) if publish_error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(publish_error) if publish_error.kind() == ErrorKind::AlreadyExists => {
                     verify_or_publish_owner(owner, legacy, host)
                 }
                 Err(publish_error) => Err(publish_error),
@@ -1548,19 +1552,16 @@ fn verify_or_publish_owner(
 }
 
 #[cfg(feature = "system")]
-fn read_points(path: &std::path::Path, keep: usize) -> std::io::Result<RingRead> {
-    let text = match crate::statedir::read_to_string_bounded(
-        path,
-        crate::statedir::MAX_STATE_READ_BYTES,
-    ) {
+fn read_points(path: &Path, keep: usize) -> io::Result<RingRead> {
+    let text = match statedir::read_to_string_bounded(path, statedir::MAX_STATE_READ_BYTES) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok(RingRead::default());
         }
         Err(error) => return Err(error),
     };
     let mut read = RingRead::default();
-    let mut points = std::collections::VecDeque::new();
+    let mut points = VecDeque::new();
     for text in text.lines() {
         if text.trim().is_empty() {
             continue;
@@ -1662,7 +1663,26 @@ fn identity_matches_path(name: &str, host: &str) -> bool {
 )]
 mod tests {
     use super::*;
+    #[cfg(feature = "system")]
+    use crate::job_diagnostics;
+    #[cfg(feature = "system")]
+    use crate::statedir;
     use crate::telemetry::GpuSample;
+    #[cfg(feature = "system")]
+    use std::fs;
+    #[cfg(feature = "system")]
+    use std::fs::OpenOptions;
+    #[cfg(feature = "system")]
+    use std::io::Write;
+    #[cfg(feature = "system")]
+    use std::path::Path;
+    #[cfg(feature = "system")]
+    use std::process;
+    use std::slice;
+    #[cfg(feature = "system")]
+    use std::sync::Arc;
+    #[cfg(feature = "system")]
+    use std::thread;
 
     fn gpu(index: u32, util: u32) -> GpuSample {
         GpuSample {
@@ -1827,10 +1847,7 @@ mod tests {
         let mut mig = gpu(0, 0);
         mig.utilization_unknown = true;
         let host = sample("queue1", true, 0.5, vec![mig.clone()]);
-        assert_eq!(
-            SweepSummary::of(std::slice::from_ref(&host), 5).gpus_busy,
-            1
-        );
+        assert_eq!(SweepSummary::of(slice::from_ref(&host), 5).gpus_busy, 1);
         let point = Point::of(&host, 5);
         assert_eq!(point.gpu_util(), None);
         assert_eq!(point.activity(), None, "a GPU host fell back to its load");
@@ -1845,8 +1862,8 @@ mod tests {
         // not inside the window ending now, and counting them kept an idle
         // reading eligible until the clock caught up with it.
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-future-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-ring-future-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 16);
         ring.record_at(&sample("queue1", true, 0.1, vec![gpu(0, 0)]), 10_000)
             .unwrap();
@@ -1856,15 +1873,15 @@ mod tests {
         assert!(ring.since("queue1", 1_000, 100).is_empty());
         let at_now = idle_over_result(&ring, &["queue1".to_owned()], 100, 5, 10_000).unwrap();
         assert_eq!(at_now.hosts[0].samples, 1, "{at_now:?}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(feature = "system")]
     #[test]
     fn the_ring_keeps_the_last_n_points_and_compacts_the_file() {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-ring-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 5);
         for n in 0..13u64 {
             ring.record_at(&sample("queue1", true, n as f64, Vec::new()), n)
@@ -1875,11 +1892,11 @@ mod tests {
         assert_eq!(points[0].at, 8);
         assert_eq!(points[4].at, 12);
         // Compacted on disk too, not only on read.
-        let lines = std::fs::read_dir(&dir)
+        let lines = fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-            .map(|path| std::fs::read_to_string(path).unwrap())
+            .map(|path| fs::read_to_string(path).unwrap())
             .unwrap()
             .lines()
             .count();
@@ -1889,7 +1906,7 @@ mod tests {
 
         ring.write_summary(&SweepSummary::of(&[], 7)).unwrap();
         assert_eq!(ring.read_summary().unwrap().at, 7);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "system")]
@@ -1902,19 +1919,19 @@ mod tests {
         // rename, so at every moment the host's file parses, and afterwards no
         // temporary is left behind for a reader to trip over.
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-compact-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-ring-compact-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 4);
         for n in 0..40_u64 {
             ring.record_at(&sample("queue1", true, n as f64, Vec::new()), n)
                 .unwrap();
             // After every append, including the ones that compacted, the file
             // is whole: as many points as lines, and nothing unparsable.
-            let (points, skipped) = ring.read_counted("queue1");
+            let RingRead { points, skipped } = ring.read_counted("queue1");
             assert_eq!(skipped, 0, "compaction left a partial line at {n}");
             assert!(!points.is_empty(), "the file was empty after {n}");
         }
-        let names: Vec<String> = std::fs::read_dir(&dir)
+        let names: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
@@ -1922,7 +1939,7 @@ mod tests {
             names
                 .iter()
                 .filter(|name| {
-                    std::path::Path::new(name)
+                    Path::new(name)
                         .extension()
                         .is_some_and(|extension| extension == "jsonl")
                 })
@@ -1930,13 +1947,13 @@ mod tests {
             1,
             "{names:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "system")]
     fn file_lines(ring: &Ring, host: &str) -> usize {
         let path = ring.read_path_locked(host).unwrap().unwrap();
-        std::fs::read_to_string(path).unwrap().lines().count()
+        fs::read_to_string(path).unwrap().lines().count()
     }
 
     #[cfg(feature = "system")]
@@ -1953,8 +1970,8 @@ mod tests {
         // on each one, and the rows kept must be exactly what a full count
         // keeps: grow to 2 * keep, then compact back to the last keep.
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-tally-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-ring-tally-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 4);
         let mut expected = 0;
         for n in 0..60_u64 {
@@ -1969,15 +1986,15 @@ mod tests {
             points.iter().map(|point| point.at).collect::<Vec<_>>(),
             (56..60).collect::<Vec<_>>()
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "system")]
     #[test]
     fn poisoned_line_tallies_are_bypassed_during_compaction() {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-poison-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-ring-poison-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 2);
         let healthy = Ring::at(&dir, 2);
         ring.record_at(&sample("queue1", true, 0.0, vec![gpu(0, 2)]), 0)
@@ -1986,8 +2003,8 @@ mod tests {
             .record_at(&sample("queue2", true, 0.0, vec![gpu(0, 2)]), 0)
             .unwrap();
 
-        let tallies = std::sync::Arc::clone(&ring.tallies);
-        let joined = std::thread::spawn(move || {
+        let tallies = Arc::clone(&ring.tallies);
+        let joined = thread::spawn(move || {
             let _guard = tallies.lock().unwrap();
             panic!("poison the optional line-tally cache");
         })
@@ -2014,8 +2031,8 @@ mod tests {
         );
         let path = ring.read_path_locked("queue1").unwrap().unwrap();
         let healthy_path = healthy.read_path_locked("queue2").unwrap().unwrap();
-        let poisoned_text = std::fs::read_to_string(path).unwrap();
-        let healthy_text = std::fs::read_to_string(healthy_path).unwrap();
+        let poisoned_text = fs::read_to_string(path).unwrap();
+        let healthy_text = fs::read_to_string(healthy_path).unwrap();
         assert_eq!(poisoned_text, healthy_text);
         assert_eq!(
             poisoned_text
@@ -2026,11 +2043,8 @@ mod tests {
             [9, 10, 11],
             "appends after compaction may grow the physical file past keep"
         );
-        assert!(
-            std::fs::metadata(ring.file("queue1")).unwrap().len()
-                <= crate::statedir::MAX_STATE_READ_BYTES
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(fs::metadata(ring.file("queue1")).unwrap().len() <= statedir::MAX_STATE_READ_BYTES);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "system")]
@@ -2039,11 +2053,9 @@ mod tests {
         // Two rings with separate tallies share one file, as `serve`, the
         // cockpit and `status --watch` do. Each counts the other's appends
         // from the bytes it has not seen, and still compacts at 2 * keep.
-        let dir = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-ring-tally-writers-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-tally-writers-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let first = Ring::at(&dir, 4);
         let second = Ring::at(&dir, 4);
         let mut expected = 0;
@@ -2058,14 +2070,14 @@ mod tests {
         // not mistaken for growth: the tally no longer matches, so the next
         // append counts the whole file again.
         let path = first.read_path_locked("queue1").unwrap().unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
         let mut rows: Vec<&str> = text.lines().rev().collect();
         rows.extend(text.lines());
         let doubled = rows.join("\n") + "\n";
-        std::fs::OpenOptions::new()
+        OpenOptions::new()
             .write(true)
             .open(&path)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, doubled.as_bytes()))
+            .and_then(|mut file| Write::write_all(&mut file, doubled.as_bytes()))
             .unwrap();
         let before = full_counts(&first);
         first
@@ -2077,15 +2089,15 @@ mod tests {
             file_lines(&first, "queue1"),
             if lines > 8 { 4 } else { lines }
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "system")]
     #[test]
     fn a_writer_label_and_process_details_are_bounded_and_backward_compatible() {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-provenance-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-ring-provenance-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let mut sample = sample("queue1", true, 1.0, vec![gpu(0, 2)]);
         sample.processes = (0..12)
             .map(|pid| GpuProcess {
@@ -2115,23 +2127,18 @@ mod tests {
         sample.gpu_processes = 3;
         let counted = Point::of(&sample, 9);
         assert_eq!(counted.processes.as_deref(), Some([].as_slice()));
-        let context = crate::job_diagnostics::summarize(
-            &[counted],
-            Some("1970-01-01T00:00:00Z"),
-            None,
-            9,
-            "server",
-        );
+        let context =
+            job_diagnostics::summarize(&[counted], Some("1970-01-01T00:00:00Z"), None, 9, "server");
         assert_eq!(context.processes_omitted, 3);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "system")]
     #[test]
     fn byte_compaction_runs_before_append_and_keeps_the_reader_budget() {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-byte-budget-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-ring-byte-budget-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 4);
         let sample = sample("queue1", true, 1.0, vec![gpu(0, 2)]);
         ring.record_at(&sample, 0).unwrap();
@@ -2149,7 +2156,7 @@ mod tests {
             line.push(b'\n');
             line
         };
-        let ceiling = usize::try_from(crate::statedir::MAX_STATE_READ_BYTES).unwrap();
+        let ceiling = usize::try_from(statedir::MAX_STATE_READ_BYTES).unwrap();
         let mut next_line = serde_json::to_vec(&Point::of(&sample, 2)).unwrap();
         next_line.push(b'\n');
         let mut bytes = Vec::new();
@@ -2167,27 +2174,27 @@ mod tests {
         if bytes.len() < target {
             bytes.resize(target, b' ');
         }
-        std::fs::write(&path, &bytes).unwrap();
-        assert!(std::fs::metadata(&path).unwrap().len() <= ceiling as u64);
+        fs::write(&path, &bytes).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() <= ceiling as u64);
         ring.record_at(&sample, 2).unwrap();
-        assert!(std::fs::metadata(&path).unwrap().len() <= ceiling as u64);
+        assert!(fs::metadata(&path).unwrap().len() <= ceiling as u64);
         let read = ring.read_report("queue1").unwrap();
         assert_eq!(read.skipped, 0);
         assert!(read.points.len() <= 4);
         assert_eq!(read.points.last().unwrap().at, 2);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "system")]
     #[test]
     fn diagnostic_history_refuses_silent_loss_during_interrupted_publication() {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-orphan-{}", std::process::id()));
+            .join(format!("spacedeck-ring-orphan-{}", process::id()));
         let ring = Ring::at(&dir, 4);
         let observed = sample("queue1", true, 1.0, Vec::new());
         ring.record_at(&observed, 1).unwrap();
-        std::fs::remove_file(ring.file("queue1")).unwrap();
-        let context = crate::job_diagnostics::from_ring(
+        fs::remove_file(ring.file("queue1")).unwrap();
+        let context = job_diagnostics::from_ring(
             Some(&ring),
             "queue1",
             Some("1970-01-01T00:00:00Z"),
@@ -2201,31 +2208,29 @@ mod tests {
         );
         ring.record_at(&observed, 2).unwrap();
         assert_eq!(ring.read_report("queue1").unwrap().points.len(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "system")]
     #[test]
     fn diagnostic_history_refuses_destructive_malformed_row_compaction() {
-        let dir = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-ring-malformed-budget-{}",
-            std::process::id()
-        ));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-ring-malformed-budget-{}", process::id()));
         let ring = Ring::at(&dir, 4);
         let observed = sample("queue1", true, 1.0, Vec::new());
         ring.record_at(&observed, 1).unwrap();
         let path = ring.file("queue1");
-        let mut before = std::fs::read(&path).unwrap();
-        let ceiling = usize::try_from(crate::statedir::MAX_STATE_READ_BYTES).unwrap();
+        let mut before = fs::read(&path).unwrap();
+        let ceiling = usize::try_from(statedir::MAX_STATE_READ_BYTES).unwrap();
         before.resize(ceiling - 1, b'x');
         before.push(b'\n');
-        std::fs::write(&path, &before).unwrap();
+        fs::write(&path, &before).unwrap();
         assert!(ring.record_at(&observed, 2).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), before);
         let report = ring.read_report("queue1").unwrap();
         assert_eq!(report.points.len(), 1);
         assert_eq!(report.skipped, 1);
-        std::fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "system")]
@@ -2234,21 +2239,21 @@ mod tests {
         use std::io::Write as _;
 
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-ring-torn-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-ring-torn-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let ring = Ring::at(&dir, 8);
         ring.record_at(&sample("queue1", true, 1.0, Vec::new()), 1)
             .unwrap();
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = OpenOptions::new()
             .append(true)
             .open(ring.file("queue1"))
             .unwrap();
         file.write_all(b"{\"at\":\n").unwrap();
         drop(file);
-        let (points, skipped) = ring.read_counted("queue1");
+        let RingRead { points, skipped } = ring.read_counted("queue1");
         assert_eq!(points.len(), 1);
         assert_eq!(skipped, 1);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "system")]

@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::{fs, process};
 
 struct Scratch(PathBuf);
 
@@ -11,11 +12,11 @@ impl Scratch {
     fn new(name: &str) -> Self {
         let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-read-diagnostics-{}-{name}",
-            std::process::id()
+            process::id()
         ));
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::create_dir(dir.join("spacedeck")).unwrap();
-        std::fs::write(
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("spacedeck")).unwrap();
+        fs::write(
             dir.join("config.toml"),
             "[hosts.node]\naddr = \"node.invalid\"\n",
         )
@@ -37,7 +38,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -45,7 +46,7 @@ impl Drop for Scratch {
 fn malformed_history_and_ledger_records_are_counted_in_json() {
     let scratch = Scratch::new("malformed");
     for (file, verb) in [("audit.jsonl", "history"), ("ledger.jsonl", "ledger")] {
-        std::fs::write(scratch.0.join("spacedeck").join(file), "not-json\n").unwrap();
+        fs::write(scratch.0.join("spacedeck").join(file), "not-json\n").unwrap();
         let out = scratch.run(&[verb]);
         assert!(
             out.status.success(),
@@ -68,7 +69,7 @@ fn a_damaged_summary_is_an_error_while_a_missing_summary_is_empty() {
     );
     let value: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
     assert!(value["last"].is_null());
-    std::fs::write(
+    fs::write(
         scratch.0.join("spacedeck/telemetry/summary.json"),
         "not-json",
     )
@@ -88,7 +89,7 @@ fn a_damaged_summary_is_an_error_while_a_missing_summary_is_empty() {
 #[test]
 fn an_unreadable_history_is_not_an_empty_success() {
     let scratch = Scratch::new("io");
-    std::fs::create_dir(scratch.0.join("spacedeck/audit.jsonl")).unwrap();
+    fs::create_dir(scratch.0.join("spacedeck/audit.jsonl")).unwrap();
     let out = scratch.run(&["history"]);
     assert!(!out.status.success());
     let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -99,7 +100,7 @@ fn an_unreadable_history_is_not_an_empty_success() {
 #[test]
 fn unavailable_job_lookup_is_not_reported_as_a_missing_job() {
     let scratch = Scratch::new("lookup-unavailable");
-    std::fs::write(
+    fs::write(
         scratch.0.join("config.toml"),
         "[defaults]\nconnect_timeout = \"100ms\"\n[hosts.node]\naddr = \"job-lookup.invalid\"\n",
     )

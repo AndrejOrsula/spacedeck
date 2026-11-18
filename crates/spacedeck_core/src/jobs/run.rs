@@ -21,6 +21,14 @@ use crate::run::{
 use crate::token::TokenAuthority;
 
 use super::{HostContext, JobClient, JobClientError};
+use crate::job::{JobId, PollReport};
+use crate::launch::PruneIdentity;
+use crate::run::RunPermit;
+use crate::token::SubmissionMember;
+use crate::{contract, job, render, token};
+use base64::engine::general_purpose;
+use std::collections::BTreeSet;
+use std::future::Future;
 
 /// Maximum immutable TOML manifest snapshot accepted by the authority.
 pub const MAX_RUN_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -255,7 +263,7 @@ impl JobClient<'_> {
             .get("snapshot")
             .and_then(Value::as_str)
             .ok_or_else(|| run_protocol(&host.name, "run response omitted snapshot bytes"))?;
-        let snapshot = base64::engine::general_purpose::STANDARD
+        let snapshot = general_purpose::STANDARD
             .decode(snapshot_text)
             .map_err(|_| run_protocol(&host.name, "run snapshot is not valid base64"))?;
         if snapshot.len() > MAX_RUN_SNAPSHOT_BYTES {
@@ -342,7 +350,7 @@ impl JobClient<'_> {
             let encoded = encoded.as_str().ok_or_else(|| {
                 run_protocol(&host.name, "run catalog contains a non-string record")
             })?;
-            let bytes = base64::engine::general_purpose::STANDARD
+            let bytes = general_purpose::STANDARD
                 .decode(encoded)
                 .map_err(|_| run_protocol(&host.name, "run catalog record is not valid base64"))?;
             total_bytes = total_bytes
@@ -495,7 +503,7 @@ impl JobClient<'_> {
         if candidates.is_empty() {
             return Ok(0);
         }
-        if candidates.len() > crate::token::MAX_SUBMISSION_MEMBERS {
+        if candidates.len() > token::MAX_SUBMISSION_MEMBERS {
             return Err(prune_protocol(
                 host,
                 "candidate list exceeds the bounded coordinated-member ceiling",
@@ -504,12 +512,9 @@ impl JobClient<'_> {
         validate_prune_candidates(host, &candidates)?;
         self.validate_legacy_prune_candidates(host, &candidates)
             .await?;
-        let has_coordinated = candidates.iter().any(|candidate| {
-            matches!(
-                candidate.identity,
-                crate::launch::PruneIdentity::Coordinated(_)
-            )
-        });
+        let has_coordinated = candidates
+            .iter()
+            .any(|candidate| matches!(candidate.identity, PruneIdentity::Coordinated(_)));
         if !has_coordinated {
             let mut pruned = 0_usize;
             for batch in candidates.chunks(128) {
@@ -531,7 +536,7 @@ impl JobClient<'_> {
             .await?;
         let mut coordinated = Vec::new();
         for candidate in &candidates {
-            if let crate::launch::PruneIdentity::Coordinated(run_id) = &candidate.identity {
+            if let PruneIdentity::Coordinated(run_id) = &candidate.identity {
                 coordinated.push((candidate.job_id.clone(), run_id.clone()));
             }
         }
@@ -576,10 +581,9 @@ impl JobClient<'_> {
         observations: &PrunePoll,
     ) -> Result<(), JobClientError> {
         let mut read_budget = RunPruneReadBudget::default();
-        let mut groups: std::collections::BTreeMap<(String, RunId), Vec<&PruneCandidate>> =
-            std::collections::BTreeMap::new();
+        let mut groups: BTreeMap<(String, RunId), Vec<&PruneCandidate>> = BTreeMap::new();
         for candidate in candidates {
-            let crate::launch::PruneIdentity::Coordinated(run_id) = &candidate.identity else {
+            let PruneIdentity::Coordinated(run_id) = &candidate.identity else {
                 continue;
             };
             let observation = observations.jobs.get(&candidate.job_id).ok_or_else(|| {
@@ -659,14 +663,14 @@ impl JobClient<'_> {
     ) -> Result<(), JobClientError> {
         // Batched like `JobClient::prune`: one exec per frame rather than per
         // candidate, with the same first failure in candidate order.
-        let legacy: Vec<crate::job::JobId> = candidates
+        let legacy: Vec<JobId> = candidates
             .iter()
-            .filter(|candidate| matches!(candidate.identity, crate::launch::PruneIdentity::Legacy))
+            .filter(|candidate| matches!(candidate.identity, PruneIdentity::Legacy))
             .map(|candidate| candidate.job_id.clone())
             .collect();
         self.check_meta_records(host, &legacy, |id, metadata| {
             if metadata.job_id != *id
-                || metadata.schema != crate::contract::SCHEMA
+                || metadata.schema != contract::SCHEMA
                 || metadata.run_id.is_some()
             {
                 return Err(prune_job_failure(
@@ -747,7 +751,7 @@ impl JobClient<'_> {
     async fn poll_prune_candidates(
         &self,
         host: &Host,
-        candidates: &[(crate::job::JobId, RunId)],
+        candidates: &[(JobId, RunId)],
     ) -> Result<PrunePoll, JobClientError> {
         let ids: Vec<_> = candidates
             .iter()
@@ -763,7 +767,7 @@ impl JobClient<'_> {
                         "candidate polls returned an invalid or changed boot identity",
                     ),
                 })?;
-        let mut observations = std::collections::BTreeMap::new();
+        let mut observations = BTreeMap::new();
         for observation in polled {
             if observations
                 .insert(observation.id.clone(), observation)
@@ -943,7 +947,7 @@ struct PruneTargetIdentity {
 
 struct PrunePoll {
     boot_id: String,
-    jobs: std::collections::BTreeMap<crate::job::JobId, JobObservation>,
+    jobs: BTreeMap<JobId, JobObservation>,
 }
 
 #[derive(Debug, Default)]
@@ -991,7 +995,7 @@ async fn read_prune_run(
     reader: &mut PruneReadContext<'_, '_>,
     manifest_id: &str,
     run_id: &RunId,
-    job_id: &crate::job::JobId,
+    job_id: &JobId,
 ) -> Result<CoordinatedRun, JobClientError> {
     if !reader.budget.has_capacity() {
         return Err(prune_job_failure(
@@ -1027,7 +1031,7 @@ fn validate_prune_candidates(
     host: &Host,
     candidates: &[PruneCandidate],
 ) -> Result<(), JobClientError> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for candidate in candidates {
         if !seen.insert(candidate.job_id.clone()) {
             return Err(prune_protocol(
@@ -1035,7 +1039,7 @@ fn validate_prune_candidates(
                 "candidate listing contains a duplicate job identity",
             ));
         }
-        if matches!(candidate.identity, crate::launch::PruneIdentity::Unknown) {
+        if matches!(candidate.identity, PruneIdentity::Unknown) {
             return Err(prune_job_failure(
                 host,
                 &candidate.job_id,
@@ -1088,7 +1092,7 @@ fn verify_prune_target_pin(
 
 /// One coordinated member awaiting release, with the observation that must
 /// prove its quiescence, or why that observation could not be had.
-type StagedPruneMember = (crate::job::JobId, Result<JobObservation, JobClientError>);
+type StagedPruneMember = (JobId, Result<JobObservation, JobClientError>);
 
 /// Releases every held permit of one run's prune candidates in one sidecar
 /// CAS.
@@ -1174,7 +1178,7 @@ async fn release_prune_run_members(
 /// every member into `members`, and returns the fresh boot ID.
 async fn refresh_conflicted_prune_run(
     release: &mut PruneReleaseContext<'_, '_>,
-    first_job: &crate::job::JobId,
+    first_job: &JobId,
     members: &mut [StagedPruneMember],
     record: &mut RunRecord,
 ) -> Result<String, JobClientError> {
@@ -1225,18 +1229,18 @@ enum PrunePollError {
 /// polled in another chunk; duplicates within a chunk are left for the caller
 /// to reject.
 async fn poll_prune_chunks<F, Fut>(
-    job_ids: &[crate::job::JobId],
+    job_ids: &[JobId],
     mut poll: F,
 ) -> Result<(String, Vec<JobObservation>), PrunePollError>
 where
-    F: FnMut(Vec<crate::job::JobId>) -> Fut,
-    Fut: std::future::Future<Output = Result<crate::job::PollReport, JobClientError>>,
+    F: FnMut(Vec<JobId>) -> Fut,
+    Fut: Future<Output = Result<PollReport, JobClientError>>,
 {
     let mut boot_id: Option<String> = None;
     let mut observations = Vec::with_capacity(job_ids.len());
     for batch in job_ids.chunks(PRUNE_POLL_CHUNK) {
         let report = poll(batch.to_vec()).await.map_err(PrunePollError::Poll)?;
-        if !crate::job::valid_boot_id(&report.boot_id)
+        if !job::valid_boot_id(&report.boot_id)
             || boot_id
                 .as_ref()
                 .is_some_and(|previous| previous != &report.boot_id)
@@ -1257,13 +1261,13 @@ where
 /// Re-polls a conflicted run's members through [`poll_prune_chunks`].
 async fn repoll_prune_members<F, Fut>(
     host: &Host,
-    first_job: &crate::job::JobId,
-    job_ids: &[crate::job::JobId],
+    first_job: &JobId,
+    job_ids: &[JobId],
     poll: F,
 ) -> Result<(String, Vec<JobObservation>), JobClientError>
 where
-    F: FnMut(Vec<crate::job::JobId>) -> Fut,
-    Fut: std::future::Future<Output = Result<crate::job::PollReport, JobClientError>>,
+    F: FnMut(Vec<JobId>) -> Fut,
+    Fut: Future<Output = Result<PollReport, JobClientError>>,
 {
     poll_prune_chunks(job_ids, poll)
         .await
@@ -1344,7 +1348,7 @@ fn stage_prune_release(
     host: &Host,
     manifest_id: &str,
     run_id: &RunId,
-    job_id: &crate::job::JobId,
+    job_id: &JobId,
     boot_id: &str,
     observation: &JobObservation,
     (record, permits): (&RunRecord, &PrunePermitIndex<'_>),
@@ -1371,7 +1375,7 @@ fn stage_prune_release(
 
 fn validate_prune_observation(
     host: &Host,
-    job_id: &crate::job::JobId,
+    job_id: &JobId,
     manifest_id: &str,
     run_id: &RunId,
     observation: &JobObservation,
@@ -1394,9 +1398,9 @@ fn validate_prune_observation(
 /// batch so that each member costs a lookup rather than a scan of both lists.
 struct PrunePermitIndex<'a> {
     /// The first permit naming each job, and whether another one does too.
-    permits: BTreeMap<&'a str, (&'a crate::run::RunPermit, bool)>,
+    permits: BTreeMap<&'a str, (&'a RunPermit, bool)>,
     /// The first member with each id, as a scan would have found it.
-    members: BTreeMap<&'a str, &'a crate::token::SubmissionMember>,
+    members: BTreeMap<&'a str, &'a SubmissionMember>,
 }
 
 impl<'a> PrunePermitIndex<'a> {
@@ -1416,11 +1420,7 @@ impl<'a> PrunePermitIndex<'a> {
     }
 
     /// The one permit for `job_id`, pinned with its member to `host`.
-    fn unique(
-        &self,
-        host: &Host,
-        job_id: &crate::job::JobId,
-    ) -> Result<&'a crate::run::RunPermit, JobClientError> {
+    fn unique(&self, host: &Host, job_id: &JobId) -> Result<&'a RunPermit, JobClientError> {
         let Some(&(permit, duplicated)) = self.permits.get(job_id.as_str()) else {
             return Err(prune_job_failure(
                 host,
@@ -1450,7 +1450,7 @@ impl<'a> PrunePermitIndex<'a> {
 #[cfg(test)]
 fn unique_prune_observation(
     host: &Host,
-    job_id: &crate::job::JobId,
+    job_id: &JobId,
     observations: &[JobObservation],
 ) -> Result<JobObservation, JobClientError> {
     PruneObservations::new(observations).unique(host, job_id)
@@ -1458,7 +1458,7 @@ fn unique_prune_observation(
 
 /// A re-poll's rows by job id, built once so that each member costs a lookup
 /// rather than a scan of every row.
-struct PruneObservations<'a>(BTreeMap<&'a crate::job::JobId, (&'a JobObservation, bool)>);
+struct PruneObservations<'a>(BTreeMap<&'a JobId, (&'a JobObservation, bool)>);
 
 impl<'a> PruneObservations<'a> {
     fn new(observations: &'a [JobObservation]) -> Self {
@@ -1472,11 +1472,7 @@ impl<'a> PruneObservations<'a> {
     }
 
     /// The one row for `job_id`; an omitted or repeated row is a failure.
-    fn unique(
-        &self,
-        host: &Host,
-        job_id: &crate::job::JobId,
-    ) -> Result<JobObservation, JobClientError> {
+    fn unique(&self, host: &Host, job_id: &JobId) -> Result<JobObservation, JobClientError> {
         match self.0.get(job_id) {
             None => Err(prune_job_failure(
                 host,
@@ -1493,11 +1489,7 @@ impl<'a> PruneObservations<'a> {
     }
 }
 
-fn prune_job_failure(
-    host: &Host,
-    job_id: &crate::job::JobId,
-    reason: impl Into<String>,
-) -> JobClientError {
+fn prune_job_failure(host: &Host, job_id: &JobId, reason: impl Into<String>) -> JobClientError {
     JobClientError::RemoteFailed {
         operation: format!("prune job {job_id}"),
         host: host.name.clone(),
@@ -1651,22 +1643,22 @@ fn run_target_command(
     run_id: Option<&str>,
     expected: Option<(u64, &str)>,
 ) -> String {
-    let helper = crate::render::sh_quote(RUN_TARGET_HELPER);
+    let helper = render::sh_quote(RUN_TARGET_HELPER);
     let mut command = format!(
         "python3 -c {helper} {} {} {}",
-        crate::render::sh_quote(mode),
-        crate::render::sh_quote(state_root),
-        crate::render::sh_quote(manifest_digest),
+        render::sh_quote(mode),
+        render::sh_quote(state_root),
+        render::sh_quote(manifest_digest),
     );
     if let Some(run_id) = run_id {
-        let _ = write!(command, " {}", crate::render::sh_quote(run_id));
+        let _ = write!(command, " {}", render::sh_quote(run_id));
     }
     if let Some((revision, digest)) = expected {
         let _ = write!(
             command,
             " {} {}",
-            crate::render::sh_quote(&revision.to_string()),
-            crate::render::sh_quote(digest),
+            render::sh_quote(&revision.to_string()),
+            render::sh_quote(digest),
         );
     }
     command
@@ -1699,7 +1691,7 @@ fn decode_record_field(
         .get(field)
         .and_then(Value::as_str)
         .ok_or_else(|| run_protocol(host, format!("run response omitted {field}")))?;
-    let bytes = base64::engine::general_purpose::STANDARD
+    let bytes = general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| run_protocol(host, format!("run {field} is not valid base64")))?;
     let record = RunRecord::decode(&bytes)

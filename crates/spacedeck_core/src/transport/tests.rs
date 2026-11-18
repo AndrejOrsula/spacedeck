@@ -1,18 +1,26 @@
-use super::{
-    Host, LocalProcessContext, LocalTransport, Transport, TransportError, finalize_bounded_bytes,
-    read_bounded, read_bounded_streaming, retain_bounded_bytes, utf8_lossy_owned,
-};
+use super::{Host, LocalProcessContext, LocalTransport, Transport, TransportError};
+use crate::contract;
+use crate::contract::Stream;
 use crate::render::{Script, WireCommand};
+use std::env;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+use tokio::{io, time};
 
 #[test]
 fn finished_output_decodes_in_place_and_lossily_only_when_invalid() {
     let valid = "naïve output\n".as_bytes().to_vec();
     let address = valid.as_ptr();
-    let text = utf8_lossy_owned(valid);
+    let text = super::utf8_lossy_owned(valid);
     assert_eq!(text, "naïve output\n");
     assert_eq!(text.as_ptr(), address, "valid output was copied");
-    assert_eq!(utf8_lossy_owned(vec![b'a', 0xff, b'b']), "a\u{fffd}b");
+    assert_eq!(
+        super::utf8_lossy_owned(vec![b'a', 0xff, b'b']),
+        "a\u{fffd}b"
+    );
 }
 
 fn host(name: &str) -> Host {
@@ -86,33 +94,27 @@ pub(crate) async fn conformance_a_hostile_argument_arrives_intact(t: &dyn Transp
 macro_rules! conformance_suite {
     ($name:ident, $make:expr) => {
         mod $name {
-            use super::{
-                LocalTransport, conformance_a_command_runs_and_reports_its_output,
-                conformance_a_failing_command_reports_its_code,
-                conformance_a_hostile_argument_arrives_intact,
-                conformance_standard_error_is_kept_separate,
-                conformance_standard_input_reaches_the_command,
-            };
+            use super::LocalTransport;
 
             #[tokio::test]
             async fn a_command_runs_and_reports_its_output() {
-                conformance_a_command_runs_and_reports_its_output(&$make).await;
+                super::conformance_a_command_runs_and_reports_its_output(&$make).await;
             }
             #[tokio::test]
             async fn a_failing_command_reports_its_code() {
-                conformance_a_failing_command_reports_its_code(&$make).await;
+                super::conformance_a_failing_command_reports_its_code(&$make).await;
             }
             #[tokio::test]
             async fn standard_error_is_kept_separate() {
-                conformance_standard_error_is_kept_separate(&$make).await;
+                super::conformance_standard_error_is_kept_separate(&$make).await;
             }
             #[tokio::test]
             async fn standard_input_reaches_the_command() {
-                conformance_standard_input_reaches_the_command(&$make).await;
+                super::conformance_standard_input_reaches_the_command(&$make).await;
             }
             #[tokio::test]
             async fn a_hostile_argument_arrives_intact() {
-                conformance_a_hostile_argument_arrives_intact(&$make).await;
+                super::conformance_a_hostile_argument_arrives_intact(&$make).await;
             }
         }
     };
@@ -125,7 +127,7 @@ fn retained_output_is_a_prefix_for_every_chunk_partition() {
     for text in ["", "abc", "ab€cd", "aé中🦀z"] {
         for cap in 0..=text.len() + 1 {
             let mut expected = text.to_owned();
-            let expected_truncation = crate::contract::truncate_utf8(&mut expected, cap);
+            let expected_truncation = contract::truncate_utf8(&mut expected, cap);
             for first in 0..=text.len() {
                 for second in first..=text.len() {
                     let mut buffer = Vec::new();
@@ -135,10 +137,10 @@ fn retained_output_is_a_prefix_for_every_chunk_partition() {
                         &text.as_bytes()[first..second],
                         &text.as_bytes()[second..],
                     ] {
-                        truncated |= retain_bounded_bytes(&mut buffer, chunk, cap);
+                        truncated |= super::retain_bounded_bytes(&mut buffer, chunk, cap);
                         assert!(buffer.len() <= cap);
                     }
-                    truncated |= finalize_bounded_bytes(&mut buffer);
+                    truncated |= super::finalize_bounded_bytes(&mut buffer);
                     assert_eq!(
                         buffer,
                         expected.as_bytes(),
@@ -154,17 +156,17 @@ fn retained_output_is_a_prefix_for_every_chunk_partition() {
 #[tokio::test]
 async fn bounded_readers_never_refill_a_cut_scalar() {
     for streaming in [false, true] {
-        let (mut writer, reader) = tokio::io::duplex(1);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (mut writer, reader) = io::duplex(1);
+        let (tx, mut rx) = mpsc::channel(16);
         let write = async move {
             writer.write_all("ab€cd".as_bytes()).await.unwrap();
         };
         let read = async move {
             if streaming {
-                read_bounded_streaming(reader, 3, tx, crate::contract::Stream::Stdout).await
+                super::read_bounded_streaming(reader, 3, tx, Stream::Stdout).await
             } else {
                 drop(tx);
-                read_bounded(reader, 3).await
+                super::read_bounded(reader, 3).await
             }
         };
         let ((), output) = tokio::join!(write, read);
@@ -179,9 +181,9 @@ async fn bounded_readers_never_refill_a_cut_scalar() {
 
 fn production_local() -> LocalTransport {
     LocalTransport::new().with_process_context(LocalProcessContext {
-        home: std::env::var_os("HOME").unwrap().into(),
+        home: env::var_os("HOME").unwrap().into(),
         user: "fixture".to_owned(),
-        path: std::env::var("PATH").unwrap(),
+        path: env::var("PATH").unwrap(),
         lang: "C.UTF-8".to_owned(),
         tmpdir: spacedeck_test_support::scratch_root(),
         term: None,
@@ -195,8 +197,8 @@ async fn assert_duplex_execution(streaming: bool) {
     let input = vec![b'y'; 131_072];
     let t = production_local();
     let h = host("h");
-    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let (tx, mut rx) = mpsc::channel(16);
+    let output = time::timeout(Duration::from_secs(5), async {
         if streaming {
             t.exec_streaming_with_limit(&h, command, Some(&input), tx, 8)
                 .await
@@ -216,8 +218,8 @@ async fn assert_duplex_execution(streaming: bool) {
     let mut stderr = String::new();
     while let Some(chunk) = rx.recv().await {
         match chunk.stream {
-            crate::contract::Stream::Stdout => stdout.push_str(&chunk.text),
-            crate::contract::Stream::Stderr => stderr.push_str(&chunk.text),
+            Stream::Stdout => stdout.push_str(&chunk.text),
+            Stream::Stderr => stderr.push_str(&chunk.text),
         }
     }
     assert_eq!(
@@ -252,10 +254,10 @@ async fn local_streaming_execution_drains_while_writing_stdin() {
 async fn closed_stream_receivers_do_not_block_duplex_execution() {
     let t = production_local();
     let input = vec![b'x'; 131_072];
-    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let (tx, rx) = mpsc::channel(1);
     drop(rx);
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+    let output = time::timeout(
+        Duration::from_secs(5),
         t.exec_streaming_with_limit(&host("h"), "cat", Some(&input), tx, 8),
     )
     .await
@@ -273,7 +275,7 @@ async fn cancelling_local_io_terminates_and_reaps_the_owned_child() {
     let h = host("h");
     let input = vec![b'x'; 131_072];
     let pid = {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(1);
         let execution = t.exec_streaming_with_limit(
             &h,
             "exec python3 -c 'import os,time; print(os.getpid(), flush=True); time.sleep(30)'",
@@ -285,15 +287,15 @@ async fn cancelling_local_io_terminates_and_reaps_the_owned_child() {
         let chunk = tokio::select! {
             output = &mut execution => panic!("child exited before cancellation: {output:?}"),
             chunk = rx.recv() => chunk.unwrap(),
-            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("child did not start"),
+            () = time::sleep(Duration::from_secs(5)) => panic!("child did not start"),
         };
         chunk.text.trim().parse::<u32>().unwrap()
         // Dropping execution closes its pipes and kills only its direct
         // owned child. Tokio retains reaping responsibility.
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    time::timeout(Duration::from_secs(5), async {
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

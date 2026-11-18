@@ -10,7 +10,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::app::View;
+use crate::app::{App, View};
+use crate::ops;
+use crate::ops::{
+    Cancelled, ResumeAnswer, ResumeLivenessError, SubmitAnswer, WatchLifecycle, Woken,
+};
 
 /// When each view last had a good answer, so a failure can say how old what
 /// is on screen is.
@@ -50,16 +54,16 @@ impl Freshness {
 /// applied, a placement counts jobs, running and unplaced, and the server's
 /// note (drain warnings included) follows. The run id leads when there is one.
 #[must_use]
-pub fn submit_status(answer: &crate::ops::SubmitAnswer) -> String {
+pub fn submit_status(answer: &SubmitAnswer) -> String {
     let (status, run_id) = match answer {
-        crate::ops::SubmitAnswer::Already(answer) => (
+        SubmitAnswer::Already(answer) => (
             format!(
                 "submit {} already applied: {}",
                 answer.manifest_id, answer.note
             ),
             answer.run_id.as_deref(),
         ),
-        crate::ops::SubmitAnswer::Placed(answer) => (
+        SubmitAnswer::Placed(answer) => (
             format!(
                 "submit {}: {} job(s), {} running, {} unplaced{}",
                 answer.manifest_id,
@@ -81,9 +85,9 @@ pub fn submit_status(answer: &crate::ops::SubmitAnswer) -> String {
 /// The status line for a resume's answer, preview or placement, with the
 /// run id first and any liveness errors last.
 #[must_use]
-pub fn resume_status(answer: &crate::ops::ResumeAnswer) -> String {
+pub fn resume_status(answer: &ResumeAnswer) -> String {
     let (status, run_id, errors) = match answer {
-        crate::ops::ResumeAnswer::Preview(answer) => (
+        ResumeAnswer::Preview(answer) => (
             format!(
                 "resume {}: {} remaining, {} already placed",
                 answer.manifest_id, answer.remaining, answer.already_placed
@@ -91,7 +95,7 @@ pub fn resume_status(answer: &crate::ops::ResumeAnswer) -> String {
             answer.run_id.as_deref(),
             &answer.liveness_errors,
         ),
-        crate::ops::ResumeAnswer::Placed(answer) => (
+        ResumeAnswer::Placed(answer) => (
             format!(
                 "resume {}: {} remaining, {} running, {} unplaced{}",
                 answer.manifest_id,
@@ -118,11 +122,8 @@ fn prepend_run_identity(mut status: String, run_id: Option<&str>) -> String {
     status
 }
 
-fn append_resume_liveness(
-    mut status: String,
-    errors: &[crate::ops::ResumeLivenessError],
-) -> String {
-    if let Some(detail) = crate::ops::resume_liveness_detail(errors) {
+fn append_resume_liveness(mut status: String, errors: &[ResumeLivenessError]) -> String {
+    if let Some(detail) = ops::resume_liveness_detail(errors) {
         status.push_str("; liveness error ");
         status.push_str(&detail);
     }
@@ -131,17 +132,17 @@ fn append_resume_liveness(
 
 /// A watch lifecycle as the word both cockpits print.
 #[must_use]
-pub fn watch_lifecycle_text(lifecycle: crate::ops::WatchLifecycle) -> &'static str {
+pub fn watch_lifecycle_text(lifecycle: WatchLifecycle) -> &'static str {
     match lifecycle {
-        crate::ops::WatchLifecycle::Starting => "starting",
-        crate::ops::WatchLifecycle::Running => "running",
-        crate::ops::WatchLifecycle::Detached => "detached",
-        crate::ops::WatchLifecycle::Unsupervised => "unsupervised",
-        crate::ops::WatchLifecycle::Stopping => "stopping",
-        crate::ops::WatchLifecycle::Completed => "completed",
-        crate::ops::WatchLifecycle::Failed => "failed",
-        crate::ops::WatchLifecycle::Cancelled => "cancelled",
-        crate::ops::WatchLifecycle::Expired => "expired",
+        WatchLifecycle::Starting => "starting",
+        WatchLifecycle::Running => "running",
+        WatchLifecycle::Detached => "detached",
+        WatchLifecycle::Unsupervised => "unsupervised",
+        WatchLifecycle::Stopping => "stopping",
+        WatchLifecycle::Completed => "completed",
+        WatchLifecycle::Failed => "failed",
+        WatchLifecycle::Cancelled => "cancelled",
+        WatchLifecycle::Expired => "expired",
     }
 }
 
@@ -151,7 +152,7 @@ pub fn watch_lifecycle_text(lifecycle: crate::ops::WatchLifecycle) -> &'static s
 /// could not be asked: a partial cancel never reads as a complete
 /// one, in either cockpit.
 #[must_use]
-pub fn cancel_status(answer: &crate::ops::Cancelled) -> String {
+pub fn cancel_status(answer: &Cancelled) -> String {
     use std::fmt::Write as _;
     let summary = &answer.summary;
     // Stopped out of asked, not "signalled": every row was counted as
@@ -195,7 +196,7 @@ pub fn cancel_status(answer: &crate::ops::Cancelled) -> String {
 /// The status line for a wake's answer: local packets and relay outcomes in
 /// one count, so a relay-only wake does not read as nothing sent.
 #[must_use]
-pub fn wake_status(answer: &crate::ops::Woken) -> String {
+pub fn wake_status(answer: &Woken) -> String {
     let local_total = answer.sent.len();
     let local_sent = answer.sent.iter().filter(|packet| packet.sent).count();
     // The server's summary counts relay outcomes; with no relay it is empty,
@@ -211,7 +212,7 @@ pub fn wake_status(answer: &crate::ops::Woken) -> String {
 }
 
 /// Whether any packet or relay of a wake failed, or the server said so.
-fn wake_failed(answer: &crate::ops::Woken) -> bool {
+fn wake_failed(answer: &Woken) -> bool {
     let failed = answer.sent.iter().filter(|packet| !packet.sent).count()
         + answer.summary.failed
         + answer.summary.unreachable
@@ -222,7 +223,7 @@ fn wake_failed(answer: &crate::ops::Woken) -> bool {
 /// Shows a completed cancel the way both cockpits do: the status line, and the
 /// alarm when the cancel was partial, so a partial outcome never looks like a
 /// clean success. Each face clears its own plan state first.
-pub fn show_cancelled(app: &mut crate::app::App, answer: &crate::ops::Cancelled) {
+pub fn show_cancelled(app: &mut App, answer: &Cancelled) {
     if answer.ok {
         app.status = cancel_status(answer);
     } else {
@@ -232,7 +233,7 @@ pub fn show_cancelled(app: &mut crate::app::App, answer: &crate::ops::Cancelled)
 
 /// Shows a completed wake the way both cockpits do, with the alarm when a
 /// packet or relay failed.
-pub fn show_woken(app: &mut crate::app::App, answer: &crate::ops::Woken) {
+pub fn show_woken(app: &mut App, answer: &Woken) {
     if wake_failed(answer) {
         app.fail(wake_status(answer));
     } else {
@@ -243,6 +244,8 @@ pub fn show_woken(app: &mut crate::app::App, answer: &crate::ops::Woken) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::Woken;
+    use spacedeck::contract::Summary;
 
     /// A view that never had a good answer says only what failed; one that
     /// did says how old the rows still on screen are, in whole seconds of the
@@ -275,12 +278,12 @@ mod tests {
     /// are what was sent, and the line counts them.
     #[test]
     fn a_relay_only_wake_counts_the_relay_outcomes() {
-        let answer = crate::ops::Woken {
+        let answer = Woken {
             schema: "spacedeck.wake.v1".to_owned(),
             ok: true,
             sent: Vec::new(),
             relayed: Vec::new(),
-            summary: spacedeck::contract::Summary {
+            summary: Summary {
                 total: 2,
                 ok: 2,
                 failed: 0,

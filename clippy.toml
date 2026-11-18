@@ -2,3 +2,11 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# Google Rust Style Guide: a panic is a bug, not an error to recover
+# from, so production code never catches one. A test that asserts a panic, or
+# must clean up after one, names its use with `#[expect]`.
+disallowed-methods = [
+    { path = "std::panic::catch_unwind", reason = "panics are bugs; return a Result instead" },
+    { path = "futures::future::FutureExt::catch_unwind", reason = "panics are bugs; return a Result instead" },
+]

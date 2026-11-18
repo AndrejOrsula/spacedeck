@@ -6,10 +6,12 @@
 use std::sync::Mutex;
 
 use base64::Engine as _;
+use base64::engine::general_purpose;
 use serde_json::json;
 use spacedeck_core::inventory::Host;
 use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck_core::workflow::{self, Acquire, Context};
+use spacedeck_core::workflow::{Acquire, Context};
+use spacedeck_core::{render, workflow};
 
 struct Recording {
     outcome: ExecOutcome,
@@ -294,7 +296,7 @@ fn guard_preserves_argv_without_shell_interpretation() {
     assert!(workflow::guarded_argv(&context(), "stage", &["bad\0arg".into()]).is_err());
     let path = workflow::rsync_path(&context(), "delivery").unwrap();
     assert!(path.ends_with(" spacedeck-workflow"));
-    assert!(path.len() <= spacedeck_core::render::WIRE_ARG_CEILING);
+    assert!(path.len() <= render::WIRE_ARG_CEILING);
 }
 
 #[test]
@@ -305,9 +307,7 @@ fn guarded_argv_binds_external_work_policy_in_context() {
         workflow::guarded_argv_with_external_work(&context(), "stage", &argv, true).unwrap();
 
     let decode = |wrapped: &[String]| {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&wrapped[4])
-            .unwrap();
+        let bytes = general_purpose::STANDARD.decode(&wrapped[4]).unwrap();
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
     };
     assert_eq!(decode(&process_only)["stage_id"], "stage");

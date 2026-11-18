@@ -7,10 +7,14 @@ use clap::Args;
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::inventory::Host;
 use spacedeck::jobs::JobClient;
-use spacedeck::session::{self, Backend};
+use spacedeck::session;
+use spacedeck::session::Backend;
 
-use super::shared::{backend_hint, locate};
+use super::shared;
 use crate::error::CliError;
+use spacedeck::{contract, transport};
+use std::io;
+use tokio::{signal, time};
 
 /// How much of a pane one peek returns, in lines.
 const DEFAULT_PEEK_LINES: u32 = 200;
@@ -92,7 +96,7 @@ impl WatchSessionEvent {
     /// Builds a pane record with the public schema identifier.
     pub(super) fn pane(host: &str, session: &str, backend: Backend, pane: &[u8]) -> Self {
         Self::Pane {
-            schema: spacedeck::contract::SCHEMA.to_owned(),
+            schema: contract::SCHEMA.to_owned(),
             host: host.to_owned(),
             session: session.to_owned(),
             backend: backend.as_str().to_owned(),
@@ -103,7 +107,7 @@ impl WatchSessionEvent {
     /// Builds the read-error close record.
     pub(super) fn error(error: CliError) -> Self {
         Self::Summary {
-            schema: spacedeck::contract::SCHEMA.to_owned(),
+            schema: contract::SCHEMA.to_owned(),
             ok: false,
             error: Some(error.message),
             code: error.code,
@@ -116,7 +120,7 @@ impl WatchSessionEvent {
     /// Builds the Ctrl-C close record.
     pub(super) fn cancelled() -> Self {
         Self::Summary {
-            schema: spacedeck::contract::SCHEMA.to_owned(),
+            schema: contract::SCHEMA.to_owned(),
             ok: false,
             error: None,
             code: None,
@@ -172,7 +176,7 @@ pub struct WatchSessionArgs {
 /// A malformed target, an unknown session, or a transport failure.
 pub async fn peek(cli: &crate::Cli, args: &PeekArgs, hosts: &[Host]) -> Result<ExitCode, CliError> {
     let (host_name, session_name) = session::split_target(&args.target)?;
-    let hint = backend_hint(args.backend.as_deref())?;
+    let hint = shared::backend_hint(args.backend.as_deref())?;
     let (config, _) = crate::load(cli)?;
     let transport = crate::transport(&config, false);
     let client = JobClient::new(&transport);
@@ -180,15 +184,14 @@ pub async fn peek(cli: &crate::Cli, args: &PeekArgs, hosts: &[Host]) -> Result<E
     // One deadline over the lookup and the pane read, as the core's
     // `peek_session` applies for the other faces: a host whose multiplexer
     // never answers is a typed timeout, not a command that never returns.
-    let (backend, pane) =
-        spacedeck::transport::within(host_name, config.defaults.telemetry_timeout, async {
-            let (host, backend) = locate(&client, hosts, host_name, session_name, hint).await?;
-            let pane = client
-                .peek(&host, backend, session_name, args.lines)
-                .await?;
-            Ok::<_, CliError>((backend, pane))
-        })
-        .await?;
+    let (backend, pane) = transport::within(host_name, config.defaults.telemetry_timeout, async {
+        let (host, backend) = shared::locate(&client, hosts, host_name, session_name, hint).await?;
+        let pane = client
+            .peek(&host, backend, session_name, args.lines)
+            .await?;
+        Ok::<_, CliError>((backend, pane))
+    })
+    .await?;
     emit(cli, host_name, session_name, backend, &pane);
     Ok(ExitCode::Success)
 }
@@ -209,7 +212,7 @@ pub async fn watch_session(
     hosts: &[Host],
 ) -> Result<ExitCode, CliError> {
     let (host_name, session_name) = session::split_target(&args.target)?;
-    let hint = backend_hint(args.backend.as_deref())?;
+    let hint = shared::backend_hint(args.backend.as_deref())?;
     let (config, _) = crate::load(cli)?;
     let transport = crate::transport(&config, false);
     let client = JobClient::new(&transport);
@@ -220,7 +223,7 @@ pub async fn watch_session(
     // Keep one listener for the whole watch. Creating it inside the interval
     // leaves lookup and pane reads with the signal's default disposition, and
     // recreating it each round leaves a gap in which Ctrl-C is lost.
-    let interrupted = tokio::signal::ctrl_c();
+    let interrupted = signal::ctrl_c();
     tokio::pin!(interrupted);
 
     let (host, backend) = tokio::select! {
@@ -231,10 +234,10 @@ pub async fn watch_session(
             }
             return Ok(ExitCode::Cancelled);
         }
-        result = spacedeck::transport::within(
+        result = transport::within(
             host_name,
             deadline,
-            locate(&client, hosts, host_name, session_name, hint),
+            shared::locate(&client, hosts, host_name, session_name, hint),
         ) => result?,
     };
 
@@ -248,7 +251,7 @@ pub async fn watch_session(
                 }
                 return Ok(ExitCode::Cancelled);
             }
-            result = spacedeck::transport::within(
+            result = transport::within(
                 host_name,
                 deadline,
                 client.peek(&host, backend, session_name, args.lines),
@@ -283,7 +286,7 @@ pub async fn watch_session(
                 }
                 return Ok(ExitCode::Cancelled);
             }
-            () = tokio::time::sleep(WATCH_INTERVAL) => {}
+            () = time::sleep(WATCH_INTERVAL) => {}
         }
     }
 }
@@ -304,7 +307,7 @@ fn emit(cli: &crate::Cli, host: &str, name: &str, backend: Backend, pane: &[u8])
         // On stderr, so a caller piping the pane somewhere still gets only it.
         eprintln!("spacedeck: {host}/{name} has an empty pane");
     } else {
-        let mut out = std::io::stdout();
+        let mut out = io::stdout();
         let _ = out.write_all(pane);
         let _ = out.write_all(b"\n");
         let _ = out.flush();

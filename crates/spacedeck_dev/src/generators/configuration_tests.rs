@@ -1,11 +1,10 @@
-use super::{
-    ConfigurationReference, SCANNED, SECTIONS, delink, doc_comment, field_required, type_name,
-};
+use super::{ConfigurationReference, SCANNED, SECTIONS};
 use crate::generated_doc::GeneratedDoc;
+use syn::ItemStruct;
 
 #[test]
 fn required_fields_follow_serde_defaults_and_option_types() {
-    let item: syn::ItemStruct = syn::parse_quote! {
+    let item: ItemStruct = syn::parse_quote! {
         struct Example {
             required: String,
             optional: Option<String>,
@@ -16,15 +15,17 @@ fn required_fields_follow_serde_defaults_and_option_types() {
         }
     };
     let fields: Vec<_> = item.fields.iter().collect();
-    assert!(field_required(&item.attrs, fields[0]).unwrap());
+    assert!(super::field_required(&item.attrs, fields[0]).unwrap());
     for field in &fields[1..] {
-        assert!(!field_required(&item.attrs, field).unwrap());
+        assert!(!super::field_required(&item.attrs, field).unwrap());
     }
-    let defaulted: syn::ItemStruct = syn::parse_quote! {
+    let defaulted: ItemStruct = syn::parse_quote! {
         #[serde(default, deny_unknown_fields)]
         struct Example { required: String }
     };
-    assert!(!field_required(&defaulted.attrs, defaulted.fields.iter().next().unwrap()).unwrap());
+    assert!(
+        !super::field_required(&defaulted.attrs, defaulted.fields.iter().next().unwrap()).unwrap()
+    );
 }
 
 #[test]
@@ -85,21 +86,24 @@ fn the_defaults_block_parses_back_as_configuration() {
 #[test]
 fn a_rustdoc_link_does_not_reach_the_page() {
     assert_eq!(
-        delink("see [`SyncError::VerifyOnPush`] for why"),
+        super::delink("see [`SyncError::VerifyOnPush`] for why"),
         "see SyncError::VerifyOnPush for why"
     );
-    assert_eq!(delink("a [link](http://example.com) here"), "a link here");
-    assert_eq!(delink("nothing to do"), "nothing to do");
+    assert_eq!(
+        super::delink("a [link](http://example.com) here"),
+        "a link here"
+    );
+    assert_eq!(super::delink("nothing to do"), "nothing to do");
 }
 
 #[test]
 fn toml_table_headers_survive_delinking_in_inline_and_fenced_code() {
     assert_eq!(
-        delink("set `[hooks]` and `[usage]` in config.toml"),
+        super::delink("set `[hooks]` and `[usage]` in config.toml"),
         "set `[hooks]` and `[usage]` in config.toml"
     );
 
-    let item: syn::ItemStruct = syn::parse_str(
+    let item: ItemStruct = syn::parse_str(
         r"
         struct Example {
             /// A TOML example.
@@ -115,7 +119,7 @@ fn toml_table_headers_survive_delinking_in_inline_and_fenced_code() {
     .unwrap();
     let field = item.fields.iter().next().unwrap();
     assert_eq!(
-        doc_comment(&field.attrs).unwrap(),
+        super::doc_comment(&field.attrs).unwrap(),
         "A TOML example.\n\n```toml\n[hooks]\njob_done = []\n```"
     );
 }
@@ -156,9 +160,9 @@ fn fenced_toml_examples_leave_table_cells_and_parse_as_toml() {
 #[test]
 fn an_option_is_unwrapped_because_every_key_is_optional() {
     let ty: syn::Type = syn::parse_str("Option<String>").unwrap();
-    assert_eq!(type_name(&ty), "String");
+    assert_eq!(super::type_name(&ty), "String");
     let ty: syn::Type = syn::parse_str("Vec<String>").unwrap();
-    assert_eq!(type_name(&ty), "Vec<String>");
+    assert_eq!(super::type_name(&ty), "Vec<String>");
 }
 
 #[test]

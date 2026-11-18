@@ -2,33 +2,46 @@
 
 use super::executor::RefreshMode;
 use super::{
-    MAX_QUEUED_REVOKES, NO_TOKEN_STATUS, PENDING_TOKEN_ATTRIBUTE, REVOKE_QUEUE_DROPPED, TOKEN_KEY,
-    WATCH_CONTROL_ATTRIBUTE,
+    EffectContext, MAX_QUEUED_REVOKES, NO_TOKEN_STATUS, PENDING_TOKEN_ATTRIBUTE,
+    REVOKE_QUEUE_DROPPED, RequestSlot, TOKEN_KEY, WATCH_CONTROL_ATTRIBUTE,
 };
-use crate::absorb::absorb_browser_answer;
-use crate::execute::{BrowserAnswer, browser_manifest, execute_effect};
+use crate::execute::BrowserAnswer;
 use crate::executor::EffectExecutor;
-use crate::frame::{EINK_REPAINT_MS, EinkThrottle, FramePacing, paint};
-use crate::keys::translate;
-use crate::page::{
-    THEME_KEY, browser_watch_control_id, eink_requested, page_credentials, query_value,
-};
+use crate::frame::{EINK_REPAINT_MS, EinkThrottle, FramePacing};
+use crate::page::THEME_KEY;
 use crate::plans::{
     PendingPlan, PendingPlans, answer_plan_token, held_plan_tokens, pending_has_token,
 };
 use crate::requests::{RequestTicket, SelectionSnapshot, shared_request_kind};
+use crate::{absorb, execute, frame, keys, page};
+use futures::channel::oneshot;
 use ratzilla::event::{KeyCode, KeyEvent};
+use ratzilla::ratatui::Terminal;
+use ratzilla::ratatui::backend::TestBackend;
+use spacedeck::contract::Summary;
+use spacedeck::job::JobStatus;
+use spacedeck::session::Backend;
 use spacedeck::telemetry::{GpuSample, HostSample};
+use spacedeck_tui::adapter::Freshness;
+use spacedeck_tui::app::{Face, Overlay};
 use spacedeck_tui::ops::{
-    CannedOps, Gated, JobListing, JobRow, Listing, Plan, ResumeAnswer, ResumeRequest,
-    WatchControlRequest, WatchLifecycle, WatchStopped,
+    CancelAnswer, CancelRequest, CannedOps, GangWatchSnapshot, Gated, JobListing, JobRow, Listing,
+    LogChunk, OpsError, OpsFuture, Plan, ResumeAnswer, ResumeLivenessError, ResumePreview,
+    ResumeRequest, RunAnswer, RunRow, SyncRow, Trends, WakeAnswer, WakeRequest,
+    WatchControlRequest, WatchLifecycle, WatchStartAnswer, WatchStartRequest, WatchStarted,
+    WatchStopped,
 };
-use spacedeck_tui::{App, Effect, FleetOps, Key, View};
+use spacedeck_tui::{App, Effect, FleetOps, Key, View, app, ops, view};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen_futures::js_sys::Promise;
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
+use web_sys::{
+    Event, EventTarget, HtmlElement, HtmlTextAreaElement, KeyboardEvent, KeyboardEventInit, Storage,
+};
 
 mod plans;
 mod remote_timeout;
@@ -94,12 +107,12 @@ extern "C" {
 }
 
 struct LocalStorageSnapshot {
-    storage: web_sys::Storage,
+    storage: Storage,
     entries: Vec<(String, String)>,
 }
 
 impl LocalStorageSnapshot {
-    fn capture(storage: &web_sys::Storage) -> Self {
+    fn capture(storage: &Storage) -> Self {
         let mut entries = Vec::new();
         for index in 0..storage.length().expect("storage length is readable") {
             let Some(key) = storage.key(index).expect("storage key is readable") else {
@@ -133,7 +146,7 @@ struct TokenStorageWriteOverride {
 }
 
 impl TokenStorageWriteOverride {
-    fn install(storage: &web_sys::Storage) -> Self {
+    fn install(storage: &Storage) -> Self {
         let storage: wasm_bindgen::JsValue = storage.clone().into();
         let descriptor = capture_storage_set_item_descriptor(&storage);
         let state = fail_token_storage_set_item(&storage);
@@ -170,7 +183,7 @@ impl Drop for TokenStorageWriteOverride {
 
 /// The page's storage, cleared: every test below starts from a page that
 /// has never been visited.
-fn fresh_storage() -> web_sys::Storage {
+fn fresh_storage() -> Storage {
     let storage = web_sys::window()
         .expect("a window")
         .local_storage()
@@ -197,22 +210,28 @@ fn set_query(query: &str) {
 
 #[wasm_bindgen_test]
 fn a_query_string_is_read_by_key_and_not_by_prefix() {
-    assert_eq!(query_value("?token=abc", "token"), Some("abc"));
-    assert_eq!(query_value("token=abc", "token"), Some("abc"));
-    assert_eq!(query_value("?theme=eink&token=abc", "token"), Some("abc"));
-    assert_eq!(query_value("?theme=eink&token=abc", "theme"), Some("eink"));
-    assert_eq!(query_value("?theme=", "theme"), Some(""));
+    assert_eq!(page::query_value("?token=abc", "token"), Some("abc"));
+    assert_eq!(page::query_value("token=abc", "token"), Some("abc"));
+    assert_eq!(
+        page::query_value("?theme=eink&token=abc", "token"),
+        Some("abc")
+    );
+    assert_eq!(
+        page::query_value("?theme=eink&token=abc", "theme"),
+        Some("eink")
+    );
+    assert_eq!(page::query_value("?theme=", "theme"), Some(""));
     // A key that is a prefix of the one asked for is not it, and neither is
     // one that only appears inside a value.
-    assert_eq!(query_value("?tokenish=abc", "token"), None);
-    assert_eq!(query_value("?next=/?token=abc", "token"), None);
-    assert_eq!(query_value("", "token"), None);
+    assert_eq!(page::query_value("?tokenish=abc", "token"), None);
+    assert_eq!(page::query_value("?next=/?token=abc", "token"), None);
+    assert_eq!(page::query_value("", "token"), None);
 }
 
 /// An executor with no server behind it, over a fresh `App`.
 fn tokenless_runtime() -> (Rc<RefCell<App>>, super::EffectExecutor) {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     let app = Rc::new(RefCell::new(initial));
     let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
     (app, runtime)
@@ -226,17 +245,17 @@ fn browser_job(id: &str) -> JobRow {
         tag: None,
         manifest: Some("sweep".to_owned()),
         gang: None,
-        status: spacedeck::job::JobStatus::Running,
+        status: JobStatus::Running,
         liveness_error: Some("process_group_liveness_unknown".to_owned()),
     }
 }
 
 fn jobs_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectExecutor) {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     initial.view = View::Jobs;
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(source);
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     (app, runtime)
 }
@@ -288,17 +307,14 @@ fn assert_token_storage_warning(app: &App) {
     }
 }
 
-fn stored_browser_token(storage: &web_sys::Storage) -> Option<String> {
+fn stored_browser_token(storage: &Storage) -> Option<String> {
     storage.get_item(TOKEN_KEY).expect("storage reads work")
 }
 
 fn browser_frame_at(app: &App, width: u16, height: u16) -> String {
-    let mut terminal = ratzilla::ratatui::Terminal::new(
-        ratzilla::ratatui::backend::TestBackend::new(width, height),
-    )
-    .expect("test terminal");
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
     terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
+        .draw(|frame| view::draw(frame, app))
         .expect("test frame");
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
@@ -323,20 +339,20 @@ struct RecordingOps {
     stopped: Rc<RefCell<Vec<WatchControlRequest>>>,
     stop_error: Rc<Cell<bool>>,
     stop_detached: Rc<Cell<bool>>,
-    stop_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
-    starts: Rc<RefCell<Vec<spacedeck_tui::ops::WatchStartRequest>>>,
-    start_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
-    start_snapshot: Rc<RefCell<Option<spacedeck_tui::ops::GangWatchSnapshot>>>,
+    stop_release: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    starts: Rc<RefCell<Vec<WatchStartRequest>>>,
+    start_release: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    start_snapshot: Rc<RefCell<Option<GangWatchSnapshot>>>,
     resumes: Rc<RefCell<Vec<ResumeRequest>>>,
     resume_fails: Rc<Cell<bool>>,
     revoke_transient_failures: Rc<Cell<usize>>,
     fleet_calls: Rc<Cell<usize>>,
-    fleet_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
-    fleet_started: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
-    jobs_result: Rc<RefCell<Option<Result<JobListing, spacedeck_tui::ops::OpsError>>>>,
+    fleet_release: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    fleet_started: Rc<RefCell<Option<oneshot::Sender<()>>>>,
+    jobs_result: Rc<RefCell<Option<Result<JobListing, OpsError>>>>,
     jobs_calls: Rc<Cell<usize>>,
-    jobs_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
-    jobs_started: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
+    jobs_release: Rc<RefCell<Option<oneshot::Receiver<()>>>>,
+    jobs_started: Rc<RefCell<Option<oneshot::Sender<()>>>>,
 }
 
 impl RecordingOps {
@@ -375,20 +391,15 @@ impl RecordingOps {
         )
     }
 
-    fn watch_next_fleet_call(&self) -> futures::channel::oneshot::Receiver<()> {
-        let (sender, receiver) = futures::channel::oneshot::channel();
+    fn watch_next_fleet_call(&self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
         *self.fleet_started.borrow_mut() = Some(sender);
         receiver
     }
 }
 
 impl FleetOps for RecordingOps {
-    fn fleet(
-        &self,
-    ) -> spacedeck_tui::ops::OpsFuture<
-        '_,
-        Result<Vec<spacedeck::telemetry::HostSample>, spacedeck_tui::ops::OpsError>,
-    > {
+    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
         let calls = Rc::clone(&self.fleet_calls);
         let started = self.fleet_started.borrow_mut().take();
         let release = self.fleet_release.borrow_mut().take();
@@ -405,23 +416,11 @@ impl FleetOps for RecordingOps {
         })
     }
 
-    fn jobs(
-        &self,
-        all: bool,
-    ) -> spacedeck_tui::ops::OpsFuture<
-        '_,
-        Result<
-            spacedeck_tui::ops::Listing<spacedeck_tui::ops::JobRow>,
-            spacedeck_tui::ops::OpsError,
-        >,
-    > {
+    fn jobs(&self, all: bool) -> OpsFuture<'_, Result<ops::Listing<ops::JobRow>, OpsError>> {
         self.canned.jobs(all)
     }
 
-    fn jobs_with_diagnostics(
-        &self,
-        all: bool,
-    ) -> spacedeck_tui::ops::OpsFuture<'_, Result<JobListing, spacedeck_tui::ops::OpsError>> {
+    fn jobs_with_diagnostics(&self, all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
         let result = self.jobs_result.borrow_mut().take();
         let calls = Rc::clone(&self.jobs_calls);
         let started = self.jobs_started.borrow_mut().take();
@@ -447,14 +446,11 @@ impl FleetOps for RecordingOps {
         job: &'a str,
         offset: u64,
         stderr: bool,
-    ) -> spacedeck_tui::ops::OpsFuture<
-        'a,
-        Result<spacedeck_tui::ops::LogChunk, spacedeck_tui::ops::OpsError>,
-    > {
+    ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
         self.canned.logs(job, offset, stderr)
     }
 
-    fn sync_profiles(&self) -> Vec<spacedeck_tui::ops::SyncRow> {
+    fn sync_profiles(&self) -> Vec<SyncRow> {
         self.canned.sync_profiles()
     }
 
@@ -464,20 +460,14 @@ impl FleetOps for RecordingOps {
         command: &'a [String],
         cwd: Option<&'a str>,
         env: &'a [String],
-    ) -> spacedeck_tui::ops::OpsFuture<
-        'a,
-        Result<spacedeck_tui::ops::RunAnswer, spacedeck_tui::ops::OpsError>,
-    > {
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         self.canned.run(host_set, command, cwd, env)
     }
 
     fn cancel<'a>(
         &'a self,
-        request: &'a spacedeck_tui::ops::CancelRequest,
-    ) -> spacedeck_tui::ops::OpsFuture<
-        'a,
-        Result<spacedeck_tui::ops::CancelAnswer, spacedeck_tui::ops::OpsError>,
-    > {
+        request: &'a CancelRequest,
+    ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
         self.canned.cancel(request)
     }
 
@@ -488,17 +478,14 @@ impl FleetOps for RecordingOps {
     fn resume<'a>(
         &'a self,
         request: &'a ResumeRequest,
-    ) -> spacedeck_tui::ops::OpsFuture<
-        'a,
-        Result<Gated<ResumeAnswer, ResumeRequest>, spacedeck_tui::ops::OpsError>,
-    > {
+    ) -> OpsFuture<'a, Result<Gated<ResumeAnswer, ResumeRequest>, OpsError>> {
         let request = request.clone();
         let resumes = Rc::clone(&self.resumes);
         let fails = self.resume_fails.get();
         Box::pin(async move {
             resumes.borrow_mut().push(request.clone());
             if fails && !request.plan_only {
-                return Err(spacedeck_tui::ops::OpsError::refused("resume failed"));
+                return Err(OpsError::refused("resume failed"));
             }
             if request.plan_only {
                 let mut request = request;
@@ -518,43 +505,32 @@ impl FleetOps for RecordingOps {
                     request,
                 }))
             } else {
-                Ok(Gated::Completed(ResumeAnswer::Preview(
-                    spacedeck_tui::ops::ResumePreview {
-                        schema: "spacedeck/v1".to_owned(),
-                        ok: true,
-                        manifest_id: request.manifest_id,
-                        run_id: request.run_id.clone(),
-                        found_on: "work-1".to_owned(),
-                        total: 1,
-                        already_placed: 1,
-                        remaining: 0,
-                        placed_now: 0,
-                        unread_excluded: Vec::new(),
-                        liveness_errors: vec![spacedeck_tui::ops::ResumeLivenessError {
-                            host: "work-1".to_owned(),
-                            job_id: "sd-01JQZ000000000000000000000".to_owned(),
-                            liveness_error: "process_group_liveness_unknown".to_owned(),
-                        }],
-                    },
-                )))
+                Ok(Gated::Completed(ResumeAnswer::Preview(ResumePreview {
+                    schema: "spacedeck/v1".to_owned(),
+                    ok: true,
+                    manifest_id: request.manifest_id,
+                    run_id: request.run_id.clone(),
+                    found_on: "work-1".to_owned(),
+                    total: 1,
+                    already_placed: 1,
+                    remaining: 0,
+                    placed_now: 0,
+                    unread_excluded: Vec::new(),
+                    liveness_errors: vec![ResumeLivenessError {
+                        host: "work-1".to_owned(),
+                        job_id: "sd-01JQZ000000000000000000000".to_owned(),
+                        liveness_error: "process_group_liveness_unknown".to_owned(),
+                    }],
+                })))
             }
         })
     }
 
-    fn wake<'a>(
-        &'a self,
-        request: &'a spacedeck_tui::ops::WakeRequest,
-    ) -> spacedeck_tui::ops::OpsFuture<
-        'a,
-        Result<spacedeck_tui::ops::WakeAnswer, spacedeck_tui::ops::OpsError>,
-    > {
+    fn wake<'a>(&'a self, request: &'a WakeRequest) -> OpsFuture<'a, Result<WakeAnswer, OpsError>> {
         self.canned.wake(request)
     }
 
-    fn revoke_plan<'a>(
-        &'a self,
-        token: &'a str,
-    ) -> spacedeck_tui::ops::OpsFuture<'a, Result<String, spacedeck_tui::ops::OpsError>> {
+    fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         let token = token.to_owned();
         let revoked = Rc::clone(&self.revoked);
         let error = self.revoke_error.clone();
@@ -563,13 +539,10 @@ impl FleetOps for RecordingOps {
             revoked.borrow_mut().push(token.clone());
             if transient.get() > 0 {
                 transient.set(transient.get() - 1);
-                return Err(spacedeck_tui::ops::OpsError::transport(
-                    "server unreachable",
-                    true,
-                ));
+                return Err(OpsError::transport("server unreachable", true));
             }
             match error {
-                Some(error) => Err(spacedeck_tui::ops::OpsError::refused(error)),
+                Some(error) => Err(OpsError::refused(error)),
                 None => Ok(format!("revoked {token}")),
             }
         })
@@ -577,15 +550,12 @@ impl FleetOps for RecordingOps {
 
     fn watch_start<'a>(
         &'a self,
-        request: &'a spacedeck_tui::ops::WatchStartRequest,
-    ) -> spacedeck_tui::ops::OpsFuture<
-        'a,
-        Result<spacedeck_tui::ops::WatchStartAnswer, spacedeck_tui::ops::OpsError>,
-    > {
+        request: &'a WatchStartRequest,
+    ) -> OpsFuture<'a, Result<WatchStartAnswer, OpsError>> {
         Box::pin(async move {
             self.starts.borrow_mut().push(request.clone());
             if request.plan_only {
-                return Ok(spacedeck_tui::ops::WatchStartAnswer::Planned {
+                return Ok(WatchStartAnswer::Planned {
                     plan_token: "watch-plan".to_owned(),
                     expires_at: u64::MAX,
                     summary: "start a watch".to_owned(),
@@ -596,23 +566,21 @@ impl FleetOps for RecordingOps {
             if let Some(release) = release {
                 let _ = release.await;
             }
-            Ok(spacedeck_tui::ops::WatchStartAnswer::Started(
-                spacedeck_tui::ops::WatchStarted {
-                    operation_id: "late-watch".to_owned(),
-                    kind: request.spec.kind(),
-                    lifecycle: WatchLifecycle::Running,
-                    summary: "watch started".to_owned(),
-                    snapshot: self.start_snapshot.borrow().clone(),
-                    lease_secs: 30,
-                },
-            ))
+            Ok(WatchStartAnswer::Started(WatchStarted {
+                operation_id: "late-watch".to_owned(),
+                kind: request.spec.kind(),
+                lifecycle: WatchLifecycle::Running,
+                summary: "watch started".to_owned(),
+                snapshot: self.start_snapshot.borrow().clone(),
+                lease_secs: 30,
+            }))
         })
     }
 
     fn watch_stop<'a>(
         &'a self,
         request: &'a WatchControlRequest,
-    ) -> spacedeck_tui::ops::OpsFuture<'a, Result<WatchStopped, spacedeck_tui::ops::OpsError>> {
+    ) -> OpsFuture<'a, Result<WatchStopped, OpsError>> {
         let request = request.clone();
         let stopped = Rc::clone(&self.stopped);
         Box::pin(async move {
@@ -622,7 +590,7 @@ impl FleetOps for RecordingOps {
                 let _ = release.await;
             }
             if self.stop_error.get() {
-                return Err(spacedeck_tui::ops::OpsError::refused("cleanup failed"));
+                return Err(OpsError::refused("cleanup failed"));
             }
             let detached = self.stop_detached.get();
             Ok(WatchStopped {
@@ -644,7 +612,7 @@ fn a_token_in_the_url_is_kept_only_once_the_server_accepts_it() {
     let storage = fresh_storage();
     set_query("?token=correct-horse");
 
-    let credentials = page_credentials();
+    let credentials = page::page_credentials();
     assert!(!credentials.base.is_empty(), "the page has an origin");
     assert_eq!(credentials.token, "correct-horse");
     assert!(credentials.unsaved);
@@ -671,20 +639,15 @@ fn a_token_in_the_url_is_kept_only_once_the_server_accepts_it() {
     assert!(
         runtime
             .settle_unsaved_token(&BrowserAnswer::Fleet(
-                Err(spacedeck_tui::ops::OpsError::refused(
-                    "the server refused this token",
-                )),
-                spacedeck_tui::ops::Trends::default(),
+                Err(OpsError::refused("the server refused this token",)),
+                Trends::default(),
             ))
             .is_none()
     );
     assert_eq!(storage.get_item(TOKEN_KEY).unwrap(), None);
     assert!(
         runtime
-            .settle_unsaved_token(&BrowserAnswer::Fleet(
-                Ok(Vec::new()),
-                spacedeck_tui::ops::Trends::default(),
-            ))
+            .settle_unsaved_token(&BrowserAnswer::Fleet(Ok(Vec::new()), Trends::default(),))
             .is_none()
     );
     assert_eq!(
@@ -694,7 +657,7 @@ fn a_token_in_the_url_is_kept_only_once_the_server_accepts_it() {
     );
 
     // The second visit, with nothing in the URL, is served from storage.
-    let again = page_credentials();
+    let again = page::page_credentials();
     assert_eq!(again.token, "correct-horse");
     assert!(!again.unsaved);
 }
@@ -713,12 +676,12 @@ async fn accepted_token_survives_storage_write_failure_for_this_page_and_reports
     let mut storage_override = TokenStorageWriteOverride::install(&storage);
     let (source, _) = RecordingOps::new(None);
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     let app = Rc::new(RefCell::new(initial));
     let ops: Rc<dyn FleetOps> = source;
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     *runtime.unsaved_token.borrow_mut() = Some("accepted-token".to_owned());
-    *runtime.base.borrow_mut() = page_credentials().base;
+    *runtime.base.borrow_mut() = page::page_credentials().base;
 
     assert_eq!(
         stored_browser_token(&storage).as_deref(),
@@ -805,12 +768,12 @@ fn a_handed_over_token_is_read_by_exactly_one_load() {
     root.set_attribute(PENDING_TOKEN_ATTRIBUTE, "typed-token")
         .expect("the page's hand-off");
 
-    let credentials = page_credentials();
+    let credentials = page::page_credentials();
     assert_eq!(credentials.token, "typed-token");
     assert!(credentials.unsaved);
     assert_eq!(root.get_attribute(PENDING_TOKEN_ATTRIBUTE), None);
     assert_eq!(storage.get_item(TOKEN_KEY).unwrap(), None);
-    assert!(page_credentials().token.is_empty());
+    assert!(page::page_credentials().token.is_empty());
 }
 
 #[wasm_bindgen_test]
@@ -835,23 +798,19 @@ fn without_a_token_the_status_keeps_naming_the_token_field() {
 
 /// Lets spawned browser futures run to completion.
 async fn settle() {
-    let promise = wasm_bindgen_futures::js_sys::Promise::new(&mut |resolve, _| {
+    let promise = Promise::new(&mut |resolve, _| {
         web_sys::window()
             .expect("a window")
             .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 50)
             .expect("a timer");
     });
-    wasm_bindgen_futures::JsFuture::from(promise)
-        .await
-        .expect("the timer fires");
+    JsFuture::from(promise).await.expect("the timer fires");
 }
 
 async fn drain_microtasks() {
-    wasm_bindgen_futures::JsFuture::from(wasm_bindgen_futures::js_sys::Promise::resolve(
-        &wasm_bindgen::JsValue::UNDEFINED,
-    ))
-    .await
-    .expect("the resolved promise completes");
+    JsFuture::from(Promise::resolve(&wasm_bindgen::JsValue::UNDEFINED))
+        .await
+        .expect("the resolved promise completes");
 }
 
 #[wasm_bindgen_test]
@@ -872,10 +831,10 @@ async fn the_config_view_is_not_busy_after_its_reads_answer() {
 #[wasm_bindgen_test]
 async fn hidden_refresh_completion_waits_for_one_visible_recovery() {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     let app = Rc::new(RefCell::new(initial));
     let (ops, _) = RecordingOps::new(None);
-    let (release, held) = futures::channel::oneshot::channel();
+    let (release, held) = oneshot::channel();
     *ops.fleet_release.borrow_mut() = Some(held);
     let runtime = super::EffectExecutor::new(
         Rc::clone(&app),
@@ -932,11 +891,7 @@ fn a_peek_is_re_read_on_repeek_and_not_on_the_log_follow_flag() {
         let mut app = app.borrow_mut();
         app.view = spacedeck_tui::View::Sessions;
         app.show_detail("h1/work".to_owned(), Vec::new());
-        app.last_peek = Some((
-            "h1".to_owned(),
-            "work".to_owned(),
-            spacedeck::session::Backend::Tmux,
-        ));
+        app.last_peek = Some(("h1".to_owned(), "work".to_owned(), Backend::Tmux));
         app.follow = true;
         app.repeek = false;
     }
@@ -951,7 +906,7 @@ fn a_peek_is_re_read_on_repeek_and_not_on_the_log_follow_flag() {
         Some(Effect::Peek {
             host: "h1".to_owned(),
             session: "work".to_owned(),
-            backend: spacedeck::session::Backend::Tmux,
+            backend: Backend::Tmux,
         })
     );
 }
@@ -959,10 +914,10 @@ fn a_peek_is_re_read_on_repeek_and_not_on_the_log_follow_flag() {
 #[wasm_bindgen_test]
 fn a_failed_listing_is_kept_against_its_view_and_a_listing_keeps_its_count() {
     let mut app = App::new(Vec::new());
-    absorb_browser_answer(
+    absorb::absorb_browser_answer(
         &mut app,
-        &mut spacedeck_tui::adapter::Freshness::default(),
-        BrowserAnswer::Jobs(Err(spacedeck_tui::ops::OpsError::transport(
+        &mut Freshness::default(),
+        BrowserAnswer::Jobs(Err(OpsError::transport(
             "no host answered the jobs listing",
             true,
         ))),
@@ -973,9 +928,9 @@ fn a_failed_listing_is_kept_against_its_view_and_a_listing_keeps_its_count() {
             .map(String::as_str),
         Some("no host answered the jobs listing")
     );
-    absorb_browser_answer(
+    absorb::absorb_browser_answer(
         &mut app,
-        &mut spacedeck_tui::adapter::Freshness::default(),
+        &mut Freshness::default(),
         BrowserAnswer::Jobs(Ok(JobListing {
             listing: Listing {
                 rows: Vec::new(),
@@ -987,15 +942,12 @@ fn a_failed_listing_is_kept_against_its_view_and_a_listing_keeps_its_count() {
     );
     assert_eq!(app.jobs_unreachable, 2);
     assert!(!app.load_errors.contains_key(&spacedeck_tui::View::Jobs));
-    absorb_browser_answer(
+    absorb::absorb_browser_answer(
         &mut app,
-        &mut spacedeck_tui::adapter::Freshness::default(),
+        &mut Freshness::default(),
         BrowserAnswer::Fleet(
-            Err(spacedeck_tui::ops::OpsError::transport(
-                "cannot reach",
-                false,
-            )),
-            spacedeck_tui::ops::Trends::default(),
+            Err(OpsError::transport("cannot reach", false)),
+            Trends::default(),
         ),
     );
     assert!(app.load_errors.contains_key(&spacedeck_tui::View::Fleet));
@@ -1015,23 +967,19 @@ fn cancel_and_wake_answers_show_the_status_both_faces_share() {
         let name = case["name"].as_str().unwrap();
         let answer = match (case.get("cancel"), case.get("wake")) {
             (Some(cancel), None) => BrowserAnswer::Cancel {
-                result: Ok(spacedeck_tui::ops::Gated::Completed(
+                result: Ok(ops::Gated::Completed(
                     serde_json::from_value(cancel.clone()).unwrap(),
                 )),
             },
             (None, Some(wake)) => BrowserAnswer::Wake {
-                result: Ok(spacedeck_tui::ops::Gated::Completed(
+                result: Ok(ops::Gated::Completed(
                     serde_json::from_value(wake.clone()).unwrap(),
                 )),
             },
             _ => panic!("{name}: a case holds exactly one of cancel or wake"),
         };
         let mut app = App::new(Vec::new());
-        absorb_browser_answer(
-            &mut app,
-            &mut spacedeck_tui::adapter::Freshness::default(),
-            answer,
-        );
+        absorb::absorb_browser_answer(&mut app, &mut Freshness::default(), answer);
         assert_eq!(app.status, case["status"].as_str().unwrap(), "{name}");
         assert_eq!(app.alarm, case["alarm"].as_bool().unwrap(), "{name}");
     }
@@ -1043,16 +991,16 @@ fn cancel_and_wake_answers_show_the_status_both_faces_share() {
 #[wasm_bindgen_test]
 fn a_failed_refresh_after_a_good_one_reports_the_age_of_the_rows_shown() {
     let mut app = App::new(Vec::new());
-    let mut fresh = spacedeck_tui::adapter::Freshness::default();
+    let mut fresh = Freshness::default();
     let refused = || {
-        BrowserAnswer::Jobs(Err(spacedeck_tui::ops::OpsError::transport(
+        BrowserAnswer::Jobs(Err(OpsError::transport(
             "no host answered the jobs listing",
             true,
         )))
     };
-    absorb_browser_answer(&mut app, &mut fresh, refused());
+    absorb::absorb_browser_answer(&mut app, &mut fresh, refused());
     assert_eq!(app.status, "no host answered the jobs listing");
-    absorb_browser_answer(
+    absorb::absorb_browser_answer(
         &mut app,
         &mut fresh,
         BrowserAnswer::Jobs(Ok(JobListing {
@@ -1064,7 +1012,7 @@ fn a_failed_refresh_after_a_good_one_reports_the_age_of_the_rows_shown() {
             retention_warnings: Vec::new(),
         })),
     );
-    absorb_browser_answer(&mut app, &mut fresh, refused());
+    absorb::absorb_browser_answer(&mut app, &mut fresh, refused());
     assert!(
         app.status
             .starts_with("no host answered the jobs listing — showing data from "),
@@ -1097,10 +1045,12 @@ async fn browser_jobs_refresh_preserves_retention_and_liveness_diagnostics() {
     {
         let app = app.borrow();
         assert_eq!(source.jobs_calls.get(), 1, "executor uses diagnostic API");
-        assert_eq!(app.jobs.len(), 1);
-        assert_eq!(app.jobs[0].id, "sd-readable");
+        let [job] = app.jobs.as_slice() else {
+            panic!("expected 1 job, got {}", app.jobs.len());
+        };
+        assert_eq!(job.id, "sd-readable");
         assert_eq!(
-            app.jobs[0].liveness_error.as_deref(),
+            job.liveness_error.as_deref(),
             Some("process_group_liveness_unknown")
         );
         assert_eq!(app.jobs_unreachable, 2);
@@ -1122,10 +1072,8 @@ async fn browser_jobs_refresh_preserves_retention_and_liveness_diagnostics() {
         assert!(frame.contains("process_group_liveness_unknown"), "{frame}");
     }
 
-    *source.jobs_result.borrow_mut() = Some(Err(spacedeck_tui::ops::OpsError::transport(
-        "jobs backend unavailable",
-        true,
-    )));
+    *source.jobs_result.borrow_mut() =
+        Some(Err(OpsError::transport("jobs backend unavailable", true)));
     refresh_jobs(&runtime).await;
     {
         let app = app.borrow();
@@ -1180,9 +1128,9 @@ async fn a_late_browser_jobs_reply_keeps_its_selection_fence() {
         unreachable_hosts: Vec::new(),
         retention_warnings: vec!["late-host".to_owned()],
     }));
-    let (started, started_rx) = futures::channel::oneshot::channel();
+    let (started, started_rx) = oneshot::channel();
     *source.jobs_started.borrow_mut() = Some(started);
-    let (release, release_rx) = futures::channel::oneshot::channel();
+    let (release, release_rx) = oneshot::channel();
     *source.jobs_release.borrow_mut() = Some(release_rx);
 
     let completed = runtime.watch_test_completion();
@@ -1214,17 +1162,17 @@ fn a_host_that_did_not_run_reads_as_its_outcome_in_the_run_view() {
     down.status = HostStatus::Unreachable;
     down.exit = None;
     down.error = Some("No route to host".to_owned());
-    absorb_browser_answer(
+    absorb::absorb_browser_answer(
         &mut app,
-        &mut spacedeck_tui::adapter::Freshness::default(),
+        &mut Freshness::default(),
         BrowserAnswer::Run {
-            result: Ok(spacedeck_tui::ops::RunAnswer::Rows(vec![
-                spacedeck_tui::ops::RunRow {
+            result: Ok(RunAnswer::Rows(vec![
+                RunRow {
                     hosts: "up".to_owned(),
                     exit: Some(0),
                     output: String::new(),
                 },
-                spacedeck_tui::ops::RunRow {
+                RunRow {
                     hosts: "down".to_owned(),
                     exit: None,
                     output: String::new(),
@@ -1270,7 +1218,7 @@ fn scrolling_a_confirmation_keeps_its_plan_for_the_y_that_follows() {
         app.observe_selection();
         SelectionSnapshot::from_app(&app)
     };
-    let mut planned = spacedeck_tui::ops::WakeRequest::new("refused");
+    let mut planned = WakeRequest::new("refused");
     planned.plan_token = Some("plan-token".to_owned());
     runtime.pending.borrow_mut().wake = Some(super::PendingPlan::Wake {
         request: planned,
@@ -1288,10 +1236,7 @@ fn scrolling_a_confirmation_keeps_its_plan_for_the_y_that_follows() {
         runtime.key(key);
     }
     assert!(
-        matches!(
-            app.borrow().overlay,
-            spacedeck_tui::app::Overlay::Confirm { .. }
-        ),
+        matches!(app.borrow().overlay, Overlay::Confirm { .. }),
         "scrolling keeps the confirmation open"
     );
     assert!(
@@ -1305,21 +1250,16 @@ fn scrolling_a_confirmation_keeps_its_plan_for_the_y_that_follows() {
 }
 
 /// A cancelable `keydown` from `target`, and whether it reached `probe`.
-fn press(
-    target: &web_sys::EventTarget,
-    key: &str,
-    shift: bool,
-    meta: bool,
-) -> (web_sys::KeyboardEvent, bool) {
-    let init = web_sys::KeyboardEventInit::new();
+fn press(target: &EventTarget, key: &str, shift: bool, meta: bool) -> (KeyboardEvent, bool) {
+    let init = KeyboardEventInit::new();
     init.set_key(key);
     init.set_shift_key(shift);
     init.set_meta_key(meta);
     init.set_bubbles(true);
     init.set_cancelable(true);
-    let event = web_sys::KeyboardEvent::new_with_keyboard_event_init_dict("keydown", &init)
+    let event = KeyboardEvent::new_with_keyboard_event_init_dict("keydown", &init)
         .expect("a keyboard event");
-    let reached = Rc::new(std::cell::Cell::new(false));
+    let reached = Rc::new(Cell::new(false));
     let seen = Rc::clone(&reached);
     let listener = Closure::wrap(Box::new(move |_event: web_sys::Event| {
         seen.set(true);
@@ -1380,7 +1320,7 @@ fn r_on_sync_re_reads_profiles_that_failed_to_load() {
     "http://127.0.0.1:9".clone_into(&mut runtime.base.borrow_mut());
     {
         let mut app = app.borrow_mut();
-        app.face = spacedeck_tui::app::Face::Browser;
+        app.face = Face::Browser;
         app.view = spacedeck_tui::View::Sync;
         app.load_failed(
             spacedeck_tui::View::Sync,
@@ -1393,7 +1333,7 @@ fn r_on_sync_re_reads_profiles_that_failed_to_load() {
             .book
             .borrow()
             .active
-            .contains_key(&super::RequestSlot::Profiles),
+            .contains_key(&RequestSlot::Profiles),
         "r asks for the profiles again; status: {}",
         app.borrow().status
     );
@@ -1423,11 +1363,11 @@ async fn a_refused_pasted_token_gives_way_to_the_saved_one_and_a_refused_token_i
     {
         let book = runtime.book.borrow();
         assert!(
-            book.active.contains_key(&super::RequestSlot::Profiles),
+            book.active.contains_key(&RequestSlot::Profiles),
             "profiles re-read"
         );
         assert!(
-            book.active.contains_key(&super::RequestSlot::Fleet),
+            book.active.contains_key(&RequestSlot::Fleet),
             "fleet re-read"
         );
     }
@@ -1468,7 +1408,7 @@ fn leaving_the_inline_manifest_field_keeps_the_toml_and_the_page_text() {
         .expect("a window")
         .document()
         .expect("a document");
-    let wiped = Rc::new(std::cell::Cell::new(false));
+    let wiped = Rc::new(Cell::new(false));
     let seen = Rc::clone(&wiped);
     let listener = Closure::wrap(Box::new(move |_event: web_sys::Event| {
         seen.set(true);
@@ -1483,7 +1423,7 @@ fn leaving_the_inline_manifest_field_keeps_the_toml_and_the_page_text() {
     let (app, runtime) = tokenless_runtime();
     {
         let mut app = app.borrow_mut();
-        app.overlay = spacedeck_tui::app::Overlay::Submit;
+        app.overlay = Overlay::Submit;
         app.submit_text_mode = true;
     }
     runtime.key(Key::Char('i'));
@@ -1494,7 +1434,7 @@ fn leaving_the_inline_manifest_field_keeps_the_toml_and_the_page_text() {
     {
         let app = app.borrow();
         assert!(app.input.is_none(), "Esc leaves the field");
-        assert!(matches!(app.overlay, spacedeck_tui::app::Overlay::Submit));
+        assert!(matches!(app.overlay, Overlay::Submit));
         assert_eq!(app.submit_text, "aq", "the typed TOML is kept");
     }
     assert!(
@@ -1518,17 +1458,14 @@ fn q_in_a_browser_tab_says_how_to_leave() {
     let (app, runtime) = tokenless_runtime();
     runtime.key(Key::Char('q'));
     let app = app.borrow();
-    assert_eq!(app.status, spacedeck_tui::app::BROWSER_QUIT);
-    assert_eq!(
-        app.failure.as_deref(),
-        Some(spacedeck_tui::app::BROWSER_QUIT)
-    );
+    assert_eq!(app.status, app::BROWSER_QUIT);
+    assert_eq!(app.failure.as_deref(), Some(app::BROWSER_QUIT));
     assert!(!app.quit);
 }
 
 #[wasm_bindgen_test]
 async fn an_unreachable_server_is_named_without_script_debug_text() {
-    let ops = spacedeck_tui::HttpOps::new("http://127.0.0.1:9", "t").expect("a base URL");
+    let ops = spacedeck_tui::HttpOps::try_new("http://127.0.0.1:9", "t").expect("a base URL");
     let error = ops
         .fleet()
         .await
@@ -1546,7 +1483,7 @@ async fn an_unreachable_server_is_named_without_script_debug_text() {
 fn an_eink_frame_the_throttle_holds_back_leaves_the_screen_as_it_was() {
     use ratzilla::ratatui::backend::TestBackend;
     use ratzilla::ratatui::widgets::Paragraph;
-    let mut terminal = ratzilla::ratatui::Terminal::new(TestBackend::new(12, 1)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(12, 1)).unwrap();
     let mut pacing = FramePacing {
         eink: Some(EinkThrottle::default()),
         last_draw: None,
@@ -1556,11 +1493,11 @@ fn an_eink_frame_the_throttle_holds_back_leaves_the_screen_as_it_was() {
             frame.render_widget(Paragraph::new(label), frame.area());
         }
     };
-    assert!(paint(&mut terminal, &mut pacing, 0.0, false, false, text("fleet")).unwrap());
+    assert!(frame::paint(&mut terminal, &mut pacing, 0.0, false, false, text("fleet")).unwrap());
     // One animation frame later. Returning early from inside `draw` used
     // to hand the backend an empty frame, which blanked every cell.
     assert!(
-        !paint(
+        !frame::paint(
             &mut terminal,
             &mut pacing,
             16.0,
@@ -1573,7 +1510,7 @@ fn an_eink_frame_the_throttle_holds_back_leaves_the_screen_as_it_was() {
     terminal.backend().assert_buffer_lines(["fleet       "]);
     // A layout change paints at once; the next admitted frame paints too.
     assert!(
-        paint(
+        frame::paint(
             &mut terminal,
             &mut pacing,
             32.0,
@@ -1585,7 +1522,7 @@ fn an_eink_frame_the_throttle_holds_back_leaves_the_screen_as_it_was() {
     );
     terminal.backend().assert_buffer_lines(["resized     "]);
     assert!(
-        paint(
+        frame::paint(
             &mut terminal,
             &mut pacing,
             EINK_REPAINT_MS,
@@ -1599,7 +1536,7 @@ fn an_eink_frame_the_throttle_holds_back_leaves_the_screen_as_it_was() {
     // A change the throttle holds back is not a reason to paint early:
     // the e-ink cadence is the same with or without one.
     assert!(
-        !paint(
+        !frame::paint(
             &mut terminal,
             &mut pacing,
             EINK_REPAINT_MS + 16.0,
@@ -1620,7 +1557,7 @@ fn taking_the_token_out_of_the_url_leaves_the_theme_in_it() {
     let _ = fresh_storage();
     set_query("?token=correct-horse&theme=eink");
 
-    let token = page_credentials().token;
+    let token = page::page_credentials().token;
     assert_eq!(token, "correct-horse");
     let search = web_sys::window()
         .expect("a window")
@@ -1628,14 +1565,17 @@ fn taking_the_token_out_of_the_url_leaves_the_theme_in_it() {
         .search()
         .unwrap_or_default();
     assert_eq!(search, "?theme=eink", "{search}");
-    assert!(eink_requested(), "the theme survived the token being taken");
+    assert!(
+        page::eink_requested(),
+        "the theme survived the token being taken"
+    );
 }
 
 #[wasm_bindgen_test]
 fn a_token_with_an_encoded_space_arrives_with_the_space() {
     let _ = fresh_storage();
     set_query("?token=two%20words");
-    assert_eq!(page_credentials().token, "two words");
+    assert_eq!(page::page_credentials().token, "two words");
     set_query("");
 }
 
@@ -1643,7 +1583,7 @@ fn a_token_with_an_encoded_space_arrives_with_the_space() {
 fn an_empty_token_parameter_is_scrubbed_too() {
     let _ = fresh_storage();
     set_query("?token=");
-    assert!(page_credentials().token.is_empty());
+    assert!(page::page_credentials().token.is_empty());
     assert!(
         web_sys::window()
             .expect("a window")
@@ -1665,10 +1605,10 @@ fn available_browser_storage_is_reported_before_login() {
 fn the_eink_theme_is_asked_for_once_and_remembered_until_it_is_cleared() {
     let storage = fresh_storage();
     set_query("");
-    assert!(!eink_requested(), "a page nobody asked is not e-ink");
+    assert!(!page::eink_requested(), "a page nobody asked is not e-ink");
 
     set_query("?theme=eink");
-    assert!(eink_requested());
+    assert!(page::eink_requested());
     assert_eq!(
         storage.get_item(THEME_KEY).unwrap().as_deref(),
         Some("eink")
@@ -1676,14 +1616,14 @@ fn the_eink_theme_is_asked_for_once_and_remembered_until_it_is_cleared() {
 
     // Remembered without the parameter, which is the point of storing it.
     set_query("");
-    assert!(eink_requested());
+    assert!(page::eink_requested());
 
     // And reversible from the same place it was set.
     set_query("?theme=default");
-    assert!(!eink_requested());
+    assert!(!page::eink_requested());
     assert_eq!(storage.get_item(THEME_KEY).unwrap(), None);
     set_query("");
-    assert!(!eink_requested());
+    assert!(!page::eink_requested());
 }
 
 #[wasm_bindgen_test]
@@ -1706,7 +1646,7 @@ fn the_eink_throttle_lets_a_frame_through_every_two_seconds() {
 #[wasm_bindgen_test]
 fn the_keys_the_cockpit_understands_are_the_terminal_build_s() {
     let key = |code| {
-        translate(&KeyEvent {
+        keys::translate(&KeyEvent {
             code,
             ctrl: false,
             alt: false,
@@ -1720,7 +1660,7 @@ fn the_keys_the_cockpit_understands_are_the_terminal_build_s() {
     // A chord is not its letter (parity), but AltGr — reported
     // as Ctrl and Alt together — still types its character.
     let chord = |ctrl, alt| {
-        translate(&KeyEvent {
+        keys::translate(&KeyEvent {
             code: KeyCode::Char('w'),
             ctrl,
             alt,
@@ -1731,7 +1671,7 @@ fn the_keys_the_cockpit_understands_are_the_terminal_build_s() {
     assert_eq!(chord(false, true), None);
     assert_eq!(chord(true, true), Some(Key::Char('w')));
     assert_eq!(
-        translate(&KeyEvent {
+        keys::translate(&KeyEvent {
             code: KeyCode::Char('W'),
             ctrl: false,
             alt: false,
@@ -1741,7 +1681,7 @@ fn the_keys_the_cockpit_understands_are_the_terminal_build_s() {
     );
     // Shift-Tab arrives as Tab with `shift` set, and means back.
     assert_eq!(
-        translate(&KeyEvent {
+        keys::translate(&KeyEvent {
             code: KeyCode::Tab,
             ctrl: false,
             alt: false,
@@ -1777,12 +1717,12 @@ fn watch_identity_requires_the_shell_generated_opaque_value() {
 
     root.set_attribute(attribute, "browser-watch-control")
         .expect("valid identity attribute");
-    assert!(browser_watch_control_id().is_ok());
+    assert!(page::browser_watch_control_id().is_ok());
 
     root.set_attribute(attribute, "weak")
         .expect("weak identity attribute");
     assert!(
-        browser_watch_control_id().is_err(),
+        page::browser_watch_control_id().is_err(),
         "the browser must refuse a predictable watch credential"
     );
 
@@ -1805,7 +1745,7 @@ fn manifest_submission_reads_explicit_text_and_never_a_native_path() {
     let textarea = document
         .create_element("textarea")
         .expect("a textarea element")
-        .dyn_into::<web_sys::HtmlTextAreaElement>()
+        .dyn_into::<HtmlTextAreaElement>()
         .expect("the textarea type");
     textarea.set_id("manifest-text");
     textarea.set_value("[job]\ncommand = [\"true\"]\n");
@@ -1816,7 +1756,7 @@ fn manifest_submission_reads_explicit_text_and_never_a_native_path() {
         .expect("append textarea");
 
     assert_eq!(
-        browser_manifest("/server/private/manifest.toml", false).unwrap(),
+        execute::browser_manifest("/server/private/manifest.toml", false).unwrap(),
         "[job]\ncommand = [\"true\"]\n"
     );
     textarea.remove();
@@ -1828,7 +1768,7 @@ async fn browser_executor_runs_effects_through_the_ops_seam() {
     let selection = SelectionSnapshot::from_app(&app);
     let pending = Rc::new(RefCell::new(PendingPlans::default()));
     let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
-    let answer = execute_effect(
+    let answer = execute::execute_effect(
         Rc::clone(&ops),
         Effect::Run {
             host_set: "@all".to_owned(),
@@ -1836,7 +1776,7 @@ async fn browser_executor_runs_effects_through_the_ops_seam() {
             cwd: None,
             env: Vec::new(),
         },
-        super::EffectContext {
+        EffectContext {
             all: false,
             log_job: None,
             log_offset: 0,
@@ -1848,15 +1788,8 @@ async fn browser_executor_runs_effects_through_the_ops_seam() {
     )
     .await;
     let mut app = app;
-    absorb_browser_answer(
-        &mut app,
-        &mut spacedeck_tui::adapter::Freshness::default(),
-        answer,
-    );
-    assert_eq!(
-        app.status,
-        spacedeck_tui::app::run_closing_line(&spacedeck::contract::Summary::default(), 0)
-    );
+    absorb::absorb_browser_answer(&mut app, &mut Freshness::default(), answer);
+    assert_eq!(app.status, app::run_closing_line(&Summary::default(), 0));
 }
 
 #[wasm_bindgen_test]
@@ -1865,7 +1798,7 @@ fn clearing_private_inputs_emits_the_shell_wipe_event() {
         .expect("a window")
         .document()
         .expect("a document");
-    let observed = Rc::new(std::cell::Cell::new(false));
+    let observed = Rc::new(Cell::new(false));
     let observed_by_listener = Rc::clone(&observed);
     let callback = Closure::wrap(Box::new(move |_event: web_sys::Event| {
         observed_by_listener.set(true);
@@ -1885,7 +1818,7 @@ fn clearing_private_inputs_emits_the_shell_wipe_event() {
         "private manifest".clone_into(&mut app.submit_text);
         "private-token".clone_into(&mut app.submit_token);
     }
-    let runtime = super::EffectExecutor::new(app.clone(), Rc::new(RefCell::new(None)));
+    let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
     runtime.clear_private_inputs();
 
     assert!(observed.get(), "the page shell must receive the wipe event");
@@ -1905,7 +1838,7 @@ fn clearing_private_inputs_emits_the_shell_wipe_event() {
 #[wasm_bindgen_test]
 fn an_expired_run_plan_wipes_private_form_and_pending_copies() {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     initial.view = View::Run;
     initial.now_ms = Some(2_000);
     "TOKEN=private-value".clone_into(&mut initial.run_env);
@@ -1940,7 +1873,7 @@ fn an_expired_run_plan_wipes_private_form_and_pending_copies() {
     let app = app.borrow();
     assert!(app.run_env.is_empty());
     assert!(app.confirmation.is_none());
-    assert!(matches!(app.overlay, spacedeck_tui::app::Overlay::None));
+    assert!(matches!(app.overlay, Overlay::None));
     assert!(runtime.pending.borrow().run.is_none());
 }
 
@@ -1984,18 +1917,112 @@ fn browser_host_detail_answer_uses_latest_fleet_memory_before_capabilities() {
     }];
     let mut app = App::new(Vec::new());
     app.absorb_fleet(vec![sample]);
-    absorb_browser_answer(
+    absorb::absorb_browser_answer(
         &mut app,
-        &mut spacedeck_tui::adapter::Freshness::default(),
+        &mut Freshness::default(),
         BrowserAnswer::HostDetail {
             host: "dgx-queue-01".to_owned(),
             result: Ok(vec![("jobs".to_owned(), "Supported".to_owned())]),
         },
     );
-    let spacedeck_tui::app::Overlay::Detail { body, .. } = app.overlay else {
+    let Overlay::Detail { body, .. } = app.overlay else {
         panic!("host detail answer did not open a detail overlay");
     };
     assert_eq!(body[0], "latest Fleet sample");
     assert_eq!(body[1], "gpu0 memory  4/8GiB");
     assert!(body[2].starts_with("jobs"), "{body:?}");
+}
+
+#[wasm_bindgen_test]
+fn the_forget_token_button_forgets_the_token() {
+    let document = web_sys::window()
+        .expect("a window")
+        .document()
+        .expect("a document");
+    let button = document
+        .create_element("button")
+        .expect("a button")
+        .dyn_into::<HtmlElement>()
+        .expect("an HTML element");
+    button.set_id("forget-token");
+    document
+        .body()
+        .expect("a body")
+        .append_child(&button)
+        .expect("the button is on the page");
+    let app = Rc::new(RefCell::new(App::new(Vec::new())));
+    let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+    let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+    "saved-good".clone_into(&mut runtime.saved_token.borrow_mut());
+
+    runtime.install_browser_controls();
+    button.click();
+    button.remove();
+
+    assert!(
+        runtime.ops.borrow().is_none(),
+        "the token's source is dropped"
+    );
+    assert!(runtime.saved_token.borrow().is_empty());
+    let status = app.borrow().status.clone();
+    assert!(status.contains("token forgotten"), "{status}");
+}
+
+#[wasm_bindgen_test]
+fn a_refused_pasted_copy_of_the_saved_token_does_not_fall_back_to_it() {
+    let app = Rc::new(RefCell::new(App::new(Vec::new())));
+    let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+    let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+    *runtime.unsaved_token.borrow_mut() = Some("same-token".to_owned());
+    "same-token".clone_into(&mut runtime.saved_token.borrow_mut());
+    "http://127.0.0.1:9".clone_into(&mut runtime.base.borrow_mut());
+
+    runtime.token_refused();
+
+    let status = app.borrow().status.clone();
+    assert!(status.contains("paste the right one"), "{status}");
+    assert!(
+        runtime.ops.borrow().is_none(),
+        "the refused token is not sent again under its saved name"
+    );
+    assert_eq!(app.borrow().refresh_deadline_ms, None);
+}
+
+#[wasm_bindgen_test]
+fn the_refresh_clock_sets_the_first_deadline() {
+    let app = Rc::new(RefCell::new(App::new(Vec::new())));
+    let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+    assert_eq!(app.borrow().refresh_deadline_ms, None);
+
+    runtime.schedule_refresh_clock();
+
+    let app = app.borrow();
+    let deadline = app.refresh_deadline_ms.expect("the clock sets a deadline");
+    assert!(app.now_ms.is_some_and(|now| deadline > now), "{deadline}");
+}
+
+#[wasm_bindgen_test]
+fn a_tab_that_becomes_visible_refreshes_at_once() {
+    let document = web_sys::window()
+        .expect("a window")
+        .document()
+        .expect("a document");
+    assert!(!document.hidden(), "the test page is visible");
+    let app = Rc::new(RefCell::new(App::new(Vec::new())));
+    let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+    let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+    runtime.install_visibility_refresh();
+    runtime.book.borrow_mut().visible = false;
+    assert!(runtime.book.borrow().active.is_empty());
+
+    document
+        .dispatch_event(&Event::new("visibilitychange").expect("an event"))
+        .expect("the event is dispatched");
+
+    let book = runtime.book.borrow();
+    assert!(book.visible, "the page is visible again");
+    assert!(
+        !book.active.is_empty(),
+        "becoming visible refreshes without waiting for the interval"
+    );
 }

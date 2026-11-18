@@ -2,6 +2,12 @@
 
 use super::JobOutcome;
 use crate::jobs::JobClientError;
+use crate::ledger::{Ledger, LedgerEntry};
+use crate::{inventory, ring};
+use std::fmt;
+use std::fmt::{Debug, Formatter};
+use std::sync::atomic;
+use std::sync::atomic::AtomicBool;
 
 /// Something that wants to hear about a drain as it happens.
 ///
@@ -45,12 +51,12 @@ pub trait DrainObserver: Send + Sync {
 /// prints keeps printing.
 pub struct Recorder<'a> {
     manifest: Option<String>,
-    ledger: Option<crate::ledger::Ledger>,
+    ledger: Option<Ledger>,
     job_done: Vec<String>,
     /// Whether a failed hook has already been reported. Once, not once per
     /// job: a misspelled program name on a fifty-job sweep would otherwise
     /// produce fifty identical lines interleaved with the results they bury.
-    hook_reported: std::sync::atomic::AtomicBool,
+    hook_reported: AtomicBool,
     inner: Option<&'a dyn DrainObserver>,
     warn: Option<&'a (dyn Fn(&str) + Send + Sync)>,
 }
@@ -67,7 +73,7 @@ impl<'a> Recorder<'a> {
             manifest: Some(manifest.to_owned()),
             ledger: None,
             job_done: Vec::new(),
-            hook_reported: std::sync::atomic::AtomicBool::new(false),
+            hook_reported: AtomicBool::new(false),
             inner: None,
             warn: None,
         }
@@ -79,7 +85,7 @@ impl<'a> Recorder<'a> {
     /// so application boundaries can pass an optional explicitly selected
     /// store while existing callers can inject a concrete one.
     #[must_use]
-    pub fn with_ledger(mut self, ledger: impl Into<Option<crate::ledger::Ledger>>) -> Self {
+    pub fn with_ledger(mut self, ledger: impl Into<Option<Ledger>>) -> Self {
         self.ledger = ledger.into();
         self
     }
@@ -118,8 +124,8 @@ impl<'a> Recorder<'a> {
     }
 }
 
-impl std::fmt::Debug for Recorder<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Recorder<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Recorder")
             .field("manifest", &self.manifest)
             .field("job_done", &self.job_done)
@@ -163,16 +169,12 @@ impl DrainObserver for Recorder<'_> {
             inner.finished(outcome);
         }
         if let Some(ledger) = &self.ledger {
-            let entry = crate::ledger::LedgerEntry::of(
-                outcome,
-                self.manifest.as_deref(),
-                crate::ring::now_unix_ms(),
-            );
+            let entry = LedgerEntry::of(outcome, self.manifest.as_deref(), ring::now_unix_ms());
             if let Err(error) = ledger.append(&entry) {
                 self.report(&format!("could not write the ledger line: {error}"));
             }
         }
-        if let Some(problem) = crate::inventory::fire_hook(
+        if let Some(problem) = inventory::fire_hook(
             &self.job_done,
             &[
                 ("job_id", outcome.id.as_str()),
@@ -180,9 +182,7 @@ impl DrainObserver for Recorder<'_> {
                 ("tag", outcome.tag.as_deref().unwrap_or("")),
                 ("status", &outcome.status.to_string()),
             ],
-        ) && !self
-            .hook_reported
-            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        ) && !self.hook_reported.swap(true, atomic::Ordering::Relaxed)
         {
             self.report(&problem);
         }

@@ -5,16 +5,15 @@
 //! is not in the code: it is entered on the phone, and a QR code is a thing
 //! that gets photographed.
 
+use qrcode::QrCode;
+use qrcode::render::unicode::Dense1x2;
+
 /// The QR code for `text`, as lines of half-height Unicode blocks, or `None`
 /// when the text is too long to encode — which a URL is not.
 #[must_use]
 pub fn render(text: &str) -> Option<String> {
-    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
-    Some(
-        code.render::<qrcode::render::unicode::Dense1x2>()
-            .quiet_zone(true)
-            .build(),
-    )
+    let code = QrCode::new(text.as_bytes()).ok()?;
+    Some(code.render::<Dense1x2>().quiet_zone(true).build())
 }
 
 #[cfg(test)]

@@ -7,7 +7,15 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use spacedeck_core::sync::{SyncError, SyncProfile, execute};
+use spacedeck_core::sync;
+use spacedeck_core::sync::{SyncError, SyncProfile, Transfer};
+use std::collections::HashSet;
+use std::fs::DirBuilder;
+use std::os::unix;
+use std::process::Command;
+use std::sync::Barrier;
+use std::time::SystemTime;
+use std::{fs, path, process, thread, time};
 
 const SCRATCH_ATTEMPTS: usize = 128;
 
@@ -18,7 +26,7 @@ fn create_scratch_root(candidate: &Path) -> io::Result<PathBuf> {
             name.push(format!("-{attempt}"));
         }
         let root = PathBuf::from(name);
-        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+        match DirBuilder::new().mode(0o700).create(&root) {
             Ok(()) => return Ok(root),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -38,14 +46,12 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nonce = SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-sync-mkpath-{}-{nonce}",
-            std::process::id()
-        ));
+        let root = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-sync-mkpath-{}-{nonce}", process::id()));
         Self::from_candidate(&root)
     }
 
@@ -58,7 +64,7 @@ impl Scratch {
             target_home: root.join("target-home"),
             root,
         };
-        std::fs::create_dir(&scratch.target_home).unwrap();
+        fs::create_dir(&scratch.target_home).unwrap();
         let log = scratch.root.join("ssh-argv.log");
         let script = format!(
             r#"#!/usr/bin/python3
@@ -98,17 +104,11 @@ raise SystemExit(subprocess.run(["/bin/sh", "-c", command], env=environment).ret
 
     fn source(&self, name: &str) -> PathBuf {
         let source = self.root.join(name);
-        std::fs::write(&source, b"mkpath fixture\n").unwrap();
+        fs::write(&source, b"mkpath fixture\n").unwrap();
         source
     }
 
-    fn transfer(
-        &self,
-        source: &Path,
-        destination: &str,
-        mkpath: bool,
-        dry_run: bool,
-    ) -> spacedeck_core::sync::Transfer {
+    fn transfer(&self, source: &Path, destination: &str, mkpath: bool, dry_run: bool) -> Transfer {
         let mut profile =
             SyncProfile::copy("fixture", vec![source.display().to_string()], destination);
         profile.mkpath = mkpath;
@@ -124,7 +124,7 @@ raise SystemExit(subprocess.run(["/bin/sh", "-c", command], env=environment).ret
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -138,7 +138,7 @@ fn colliding_scratch_candidates_keep_independent_ownership() {
     assert_ne!(first_root, second_root);
     drop(second);
     assert!(!second_root.exists());
-    assert_eq!(std::fs::read(&marker).unwrap(), b"mkpath fixture\n");
+    assert_eq!(fs::read(&marker).unwrap(), b"mkpath fixture\n");
     drop(first);
     assert!(!first_root.exists());
 }
@@ -147,8 +147,8 @@ fn colliding_scratch_candidates_keep_independent_ownership() {
 fn simultaneous_scratch_candidates_are_private_and_independently_removed() {
     let parent = Scratch::new();
     let candidate = parent.root.join("shared-candidate");
-    let barrier = std::sync::Barrier::new(8);
-    let mut fixtures = std::thread::scope(|scope| {
+    let barrier = Barrier::new(8);
+    let mut fixtures = thread::scope(|scope| {
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 scope.spawn(|| {
@@ -164,15 +164,11 @@ fn simultaneous_scratch_candidates_are_private_and_independently_removed() {
             .map(|thread| thread.join().unwrap())
             .collect::<Vec<_>>()
     });
-    let roots: std::collections::HashSet<_> = fixtures.iter().map(|s| &s.root).collect();
+    let roots: HashSet<_> = fixtures.iter().map(|s| &s.root).collect();
     assert_eq!(roots.len(), 8);
     for scratch in &fixtures {
         assert_eq!(
-            std::fs::metadata(&scratch.root)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
+            fs::metadata(&scratch.root).unwrap().permissions().mode() & 0o777,
             0o700
         );
     }
@@ -182,7 +178,7 @@ fn simultaneous_scratch_candidates_are_private_and_independently_removed() {
         assert!(!root.exists());
         for remaining in &fixtures {
             assert_eq!(
-                std::fs::read(remaining.root.join("ownership.txt")).unwrap(),
+                fs::read(remaining.root.join("ownership.txt")).unwrap(),
                 b"mkpath fixture\n"
             );
         }
@@ -194,7 +190,7 @@ fn occupied_files_and_symlinks_are_never_owned_or_followed() {
     let parent = Scratch::new();
     let file = parent.source("occupied");
     let link = parent.root.join("symlink");
-    std::os::unix::fs::symlink(&parent.target_home, &link).unwrap();
+    unix::fs::symlink(&parent.target_home, &link).unwrap();
     for candidate in [&file, &link] {
         let scratch = Scratch::from_candidate(candidate);
         assert_ne!(&scratch.root, candidate);
@@ -202,14 +198,9 @@ fn occupied_files_and_symlinks_are_never_owned_or_followed() {
         drop(scratch);
         assert!(!root.exists());
     }
-    assert_eq!(std::fs::read(file).unwrap(), b"mkpath fixture\n");
-    assert_eq!(std::fs::read_link(link).unwrap(), parent.target_home);
-    assert!(
-        std::fs::read_dir(&parent.target_home)
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    assert_eq!(fs::read(file).unwrap(), b"mkpath fixture\n");
+    assert_eq!(fs::read_link(link).unwrap(), parent.target_home);
+    assert!(fs::read_dir(&parent.target_home).unwrap().next().is_none());
 }
 
 #[test]
@@ -222,7 +213,7 @@ fn scratch_allocation_propagates_non_collision_errors() {
     let file = parent.source("file");
     let error = create_scratch_root(&file.join("scratch")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
-    assert_eq!(std::fs::read(file).unwrap(), b"mkpath fixture\n");
+    assert_eq!(fs::read(file).unwrap(), b"mkpath fixture\n");
 }
 
 #[test]
@@ -247,7 +238,7 @@ async fn default_remote_push_keeps_the_old_missing_parent_refusal() {
     let source = scratch.source("source.txt");
     let destination = "~/missing/default/target.txt";
     let transfer = scratch.transfer(&source, destination, false, false);
-    let outcome = execute(&transfer, &[]).await.unwrap();
+    let outcome = sync::execute(&transfer, &[]).await.unwrap();
     assert_ne!(
         outcome.exit, 0,
         "default push must still require its parent"
@@ -270,11 +261,11 @@ async fn mkpath_push_creates_only_the_remote_parent_with_spaces() {
     assert!(wrapper.starts_with("--rsync-path=sh -c "));
     assert!(!wrapper.contains("target file.txt"));
 
-    let outcome = execute(&transfer, &[]).await.unwrap();
+    let outcome = sync::execute(&transfer, &[]).await.unwrap();
     assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
     assert!(scratch.target_home.join("nested path").is_dir());
     assert_eq!(
-        std::fs::read_to_string(scratch.target_home.join("nested path/target file.txt")).unwrap(),
+        fs::read_to_string(scratch.target_home.join("nested path/target file.txt")).unwrap(),
         "mkpath fixture\n"
     );
 }
@@ -292,7 +283,7 @@ async fn mkpath_dry_run_has_no_creation_wrapper_or_remote_side_effect() {
             .any(|argument| argument.starts_with("--rsync-path="))
     );
 
-    let outcome = execute(&transfer, &[]).await.unwrap();
+    let outcome = sync::execute(&transfer, &[]).await.unwrap();
     // Without the opt-in wrapper, rsync itself still refuses a missing remote
     // parent in dry-run mode. The contract is that planning never creates it.
     assert_ne!(outcome.exit, 0);
@@ -325,7 +316,7 @@ async fn mkpath_dry_run_flags_in_profile_args_never_create_remote_parents() {
                 .iter()
                 .any(|argument| argument.starts_with("--rsync-path="))
         );
-        let outcome = execute(&transfer, &[]).await.unwrap();
+        let outcome = sync::execute(&transfer, &[]).await.unwrap();
         assert_ne!(outcome.exit, 0);
         assert!(!scratch.target_home.join("args-dry-run").exists());
     }
@@ -409,14 +400,14 @@ fn mkpath_refuses_a_user_option_terminator_before_building_the_wrapper() {
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+fn install_executable(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
     let path = path.as_ref();
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = path::PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -428,6 +419,6 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

@@ -5,9 +5,19 @@ use std::collections::BTreeMap;
 use super::{
     ACTIVE_POLL_INTERVAL, EXTERNAL_CAPACITY_REFRESH_INTERVAL, RELEASE_POLLS_BEFORE_HOLDING,
 };
-use crate::inventory::Host;
-use crate::job::{JobId, JobStatus};
-use crate::manifest::{Manifest, PlannedJob};
+use crate::env::CapturedEnvironment;
+use crate::gang::{Admission, GangPlan};
+use crate::inventory::{Host, Limits};
+use crate::job::{JobId, JobMeta, JobStatus};
+use crate::launch;
+use crate::manifest::{Manifest, ManifestKind, PlannedJob};
+use crate::run::{RunId, RunRecord};
+use crate::telemetry::{HostSample, Sampler};
+use crate::token::{SubmissionMember, SubmissionOptions, SubmissionRecord, TokenOwner};
+use jiff::Timestamp;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// What a finished job still holds, as its polls show it.
 ///
@@ -54,7 +64,7 @@ pub struct Candidate<'a> {
     /// Slots free right now, as the host reports them.
     pub free: u32,
     /// This round's telemetry, when a preference or admission policy needs it.
-    pub sample: Option<crate::telemetry::HostSample>,
+    pub sample: Option<HostSample>,
 }
 
 /// A host refused by the manifest's placement policy for this round.
@@ -114,7 +124,7 @@ pub struct DrainOptions {
     /// Optional payload memory limit for every job, in bytes.
     pub memory_max_bytes: Option<u64>,
     /// How long to wait between polls while jobs are in flight.
-    pub poll_interval: std::time::Duration,
+    pub poll_interval: Duration,
     /// Stop after this many jobs have been placed; `None` drains everything.
     ///
     /// Exists for tests and for `--limit`, not as a scheduling policy.
@@ -148,7 +158,7 @@ pub struct DrainOptions {
     ///
     /// An expression with no entry places no restriction. That keeps a caller
     /// that has nothing to say from accidentally forbidding every host.
-    pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub host_sets: BTreeMap<String, BTreeSet<String>>,
     /// Cap on zero-slot jobs per host, from `limits.max_tenants`.
     ///
     /// A manifest with `slots_per_job = 0` places jobs the slot mutex cannot
@@ -160,22 +170,22 @@ pub struct DrainOptions {
     ///
     /// Passed in rather than built here so that the face's ring — the one
     /// `status` appends to — is the one these samples land in too.
-    pub sampler: Option<std::sync::Arc<crate::telemetry::Sampler>>,
+    pub sampler: Option<Arc<Sampler>>,
     /// Injected wall clock for window evaluation; absent uses the real clock.
-    pub wall_clock: Option<fn() -> jiff::Timestamp>,
+    pub wall_clock: Option<fn() -> Timestamp>,
     /// Maximum interval between capacity snapshots while work remains queued.
     ///
     /// This bounds how long an external lease release can remain invisible.
     /// Tests may set a shorter interval and inject their own clock through
     /// [`drain_with_clock`](crate::schedule::drain_with_clock).
-    pub capacity_refresh_interval: std::time::Duration,
+    pub capacity_refresh_interval: Duration,
     /// How long a fleet occupied by other work may hold queued work before it
     /// is reported unplaced. `None` keeps the barren-round stop, which a
     /// resume wants: it answers now rather than waiting out another client.
     /// A manifest window replaces this bound with the window's close.
-    pub occupied_wait: Option<std::time::Duration>,
+    pub occupied_wait: Option<Duration>,
     /// Coordinated run identity stamped into every target job record.
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
 }
 
 impl Default for DrainOptions {
@@ -183,7 +193,7 @@ impl Default for DrainOptions {
         Self {
             max_parallel: 8,
             allow_degraded: false,
-            log_cap_bytes: crate::launch::DEFAULT_LOG_CAP_BYTES,
+            log_cap_bytes: launch::DEFAULT_LOG_CAP_BYTES,
             memory_max_bytes: None,
             poll_interval: ACTIVE_POLL_INTERVAL,
             max_placements: None,
@@ -265,7 +275,7 @@ pub struct Prepared {
     /// The candidate pool: the union of what every planned job can reach.
     pub hosts: Vec<Host>,
     /// Which hosts each per-job expression confines its job to.
-    pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub host_sets: BTreeMap<String, BTreeSet<String>>,
     /// The host-set expression actually used, override included.
     pub expression: String,
     /// Jobs in flight at once, after the configured cap has been applied.
@@ -280,7 +290,7 @@ pub struct Prepared {
     /// plan was shown under, not the compiled-in defaults: a deployment whose
     /// configured `[limits]` exceed them would otherwise refuse a valid large
     /// manifest or silently clamp its cap.
-    pub limits: crate::inventory::Limits,
+    pub limits: Limits,
 }
 
 /// A gang prepared by the same submit seam as a matrix.
@@ -294,11 +304,11 @@ pub struct PreparedGang {
     /// The manifest as parsed, with its effective host expression.
     pub manifest: Manifest,
     /// The validated gang plan.
-    pub plan: crate::gang::GangPlan,
+    pub plan: GangPlan,
     /// The candidate pool from the manifest's host expression.
     pub hosts: Vec<Host>,
     /// Resolved rank-specific host sets, keyed by expression.
-    pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub host_sets: BTreeMap<String, BTreeSet<String>>,
     /// The host-set expression used by the manifest.
     pub expression: String,
     /// Effective configured concurrency cap.
@@ -311,7 +321,7 @@ pub struct PreparedGang {
     /// different cap merely because the caller reached the execution seam
     /// later. The caller may still lower `max_tenants` through
     /// [`SubmitOptions`].
-    pub limits: crate::inventory::Limits,
+    pub limits: Limits,
 }
 
 /// A prepared submission, with kind dispatch centralized in core.
@@ -366,7 +376,7 @@ impl PreparedSubmission {
 
     /// Resolved host sets for placement constraints.
     #[must_use]
-    pub fn host_sets(&self) -> &BTreeMap<String, std::collections::BTreeSet<String>> {
+    pub fn host_sets(&self) -> &BTreeMap<String, BTreeSet<String>> {
         match self {
             Self::Matrix(prepared) => &prepared.host_sets,
             Self::Gang(prepared) => &prepared.host_sets,
@@ -375,10 +385,10 @@ impl PreparedSubmission {
 
     /// The kind named by the manifest.
     #[must_use]
-    pub fn kind(&self) -> crate::manifest::ManifestKind {
+    pub fn kind(&self) -> ManifestKind {
         match self {
-            Self::Matrix(_) => crate::manifest::ManifestKind::Matrix,
-            Self::Gang(_) => crate::manifest::ManifestKind::Gang,
+            Self::Matrix(_) => ManifestKind::Matrix,
+            Self::Gang(_) => ManifestKind::Gang,
         }
     }
 }
@@ -403,17 +413,17 @@ pub struct SubmitOptions {
     /// `limits.max_tenants`.
     pub max_tenants: Option<usize>,
     /// The face's sampler, so a `prefer` reads the ring the face appends to.
-    pub sampler: Option<std::sync::Arc<crate::telemetry::Sampler>>,
+    pub sampler: Option<Arc<Sampler>>,
     /// Explicit coordinated run selection for resume and retry adapters.
     ///
     /// New submissions choose their run identity from the token or mint an
     /// independent identity; callers cannot select or reuse an arbitrary ID.
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
     /// Injected wall clock for window evaluation; absent uses the real clock.
     ///
     /// One clock judges a gang's admission, its reservation and its first
     /// rank submit, and the drain a matrix submit runs.
-    pub wall_clock: Option<fn() -> jiff::Timestamp>,
+    pub wall_clock: Option<fn() -> Timestamp>,
 }
 
 /// What a submit did.
@@ -466,7 +476,7 @@ pub enum SubmittedSubmission {
 #[derive(Debug, Clone)]
 pub struct SubmittedCoordinated {
     /// Durable identity shared by retries and resume.
-    pub run_id: crate::run::RunId,
+    pub run_id: RunId,
     /// Existing matrix or gang submission result.
     pub outcome: SubmittedSubmission,
 }
@@ -475,13 +485,13 @@ pub struct SubmittedCoordinated {
 #[derive(Debug, Clone)]
 pub struct CoordinatedResumption {
     /// Selected durable run identity.
-    pub run_id: crate::run::RunId,
+    pub run_id: RunId,
     /// Original selector, preserving the distinction between explicit and omitted.
-    pub requested_run_id: Option<crate::run::RunId>,
+    pub requested_run_id: Option<RunId>,
     /// Complete bounded catalog observed during selection, for approval binding.
-    pub run_ids: Vec<crate::run::RunId>,
+    pub run_ids: Vec<RunId>,
     /// Latest sidecar used to select and admit this run.
-    pub record: crate::run::RunRecord,
+    pub record: RunRecord,
     /// Existing discovery projection used by faces for prior-job summaries.
     pub inner: Resumption,
     /// The limits this selection expanded and capped the snapshot under.
@@ -489,25 +499,25 @@ pub struct CoordinatedResumption {
     /// Resume revalidation re-runs discovery after approval and must reuse
     /// these rather than the compiled-in defaults, so the approved expansion
     /// and running cap are the ones that launch.
-    pub limits: crate::inventory::Limits,
+    pub limits: Limits,
 }
 
 /// A selected coordinated run and its immutable manifest snapshot.
 #[derive(Debug, Clone)]
 pub struct SelectedCoordinatedRun {
     /// Validated run authority sidecar.
-    pub record: crate::run::RunRecord,
+    pub record: RunRecord,
     /// Exact immutable UTF-8 TOML bytes registered with the sidecar.
     pub snapshot: Vec<u8>,
     /// Complete bounded catalog observed during selection, for approval binding.
-    pub run_ids: Vec<crate::run::RunId>,
+    pub run_ids: Vec<RunId>,
 }
 
 /// Result of draining one coordinated run.
 #[derive(Debug, Clone)]
 pub struct CoordinatedDrainReport {
     /// Durable run identity.
-    pub run_id: crate::run::RunId,
+    pub run_id: RunId,
     /// Existing per-invocation drain report.
     pub report: DrainReport,
 }
@@ -516,7 +526,7 @@ pub struct CoordinatedDrainReport {
 #[derive(Debug, Clone)]
 pub struct GangSubmitReport {
     /// The deterministic rank-to-host admission.
-    pub admission: crate::gang::Admission,
+    pub admission: Admission,
     /// Ranks accepted by the target job engine.
     pub launched: Vec<(u32, String, JobId)>,
     /// Hosts whose finished-job prune failed.
@@ -554,11 +564,11 @@ pub struct Claimed {
     ///
     /// The type redacts values from `Debug`; values only enter target job
     /// environments through the private stdin channel.
-    pub effective_environment: crate::env::CapturedEnvironment,
+    pub effective_environment: CapturedEnvironment,
     /// The durable authority record, when this was a tokenized submission.
-    pub submission_record: Option<crate::token::SubmissionRecord>,
+    pub submission_record: Option<SubmissionRecord>,
     /// The owner frame used to authenticate progress updates.
-    pub submission_owner: Option<crate::token::TokenOwner>,
+    pub submission_owner: Option<TokenOwner>,
 }
 
 /// Builds the immutable sidecar before any manifest store, hook, or launch.
@@ -567,20 +577,20 @@ pub struct Claimed {
 /// to derive the namespace-scoped `TokenIdentity`; neither the raw value nor
 /// the environment values enter the run record.
 pub(super) struct InitialRunIdentity<'a> {
-    pub(super) run_id: crate::run::RunId,
+    pub(super) run_id: RunId,
     pub(super) fingerprint: &'a str,
     pub(super) created_at_ms: u64,
 }
 
 pub(super) struct SubmissionRecordValidation<'a> {
-    pub(super) record: &'a crate::token::SubmissionRecord,
+    pub(super) record: &'a SubmissionRecord,
     pub(super) submission_id: &'a str,
     pub(super) manifest_id: &'a str,
-    pub(super) kind: crate::manifest::ManifestKind,
+    pub(super) kind: ManifestKind,
     pub(super) fingerprint: &'a str,
-    pub(super) options: &'a crate::token::SubmissionOptions,
-    pub(super) members: &'a [crate::token::SubmissionMember],
-    pub(super) owner: &'a crate::token::TokenOwner,
+    pub(super) options: &'a SubmissionOptions,
+    pub(super) members: &'a [SubmissionMember],
+    pub(super) owner: &'a TokenOwner,
 }
 
 /// A stored manifest, the jobs already on the fleet, and what is left to place.
@@ -593,7 +603,7 @@ pub struct Resumption {
     /// Its full expansion.
     pub planned: Vec<PlannedJob>,
     /// The jobs of this manifest already on the fleet, in any state.
-    pub existing: Vec<(String, crate::job::JobMeta, JobStatus)>,
+    pub existing: Vec<(String, JobMeta, JobStatus)>,
     /// Liveness diagnostics retained for matched jobs, keyed by host and job
     /// id. The existing job tuple stays unchanged so resume planning keeps
     /// its compatibility projection while faces can surface uncertainty.
@@ -606,7 +616,7 @@ pub struct Resumption {
     /// narrowing. These hosts are observation-only during resume.
     pub observation_hosts: Vec<Host>,
     /// Per-job confinement, as at submit.
-    pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub host_sets: BTreeMap<String, BTreeSet<String>>,
     /// Jobs in flight at once, capped as at submit.
     pub max_parallel: usize,
     /// Hosts that could have held a point but did not answer, tolerated only
@@ -621,7 +631,11 @@ pub struct Resumption {
 }
 
 /// A candidate pool, and which hosts each job-level `on` expression names.
-pub type PlacementScope = (
-    Vec<Host>,
-    BTreeMap<String, std::collections::BTreeSet<String>>,
-);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementScope {
+    /// The candidate pool: the manifest's hosts, widened by every job-level
+    /// `on` expression's hosts.
+    pub hosts: Vec<Host>,
+    /// The host names each job-level `on` expression resolves to.
+    pub host_sets: BTreeMap<String, BTreeSet<String>>,
+}

@@ -9,6 +9,9 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use spacedeck::contract;
+use std::fs::Permissions;
+use std::{fs, process, thread};
 
 struct Fixture {
     root: PathBuf,
@@ -35,7 +38,7 @@ impl Fixture {
             .as_nanos();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-cli-attach-exec-{}-{stamp}",
-            std::process::id()
+            process::id()
         ));
         private_dir(&root);
 
@@ -52,9 +55,8 @@ impl Fixture {
         let bin = private_dir(&root.join("bin"));
         let calls = root.join("tmux-calls");
         let removed = root.join("tmux-removed");
-        std::fs::write(&calls, "").expect("create call log");
-        std::fs::set_permissions(&calls, std::fs::Permissions::from_mode(0o600))
-            .expect("restrict call log");
+        fs::write(&calls, "").expect("create call log");
+        fs::set_permissions(&calls, Permissions::from_mode(0o600)).expect("restrict call log");
 
         write_executable(
             &bin.join("tmux"),
@@ -83,7 +85,7 @@ impl Fixture {
 
         let config = root.join("config.toml");
         let path = bin.display().to_string();
-        std::fs::write(
+        fs::write(
             &config,
             format!(
                 "[defaults]\nmax_concurrent = 1\nconnect_timeout = \"1s\"\nhandshake_timeout = \"1s\"\ncommand_timeout = \"5s\"\n\n[usage]\nenabled = false\n\n[limits]\nmax_hosts_per_op = 1\n\n[hosts.local]\nlocal = true\nslots = 1\npath = {path:?}\nstate_root = {:?}\n",
@@ -135,7 +137,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let panicking = std::thread::panicking();
+        let panicking = thread::panicking();
         if panicking {
             eprintln!(
                 "retained failed attach-exec fixture: {}",
@@ -143,7 +145,7 @@ impl Drop for Fixture {
             );
             return;
         }
-        std::fs::remove_dir_all(&self.root).expect("remove attach-exec fixture");
+        fs::remove_dir_all(&self.root).expect("remove attach-exec fixture");
         assert!(
             !self.root.exists(),
             "fixture remained: {}",
@@ -157,7 +159,7 @@ fn attach_exec_emits_only_failure_when_local_client_cannot_attach() {
     let fixture = Fixture::new();
     let output = fixture.run();
 
-    let calls = std::fs::read_to_string(&fixture.calls)
+    let calls = fs::read_to_string(&fixture.calls)
         .unwrap_or_else(|error| panic!("read fake tmux calls ({error}); output: {output:?}"));
     assert!(
         calls
@@ -176,23 +178,19 @@ fn attach_exec_emits_only_failure_when_local_client_cannot_attach() {
 
     assert_eq!(output.status.code(), Some(3), "child output: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines = stdout
+    let lines: Vec<_> = stdout
         .lines()
         .map(|line| {
             serde_json::from_str::<Value>(line)
                 .unwrap_or_else(|error| panic!("invalid JSON ({error}); output: {output:?}"))
         })
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(
         lines.len(),
         1,
         "expected one terminal failure envelope; output: {output:?}"
     );
-    assert_eq!(
-        lines[0]["schema"],
-        spacedeck::contract::SCHEMA,
-        "output: {output:?}"
-    );
+    assert_eq!(lines[0]["schema"], contract::SCHEMA, "output: {output:?}");
     assert_eq!(lines[0]["command"], "attach", "output: {output:?}");
     assert_eq!(lines[0]["ok"], false, "output: {output:?}");
     assert!(
@@ -208,15 +206,14 @@ fn attach_exec_emits_only_failure_when_local_client_cannot_attach() {
 }
 
 fn write_executable(path: &Path, text: &str) {
-    std::fs::write(path, text).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    fs::write(path, text).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+    fs::set_permissions(path, Permissions::from_mode(0o700))
         .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
 }
 
 fn private_dir(path: &Path) -> PathBuf {
-    std::fs::create_dir(path).expect("create private directory");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .expect("restrict private directory");
+    fs::create_dir(path).expect("create private directory");
+    fs::set_permissions(path, Permissions::from_mode(0o700)).expect("restrict private directory");
     path.to_owned()
 }
 

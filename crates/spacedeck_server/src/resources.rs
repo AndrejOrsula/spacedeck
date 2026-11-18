@@ -32,14 +32,28 @@ use rmcp::ErrorData;
 #[cfg(feature = "mcp")]
 use rmcp::handler::server::wrapper::Parameters;
 #[cfg(feature = "mcp")]
-use rmcp::model::{Resource, ResourceTemplate};
+use rmcp::model::Resource;
+#[cfg(feature = "mcp")]
+use rmcp::model::ResourceTemplate;
 use spacedeck::Host;
 use spacedeck::job::{JobId, JobObservation, JobStatus, LogSlice, PollReport};
 use spacedeck::jobs::JobClientError;
 
 #[cfg(feature = "mcp")]
-use crate::mcp::{HostsArgs, JobLogsArgs, JobStatusArgs};
+use crate::mcp::HostsArgs;
+#[cfg(feature = "mcp")]
+use crate::mcp::JobLogsArgs;
+#[cfg(feature = "mcp")]
+use crate::mcp::JobStatusArgs;
 use crate::state::Spacedeck;
+#[cfg(feature = "mcp")]
+use rmcp::model::CacheScope;
+use spacedeck::transport::TransportError;
+use std::collections::hash_map;
+use std::future;
+use std::time::Instant;
+use tokio::sync;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 /// The command line's description.
 pub const SCHEMA_URI: &str = "spacedeck://schema";
@@ -233,13 +247,13 @@ struct HostTurnstileKey {
 
 #[derive(Debug, Clone)]
 struct Cached<T> {
-    at: std::time::Instant,
+    at: Instant,
     value: T,
 }
 
 #[derive(Debug)]
 struct Turnstile {
-    lock: Arc<tokio::sync::Mutex<()>>,
+    lock: Arc<sync::Mutex<()>>,
     users: AtomicUsize,
 }
 
@@ -260,7 +274,7 @@ struct TurnstileLease {
     kind: TurnstileKind,
     key: HostTurnstileKey,
     turnstile: Arc<Turnstile>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
 }
 
 impl Drop for TurnstileLease {
@@ -293,7 +307,7 @@ struct PollerInner {
     ttl: Duration,
     max_entries: usize,
     /// Shared across all calls and scopes in this process.
-    work: Arc<tokio::sync::Semaphore>,
+    work: Arc<Semaphore>,
     jobs: Mutex<HashMap<JobCacheKey, Cached<PollReport>>>,
     logs: Mutex<HashMap<LogCacheKey, Cached<LogMetadata>>>,
     job_turnstiles: Mutex<HashMap<HostTurnstileKey, Arc<Turnstile>>>,
@@ -350,7 +364,7 @@ impl ResourcePoller {
             inner: Arc::new(PollerInner {
                 ttl,
                 max_entries,
-                work: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
+                work: Arc::new(Semaphore::new(max_concurrent.max(1))),
                 jobs: Mutex::new(HashMap::new()),
                 logs: Mutex::new(HashMap::new()),
                 job_turnstiles: Mutex::new(HashMap::new()),
@@ -443,8 +457,8 @@ impl ResourcePoller {
         let mut group_for_host: HashMap<&str, usize> = HashMap::new();
         for (index, request) in requests.iter().enumerate() {
             let group = match group_for_host.entry(request.host.name.as_str()) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
+                hash_map::Entry::Occupied(entry) => *entry.get(),
+                hash_map::Entry::Vacant(entry) => {
                     let group = groups.len();
                     groups.push(Vec::new());
                     entry.insert(group);
@@ -521,12 +535,10 @@ impl ResourcePoller {
         // work does not hold a host lease, and it stays alive for the complete
         // adapter call when the caller is cancelled.
         let Ok(permit) = Arc::clone(&self.inner.work).acquire_owned().await else {
-            return Err(JobClientError::Transport(
-                spacedeck::transport::TransportError::ExecFailed {
-                    host: host.name,
-                    message: "resource poller work admission closed".to_owned(),
-                },
-            ));
+            return Err(JobClientError::Transport(TransportError::ExecFailed {
+                host: host.name,
+                message: "resource poller work admission closed".to_owned(),
+            }));
         };
         let result = source.poll_jobs(host).await;
         drop(permit);
@@ -573,12 +585,10 @@ impl ResourcePoller {
         // a dropped watcher must not make another read look admitted while a
         // detached adapter future is still using the slot.
         let Ok(permit) = Arc::clone(&self.inner.work).acquire_owned().await else {
-            return Err(JobClientError::Transport(
-                spacedeck::transport::TransportError::ExecFailed {
-                    host: request.host.name.clone(),
-                    message: "resource poller work admission closed".to_owned(),
-                },
-            ));
+            return Err(JobClientError::Transport(TransportError::ExecFailed {
+                host: request.host.name.clone(),
+                message: "resource poller work admission closed".to_owned(),
+            }));
         };
         let result = source
             .log_metadata(request.host.clone(), request.id.clone(), request.stderr)
@@ -624,7 +634,7 @@ impl ResourcePoller {
             self.inner.max_entries,
             key,
             Cached {
-                at: std::time::Instant::now(),
+                at: Instant::now(),
                 value,
             },
         );
@@ -639,7 +649,7 @@ impl ResourcePoller {
             self.inner.max_entries,
             key,
             Cached {
-                at: std::time::Instant::now(),
+                at: Instant::now(),
                 value,
             },
         );
@@ -654,7 +664,7 @@ impl ResourcePoller {
         })?;
         let turnstile = entries.entry(key.clone()).or_insert_with(|| {
             Arc::new(Turnstile {
-                lock: Arc::new(tokio::sync::Mutex::new(())),
+                lock: Arc::new(sync::Mutex::new(())),
                 users: AtomicUsize::new(0),
             })
         });
@@ -671,7 +681,7 @@ impl ResourcePoller {
         })?;
         let turnstile = entries.entry(key.clone()).or_insert_with(|| {
             Arc::new(Turnstile {
-                lock: Arc::new(tokio::sync::Mutex::new(())),
+                lock: Arc::new(sync::Mutex::new(())),
                 users: AtomicUsize::new(0),
             })
         });
@@ -681,7 +691,7 @@ impl ResourcePoller {
 }
 
 fn unavailable_error(host: &str, message: &str) -> JobClientError {
-    JobClientError::Transport(spacedeck::transport::TransportError::ExecFailed {
+    JobClientError::Transport(TransportError::ExecFailed {
         host: host.to_owned(),
         message: message.to_owned(),
     })
@@ -717,7 +727,7 @@ where
     let mut complete = Vec::new();
     while !pending.is_empty() {
         let mut ready = Vec::new();
-        std::future::poll_fn(|cx| {
+        future::poll_fn(|cx| {
             let mut index = 0;
             while index < pending.len() {
                 match pending[index].1.as_mut().poll(cx) {
@@ -869,7 +879,7 @@ pub fn freshness(uri: &str, sampler_ttl: Duration) -> u64 {
 /// their jobs — an inventory is an allowlist, and it is not shared with
 /// whoever else a proxy is serving.
 #[cfg(feature = "mcp")]
-pub const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
+pub const CACHE_SCOPE: CacheScope = CacheScope::Private;
 
 /// The jobs that reached a terminal state between two readings of the
 /// active index.
@@ -925,29 +935,44 @@ fn status_projection(jobs: &BTreeMap<String, JobWatchState>) -> BTreeMap<String,
         .collect()
 }
 
+/// Whether the watched job map changed and which job ids left active state.
+struct JobChanges {
+    /// `true` when any job's status, host, or liveness diagnostic changed.
+    changed: bool,
+    /// Job ids that transitioned into a terminal state or disappeared.
+    transitions: Vec<String>,
+}
+
 fn job_changes(
     prev: &BTreeMap<String, JobWatchState>,
     next: &BTreeMap<String, JobWatchState>,
-) -> (bool, Vec<String>) {
+) -> JobChanges {
     let prev_status = status_projection(prev);
     let next_status = status_projection(next);
-    (prev != next, transitions(&prev_status, &next_status))
+    JobChanges {
+        changed: prev != next,
+        transitions: transitions(&prev_status, &next_status),
+    }
 }
 
-fn collect_job_observations(
-    samples: Vec<HostJobSample>,
-) -> (
-    BTreeMap<String, JobWatchState>,
-    BTreeMap<String, Host>,
-    BTreeSet<String>,
-) {
+/// Job observations, their owning hosts, and the hosts whose poll failed.
+struct CollectedJobObservations {
+    /// Observed jobs keyed by job id.
+    jobs: BTreeMap<String, JobWatchState>,
+    /// Owning host for each observed job id.
+    hosts: BTreeMap<String, Host>,
+    /// Inventory names of hosts whose job poll failed.
+    unreachable_hosts: BTreeSet<String>,
+}
+
+fn collect_job_observations(samples: Vec<HostJobSample>) -> CollectedJobObservations {
     let mut jobs = BTreeMap::new();
-    let mut homes = BTreeMap::new();
-    let mut failed_hosts = BTreeSet::new();
+    let mut hosts = BTreeMap::new();
+    let mut unreachable_hosts = BTreeSet::new();
     for sample in samples {
         let host_name = sample.host.name.clone();
         let Ok(report) = sample.result else {
-            failed_hosts.insert(host_name);
+            unreachable_hosts.insert(host_name);
             continue;
         };
         for observation in &report.jobs {
@@ -956,10 +981,14 @@ fn collect_job_observations(
                 id.clone(),
                 JobWatchState::from_observation(observation, &report.boot_id, &sample.host),
             );
-            homes.insert(id, sample.host.clone());
+            hosts.insert(id, sample.host.clone());
         }
     }
-    (jobs, homes, failed_hosts)
+    CollectedJobObservations {
+        jobs,
+        hosts,
+        unreachable_hosts,
+    }
 }
 
 fn retain_failed_host_jobs(
@@ -1036,93 +1065,128 @@ impl Watch {
         self.uris.iter().any(|u| u == FLEET_URI)
     }
 
-    /// Looks once, and says which subscribed URIs changed since the last look.
-    pub async fn tick(&mut self, deck: &Spacedeck) -> Vec<String> {
+    async fn tick_jobs(&mut self, deck: &Spacedeck, hosts: &[Host]) -> Vec<String> {
+        let samples = self
+            .poller
+            .poll_jobs(
+                deck,
+                &self.scope,
+                hosts,
+                deck.config().defaults.max_concurrent.max(1),
+            )
+            .await;
+        let CollectedJobObservations {
+            jobs: mut now,
+            hosts: homes,
+            unreachable_hosts: failed_hosts,
+        } = collect_job_observations(samples);
+        let mut changed = self.job_changes(&mut now, &failed_hosts);
+        let requests = self.log_requests(&homes);
+        let samples = self
+            .poller
+            .poll_logs(
+                deck,
+                &self.scope,
+                &requests,
+                deck.config().defaults.max_concurrent.max(1),
+            )
+            .await;
+        self.append_log_changes(samples, &mut changed);
+        self.jobs = Some(now);
+        changed
+    }
+
+    fn job_changes(
+        &self,
+        current: &mut BTreeMap<String, JobWatchState>,
+        failed_hosts: &BTreeSet<String>,
+    ) -> Vec<String> {
         let mut changed = Vec::new();
-        let Ok(hosts) = deck.hosts("@all") else {
-            return changed;
-        };
-        if self.watches_jobs() {
-            let samples = self
-                .poller
-                .poll_jobs(
-                    deck,
-                    &self.scope,
-                    &hosts,
-                    deck.config().defaults.max_concurrent.max(1),
-                )
-                .await;
-            let (mut now, homes, failed_hosts) = collect_job_observations(samples);
-            if let Some(prev) = &self.jobs {
-                retain_failed_host_jobs(prev, &mut now, &failed_hosts);
-                let (jobs_changed, ended) = job_changes(prev, &now);
-                if jobs_changed && self.uris.iter().any(|u| u == JOBS_URI) {
-                    changed.push(JOBS_URI.to_owned());
-                }
-                for id in &ended {
-                    let uri = log_uri(id);
-                    if self.uris.contains(&uri) {
-                        changed.push(uri);
-                    }
-                }
+        if let Some(previous) = &self.jobs {
+            retain_failed_host_jobs(previous, current, failed_hosts);
+            let JobChanges {
+                changed: jobs_changed,
+                transitions: ended,
+            } = job_changes(previous, current);
+            if jobs_changed && self.uris.iter().any(|uri| uri == JOBS_URI) {
+                changed.push(JOBS_URI.to_owned());
             }
-            // A subscribed log that grew, while its job is still in the index.
-            let requests: Vec<LogRequest> = self
-                .uris
-                .iter()
-                .filter_map(|uri| {
-                    let id = parse_log_uri(uri)?;
-                    let host = homes.get(id)?.clone();
-                    Some(LogRequest {
-                        host,
-                        id: JobId::parse(id).ok()?,
-                        stderr: false,
-                    })
-                })
-                .collect();
-            for sample in self
-                .poller
-                .poll_logs(
-                    deck,
-                    &self.scope,
-                    &requests,
-                    deck.config().defaults.max_concurrent.max(1),
-                )
-                .await
-            {
-                let Ok(metadata) = sample.result else {
-                    continue;
-                };
-                let id = sample.request.id.to_string();
-                let uri = log_uri(&id);
-                let last = self
-                    .log_size
-                    .insert(id, (metadata.size, metadata.generation));
-                if last.is_some_and(|previous| previous != (metadata.size, metadata.generation))
-                    && !changed.contains(&uri)
-                {
+            for id in &ended {
+                let uri = log_uri(id);
+                if self.uris.contains(&uri) {
                     changed.push(uri);
                 }
             }
-            self.jobs = Some(now);
+        }
+        changed
+    }
+
+    fn log_requests(&self, homes: &BTreeMap<String, Host>) -> Vec<LogRequest> {
+        self.uris
+            .iter()
+            .filter_map(|uri| {
+                let id = parse_log_uri(uri)?;
+                let host = homes.get(id)?.clone();
+                Some(LogRequest {
+                    host,
+                    id: JobId::parse(id).ok()?,
+                    stderr: false,
+                })
+            })
+            .collect()
+    }
+
+    fn append_log_changes(&mut self, samples: Vec<LogSample>, changed: &mut Vec<String>) {
+        for sample in samples {
+            let Ok(metadata) = sample.result else {
+                continue;
+            };
+            let id = sample.request.id.to_string();
+            let uri = log_uri(&id);
+            let last = self
+                .log_size
+                .insert(id, (metadata.size, metadata.generation));
+            if last.is_some_and(|previous| previous != (metadata.size, metadata.generation))
+                && !changed.contains(&uri)
+            {
+                changed.push(uri);
+            }
+        }
+    }
+
+    async fn tick_fleet(&mut self, deck: &Spacedeck, hosts: &[Host]) -> Vec<String> {
+        let sampler = deck.sampler();
+        let fresh = sampler
+            .sample(
+                deck.transport(),
+                hosts,
+                deck.config().defaults.max_concurrent.max(1),
+            )
+            .await;
+        let now: BTreeMap<String, bool> = fresh
+            .iter()
+            .map(|sample| (sample.host.clone(), sample.reachable))
+            .collect();
+        let changed = self.reach.as_ref().is_some_and(|previous| *previous != now);
+        self.reach = Some(now);
+        if changed {
+            vec![FLEET_URI.to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Looks once, and says which subscribed URIs changed since the last look.
+    pub async fn tick(&mut self, deck: &Spacedeck) -> Vec<String> {
+        let Ok(hosts) = deck.hosts("@all") else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        if self.watches_jobs() {
+            changed.extend(self.tick_jobs(deck, &hosts).await);
         }
         if self.watches_fleet() {
-            let sampler = deck.sampler();
-            let fresh = sampler
-                .sample(
-                    deck.transport(),
-                    &hosts,
-                    deck.config().defaults.max_concurrent.max(1),
-                )
-                .await;
-            let now: BTreeMap<String, bool> = fresh
-                .iter()
-                .map(|s| (s.host.clone(), s.reachable))
-                .collect();
-            if self.reach.as_ref().is_some_and(|prev| *prev != now) {
-                changed.push(FLEET_URI.to_owned());
-            }
-            self.reach = Some(now);
+            changed.extend(self.tick_fleet(deck, &hosts).await);
         }
         changed
     }
@@ -1200,9 +1264,10 @@ impl Spacedeck {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::thread;
 
     fn poison<T: Send>(lock: &Mutex<T>) {
-        let joined = std::thread::scope(|scope| {
+        let joined = thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let _guard = lock.lock().expect("lock starts healthy");
@@ -1419,7 +1484,10 @@ mod tests {
             let prev =
                 BTreeMap::from([("job".to_owned(), watched_job(JobStatus::Running, before))]);
             let next = BTreeMap::from([("job".to_owned(), watched_job(JobStatus::Running, after))]);
-            let (jobs_changed, ended) = job_changes(&prev, &next);
+            let JobChanges {
+                changed: jobs_changed,
+                transitions: ended,
+            } = job_changes(&prev, &next);
             assert!(jobs_changed, "diagnostic change was not retained");
             assert!(ended.is_empty(), "diagnostic change fabricated an end");
         }
@@ -1432,7 +1500,10 @@ mod tests {
             watched_job(JobStatus::Running, Some("process_group_liveness_unknown")),
         )]);
         let next = prev.clone();
-        let (jobs_changed, ended) = job_changes(&prev, &next);
+        let JobChanges {
+            changed: jobs_changed,
+            transitions: ended,
+        } = job_changes(&prev, &next);
         assert!(!jobs_changed);
         assert!(ended.is_empty());
     }
@@ -1447,11 +1518,17 @@ mod tests {
             "job".to_owned(),
             watched_job(JobStatus::Exited(1), Some("process_group_liveness_unknown")),
         )]);
-        let (jobs_changed, ended) = job_changes(&prev, &next);
+        let JobChanges {
+            changed: jobs_changed,
+            transitions: ended,
+        } = job_changes(&prev, &next);
         assert!(jobs_changed);
         assert_eq!(ended, vec!["job".to_owned()]);
 
-        let (jobs_changed, ended) = job_changes(&next, &next);
+        let JobChanges {
+            changed: jobs_changed,
+            transitions: ended,
+        } = job_changes(&next, &next);
         assert!(!jobs_changed);
         assert!(ended.is_empty());
     }
@@ -1463,7 +1540,10 @@ mod tests {
             watched_job(JobStatus::Exited(1), Some("process_group_liveness_unknown")),
         )]);
         let next = prev.clone();
-        let (jobs_changed, ended) = job_changes(&prev, &next);
+        let JobChanges {
+            changed: jobs_changed,
+            transitions: ended,
+        } = job_changes(&prev, &next);
         assert!(!jobs_changed);
         assert!(ended.is_empty());
     }
@@ -1490,7 +1570,10 @@ mod tests {
             &BTreeSet::from(["failed".to_owned()]),
         );
 
-        let (jobs_changed, ended) = job_changes(&previous, &current);
+        let JobChanges {
+            changed: jobs_changed,
+            transitions: ended,
+        } = job_changes(&previous, &current);
         assert!(jobs_changed);
         assert_eq!(ended, vec!["healthy-job".to_owned()]);
         assert!(current.contains_key("failed-job"));
@@ -1505,7 +1588,10 @@ mod tests {
         let mut current = BTreeMap::new();
         retain_failed_host_jobs(&previous, &mut current, &BTreeSet::new());
 
-        let (jobs_changed, ended) = job_changes(&previous, &current);
+        let JobChanges {
+            changed: jobs_changed,
+            transitions: ended,
+        } = job_changes(&previous, &current);
         assert!(jobs_changed);
         assert_eq!(ended, vec!["job".to_owned()]);
     }
@@ -1536,7 +1622,10 @@ mod tests {
             &BTreeSet::from(["failed".to_owned()]),
         );
 
-        let (jobs_changed, ended) = job_changes(&previous, &current);
+        let JobChanges {
+            changed: jobs_changed,
+            transitions: ended,
+        } = job_changes(&previous, &current);
         assert!(jobs_changed);
         assert!(ended.is_empty());
     }

@@ -1,4 +1,6 @@
 use crate::Placement;
+use spacedeck::inventory;
+use std::env;
 
 /// Where the cockpit should open a shell, an attach or an editor.
 ///
@@ -9,8 +11,8 @@ use crate::Placement;
 /// hand over the terminal is the wrong default. The multiplexer exists to hold
 /// both.
 #[must_use]
-pub fn resolve_placement(configured: spacedeck::inventory::OpenIn) -> Placement {
-    placement_for(configured, std::env::var_os("ZELLIJ").is_some())
+pub fn resolve_placement(configured: inventory::OpenIn) -> Placement {
+    placement_for(configured, env::var_os("ZELLIJ").is_some())
 }
 
 /// The decision itself, with the environment as a parameter.
@@ -20,7 +22,7 @@ pub fn resolve_placement(configured: spacedeck::inventory::OpenIn) -> Placement 
 /// drive the `$ZELLIJ` case could not. Making the input explicit is a better
 /// answer than an exception to that rule.
 #[must_use]
-pub fn placement_for(configured: spacedeck::inventory::OpenIn, inside_zellij: bool) -> Placement {
+pub fn placement_for(configured: inventory::OpenIn, inside_zellij: bool) -> Placement {
     use spacedeck::inventory::OpenIn;
     // A placement that names a pane outside zellij has nothing to ask for one,
     // so it falls back rather than failing: the operator asked to open a shell,

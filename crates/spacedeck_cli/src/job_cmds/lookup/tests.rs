@@ -1,9 +1,19 @@
 //! Tests for job lookup and id-prefix resolution.
 
-use crate::job_cmds::test_support::{FOLLOW_JOB_ID, test_host};
+use super::PrefixMatch;
+use crate::job_cmds::test_support;
+use crate::job_cmds::test_support::FOLLOW_JOB_ID;
 use spacedeck::Host;
-use spacedeck::job::JobId;
-use spacedeck::jobs::JobClient;
+use spacedeck::job::{JobId, JobObservation, JobStatus, PollReport};
+use spacedeck::jobs::{JobClient, JobClientError};
+use spacedeck::ops::{FleetErrorKind, JobLookupEvidence, JobLookupFailure, ReadBounds};
+use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use std::collections::HashMap;
+use std::future;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, atomic};
+use std::time::Duration;
+use tokio::time;
 
 /// A transport that records the largest number of concurrent host calls.
 ///
@@ -12,21 +22,18 @@ use spacedeck::jobs::JobClient;
 /// the default bound by mistake. The first call per host is the capability
 /// probe; the second is the empty poll used by `locate`.
 struct CountingTransport {
-    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    maximum: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    calls: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    active: Arc<AtomicUsize>,
+    maximum: Arc<AtomicUsize>,
+    calls: Arc<Mutex<HashMap<String, usize>>>,
 }
 
-impl spacedeck::transport::Transport for CountingTransport {
+impl Transport for CountingTransport {
     fn exec<'a>(
         &'a self,
         host: &'a spacedeck::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let host_name = host.name.clone();
         let first = {
             let mut calls = self.calls.lock().expect("counting transport lock");
@@ -35,13 +42,13 @@ impl spacedeck::transport::Transport for CountingTransport {
             *count += 1;
             first
         };
-        let active = std::sync::Arc::clone(&self.active);
-        let maximum = std::sync::Arc::clone(&self.maximum);
+        let active = Arc::clone(&self.active);
+        let maximum = Arc::clone(&self.maximum);
         Box::pin(async move {
-            let current = active.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            maximum.fetch_max(current, std::sync::atomic::Ordering::Relaxed);
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            let current = active.fetch_add(1, atomic::Ordering::Relaxed) + 1;
+            maximum.fetch_max(current, atomic::Ordering::Relaxed);
+            time::sleep(Duration::from_millis(2)).await;
+            active.fetch_sub(1, atomic::Ordering::Relaxed);
             let stdout = if first {
                 format!(
                     "uname=Linux x86_64\nhost={host_name}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={host_name}\nboot_id=boot-{host_name}\nhome=/tmp\n"
@@ -49,7 +56,7 @@ impl spacedeck::transport::Transport for CountingTransport {
             } else {
                 format!("boot_id\tboot-{host_name}\npoll_complete\t0\n")
             };
-            Ok(spacedeck::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -61,12 +68,12 @@ impl spacedeck::transport::Transport for CountingTransport {
 
 #[tokio::test]
 async fn a_read_lookup_uses_the_configured_host_concurrency() {
-    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let maximum = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let maximum = Arc::new(AtomicUsize::new(0));
     let transport = CountingTransport {
         active,
-        maximum: std::sync::Arc::clone(&maximum),
-        calls: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        maximum: Arc::clone(&maximum),
+        calls: Arc::new(Mutex::new(HashMap::new())),
     };
     let hosts: Vec<_> = (0..4)
         .map(|index| spacedeck::Host {
@@ -89,29 +96,23 @@ async fn a_read_lookup_uses_the_configured_host_concurrency() {
         })
         .collect();
     let client = spacedeck::jobs::JobClient::new(&transport);
-    let id = spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").expect("test job id");
+    let id = JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").expect("test job id");
 
     assert!(!matches!(
-        super::locate(
-            &client,
-            &hosts,
-            &id,
-            spacedeck::ops::ReadBounds::new(1, std::time::Duration::ZERO)
-        )
-        .await,
+        super::locate(&client, &hosts, &id, ReadBounds::new(1, Duration::ZERO)).await,
         spacedeck::ops::JobLookup::Found { .. }
     ));
-    assert_eq!(maximum.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(maximum.load(atomic::Ordering::Relaxed), 1);
 }
 
-fn prefix_report(ids: &[&str]) -> spacedeck::job::PollReport {
-    spacedeck::job::PollReport {
+fn prefix_report(ids: &[&str]) -> PollReport {
+    PollReport {
         boot_id: "boot".to_owned(),
         jobs: ids
             .iter()
-            .map(|raw| spacedeck::job::JobObservation {
-                id: spacedeck::job::JobId::parse(raw).expect("test job id"),
-                status: spacedeck::job::JobStatus::Running,
+            .map(|raw| JobObservation {
+                id: JobId::parse(raw).expect("test job id"),
+                status: JobStatus::Running,
                 run_id: None,
                 run_id_error: None,
                 liveness_error: None,
@@ -180,12 +181,10 @@ fn an_incomplete_prefix_scan_cannot_authorize_a_cancel_from_one_visible_match() 
         },
     ];
     let reports = vec![
-        Err(spacedeck::jobs::JobClientError::Transport(
-            spacedeck::transport::TransportError::Unreachable {
-                host: "down".to_owned(),
-                message: "simulated unreachable host".to_owned(),
-            },
-        )),
+        Err(JobClientError::Transport(TransportError::Unreachable {
+            host: "down".to_owned(),
+            message: "simulated unreachable host".to_owned(),
+        })),
         Ok(prefix_report(&[id])),
     ];
 
@@ -193,7 +192,7 @@ fn an_incomplete_prefix_scan_cannot_authorize_a_cancel_from_one_visible_match() 
         super::resolve_prefix_matches(&prefix_cli(false), &hosts, reports, "01M0Q9", "@all")
             .expect_err("one visible match cannot prove a prefix is unique");
 
-    assert_eq!(error.kind, spacedeck::ops::FleetErrorKind::Transport);
+    assert_eq!(error.kind, FleetErrorKind::Transport);
     assert_eq!(error.host.as_deref(), Some("down"));
     assert!(error.retryable);
     assert!(error.message.contains("1 of 2 host poll(s) failed"));
@@ -262,7 +261,7 @@ fn complete_prefix_scans_keep_unique_resolution_and_ambiguity_refusal() {
         "@all",
     )
     .expect_err("a complete scan with two matches remains ambiguous");
-    assert_eq!(ambiguous.kind, spacedeck::ops::FleetErrorKind::Refused);
+    assert_eq!(ambiguous.kind, FleetErrorKind::Refused);
     assert!(ambiguous.message.contains(first));
     assert!(ambiguous.message.contains(second));
     assert!(ambiguous.message.contains("give enough of an id"));
@@ -271,13 +270,13 @@ fn complete_prefix_scans_keep_unique_resolution_and_ambiguity_refusal() {
 #[test]
 fn an_unavailable_lookup_names_its_host_only_when_it_has_one() {
     let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
-    let one = spacedeck::ops::JobLookupEvidence {
+    let one = JobLookupEvidence {
         queried: 1,
         answered: 0,
         failed: 1,
-        failures: vec![spacedeck::ops::JobLookupFailure {
+        failures: vec![JobLookupFailure {
             host: "ghost".to_owned(),
-            kind: spacedeck::ops::FleetErrorKind::Transport,
+            kind: FleetErrorKind::Transport,
             retryable: true,
             message: "connection refused".to_owned(),
             truncated: false,
@@ -292,7 +291,7 @@ fn an_unavailable_lookup_names_its_host_only_when_it_has_one() {
     assert_eq!(body["retryable"], true);
     assert_eq!(body["lookup"]["failed"], 1);
 
-    let none = spacedeck::ops::JobLookupEvidence {
+    let none = JobLookupEvidence {
         queried: 2,
         answered: 0,
         failed: 2,
@@ -311,7 +310,7 @@ fn a_prefix_is_taken_however_it_was_typed() {
     // being retyped off a screen.
     for text in ["01M1EGR1", "01m1egr1", "sd-01M1EGR1", "sd-01m1egr1"] {
         assert_eq!(
-            super::as_id_prefix(text).as_deref(),
+            super::normalize_id_prefix(text).as_deref(),
             Some("01M1EGR1"),
             "{text}"
         );
@@ -338,12 +337,15 @@ fn text_that_could_not_start_an_id_is_not_treated_as_a_prefix() {
         "01MI",
         "8ZZZ",
     ] {
-        assert_eq!(super::as_id_prefix(text), None, "{text}");
+        assert_eq!(super::normalize_id_prefix(text), None, "{text}");
     }
 
     // A whole id is not a prefix either — it is handled before this, and
     // admitting it here would turn the one free lookup into a fleet scan.
-    assert_eq!(super::as_id_prefix("sd-01M1EGR1YHKYJP90VW9KK3DS2K"), None);
+    assert_eq!(
+        super::normalize_id_prefix("sd-01M1EGR1YHKYJP90VW9KK3DS2K"),
+        None
+    );
 }
 
 #[test]
@@ -352,7 +354,7 @@ fn a_job_id_is_read_in_either_case() {
     // `SD-01j` and a lowercased whole id were refused as "not a job id".
     // Crockford base32 is case-insensitive, so both name what they look
     // like.
-    assert_eq!(super::as_id_prefix("SD-01j").as_deref(), Some("01J"));
+    assert_eq!(super::normalize_id_prefix("SD-01j").as_deref(), Some("01J"));
     let whole = "sd-01M1EGR1YHKYJP90VW9KK3DS2K";
     for text in [
         whole.to_owned(),
@@ -368,7 +370,7 @@ fn a_job_id_is_read_in_either_case() {
     }
     // Case folding is ASCII only: U+017F LATIN SMALL LETTER LONG S
     // uppercases to `S` under Unicode rules and scanned the fleet.
-    assert_eq!(super::as_id_prefix("01\u{17f}"), None);
+    assert_eq!(super::normalize_id_prefix("01\u{17f}"), None);
     for text in [
         "../etc",
         "sd-01M1EGR1YHKYJP90VW9KK3DS2",
@@ -380,22 +382,16 @@ fn a_job_id_is_read_in_either_case() {
 
 #[test]
 fn an_ambiguous_prefix_names_candidates_without_filling_the_screen() {
-    let matches: Vec<(
-        String,
-        spacedeck::job::JobId,
-        spacedeck::job::JobStatus,
-        Option<String>,
-    )> = (0..21)
+    let matches: Vec<PrefixMatch> = (0..21)
         .map(|n| {
             // Six characters of shared prefix, then twenty that differ.
-            let id = spacedeck::job::JobId::parse(&format!("sd-01M1FH{:0>20}", format!("{n:X}")))
-                .unwrap();
-            (
-                "fieldnode".to_owned(),
+            let id = JobId::parse(&format!("sd-01M1FH{:0>20}", format!("{n:X}"))).unwrap();
+            PrefixMatch {
+                host: "fieldnode".to_owned(),
                 id,
-                spacedeck::job::JobStatus::Exited(0),
-                None,
-            )
+                status: JobStatus::Exited(0),
+                liveness_error: None,
+            }
         })
         .collect();
 
@@ -415,13 +411,13 @@ fn an_ambiguous_prefix_names_candidates_without_filling_the_screen() {
 
 #[test]
 fn an_ambiguous_prefix_names_a_candidate_liveness_diagnostic() {
-    let id = spacedeck::job::JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
-    let matches = vec![(
-        "edge".to_owned(),
+    let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
+    let matches = vec![PrefixMatch {
+        host: "edge".to_owned(),
         id,
-        spacedeck::job::JobStatus::Running,
-        Some("supervisor_liveness_unknown".to_owned()),
-    )];
+        status: JobStatus::Running,
+        liveness_error: Some("supervisor_liveness_unknown".to_owned()),
+    }];
     let message = super::ambiguous("01M0Q9", &matches);
     assert!(
         message.contains("liveness unknown: supervisor_liveness_unknown"),
@@ -432,19 +428,16 @@ fn an_ambiguous_prefix_names_a_candidate_liveness_diagnostic() {
 /// Answers every host's capability probe, then answers `fine`'s poll with
 /// no jobs and never answers `wedged`'s.
 struct WedgedPollTransport {
-    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    calls: Mutex<HashMap<String, usize>>,
 }
 
-impl spacedeck::transport::Transport for WedgedPollTransport {
+impl Transport for WedgedPollTransport {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let first = {
             let mut calls = self.calls.lock().expect("wedged poll transport lock");
             let count = calls.entry(host.name.clone()).or_default();
@@ -457,12 +450,12 @@ impl spacedeck::transport::Transport for WedgedPollTransport {
                 host.name
             )
         } else if host.name == "wedged" {
-            return Box::pin(std::future::pending());
+            return Box::pin(future::pending());
         } else {
             "boot_id\tboot-fine\npoll_complete\t0\n".to_owned()
         };
         Box::pin(async move {
-            Ok(spacedeck::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -479,14 +472,17 @@ async fn a_prefix_lookup_refuses_a_scan_a_wedged_host_never_finished() {
     // `cancel` given a short id. It is now an unanswered host, and the
     // incomplete scan refuses the prefix as an unreachable host does.
     let transport = WedgedPollTransport {
-        calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
     };
     let client = JobClient::new(&transport);
-    let hosts = [test_host("fine"), test_host("wedged")];
-    let bounds = spacedeck::ops::ReadBounds::new(2, std::time::Duration::from_millis(200));
+    let hosts = [
+        test_support::test_host("fine"),
+        test_support::test_host("wedged"),
+    ];
+    let bounds = ReadBounds::new(2, Duration::from_millis(200));
 
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+    let error = time::timeout(
+        Duration::from_secs(10),
         super::resolve_job_id(
             &prefix_cli(false),
             &client,
@@ -500,7 +496,7 @@ async fn a_prefix_lookup_refuses_a_scan_a_wedged_host_never_finished() {
     .expect("the prefix scan is bounded by the read deadline")
     .expect_err("a scan one host never finished cannot prove a prefix unique");
 
-    assert_eq!(error.kind, spacedeck::ops::FleetErrorKind::Transport);
+    assert_eq!(error.kind, FleetErrorKind::Transport);
     assert_eq!(error.host.as_deref(), Some("wedged"));
     assert!(error.retryable);
     assert!(

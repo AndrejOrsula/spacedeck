@@ -4,26 +4,29 @@
 use std::collections::BTreeMap;
 
 use crate::inventory::Host;
-use crate::job::JobStatus;
-use crate::jobs::{JobClient, JobClientError};
+use crate::job::{JobId, JobMeta, JobStatus};
+use crate::jobs::{JobClient, JobClientError, ManifestJobs, ManifestSearch, run};
 use crate::manifest::{Manifest, PlannedJob};
 
-use super::drain_loop::resumption_prior_jobs;
-use super::placement::resolve_job_host_sets;
-use super::prepare::bounded_parallelism;
-use super::record::{capture_submission_host_identities, validate_submission_record};
-use super::run_admission::{
-    reconcile_reserved_submission_progress, reconcile_submission_progress_from_run,
-};
-use super::submit::drain_prepared_with_earlier;
 use super::{
     CoordinatedDrainReport, CoordinatedResumeError, CoordinatedResumption, DrainObserver,
-    DrainReport, Prepared, ResumeError, Resumption, RunMatrixAdmission, SelectedCoordinatedRun,
-    SubmissionRecordValidation, SubmitError, SubmitOptions,
+    DrainReport, PlacementScope, Prepared, ResumeError, Resumption, RunMatrixAdmission,
+    SelectedCoordinatedRun, SubmissionRecordValidation, SubmitError, SubmitOptions, drain_loop,
+    placement, prepare, record, run_admission, submit,
 };
 
 #[cfg(doc)]
 use super::prepare::prepare_submit;
+use crate::env::CapturedEnvironment;
+use crate::inventory::Limits;
+use crate::manifest::ManifestKind;
+use crate::run::{RunId, RunPermitState, RunRecord};
+use crate::token;
+use crate::token::{
+    SubmissionHookPhase, SubmissionRecord, TokenAuthority, TokenIdentity, TokenOwner,
+};
+use std::collections::{BTreeSet, HashSet};
+use std::{slice, str};
 
 /// Selects exactly one coordinated run from the configured authority.
 ///
@@ -38,10 +41,10 @@ use super::prepare::prepare_submit;
 /// authority/client error when the sidecar, snapshot or pin cannot be trusted.
 pub async fn select_coordinated_run(
     client: &JobClient<'_>,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     manifest_id: &str,
-    run_id: Option<&crate::run::RunId>,
+    run_id: Option<&RunId>,
 ) -> Result<SelectedCoordinatedRun, ResumeError> {
     let pin = client
         .measure_run_authority_pin(Some(authority), inventory)
@@ -95,8 +98,7 @@ pub async fn select_coordinated_run(
     }
     if selected.record.manifest_id != manifest_id
         || selected.record.run_id != selected_run_id
-        || crate::jobs::run::run_snapshot_digest(&selected.snapshot)
-            != selected.record.snapshot_digest
+        || run::run_snapshot_digest(&selected.snapshot) != selected.record.snapshot_digest
     {
         return Err(ResumeError::Stored {
             host: authority.locator.clone(),
@@ -128,12 +130,12 @@ pub async fn select_coordinated_run(
 )]
 pub async fn find_coordinated_resumption(
     client: &JobClient<'_>,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     manifest_id: &str,
-    run_id: Option<&crate::run::RunId>,
+    run_id: Option<&RunId>,
     max_parallel: Option<usize>,
-    limits: &crate::inventory::Limits,
+    limits: &Limits,
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
     concurrency: usize,
     narrowing: Option<&str>,
@@ -149,7 +151,7 @@ pub async fn find_coordinated_resumption(
         select_coordinated_run(client, authority, inventory, manifest_id, run_id).await?;
     let run_id = selected.record.run_id.clone();
     let catalog_run_ids = selected.run_ids.clone();
-    if selected.record.kind != crate::manifest::ManifestKind::Matrix {
+    if selected.record.kind != ManifestKind::Matrix {
         return Err(ResumeError::Stored {
             host: authority.locator.clone(),
             detail: "selected run is a gang; matrix resume cannot place it".to_owned(),
@@ -176,7 +178,7 @@ pub async fn find_coordinated_resumption(
     {
         search_hosts.push(authority_host.clone());
     }
-    let text = std::str::from_utf8(&selected.snapshot).map_err(|error| ResumeError::Stored {
+    let text = str::from_utf8(&selected.snapshot).map_err(|error| ResumeError::Stored {
         host: authority.locator.clone(),
         detail: format!("the immutable run snapshot is not UTF-8 TOML: {error}"),
     })?;
@@ -199,11 +201,11 @@ pub async fn find_coordinated_resumption(
     inner.max_parallel = caller_cap.min(inner.max_parallel).max(1);
 
     validate_run_target_evidence(&selected.record, &inner.existing)?;
-    let completed_or_present: std::collections::BTreeSet<String> = selected
+    let completed_or_present: BTreeSet<String> = selected
         .record
         .permits
         .iter()
-        .filter(|permit| permit.state != crate::run::RunPermitState::Reserved)
+        .filter(|permit| permit.state != RunPermitState::Reserved)
         .map(|permit| permit.member_id.clone())
         .collect();
     inner
@@ -222,10 +224,10 @@ pub async fn find_coordinated_resumption(
 pub(super) async fn selected_run_candidates(
     client: &JobClient<'_>,
     inventory: &[Host],
-    record: &crate::run::RunRecord,
-    narrowed: Option<&std::collections::BTreeSet<String>>,
+    record: &RunRecord,
+    narrowed: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Host>, ResumeError> {
-    let hosts = record
+    let hosts: Vec<_> = record
         .candidates
         .iter()
         .map(|candidate| {
@@ -241,9 +243,10 @@ pub(super) async fn selected_run_candidates(
                     ),
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
     for (host, expected) in hosts.iter().zip(&record.candidates) {
-        let current = capture_submission_host_identities(client, std::slice::from_ref(host)).await;
+        let current =
+            record::capture_submission_host_identities(client, slice::from_ref(host)).await;
         match current {
             Ok(current) if current.first() == Some(expected) => {}
             Ok(_) => {
@@ -280,8 +283,8 @@ pub(super) async fn selected_run_candidates(
     reason = "preserve the public ResumeError layout while retaining typed coordinated evidence failures"
 )]
 pub(super) fn validate_run_target_evidence(
-    record: &crate::run::RunRecord,
-    existing: &[(String, crate::job::JobMeta, JobStatus)],
+    record: &RunRecord,
+    existing: &[(String, JobMeta, JobStatus)],
 ) -> Result<(), ResumeError> {
     // Each member's stable ID is a digest; computed once per member rather
     // than once per (record, member) pair, and the first member wins as the
@@ -303,7 +306,7 @@ pub(super) fn validate_run_target_evidence(
         let stable_ids = stable_ids.get_or_insert_with(|| {
             let mut ids = BTreeMap::new();
             for member in &record.members {
-                ids.entry(crate::token::stable_job_id(
+                ids.entry(token::stable_job_id(
                     record.run_id.as_str(),
                     &member.id,
                     record.created_at_ms,
@@ -342,14 +345,14 @@ pub(super) fn validate_run_target_evidence(
             });
         }
     }
-    let attributable: std::collections::BTreeSet<(&str, &str)> = existing
+    let attributable: BTreeSet<(&str, &str)> = existing
         .iter()
         .map(|(host, meta, _)| (host.as_str(), meta.job_id.as_str()))
         .collect();
     for permit in record
         .permits
         .iter()
-        .filter(|permit| permit.state == crate::run::RunPermitState::Submitted)
+        .filter(|permit| permit.state == RunPermitState::Submitted)
     {
         if !attributable.contains(&(permit.host.as_str(), permit.job_id.as_str())) {
             return Err(ResumeError::Stored {
@@ -366,9 +369,9 @@ pub(super) fn validate_run_target_evidence(
 
 pub(super) fn exclude_reserved_pins_outside_selection(
     remaining: &[PlannedJob],
-    host_sets: &BTreeMap<String, std::collections::BTreeSet<String>>,
-    existing: &[(String, crate::job::JobMeta, JobStatus)],
-    run: &crate::run::RunRecord,
+    host_sets: &BTreeMap<String, BTreeSet<String>>,
+    existing: &[(String, JobMeta, JobStatus)],
+    run: &RunRecord,
 ) -> (Vec<PlannedJob>, Vec<(usize, String)>) {
     let mut excluded = Vec::new();
     let remaining = remaining
@@ -377,7 +380,7 @@ pub(super) fn exclude_reserved_pins_outside_selection(
             let member_id = format!("matrix:{}", job.index);
             let Some(permit) = run.permits.iter().find(|permit| {
                 permit.member_id == member_id
-                    && permit.state == crate::run::RunPermitState::Reserved
+                    && permit.state == RunPermitState::Reserved
             }) else {
                 return Some(job.clone());
             };
@@ -425,7 +428,7 @@ pub async fn resume_coordinated_manifest(
     client: &JobClient<'_>,
     coordinated: &CoordinatedResumption,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     observer: &dyn DrainObserver,
 ) -> Result<CoordinatedDrainReport, CoordinatedResumeError> {
@@ -434,7 +437,7 @@ pub async fn resume_coordinated_manifest(
             .await?;
     let (mut run, submission_identity, submission_owner, mut submission) =
         coordinated_resume_submission_progress(client, authority, inventory, fresh.record).await?;
-    reconcile_submission_progress_from_run(
+    run_admission::reconcile_submission_progress_from_run(
         client,
         authority,
         inventory,
@@ -463,9 +466,9 @@ pub async fn resume_coordinated_manifest(
     };
     let mut run_options = options.clone();
     run_options.run_id = Some(coordinated.run_id.clone());
-    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let effective_environment = CapturedEnvironment::capture(&options.env_passthrough);
     let created_at_ms = run.created_at_ms;
-    let earlier = resumption_prior_jobs(&resumption, Some(&run));
+    let earlier = drain_loop::resumption_prior_jobs(&resumption, Some(&run));
     let mut admission = RunMatrixAdmission {
         client,
         authority,
@@ -476,8 +479,9 @@ pub async fn resume_coordinated_manifest(
         submission_owner: Some(&submission_owner),
         caller_cap: resumption.max_parallel,
     };
-    reconcile_reserved_submission_progress(&mut admission, &resumption.existing).await?;
-    let mut report = drain_prepared_with_earlier(
+    run_admission::reconcile_reserved_submission_progress(&mut admission, &resumption.existing)
+        .await?;
+    let mut report = submit::drain_prepared_with_earlier(
         client,
         &prepared,
         &run_options,
@@ -502,18 +506,10 @@ pub async fn resume_coordinated_manifest(
 
 async fn coordinated_resume_submission_progress(
     client: &JobClient<'_>,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
-    run: crate::run::RunRecord,
-) -> Result<
-    (
-        crate::run::RunRecord,
-        crate::token::TokenIdentity,
-        crate::token::TokenOwner,
-        crate::token::SubmissionRecord,
-    ),
-    CoordinatedResumeError,
-> {
+    run: RunRecord,
+) -> Result<(RunRecord, TokenIdentity, TokenOwner, SubmissionRecord), CoordinatedResumeError> {
     let submission_identity =
         run.token_identity
             .clone()
@@ -522,7 +518,7 @@ async fn coordinated_resume_submission_progress(
                 run_id: run.run_id.clone(),
                 detail: "the coordinated run has no durable submission identity".to_owned(),
             })?;
-    let submission_owner = crate::token::TokenOwner::new_at(
+    let submission_owner = TokenOwner::try_new_at(
         run.run_id.as_str(),
         Some(&run.fingerprint),
         Some(run.created_at_ms),
@@ -541,7 +537,7 @@ async fn coordinated_resume_submission_progress(
             run_id: run.run_id.clone(),
             detail: "the coordinated run has no durable submission progress record".to_owned(),
         })?;
-    validate_submission_record(&SubmissionRecordValidation {
+    record::validate_submission_record(&SubmissionRecordValidation {
         record: &submission,
         submission_id: run.run_id.as_str(),
         manifest_id: &run.manifest_id,
@@ -556,7 +552,7 @@ async fn coordinated_resume_submission_progress(
         run_id: run.run_id.clone(),
         detail: error.to_string(),
     })?;
-    if submission.progress.hook != crate::token::SubmissionHookPhase::Completed {
+    if submission.progress.hook != SubmissionHookPhase::Completed {
         return Err(CoordinatedResumeError::Identity {
             manifest_id: run.manifest_id.clone(),
             run_id: run.run_id.clone(),
@@ -571,7 +567,7 @@ pub(super) async fn revalidate_coordinated_selection(
     client: &JobClient<'_>,
     coordinated: &CoordinatedResumption,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
 ) -> Result<CoordinatedResumption, CoordinatedResumeError> {
     if options.run_id != coordinated.requested_run_id {
@@ -689,7 +685,7 @@ pub async fn find_resumption(
     search_hosts: &[Host],
     manifest_id: &str,
     max_parallel: Option<usize>,
-    limits: &crate::inventory::Limits,
+    limits: &Limits,
     // `Sync` because this reference is held across an await: the future has to
     // be `Send` for a server face to spawn it.
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
@@ -698,7 +694,7 @@ pub async fn find_resumption(
 ) -> Result<Resumption, ResumeError> {
     // Resolved first, so a narrowing that does not resolve is refused before
     // any host is asked anything.
-    let narrowed: Option<std::collections::BTreeSet<String>> = narrowing
+    let narrowed: Option<BTreeSet<String>> = narrowing
         .map(|expression| {
             hosts_for(expression).map(|hosts| hosts.into_iter().map(|host| host.name).collect())
         })
@@ -708,15 +704,15 @@ pub async fn find_resumption(
         .find_manifest_counted(search_hosts, manifest_id)
         .await
     {
-        crate::jobs::ManifestSearch::Found { host, text } => (host, text),
-        crate::jobs::ManifestSearch::Missing => {
+        ManifestSearch::Found { host, text } => (host, text),
+        ManifestSearch::Missing => {
             return Err(ResumeError::NotStored {
                 name: manifest_id.to_owned(),
             });
         }
         // Not stored on any host that answered is not "not stored": the copy
         // may be on a host that did not.
-        crate::jobs::ManifestSearch::Unanswered(unanswered) => {
+        ManifestSearch::Unanswered(unanswered) => {
             return Err(
                 ResumeError::unreachable(manifest_id, unanswered).unwrap_or_else(|| {
                     ResumeError::NotStored {
@@ -755,12 +751,12 @@ async fn find_resumption_from_snapshot(
     found_on: String,
     text: String,
     max_parallel: Option<usize>,
-    limits: &crate::inventory::Limits,
+    limits: &Limits,
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
     concurrency: usize,
-    narrowed: Option<std::collections::BTreeSet<String>>,
+    narrowed: Option<BTreeSet<String>>,
     narrowing: Option<&str>,
-    coordinated_run_id: Option<&crate::run::RunId>,
+    coordinated_run_id: Option<&RunId>,
 ) -> Result<Resumption, ResumeError> {
     let stored = |detail: String| ResumeError::Stored {
         host: found_on.clone(),
@@ -773,68 +769,40 @@ async fn find_resumption_from_snapshot(
     let expression = manifest.manifest.on.clone();
     let manifest_hosts = hosts_for(&expression).map_err(ResumeError::Hosts)?;
 
-    // The placement universe of the *whole* manifest, not of what remains:
-    // what remains is not known until every host a point could be on has been
-    // read. The search hosts are added because a face may have placed there
-    // under a narrower or older resolution of the same expression.
-    //
-    // Resolved leniently, unlike the placement below. A job whose own `on` no
-    // longer resolves — its host left the inventory, or is now `no-exec` —
-    // made a resume of a finished manifest fail with a host-set error once the
-    // read set covered every job, where it used to succeed. Reading is
-    // harmless, so such a set contributes nothing beyond the manifest's hosts
-    // and the search hosts; a host the inventory no longer names cannot be
-    // read at all, and placing a *remaining* job there still fails strictly.
-    let mut read_hosts = manifest_hosts.clone();
-    for job_expression in planned
-        .iter()
-        .map(|job| job.on.as_str())
-        .filter(|on| *on != expression)
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        if let Ok(resolved) = hosts_for(job_expression) {
-            for host in resolved {
-                if !read_hosts.iter().any(|h| h.name == host.name) {
-                    read_hosts.push(host);
-                }
-            }
-        }
-    }
-    for host in search_hosts {
-        if !read_hosts.iter().any(|h| h.name == host.name) {
-            read_hosts.push(host.clone());
-        }
-    }
+    let read_hosts = observation_hosts(
+        &planned,
+        &expression,
+        &manifest_hosts,
+        search_hosts,
+        hosts_for,
+    );
     // Complete or refused, except for a host the explicit narrowing
     // leaves out: that one is named, not refused. The read itself is never
     // narrowed, so a host that answers is always counted.
     let mut read = client
         .jobs_of_manifest_counted(&read_hosts, manifest_id, concurrency.max(1))
         .await;
-    if let Some(run_id) = coordinated_run_id {
-        read.jobs
-            .retain(|(_, meta, _)| meta.run_id.as_ref() == Some(run_id));
-    }
-    let mut unread_excluded = Vec::new();
-    if let Some(narrowed) = &narrowed {
-        read.unreachable.retain(|(host, _)| {
-            let inside = narrowed.contains(host);
-            if !inside {
-                unread_excluded.push(host.clone());
-            }
-            inside
-        });
-    }
+    let unread_excluded = filter_snapshot_read(&mut read, coordinated_run_id, narrowed.as_ref());
     if let Some(error) = ResumeError::incomplete_read(manifest_id, &mut read) {
         return Err(error);
     }
-    let existing = read.jobs;
-    let liveness_errors = read.liveness_errors;
+    let existing: Vec<(String, JobMeta, JobStatus)> = read
+        .jobs
+        .into_iter()
+        .map(|job| (job.host, job.meta, job.status))
+        .collect();
+    let liveness_errors: BTreeMap<(String, JobId), String> = read
+        .liveness_errors
+        .into_iter()
+        .map(|(key, error)| ((key.host, key.job_id), error))
+        .collect();
     let remaining = remaining_after(&planned, &existing);
 
-    let (mut candidates, mut host_sets) =
-        resolve_job_host_sets(&remaining, &manifest_hosts, &expression, hosts_for)
-            .map_err(ResumeError::Hosts)?;
+    let PlacementScope {
+        hosts: mut candidates,
+        mut host_sets,
+    } = placement::resolve_job_host_sets(&remaining, &manifest_hosts, &expression, hosts_for)
+        .map_err(ResumeError::Hosts)?;
     if let (Some(narrowed), Some(narrowing)) = (&narrowed, narrowing)
         && let Some(on) = narrow_placement(narrowed, &mut candidates, &mut host_sets)
     {
@@ -846,7 +814,7 @@ async fn find_resumption_from_snapshot(
     }
     Ok(Resumption {
         found_on,
-        max_parallel: bounded_parallelism(max_parallel, &manifest, limits),
+        max_parallel: prepare::bounded_parallelism(max_parallel, &manifest, limits),
         manifest,
         planned,
         existing,
@@ -859,6 +827,62 @@ async fn find_resumption_from_snapshot(
     })
 }
 
+/// Resolves every host that may contain a retained job, plus the search hosts.
+fn observation_hosts(
+    planned: &[PlannedJob],
+    expression: &str,
+    manifest_hosts: &[Host],
+    search_hosts: &[Host],
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
+) -> Vec<Host> {
+    // Resolve leniently for reading. A job expression that no longer resolves
+    // contributes no hosts; placement of remaining jobs stays strict.
+    let mut read_hosts = manifest_hosts.to_vec();
+    for job_expression in planned
+        .iter()
+        .map(|job| job.on.as_str())
+        .filter(|on| *on != expression)
+    {
+        if let Ok(resolved) = hosts_for(job_expression) {
+            extend_unique_hosts(&mut read_hosts, resolved);
+        }
+    }
+    extend_unique_hosts(&mut read_hosts, search_hosts.iter().cloned());
+    read_hosts
+}
+
+/// Adds hosts whose names are not already in the observation set.
+fn extend_unique_hosts(hosts: &mut Vec<Host>, additions: impl IntoIterator<Item = Host>) {
+    for host in additions {
+        if !hosts.iter().any(|known| known.name == host.name) {
+            hosts.push(host);
+        }
+    }
+}
+
+/// Applies run identity and narrowing filters to a retained-job read.
+fn filter_snapshot_read(
+    read: &mut ManifestJobs,
+    coordinated_run_id: Option<&RunId>,
+    narrowed: Option<&BTreeSet<String>>,
+) -> Vec<String> {
+    if let Some(run_id) = coordinated_run_id {
+        read.jobs
+            .retain(|job| job.meta.run_id.as_ref() == Some(run_id));
+    }
+    let mut unread_excluded = Vec::new();
+    if let Some(narrowed) = narrowed {
+        read.unreachable.retain(|entry| {
+            let inside = narrowed.contains(&entry.host);
+            if !inside {
+                unread_excluded.push(entry.host.clone());
+            }
+            inside
+        });
+    }
+    unread_excluded
+}
+
 /// Cuts a resume's placement down to the caller's narrowing.
 ///
 /// An intersection, per job expression: the narrowing selects among the hosts
@@ -867,9 +891,9 @@ async fn find_resumption_from_snapshot(
 /// [`ResumeError::NarrowedAway`] rather than sending that job somewhere its
 /// manifest never named.
 fn narrow_placement(
-    narrowed: &std::collections::BTreeSet<String>,
+    narrowed: &BTreeSet<String>,
     candidates: &mut Vec<Host>,
-    host_sets: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
+    host_sets: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Option<String> {
     for (on, names) in host_sets.iter_mut() {
         names.retain(|name| narrowed.contains(name));
@@ -911,9 +935,9 @@ pub async fn resume_manifest(
 #[must_use]
 pub fn remaining_after(
     planned: &[PlannedJob],
-    existing: &[(String, crate::job::JobMeta, JobStatus)],
+    existing: &[(String, JobMeta, JobStatus)],
 ) -> Vec<PlannedJob> {
-    let done: std::collections::HashSet<String> = existing
+    let done: HashSet<String> = existing
         .iter()
         .map(|(_, meta, _)| axes_key(&meta.axes))
         .collect();

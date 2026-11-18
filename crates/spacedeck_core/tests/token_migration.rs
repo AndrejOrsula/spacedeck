@@ -15,11 +15,12 @@ use std::sync::Mutex;
 
 use spacedeck_core::inventory::Host;
 use spacedeck_core::jobs::JobClient;
-use spacedeck_core::token::{TokenAuthority, plan_legacy_migration_from_scan};
+use spacedeck_core::token::{LegacyScan, TokenAuthority};
 use spacedeck_core::token_migration::{
-    LEGACY_SCAN_PROTOCOL, LegacyScanError, MAX_LEGACY_SCAN_ITEMS, scan_legacy_authorities,
+    LEGACY_SCAN_PROTOCOL, LegacyScanError, MAX_LEGACY_SCAN_ITEMS,
 };
 use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use spacedeck_core::{token, token_migration};
 
 #[derive(Clone)]
 enum ScanReply {
@@ -154,10 +155,10 @@ fn scan_output(records: &[&str]) -> String {
     output
 }
 
-async fn scan_one(reply: ScanReply) -> Result<spacedeck_core::token::LegacyScan, LegacyScanError> {
+async fn scan_one(reply: ScanReply) -> Result<LegacyScan, LegacyScanError> {
     let transport = ScriptedTransport::one(reply);
     let client = JobClient::new(&transport);
-    scan_legacy_authorities(&client, &[host("authority")], "fleet-v1").await
+    token_migration::scan_legacy_authorities(&client, &[host("authority")], "fleet-v1").await
 }
 
 #[tokio::test]
@@ -173,7 +174,7 @@ async fn scans_every_declared_authority_and_preserves_conflicting_claims() {
         ),
     ]);
     let client = JobClient::new(&transport);
-    let scan = scan_legacy_authorities(
+    let scan = token_migration::scan_legacy_authorities(
         &client,
         &[host("authority-a"), host("authority-b")],
         "fleet-v1",
@@ -186,7 +187,7 @@ async fn scans_every_declared_authority_and_preserves_conflicting_claims() {
     assert_eq!(transport.calls_for("authority-a"), 2);
     assert_eq!(transport.calls_for("authority-b"), 2);
 
-    let plan = plan_legacy_migration_from_scan(
+    let plan = token::plan_legacy_migration_from_scan(
         TokenAuthority {
             locator: "authority-a".to_owned(),
             machine_id: "machine-authority-a".to_owned(),
@@ -208,7 +209,7 @@ async fn an_existing_empty_root_is_valid_evidence() {
         "protocol={LEGACY_SCAN_PROTOCOL}\nresult=ok\ncomplete\tcount=0\n"
     )));
     let client = JobClient::new(&transport);
-    let scan = scan_legacy_authorities(&client, &[host("authority")], "fleet-v1")
+    let scan = token_migration::scan_legacy_authorities(&client, &[host("authority")], "fleet-v1")
         .await
         .expect("empty root scan");
 
@@ -230,16 +231,19 @@ async fn missing_root_is_refused_as_incomplete_evidence() {
 async fn incomplete_inventory_is_refused_before_any_probe() {
     let transport = ScriptedTransport::one(output(&scan_output(&[])));
     let client = JobClient::new(&transport);
-    let error = scan_legacy_authorities(&client, &[], "fleet-v1")
+    let error = token_migration::scan_legacy_authorities(&client, &[], "fleet-v1")
         .await
         .expect_err("empty authority inventory accepted");
     assert!(matches!(error, LegacyScanError::NoAuthorities));
     assert_eq!(transport.calls_for("authority"), 0);
 
-    let error =
-        scan_legacy_authorities(&client, &[host("authority"), host("authority")], "fleet-v1")
-            .await
-            .expect_err("duplicate authority inventory accepted");
+    let error = token_migration::scan_legacy_authorities(
+        &client,
+        &[host("authority"), host("authority")],
+        "fleet-v1",
+    )
+    .await
+    .expect_err("duplicate authority inventory accepted");
     assert!(matches!(error, LegacyScanError::DuplicateAuthority { .. }));
     assert_eq!(transport.calls_for("authority"), 0);
 }
@@ -357,7 +361,7 @@ async fn authority_and_claim_evidence_have_an_aggregate_bound() {
     let authorities: Vec<_> = (0..=MAX_LEGACY_SCAN_ITEMS)
         .map(|index| host(&format!("authority-{index}")))
         .collect();
-    let error = scan_legacy_authorities(&client, &authorities, "fleet-v1")
+    let error = token_migration::scan_legacy_authorities(&client, &authorities, "fleet-v1")
         .await
         .expect_err("oversized authority inventory accepted");
     assert!(matches!(error, LegacyScanError::AuthorityLimit { .. }));

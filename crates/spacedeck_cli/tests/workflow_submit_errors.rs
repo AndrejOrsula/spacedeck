@@ -3,10 +3,13 @@
 #![cfg(all(unix, target_os = "linux"))]
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+use spacedeck::workflow;
+use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs, process, thread};
 
 struct Fixture {
     root: PathBuf,
@@ -22,7 +25,7 @@ impl Fixture {
             .as_nanos();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-workflow-submit-error-{}-{stamp}",
-            std::process::id(),
+            process::id(),
         ));
         private_dir(&root);
 
@@ -44,7 +47,7 @@ impl Fixture {
 
         let target_state = root.join("target-state");
         let config = root.join("config.toml");
-        std::fs::write(
+        fs::write(
             &config,
             format!(
                 "[hosts.local]\nlocal = true\nslots = 1\npath = \"/usr/bin:/bin\"\nstate_root = {:?}\n",
@@ -55,11 +58,11 @@ impl Fixture {
         private_file(&config);
 
         let lease = root.join("lease.json");
-        let context = spacedeck::workflow::Context {
+        let context = workflow::Context {
             host: "local".to_owned(),
             state_base: Some(target_state.to_string_lossy().into_owned()),
             machine_id: local_machine_id(),
-            boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .expect("read local boot identity")
                 .trim()
                 .to_owned(),
@@ -71,7 +74,7 @@ impl Fixture {
             parameters_digest: "b".repeat(64),
             generation: 1,
         };
-        std::fs::write(&lease, serde_json::to_vec(&context).unwrap())
+        fs::write(&lease, serde_json::to_vec(&context).unwrap())
             .expect("write valid but stale workflow context");
         private_file(&lease);
 
@@ -90,11 +93,11 @@ impl Fixture {
             .env("HOME", self.root.join("home"))
             .env(
                 "USER",
-                std::env::var("USER").unwrap_or_else(|_| "fixture".into()),
+                env::var("USER").unwrap_or_else(|_| "fixture".into()),
             )
             .env(
                 "LOGNAME",
-                std::env::var("USER").unwrap_or_else(|_| "fixture".into()),
+                env::var("USER").unwrap_or_else(|_| "fixture".into()),
             )
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
@@ -143,11 +146,11 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if thread::panicking() {
             eprintln!("retaining workflow submit fixture: {}", self.root.display());
             return;
         }
-        std::fs::remove_dir_all(&self.root).expect("remove private workflow fixture");
+        fs::remove_dir_all(&self.root).expect("remove private workflow fixture");
         assert!(
             !self.root.exists(),
             "fixture root remains: {}",
@@ -157,19 +160,17 @@ impl Drop for Fixture {
 }
 
 fn private_dir(path: &Path) {
-    std::fs::create_dir(path).expect("create private fixture directory");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .expect("restrict fixture directory");
+    fs::create_dir(path).expect("create private fixture directory");
+    fs::set_permissions(path, Permissions::from_mode(0o700)).expect("restrict fixture directory");
 }
 
 fn private_file(path: &Path) {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .expect("restrict fixture file");
+    fs::set_permissions(path, Permissions::from_mode(0o600)).expect("restrict fixture file");
 }
 
 fn local_machine_id() -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();

@@ -10,8 +10,14 @@ use crate::transport::{BoxFuture, TransportError};
 
 use super::{
     CancelOutcome, GangAcknowledgementSink, GangLaunchOptions, GangLaunchRequest,
-    GangRankAcknowledgement, HostContext, JobClient, JobClientError, SubmitOrigin, SubmitRequest,
+    GangRankAcknowledgement, HostContext, JobClient, JobClientError, LaunchedGangRank,
+    LaunchedGangRankWithOrigin, SubmitOrigin, SubmitRequest,
 };
+use crate::env::CapturedEnvironment;
+use crate::gang::{Admission, Assignment, GangPlan, OnWorkerExit, RankRequirement, Role};
+use crate::launch::LaunchError;
+use crate::{fanout, gang, launch, manifest, render, token};
+use std::collections::{BTreeMap, BTreeSet};
 
 struct IgnoreGangAcknowledgements;
 
@@ -26,7 +32,7 @@ impl GangAcknowledgementSink for IgnoreGangAcknowledgements {
 
 /// One rank prepared for submission after every local check has passed.
 struct PreparedGangRank {
-    assignment: crate::gang::Assignment,
+    assignment: Assignment,
     host: Host,
     request: SubmitRequest,
 }
@@ -54,7 +60,7 @@ struct PreparedGangLaunch {
 /// hashed submission component keeps arbitrary caller text out of the path
 /// while making retries address the same immutable artifact.
 fn hostfile_path(state_root: &str, submission_id: &str) -> String {
-    let component = crate::token::fingerprint(submission_id.as_bytes());
+    let component = token::fingerprint(submission_id.as_bytes());
     format!("{state_root}/gangs/{component}/hostfile")
 }
 
@@ -74,11 +80,11 @@ impl JobClient<'_> {
     pub async fn launch_gang(
         &self,
         hosts: &[Host],
-        plan: &crate::gang::GangPlan,
-        admission: &crate::gang::Admission,
+        plan: &GangPlan,
+        admission: &Admission,
         gang_id: &str,
         options: &GangLaunchOptions,
-    ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
+    ) -> Result<Vec<LaunchedGangRank>, JobClientError> {
         let submission_id = legacy_gang_submission_id(gang_id, plan);
         self.launch_gang_with_submission_id(
             hosts,
@@ -110,12 +116,12 @@ impl JobClient<'_> {
     pub async fn launch_gang_with_submission_id(
         &self,
         hosts: &[Host],
-        plan: &crate::gang::GangPlan,
-        admission: &crate::gang::Admission,
+        plan: &GangPlan,
+        admission: &Admission,
         gang_id: &str,
         submission_id: &str,
         options: &GangLaunchOptions,
-    ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
+    ) -> Result<Vec<LaunchedGangRank>, JobClientError> {
         // Untokened callers have no authority creation record. Derive one
         // stable timestamp so retries keep the same rank ids; tokenized
         // callers use the persisted `_at` form instead.
@@ -148,13 +154,13 @@ impl JobClient<'_> {
     pub async fn launch_gang_with_submission_id_and_environment(
         &self,
         hosts: &[Host],
-        plan: &crate::gang::GangPlan,
-        admission: &crate::gang::Admission,
+        plan: &GangPlan,
+        admission: &Admission,
         gang_id: &str,
         submission_id: &str,
         options: &GangLaunchOptions,
-        effective_environment: &crate::env::CapturedEnvironment,
-    ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
+        effective_environment: &CapturedEnvironment,
+    ) -> Result<Vec<LaunchedGangRank>, JobClientError> {
         self.launch_gang_with_submission_id_at_and_environment(
             hosts,
             plan,
@@ -186,15 +192,14 @@ impl JobClient<'_> {
     pub async fn launch_gang_with_submission_id_at(
         &self,
         hosts: &[Host],
-        plan: &crate::gang::GangPlan,
-        admission: &crate::gang::Admission,
+        plan: &GangPlan,
+        admission: &Admission,
         gang_id: &str,
         submission_id: &str,
         created_at_ms: u64,
         options: &GangLaunchOptions,
-    ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
-        let effective_environment =
-            crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    ) -> Result<Vec<LaunchedGangRank>, JobClientError> {
+        let effective_environment = CapturedEnvironment::capture(&options.env_passthrough);
         self.launch_gang_with_submission_id_at_and_environment(
             hosts,
             plan,
@@ -222,14 +227,14 @@ impl JobClient<'_> {
     pub async fn launch_gang_with_submission_id_at_and_environment(
         &self,
         hosts: &[Host],
-        plan: &crate::gang::GangPlan,
-        admission: &crate::gang::Admission,
+        plan: &GangPlan,
+        admission: &Admission,
         gang_id: &str,
         submission_id: &str,
         created_at_ms: u64,
         options: &GangLaunchOptions,
-        effective_environment: &crate::env::CapturedEnvironment,
-    ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
+        effective_environment: &CapturedEnvironment,
+    ) -> Result<Vec<LaunchedGangRank>, JobClientError> {
         self.launch_gang_with_submission_id_at_and_environment_with_origin(
             hosts,
             plan,
@@ -244,7 +249,11 @@ impl JobClient<'_> {
         .map(|ranks| {
             ranks
                 .into_iter()
-                .map(|(rank, host, id, _origin)| (rank, host, id))
+                .map(|rank| LaunchedGangRank {
+                    rank: rank.rank,
+                    host: rank.host,
+                    job_id: rank.job_id,
+                })
                 .collect()
         })
     }
@@ -259,14 +268,14 @@ impl JobClient<'_> {
     pub(crate) async fn launch_gang_with_submission_id_at_and_environment_with_origin(
         &self,
         hosts: &[Host],
-        plan: &crate::gang::GangPlan,
-        admission: &crate::gang::Admission,
+        plan: &GangPlan,
+        admission: &Admission,
         gang_id: &str,
         submission_id: &str,
         created_at_ms: u64,
         options: &GangLaunchOptions,
-        effective_environment: &crate::env::CapturedEnvironment,
-    ) -> Result<Vec<(u32, String, JobId, SubmitOrigin)>, JobClientError> {
+        effective_environment: &CapturedEnvironment,
+    ) -> Result<Vec<LaunchedGangRankWithOrigin>, JobClientError> {
         let input = GangLaunchRequest {
             hosts,
             plan,
@@ -286,7 +295,7 @@ impl JobClient<'_> {
         &self,
         input: &GangLaunchRequest<'_>,
         sink: &mut dyn GangAcknowledgementSink,
-    ) -> Result<Vec<(u32, String, JobId, SubmitOrigin)>, JobClientError> {
+    ) -> Result<Vec<LaunchedGangRankWithOrigin>, JobClientError> {
         validate_gang_launch_request(input)?;
         let prepared = self.prepare_gang_launch(input).await?;
         self.publish_hostfile_then_fence(input, &prepared).await?;
@@ -302,9 +311,18 @@ impl JobClient<'_> {
             } = rank;
             match self.submit_with_origin(&host, &request).await {
                 Ok((id, origin)) => {
-                    launched.push((assignment.rank, host.name.clone(), id.clone(), origin));
+                    launched.push(LaunchedGangRankWithOrigin {
+                        rank: assignment.rank,
+                        host: host.name.clone(),
+                        job_id: id.clone(),
+                        origin,
+                    });
                     if origin == SubmitOrigin::Created {
-                        owned.push((assignment.rank, host.name.clone(), id.clone()));
+                        owned.push(LaunchedGangRank {
+                            rank: assignment.rank,
+                            host: host.name.clone(),
+                            job_id: id.clone(),
+                        });
                     }
                     let acknowledgement = GangRankAcknowledgement {
                         rank: assignment.rank,
@@ -331,7 +349,7 @@ impl JobClient<'_> {
     async fn rank_submit_failed(
         &self,
         input: &GangLaunchRequest<'_>,
-        owned: &[(u32, String, JobId)],
+        owned: &[LaunchedGangRank],
         acknowledged: Vec<GangRankAcknowledgement>,
         error: JobClientError,
     ) -> JobClientError {
@@ -487,10 +505,10 @@ impl JobClient<'_> {
     async fn unwind_gang(
         &self,
         hosts: &[Host],
-        launched: &[(u32, String, JobId)],
-        plan: &crate::gang::GangPlan,
+        launched: &[LaunchedGangRank],
+        plan: &GangPlan,
     ) -> Option<GangCleanupSummary> {
-        if plan.on_worker_exit == crate::gang::OnWorkerExit::Ignore {
+        if plan.on_worker_exit == OnWorkerExit::Ignore {
             // The one policy that says to leave survivors alone means exactly
             // that, including here.
             return None;
@@ -498,27 +516,29 @@ impl JobClient<'_> {
         // Every launched rank is asked at once, one host's after another: each
         // cancel can wait out its grace, so unwinding a wide gang took the
         // sum. The first unresolved rank in launch order names the summary.
-        let runs = crate::fanout::host_runs(
+        let runs = fanout::host_runs(
             launched
                 .iter()
-                .map(|(_, host_name, id)| (host_name.as_str(), id.as_str())),
+                .map(|rank| (rank.host.as_str(), rank.job_id.as_str())),
         );
         let mut asks = Vec::with_capacity(runs.len());
         for run in runs {
             asks.push(async move {
                 let mut answers = Vec::with_capacity(run.len());
                 for index in run {
-                    let (_, host_name, id) = &launched[index];
-                    answers.push((index, self.unwind_rank(hosts, host_name, id).await));
+                    let rank = &launched[index];
+                    answers.push((
+                        index,
+                        self.unwind_rank(hosts, &rank.host, &rank.job_id).await,
+                    ));
                 }
                 answers
             });
         }
-        let reasons = crate::fanout::in_given_order(
-            crate::fanout::buffered(asks, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await,
-        );
+        let reasons =
+            fanout::in_given_order(fanout::buffered(asks, fanout::DEFAULT_PROBE_CONCURRENCY).await);
         let mut summary: Option<GangCleanupSummary> = None;
-        for ((_, _, id), reason) in launched.iter().zip(reasons) {
+        for (rank, reason) in launched.iter().zip(reasons) {
             if let Some(mut reason) = reason {
                 if let Some(summary) = summary.as_mut() {
                     summary.unresolved = summary.unresolved.saturating_add(1);
@@ -533,7 +553,7 @@ impl JobClient<'_> {
                     }
                     summary = Some(GangCleanupSummary {
                         unresolved: 1,
-                        first_job_id: id.to_string(),
+                        first_job_id: rank.job_id.to_string(),
                         reason,
                     });
                 }
@@ -547,10 +567,7 @@ impl JobClient<'_> {
         let Some(host) = hosts.iter().find(|h| h.name == host_name) else {
             return Some("the launch host is no longer available for cancellation".to_owned());
         };
-        match self
-            .cancel(host, id, crate::launch::DEFAULT_KILL_GRACE_SECS)
-            .await
-        {
+        match self.cancel(host, id, launch::DEFAULT_KILL_GRACE_SECS).await {
             Ok(
                 CancelOutcome::Terminated
                 | CancelOutcome::Killed
@@ -596,15 +613,15 @@ impl JobClient<'_> {
                    if ln \"$tmp\" {file} 2>/dev/null; then :; \
                    else cmp -s \"$tmp\" {file} || {{ rm -f \"$tmp\"; exit 3; }}; fi; \
                  fi; rm -f \"$tmp\"",
-                root = crate::render::sh_quote(&gang_root),
-                dir = crate::render::sh_quote(&directory),
-                file = crate::render::sh_quote(path)
+                root = render::sh_quote(&gang_root),
+                dir = render::sh_quote(&directory),
+                file = render::sh_quote(path)
             ),
         ]);
         let command = context
             .wire
             .render_script(&script)
-            .map_err(|e| JobClientError::Launch(crate::launch::LaunchError::from(e)))?;
+            .map_err(|e| JobClientError::Launch(LaunchError::from(e)))?;
         let outcome = match self
             .transport
             .exec(host, &command, Some(contents.as_bytes()))
@@ -675,13 +692,13 @@ impl JobClient<'_> {
 /// gang instead of minting a new random id for every rank. The gang id is the
 /// direct API's submission boundary: a changed plan reuses the same rank ids
 /// and is reported as an idempotency conflict during reconciliation.
-fn legacy_gang_submission_id(gang_id: &str, _plan: &crate::gang::GangPlan) -> String {
-    crate::token::stable_submission_id("legacy-gang", "gang", gang_id, "legacy-gang-v1")
+fn legacy_gang_submission_id(gang_id: &str, _plan: &GangPlan) -> String {
+    token::stable_submission_id("legacy-gang", "gang", gang_id, "legacy-gang-v1")
 }
 
 /// Returns the stable job identity for one rank of a gang submission.
 fn deterministic_rank_id(submission_id: &str, rank: u32, created_at_ms: u64) -> JobId {
-    crate::token::stable_job_id(submission_id, &format!("gang-rank:{rank}"), created_at_ms)
+    token::stable_job_id(submission_id, &format!("gang-rank:{rank}"), created_at_ms)
 }
 
 /// Supplies a stable ULID timestamp for the legacy gang API.
@@ -692,7 +709,7 @@ fn deterministic_rank_id(submission_id: &str, rank: u32, created_at_ms: u64) -> 
 fn legacy_submission_timestamp(submission_id: &str) -> u64 {
     let mut timestamp = 0_u64;
     for byte in submission_id.as_bytes().iter().take(6) {
-        timestamp = ((timestamp << 8) | u64::from(*byte)) & crate::token::MAX_ULID_TIMESTAMP_MS;
+        timestamp = ((timestamp << 8) | u64::from(*byte)) & token::MAX_ULID_TIMESTAMP_MS;
     }
     timestamp.max(1)
 }
@@ -703,11 +720,11 @@ fn validate_gang_submission_id(submission_id: &str) -> Result<(), String> {
     if submission_id.is_empty() {
         return Err("submission identity is empty".to_owned());
     }
-    if submission_id.len() > crate::token::MAX_AUTHORITY_COMPONENT_BYTES {
+    if submission_id.len() > token::MAX_AUTHORITY_COMPONENT_BYTES {
         return Err(format!(
             "submission identity is {} bytes, above the {}-byte limit",
             submission_id.len(),
-            crate::token::MAX_AUTHORITY_COMPONENT_BYTES
+            token::MAX_AUTHORITY_COMPONENT_BYTES
         ));
     }
     if submission_id == "." || submission_id == ".." {
@@ -732,11 +749,11 @@ fn validate_gang_id(gang_id: &str) -> Result<(), String> {
     if gang_id.is_empty() {
         return Err("gang id is empty".to_owned());
     }
-    if gang_id.len() > crate::token::MAX_OWNER_BYTES {
+    if gang_id.len() > token::MAX_OWNER_BYTES {
         return Err(format!(
             "gang id is {} bytes, above the {}-byte limit",
             gang_id.len(),
-            crate::token::MAX_OWNER_BYTES
+            token::MAX_OWNER_BYTES
         ));
     }
     if gang_id.chars().any(char::is_control) {
@@ -756,7 +773,7 @@ fn validate_gang_launch_request(input: &GangLaunchRequest<'_>) -> Result<(), Job
     validate_gang_submission_id(input.submission_id)
         .map_err(|reason| gang_invalid(input.submission_id, reason))?;
     validate_gang_id(input.gang_id).map_err(|reason| gang_invalid(input.submission_id, reason))?;
-    if input.created_at_ms == 0 || input.created_at_ms > crate::token::MAX_ULID_TIMESTAMP_MS {
+    if input.created_at_ms == 0 || input.created_at_ms > token::MAX_ULID_TIMESTAMP_MS {
         return Err(gang_invalid(
             input.submission_id,
             format!(
@@ -808,9 +825,9 @@ fn validate_gang_options(input: &GangLaunchRequest<'_>) -> Result<(), JobClientE
 
 fn prepare_gang_rank(
     input: &GangLaunchRequest<'_>,
-    assignment: &crate::gang::Assignment,
+    assignment: &Assignment,
     host: &Host,
-    requirement: &crate::gang::RankRequirement,
+    requirement: &RankRequirement,
     hostfile: &str,
 ) -> Result<SubmitRequest, JobClientError> {
     let rank_id = deterministic_rank_id(input.submission_id, assignment.rank, input.created_at_ms);
@@ -822,7 +839,7 @@ fn prepare_gang_rank(
     vars.insert("job_id".to_owned(), rank_id.to_string());
 
     let rendered =
-        crate::manifest::render_job(&requirement.job, &input.plan.name, vars).map_err(|error| {
+        manifest::render_job(&requirement.job, &input.plan.name, vars).map_err(|error| {
             gang_invalid(
                 input.submission_id,
                 format!("rank {} cannot be rendered: {error}", assignment.rank),
@@ -850,7 +867,7 @@ fn prepare_gang_rank(
         run_id: input.options.run_id.clone(),
         gang_id: Some(input.gang_id.to_owned()),
         rank: Some(assignment.rank),
-        axes: std::collections::BTreeMap::from([
+        axes: BTreeMap::from([
             ("rank".to_owned(), assignment.rank.to_string()),
             ("role".to_owned(), requirement.role.to_string()),
             // The admitted size may be below the plan's requested worker
@@ -878,8 +895,8 @@ fn prepare_gang_rank(
 /// a hostfile or claiming any rank lease.
 fn validate_gang_launch_inputs(
     hosts: &[Host],
-    plan: &crate::gang::GangPlan,
-    admission: &crate::gang::Admission,
+    plan: &GangPlan,
+    admission: &Admission,
     submission_id: &str,
 ) -> Result<(), JobClientError> {
     validate_gang_hosts(hosts, submission_id)?;
@@ -893,7 +910,7 @@ fn validate_gang_hosts(hosts: &[Host], submission_id: &str) -> Result<(), JobCli
     if hosts.is_empty() {
         return Err(gang_invalid(submission_id, "host set is empty"));
     }
-    let mut host_names = std::collections::BTreeSet::new();
+    let mut host_names = BTreeSet::new();
     for host in hosts {
         if host.name.trim().is_empty()
             || host
@@ -919,10 +936,7 @@ fn validate_gang_hosts(hosts: &[Host], submission_id: &str) -> Result<(), JobCli
     Ok(())
 }
 
-fn validate_gang_plan(
-    plan: &crate::gang::GangPlan,
-    submission_id: &str,
-) -> Result<usize, JobClientError> {
+fn validate_gang_plan(plan: &GangPlan, submission_id: &str) -> Result<usize, JobClientError> {
     if plan.workers == 0 {
         return Err(gang_invalid(submission_id, "plan declares zero workers"));
     }
@@ -936,7 +950,7 @@ fn validate_gang_plan(
         ));
     }
     if plan.name.is_empty()
-        || plan.name.len() > crate::token::MAX_OWNER_BYTES
+        || plan.name.len() > token::MAX_OWNER_BYTES
         || plan.name.chars().any(char::is_control)
     {
         return Err(gang_invalid(
@@ -972,9 +986,9 @@ fn validate_gang_plan(
             ));
         }
         let expected_role = if requirement.rank == 0 {
-            crate::gang::Role::Coordinator
+            Role::Coordinator
         } else {
-            crate::gang::Role::Worker
+            Role::Worker
         };
         if requirement.role != expected_role {
             return Err(gang_invalid(
@@ -990,8 +1004,8 @@ fn validate_gang_plan(
 }
 
 fn validate_gang_admission_shape(
-    plan: &crate::gang::GangPlan,
-    admission: &crate::gang::Admission,
+    plan: &GangPlan,
+    admission: &Admission,
     worker_count: usize,
     submission_id: &str,
 ) -> Result<usize, JobClientError> {
@@ -1094,13 +1108,13 @@ fn validate_gang_admission_shape(
 
 fn validate_gang_assignments(
     hosts: &[Host],
-    plan: &crate::gang::GangPlan,
-    admission: &crate::gang::Admission,
+    plan: &GangPlan,
+    admission: &Admission,
     assignment_count: usize,
     submission_id: &str,
 ) -> Result<(), JobClientError> {
-    let mut ranks = std::collections::BTreeSet::new();
-    let mut local_ranks: HashMap<&str, std::collections::BTreeSet<u32>> = HashMap::new();
+    let mut ranks = BTreeSet::new();
+    let mut local_ranks: HashMap<&str, BTreeSet<u32>> = HashMap::new();
     let mut host_slots: HashMap<&str, u32> = HashMap::new();
     let mut expected_peers = Vec::with_capacity(assignment_count);
     let mut expected_coord_addr = None;
@@ -1199,10 +1213,10 @@ fn validate_gang_assignments(
 
 fn gang_assignment_facts<'a>(
     hosts: &'a [Host],
-    plan: &'a crate::gang::GangPlan,
-    assignment: &crate::gang::Assignment,
+    plan: &'a GangPlan,
+    assignment: &Assignment,
     submission_id: &str,
-) -> Result<(&'a Host, &'a crate::gang::RankRequirement, String, u32), JobClientError> {
+) -> Result<(&'a Host, &'a RankRequirement, String, u32), JobClientError> {
     let Some(host) = hosts.iter().find(|host| host.name == assignment.host) else {
         return Err(gang_invalid(
             submission_id,
@@ -1239,7 +1253,7 @@ fn gang_assignment_facts<'a>(
             ),
         ));
     }
-    let Some(peer) = crate::gang::peer_address(host) else {
+    let Some(peer) = gang::peer_address(host) else {
         return Err(gang_invalid(
             submission_id,
             format!("host {:?} has no target-routable peer address", host.name),

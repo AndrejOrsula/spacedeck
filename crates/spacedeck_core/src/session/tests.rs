@@ -1,15 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use super::{
-    Backend, SessionError, attach_command, attach_display, check_name, list_script, parse_age,
-    parse_list, parse_peek, peek_script, split_target,
-};
+use super::{Backend, SessionError};
+use crate::{render, test_exec};
+use base64::engine::general_purpose;
+use std::fs::Permissions;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
+use std::{env, fs, process, thread};
 
 /// Synthetic `tmux` and `zellij` listings exercise both parser formats.
 const REAL_LISTING: &str = "now\t1700000000\ntmux\t1699999900\t0\t1\tsample-tmux-one\ntmux\t1699999800\t1\t3\tsample-tmux-two\nzellij\tsample-zellij-active [Created 27days 20h 48m 49s ago] (current)\nzellij\tsample-zellij-idle [Created 2s ago] \n";
 
 #[test]
 fn a_synthetic_listing_from_both_backends_parses() {
-    let sessions = parse_list(REAL_LISTING, 0);
+    let sessions = super::parse_list(REAL_LISTING, 0);
     assert_eq!(sessions.len(), 4);
 
     // Sorted by backend then name, so two runs of `sessions` on an
@@ -48,7 +52,7 @@ fn a_zellij_session_is_attached_when_a_client_is_on_it() {
                       zellij\tidle [Created 6s ago]\n\
                       zellij-clients\t1\tbusy\n\
                       zellij-clients\t0\tidle\n";
-    let sessions = parse_list(stdout, 0);
+    let sessions = super::parse_list(stdout, 0);
     let busy = sessions.iter().find(|s| s.name == "busy").unwrap();
     let idle = sessions.iter().find(|s| s.name == "idle").unwrap();
     assert!(busy.attached, "one client is an attachment");
@@ -61,7 +65,7 @@ fn a_session_with_no_client_line_keeps_what_the_listing_said() {
     // listing's own signal is the floor rather than a reason to invent a
     // count nobody produced.
     let stdout = "now\t100\nzellij\there [Created 5s ago] (current)\n";
-    let sessions = parse_list(stdout, 0);
+    let sessions = super::parse_list(stdout, 0);
     assert!(sessions[0].attached);
 }
 
@@ -71,13 +75,11 @@ fn a_failed_client_query_keeps_what_the_zellij_listing_said() {
     // A zellij without `action list-clients`, or one that refused it,
     // printed nothing; `wc -l` still counted that as zero clients, which
     // overrode the listing's `(current)` and reported the session detached.
-    let bin = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-zellij-clients-fail-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&bin).unwrap();
-    crate::test_exec::install_executable(bin.join("tmux"), "#!/bin/sh\nexit 0\n");
-    crate::test_exec::install_executable(
+    let bin = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-zellij-clients-fail-{}", process::id()));
+    fs::create_dir_all(&bin).unwrap();
+    test_exec::install_executable(bin.join("tmux"), "#!/bin/sh\nexit 0\n");
+    test_exec::install_executable(
         bin.join("zellij"),
         "#!/bin/sh\n\
              if [ \"$1\" = list-sessions ]; then\n\
@@ -86,20 +88,16 @@ fn a_failed_client_query_keeps_what_the_zellij_listing_said() {
              fi\n\
              exit 1\n",
     );
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let out = std::process::Command::new("sh")
-        .args(["-c", &list_script()])
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
+    let out = Command::new("sh")
+        .args(["-c", &super::list_script()])
         .env("PATH", path)
         .output()
         .unwrap();
-    std::fs::remove_dir_all(&bin).unwrap();
+    fs::remove_dir_all(&bin).unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(out.status.success(), "listing: {stdout:?}");
-    let sessions = parse_list(&stdout, 0);
+    let sessions = super::parse_list(&stdout, 0);
     assert_eq!(sessions.len(), 1, "listing: {stdout:?}");
     assert!(sessions[0].attached, "listing: {stdout:?}");
 }
@@ -109,7 +107,7 @@ fn an_exited_zellij_session_is_not_a_running_one() {
     // zellij keeps exited sessions listed so they can be resurrected. A
     // fleet view that cannot tell the difference reports idle machines as
     // busy, which is the opposite of what a scheduler wants to hear.
-    let sessions = parse_list(
+    let sessions = super::parse_list(
         "now\t100\nzellij\told [Created 5s ago] (EXITED - attach to resurrect)\n",
         0,
     );
@@ -122,8 +120,8 @@ fn an_exited_zellij_session_is_not_a_running_one() {
 fn a_host_with_no_multiplexer_answers_rather_than_failing() {
     // "No sessions" and "no zellij installed" are the same answer to the
     // question being asked, and neither is an error.
-    assert!(parse_list("now\t100\n", 0).is_empty());
-    assert!(parse_list("", 0).is_empty());
+    assert!(super::parse_list("now\t100\n", 0).is_empty());
+    assert!(super::parse_list("", 0).is_empty());
 }
 
 #[test]
@@ -131,10 +129,10 @@ fn the_targets_clock_is_used_and_never_this_machines() {
     // A zellij age is relative to the target's present. Mixing in the
     // client's clock gives sessions creation times in the future, which is
     // the sort of wrong that looks like a bug in the multiplexer.
-    let sessions = parse_list("now\t5000\nzellij\ta [Created 1000s ago] \n", 99);
+    let sessions = super::parse_list("now\t5000\nzellij\ta [Created 1000s ago] \n", 99);
     assert_eq!(sessions[0].created_unix, Some(4_000));
     // Only with no answer from the target does the fallback apply.
-    let sessions = parse_list("zellij\ta [Created 10s ago] \n", 99);
+    let sessions = super::parse_list("zellij\ta [Created 10s ago] \n", 99);
     assert_eq!(sessions[0].created_unix, Some(89));
 }
 
@@ -142,7 +140,7 @@ fn the_targets_clock_is_used_and_never_this_machines() {
 fn a_session_name_containing_a_tab_cannot_shift_the_other_fields() {
     // Which is why the name is last. It is a hostile case rather than a
     // likely one, but the cost of being right about it is field ordering.
-    let sessions = parse_list("now\t100\ntmux\t50\t0\t2\tone\ttwo\n", 0);
+    let sessions = super::parse_list("now\t100\ntmux\t50\t0\t2\tone\ttwo\n", 0);
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].name, "one\ttwo");
     assert_eq!(sessions[0].created_unix, Some(50));
@@ -151,27 +149,33 @@ fn a_session_name_containing_a_tab_cannot_shift_the_other_fields() {
 
 #[test]
 fn ages_parse_in_every_shape_zellij_writes_them() {
-    assert_eq!(parse_age("2s"), Some(2));
-    assert_eq!(parse_age("47m 3s"), Some(47 * 60 + 3));
-    assert_eq!(parse_age("20h 47m 3s"), Some(20 * 3_600 + 47 * 60 + 3));
-    assert_eq!(parse_age("1day 1h"), Some(86_400 + 3_600));
-    assert_eq!(parse_age("27days 20h"), Some(27 * 86_400 + 20 * 3_600));
+    assert_eq!(super::parse_age("2s"), Some(2));
+    assert_eq!(super::parse_age("47m 3s"), Some(47 * 60 + 3));
+    assert_eq!(
+        super::parse_age("20h 47m 3s"),
+        Some(20 * 3_600 + 47 * 60 + 3)
+    );
+    assert_eq!(super::parse_age("1day 1h"), Some(86_400 + 3_600));
+    assert_eq!(
+        super::parse_age("27days 20h"),
+        Some(27 * 86_400 + 20 * 3_600)
+    );
     // Nothing numeric is not an age of zero; it is not an age.
-    assert_eq!(parse_age(""), None);
-    assert_eq!(parse_age("just now"), None);
+    assert_eq!(super::parse_age(""), None);
+    assert_eq!(super::parse_age("just now"), None);
 }
 
 #[test]
 fn malformed_age_units_and_overflow_have_no_timestamp() {
-    assert_eq!(parse_age("2ms"), None);
-    assert_eq!(parse_age("2fortnights"), None);
+    assert_eq!(super::parse_age("2ms"), None);
+    assert_eq!(super::parse_age("2fortnights"), None);
     assert_eq!(
-        parse_age("18446744073709551616s"),
+        super::parse_age("18446744073709551616s"),
         None,
         "an integer beyond u64 is not a zero-second age"
     );
 
-    let sessions = parse_list(
+    let sessions = super::parse_list(
         "now\t100\nzellij\tbad [Created 2ms ago] \nzellij\toverflow [Created 18446744073709551616s ago] \n",
         0,
     );
@@ -189,12 +193,15 @@ fn an_age_past_a_month_keeps_its_months_and_years() {
     // whole 30.44-day months and 365.25-day years before it reaches days. A
     // 40-day-old session reads `1month 9days 13h 26m 24s`; dropping the month
     // made it look 30 days younger than it is.
-    assert_eq!(parse_age("1month 9days 13h 26m 24s"), Some(40 * 86_400));
     assert_eq!(
-        parse_age("2years 3months 1day"),
+        super::parse_age("1month 9days 13h 26m 24s"),
+        Some(40 * 86_400)
+    );
+    assert_eq!(
+        super::parse_age("2years 3months 1day"),
         Some(2 * 31_557_600 + 3 * 2_630_016 + 86_400)
     );
-    let sessions = parse_list(
+    let sessions = super::parse_list(
         "now\t5000000\nzellij\told [Created 1month 9days 13h 26m 24s ago] \n",
         0,
     );
@@ -205,21 +212,24 @@ fn an_age_past_a_month_keeps_its_months_and_years() {
 fn ages_in_spelt_out_or_unseparated_units_still_parse() {
     // Not zellij's spelling today, but read the same way rather than as
     // seconds or nothing.
-    assert_eq!(parse_age("1d 1hour 1min 1sec"), Some(86_400 + 3_600 + 61));
-    assert_eq!(parse_age("2minutes 3seconds"), Some(123));
+    assert_eq!(
+        super::parse_age("1d 1hour 1min 1sec"),
+        Some(86_400 + 3_600 + 61)
+    );
+    assert_eq!(super::parse_age("2minutes 3seconds"), Some(123));
     // A digit after a unit starts the next term even with no space between.
-    assert_eq!(parse_age("1h2m3"), Some(3_600 + 120 + 3));
+    assert_eq!(super::parse_age("1h2m3"), Some(3_600 + 120 + 3));
     // One unsupported unit invalidates the whole age instead of producing a
     // plausible but too-small timestamp.
-    assert_eq!(parse_age("1h 5fortnights 2s"), None);
+    assert_eq!(super::parse_age("1h 5fortnights 2s"), None);
 }
 
 #[test]
 fn an_age_ending_in_a_separator_is_still_an_age() {
     // `[Created 5s  ago]`, with the space doubled, hands over `5s `: the
     // space closes the last term, and nothing after it may forget it.
-    assert_eq!(parse_age("5s "), Some(5));
-    let sessions = parse_list("now\t100\nzellij\ta [Created 1m 5s  ago] \n", 0);
+    assert_eq!(super::parse_age("5s "), Some(5));
+    let sessions = super::parse_list("now\t100\nzellij\ta [Created 1m 5s  ago] \n", 0);
     assert_eq!(sessions[0].created_unix, Some(35));
 }
 
@@ -227,9 +237,12 @@ fn an_age_ending_in_a_separator_is_still_an_age() {
 fn an_age_beyond_the_clock_saturates_rather_than_wrapping() {
     // A hostile or corrupt listing must not make the poll panic on overflow,
     // nor wrap into a session created in the future.
-    assert_eq!(parse_age("213503982334602days"), Some(u64::MAX));
-    assert_eq!(parse_age("213503982334601days 99999h"), Some(u64::MAX));
-    let sessions = parse_list(
+    assert_eq!(super::parse_age("213503982334602days"), Some(u64::MAX));
+    assert_eq!(
+        super::parse_age("213503982334601days 99999h"),
+        Some(u64::MAX)
+    );
+    let sessions = super::parse_list(
         "now\t100\nzellij\tancient [Created 213503982334602days ago] \n",
         0,
     );
@@ -243,11 +256,11 @@ fn a_target_that_could_not_read_its_clock_falls_back_to_the_callers() {
     // ages back from.
     for clock in ["now\t0\n", "now\t%s\n", "now\t\n"] {
         let stdout = format!("{clock}zellij\ta [Created 10s ago] \n");
-        let sessions = parse_list(&stdout, 99);
+        let sessions = super::parse_list(&stdout, 99);
         assert_eq!(sessions[0].created_unix, Some(89), "clock line {clock:?}");
     }
     // A clock of 1 is still the target's clock.
-    let sessions = parse_list("now\t1\nzellij\ta [Created 10s ago] \n", 99);
+    let sessions = super::parse_list("now\t1\nzellij\ta [Created 10s ago] \n", 99);
     assert_eq!(sessions[0].created_unix, Some(0));
 }
 
@@ -257,7 +270,7 @@ fn a_client_count_padded_by_wc_still_counts() {
     let stdout = "now\t100\n\
                   zellij\tbusy [Created 5s ago] \n\
                   zellij-clients\t       2\tbusy\n";
-    let sessions = parse_list(stdout, 0);
+    let sessions = super::parse_list(stdout, 0);
     assert!(sessions[0].attached);
 }
 
@@ -276,7 +289,7 @@ fn malformed_lines_are_skipped_without_losing_the_good_ones() {
                   zellij-clients\tmany\there\n\
                   zellij-clients\t3\tnobody-listed\n\
                   garbage\n";
-    let sessions = parse_list(stdout, 0);
+    let sessions = super::parse_list(stdout, 0);
     let names: Vec<_> = sessions.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["here", "quiet", "good"]);
     // An unreadable count is not a count of zero: `(current)` stands.
@@ -293,12 +306,12 @@ fn a_peek_never_attaches_and_never_moves_anybody_s_focus() {
     // The whole reason this verb is safe for an agent to call. `-p` prints;
     // `dump-screen` writes a file. Neither joins the session, and neither
     // sends it a key.
-    let tmux = peek_script(Backend::Tmux, "work", 50);
+    let tmux = super::peek_script(Backend::Tmux, "work", 50);
     assert!(tmux.contains("capture-pane -p"), "{tmux}");
     assert!(!tmux.contains("attach"), "{tmux}");
     assert!(!tmux.contains("send-keys"), "{tmux}");
 
-    let zellij = peek_script(Backend::Zellij, "work", 50);
+    let zellij = super::peek_script(Backend::Zellij, "work", 50);
     assert!(zellij.contains("action dump-screen"), "{zellij}");
     assert!(!zellij.contains("attach"), "{zellij}");
     assert!(!zellij.contains("write-chars"), "{zellij}");
@@ -313,7 +326,7 @@ fn a_peek_speaks_both_zellij_spellings_of_dump_screen() {
     // 0.45 takes `--path`, 0.42 takes the positional, and each rejects the
     // other's. A fleet has both versions on it, so the script carries both
     // and lets the older one answer only when the newer one is not there.
-    let zellij = peek_script(Backend::Zellij, "work", 50);
+    let zellij = super::peek_script(Backend::Zellij, "work", 50);
     assert!(zellij.contains("dump-screen --path \"$SD_T\""), "{zellij}");
     assert!(zellij.contains("dump-screen \"$SD_T\""), "{zellij}");
     // Newest first: the positional is the spelling on its way out.
@@ -329,7 +342,7 @@ fn a_dash_led_zellij_name_is_bound_to_its_option_in_a_peek() {
     // Attach refuses such a name, since zellij reads a bare `-work` as an
     // option. A peek can still read the session, because every use of the
     // name is joined to `--session=` and so can only be that option's value.
-    let script = peek_script(Backend::Zellij, "-work", 10);
+    let script = super::peek_script(Backend::Zellij, "-work", 10);
     let uses = script.matches("'-work'").count();
     assert!(uses > 0, "{script}");
     assert_eq!(
@@ -342,9 +355,9 @@ fn a_dash_led_zellij_name_is_bound_to_its_option_in_a_peek() {
 #[test]
 fn a_session_name_is_quoted_and_never_interpolated() {
     // Names reach here from agents and from HTTP requests.
-    let script = peek_script(Backend::Tmux, "work; rm -rf ~", 10);
+    let script = super::peek_script(Backend::Tmux, "work; rm -rf ~", 10);
     assert!(script.contains(r"-t '=work; rm -rf ~:'"), "{script}");
-    let script = peek_script(Backend::Zellij, "it's", 10);
+    let script = super::peek_script(Backend::Zellij, "it's", 10);
     assert!(script.contains(r"'it'\''s'"), "{script}");
 }
 
@@ -375,20 +388,20 @@ fn every_generated_script_parses_as_posix_sh() {
         }
         out.status.success()
     };
-    assert!(parses(&list_script()));
-    assert!(parses(&peek_script(Backend::Tmux, "a", 10)));
-    assert!(parses(&peek_script(Backend::Tmux, "$0", 10)));
-    assert!(parses(&peek_script(Backend::Zellij, "a", 10)));
+    assert!(parses(&super::list_script()));
+    assert!(parses(&super::peek_script(Backend::Tmux, "a", 10)));
+    assert!(parses(&super::peek_script(Backend::Tmux, "$0", 10)));
+    assert!(parses(&super::peek_script(Backend::Zellij, "a", 10)));
 }
 
 #[test]
 fn a_target_needs_both_halves() {
-    assert_eq!(split_target("edge/work").unwrap(), ("edge", "work"));
+    assert_eq!(super::split_target("edge/work").unwrap(), ("edge", "work"));
     // First slash: a host name has none, a session name might.
-    assert_eq!(split_target("edge/a/b").unwrap(), ("edge", "a/b"));
-    assert!(split_target("edge").is_err());
-    assert!(split_target("/work").is_err());
-    assert!(split_target("edge/").is_err());
+    assert_eq!(super::split_target("edge/a/b").unwrap(), ("edge", "a/b"));
+    assert!(super::split_target("edge").is_err());
+    assert!(super::split_target("/work").is_err());
+    assert!(super::split_target("edge/").is_err());
 }
 
 #[test]
@@ -397,14 +410,14 @@ fn the_attach_line_is_the_one_a_person_would_have_typed() {
     // the address with spaces and the login shell splits them again, so
     // only a single pre-quoted word says exactly what was meant.
     assert_eq!(
-        attach_command(Backend::Zellij, "edge", "work", None).unwrap(),
+        super::attach_command(Backend::Zellij, "edge", "work", None).unwrap(),
         vec!["ssh", "-t", "--", "edge", "zellij attach 'work'"]
     );
     // tmux spells its target with a flag; getting this wrong prints a line
     // that looks right and does not work. The `=` asks tmux for an exact
     // session name rather than a prefix or a pattern.
     assert_eq!(
-        attach_command(Backend::Tmux, "queue1", "run", None).unwrap(),
+        super::attach_command(Backend::Tmux, "queue1", "run", None).unwrap(),
         vec!["ssh", "-t", "--", "queue1", "tmux attach -t '=run'"]
     );
 }
@@ -416,7 +429,7 @@ fn a_login_name_reaches_the_printed_command() {
     // where those differ is a different account — and the sessions just
     // listed live in the first one's $HOME.
     assert_eq!(
-        attach_command(Backend::Tmux, "queue1", "run", Some("alice")).unwrap(),
+        super::attach_command(Backend::Tmux, "queue1", "run", Some("alice")).unwrap(),
         vec![
             "ssh",
             "-t",
@@ -474,7 +487,7 @@ fn shells_under_test() -> Vec<(&'static str, &'static [&'static str])> {
         .iter()
         .copied()
         .filter(|(shell, _)| {
-            std::process::Command::new("sh")
+            Command::new("sh")
                 .args(["-c", &format!("command -v {shell}")])
                 .output()
                 .is_ok_and(|out| out.status.success())
@@ -493,32 +506,28 @@ fn shells_under_test() -> Vec<(&'static str, &'static [&'static str])> {
 
 /// A private directory holding stub `tmux`, `zellij` and `ssh` programs
 /// that print their argv NUL-separated and nothing else.
-fn stub_bin() -> std::path::PathBuf {
+fn stub_bin() -> PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-attach-stub-{}-{}",
-        std::process::id(),
+        process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
     for program in ["tmux", "zellij", "ssh"] {
         let path = dir.join(program);
-        crate::test_exec::install_executable(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
+        test_exec::install_executable(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
     }
     dir
 }
 
 /// Runs `line` the way `shell -c` would and returns the stub's stdout.
-fn run_through(shell: &str, flags: &[&str], line: &str, bin: &std::path::Path) -> Vec<u8> {
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let out = std::process::Command::new(shell)
+fn run_through(shell: &str, flags: &[&str], line: &str, bin: &Path) -> Vec<u8> {
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
+    let out = Command::new(shell)
         .args(flags)
         .arg(line)
         .env("PATH", path)
@@ -545,13 +554,13 @@ fn nul_joined<S: AsRef<str>>(words: &[S]) -> Vec<u8> {
 /// consult. Dropping it kills the scratch server before removing its root,
 /// including when an assertion aborts the test early.
 struct TmuxScratch {
-    dir: std::path::PathBuf,
-    home: std::path::PathBuf,
-    xdg_config: std::path::PathBuf,
-    xdg_cache: std::path::PathBuf,
-    xdg_state: std::path::PathBuf,
-    tmp: std::path::PathBuf,
-    socket: std::path::PathBuf,
+    dir: PathBuf,
+    home: PathBuf,
+    xdg_config: PathBuf,
+    xdg_cache: PathBuf,
+    xdg_state: PathBuf,
+    tmp: PathBuf,
+    socket: PathBuf,
     tmux: String,
 }
 
@@ -563,19 +572,19 @@ impl TmuxScratch {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-session-tmux-{}-{}",
-            std::process::id(),
+            process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
         let home = dir.join("home");
         let xdg_config = dir.join("xdg-config");
         let xdg_cache = dir.join("xdg-cache");
         let xdg_state = dir.join("xdg-state");
         let tmp = dir.join("tmp");
         for path in [&home, &xdg_config, &xdg_cache, &xdg_state, &tmp] {
-            std::fs::create_dir(path).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
         }
         Self {
             socket: dir.join("sock"),
@@ -589,8 +598,8 @@ impl TmuxScratch {
         }
     }
 
-    fn command(&self) -> std::process::Command {
-        let mut command = std::process::Command::new(&self.tmux);
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.tmux);
         command
             .arg("-f")
             .arg("/dev/null")
@@ -605,7 +614,7 @@ impl TmuxScratch {
         command
     }
 
-    fn private_env(&self, command: &mut std::process::Command) {
+    fn private_env(&self, command: &mut Command) {
         command
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.xdg_config)
@@ -615,7 +624,7 @@ impl TmuxScratch {
             .env_remove("TMUX");
     }
 
-    fn run(&self, args: &[&str]) -> std::process::Output {
+    fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
     }
 }
@@ -623,7 +632,7 @@ impl TmuxScratch {
 impl Drop for TmuxScratch {
     fn drop(&mut self) {
         let _ = self.command().arg("kill-server").output();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -638,7 +647,7 @@ fn the_remote_multiplexer_receives_the_session_name_and_nothing_else() {
                 if backend == Backend::Zellij && name.starts_with('-') {
                     continue;
                 }
-                let argv = attach_command(backend, "edge", name, Some("alice")).unwrap();
+                let argv = super::attach_command(backend, "edge", name, Some("alice")).unwrap();
                 let address = argv.iter().position(|word| word == "--").unwrap() + 1;
                 assert_eq!(argv[address], "edge");
                 let remote = argv[address + 1..].join(" ");
@@ -655,7 +664,7 @@ fn the_remote_multiplexer_receives_the_session_name_and_nothing_else() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&bin);
+    let _ = fs::remove_dir_all(&bin);
 }
 
 #[test]
@@ -666,13 +675,13 @@ fn a_numeric_tmux_name_lookup_survives_supported_shells() {
     // tmux after matching the literal name.
     let bin = stub_bin();
     let tmux = bin.join("tmux");
-    crate::test_exec::install_executable(
+    test_exec::install_executable(
         &tmux,
         "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then printf '%s\\n' '$9|$0'; exit 0; fi\nif [ \"$1\" = attach ]; then printf '%s\\0' \"$@\"; exit 0; fi\nexit 97\n",
     );
 
     for (shell, flags) in shells_under_test() {
-        let argv = attach_command(Backend::Tmux, "edge", "$0", Some("alice")).unwrap();
+        let argv = super::attach_command(Backend::Tmux, "edge", "$0", Some("alice")).unwrap();
         let address = argv.iter().position(|word| word == "--").unwrap() + 1;
         let remote = argv[address + 1..].join(" ");
         assert_eq!(
@@ -680,14 +689,14 @@ fn a_numeric_tmux_name_lookup_survives_supported_shells() {
             nul_joined(&["attach", "-t", "=$9"]),
             "{shell} -c {remote:?} did not resolve the literal $0 name"
         );
-        let line = attach_display(&argv);
+        let line = super::attach_display(&argv);
         assert_eq!(
             run_through(shell, flags, &line, &bin),
             nul_joined(&argv[1..]),
             "{shell} -c {line:?} did not preserve the dynamic remote command"
         );
     }
-    let _ = std::fs::remove_dir_all(&bin);
+    let _ = fs::remove_dir_all(&bin);
 }
 
 #[test]
@@ -699,25 +708,25 @@ fn a_numeric_tmux_attach_uses_one_lookup_before_handoff() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let bin = stub_bin();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&bin, Permissions::from_mode(0o700)).unwrap();
     let state = bin.join("lookup-used");
     let tmux = bin.join("tmux");
-    let state = crate::render::sh_quote(&state.display().to_string());
-    crate::test_exec::install_executable(
+    let state = render::sh_quote(&state.display().to_string());
+    test_exec::install_executable(
         &tmux,
         format!(
             "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then if [ -e {state} ]; then exit 0; fi; : > {state}; printf '%s\\n' '$9|$0'; exit 0; fi\nif [ \"$1\" = attach ]; then printf '%s\\0' \"$@\"; exit 0; fi\nexit 97\n"
         ),
     );
 
-    let argv = attach_command(Backend::Tmux, "edge", "$0", None).unwrap();
+    let argv = super::attach_command(Backend::Tmux, "edge", "$0", None).unwrap();
     let address = argv.iter().position(|word| word == "--").unwrap() + 1;
     let remote = argv[address + 1..].join(" ");
     assert_eq!(
         run_through("sh", &["-c"], &remote, &bin),
         nul_joined(&["attach", "-t", "=$9"])
     );
-    let _ = std::fs::remove_dir_all(&bin);
+    let _ = fs::remove_dir_all(&bin);
 }
 
 #[test]
@@ -727,8 +736,8 @@ fn the_printed_attach_line_pastes_as_the_same_argv() {
     let bin = stub_bin();
     for (shell, flags) in shells_under_test() {
         for &name in HOSTILE_NAMES {
-            let argv = attach_command(Backend::Tmux, "edge", name, Some("alice")).unwrap();
-            let line = attach_display(&argv);
+            let argv = super::attach_command(Backend::Tmux, "edge", name, Some("alice")).unwrap();
+            let line = super::attach_display(&argv);
             assert_eq!(
                 run_through(shell, flags, &line, &bin),
                 nul_joined(&argv[1..]),
@@ -736,7 +745,7 @@ fn the_printed_attach_line_pastes_as_the_same_argv() {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&bin);
+    let _ = fs::remove_dir_all(&bin);
 }
 
 #[test]
@@ -746,10 +755,7 @@ fn a_tmux_attach_target_names_exactly_one_session() {
     // the attach line hands tmux has to be the exact-match form. Checked
     // against the real tmux on this machine, on a private socket in a
     // scratch directory so no server the operator runs is ever touched.
-    let Ok(found) = std::process::Command::new("sh")
-        .args(["-c", "command -v tmux"])
-        .output()
-    else {
+    let Ok(found) = Command::new("sh").args(["-c", "command -v tmux"]).output() else {
         return;
     };
     let tmux = String::from_utf8_lossy(&found.stdout).trim().to_owned();
@@ -777,26 +783,22 @@ fn a_tmux_attach_target_names_exactly_one_session() {
     // A stub `tmux` that turns `attach -t <target>` into a read of which
     // session that target resolves to, on the private socket only.
     let bin = scratch.dir.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     let stub = bin.join("tmux");
-    crate::test_exec::install_executable(
+    test_exec::install_executable(
         &stub,
         format!(
             "#!/bin/sh\nif [ \"$1\" = attach ]; then shift; exec {} -S {} list-windows \"$@\" -F '#{{session_name}}'; fi\nexec {} -S {} \"$@\"\n",
-            crate::render::sh_quote(&tmux),
-            crate::render::sh_quote(&socket.display().to_string()),
-            crate::render::sh_quote(&tmux),
-            crate::render::sh_quote(&socket.display().to_string()),
+            render::sh_quote(&tmux),
+            render::sh_quote(&socket.display().to_string()),
+            render::sh_quote(&tmux),
+            render::sh_quote(&socket.display().to_string()),
         ),
     );
     let resolve = |name: &str| {
-        let argv = attach_command(Backend::Tmux, "edge", name, None).unwrap();
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut command = std::process::Command::new("sh");
+        let argv = super::attach_command(Backend::Tmux, "edge", name, None).unwrap();
+        let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
+        let mut command = Command::new("sh");
         command.args(["-c", argv.last().unwrap()]).env("PATH", path);
         scratch.private_env(&mut command);
         let out = command.output().unwrap();
@@ -846,7 +848,7 @@ fn a_tmux_peek_reads_exactly_the_named_session() {
     // active pane. Checked against the real tmux on a private socket in a
     // scratch directory, with no config file, so no server or setting the
     // operator has is touched.
-    let Ok(found) = std::process::Command::new("sh")
+    let Ok(found) = Command::new("sh")
         .args(["-c", "command -v tmux && command -v base64"])
         .output()
     else {
@@ -889,25 +891,21 @@ fn a_tmux_peek_reads_exactly_the_named_session() {
     }
 
     let bin = scratch.dir.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     let stub = bin.join("tmux");
-    crate::test_exec::install_executable(
+    test_exec::install_executable(
         &stub,
         format!(
             "#!/bin/sh\nexec {} -f /dev/null -S {} \"$@\"\n",
-            crate::render::sh_quote(&tmux),
-            crate::render::sh_quote(&socket.display().to_string()),
+            render::sh_quote(&tmux),
+            render::sh_quote(&socket.display().to_string()),
         ),
     );
     let peek = |name: &str| {
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let mut command = std::process::Command::new("sh");
+        let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
+        let mut command = Command::new("sh");
         command
-            .args(["-c", &peek_script(Backend::Tmux, name, 1000)])
+            .args(["-c", &super::peek_script(Backend::Tmux, name, 1000)])
             .env("PATH", path);
         scratch.private_env(&mut command);
         let out = command.output().unwrap();
@@ -921,7 +919,7 @@ fn a_tmux_peek_reads_exactly_the_named_session() {
             }
             return None;
         }
-        let pane = parse_peek(&String::from_utf8_lossy(&out.stdout), "here").unwrap();
+        let pane = super::parse_peek(&String::from_utf8_lossy(&out.stdout), "here").unwrap();
         Some(String::from_utf8_lossy(&pane).trim().to_owned())
     };
     // The panes print asynchronously; wait until the last one has.
@@ -929,7 +927,7 @@ fn a_tmux_peek_reads_exactly_the_named_session() {
         if peek("a run") == Some("ARUN".to_owned()) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
     }
 
     let outcomes =
@@ -952,7 +950,7 @@ fn a_tmux_peek_reads_exactly_the_named_session() {
 
 #[test]
 fn a_tmux_listing_preserves_fields_under_a_non_utf8_locale() {
-    let found = std::process::Command::new("sh")
+    let found = Command::new("sh")
         .args(["-c", "command -v tmux"])
         .output()
         .expect("spawn shell for tmux locale listing check");
@@ -975,27 +973,23 @@ fn a_tmux_listing_preserves_fields_under_a_non_utf8_locale() {
     // zellij stub keeps another installed backend from adding unrelated
     // rows to this tmux-only regression.
     let bin = scratch.dir.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     let tmux_stub = bin.join("tmux");
-    crate::test_exec::install_executable(
+    test_exec::install_executable(
         &tmux_stub,
         format!(
             "#!/bin/sh\nexec {} -f /dev/null -S {} \"$@\"\n",
-            crate::render::sh_quote(&tmux),
-            crate::render::sh_quote(&scratch.socket.display().to_string()),
+            render::sh_quote(&tmux),
+            render::sh_quote(&scratch.socket.display().to_string()),
         ),
     );
     let zellij_stub = bin.join("zellij");
-    crate::test_exec::install_executable(&zellij_stub, "#!/bin/sh\nexit 127\n");
+    test_exec::install_executable(&zellij_stub, "#!/bin/sh\nexit 127\n");
 
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut command = std::process::Command::new("sh");
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
+    let mut command = Command::new("sh");
     command
-        .args(["-c", &list_script()])
+        .args(["-c", &super::list_script()])
         .env("PATH", path)
         .env("LC_ALL", "C")
         .env("LANG", "C");
@@ -1008,7 +1002,7 @@ fn a_tmux_listing_preserves_fields_under_a_non_utf8_locale() {
     );
 
     let stdout = String::from_utf8(out.stdout).unwrap();
-    let sessions = parse_list(&stdout, 0);
+    let sessions = super::parse_list(&stdout, 0);
     let names: Vec<_> = sessions
         .iter()
         .map(|session| session.name.as_str())
@@ -1028,15 +1022,15 @@ fn a_tmux_listing_preserves_fields_under_a_non_utf8_locale() {
 
 #[test]
 fn a_name_with_a_control_character_is_refused() {
-    assert!(check_name("work").is_ok());
-    assert!(check_name("").is_err());
-    assert!(check_name("a\nb").is_err());
+    assert!(super::check_name("work").is_ok());
+    assert!(super::check_name("").is_err());
+    assert!(super::check_name("a\nb").is_err());
 }
 
 #[test]
 fn empty_and_control_names_have_distinct_errors() {
-    let empty = check_name("").unwrap_err().to_string();
-    let control = check_name("a\nb").unwrap_err().to_string();
+    let empty = super::check_name("").unwrap_err().to_string();
+    let control = super::check_name("a\nb").unwrap_err().to_string();
     assert!(empty.contains("must not be empty"), "{empty}");
     assert!(control.contains("control character"), "{control}");
 }
@@ -1045,12 +1039,12 @@ fn empty_and_control_names_have_distinct_errors() {
 fn zellij_attach_refuses_option_like_names_but_tmux_accepts_them() {
     for name in ["-c", "--help"] {
         assert!(matches!(
-            attach_command(Backend::Zellij, "edge", name, None),
+            super::attach_command(Backend::Zellij, "edge", name, None),
             Err(SessionError::ZellijOptionLikeName { name: found }) if found == name
         ));
-        assert!(attach_command(Backend::Tmux, "edge", name, None).is_ok());
+        assert!(super::attach_command(Backend::Tmux, "edge", name, None).is_ok());
     }
-    assert!(check_name("-c").is_ok());
+    assert!(super::check_name("-c").is_ok());
 }
 
 #[test]
@@ -1059,10 +1053,10 @@ fn a_pane_survives_the_round_trip_as_bytes() {
 
     // A pane is escape sequences and box drawing, not text.
     let pane = b"\x1b[1mheader\x1b[0m\n\xe2\x94\x82 body \xe2\x94\x82\n";
-    let encoded = base64::engine::general_purpose::STANDARD.encode(pane);
+    let encoded = general_purpose::STANDARD.encode(pane);
     assert_eq!(
-        parse_peek(&format!("data={encoded}\n"), "edge").unwrap(),
+        super::parse_peek(&format!("data={encoded}\n"), "edge").unwrap(),
         pane
     );
-    assert!(parse_peek("nothing here\n", "edge").is_err());
+    assert!(super::parse_peek("nothing here\n", "edge").is_err());
 }

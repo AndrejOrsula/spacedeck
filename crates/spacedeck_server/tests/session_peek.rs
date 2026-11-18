@@ -12,16 +12,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use rmcp::ClientServiceExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
 };
-use rmcp::service::ClientLifecycleMode;
+use rmcp::service::{ClientLifecycleMode, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientServiceExt as _, RoleClient};
+use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use spacedeck_server::http;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::{fs, io, process};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio::time;
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "session-peek-test";
@@ -45,7 +55,7 @@ struct FixtureRoot(PathBuf);
 
 impl Drop for FixtureRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -163,15 +173,14 @@ fn fixture_with_session(reply: PaneReply, label: &str, session: &str) -> Fixture
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-session-peek-{}-{label}-{serial}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir(&root).expect("exclusive private fixture root");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).expect("exclusive private fixture root");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .expect("private fixture mode");
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("private fixture mode");
     }
 
     let inventory_text = format!(
@@ -189,7 +198,7 @@ fn fixture_with_session(reply: PaneReply, label: &str, session: &str) -> Fixture
         config,
         inventory,
         transport,
-        spacedeck::plan::PlanStore::at(root.join("plans")),
+        PlanStore::at(root.join("plans")),
         None,
         None,
         None,
@@ -201,7 +210,7 @@ fn fixture_with_session(reply: PaneReply, label: &str, session: &str) -> Fixture
     }
 }
 
-async fn rest(router: &axum::Router, path: &str) -> (StatusCode, serde_json::Value) {
+async fn rest(router: &Router, path: &str) -> (StatusCode, serde_json::Value) {
     let response = router
         .clone()
         .oneshot(
@@ -221,18 +230,15 @@ async fn rest(router: &axum::Router, path: &str) -> (StatusCode, serde_json::Val
 }
 
 async fn mcp_client(
-    router: axum::Router,
+    router: Router,
 ) -> (
-    rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
-    tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    RunningService<RoleClient, ClientConfig>,
+    JoinHandle<Result<(), io::Error>>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let mut transport_config =
-        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
-            format!("{base}/mcp"),
-        );
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp"));
     transport_config.auth_header = Some(TOKEN.to_owned());
     let transport = StreamableHttpClientTransport::from_config(transport_config);
     let mut info = ClientConfig::new(
@@ -240,7 +246,7 @@ async fn mcp_client(
         Implementation::new("session-peek-test", "0.0.1"),
     );
     info.protocol_version = ProtocolVersion::V_2026_07_28;
-    let client = match tokio::time::timeout(
+    let client = match time::timeout(
         MCP_DEADLINE,
         info.serve_with_lifecycle(
             transport,
@@ -264,9 +270,9 @@ async fn mcp_client(
     (client, server)
 }
 
-async fn abort_mcp_server(server: tokio::task::JoinHandle<Result<(), std::io::Error>>) {
+async fn abort_mcp_server(server: JoinHandle<Result<(), io::Error>>) {
     server.abort();
-    let joined = tokio::time::timeout(MCP_DEADLINE, server)
+    let joined = time::timeout(MCP_DEADLINE, server)
         .await
         .expect("MCP server abort deadline");
     if let Err(error) = joined {
@@ -278,10 +284,10 @@ async fn abort_mcp_server(server: tokio::task::JoinHandle<Result<(), std::io::Er
 }
 
 async fn stop_mcp(
-    client: rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
-    server: tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    client: RunningService<RoleClient, ClientConfig>,
+    server: JoinHandle<Result<(), io::Error>>,
 ) {
-    let cancel = tokio::time::timeout(MCP_DEADLINE, client.cancel()).await;
+    let cancel = time::timeout(MCP_DEADLINE, client.cancel()).await;
     abort_mcp_server(server).await;
     match cancel {
         Ok(Ok(_)) => {}
@@ -291,10 +297,10 @@ async fn stop_mcp(
 }
 
 async fn mcp_refusal(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     arguments: serde_json::Value,
 ) -> Result<(String, serde_json::Value), String> {
-    let result = tokio::time::timeout(
+    let result = time::timeout(
         MCP_DEADLINE,
         client.call_tool(
             CallToolRequestParams::new("peek_session")
@@ -338,7 +344,7 @@ fn assert_mcp_internal_host(data: &serde_json::Value) {
 #[tokio::test]
 async fn rest_peek_malformed_base64_is_internal_with_host() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::MalformedBase64, "rest-malformed");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let (status, body) = rest(&router, "/api/v1/sessions/target/main?backend=tmux").await;
     assert_internal_host(status, &body);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -347,7 +353,7 @@ async fn rest_peek_malformed_base64_is_internal_with_host() {
 #[tokio::test]
 async fn rest_peek_dump_failure_is_internal_with_host() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::DumpFailed, "rest-dump-failed");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let (status, body) = rest(&router, "/api/v1/sessions/target/main?backend=tmux").await;
     assert_internal_host(status, &body);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -356,7 +362,7 @@ async fn rest_peek_dump_failure_is_internal_with_host() {
 #[tokio::test]
 async fn rest_peek_missing_data_is_internal_with_host() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::MissingData, "rest-missing-data");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let (status, body) = rest(&router, "/api/v1/sessions/target/main?backend=tmux").await;
     assert_internal_host(status, &body);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -365,7 +371,7 @@ async fn rest_peek_missing_data_is_internal_with_host() {
 #[tokio::test]
 async fn rest_peek_unanswered_host_is_retryable_unreachable() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::Unavailable, "rest-unavailable");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let (status, body) = rest(&router, "/api/v1/sessions/target/main?backend=tmux").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["ok"], false, "{body}");
@@ -378,7 +384,7 @@ async fn rest_peek_unanswered_host_is_retryable_unreachable() {
 #[tokio::test]
 async fn rest_peek_absent_session_is_not_found() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::Missing, "rest-missing");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let (status, body) = rest(&router, "/api/v1/sessions/target/missing?backend=tmux").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["ok"], false, "{body}");
@@ -390,7 +396,7 @@ async fn rest_peek_absent_session_is_not_found() {
 #[tokio::test]
 async fn rest_peek_control_character_is_invalid_before_transport() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::Unavailable, "rest-invalid");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let (status, body) = rest(&router, "/api/v1/sessions/target/bad%0Aname?backend=tmux").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["ok"], false, "{body}");
@@ -401,7 +407,7 @@ async fn rest_peek_control_character_is_invalid_before_transport() {
 #[tokio::test]
 async fn rest_peek_empty_pane_keeps_success_schema() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::Empty, "rest-empty");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let (status, body) = rest(&router, "/api/v1/sessions/target/main?backend=tmux").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema"], "spacedeck/v1", "{body}");
@@ -421,7 +427,7 @@ async fn rest_peek_query_alias_matches_legacy_envelope() {
         _root: _legacy_root,
     } = fixture(PaneReply::Empty, "rest-legacy-parity");
     let (legacy_status, legacy_body) = rest(
-        &spacedeck_server::http::router(legacy_deck, TOKEN.to_owned()),
+        &http::router(legacy_deck, TOKEN.to_owned()),
         "/api/v1/sessions/target/main?backend=tmux&lines=10",
     )
     .await;
@@ -434,7 +440,7 @@ async fn rest_peek_query_alias_matches_legacy_envelope() {
         _root: _alias_root,
     } = fixture(PaneReply::Empty, "rest-alias-parity");
     let (alias_status, alias_body) = rest(
-        &spacedeck_server::http::router(alias_deck, TOKEN.to_owned()),
+        &http::router(alias_deck, TOKEN.to_owned()),
         "/api/v1/sessions/peek?host=target&session=main&backend=tmux&lines=10",
     )
     .await;
@@ -448,7 +454,7 @@ async fn rest_peek_query_alias_reads_literal_dot_sessions() {
     for (index, session) in [".", ".."].into_iter().enumerate() {
         let Fixture { deck, calls, _root } =
             fixture_with_session(PaneReply::Empty, "rest-alias-dot", session);
-        let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+        let router = http::router(deck, TOKEN.to_owned());
         let path =
             format!("/api/v1/sessions/peek?host=target&session={session}&backend=tmux&lines=10");
         let (status, body) = rest(&router, &path).await;
@@ -468,7 +474,7 @@ async fn rest_peek_query_alias_requires_host_and_session() {
         "/api/v1/sessions/peek?host=target",
     ] {
         let Fixture { deck, calls, _root } = fixture(PaneReply::Unavailable, "rest-alias-missing");
-        let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+        let router = http::router(deck, TOKEN.to_owned());
         let (status, body) = rest(&router, path).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
         assert_eq!(body["code"], "invalid_arguments", "{path}: {body}");
@@ -489,7 +495,7 @@ async fn rest_peek_query_alias_rejects_unknown_duplicate_and_malformed_fields() 
     ];
     for (index, path) in paths.into_iter().enumerate() {
         let Fixture { deck, calls, _root } = fixture(PaneReply::Unavailable, "rest-alias-invalid");
-        let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+        let router = http::router(deck, TOKEN.to_owned());
         let (status, body) = rest(&router, path).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
         assert_eq!(body["ok"], false, "{path}: {body}");
@@ -505,7 +511,7 @@ async fn rest_peek_query_alias_rejects_unknown_duplicate_and_malformed_fields() 
 #[tokio::test]
 async fn mcp_peek_malformed_base64_is_internal_with_host() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::MalformedBase64, "mcp-malformed");
-    let (client, server) = mcp_client(spacedeck_server::http::router(deck, TOKEN.to_owned())).await;
+    let (client, server) = mcp_client(http::router(deck, TOKEN.to_owned())).await;
     let refusal = mcp_refusal(&client, peek_args(SESSION)).await;
     stop_mcp(client, server).await;
     let (_, data) = refusal.expect("expected MCP refusal");
@@ -516,7 +522,7 @@ async fn mcp_peek_malformed_base64_is_internal_with_host() {
 #[tokio::test]
 async fn mcp_peek_dump_failure_is_internal_with_host() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::DumpFailed, "mcp-dump-failed");
-    let (client, server) = mcp_client(spacedeck_server::http::router(deck, TOKEN.to_owned())).await;
+    let (client, server) = mcp_client(http::router(deck, TOKEN.to_owned())).await;
     let refusal = mcp_refusal(&client, peek_args(SESSION)).await;
     stop_mcp(client, server).await;
     let (_, data) = refusal.expect("expected MCP refusal");
@@ -527,7 +533,7 @@ async fn mcp_peek_dump_failure_is_internal_with_host() {
 #[tokio::test]
 async fn mcp_peek_missing_data_is_internal_with_host() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::MissingData, "mcp-missing-data");
-    let (client, server) = mcp_client(spacedeck_server::http::router(deck, TOKEN.to_owned())).await;
+    let (client, server) = mcp_client(http::router(deck, TOKEN.to_owned())).await;
     let refusal = mcp_refusal(&client, peek_args(SESSION)).await;
     stop_mcp(client, server).await;
     let (_, data) = refusal.expect("expected MCP refusal");
@@ -538,7 +544,7 @@ async fn mcp_peek_missing_data_is_internal_with_host() {
 #[tokio::test]
 async fn mcp_peek_unanswered_host_is_retryable_unreachable() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::Unavailable, "mcp-unavailable");
-    let (client, server) = mcp_client(spacedeck_server::http::router(deck, TOKEN.to_owned())).await;
+    let (client, server) = mcp_client(http::router(deck, TOKEN.to_owned())).await;
     let refusal = mcp_refusal(&client, peek_args(SESSION)).await;
     stop_mcp(client, server).await;
     let (_, data) = refusal.expect("expected MCP refusal");
@@ -551,7 +557,7 @@ async fn mcp_peek_unanswered_host_is_retryable_unreachable() {
 #[tokio::test]
 async fn mcp_peek_absent_session_is_not_found() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::Missing, "mcp-missing");
-    let (client, server) = mcp_client(spacedeck_server::http::router(deck, TOKEN.to_owned())).await;
+    let (client, server) = mcp_client(http::router(deck, TOKEN.to_owned())).await;
     let refusal = mcp_refusal(&client, peek_args("missing")).await;
     stop_mcp(client, server).await;
     let (_, data) = refusal.expect("expected MCP refusal");
@@ -563,7 +569,7 @@ async fn mcp_peek_absent_session_is_not_found() {
 #[tokio::test]
 async fn mcp_peek_control_character_is_invalid_before_transport() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::Unavailable, "mcp-invalid");
-    let (client, server) = mcp_client(spacedeck_server::http::router(deck, TOKEN.to_owned())).await;
+    let (client, server) = mcp_client(http::router(deck, TOKEN.to_owned())).await;
     let refusal = mcp_refusal(&client, peek_args("bad\nname")).await;
     stop_mcp(client, server).await;
     let (_, data) = refusal.expect("expected MCP refusal");
@@ -574,8 +580,8 @@ async fn mcp_peek_control_character_is_invalid_before_transport() {
 #[tokio::test]
 async fn mcp_peek_empty_pane_keeps_success_schema() {
     let Fixture { deck, calls, _root } = fixture(PaneReply::Empty, "mcp-empty");
-    let (client, server) = mcp_client(spacedeck_server::http::router(deck, TOKEN.to_owned())).await;
-    let answer = tokio::time::timeout(
+    let (client, server) = mcp_client(http::router(deck, TOKEN.to_owned())).await;
+    let answer = time::timeout(
         MCP_DEADLINE,
         client.call_tool(
             CallToolRequestParams::new("peek_session")

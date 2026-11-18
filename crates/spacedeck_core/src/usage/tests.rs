@@ -2,9 +2,15 @@
 
 #[cfg(feature = "system")]
 use crate::audit::Face;
+#[cfg(feature = "system")]
+use crate::usage;
 use crate::usage::Usage;
 #[cfg(feature = "system")]
-use crate::usage::{UsageCounter, tally_lines, valid_date};
+use crate::usage::UsageCounter;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::io::ErrorKind;
 
 #[test]
 fn usage_is_disabled_by_default() {
@@ -43,7 +49,7 @@ fn a_line_is_a_date_a_face_and_a_verb_and_nothing_else() {
     counter
         .note_on("2026-09-04", Face::Tui, "view sessions")
         .unwrap();
-    let text = std::fs::read_to_string(counter.path()).unwrap();
+    let text = fs::read_to_string(counter.path()).unwrap();
     assert_eq!(
         text,
         "2026-09-04\tcli\tconfig sets\n2026-09-04\ttui\tview sessions\n"
@@ -75,14 +81,14 @@ fn the_window_counts_today_and_the_days_before_it_and_no_more() {
 #[cfg(feature = "system")]
 #[test]
 fn a_line_the_reader_does_not_understand_is_counted_as_skipped_not_fatal() {
-    let tally = tally_lines(
+    let tally = usage::tally_lines(
         "garbage\n2026-09-04\tcli\tstatus\n2026-9-4\tcli\tx\n",
         "2026-01-01",
     );
     assert_eq!(tally.total, 1);
     assert_eq!(tally.skipped, 2);
     // Shaped like dates, and not days: they would sort after every real one.
-    let tally = tally_lines(
+    let tally = usage::tally_lines(
         "2026-13-01\tcli\tx\n2026-02-30\tcli\tx\n2026-04-31\tcli\tx\n2026-00-10\tcli\tx\n",
         "2026-01-01",
     );
@@ -93,7 +99,7 @@ fn a_line_the_reader_does_not_understand_is_counted_as_skipped_not_fatal() {
 #[test]
 fn calendar_dates_are_checked_by_month_and_leap_year() {
     for good in ["2024-02-29", "2000-02-29", "2026-12-31", "2026-04-30"] {
-        assert!(valid_date(good), "{good}");
+        assert!(usage::valid_date(good), "{good}");
     }
     for bad in [
         "2026-02-29",
@@ -102,7 +108,7 @@ fn calendar_dates_are_checked_by_month_and_leap_year() {
         "2026-13-01",
         "2026-01-00",
     ] {
-        assert!(!valid_date(bad), "{bad}");
+        assert!(!usage::valid_date(bad), "{bad}");
     }
 }
 
@@ -117,11 +123,7 @@ fn a_note_that_would_not_be_one_line_is_refused_before_writing() {
         ("2026-09-04", "a\tb"),
     ] {
         let error = counter.note_on(date, Face::Cli, verb).unwrap_err();
-        assert_eq!(
-            error.kind(),
-            std::io::ErrorKind::InvalidInput,
-            "{date} {verb:?}"
-        );
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{date} {verb:?}");
     }
     assert!(!counter.path().exists());
 }
@@ -134,10 +136,7 @@ fn the_file_is_owner_only() {
 
     let (_dir, counter) = scratch("mode");
     counter.note(Face::Cli, "status").unwrap();
-    let mode = std::fs::metadata(counter.path())
-        .unwrap()
-        .permissions()
-        .mode();
+    let mode = fs::metadata(counter.path()).unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "usage file is readable by others");
 }
 
@@ -147,22 +146,22 @@ fn the_file_is_owner_only() {
 #[cfg(feature = "system")]
 #[test]
 fn a_row_with_an_extra_field_is_skipped_and_kept_by_prune() {
-    let tally = tally_lines(
+    let tally = usage::tally_lines(
         "2026-09-04\tcli\tstatus\textra\n2026-09-04\tcli\tstatus\n",
         "2026-01-01",
     );
     assert_eq!((tally.total, tally.skipped), (1, 1));
 
     let (_dir, counter) = scratch("extra-field");
-    std::fs::create_dir_all(counter.path().parent().unwrap()).unwrap();
-    std::fs::write(
+    fs::create_dir_all(counter.path().parent().unwrap()).unwrap();
+    fs::write(
         counter.path(),
         "2020-01-01\tcli\tstatus\textra\n2020-01-01\tcli\tstatus\n2026-09-04\tcli\tstatus\n",
     )
     .unwrap();
     counter.prune("2026-01-01", false).unwrap();
     assert_eq!(
-        std::fs::read_to_string(counter.path()).unwrap(),
+        fs::read_to_string(counter.path()).unwrap(),
         "2020-01-01\tcli\tstatus\textra\n2026-09-04\tcli\tstatus\n"
     );
 }

@@ -1,25 +1,36 @@
 //! Browser tests for held plans, their revocation and watch cleanup.
 
-use super::{RecordingOps, fresh_storage, jobs_runtime, settle, tokenless_runtime};
-use crate::TOKEN_KEY;
+use super::RecordingOps;
 use crate::execute::BrowserAnswer;
 use crate::executor::EffectExecutor;
 use crate::plans::PendingPlan;
-use crate::requests::{RequestSlot, SelectionSnapshot, request_kind};
+use crate::requests::{RequestKindInfo, RequestSlot, SelectionSnapshot};
+use crate::{TOKEN_KEY, absorb, requests};
+use futures::channel::oneshot;
+use ratzilla::ratatui::Terminal;
+use ratzilla::ratatui::backend::TestBackend;
+use ratzilla::ratatui::buffer::Cell;
+use spacedeck_tui::adapter::Freshness;
+use spacedeck_tui::app::{ConfirmationMeta, Face, Overlay, RequestKind};
 use spacedeck_tui::ops::{
-    Gated, Plan, ResumeAnswer, ResumeRequest, WatchControlRequest, WatchLifecycle,
+    CancelRequest, GangWatchSnapshot, Gated, OpsError, Plan, PlanRow, ResumeAnswer,
+    ResumeLivenessError, ResumePreview, ResumeRequest, RunAnswer, SubmitAnswer, SubmitRequest,
+    SyncRequest, SyncRow, SyncWatchSpec, WakeRequest, WatchControlId, WatchControlRequest,
+    WatchLifecycle, WatchPolicy, WatchSpec, WatchStartAnswer, WatchStartRequest,
 };
-use spacedeck_tui::{App, Effect, FleetOps, Key, View};
+use spacedeck_tui::{App, Effect, FleetOps, Key, RequestAccess, View, adapter, app, ops, view};
 use std::cell::RefCell;
 use std::rc::Rc;
+use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen_futures::js_sys::Promise;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 fn planned_wake_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectExecutor) {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     initial.view = View::Config;
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(source);
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     {
         let mut app = app.borrow_mut();
@@ -34,7 +45,7 @@ fn planned_wake_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectE
         );
     }
     let selection = SelectionSnapshot::from_app(&app.borrow());
-    let mut request = spacedeck_tui::ops::WakeRequest::new("refused");
+    let mut request = WakeRequest::new("refused");
     request.plan_token = Some("wake-plan".to_owned());
     runtime.pending.borrow_mut().wake = Some(PendingPlan::Wake {
         request,
@@ -46,10 +57,10 @@ fn planned_wake_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectE
 
 fn planned_resume_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectExecutor) {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     initial.view = View::Jobs;
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(source);
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     (app, runtime)
 }
@@ -63,18 +74,20 @@ async fn browser_resume_preserves_narrowing_through_plan_and_approval() {
         run_id: None,
         on: Some("@work".to_owned()),
     });
-    settle().await;
+    super::settle().await;
 
     {
         let requests = source.resumes.borrow();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].on, Some("@work".to_owned()));
-        assert_eq!(requests[0].run_id, None);
-        assert!(requests[0].plan_only);
-        assert!(requests[0].plan_token.is_none());
+        let [request] = requests.as_slice() else {
+            panic!("expected 1 resume request, got {}", requests.len());
+        };
+        assert_eq!(request.on, Some("@work".to_owned()));
+        assert_eq!(request.run_id, None);
+        assert!(request.plan_only);
+        assert!(request.plan_token.is_none());
     }
     let then = match &app.borrow().overlay {
-        spacedeck_tui::app::Overlay::Confirm { then, plan } => {
+        Overlay::Confirm { then, plan } => {
             assert!(plan.contains("process_group_liveness_unknown"), "{plan}");
             then.clone()
         }
@@ -90,13 +103,15 @@ async fn browser_resume_preserves_narrowing_through_plan_and_approval() {
     );
 
     runtime.key(Key::Char('y'));
-    settle().await;
+    super::settle().await;
     let requests = source.resumes.borrow();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].on, Some("@work".to_owned()));
-    assert_eq!(requests[1].run_id.as_deref(), Some("a".repeat(64).as_str()));
-    assert!(!requests[1].plan_only);
-    assert_eq!(requests[1].plan_token.as_deref(), Some("resume-plan"));
+    let [_, second] = requests.as_slice() else {
+        panic!("expected 2 resume requests, got {}", requests.len());
+    };
+    assert_eq!(second.on, Some("@work".to_owned()));
+    assert_eq!(second.run_id.as_deref(), Some("a".repeat(64).as_str()));
+    assert!(!second.plan_only);
+    assert_eq!(second.plan_token.as_deref(), Some("resume-plan"));
     assert!(app.borrow().pending_plan.is_none());
 }
 
@@ -109,14 +124,14 @@ async fn browser_resume_cannot_spend_a_plan_after_run_selection_changes() {
         run_id: None,
         on: None,
     });
-    settle().await;
+    super::settle().await;
 
     runtime.dispatch(Effect::Resume {
         manifest: "sweep".to_owned(),
         run_id: Some("b".repeat(64)),
         on: None,
     });
-    settle().await;
+    super::settle().await;
 
     assert_eq!(source.resumes.borrow().len(), 1, "stale plan was not sent");
     assert!(runtime.pending.borrow().resume.is_none());
@@ -132,8 +147,8 @@ async fn browser_resume_cannot_spend_a_plan_after_run_selection_changes() {
 async fn browser_submit_preview_escape_revokes_once() {
     let (source, _) = RecordingOps::new(None);
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
-    initial.overlay = spacedeck_tui::app::Overlay::Submit;
+    initial.face = Face::Browser;
+    initial.overlay = Overlay::Submit;
     initial.manifests = vec!["job.toml".to_owned()];
     initial.show_submit_plan(
         vec!["preview".to_owned()],
@@ -141,10 +156,10 @@ async fn browser_submit_preview_escape_revokes_once() {
         Some(u64::MAX),
     );
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     runtime.key(Key::Esc);
-    settle().await;
+    super::settle().await;
     assert_eq!(*source.revoked.borrow(), vec!["submit-plan"]);
     assert!(app.borrow().submit_plan_token.is_none());
 }
@@ -157,8 +172,8 @@ async fn browser_submit_preview_discarded_by_any_key_revokes_once() {
     for key in [Key::Char('p'), Key::Char('e'), Key::Char('z')] {
         let (source, _) = RecordingOps::new(None);
         let mut initial = App::new(Vec::new());
-        initial.face = spacedeck_tui::app::Face::Browser;
-        initial.overlay = spacedeck_tui::app::Overlay::Submit;
+        initial.face = Face::Browser;
+        initial.overlay = Overlay::Submit;
         initial.manifests = vec!["job.toml".to_owned()];
         initial.show_submit_plan(
             vec!["preview".to_owned()],
@@ -166,10 +181,10 @@ async fn browser_submit_preview_discarded_by_any_key_revokes_once() {
             Some(u64::MAX),
         );
         let app = Rc::new(RefCell::new(initial));
-        let ops: Rc<dyn FleetOps> = source.clone();
+        let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
         let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
         runtime.key(key);
-        settle().await;
+        super::settle().await;
         assert_eq!(*source.revoked.borrow(), vec!["submit-plan"], "{key:?}");
     }
 }
@@ -177,11 +192,11 @@ async fn browser_submit_preview_discarded_by_any_key_revokes_once() {
 #[wasm_bindgen_test]
 fn browser_refuses_resume_plan_without_a_resolved_run_id() {
     let mut app = App::new(Vec::new());
-    app.face = spacedeck_tui::app::Face::Browser;
+    app.face = Face::Browser;
     let request = ResumeRequest::new("sweep");
-    super::absorb_browser_answer(
+    absorb::absorb_browser_answer(
         &mut app,
-        &mut spacedeck_tui::adapter::Freshness::default(),
+        &mut Freshness::default(),
         BrowserAnswer::Resume {
             result: Ok(Gated::Plan(Plan {
                 token: "unresolved-plan".to_owned(),
@@ -197,7 +212,7 @@ fn browser_refuses_resume_plan_without_a_resolved_run_id() {
         },
     );
 
-    assert_eq!(app.overlay, spacedeck_tui::app::Overlay::None);
+    assert_eq!(app.overlay, Overlay::None);
     assert!(
         app.status.contains("did not resolve a coordinated run id"),
         "{}",
@@ -208,30 +223,28 @@ fn browser_refuses_resume_plan_without_a_resolved_run_id() {
 #[wasm_bindgen_test]
 fn browser_resume_result_status_includes_liveness_diagnostic() {
     let mut app = App::new(Vec::new());
-    app.face = spacedeck_tui::app::Face::Browser;
-    super::absorb_browser_answer(
+    app.face = Face::Browser;
+    absorb::absorb_browser_answer(
         &mut app,
-        &mut spacedeck_tui::adapter::Freshness::default(),
+        &mut Freshness::default(),
         BrowserAnswer::Resume {
-            result: Ok(Gated::Completed(ResumeAnswer::Preview(
-                spacedeck_tui::ops::ResumePreview {
-                    schema: "spacedeck/v1".to_owned(),
-                    ok: true,
-                    manifest_id: "sweep".to_owned(),
-                    run_id: Some("a".repeat(64)),
-                    found_on: "work-1".to_owned(),
-                    total: 1,
-                    already_placed: 1,
-                    remaining: 0,
-                    placed_now: 0,
-                    unread_excluded: Vec::new(),
-                    liveness_errors: vec![spacedeck_tui::ops::ResumeLivenessError {
-                        host: "work-1".to_owned(),
-                        job_id: "sd-01JQZ000000000000000000000".to_owned(),
-                        liveness_error: "process_group_liveness_unknown".to_owned(),
-                    }],
-                },
-            ))),
+            result: Ok(Gated::Completed(ResumeAnswer::Preview(ResumePreview {
+                schema: "spacedeck/v1".to_owned(),
+                ok: true,
+                manifest_id: "sweep".to_owned(),
+                run_id: Some("a".repeat(64)),
+                found_on: "work-1".to_owned(),
+                total: 1,
+                already_placed: 1,
+                remaining: 0,
+                placed_now: 0,
+                unread_excluded: Vec::new(),
+                liveness_errors: vec![ResumeLivenessError {
+                    host: "work-1".to_owned(),
+                    job_id: "sd-01JQZ000000000000000000000".to_owned(),
+                    liveness_error: "process_group_liveness_unknown".to_owned(),
+                }],
+            }))),
         },
     );
     assert!(app.status.contains("work-1"), "{}", app.status);
@@ -252,14 +265,14 @@ async fn cancelling_a_resume_confirmation_does_not_execute_again() {
         run_id: None,
         on: Some("@work".to_owned()),
     });
-    settle().await;
+    super::settle().await;
     runtime.key(Key::Esc);
-    settle().await;
+    super::settle().await;
 
     assert_eq!(source.resumes.borrow().len(), 1);
     assert_eq!(revoked.borrow().as_slice(), ["resume-plan"]);
     assert!(runtime.pending.borrow().resume.is_none());
-    assert_eq!(app.borrow().overlay, spacedeck_tui::app::Overlay::None);
+    assert_eq!(app.borrow().overlay, Overlay::None);
 }
 
 /// A served drain's warnings ride on the answer note; a lost job whose
@@ -271,7 +284,7 @@ fn submit_and_resume_messages_keep_the_drain_warnings_a_note_carries() {
     let warned = "watch the Jobs tab; warning: could not reclaim the leases of lost \
                   job sd-1 on edge: refused; warning: 2 more not shown";
     let submitted = |note: &str| {
-        spacedeck_tui::ops::SubmitAnswer::Placed(
+        SubmitAnswer::Placed(
             serde_json::from_value(serde_json::json!({
                 "schema": "spacedeck.submit.v1", "ok": true, "manifest_id": "seed",
                 "run_id": null, "total": 1, "finished": [], "running": [],
@@ -281,16 +294,16 @@ fn submit_and_resume_messages_keep_the_drain_warnings_a_note_carries() {
         )
     };
     assert_eq!(
-        spacedeck_tui::adapter::submit_status(&submitted(warned)),
+        adapter::submit_status(&submitted(warned)),
         "submit seed: 1 job(s), 0 running, 0 unplaced — watch the Jobs tab; warning: \
          could not reclaim the leases of lost job sd-1 on edge: refused; warning: 2 more \
          not shown"
     );
     assert_eq!(
-        spacedeck_tui::adapter::submit_status(&submitted("watch the Jobs tab")),
+        adapter::submit_status(&submitted("watch the Jobs tab")),
         "submit seed: 1 job(s), 0 running, 0 unplaced — watch the Jobs tab"
     );
-    let resumed = spacedeck_tui::ops::ResumeAnswer::Placed(
+    let resumed = ops::ResumeAnswer::Placed(
         serde_json::from_value(serde_json::json!({
             "schema": "spacedeck.resume.v1", "ok": true, "manifest_id": "seed",
             "run_id": null, "found_on": "edge", "total": 2, "already_placed": 1,
@@ -299,7 +312,7 @@ fn submit_and_resume_messages_keep_the_drain_warnings_a_note_carries() {
         .unwrap(),
     );
     assert_eq!(
-        spacedeck_tui::adapter::resume_status(&resumed),
+        adapter::resume_status(&resumed),
         "resume seed: 0 remaining, 0 running, 0 unplaced — watch the Jobs tab; warning: \
          could not reclaim the leases of lost job sd-1 on edge: refused; warning: 2 more \
          not shown"
@@ -319,9 +332,9 @@ async fn an_approved_resume_revokes_its_plan_only_when_it_fails() {
             run_id: None,
             on: Some("@work".to_owned()),
         });
-        settle().await;
+        super::settle().await;
         runtime.key(Key::Char('y'));
-        settle().await;
+        super::settle().await;
 
         assert_eq!(source.resumes.borrow().len(), 2);
         let expected: &[&str] = if fails { &["resume-plan"] } else { &[] };
@@ -336,7 +349,7 @@ async fn cancelling_a_wake_confirmation_revokes_its_server_plan() {
 
     runtime.key(Key::Esc);
     assert!(runtime.pending.borrow().wake.is_none());
-    settle().await;
+    super::settle().await;
 
     assert_eq!(revoked.borrow().as_slice(), ["wake-plan"]);
     assert!(source.canned.wakes.lock().unwrap().is_empty());
@@ -348,22 +361,25 @@ async fn cancelling_a_wake_confirmation_revokes_its_server_plan() {
 async fn revocations_have_an_independent_slot_and_drain_in_order() {
     let (source, revoked) = RecordingOps::new(None);
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     "private action input".clone_into(&mut initial.submit_text);
     let app = Rc::new(RefCell::new(initial));
     let ops: Rc<dyn FleetOps> = source;
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
 
     assert_eq!(
-        request_kind(&Effect::RevokePlan {
+        requests::request_kind(&Effect::RevokePlan {
             token: "one".into()
         }),
-        (RequestSlot::RevokePlan, false)
+        RequestKindInfo {
+            slot: RequestSlot::RevokePlan,
+            access: RequestAccess::ReadOnly,
+        }
     );
     runtime
         .book
         .borrow_mut()
-        .begin(&app.borrow(), RequestSlot::Action, true)
+        .begin(&app.borrow(), RequestSlot::Action, RequestAccess::Mutating)
         .expect("in-flight Action mutation");
     assert!(
         runtime
@@ -379,7 +395,7 @@ async fn revocations_have_an_independent_slot_and_drain_in_order() {
     runtime.dispatch(Effect::RevokePlan {
         token: "two".into(),
     });
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["one", "two"]);
     assert!(
         runtime
@@ -395,15 +411,15 @@ async fn revocations_have_an_independent_slot_and_drain_in_order() {
 #[wasm_bindgen_test]
 async fn a_plan_answer_rejected_by_the_selection_fence_is_revoked_once() {
     let (source, revoked) = RecordingOps::new(None);
-    let (app, runtime) = jobs_runtime(&source);
+    let (app, runtime) = super::jobs_runtime(&source);
     let mut ticket = runtime
         .book
         .borrow_mut()
-        .begin(&app.borrow(), RequestSlot::Preview, false)
+        .begin(&app.borrow(), RequestSlot::Preview, RequestAccess::ReadOnly)
         .expect("preview ticket");
     let shared = app
         .borrow_mut()
-        .begin_request(spacedeck_tui::app::RequestKind::Detail, false);
+        .begin_request(RequestKind::Detail, RequestAccess::ReadOnly);
     assert!(
         runtime
             .book
@@ -416,7 +432,7 @@ async fn a_plan_answer_rejected_by_the_selection_fence_is_revoked_once() {
     runtime.finish(
         &ticket,
         BrowserAnswer::Wake {
-            result: Ok(Gated::Plan(spacedeck_tui::ops::Plan {
+            result: Ok(Gated::Plan(ops::Plan {
                 token: "fenced-plan".to_owned(),
                 expires_at: u64::MAX,
                 action: "wake".to_owned(),
@@ -425,26 +441,26 @@ async fn a_plan_answer_rejected_by_the_selection_fence_is_revoked_once() {
                 next_step: "confirm".to_owned(),
                 jobs: None,
                 run_id: None,
-                request: spacedeck_tui::ops::WakeRequest::new("worker-1"),
+                request: WakeRequest::new("worker-1"),
             })),
         },
     );
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["fenced-plan"]);
 }
 
 #[wasm_bindgen_test]
 async fn a_rejected_submit_plan_is_revoked_once() {
     let (source, revoked) = RecordingOps::new(None);
-    let (app, runtime) = jobs_runtime(&source);
+    let (app, runtime) = super::jobs_runtime(&source);
     let mut ticket = runtime
         .book
         .borrow_mut()
-        .begin(&app.borrow(), RequestSlot::Preview, false)
+        .begin(&app.borrow(), RequestSlot::Preview, RequestAccess::ReadOnly)
         .expect("preview ticket");
     let shared = app
         .borrow_mut()
-        .begin_request(spacedeck_tui::app::RequestKind::Detail, false);
+        .begin_request(RequestKind::Detail, RequestAccess::ReadOnly);
     assert!(
         runtime
             .book
@@ -452,12 +468,12 @@ async fn a_rejected_submit_plan_is_revoked_once() {
             .attach_shared(&ticket, shared.clone())
     );
     ticket.shared = Some(shared);
-    let request = spacedeck_tui::ops::SubmitRequest::text("[job]", "once");
+    let request = SubmitRequest::text("[job]", "once");
     runtime.finish(
         &ticket,
         BrowserAnswer::Submit {
             request: request.clone(),
-            result: Ok(Gated::Plan(spacedeck_tui::ops::Plan {
+            result: Ok(Gated::Plan(ops::Plan {
                 token: "invalid-submit-plan".to_owned(),
                 expires_at: u64::MAX,
                 action: "submit".to_owned(),
@@ -470,7 +486,7 @@ async fn a_rejected_submit_plan_is_revoked_once() {
             })),
         },
     );
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["invalid-submit-plan"]);
     assert!(app.borrow().failure.is_some());
 }
@@ -484,7 +500,7 @@ async fn logout_revokes_held_plans_before_dropping_the_source() {
         .borrow_mut()
         .push_back("queued-plan".to_owned());
     runtime.forget_token();
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["queued-plan", "wake-plan"]);
     assert!(runtime.ops.borrow().is_none());
 }
@@ -496,9 +512,9 @@ async fn logout_revokes_held_plans_before_dropping_the_source() {
 async fn revocations_refused_behind_reads_and_each_other_all_reach_the_server() {
     let (source, revoked) = RecordingOps::new(None);
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     for slot in [
         RequestSlot::Fleet,
@@ -509,7 +525,7 @@ async fn revocations_refused_behind_reads_and_each_other_all_reach_the_server() 
         runtime
             .book
             .borrow_mut()
-            .begin(&app.borrow(), slot, false)
+            .begin(&app.borrow(), slot, RequestAccess::ReadOnly)
             .expect("a read below the cap");
     }
 
@@ -521,16 +537,16 @@ async fn revocations_refused_behind_reads_and_each_other_all_reach_the_server() 
     });
     app.borrow_mut().view = View::Jobs;
     runtime.book.borrow_mut().observe(&app.borrow());
-    settle().await;
+    super::settle().await;
 
     assert_eq!(revoked.borrow().as_slice(), ["first", "second"]);
 }
 
 fn revoking_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectExecutor) {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(source);
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     (app, runtime)
 }
@@ -542,12 +558,13 @@ fn approved_action_ticket(
     let mut ticket = runtime
         .book
         .borrow_mut()
-        .begin(&app.borrow(), RequestSlot::Action, true)
+        .begin(&app.borrow(), RequestSlot::Action, RequestAccess::Mutating)
         .expect("approved action ticket");
     ticket.approved_plan_token = Some("approved".to_owned());
-    let shared = app
-        .borrow_mut()
-        .begin_request(super::shared_request_kind(RequestSlot::Action), true);
+    let shared = app.borrow_mut().begin_request(
+        super::shared_request_kind(RequestSlot::Action),
+        RequestAccess::Mutating,
+    );
     assert!(
         runtime
             .book
@@ -566,10 +583,10 @@ async fn failed_approved_request_revokes_its_token_once() {
     runtime.finish(
         &ticket,
         BrowserAnswer::Cancel {
-            result: Err(spacedeck_tui::ops::OpsError::refused("failed")),
+            result: Err(OpsError::refused("failed")),
         },
     );
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["approved"]);
 }
 
@@ -581,7 +598,7 @@ async fn successful_approved_request_does_not_revoke_its_token() {
     runtime.finish(
         &ticket,
         BrowserAnswer::Run {
-            result: Ok(spacedeck_tui::ops::RunAnswer::Rows(Vec::new())),
+            result: Ok(RunAnswer::Rows(Vec::new())),
             outcomes: Vec::new(),
             host_set: "work".to_owned(),
             command: vec!["true".to_owned()],
@@ -589,7 +606,7 @@ async fn successful_approved_request_does_not_revoke_its_token() {
             env: Vec::new(),
         },
     );
-    settle().await;
+    super::settle().await;
     assert!(revoked.borrow().is_empty());
 }
 
@@ -599,7 +616,7 @@ async fn logout_during_approved_request_revokes_through_live_source() {
     let (app, runtime) = revoking_runtime(&source);
     let _ticket = approved_action_ticket(&app, &runtime);
     runtime.forget_token();
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["approved"]);
 }
 
@@ -614,7 +631,7 @@ async fn a_revocation_repeated_while_in_flight_is_sent_once() {
             token: "plan".to_owned(),
         });
     }
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["plan"]);
 }
 
@@ -633,7 +650,7 @@ async fn a_revocation_queue_past_its_bound_drops_only_the_oldest_waiting() {
         });
     }
     assert_eq!(app.borrow().status, super::REVOKE_QUEUE_DROPPED);
-    settle().await;
+    super::settle().await;
     // The first is in flight, so the queue overflows by one and drops the
     // oldest waiting token, the second.
     let mut expected = tokens.clone();
@@ -651,9 +668,9 @@ async fn a_revocation_cancelled_by_a_source_swap_is_sent_by_the_new_source() {
     runtime.dispatch(Effect::RevokePlan {
         token: "plan".to_owned(),
     });
-    let replacement: Rc<dyn FleetOps> = new.clone();
+    let replacement: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&new);
     runtime.replace_source(Some(replacement));
-    settle().await;
+    super::settle().await;
     assert!(
         old_revoked.borrow().is_empty(),
         "{:?}",
@@ -679,29 +696,27 @@ async fn a_revocation_resent_after_a_source_swap_respects_the_queue_bound() {
         });
     }
     assert_ne!(app.borrow().status, super::REVOKE_QUEUE_DROPPED);
-    let replacement: Rc<dyn FleetOps> = new.clone();
+    let replacement: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&new);
     runtime.replace_source(Some(replacement));
     assert_eq!(app.borrow().status, super::REVOKE_QUEUE_DROPPED);
     assert!(runtime.queued_revokes.borrow().len() <= super::MAX_QUEUED_REVOKES);
-    settle().await;
+    super::settle().await;
     assert!(old_revoked.borrow().is_empty());
     assert_eq!(new_revoked.borrow().as_slice(), &tokens[1..]);
 }
 
 async fn wait_ms(ms: i32) {
-    let promise = wasm_bindgen_futures::js_sys::Promise::new(&mut |resolve, _| {
+    let promise = Promise::new(&mut |resolve, _| {
         web_sys::window()
             .expect("a window")
             .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
             .expect("a timer");
     });
-    wasm_bindgen_futures::JsFuture::from(promise)
-        .await
-        .expect("the timer fires");
+    JsFuture::from(promise).await.expect("the timer fires");
 }
 
 fn first_retry_ms() -> i32 {
-    i32::try_from(spacedeck_tui::app::REVOKE_RETRY_DELAYS[0].as_millis()).unwrap()
+    i32::try_from(app::REVOKE_RETRY_DELAYS[0].as_millis()).unwrap()
 }
 
 /// A revocation that fails retryably goes out again after its wait,
@@ -714,7 +729,7 @@ async fn a_revocation_that_fails_retryably_is_sent_again_after_its_wait() {
     runtime.dispatch(Effect::RevokePlan {
         token: "plan".to_owned(),
     });
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["plan"]);
     assert!(
         app.borrow().status.contains("retrying in 2s"),
@@ -724,7 +739,7 @@ async fn a_revocation_that_fails_retryably_is_sent_again_after_its_wait() {
     wait_ms(first_retry_ms() - 500).await;
     assert_eq!(revoked.borrow().len(), 1, "retried before its wait");
     wait_ms(700).await;
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["plan", "plan"]);
     assert!(!runtime.revoke_retries.borrow().waiting("plan"));
 }
@@ -739,12 +754,12 @@ async fn logout_sends_a_waiting_revocation_retry_once() {
     runtime.dispatch(Effect::RevokePlan {
         token: "plan".to_owned(),
     });
-    settle().await;
+    super::settle().await;
     runtime.forget_token();
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["plan", "plan"]);
     wait_ms(first_retry_ms() + 200).await;
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["plan", "plan"]);
 }
 
@@ -758,7 +773,7 @@ async fn logout_resends_the_revocation_it_aborts() {
         token: "plan".to_owned(),
     });
     runtime.forget_token();
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["plan"]);
 }
 
@@ -770,27 +785,25 @@ async fn logout_resends_the_revocation_it_aborts() {
 async fn private_wipe_revokes_only_the_plans_it_drops() {
     let (source, revoked) = RecordingOps::new(None);
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
-    initial.confirmation = Some(spacedeck_tui::app::ConfirmationMeta {
+    initial.face = Face::Browser;
+    initial.confirmation = Some(ConfirmationMeta {
         plan_token: Some("sync-plan".to_owned()),
         expires_at: Some(u64::MAX),
         action: Some("sync".to_owned()),
     });
-    initial.pending_plan = Some(spacedeck_tui::PendingPlan::Sync(
-        spacedeck_tui::ops::SyncRequest {
-            profile: "code".to_owned(),
-            on: None,
-            plan_only: false,
-            plan_token: Some("sync-plan".to_owned()),
-        },
-    ));
+    initial.pending_plan = Some(spacedeck_tui::PendingPlan::Sync(SyncRequest {
+        profile: "code".to_owned(),
+        on: None,
+        plan_only: false,
+        plan_token: Some("sync-plan".to_owned()),
+    }));
     initial.submit_plan_token = Some("submit-plan".to_owned());
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
     let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
 
     runtime.clear_private_state();
-    settle().await;
+    super::settle().await;
 
     assert_eq!(revoked.borrow().as_slice(), ["submit-plan"]);
     assert_eq!(
@@ -810,27 +823,25 @@ async fn a_wipe_revocation_that_fails_retryably_is_sent_again() {
     let (source, revoked) = RecordingOps::new(None);
     source.revoke_transient_failures.set(1);
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
-    initial.confirmation = Some(spacedeck_tui::app::ConfirmationMeta {
+    initial.face = Face::Browser;
+    initial.confirmation = Some(ConfirmationMeta {
         plan_token: Some("sync-plan".to_owned()),
         expires_at: Some(u64::MAX),
         action: Some("sync".to_owned()),
     });
-    initial.pending_plan = Some(spacedeck_tui::PendingPlan::Sync(
-        spacedeck_tui::ops::SyncRequest {
-            profile: "code".to_owned(),
-            on: None,
-            plan_only: false,
-            plan_token: Some("sync-plan".to_owned()),
-        },
-    ));
+    initial.pending_plan = Some(spacedeck_tui::PendingPlan::Sync(SyncRequest {
+        profile: "code".to_owned(),
+        on: None,
+        plan_only: false,
+        plan_token: Some("sync-plan".to_owned()),
+    }));
     initial.submit_plan_token = Some("submit-plan".to_owned());
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
     let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
 
     runtime.clear_private_state();
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["submit-plan"]);
     assert!(
         app.borrow().status.contains("retrying in 2s"),
@@ -839,13 +850,13 @@ async fn a_wipe_revocation_that_fails_retryably_is_sent_again() {
     );
 
     wait_ms(first_retry_ms() + 200).await;
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["submit-plan", "submit-plan"]);
     assert!(!runtime.revoke_retries.borrow().waiting("submit-plan"));
 }
 
-fn test_plan<R>(token: &str, run_id: Option<String>, request: R) -> spacedeck_tui::ops::Plan<R> {
-    spacedeck_tui::ops::Plan {
+fn test_plan<R>(token: &str, run_id: Option<String>, request: R) -> ops::Plan<R> {
+    ops::Plan {
         token: token.to_owned(),
         expires_at: u64::MAX,
         action: "test".to_owned(),
@@ -863,27 +874,26 @@ fn test_plan<R>(token: &str, run_id: Option<String>, request: R) -> spacedeck_tu
 #[wasm_bindgen_test]
 async fn every_accepted_plan_answer_is_retained_without_revocation() {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     initial.view = View::Config;
     let app = Rc::new(RefCell::new(initial));
     let (source, revoked) = RecordingOps::new(None);
     let ops: Rc<dyn FleetOps> = source;
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
-    let submit = spacedeck_tui::ops::SubmitRequest {
+    let submit = SubmitRequest {
         run_id: Some("run-id".to_owned()),
-        ..spacedeck_tui::ops::SubmitRequest::text("[job]", "once")
+        ..SubmitRequest::text("[job]", "once")
     };
     let resume = ResumeRequest {
         run_id: Some("run-id".to_owned()),
         ..ResumeRequest::new("manifest")
     };
-    let cancel = spacedeck_tui::ops::CancelRequest::new("job-id");
-    let wake = spacedeck_tui::ops::WakeRequest::new("worker-1");
-    let watch_control =
-        spacedeck_tui::ops::WatchControlId::new("browser-test-control").expect("watch identity");
-    let watch_request = spacedeck_tui::ops::WatchStartRequest {
+    let cancel = CancelRequest::new("job-id");
+    let wake = WakeRequest::new("worker-1");
+    let watch_control = WatchControlId::try_new("browser-test-control").expect("watch identity");
+    let watch_request = WatchStartRequest {
         control_id: watch_control,
-        spec: spacedeck_tui::ops::WatchSpec::Sync(spacedeck_tui::ops::SyncWatchSpec {
+        spec: WatchSpec::Sync(SyncWatchSpec {
             profile: "code".to_owned(),
             on: None,
         }),
@@ -893,7 +903,7 @@ async fn every_accepted_plan_answer_is_retained_without_revocation() {
     };
     let answers = vec![
         BrowserAnswer::Run {
-            result: Ok(spacedeck_tui::ops::RunAnswer::NeedsConfirmation {
+            result: Ok(RunAnswer::NeedsConfirmation {
                 token: "run-plan".to_owned(),
                 expires_at: u64::MAX,
                 summary: "run command".to_owned(),
@@ -905,11 +915,11 @@ async fn every_accepted_plan_answer_is_retained_without_revocation() {
             env: Vec::new(),
         },
         BrowserAnswer::Sync {
-            request: spacedeck_tui::ops::SyncRequest::new("code"),
+            request: SyncRequest::new("code"),
             result: Ok(Gated::Plan(test_plan(
                 "sync-plan",
                 None,
-                spacedeck_tui::ops::SyncRequest::new("code"),
+                SyncRequest::new("code"),
             ))),
         },
         BrowserAnswer::Submit {
@@ -935,7 +945,7 @@ async fn every_accepted_plan_answer_is_retained_without_revocation() {
         },
         BrowserAnswer::WatchStart {
             request: watch_request.clone(),
-            result: Ok(spacedeck_tui::ops::WatchStartAnswer::Planned {
+            result: Ok(WatchStartAnswer::Planned {
                 plan_token: "watch-plan".to_owned(),
                 expires_at: u64::MAX,
                 summary: "start watch".to_owned(),
@@ -948,11 +958,11 @@ async fn every_accepted_plan_answer_is_retained_without_revocation() {
         let mut ticket = runtime
             .book
             .borrow_mut()
-            .begin(&app.borrow(), RequestSlot::Action, true)
+            .begin(&app.borrow(), RequestSlot::Action, RequestAccess::Mutating)
             .expect("action ticket");
         let shared = app
             .borrow_mut()
-            .begin_request(spacedeck_tui::app::RequestKind::Action, true);
+            .begin_request(RequestKind::Action, RequestAccess::Mutating);
         assert!(
             runtime
                 .book
@@ -961,7 +971,7 @@ async fn every_accepted_plan_answer_is_retained_without_revocation() {
         );
         ticket.shared = Some(shared);
         runtime.finish(&ticket, answer);
-        settle().await;
+        super::settle().await;
         let pending = runtime.pending.borrow();
         assert!(super::pending_has_token(&pending, &token), "{token}");
         assert!(super::held_plan_tokens(&app.borrow(), &pending).contains(&token));
@@ -985,18 +995,17 @@ async fn wake_confirmation_scroll_and_approval_do_not_revoke() {
     }
     assert!(revoked.borrow().is_empty());
     assert!(runtime.pending.borrow().wake.is_some());
-    assert!(matches!(
-        app.borrow().overlay,
-        spacedeck_tui::app::Overlay::Confirm { .. }
-    ));
+    assert!(matches!(app.borrow().overlay, Overlay::Confirm { .. }));
 
     runtime.key(Key::Char('y'));
-    settle().await;
+    super::settle().await;
 
     let wakes = source.canned.wakes.lock().unwrap();
-    assert_eq!(wakes.len(), 1);
-    assert!(!wakes[0].plan_only);
-    assert_eq!(wakes[0].plan_token.as_deref(), Some("wake-plan"));
+    let [wake] = wakes.as_slice() else {
+        panic!("expected 1 wake request, got {}", wakes.len());
+    };
+    assert!(!wake.plan_only);
+    assert_eq!(wake.plan_token.as_deref(), Some("wake-plan"));
     // This fake refuses the approved wake, so the approval it carried is
     // withdrawn once afterwards; approval itself revoked nothing.
     assert_eq!(revoked.borrow().as_slice(), ["wake-plan"]);
@@ -1007,7 +1016,7 @@ async fn a_failed_cancelled_wake_revoke_stays_visible() {
     let (source, revoked) = RecordingOps::new(Some("revoke failed"));
     let (app, runtime) = planned_wake_runtime(&source);
     runtime.key(Key::Esc);
-    settle().await;
+    super::settle().await;
 
     assert_eq!(revoked.borrow().as_slice(), ["wake-plan"]);
     assert!(
@@ -1021,23 +1030,22 @@ async fn a_failed_cancelled_wake_revoke_stays_visible() {
 
 fn watch_runtime(source: &Rc<RecordingOps>, active: bool) -> (Rc<RefCell<App>>, EffectExecutor) {
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     initial.view = View::Sync;
-    initial.watch_control_id =
-        Some(spacedeck_tui::ops::WatchControlId::new("browser-watch-control").unwrap());
+    initial.watch_control_id = Some(WatchControlId::try_new("browser-watch-control").unwrap());
     if active {
         initial.watch_operation = Some("watch-operation".to_owned());
         initial.watch_lifecycle = Some(WatchLifecycle::Running);
     }
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(source);
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     (app, runtime)
 }
 
 #[wasm_bindgen_test]
 async fn logout_stops_owned_watch_and_clears_control_identity() {
-    let storage = fresh_storage();
+    let storage = super::fresh_storage();
     storage.set_item(TOKEN_KEY, "synthetic-token").unwrap();
     let root = web_sys::window()
         .unwrap()
@@ -1055,7 +1063,7 @@ async fn logout_stops_owned_watch_and_clears_control_identity() {
         let mut app = app.borrow_mut();
         "browser-watch-control".clone_into(&mut app.session_nonce);
         app.profiles = ["watched", "other"]
-            .map(|name| spacedeck_tui::ops::SyncRow {
+            .map(|name| SyncRow {
                 name: name.to_owned(),
                 direction: "push".to_owned(),
                 host_set: "@all".to_owned(),
@@ -1076,30 +1084,33 @@ async fn logout_stops_owned_watch_and_clears_control_identity() {
     assert!(app.borrow().sync_state.is_empty());
     assert_eq!(storage.get_item(TOKEN_KEY).unwrap(), None);
     assert!(root.get_attribute(super::WATCH_CONTROL_ATTRIBUTE).is_none());
-    settle().await;
-    assert_eq!(source.stopped.borrow().len(), 1);
-    assert_eq!(source.stopped.borrow()[0].operation_id, "watch-operation");
+    super::settle().await;
+    {
+        let stopped = source.stopped.borrow();
+        let [stop] = stopped.as_slice() else {
+            panic!("expected 1 stopped watch, got {}", stopped.len());
+        };
+        assert_eq!(stop.operation_id, "watch-operation");
+    }
     assert!(app.borrow().status.contains("watch stop acknowledged"));
-    let mut terminal =
-        ratzilla::ratatui::Terminal::new(ratzilla::ratatui::backend::TestBackend::new(110, 20))
-            .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
     terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, &app.borrow()))
+        .draw(|frame| view::draw(frame, &app.borrow()))
         .unwrap();
-    let frame = terminal
+    let frame: String = terminal
         .backend()
         .buffer()
         .content
         .iter()
-        .map(ratzilla::ratatui::buffer::Cell::symbol)
-        .collect::<String>();
+        .map(Cell::symbol)
+        .collect();
     assert!(frame.contains("watch stop acknowledged"), "{frame}");
     assert!(!frame.contains("browser-watch-control"));
     assert!(frame.contains("watched") && frame.contains("other"));
     assert!(!frame.contains("watching"), "{frame}");
     wasm_bindgen_test::console_log!("logout 110x20 frame: {}", frame);
     runtime.forget_token();
-    settle().await;
+    super::settle().await;
     assert_eq!(
         source.stopped.borrow().len(),
         1,
@@ -1115,7 +1126,7 @@ async fn logout_watch_failure_and_gang_detach_remain_truthful() {
         source.stop_detached.set(detached);
         let (app, runtime) = watch_runtime(&source, true);
         runtime.forget_token();
-        settle().await;
+        super::settle().await;
         let app = app.borrow();
         assert!(app.watch_control_id.is_none());
         assert!(app.watch_lifecycle.is_none());
@@ -1137,20 +1148,30 @@ async fn logout_stops_a_start_acknowledged_after_logout() {
         on: None,
         plan: true,
     });
-    settle().await;
+    super::settle().await;
     assert!(runtime.pending.borrow().watch.is_some());
-    let (send, receive) = futures::channel::oneshot::channel();
+    let (send, receive) = oneshot::channel();
     *source.start_release.borrow_mut() = Some(receive);
     runtime.key(Key::Char('y'));
-    settle().await;
-    assert_eq!(source.starts.borrow().len(), 2);
-    assert!(!source.starts.borrow()[1].plan_only);
+    super::settle().await;
+    {
+        let starts = source.starts.borrow();
+        let [_, second] = starts.as_slice() else {
+            panic!("expected 2 watch starts, got {}", starts.len());
+        };
+        assert!(!second.plan_only);
+    }
     runtime.forget_token();
     assert!(app.borrow().watch_control_id.is_none());
     send.send(()).unwrap();
-    settle().await;
-    assert_eq!(source.stopped.borrow().len(), 1);
-    assert_eq!(source.stopped.borrow()[0].operation_id, "late-watch");
+    super::settle().await;
+    {
+        let stopped = source.stopped.borrow();
+        let [stop] = stopped.as_slice() else {
+            panic!("expected 1 stopped watch, got {}", stopped.len());
+        };
+        assert_eq!(stop.operation_id, "late-watch");
+    }
     assert!(app.borrow().watch_operation.is_none());
     assert!(app.borrow().watch_control_id.is_none());
     assert!(!app.borrow().busy);
@@ -1167,7 +1188,7 @@ async fn logout_before_a_start_is_polled_sends_no_request() {
         plan: true,
     });
     runtime.forget_token();
-    settle().await;
+    super::settle().await;
     assert!(source.starts.borrow().is_empty());
     assert!(source.stopped.borrow().is_empty());
 }
@@ -1175,32 +1196,32 @@ async fn logout_before_a_start_is_polled_sends_no_request() {
 #[wasm_bindgen_test]
 async fn watch_cleanup_timeout_drops_credentials_and_late_replies_are_fenced() {
     let (source, _) = RecordingOps::new(None);
-    let (app, runtime) = tokenless_runtime();
+    let (app, runtime) = super::tokenless_runtime();
     let request = WatchControlRequest::new(
         "watch",
-        spacedeck_tui::ops::WatchControlId::new("browser-test-control").unwrap(),
+        WatchControlId::try_new("browser-test-control").unwrap(),
     )
     .unwrap();
-    let (send, receive) = futures::channel::oneshot::channel();
+    let (send, receive) = oneshot::channel();
     *source.stop_release.borrow_mut() = Some(receive);
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
     runtime.cleanup_watch(ops, request.clone(), 1);
-    settle().await;
+    super::settle().await;
     assert!(
         send.is_canceled(),
         "timed-out cleanup must drop the authenticated operation"
     );
     assert!(app.borrow().status.contains("cleanup unconfirmed"));
 
-    let (send, receive) = futures::channel::oneshot::channel();
+    let (send, receive) = oneshot::channel();
     *source.stop_release.borrow_mut() = Some(receive);
-    let ops: Rc<dyn FleetOps> = source.clone();
-    runtime.cleanup_watch(ops.clone(), request, 5000);
-    settle().await;
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
+    runtime.cleanup_watch(Rc::clone(&ops), request, 5000);
+    super::settle().await;
     runtime.replace_source(Some(ops));
     "new connection".clone_into(&mut app.borrow_mut().status);
     send.send(()).unwrap();
-    settle().await;
+    super::settle().await;
     assert_eq!(app.borrow().status, "new connection");
     assert!(app.borrow().watch_control_id.is_none());
 }
@@ -1209,24 +1230,24 @@ async fn watch_cleanup_timeout_drops_credentials_and_late_replies_are_fenced() {
 async fn explicit_plan_revoke_and_watch_stop_keep_their_own_actions() {
     let (source, revoked) = RecordingOps::new(None);
     let mut initial = App::new(Vec::new());
-    initial.face = spacedeck_tui::app::Face::Browser;
+    initial.face = Face::Browser;
     initial.view = View::Config;
     initial.config_pane = 2;
-    initial.config_plans.push(spacedeck_tui::ops::PlanRow {
+    initial.config_plans.push(PlanRow {
         token: "explicit-plan".to_owned(),
         action: "wake".to_owned(),
         summary: "wake refused".to_owned(),
         expires_in: 10,
     });
     let app = Rc::new(RefCell::new(initial));
-    let ops: Rc<dyn FleetOps> = source.clone();
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
     runtime.key(Key::Char('x'));
-    settle().await;
+    super::settle().await;
     assert_eq!(revoked.borrow().as_slice(), ["explicit-plan"]);
 
-    let control_id = spacedeck_tui::ops::WatchControlId::new("browser-watch-control")
-        .expect("valid browser watch id");
+    let control_id =
+        WatchControlId::try_new("browser-watch-control").expect("valid browser watch id");
     {
         let mut app = app.borrow_mut();
         app.view = View::Sync;
@@ -1235,10 +1256,12 @@ async fn explicit_plan_revoke_and_watch_stop_keep_their_own_actions() {
         app.watch_lifecycle = Some(WatchLifecycle::Running);
     }
     runtime.dispatch(Effect::WatchStop);
-    settle().await;
+    super::settle().await;
     let stopped = source.stopped.borrow();
-    assert_eq!(stopped.len(), 1);
-    assert_eq!(stopped[0].operation_id, "watch-operation");
+    let [stop] = stopped.as_slice() else {
+        panic!("expected 1 stopped watch, got {}", stopped.len());
+    };
+    assert_eq!(stop.operation_id, "watch-operation");
     assert!(app.borrow().watch_operation.is_none());
     assert!(app.borrow().status.contains("watch stopped"));
     assert_eq!(revoked.borrow().as_slice(), ["explicit-plan"]);
@@ -1247,12 +1270,12 @@ async fn explicit_plan_revoke_and_watch_stop_keep_their_own_actions() {
 #[wasm_bindgen_test]
 async fn sync_watch_with_unexpected_snapshot_is_stopped_before_refusal() {
     let (source, _) = RecordingOps::new(None);
-    *source.start_snapshot.borrow_mut() = Some(spacedeck_tui::ops::GangWatchSnapshot {
+    *source.start_snapshot.borrow_mut() = Some(GangWatchSnapshot {
         manifest_id: "unexpected-gang".to_owned(),
         run_id: None,
         found_on: "work-1".to_owned(),
         members: Vec::new(),
-        policy: spacedeck_tui::ops::WatchPolicy::Kill,
+        policy: WatchPolicy::Kill,
         grace_secs: 30,
     });
     let (app, runtime) = watch_runtime(&source, false);
@@ -1261,18 +1284,22 @@ async fn sync_watch_with_unexpected_snapshot_is_stopped_before_refusal() {
         on: None,
         plan: true,
     });
-    settle().await;
+    super::settle().await;
     runtime.key(Key::Char('y'));
-    settle().await;
-    assert_eq!(source.starts.borrow().len(), 2);
-    assert_eq!(
-        source.stopped.borrow().len(),
-        1,
-        "malformed admitted sync watch must be stopped"
-    );
+    super::settle().await;
+    let starts = source.starts.borrow();
+    let [_, second_start] = starts.as_slice() else {
+        panic!("expected 2 watch starts, got {}", starts.len());
+    };
     let stopped = source.stopped.borrow();
-    assert_eq!(stopped[0].operation_id, "late-watch");
-    assert_eq!(stopped[0].control_id, source.starts.borrow()[1].control_id);
+    let [stop] = stopped.as_slice() else {
+        panic!(
+            "malformed admitted sync watch must be stopped (got {})",
+            stopped.len()
+        );
+    };
+    assert_eq!(stop.operation_id, "late-watch");
+    assert_eq!(stop.control_id, second_start.control_id);
     assert!(app.borrow().watch_operation.is_none());
     assert!(app.borrow().failure.is_some());
 }

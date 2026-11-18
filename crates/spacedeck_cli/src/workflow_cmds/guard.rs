@@ -12,7 +12,12 @@ use spacedeck::workflow::Context;
 
 use crate::error::CliError;
 
-use super::output::print_plan;
+use super::output;
+use serde::de::DeserializeOwned;
+use spacedeck::contract::ErrorCode;
+use spacedeck::plan::{Gated, PlanStore};
+use spacedeck::{inventory, plan, workflow};
+use std::slice;
 
 /// Maximum bytes accepted from a private acquire request or public lease file.
 pub const CONTROL_FILE_BYTES: usize = 64 * 1024;
@@ -36,7 +41,7 @@ pub(super) fn singleton_host(
         ));
     };
     if mutation {
-        spacedeck::inventory::no_exec_refusal(std::slice::from_ref(host)).map_or(Ok(()), Err)?;
+        inventory::no_exec_refusal(slice::from_ref(host)).map_or(Ok(()), Err)?;
     }
     Ok(host.clone())
 }
@@ -67,13 +72,11 @@ pub(super) fn ensure_stage_id(stage: &str) -> Result<(), String> {
 }
 
 pub(super) fn ensure_ttl_seconds(seconds: u32) -> Result<(), String> {
-    if !(spacedeck::workflow::MIN_TTL_SECONDS..=spacedeck::workflow::MAX_TTL_SECONDS)
-        .contains(&seconds)
-    {
+    if !(workflow::MIN_TTL_SECONDS..=workflow::MAX_TTL_SECONDS).contains(&seconds) {
         return Err(format!(
             "ttl_seconds must be {}..{}",
-            spacedeck::workflow::MIN_TTL_SECONDS,
-            spacedeck::workflow::MAX_TTL_SECONDS
+            workflow::MIN_TTL_SECONDS,
+            workflow::MAX_TTL_SECONDS
         ));
     }
     Ok(())
@@ -87,7 +90,7 @@ pub(super) fn read_context(path: &Path) -> Result<Context, String> {
 
 pub(super) fn read_json_file<T>(path: &Path, label: &str) -> Result<T, String>
 where
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
     let metadata =
         fs::symlink_metadata(path).map_err(|error| format!("could not read {label}: {error}"))?;
@@ -124,7 +127,7 @@ pub(super) fn after_gate(error: impl Into<CliError>) -> CliError {
         // spent, so classify that failure as internal total failure.
         error
             .with_exit(ExitCode::TotalFailure)
-            .with_code(spacedeck::contract::ErrorCode::Internal)
+            .with_code(ErrorCode::Internal)
     } else {
         error
     }
@@ -145,7 +148,7 @@ pub(super) fn gate(
     plan_only: bool,
     plan_token: Option<&str>,
 ) -> Result<bool, CliError> {
-    let store = spacedeck::plan::PlanStore::discover().ok_or_else(|| {
+    let store = PlanStore::discover().ok_or_else(|| {
         "no state directory: neither an absolute $XDG_STATE_HOME nor an absolute $HOME is set"
             .to_owned()
     })?;
@@ -163,21 +166,21 @@ pub(super) fn gate(
         payload,
         plan_only,
     };
-    match spacedeck::plan::check(
+    match plan::check(
         &store,
         &request,
         config.limits.autoconfirm_max_hosts,
-        spacedeck::plan::now_secs(),
+        plan::now_secs(),
     )? {
-        spacedeck::plan::Gated::Proceed { entry } => {
+        Gated::Proceed { entry } => {
             if let Some(entry) = entry {
                 crate::record(&entry);
             }
             Ok(true)
         }
-        spacedeck::plan::Gated::Confirm { entry, plan } => {
+        Gated::Confirm { entry, plan } => {
             crate::record(&entry);
-            print_plan(cli, &plan);
+            output::print_plan(cli, &plan);
             Ok(false)
         }
     }

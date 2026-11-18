@@ -3,18 +3,26 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{
-    FleetError, FleetErrorKind, JobLookup, capacity, fleet_samples, locate_job, locate_session,
-    lookup_job, peek_session, ping, ping_all, sessions,
-};
+use super::{FleetError, FleetErrorKind, JobLookup, JobLookupEvidence, JobLookupFailure};
 use crate::capability::JobSupport;
+use crate::job::{JobId, JobStatus};
+use crate::jobs::{CancelSelector, GangRankAcknowledgement, JobClientError, SubmitOrigin};
+use crate::run::RunId;
+use crate::session::{Backend, SessionError};
 use crate::telemetry::Sampler;
-use crate::transport::LocalTransport;
+#[cfg(feature = "system")]
+use crate::token::TokenAuthority;
+use crate::transport::{BoxFuture, ExecOutcome, LocalTransport, TransportError};
+use crate::{jobs, transport};
+use std::path::PathBuf;
+use std::{error, fs, future, process, slice, time as std_time};
+use tokio::sync::Notify;
+use tokio::time;
 
 fn host(name: &str, slots: u32) -> crate::Host {
     let root = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-ops-{}-{name}", std::process::id()));
-    let _ = std::fs::create_dir_all(&root);
+        .join(format!("spacedeck-ops-{}-{name}", process::id()));
+    let _ = fs::create_dir_all(&root);
     crate::Host {
         name: name.to_owned(),
         addr: name.to_owned(),
@@ -70,22 +78,19 @@ impl PeekTransport {
     }
 }
 
-impl crate::transport::Transport for PeekTransport {
+impl transport::Transport for PeekTransport {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let answer = self.answer;
         let listing = self.listing;
         let host_name = host.name.clone();
         let result = if call == 0 {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: format!(
                     "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
@@ -96,7 +101,7 @@ impl crate::transport::Transport for PeekTransport {
                 truncated: false,
             })
         } else if call == 1 {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: listing.to_owned(),
                 stderr: String::new(),
@@ -104,25 +109,25 @@ impl crate::transport::Transport for PeekTransport {
             })
         } else {
             match answer {
-                PeekAnswer::Empty => Ok(crate::transport::ExecOutcome {
+                PeekAnswer::Empty => Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: "data=\n".to_owned(),
                     stderr: String::new(),
                     truncated: false,
                 }),
-                PeekAnswer::MalformedBase64 => Ok(crate::transport::ExecOutcome {
+                PeekAnswer::MalformedBase64 => Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: "data=not-base64!\n".to_owned(),
                     stderr: String::new(),
                     truncated: false,
                 }),
-                PeekAnswer::NonzeroDump => Ok(crate::transport::ExecOutcome {
+                PeekAnswer::NonzeroDump => Ok(ExecOutcome {
                     exit: Some(70),
                     stdout: String::new(),
                     stderr: "pane dump failed".to_owned(),
                     truncated: false,
                 }),
-                PeekAnswer::Transport => Err(crate::transport::TransportError::Unreachable {
+                PeekAnswer::Transport => Err(TransportError::Unreachable {
                     host: host_name,
                     message: "offline".to_owned(),
                 }),
@@ -149,16 +154,13 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-impl crate::transport::Transport for LookupConcurrencyTransport {
+impl transport::Transport for LookupConcurrencyTransport {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let host_name = host.name.clone();
         let is_probe = self.probed.lock().unwrap().insert(host_name.clone());
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -168,7 +170,7 @@ impl crate::transport::Transport for LookupConcurrencyTransport {
         };
         Box::pin(async move {
             let _guard = guard;
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            time::sleep(std_time::Duration::from_millis(5)).await;
             let stdout = if is_probe {
                 format!(
                     "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
@@ -178,7 +180,7 @@ impl crate::transport::Transport for LookupConcurrencyTransport {
             } else {
                 "boot_id\tboot\npoll_complete\t0\n".to_owned()
             };
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -196,11 +198,8 @@ struct StalledPollTransport {
     probed: Mutex<HashSet<String>>,
 }
 
-impl crate::transport::Transport for StalledPollTransport {
-    fn approval_identity(
-        &self,
-        _host: &crate::Host,
-    ) -> Result<serde_json::Value, crate::transport::TransportError> {
+impl transport::Transport for StalledPollTransport {
+    fn approval_identity(&self, _host: &crate::Host) -> Result<serde_json::Value, TransportError> {
         Ok(serde_json::json!({"backend": "local"}))
     }
 
@@ -209,14 +208,11 @@ impl crate::transport::Transport for StalledPollTransport {
         host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let host_name = host.name.clone();
         let is_probe = self.probed.lock().unwrap().insert(host_name.clone());
         if !is_probe && host_name.starts_with("stall") {
-            return Box::pin(std::future::pending());
+            return Box::pin(future::pending());
         }
         let stdout = if is_probe {
             format!(
@@ -229,7 +225,7 @@ impl crate::transport::Transport for StalledPollTransport {
             "boot_id\tboot\npoll_complete\t0\n".to_owned()
         };
         Box::pin(async move {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -246,16 +242,13 @@ struct FleetTransport {
     peak: AtomicUsize,
 }
 
-impl crate::transport::Transport for FleetTransport {
+impl transport::Transport for FleetTransport {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let host_name = host.name.clone();
         let call = {
             let mut calls = self.calls.lock().unwrap();
@@ -273,10 +266,10 @@ impl crate::transport::Transport for FleetTransport {
         Box::pin(async move {
             let _guard = guard;
             if pending {
-                std::future::pending::<()>().await;
+                future::pending::<()>().await;
             }
             if host_name == "failed" && call == 1 {
-                return Err(crate::transport::TransportError::Unreachable {
+                return Err(TransportError::Unreachable {
                     host: host_name,
                     message: "capability unavailable".to_owned(),
                 });
@@ -286,7 +279,7 @@ impl crate::transport::Transport for FleetTransport {
             } else {
                 format!("machine-{host_name}")
             };
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: format!(
                     "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
@@ -313,7 +306,8 @@ async fn fleet_samples_keep_order_and_separate_capability_uncertainty() {
         host("timeout", 4),
     ];
 
-    let result = fleet_samples(&client, &sampler, &hosts, 2, Duration::from_millis(50)).await;
+    let result =
+        super::fleet_samples(&client, &sampler, &hosts, 2, Duration::from_millis(50)).await;
 
     assert_eq!(
         result
@@ -351,8 +345,8 @@ async fn fleet_samples_keep_order_and_separate_capability_uncertainty() {
 struct HeldCapabilityTransport {
     calls: AtomicUsize,
     active: AtomicUsize,
-    started: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    started: Notify,
+    release: Notify,
     held_call: usize,
 }
 
@@ -361,8 +355,8 @@ impl HeldCapabilityTransport {
         Self {
             calls: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
-            started: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
+            started: Notify::new(),
+            release: Notify::new(),
             held_call,
         }
     }
@@ -372,16 +366,13 @@ impl HeldCapabilityTransport {
     }
 }
 
-impl crate::transport::Transport for HeldCapabilityTransport {
+impl transport::Transport for HeldCapabilityTransport {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.active.fetch_add(1, Ordering::SeqCst);
         let guard = ActiveGuard {
@@ -395,7 +386,7 @@ impl crate::transport::Transport for HeldCapabilityTransport {
                 self.started.notify_one();
                 self.release.notified().await;
             }
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: format!(
                     "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
@@ -424,10 +415,10 @@ async fn fleet_deadline_covers_a_shared_cold_probe_and_reuses_owner_result() {
 
     let follower = crate::jobs::JobClient::with_contexts(&transport, owner.contexts());
     let sampler = Sampler::new(Duration::ZERO).with_deadline(Duration::from_secs(1));
-    let result = fleet_samples(
+    let result = super::fleet_samples(
         &follower,
         &sampler,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         1,
         Duration::from_millis(50),
     )
@@ -454,10 +445,10 @@ async fn fleet_deadline_covers_a_shared_cold_probe_and_reuses_owner_result() {
     assert_eq!(transport.active.load(Ordering::SeqCst), 0);
 
     let sampler = Sampler::new(Duration::ZERO).with_deadline(Duration::from_secs(1));
-    let result = fleet_samples(
+    let result = super::fleet_samples(
         &follower,
         &sampler,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         1,
         Duration::ZERO,
     )
@@ -477,10 +468,10 @@ async fn fleet_zero_deadline_waits_for_a_delayed_capability_probe() {
     let client = crate::jobs::JobClient::new(&transport);
     let sampler = Sampler::new(Duration::ZERO).with_deadline(Duration::from_secs(1));
     let target = host("delayed", 4);
-    let fleet = fleet_samples(
+    let fleet = super::fleet_samples(
         &client,
         &sampler,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         1,
         Duration::ZERO,
     );
@@ -506,7 +497,7 @@ async fn a_host_that_cannot_be_asked_has_no_capacity_rather_than_all_of_it() {
     let transport = LocalTransport::new().with_unreachable("ghost");
     let client = crate::jobs::JobClient::new(&transport);
     let hosts = [host("sandbox", 4), host("ghost", 8)];
-    let read = capacity(&client, &hosts, 4).await;
+    let read = super::capacity(&client, &hosts, 4).await;
 
     assert_eq!(read.len(), 2);
     assert_eq!(read[0].host, "sandbox");
@@ -531,7 +522,7 @@ async fn a_sweep_counts_the_hosts_it_could_not_look_at() {
     // different answers, and every face renders the difference.
     let transport = LocalTransport::new().with_unreachable("ghost");
     let client = crate::jobs::JobClient::new(&transport);
-    let sweep = sessions(&client, &[host("ghost", 1)], 4, Duration::ZERO).await;
+    let sweep = super::sessions(&client, &[host("ghost", 1)], 4, Duration::ZERO).await;
     assert!(sweep.sightings.is_empty());
     assert_eq!(sweep.unreachable, 1);
     assert_eq!(sweep.exited, 0);
@@ -566,16 +557,13 @@ impl Wedged {
     }
 }
 
-impl crate::transport::Transport for Wedged {
+impl transport::Transport for Wedged {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = {
             let mut calls = self.calls.lock().unwrap();
             let count = calls.entry(host.name.clone()).or_default();
@@ -584,7 +572,7 @@ impl crate::transport::Transport for Wedged {
             call
         };
         if host.name.starts_with("wedged") && call >= self.hang_from {
-            return Box::pin(std::future::pending());
+            return Box::pin(future::pending());
         }
         let name = &host.name;
         let stdout = match call {
@@ -597,7 +585,7 @@ impl crate::transport::Transport for Wedged {
             _ => "data=\n".to_owned(),
         };
         Box::pin(async move {
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -615,10 +603,10 @@ async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
     let transport = Wedged::new(1);
     let client = crate::jobs::JobClient::new(&transport);
     let hosts = [host("fine", 1), host("wedged", 1)];
-    let started = std::time::Instant::now();
-    let sweep = tokio::time::timeout(
+    let started = std_time::Instant::now();
+    let sweep = time::timeout(
         Duration::from_secs(5),
-        sessions(&client, &hosts, 2, Duration::from_millis(50)),
+        super::sessions(&client, &hosts, 2, Duration::from_millis(50)),
     )
     .await
     .expect("a 50 ms per-host deadline must end the sweep");
@@ -637,9 +625,9 @@ async fn a_wedged_pane_read_is_a_typed_timeout_with_its_host() {
     // covers the whole peek, not only the lookup in front of it.
     let transport = Wedged::new(2);
     let client = crate::jobs::JobClient::new(&transport);
-    let error = tokio::time::timeout(
+    let error = time::timeout(
         Duration::from_secs(5),
-        peek_session(
+        super::peek_session(
             &client,
             &host("wedged", 1),
             "pane",
@@ -669,7 +657,7 @@ async fn a_session_nobody_is_holding_is_not_found_rather_than_assumed() {
     let transport = LocalTransport::new();
     let client = crate::jobs::JobClient::new(&transport);
     let sandbox = host("sandbox", 1);
-    match locate_session(&client, &sandbox, "no-such-session", None).await {
+    match super::locate_session(&client, &sandbox, "no-such-session", None).await {
         Err(error) if error.kind == FleetErrorKind::NotFound => {
             assert!(error.message.contains("no-such-session"), "{error:?}");
         }
@@ -685,11 +673,11 @@ async fn a_session_nobody_is_holding_is_not_found_rather_than_assumed() {
 async fn peek_rejects_invalid_session_names_before_any_transport_call() {
     let transport = PeekTransport::new(PeekAnswer::Empty, true);
     let client = crate::jobs::JobClient::new(&transport);
-    let error = peek_session(
+    let error = super::peek_session(
         &client,
         &host("edge", 1),
         "bad\nname",
-        Some(crate::session::Backend::Tmux),
+        Some(Backend::Tmux),
         20,
         Duration::ZERO,
     )
@@ -705,11 +693,11 @@ async fn peek_rejects_invalid_session_names_before_any_transport_call() {
 async fn peek_classifies_an_answered_malformed_pane_as_internal_with_host() {
     let transport = PeekTransport::new(PeekAnswer::MalformedBase64, true);
     let client = crate::jobs::JobClient::new(&transport);
-    let error = peek_session(
+    let error = super::peek_session(
         &client,
         &host("edge", 1),
         "pane",
-        Some(crate::session::Backend::Tmux),
+        Some(Backend::Tmux),
         20,
         Duration::ZERO,
     )
@@ -727,11 +715,11 @@ async fn peek_classifies_an_answered_malformed_pane_as_internal_with_host() {
 async fn peek_classifies_a_failed_dump_as_internal_with_host() {
     let transport = PeekTransport::new(PeekAnswer::NonzeroDump, true);
     let client = crate::jobs::JobClient::new(&transport);
-    let error = peek_session(
+    let error = super::peek_session(
         &client,
         &host("edge", 1),
         "pane",
-        Some(crate::session::Backend::Tmux),
+        Some(Backend::Tmux),
         20,
         Duration::ZERO,
     )
@@ -749,11 +737,11 @@ async fn peek_classifies_a_failed_dump_as_internal_with_host() {
 async fn peek_preserves_retryable_transport_failure_and_host() {
     let transport = PeekTransport::new(PeekAnswer::Transport, true);
     let client = crate::jobs::JobClient::new(&transport);
-    let error = peek_session(
+    let error = super::peek_session(
         &client,
         &host("edge", 1),
         "pane",
-        Some(crate::session::Backend::Tmux),
+        Some(Backend::Tmux),
         20,
         Duration::ZERO,
     )
@@ -770,11 +758,11 @@ async fn peek_preserves_retryable_transport_failure_and_host() {
 async fn peek_preserves_a_valid_empty_pane_as_success() {
     let transport = PeekTransport::new(PeekAnswer::Empty, true);
     let client = crate::jobs::JobClient::new(&transport);
-    let pane = peek_session(
+    let pane = super::peek_session(
         &client,
         &host("edge", 1),
         "pane",
-        Some(crate::session::Backend::Tmux),
+        Some(Backend::Tmux),
         20,
         Duration::ZERO,
     )
@@ -783,7 +771,7 @@ async fn peek_preserves_a_valid_empty_pane_as_success() {
 
     assert_eq!(pane.host, "edge");
     assert_eq!(pane.session, "pane");
-    assert_eq!(pane.backend, crate::session::Backend::Tmux);
+    assert_eq!(pane.backend, Backend::Tmux);
     assert!(pane.text.is_empty());
     assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
 }
@@ -792,11 +780,11 @@ async fn peek_preserves_a_valid_empty_pane_as_success() {
 async fn peek_reports_a_missing_session_as_not_found_with_host() {
     let transport = PeekTransport::new(PeekAnswer::Empty, false);
     let client = crate::jobs::JobClient::new(&transport);
-    let error = peek_session(
+    let error = super::peek_session(
         &client,
         &host("edge", 1),
         "missing",
-        Some(crate::session::Backend::Tmux),
+        Some(Backend::Tmux),
         20,
         Duration::ZERO,
     )
@@ -818,7 +806,7 @@ async fn an_unhinted_name_held_by_both_backends_is_refused_not_guessed() {
     // peek read the tmux pane even when the caller meant the zellij one.
     let transport = PeekTransport::with_listing(PeekAnswer::Empty, AMBIGUOUS_LISTING);
     let client = crate::jobs::JobClient::new(&transport);
-    let error = locate_session(&client, &host("edge", 1), "pane", None)
+    let error = super::locate_session(&client, &host("edge", 1), "pane", None)
         .await
         .expect_err("an ambiguous name must not resolve to either backend");
 
@@ -835,13 +823,10 @@ async fn an_unhinted_name_held_by_both_backends_is_refused_not_guessed() {
 
 #[tokio::test]
 async fn a_backend_hint_resolves_a_name_held_by_both_backends() {
-    for want in [
-        crate::session::Backend::Tmux,
-        crate::session::Backend::Zellij,
-    ] {
+    for want in [Backend::Tmux, Backend::Zellij] {
         let transport = PeekTransport::with_listing(PeekAnswer::Empty, AMBIGUOUS_LISTING);
         let client = crate::jobs::JobClient::new(&transport);
-        let found = locate_session(&client, &host("edge", 1), "pane", Some(want))
+        let found = super::locate_session(&client, &host("edge", 1), "pane", Some(want))
             .await
             .expect("a hint selects exactly one backend");
         assert_eq!(found, want);
@@ -850,39 +835,36 @@ async fn a_backend_hint_resolves_a_name_held_by_both_backends() {
 
 #[test]
 fn peek_wrapped_session_errors_retain_fleet_class_and_host() {
-    let malformed =
-        crate::jobs::JobClientError::Session(crate::session::SessionError::MalformedName {
-            name: "bad\nname".to_owned(),
-        });
+    let malformed = JobClientError::Session(SessionError::MalformedName {
+        name: "bad\nname".to_owned(),
+    });
     let error = FleetError::from(malformed);
     assert_eq!(error.kind, FleetErrorKind::Refused);
     assert_eq!(error.host, None);
     assert!(!error.retryable);
 
-    let missing =
-        crate::jobs::JobClientError::Session(crate::session::SessionError::NoSuchSession {
-            name: "missing".to_owned(),
-            host: "edge".to_owned(),
-        });
+    let missing = JobClientError::Session(SessionError::NoSuchSession {
+        name: "missing".to_owned(),
+        host: "edge".to_owned(),
+    });
     let error = FleetError::from(missing);
     assert_eq!(error.kind, FleetErrorKind::NotFound);
     assert_eq!(error.host.as_deref(), Some("edge"));
     assert!(!error.retryable);
 
-    let malformed_pane =
-        crate::jobs::JobClientError::Session(crate::session::SessionError::MalformedPeek {
-            host: "edge".to_owned(),
-            reason: "invalid base64".to_owned(),
-        });
+    let malformed_pane = JobClientError::Session(SessionError::MalformedPeek {
+        host: "edge".to_owned(),
+        reason: "invalid base64".to_owned(),
+    });
     let error = FleetError::from(malformed_pane);
     assert_eq!(error.kind, FleetErrorKind::Other);
     assert_eq!(error.host.as_deref(), Some("edge"));
     assert!(!error.retryable);
 
-    let transport = crate::jobs::JobClientError::Session(crate::session::SessionError::Transport {
+    let transport = JobClientError::Session(SessionError::Transport {
         host: "edge".to_owned(),
         name: "pane".to_owned(),
-        source: crate::transport::TransportError::Unreachable {
+        source: TransportError::Unreachable {
             host: "edge".to_owned(),
             message: "offline".to_owned(),
         },
@@ -895,7 +877,7 @@ fn peek_wrapped_session_errors_retain_fleet_class_and_host() {
 
 #[test]
 fn peek_remote_failure_keeps_its_host_when_classified_as_other() {
-    let error = FleetError::from(crate::jobs::JobClientError::RemoteFailed {
+    let error = FleetError::from(JobClientError::RemoteFailed {
         operation: "peek".to_owned(),
         host: "edge".to_owned(),
         exit: 70,
@@ -910,27 +892,22 @@ fn peek_remote_failure_keeps_its_host_when_classified_as_other() {
 
 #[test]
 fn acknowledged_run_progress_keeps_failure_host_and_target_context() {
-    let error = crate::jobs::JobClientError::AcknowledgedRunProgress {
-        run_id: crate::run::RunId::parse("a".repeat(64)).expect("valid run ID"),
+    let error = JobClientError::AcknowledgedRunProgress {
+        run_id: RunId::parse("a".repeat(64)).expect("valid run ID"),
         member_id: "member-1".to_owned(),
         job_id: "job-1".to_owned(),
         host: "target".to_owned(),
-        source: Box::new(crate::jobs::JobClientError::Transport(
-            crate::transport::TransportError::Unreachable {
-                host: "authority".to_owned(),
-                message: "connection refused".to_owned(),
-            },
-        )),
+        source: Box::new(JobClientError::Transport(TransportError::Unreachable {
+            host: "authority".to_owned(),
+            message: "connection refused".to_owned(),
+        })),
     };
     assert_eq!(error.host(), Some("authority"));
-    let boxed_source = std::error::Error::source(&error)
-        .and_then(|source| source.downcast_ref::<Box<crate::jobs::JobClientError>>())
+    let boxed_source = error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<Box<JobClientError>>())
         .expect("thiserror exposes the concrete boxed source as the cause");
     assert!(
-        matches!(
-            boxed_source.as_ref(),
-            crate::jobs::JobClientError::Transport(_)
-        ),
+        matches!(boxed_source.as_ref(), JobClientError::Transport(_)),
         "the boxed source must retain its typed transport cause"
     );
 
@@ -950,21 +927,18 @@ fn acknowledged_run_progress_keeps_failure_host_and_target_context() {
 
 #[test]
 fn partial_gang_launch_keeps_failure_class_and_host_without_retrying() {
-    let error = crate::jobs::JobClientError::PartialGangLaunch {
+    let error = JobClientError::PartialGangLaunch {
         submission_id: "sweep-1".to_owned(),
-        acknowledged: vec![crate::jobs::GangRankAcknowledgement {
+        acknowledged: vec![GangRankAcknowledgement {
             rank: 0,
             host: "rank-host".to_owned(),
-            job_id: crate::job::JobId::parse("sd-00000000000000000000000000")
-                .expect("valid job ID"),
-            origin: crate::jobs::SubmitOrigin::Created,
+            job_id: JobId::parse("sd-00000000000000000000000000").expect("valid job ID"),
+            origin: SubmitOrigin::Created,
         }],
-        source: Box::new(crate::jobs::JobClientError::Transport(
-            crate::transport::TransportError::Unreachable {
-                host: "failure-host".to_owned(),
-                message: "connection refused".to_owned(),
-            },
-        )),
+        source: Box::new(JobClientError::Transport(TransportError::Unreachable {
+            host: "failure-host".to_owned(),
+            message: "connection refused".to_owned(),
+        })),
     };
 
     let fleet = FleetError::from(error);
@@ -982,21 +956,18 @@ fn partial_gang_cleanup_keeps_its_existing_class_and_nested_failure_host() {
 
     let error = E::PartialGangLaunch {
         submission_id: "sweep-1".to_owned(),
-        acknowledged: vec![crate::jobs::GangRankAcknowledgement {
+        acknowledged: vec![GangRankAcknowledgement {
             rank: 0,
             host: "rank-host".to_owned(),
-            job_id: crate::job::JobId::parse("sd-00000000000000000000000000")
-                .expect("valid job ID"),
-            origin: crate::jobs::SubmitOrigin::Created,
+            job_id: JobId::parse("sd-00000000000000000000000000").expect("valid job ID"),
+            origin: SubmitOrigin::Created,
         }],
         source: Box::new(E::GangCleanupUnresolved {
             submission_id: "sweep-1".to_owned(),
-            source: Box::new(E::Transport(
-                crate::transport::TransportError::Unreachable {
-                    host: "failure-host".to_owned(),
-                    message: "connection refused".to_owned(),
-                },
-            )),
+            source: Box::new(E::Transport(TransportError::Unreachable {
+                host: "failure-host".to_owned(),
+                message: "connection refused".to_owned(),
+            })),
             unresolved: 1,
             first_job_id: "rank-0-job".to_owned(),
             reason: "cancel was not confirmed".to_owned(),
@@ -1020,13 +991,13 @@ async fn a_job_no_host_has_is_not_found_and_a_dead_host_does_not_end_the_search(
     let transport = LocalTransport::new().with_unreachable("ghost");
     let client = crate::jobs::JobClient::new(&transport);
     let hosts = [host("ghost", 1), host("sandbox", 1)];
-    let id = crate::job::JobId::mint();
+    let id = JobId::mint();
     assert!(
         super::locate_job(
             &client,
             &hosts,
             &id,
-            super::ReadBounds::new(4, std::time::Duration::ZERO)
+            super::ReadBounds::new(4, std_time::Duration::ZERO)
         )
         .await
         .is_none(),
@@ -1039,13 +1010,13 @@ async fn a_missing_job_with_an_unreachable_host_is_not_confirmed_absent() {
     let transport = LocalTransport::new().with_unreachable("ghost");
     let client = crate::jobs::JobClient::new(&transport);
     let hosts = [host("ghost", 1), host("sandbox", 1)];
-    let id = crate::job::JobId::mint();
+    let id = JobId::mint();
 
-    let result = lookup_job(
+    let result = super::lookup_job(
         &client,
         &hosts,
         &id,
-        super::ReadBounds::new(2, std::time::Duration::ZERO),
+        super::ReadBounds::new(2, std_time::Duration::ZERO),
     )
     .await;
 
@@ -1055,11 +1026,11 @@ async fn a_missing_job_with_an_unreachable_host_is_not_confirmed_absent() {
         "an unreachable host cannot support an authoritative absence"
     );
     assert!(
-        locate_job(
+        super::locate_job(
             &client,
             &hosts,
             &id,
-            super::ReadBounds::new(2, std::time::Duration::ZERO)
+            super::ReadBounds::new(2, std_time::Duration::ZERO)
         )
         .await
         .is_none(),
@@ -1072,16 +1043,16 @@ async fn all_reachable_hosts_missing_a_job_confirm_not_found() {
     let transport = LocalTransport::new();
     let client = crate::jobs::JobClient::new(&transport);
     let hosts = [
-        host(&format!("lookup-empty-a-{}", std::process::id()), 1),
-        host(&format!("lookup-empty-b-{}", std::process::id()), 1),
+        host(&format!("lookup-empty-a-{}", process::id()), 1),
+        host(&format!("lookup-empty-b-{}", process::id()), 1),
     ];
-    let id = crate::job::JobId::mint();
+    let id = JobId::mint();
 
-    match lookup_job(
+    match super::lookup_job(
         &client,
         &hosts,
         &id,
-        super::ReadBounds::new(2, std::time::Duration::ZERO),
+        super::ReadBounds::new(2, std_time::Duration::ZERO),
     )
     .await
     {
@@ -1100,28 +1071,28 @@ async fn a_found_job_succeeds_even_when_another_host_is_unavailable() {
     let transport = LocalTransport::new().with_unreachable("lookup-found-ghost");
     let client = crate::jobs::JobClient::new(&transport);
     let ghost = host("lookup-found-ghost", 1);
-    let target = host(&format!("lookup-found-target-{}", std::process::id()), 1);
+    let target = host(&format!("lookup-found-target-{}", process::id()), 1);
     let context = client.context(&target).await.unwrap();
-    let id = crate::job::JobId::mint();
-    let job_dir = std::path::PathBuf::from(context.state_root.job_dir(&id));
-    std::fs::create_dir_all(&job_dir).unwrap();
-    std::fs::create_dir_all(context.state_root.active_dir()).unwrap();
-    std::fs::write(context.state_root.active_entry(&id), b"").unwrap();
-    std::fs::write(job_dir.join("status"), b"exited:0\n").unwrap();
+    let id = JobId::mint();
+    let job_dir = PathBuf::from(context.state_root.job_dir(&id));
+    fs::create_dir_all(&job_dir).unwrap();
+    fs::create_dir_all(context.state_root.active_dir()).unwrap();
+    fs::write(context.state_root.active_entry(&id), b"").unwrap();
+    fs::write(job_dir.join("status"), b"exited:0\n").unwrap();
     let target_name = target.name.clone();
     let hosts = [ghost, target];
 
-    match lookup_job(
+    match super::lookup_job(
         &client,
         &hosts,
         &id,
-        super::ReadBounds::new(2, std::time::Duration::ZERO),
+        super::ReadBounds::new(2, std_time::Duration::ZERO),
     )
     .await
     {
         JobLookup::Found { location, evidence } => {
             assert_eq!(location.host.name, target_name);
-            assert_eq!(location.status, crate::job::JobStatus::Exited(0));
+            assert_eq!(location.status, JobStatus::Exited(0));
             assert_eq!(evidence.failed, 1);
             assert_eq!(evidence.failures[0].host, "lookup-found-ghost");
         }
@@ -1133,23 +1104,23 @@ async fn a_found_job_succeeds_even_when_another_host_is_unavailable() {
 async fn a_malformed_poll_is_unavailable_and_keeps_parse_evidence() {
     let transport = LocalTransport::new();
     let client = crate::jobs::JobClient::new(&transport);
-    let target = host(&format!("lookup-malformed-{}", std::process::id()), 1);
+    let target = host(&format!("lookup-malformed-{}", process::id()), 1);
     let context = client.context(&target).await.unwrap();
     let bad_id = "not-a-job";
-    let job_dir = std::path::PathBuf::from(context.state_root.path())
+    let job_dir = PathBuf::from(context.state_root.path())
         .join("jobs")
         .join(bad_id);
-    std::fs::create_dir_all(&job_dir).unwrap();
-    std::fs::create_dir_all(context.state_root.active_dir()).unwrap();
-    std::fs::write(context.state_root.active_dir() + "/" + bad_id, b"").unwrap();
+    fs::create_dir_all(&job_dir).unwrap();
+    fs::create_dir_all(context.state_root.active_dir()).unwrap();
+    fs::write(context.state_root.active_dir() + "/" + bad_id, b"").unwrap();
 
     let hosts = [target];
-    let id = crate::job::JobId::mint();
-    let result = lookup_job(
+    let id = JobId::mint();
+    let result = super::lookup_job(
         &client,
         &hosts,
         &id,
-        super::ReadBounds::new(1, std::time::Duration::ZERO),
+        super::ReadBounds::new(1, std_time::Duration::ZERO),
     )
     .await;
     match result {
@@ -1170,16 +1141,16 @@ async fn job_lookup_failure_evidence_has_a_fixed_retention_bound() {
     let mut transport = LocalTransport::new();
     let mut hosts = Vec::new();
     for index in 0..(super::MAX_JOB_LOOKUP_FAILURES + 4) {
-        let name = format!("lookup-failure-{index}-{}", std::process::id());
+        let name = format!("lookup-failure-{index}-{}", process::id());
         transport = transport.with_unreachable(name.clone());
         hosts.push(host(&name, 1));
     }
     let client = crate::jobs::JobClient::new(&transport);
-    let result = lookup_job(
+    let result = super::lookup_job(
         &client,
         &hosts,
-        &crate::job::JobId::mint(),
-        super::ReadBounds::new(4, std::time::Duration::ZERO),
+        &JobId::mint(),
+        super::ReadBounds::new(4, std_time::Duration::ZERO),
     )
     .await;
 
@@ -1198,14 +1169,14 @@ async fn job_lookup_respects_the_requested_concurrency_bound() {
     let transport = LookupConcurrencyTransport::default();
     let client = crate::jobs::JobClient::new(&transport);
     let hosts: Vec<_> = (0..8)
-        .map(|index| host(&format!("lookup-bound-{index}-{}", std::process::id()), 1))
+        .map(|index| host(&format!("lookup-bound-{index}-{}", process::id()), 1))
         .collect();
 
-    let result = lookup_job(
+    let result = super::lookup_job(
         &client,
         &hosts,
-        &crate::job::JobId::mint(),
-        super::ReadBounds::new(2, std::time::Duration::ZERO),
+        &JobId::mint(),
+        super::ReadBounds::new(2, std_time::Duration::ZERO),
     )
     .await;
 
@@ -1222,16 +1193,16 @@ async fn a_host_that_stalls_after_its_probe_is_unavailable_within_the_deadline()
     let client = crate::jobs::JobClient::new(&transport);
     let hosts = [host("stall-poll", 1), host("answer-poll", 1)];
     let deadline = Duration::from_millis(300);
-    let started = tokio::time::Instant::now();
+    let started = time::Instant::now();
 
     // The paused clock advances to the guard if the deadline regresses,
     // so a lost bound fails here instead of hanging the suite.
-    let result = tokio::time::timeout(
+    let result = time::timeout(
         Duration::from_secs(60),
-        lookup_job(
+        super::lookup_job(
             &client,
             &hosts,
-            &crate::job::JobId::mint(),
+            &JobId::mint(),
             super::ReadBounds::new(2, deadline),
         ),
     )
@@ -1261,17 +1232,14 @@ async fn a_cancel_resolution_bounds_a_host_that_stalls_after_its_probe() {
     let hosts = [host("stall-cancel", 1), host("answer-cancel", 1)];
     let bounds = super::ReadBounds::new(2, Duration::from_millis(300));
 
-    for selector in [
-        crate::jobs::CancelSelector::Job(crate::job::JobId::mint()),
-        crate::jobs::CancelSelector::AllMine,
-    ] {
+    for selector in [CancelSelector::Job(JobId::mint()), CancelSelector::AllMine] {
         // A fresh session per selector: the fixture answers only the first
         // command on a host as its capability probe.
         let transport = StalledPollTransport::default();
         let client = crate::jobs::JobClient::new(&transport);
-        let resolution = tokio::time::timeout(
+        let resolution = time::timeout(
             Duration::from_secs(60),
-            crate::jobs::resolve_cancel(&client, &hosts, &selector, bounds),
+            jobs::resolve_cancel(&client, &hosts, &selector, bounds),
         )
         .await
         .expect("the cancel resolution is bounded by its read deadline");
@@ -1283,16 +1251,14 @@ async fn a_cancel_resolution_bounds_a_host_that_stalls_after_its_probe() {
         );
         assert!(
             matches!(
-                resolution.unreachable[0].1,
-                crate::jobs::JobClientError::Transport(
-                    crate::transport::TransportError::ReadTimedOut {
-                        timeout_ms: 300,
-                        ..
-                    }
-                )
+                resolution.unreachable[0].error,
+                JobClientError::Transport(TransportError::ReadTimedOut {
+                    timeout_ms: 300,
+                    ..
+                })
             ),
             "{selector:?}: {:?}",
-            resolution.unreachable[0].1
+            resolution.unreachable[0].error
         );
     }
 }
@@ -1320,8 +1286,8 @@ async fn gang_watch_preparation_bounds_a_host_that_stalls_after_its_probe() {
     let transport = StalledPollTransport::default();
     let client = crate::jobs::JobClient::new(&transport);
     let hosts = [host("stall-gang", 1)];
-    let started = tokio::time::Instant::now();
-    let result = tokio::time::timeout(
+    let started = time::Instant::now();
+    let result = time::timeout(
         Duration::from_secs(60),
         super::snapshot_gang_watch(&client, &hosts, &legacy, bounds),
     )
@@ -1330,8 +1296,8 @@ async fn gang_watch_preparation_bounds_a_host_that_stalls_after_its_probe() {
     let elapsed = started.elapsed();
     assert!(elapsed >= deadline && elapsed < deadline * 2, "{elapsed:?}");
     match result {
-        Err(super::GangWatchError::Polling(crate::jobs::JobClientError::Transport(
-            crate::transport::TransportError::ReadTimedOut {
+        Err(super::GangWatchError::Polling(JobClientError::Transport(
+            TransportError::ReadTimedOut {
                 host,
                 timeout_ms: 300,
             },
@@ -1342,7 +1308,7 @@ async fn gang_watch_preparation_bounds_a_host_that_stalls_after_its_probe() {
     // The strict member read the legacy path makes next.
     let transport = StalledPollTransport::default();
     let client = crate::jobs::JobClient::new(&transport);
-    let error = tokio::time::timeout(
+    let error = time::timeout(
         Duration::from_secs(60),
         client.jobs_of_manifest_strict(&hosts, "gang", deadline),
     )
@@ -1352,8 +1318,8 @@ async fn gang_watch_preparation_bounds_a_host_that_stalls_after_its_probe() {
     assert!(
         matches!(
             &error,
-            crate::jobs::JobClientError::Transport(
-                crate::transport::TransportError::ReadTimedOut { host, timeout_ms: 300 }
+            JobClientError::Transport(
+                TransportError::ReadTimedOut { host, timeout_ms: 300 }
             ) if host == "stall-gang"
         ),
         "{error}"
@@ -1362,21 +1328,21 @@ async fn gang_watch_preparation_bounds_a_host_that_stalls_after_its_probe() {
     // The authority path, by name and by exact run: the catalog and the
     // run record are read from the locator, and a stall there is a typed
     // polling failure the faces report as unavailable.
-    let authority = crate::token::TokenAuthority {
+    let authority = TokenAuthority {
         locator: "stall-authority".to_owned(),
         machine_id: "machine-stall-authority".to_owned(),
         namespace: "fleet".to_owned(),
     };
     let inventory = [host("stall-authority", 1)];
     let exact = super::GangWatchSpec {
-        run_id: Some(crate::run::RunId::parse("c".repeat(64)).unwrap()),
+        run_id: Some(RunId::parse("c".repeat(64)).unwrap()),
         ..legacy.clone()
     };
     for spec in [legacy, exact] {
         let transport = StalledPollTransport::default();
         let client = crate::jobs::JobClient::with_authority(&transport, authority.clone());
-        let started = tokio::time::Instant::now();
-        let result = tokio::time::timeout(
+        let started = time::Instant::now();
+        let result = time::timeout(
             Duration::from_secs(60),
             super::snapshot_gang_watch_with_authority(
                 &client, &authority, &inventory, &inventory, &spec, bounds,
@@ -1390,8 +1356,8 @@ async fn gang_watch_preparation_bounds_a_host_that_stalls_after_its_probe() {
             "{elapsed:?}: {result:?}"
         );
         match result {
-            Err(super::GangWatchError::Polling(crate::jobs::JobClientError::Transport(
-                crate::transport::TransportError::ReadTimedOut {
+            Err(super::GangWatchError::Polling(JobClientError::Transport(
+                TransportError::ReadTimedOut {
                     host,
                     timeout_ms: 300,
                 },
@@ -1415,11 +1381,11 @@ fn read_bounds_take_the_configured_fan_out_and_deadline() {
 
 #[test]
 fn unavailable_error_preserves_retryability_host_and_serialized_evidence() {
-    let evidence = super::JobLookupEvidence {
+    let evidence = JobLookupEvidence {
         queried: 2,
         answered: 1,
         failed: 1,
-        failures: vec![super::JobLookupFailure {
+        failures: vec![JobLookupFailure {
             host: "ghost".to_owned(),
             kind: FleetErrorKind::Transport,
             retryable: true,
@@ -1441,11 +1407,11 @@ fn unavailable_error_preserves_retryability_host_and_serialized_evidence() {
 
 #[test]
 fn unavailable_error_refuses_retry_when_evidence_is_incomplete_or_malformed() {
-    let mut evidence = super::JobLookupEvidence {
+    let mut evidence = JobLookupEvidence {
         queried: 2,
         answered: 0,
         failed: 2,
-        failures: vec![super::JobLookupFailure {
+        failures: vec![JobLookupFailure {
             host: "ghost".to_owned(),
             kind: FleetErrorKind::Transport,
             retryable: true,
@@ -1469,28 +1435,25 @@ fn unavailable_error_refuses_retry_when_evidence_is_incomplete_or_malformed() {
 #[tokio::test]
 async fn ping_rejects_a_missing_or_nonzero_exit_status() {
     struct Answer(Option<i32>);
-    impl crate::transport::Transport for Answer {
+    impl transport::Transport for Answer {
         fn exec<'a>(
             &'a self,
             _host: &'a crate::Host,
             command: &'a str,
             stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             assert_eq!(command, "true");
             assert!(stdin.is_none());
             Box::pin(async move {
-                Ok(crate::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: self.0,
-                    ..crate::transport::ExecOutcome::default()
+                    ..ExecOutcome::default()
                 })
             })
         }
     }
     for exit in [None, Some(1)] {
-        let error = ping(&Answer(exit), &host("failed-ping", 1))
+        let error = super::ping(&Answer(exit), &host("failed-ping", 1))
             .await
             .unwrap_err();
         assert_eq!(error.kind, FleetErrorKind::Transport);
@@ -1502,14 +1465,14 @@ async fn ping_rejects_a_missing_or_nonzero_exit_status() {
 #[tokio::test]
 async fn a_ping_times_the_round_trip_and_names_the_host_that_did_not_answer() {
     let transport = LocalTransport::new().with_unreachable("ghost");
-    let reachable = ping(&transport, &host("sandbox", 1))
+    let reachable = super::ping(&transport, &host("sandbox", 1))
         .await
         .expect("the local transport answers");
     // Only that it was measured: a machine fast enough to answer in under
     // a millisecond is not a failure.
     assert!(reachable.elapsed_ms < 60_000);
 
-    let error = ping(&transport, &host("ghost", 1))
+    let error = super::ping(&transport, &host("ghost", 1))
         .await
         .expect_err("a host that is not there does not answer");
     assert!(error.message.contains("ghost"), "{error:?}");
@@ -1521,7 +1484,7 @@ async fn a_ping_times_the_round_trip_and_names_the_host_that_did_not_answer() {
 async fn a_fleet_ping_keeps_the_hosts_order_and_says_which_rows_to_retry() {
     let transport = LocalTransport::new().with_unreachable("ghost");
     let hosts = [host("sandbox", 1), host("ghost", 1)];
-    let rows = ping_all(&transport, &hosts, 1, Duration::ZERO).await;
+    let rows = super::ping_all(&transport, &hosts, 1, Duration::ZERO).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
 
     assert_eq!(rows[0].host, "sandbox");
@@ -1552,17 +1515,14 @@ async fn a_fleet_ping_keeps_the_hosts_order_and_says_which_rows_to_retry() {
 /// A transport that connects and then never speaks: the handshake
 /// completes, `true` never returns.
 struct Silent;
-impl crate::transport::Transport for Silent {
+impl transport::Transport for Silent {
     fn exec<'a>(
         &'a self,
         _host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
-        Box::pin(std::future::pending())
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(future::pending())
     }
 }
 
@@ -1571,9 +1531,9 @@ async fn a_host_that_never_answers_is_a_retryable_failure_at_the_bound() {
     // One silent host must not hold every face indefinitely when the
     // transport never gives up.
     let bound = Duration::from_millis(50);
-    let started = std::time::Instant::now();
+    let started = std_time::Instant::now();
     let hosts = [host("mute1", 1), host("mute2", 1)];
-    let rows = ping_all(&Silent, &hosts, 2, bound).await;
+    let rows = super::ping_all(&Silent, &hosts, 2, bound).await;
     let took = started.elapsed();
     assert!(
         took < Duration::from_secs(1),
@@ -1615,19 +1575,16 @@ async fn a_zero_timeout_leaves_the_probe_unbounded() {
 #[tokio::test]
 async fn a_failed_ping_row_carries_the_time_it_took_to_fail() {
     struct Slow;
-    impl crate::transport::Transport for Slow {
+    impl transport::Transport for Slow {
         fn exec<'a>(
             &'a self,
             host: &'a crate::Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                Err(crate::transport::TransportError::Unreachable {
+                time::sleep(Duration::from_millis(30)).await;
+                Err(TransportError::Unreachable {
                     host: host.name.clone(),
                     message: "connection refused".to_owned(),
                 })
@@ -1649,18 +1606,15 @@ async fn a_ping_row_says_whether_the_probe_ran_separately_from_whether_to_retry(
     // `retryable` called both `failed`, and the same host was
     // `unreachable` (exit 3) to `run` and `failed` (exit 1) to `ping`.
     struct Refused;
-    impl crate::transport::Transport for Refused {
+    impl transport::Transport for Refused {
         fn exec<'a>(
             &'a self,
             host: &'a crate::Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
-                Err(crate::transport::TransportError::AuthFailed {
+                Err(TransportError::AuthFailed {
                     host: host.name.clone(),
                     message: "publickey".to_owned(),
                 })
@@ -1668,22 +1622,19 @@ async fn a_ping_row_says_whether_the_probe_ran_separately_from_whether_to_retry(
         }
     }
     struct ExitOne;
-    impl crate::transport::Transport for ExitOne {
+    impl transport::Transport for ExitOne {
         fn exec<'a>(
             &'a self,
             _host: &'a crate::Host,
             command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             assert_eq!(command, "true");
             Box::pin(async move {
-                Ok(crate::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: Some(1),
                     stderr: "true: not today".to_owned(),
-                    ..crate::transport::ExecOutcome::default()
+                    ..ExecOutcome::default()
                 })
             })
         }

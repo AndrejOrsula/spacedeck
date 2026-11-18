@@ -12,7 +12,15 @@ use futures::{SinkExt as _, StreamExt as _};
 use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck_server::Spacedeck;
+use spacedeck_server::{Spacedeck, http};
+use std::{fs, process};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::client::Response;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite};
 
 const TOKEN: &str = "correct-horse-battery-staple";
 static FIXTURE_SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -53,11 +61,9 @@ addr = "h1"
 "#
     );
     let (config, inventory) = Inventory::from_toml(&text).unwrap();
-    let dir = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-ws-bounds-{}-{serial}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-ws-bounds-{}-{serial}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     Spacedeck::new_with_transport(
         config,
         inventory,
@@ -69,13 +75,13 @@ addr = "h1"
     )
 }
 
-async fn served(limit: usize, output: &str) -> (String, tokio::task::JoinHandle<()>) {
+async fn served(limit: usize, output: &str) -> (String, JoinHandle<()>) {
     let transport = Arc::new(TelemetryTransport {
         output: Arc::new(output.to_owned()),
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let router = spacedeck_server::http::router(deck(limit, transport), TOKEN.to_owned());
+    let router = http::router(deck(limit, transport), TOKEN.to_owned());
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -84,15 +90,7 @@ async fn served(limit: usize, output: &str) -> (String, tokio::task::JoinHandle<
 
 async fn header_socket(
     uri: &str,
-) -> Result<
-    (
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        tokio_tungstenite::tungstenite::handshake::client::Response,
-    ),
-    tokio_tungstenite::tungstenite::Error,
-> {
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), tungstenite::Error> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
     let mut request = uri.into_client_request().unwrap();
@@ -104,22 +102,14 @@ async fn header_socket(
 
 async fn header_socket_until_released(
     uri: &str,
-) -> Result<
-    (
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        tokio_tungstenite::tungstenite::handshake::client::Response,
-    ),
-    tokio_tungstenite::tungstenite::Error,
-> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), tungstenite::Error> {
+    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match header_socket(uri).await {
             Ok(socket) => return Ok(socket),
-            Err(error) if tokio::time::Instant::now() < deadline => {
+            Err(error) if Instant::now() < deadline => {
                 let _ = error;
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                time::sleep(Duration::from_millis(20)).await;
             }
             Err(error) => return Err(error),
         }
@@ -133,7 +123,7 @@ async fn authenticated_socket_limit_releases_after_disconnect() {
     let (mut first, _) = header_socket(&uri).await.unwrap();
     let refused = header_socket(&uri).await.unwrap_err();
     match refused {
-        tokio_tungstenite::tungstenite::Error::Http(response) => {
+        tungstenite::Error::Http(response) => {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
         other => panic!("second authenticated socket was not refused: {other:?}"),
@@ -153,12 +143,10 @@ async fn first_frame_auth_transfers_the_permit_and_reports_refusal() {
 
     let (mut first, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
     first
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            TOKEN.to_owned().into(),
-        ))
+        .send(Message::Text(TOKEN.to_owned().into()))
         .await
         .unwrap();
-    let sample = tokio::time::timeout(Duration::from_secs(2), first.next())
+    let sample = time::timeout(Duration::from_secs(2), first.next())
         .await
         .expect("first authenticated socket produced an event")
         .expect("first socket stayed open")
@@ -167,37 +155,33 @@ async fn first_frame_auth_transfers_the_permit_and_reports_refusal() {
 
     let (mut second, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
     second
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            TOKEN.to_owned().into(),
-        ))
+        .send(Message::Text(TOKEN.to_owned().into()))
         .await
         .unwrap();
-    let refusal = tokio::time::timeout(Duration::from_secs(2), second.next())
+    let refusal = time::timeout(Duration::from_secs(2), second.next())
         .await
         .expect("the second socket was refused")
         .expect("the refusal had a close frame")
         .expect("the refusal was readable");
     match refusal {
-        tokio_tungstenite::tungstenite::Message::Close(Some(frame)) => {
+        Message::Close(Some(frame)) => {
             assert!(frame.reason.contains("authenticated socket limit"));
         }
         other => panic!("second first-frame socket was not closed: {other:?}"),
     }
 
     first.close(None).await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let (mut replacement, sample) = loop {
         let (mut replacement, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
         replacement
-            .send(tokio_tungstenite::tungstenite::Message::Text(
-                TOKEN.to_owned().into(),
-            ))
+            .send(Message::Text(TOKEN.to_owned().into()))
             .await
             .unwrap();
-        match tokio::time::timeout(Duration::from_millis(100), replacement.next()).await {
+        match time::timeout(Duration::from_millis(100), replacement.next()).await {
             Ok(Some(Ok(sample))) if sample.is_text() => break (replacement, sample),
-            _ if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            _ if Instant::now() < deadline => {
+                time::sleep(Duration::from_millis(20)).await;
             }
             result => panic!("the first socket's permit was not returned: {result:?}"),
         }
@@ -212,13 +196,13 @@ async fn oversized_event_frame_is_closed_with_a_visible_size_reason() {
     let output = format!("gpu=0, {}, 1, 1, 1, 1\n", "x".repeat(70_000));
     let (uri, server) = served(1, &output).await;
     let (mut socket, _) = header_socket(&uri).await.unwrap();
-    let close = tokio::time::timeout(Duration::from_secs(2), socket.next())
+    let close = time::timeout(Duration::from_secs(2), socket.next())
         .await
         .expect("the oversized event was rejected")
         .expect("the server sent a close frame")
         .expect("the close frame was readable");
     match close {
-        tokio_tungstenite::tungstenite::Message::Close(Some(frame)) => {
+        Message::Close(Some(frame)) => {
             assert_eq!(u16::from(frame.code), 1009);
             assert!(frame.reason.contains("frame exceeded"));
         }
@@ -228,20 +212,14 @@ async fn oversized_event_frame_is_closed_with_a_visible_size_reason() {
 }
 
 /// Reads the next message and returns its close frame's code and reason.
-async fn close_of(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> (u16, String) {
-    let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+async fn close_of(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> (u16, String) {
+    let message = time::timeout(Duration::from_secs(3), socket.next())
         .await
         .expect("the server answered within the deadline")
         .expect("the server sent a frame before closing")
         .expect("the frame was readable");
     match message {
-        tokio_tungstenite::tungstenite::Message::Close(Some(frame)) => {
-            (u16::from(frame.code), frame.reason.to_string())
-        }
+        Message::Close(Some(frame)) => (u16::from(frame.code), frame.reason.to_string()),
         other => panic!("expected a close frame, got {other:?}"),
     }
 }
@@ -264,11 +242,8 @@ async fn an_oversized_first_frame_is_refused_with_policy_and_frees_its_place() {
     }
 
     let (mut oversized, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
-    let frame = "t".repeat(spacedeck_server::http::MAX_CLIENT_FRAME_BYTES + 1);
-    oversized
-        .send(tokio_tungstenite::tungstenite::Message::Text(frame.into()))
-        .await
-        .unwrap();
+    let frame = "t".repeat(http::MAX_CLIENT_FRAME_BYTES + 1);
+    oversized.send(Message::Text(frame.into())).await.unwrap();
     let (code, reason) = close_of(&mut oversized).await;
     assert_eq!(code, POLICY, "{reason}");
     assert!(reason.contains("longer than 4096 bytes"), "{reason}");
@@ -283,12 +258,12 @@ async fn an_oversized_first_frame_is_refused_with_policy_and_frees_its_place() {
                 admitted = Some(socket);
                 break;
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(_) => time::sleep(Duration::from_millis(20)).await,
         }
     }
     let admitted = admitted.expect("the oversized frame's waiting place was released");
     match tokio_tungstenite::connect_async(&uri).await.unwrap_err() {
-        tokio_tungstenite::tungstenite::Error::Http(response) => {
+        tungstenite::Error::Http(response) => {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
         other => panic!("the ceiling was not held: {other:?}"),
@@ -301,11 +276,8 @@ async fn an_oversized_first_frame_is_refused_with_policy_and_frees_its_place() {
 async fn a_first_frame_at_the_bound_is_read_and_compared() {
     let (uri, server) = served(1, "uptime=1\n").await;
     let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
-    let frame = "t".repeat(spacedeck_server::http::MAX_CLIENT_FRAME_BYTES);
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(frame.into()))
-        .await
-        .unwrap();
+    let frame = "t".repeat(http::MAX_CLIENT_FRAME_BYTES);
+    socket.send(Message::Text(frame.into())).await.unwrap();
     // Read in full and compared: refused as the wrong token, not as too long.
     let (code, reason) = close_of(&mut socket).await;
     assert_eq!(code, POLICY, "{reason}");
@@ -319,9 +291,7 @@ async fn a_wrong_or_empty_first_frame_token_is_refused_without_a_stream() {
         let (uri, server) = served(1, "uptime=1\n").await;
         let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
         socket
-            .send(tokio_tungstenite::tungstenite::Message::Text(
-                offered.to_owned().into(),
-            ))
+            .send(Message::Text(offered.to_owned().into()))
             .await
             .unwrap();
         let (code, reason) = close_of(&mut socket).await;
@@ -331,12 +301,10 @@ async fn a_wrong_or_empty_first_frame_token_is_refused_without_a_stream() {
         // A refusal opens nothing: the only authenticated place is still free
         // for the right token, which then gets its first event.
         let (mut good, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
-        good.send(tokio_tungstenite::tungstenite::Message::Text(
-            TOKEN.to_owned().into(),
-        ))
-        .await
-        .unwrap();
-        let sample = tokio::time::timeout(Duration::from_secs(3), good.next())
+        good.send(Message::Text(TOKEN.to_owned().into()))
+            .await
+            .unwrap();
+        let sample = time::timeout(Duration::from_secs(3), good.next())
             .await
             .expect("the right token was admitted after a refusal")
             .expect("the admitted socket stayed open")
@@ -351,9 +319,7 @@ async fn a_binary_first_frame_is_refused_as_not_a_text_token() {
     let (uri, server) = served(1, "uptime=1\n").await;
     let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
     socket
-        .send(tokio_tungstenite::tungstenite::Message::Binary(
-            TOKEN.as_bytes().to_vec().into(),
-        ))
+        .send(Message::Binary(TOKEN.as_bytes().to_vec().into()))
         .await
         .unwrap();
     let (code, reason) = close_of(&mut socket).await;

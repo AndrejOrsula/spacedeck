@@ -22,6 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::JobStatus;
 use crate::schedule::JobOutcome;
+use crate::statedir::{PruneReport, StateLock};
+use crate::{audit, contract, paths, statedir};
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::{cmp, io};
 
 /// How many days back a ledger reading covers when nobody says.
 pub const DEFAULT_DAYS: u32 = 30;
@@ -65,11 +70,11 @@ impl LedgerEntry {
     pub fn of(outcome: &JobOutcome, manifest: Option<&str>, now_unix_ms: u64) -> Self {
         let wall_s = now_unix_ms.saturating_sub(outcome.placed_at_unix_ms) / 1000;
         Self {
-            schema: crate::contract::SCHEMA.to_owned(),
+            schema: contract::SCHEMA.to_owned(),
             at_unix_ms: now_unix_ms,
-            at: crate::audit::rfc3339_utc(now_unix_ms / 1000),
-            actor: crate::audit::current_actor(),
-            from: crate::audit::local_hostname(),
+            at: audit::rfc3339_utc(now_unix_ms / 1000),
+            actor: audit::current_actor(),
+            from: audit::local_hostname(),
             manifest: manifest.map(ToOwned::to_owned),
             job_id: outcome.id.to_string(),
             host: outcome.host.clone(),
@@ -121,7 +126,7 @@ pub struct TallyRow {
 /// Totals `entries` by `by`, largest first.
 #[must_use]
 pub fn tally(entries: &[LedgerEntry], by: By) -> Vec<TallyRow> {
-    let mut rows: std::collections::BTreeMap<String, TallyRow> = std::collections::BTreeMap::new();
+    let mut rows: BTreeMap<String, TallyRow> = BTreeMap::new();
     for entry in entries {
         let key = match by {
             By::Manifest => entry.manifest.clone().unwrap_or_else(|| "-".to_owned()),
@@ -144,7 +149,7 @@ pub fn tally(entries: &[LedgerEntry], by: By) -> Vec<TallyRow> {
     rows.sort_by(|a, b| {
         b.slot_hours
             .partial_cmp(&a.slot_hours)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .unwrap_or(cmp::Ordering::Equal)
             .then_with(|| a.key.cmp(&b.key))
     });
     rows
@@ -166,7 +171,7 @@ impl Ledger {
     /// The conventional location, `~/.local/state/spacedeck/ledger.jsonl`.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        let base = crate::paths::state_home()?;
+        let base = paths::state_home()?;
         Some(base.join("spacedeck").join("ledger.jsonl"))
     }
 
@@ -187,18 +192,18 @@ impl Ledger {
     /// # Errors
     ///
     /// The directory or the file could not be created or written.
-    pub fn append(&self, entry: &LedgerEntry) -> std::io::Result<()> {
+    pub fn append(&self, entry: &LedgerEntry) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
-            crate::statedir::create_private_dir(parent)?;
+            statedir::create_private_dir(parent)?;
         }
-        let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
+        let mut line = serde_json::to_string(entry).map_err(io::Error::other)?;
         line.push('\n');
-        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
+        let _lock = StateLock::acquire(&self.path)?;
         // One `write_all` of one line, as the audit log's append does: with
         // `O_APPEND` a single write is one atomic append, while the two-write
         // form let a second client's record land between this record and its
         // newline and produced a line that parses as neither.
-        let mut file = crate::statedir::open_private(&self.path, true)?;
+        let mut file = statedir::open_private(&self.path, true)?;
         file.write_all(line.as_bytes())?;
         // Ledger entries feed accounting and are acknowledged only after their
         // bytes reach the local filesystem. Telemetry uses a weaker policy;
@@ -206,7 +211,7 @@ impl Ledger {
         file.sync_all()?;
         drop(file);
         if let Some(parent) = self.path.parent() {
-            crate::statedir::sync_parent_dir(parent)?;
+            statedir::sync_parent_dir(parent)?;
         }
         Ok(())
     }
@@ -224,14 +229,14 @@ impl Ledger {
         older_than_ms: u64,
         now_unix_ms: u64,
         dry_run: bool,
-    ) -> std::io::Result<crate::statedir::PruneReport> {
+    ) -> io::Result<PruneReport> {
         let floor = now_unix_ms.saturating_sub(older_than_ms);
-        crate::statedir::prune_lines(
+        statedir::prune_lines(
             &self.path,
             &|line| {
                 serde_json::from_str::<LedgerEntry>(line)
                     .ok()
-                    .filter(|entry| entry.schema == crate::contract::SCHEMA)
+                    .filter(|entry| entry.schema == contract::SCHEMA)
                     .map(|entry| entry.at_unix_ms >= floor)
             },
             dry_run,
@@ -244,7 +249,7 @@ impl Ledger {
     /// # Errors
     ///
     /// A file that exists and cannot be read.
-    pub fn read(&self, now_unix_ms: u64, days: u32) -> std::io::Result<Vec<LedgerEntry>> {
+    pub fn read(&self, now_unix_ms: u64, days: u32) -> io::Result<Vec<LedgerEntry>> {
         self.read_counted(now_unix_ms, days)
             .map(|read| read.entries)
     }
@@ -259,16 +264,14 @@ impl Ledger {
     /// # Errors
     ///
     /// A file that exists and cannot be read.
-    pub fn read_counted(&self, now_unix_ms: u64, days: u32) -> std::io::Result<LedgerRead> {
-        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
-        let text = match crate::statedir::read_to_string_bounded(
-            &self.path,
-            crate::statedir::MAX_STATE_READ_BYTES,
-        ) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LedgerRead::default()),
-            Err(e) => return Err(e),
-        };
+    pub fn read_counted(&self, now_unix_ms: u64, days: u32) -> io::Result<LedgerRead> {
+        let _lock = StateLock::acquire(&self.path)?;
+        let text =
+            match statedir::read_to_string_bounded(&self.path, statedir::MAX_STATE_READ_BYTES) {
+                Ok(text) => text,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(LedgerRead::default()),
+                Err(e) => return Err(e),
+            };
         let floor = now_unix_ms.saturating_sub(u64::from(days) * 86_400_000);
         let mut read = LedgerRead::default();
         for line in text.lines() {
@@ -279,7 +282,7 @@ impl Ledger {
             }
             match serde_json::from_str::<LedgerEntry>(line)
                 .ok()
-                .filter(|entry: &LedgerEntry| entry.schema == crate::contract::SCHEMA)
+                .filter(|entry: &LedgerEntry| entry.schema == contract::SCHEMA)
             {
                 Some(entry) => {
                     if entry.at_unix_ms >= floor {

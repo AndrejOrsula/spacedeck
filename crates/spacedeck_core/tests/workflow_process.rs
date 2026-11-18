@@ -10,7 +10,14 @@ use std::process::Command;
 use spacedeck_core::inventory::Host;
 use spacedeck_core::render::{WireCommand, sh_quote};
 use spacedeck_core::transport::{LocalTransport, Transport as _};
-use spacedeck_core::workflow::{self, Acquire};
+use spacedeck_core::workflow::Acquire;
+use spacedeck_core::{render, workflow};
+use std::fs::DirBuilder;
+use std::path::Path;
+use std::sync::atomic;
+use std::sync::atomic::AtomicUsize;
+use std::time::SystemTime;
+use std::{fs, process, time};
 
 struct Scratch(PathBuf);
 
@@ -18,20 +25,17 @@ impl Scratch {
     fn new() -> Self {
         // Tests run on parallel threads, and two can read the same clock
         // value: the counter keeps their roots apart.
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, atomic::Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-workflow-rust-{}-{nonce}-{sequence}",
-            std::process::id()
+            process::id()
         ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .unwrap();
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
 
@@ -61,7 +65,7 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         // Removing only this test's authority makes an unexpectedly surviving
         // controller refuse further renewal and stop its own mutation group.
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -112,7 +116,7 @@ async fn actual_helper_roundtrip_preserves_binary_stdin_and_stage_attribution() 
             .join(" ")
     );
     let command = WireCommand::default().render(&script);
-    assert!(command.len() <= spacedeck_core::render::WIRE_ARG_CEILING);
+    assert!(command.len() <= render::WIRE_ARG_CEILING);
     let output = transport
         .exec(&host, &command, Some(b"a\0b\n"))
         .await
@@ -172,7 +176,7 @@ async fn directory_copy_creates_parents_only_under_current_authority() {
     .unwrap();
     let context = acquired.lease.unwrap().context;
     let bin = scratch.0.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     let rsync = bin.join("rsync");
     install_executable(
         &rsync,
@@ -252,7 +256,7 @@ async fn guarded_local_directory_copy_creates_nested_tree_and_stale_copy_does_no
     .unwrap();
     let context = acquired.lease.unwrap().context;
     let bin = scratch.0.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     let rsync = bin.join("rsync");
     install_executable(
         &rsync,
@@ -283,7 +287,7 @@ async fn guarded_local_directory_copy_creates_nested_tree_and_stale_copy_does_no
     let output = transport.exec(&host, &command, None).await.unwrap();
     assert_eq!(output.exit, Some(0), "{}", output.stderr);
     assert_eq!(
-        std::fs::read_to_string(destination.join("payload.txt")).unwrap(),
+        fs::read_to_string(destination.join("payload.txt")).unwrap(),
         "nested-copy\n"
     );
 
@@ -320,14 +324,14 @@ async fn guarded_local_directory_copy_creates_nested_tree_and_stale_copy_does_no
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+fn install_executable(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
     let path = path.as_ref();
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -339,6 +343,6 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

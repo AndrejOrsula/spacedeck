@@ -42,9 +42,14 @@ use spacedeck::contract::Summary;
 use spacedeck::job::JobId;
 
 use crate::answers;
-use crate::operations::folded;
 #[cfg(test)]
-use crate::operations::{cancel_answer, cancel_stopped, sync_counts, transfer_verdict};
+use crate::operations::cancel_answer;
+#[cfg(test)]
+use crate::operations::cancel_stopped;
+#[cfg(test)]
+use crate::operations::sync_counts;
+#[cfg(test)]
+use crate::operations::transfer_verdict;
 use crate::state::{FaceError, Spacedeck};
 
 const SAFETY_CAPABILITY: &str = "spacedeck/safety";
@@ -54,7 +59,7 @@ const SAFETY_CAPABILITY: &str = "spacedeck/safety";
 /// Keep this object byte-for-byte equivalent in meaning to the REST
 /// `/api/v1/capabilities` answer. Instructions are useful to a human, but an
 /// agent must be able to reject an old server from the handshake alone.
-fn safety_capability() -> rmcp::model::JsonObject {
+fn safety_capability() -> JsonObject {
     let mut features = serde_json::Map::new();
     features.insert("plan_only".to_owned(), Value::Bool(true));
     features.insert("narrowed_sync".to_owned(), Value::Bool(true));
@@ -82,19 +87,62 @@ impl From<FaceError> for ErrorData {
             .data
             .or_else(|| Some(serde_json::json!({"code": error.code})));
         match error.kind {
-            crate::state::FaceErrorKind::Refused => Self::invalid_params(error.message, data),
-            crate::state::FaceErrorKind::Internal => Self::internal_error(error.message, data),
+            FaceErrorKind::Refused => Self::invalid_params(error.message, data),
+            FaceErrorKind::Internal => Self::internal_error(error.message, data),
         }
     }
 }
 
 /// Compatibility paths for the shared request types.
-pub use crate::requests::{
-    ConfigCheckArgs, CopyArgs, DoctorArgs, FetchArgs, FreeSlotsArgs, GpusIdleArgs, HistoryArgs,
-    HostsArgs, JobCancelArgs, JobLogsArgs, JobStatusArgs, LedgerArgs, LedgerBy, ListSessionsArgs,
-    NoArgs, PeekBackend, PeekSessionArgs, PlansRevokeArgs, ReplayArgs, ResumeArgs, RunArgs,
-    SubmitArgs, SyncArgs, SyncPlanArgs, WakeArgs,
-};
+pub use crate::requests::ConfigCheckArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::CopyArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::DoctorArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::FetchArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::FreeSlotsArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::GpusIdleArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::HistoryArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::HostsArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::JobCancelArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::JobLogsArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::JobStatusArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::LedgerArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::LedgerBy;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::ListSessionsArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::NoArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::PeekBackend;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::PeekSessionArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::PlansRevokeArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::ReplayArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::ResumeArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::RunArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::SubmitArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::SyncArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::SyncPlanArgs;
+/// Compatibility paths for the shared request types.
+pub use crate::requests::WakeArgs;
 
 #[rmcp::tool_router]
 impl Spacedeck {
@@ -102,27 +150,27 @@ impl Spacedeck {
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn workflow_query(
         &self,
-        Parameters(args): Parameters<crate::workflow::QueryArgs>,
-    ) -> Result<Json<crate::workflow::QueryAnswer>, ErrorData> {
-        crate::workflow::query(self, args).await
+        Parameters(args): Parameters<QueryArgs>,
+    ) -> Result<Json<QueryAnswer>, ErrorData> {
+        workflow::query(self, args).await
     }
 
     /// Acquire, renew, fence or release one target-owned workflow lease.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn workflow_control(
         &self,
-        Parameters(args): Parameters<crate::workflow::ControlArgs>,
-    ) -> Result<Json<answers::Gated<crate::workflow::ControlAnswer>>, ErrorData> {
-        crate::workflow::control(self, args).await
+        Parameters(args): Parameters<ControlArgs>,
+    ) -> Result<Json<answers::Gated<ControlAnswer>>, ErrorData> {
+        workflow::control(self, args).await
     }
 
     /// Launch one zero-slot detached job under a target-owned workflow guard.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn workflow_submit(
         &self,
-        Parameters(args): Parameters<crate::workflow::SubmitArgs>,
-    ) -> Result<Json<answers::Gated<crate::workflow::SubmitAnswer>>, ErrorData> {
-        crate::workflow::submit(self, args).await
+        Parameters(args): Parameters<workflow::SubmitArgs>,
+    ) -> Result<Json<answers::Gated<SubmitAnswer>>, ErrorData> {
+        workflow::submit(self, args).await
     }
 
     /// Push one prepared source through a configured, non-deleting workflow
@@ -130,9 +178,9 @@ impl Spacedeck {
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn workflow_copy(
         &self,
-        Parameters(args): Parameters<crate::workflow::CopyArgs>,
-    ) -> Result<Json<answers::Gated<crate::workflow::CopyAnswer>>, ErrorData> {
-        crate::workflow::copy(self, args).await
+        Parameters(args): Parameters<workflow::CopyArgs>,
+    ) -> Result<Json<answers::Gated<CopyAnswer>>, ErrorData> {
+        workflow::copy(self, args).await
     }
 
     /// Per-host reachability, load, memory, disk, GPU and measured job-support
@@ -149,7 +197,7 @@ impl Spacedeck {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
         let client = self.job_client();
         let sampler = self.sampler();
-        let samples = spacedeck::ops::fleet_samples(
+        let samples = ops::fleet_samples(
             &client,
             &sampler,
             &hosts,
@@ -195,7 +243,7 @@ impl Spacedeck {
     ) -> Result<Json<answers::PingFleet>, ErrorData> {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
         let defaults = &self.config().defaults;
-        let reports = spacedeck::ops::ping_all(
+        let reports = ops::ping_all(
             self.transport(),
             &hosts,
             defaults.max_concurrent.max(1),
@@ -348,13 +396,13 @@ impl Spacedeck {
         let max_bytes = args
             .max_bytes
             .unwrap_or(64 * 1024)
-            .min(spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES);
+            .min(jobs::LOG_FOLLOW_CHUNK_BYTES);
 
         // The search is the core's, fanned out there and keeping the hosts'
         // order so the same host answers as before. Serially, an agent tailing
         // a log paid every switched-off machine's `connect_timeout` per poll.
-        let bounds = spacedeck::ops::ReadBounds::of(self.config());
-        let found = match spacedeck::ops::lookup_job(&client, &hosts, &id, bounds).await {
+        let bounds = ReadBounds::of(self.config());
+        let found = match ops::lookup_job(&client, &hosts, &id, bounds).await {
             spacedeck::ops::JobLookup::Found { location, .. } => Some(location),
             spacedeck::ops::JobLookup::NotFound { .. } => None,
             spacedeck::ops::JobLookup::Unavailable { evidence } => {
@@ -362,7 +410,7 @@ impl Spacedeck {
                 return Err(ErrorData::internal_error(
                     error.message,
                     Some(serde_json::json!({
-                        "code": spacedeck::contract::ErrorCode::Unreachable,
+                        "code": contract::ErrorCode::Unreachable,
                         "kind": error.kind,
                         "host": error.host,
                         "retryable": error.retryable,
@@ -376,11 +424,11 @@ impl Spacedeck {
             // Under the lookup's deadline: answering the poll does not
             // mean the host will finish this read.
             let read = client.log(host, &id, args.stderr.unwrap_or(false), offset, max_bytes);
-            let slice = spacedeck::transport::within(&host.name, bounds.deadline, read)
+            let slice = transport::within(&host.name, bounds.deadline, read)
                 .await
                 // Typed, like the lookup above: a read that timed out keeps
                 // its host and retryability instead of a bare internal error.
-                .map_err(|e| ErrorData::from(crate::state::coordinated_job_client_error(e)))?;
+                .map_err(|e| ErrorData::from(state::coordinated_job_client_error(e)))?;
             return Ok(Json(answers::JobLogs {
                 schema: answers::schema(),
                 job_id: id,
@@ -392,7 +440,7 @@ impl Spacedeck {
             }));
         }
         Err(FaceError::coded(
-            spacedeck::contract::ErrorCode::NotFound,
+            contract::ErrorCode::NotFound,
             format!("no job {id} on any host in that set"),
         )
         .into())
@@ -404,8 +452,8 @@ impl Spacedeck {
         &self,
         Parameters(args): Parameters<SyncPlanArgs>,
     ) -> Result<Json<answers::SyncPlan>, ErrorData> {
-        let profile = spacedeck::sync::lookup(&self.config().sync, &args.profile)
-            .map_err(|error| crate::operations::profile_lookup_error(&error))?;
+        let profile = sync::lookup(&self.config().sync, &args.profile)
+            .map_err(|error| operations::profile_lookup_error(&error))?;
         let expression = profile
             .host_set(&args.profile)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
@@ -416,9 +464,7 @@ impl Spacedeck {
                 profile
                     .transfer_for_host(&args.profile, host, true)
                     .map_err(|e| match e {
-                        spacedeck::sync::SyncError::HostWindowClosed { .. } => {
-                            crate::state::transfer_error(&e).into()
-                        }
+                        SyncError::HostWindowClosed { .. } => state::transfer_error(&e).into(),
                         _ => ErrorData::invalid_params(e.to_string(), None),
                     })?,
             );
@@ -426,13 +472,10 @@ impl Spacedeck {
         // `execute_all` decides for itself whether these can overlap: a pull
         // whose `into` has no `{host}` writes every machine into one directory,
         // and running those at once would interleave them.
-        let outcomes = spacedeck::sync::execute_all(
-            &planned,
-            &[],
-            self.config().defaults.max_concurrent.max(1),
-        )
-        .await
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let outcomes =
+            sync::execute_all(&planned, &[], self.config().defaults.max_concurrent.max(1))
+                .await
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
         let mut transfers = Vec::with_capacity(planned.len());
         for ((host, transfer), outcome) in hosts.iter().zip(&planned).zip(outcomes) {
@@ -460,7 +503,7 @@ impl Spacedeck {
         &self,
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<Json<answers::Gated<answers::Run>>, ErrorData> {
-        let (script, recorded) = crate::state::run_payload(&args.command, args.script.as_deref())?;
+        let (script, recorded) = state::run_payload(&args.command, args.script.as_deref())?;
         let mut script = script;
         if let Some(cwd) = &args.cwd {
             script = script.with_cwd(cwd);
@@ -468,7 +511,7 @@ impl Spacedeck {
         for (name, value) in args.env.iter() {
             script = script.with_secret_env(name, value);
         }
-        let crate::state::RunTargets {
+        let RunTargets {
             hosts,
             reserved,
             pick,
@@ -478,7 +521,7 @@ impl Spacedeck {
         let options = self.run_options(args.max_concurrent, args.timeout_secs);
         let identities = hosts
             .iter()
-            .map(|host| spacedeck::transport::Transport::approval_identity(self.transport(), host))
+            .map(|host| Transport::approval_identity(self.transport(), host))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let approval = spacedeck::plan::RunApproval::new(
@@ -505,7 +548,7 @@ impl Spacedeck {
         )? {
             return Ok(Json(answers::Gated::Plan(plan.placed(placement.as_ref()))));
         }
-        let results = spacedeck::exec::run(
+        let results = exec::run(
             self.transport(),
             &hosts,
             &script,
@@ -532,11 +575,11 @@ impl Spacedeck {
         );
         // Folded, so ten identical Queue answers cost one string rather than
         // ten copies of it.
-        let folds = spacedeck::contract::fold_results(&results);
+        let folds = contract::fold_results(&results);
         Ok(Json(answers::Gated::Done(answers::Run {
             schema: answers::schema(),
             ok: summary_counts.failed == 0 && summary_counts.unreachable == 0,
-            folded: folded(&results, folds),
+            folded: operations::folded(&results, folds),
             summary: summary_counts,
             reserved: answers::SkippedHost::all(&reserved),
             placement: placement.as_ref().and_then(answers::Placement::of),
@@ -547,9 +590,9 @@ impl Spacedeck {
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn watch_start(
         &self,
-        Parameters(args): Parameters<crate::watch::WatchStartRequest>,
-    ) -> Result<Json<crate::watch::WatchStartAnswer>, ErrorData> {
-        crate::watch::start(self, args)
+        Parameters(args): Parameters<WatchStartRequest>,
+    ) -> Result<Json<WatchStartAnswer>, ErrorData> {
+        watch::start(self, args)
             .await
             .map(Json)
             .map_err(ErrorData::from)
@@ -559,12 +602,12 @@ impl Spacedeck {
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = false))]
     pub(crate) async fn watch_heartbeat(
         &self,
-        Parameters(args): Parameters<crate::watch::WatchControlRequest>,
-    ) -> Result<Json<crate::watch::WatchStatus>, ErrorData> {
+        Parameters(args): Parameters<WatchControlRequest>,
+    ) -> Result<Json<WatchStatus>, ErrorData> {
         self.watch_registry()
             .heartbeat(&args.operation_id, &args.control_id)
             .map(Json)
-            .map_err(crate::watch::registry_error)
+            .map_err(watch::registry_error)
             .map_err(ErrorData::from)
     }
 
@@ -572,12 +615,12 @@ impl Spacedeck {
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn watch_status(
         &self,
-        Parameters(args): Parameters<crate::watch::WatchStatusRequest>,
-    ) -> Result<Json<crate::watch::WatchStatus>, ErrorData> {
+        Parameters(args): Parameters<WatchStatusRequest>,
+    ) -> Result<Json<WatchStatus>, ErrorData> {
         self.watch_registry()
             .status(&args.operation_id, &args.control_id, args.after)
             .map(Json)
-            .map_err(crate::watch::registry_error)
+            .map_err(watch::registry_error)
             .map_err(ErrorData::from)
     }
 
@@ -585,12 +628,12 @@ impl Spacedeck {
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn watch_stop(
         &self,
-        Parameters(args): Parameters<crate::watch::WatchControlRequest>,
-    ) -> Result<Json<crate::watch::WatchStatus>, ErrorData> {
+        Parameters(args): Parameters<WatchControlRequest>,
+    ) -> Result<Json<WatchStatus>, ErrorData> {
         self.watch_registry()
             .stop(&args.operation_id, &args.control_id)
             .map(Json)
-            .map_err(crate::watch::registry_error)
+            .map_err(watch::registry_error)
             .map_err(ErrorData::from)
     }
 
@@ -800,13 +843,11 @@ impl Spacedeck {
 /// a token a second time. Over stdio there is no listener and no token: the
 /// answer is `None`, which means every tool.
 #[cfg(feature = "http")]
-fn grant_of(
-    context: &rmcp::service::RequestContext<rmcp::RoleServer>,
-) -> Option<crate::state::Grant> {
+fn grant_of(context: &RequestContext<rmcp::RoleServer>) -> Option<Grant> {
     context
         .extensions
-        .get::<axum::http::request::Parts>()
-        .and_then(|parts| parts.extensions.get::<crate::state::Grant>().copied())
+        .get::<Parts>()
+        .and_then(|parts| parts.extensions.get::<Grant>().copied())
 }
 
 /// Without the HTTP face there is no listener, so there is no token.
@@ -823,8 +864,8 @@ fn grant_of(
 /// existing unrestricted `None` semantics.
 fn require_http_grant(
     deck: &Spacedeck,
-    context: &rmcp::service::RequestContext<rmcp::RoleServer>,
-) -> Result<Option<crate::state::Grant>, ErrorData> {
+    context: &RequestContext<RoleServer>,
+) -> Result<Option<Grant>, ErrorData> {
     let grant = grant_of(context);
     if deck.is_http() && grant.is_none() {
         return Err(ErrorData::invalid_params(
@@ -840,17 +881,13 @@ fn require_http_grant(
 /// Host identity is always derived from the complete inventory. A listener
 /// request that lost its grant gets its own scope, rather than falling back to
 /// stdio or sharing a full/read-only answer accidentally.
-fn watch_scope(
-    deck: &Spacedeck,
-    hosts: &[spacedeck::Host],
-    grant: Option<crate::state::Grant>,
-) -> crate::resources::ResourceScope {
+fn watch_scope(deck: &Spacedeck, hosts: &[spacedeck::Host], grant: Option<Grant>) -> ResourceScope {
     let grant = match grant {
         Some(grant) => grant.as_str(),
         None if deck.is_http() => "http:unattributed",
         None => "stdio",
     };
-    crate::resources::ResourceScope::for_hosts(hosts, grant)
+    ResourceScope::for_hosts(hosts, grant)
 }
 
 /// Whether a tool declares itself read-only.
@@ -866,22 +903,18 @@ fn tool_is_read_only(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn profile_lookup_error(error: &spacedeck::sync::SyncError) -> ErrorData {
-    crate::operations::profile_lookup_error(error).into()
+pub(crate) fn profile_lookup_error(error: &SyncError) -> ErrorData {
+    operations::profile_lookup_error(error).into()
 }
 
 /// Keeps the compatibility `argv` field useful in a public plan without
 /// exposing profile escape hatches or a generated remote wrapper. Paths remain
 /// concrete for review; arbitrary rsync options stay represented by bounded
 /// placeholders.
-fn public_transfer_argv(
-    profile: &spacedeck::sync::SyncProfile,
-    transfer: &spacedeck::sync::Transfer,
-    dry_run: bool,
-) -> Vec<String> {
+fn public_transfer_argv(profile: &SyncProfile, transfer: &Transfer, dry_run: bool) -> Vec<String> {
     let path_count = match profile.direction {
-        spacedeck::sync::Direction::Push => profile.sources.len().checked_add(1),
-        spacedeck::sync::Direction::Pull => Some(2),
+        Direction::Push => profile.sources.len().checked_add(1),
+        Direction::Pull => Some(2),
     };
     let Some(path_count) = path_count else {
         return vec!["<redacted-transfer-argv>".to_owned()];
@@ -905,8 +938,7 @@ fn public_transfer_argv(
     for argument in &mut argv[separator - private_count..separator] {
         "<redacted-rsync-arg>".clone_into(argument);
     }
-    let wrapper_expected =
-        profile.mkpath && profile.direction == spacedeck::sync::Direction::Push && !dry_run;
+    let wrapper_expected = profile.mkpath && profile.direction == Direction::Push && !dry_run;
     if wrapper_expected {
         let wrapper_index = separator.saturating_sub(private_count + 1);
         if argv
@@ -929,6 +961,40 @@ pub use crate::resources::SCHEMA_URI as SCHEMA_RESOURCE_URI;
 pub use crate::resources::resource_manifest;
 /// Every resource template this face advertises.
 pub use crate::resources::template_manifest;
+use crate::resources::{ResourceScope, Watch};
+use crate::state::{FaceErrorKind, Grant, LegacyWatcherError, RunTargets};
+use crate::watch::{
+    WatchControlRequest, WatchError, WatchStartAnswer, WatchStartRequest, WatchStatus,
+    WatchStatusRequest,
+};
+use crate::workflow::{
+    ControlAnswer, ControlArgs, CopyAnswer, QueryAnswer, QueryArgs, SubmitAnswer,
+};
+use crate::{operations, prompts, resources, state, watch, workflow};
+#[cfg(feature = "http")]
+use axum::http::request::Parts;
+use rmcp::model::{
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities,
+    ContentBlock, ExperimentalCapabilities, GetPromptRequestParams, GetPromptResponse,
+    InitializeRequestParams, JsonObject, ListPromptsResult, ListToolsResult,
+    ResourceUpdatedNotificationParam, ResultType, Tool,
+};
+use rmcp::service::{RequestContext, SubscriptionContext};
+use rmcp::{RoleServer, model};
+use serde::Serialize;
+use spacedeck::audit::ClientRecord;
+use spacedeck::ops::ReadBounds;
+use spacedeck::sync::{Direction, SyncError, SyncProfile, Transfer};
+use spacedeck::transport::Transport;
+use spacedeck::{audit, contract, exec, jobs, launch, ops, sync, transport};
+use std::io::{ErrorKind, Write};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+use std::{error, io, task};
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::{io as tokio_io, time};
 
 /// The complete MCP tool catalog, without starting a server or touching a
 /// fleet.
@@ -939,7 +1005,7 @@ pub use crate::resources::template_manifest;
 /// runtime by each tool's `read_only_hint`; generated references still describe
 /// the complete contract.
 #[must_use]
-pub fn tool_manifest() -> Vec<rmcp::model::Tool> {
+pub fn tool_manifest() -> Vec<Tool> {
     Spacedeck::tool_router().list_all()
 }
 
@@ -959,9 +1025,9 @@ impl ServerHandler for Spacedeck {
     // anyone remembering to. The body is what the macro would have written.
     async fn call_tool(
         &self,
-        request: rmcp::model::CallToolRequestParams,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
         let router = Self::tool_router();
         // Only a successful call to a known router entry is counted. The name
         // is the client's text, and the counter's file is line-oriented: a
@@ -1002,20 +1068,20 @@ impl ServerHandler for Spacedeck {
         // Both: this crate's `CLIENT`, which tool bodies read, and the core's
         // `ACTOR`, which is what `AuditLog::append` stamps every record with
         // whatever face wrote it.
-        let call = spacedeck::audit::ACTOR.scope(
+        let call = audit::ACTOR.scope(
             client.clone(),
-            crate::state::CLIENT.scope(client, router.call(tcc)),
+            state::CLIENT.scope(client, router.call(tcc)),
         );
         let result = match grant {
             // In scope so the record says which token acted, stamped in the
             // one place records are written.
-            Some(grant) => crate::state::GRANT.scope(grant, call).await,
+            Some(grant) => state::GRANT.scope(grant, call).await,
             None => call.await,
         };
         let result = coded_tool_result(result);
         if router.get(&tool_name).is_some()
             && result.as_ref().is_ok_and(|answer| {
-                if let rmcp::model::CallToolResponse::Complete(result) = answer {
+                if let CallToolResponse::Complete(result) = answer {
                     !result.is_error.unwrap_or(false)
                 } else {
                     true
@@ -1034,12 +1100,12 @@ impl ServerHandler for Spacedeck {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
         let grant = require_http_grant(self, &context)?;
         let supports_cache_hints = context
             .protocol_version()
-            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+            .is_some_and(|version| version >= model::ProtocolVersion::V_2026_07_28);
         let mut tools = tool_manifest();
         if !self.may_mutate_with(grant) {
             tools.retain(|tool| {
@@ -1054,12 +1120,12 @@ impl ServerHandler for Spacedeck {
         // read; sharing that filtered response could give another caller the
         // wrong tool set, so an HTTP catalog is private to its client.
         let cache_scope = if self.is_http() {
-            supports_cache_hints.then_some(rmcp::model::CacheScope::Private)
+            supports_cache_hints.then_some(CacheScope::Private)
         } else {
-            supports_cache_hints.then_some(rmcp::model::CacheScope::Public)
+            supports_cache_hints.then_some(CacheScope::Public)
         };
-        Ok(rmcp::model::ListToolsResult {
-            result_type: Some(rmcp::model::ResultType::COMPLETE),
+        Ok(ListToolsResult {
+            result_type: Some(ResultType::COMPLETE),
             tools,
             meta: None,
             next_cursor: None,
@@ -1075,32 +1141,30 @@ impl ServerHandler for Spacedeck {
     async fn list_prompts(
         &self,
         _request: Option<PaginatedRequestParams>,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ListPromptsResult, ErrorData> {
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
         require_http_grant(self, &context)?;
         self.note_usage(Face::Mcp, "prompts/list");
-        Ok(rmcp::model::ListPromptsResult::with_all_items(
-            crate::prompts::prompt_manifest(),
-        ))
+        Ok(ListPromptsResult::with_all_items(prompts::prompt_manifest()))
     }
 
     async fn get_prompt(
         &self,
-        request: rmcp::model::GetPromptRequestParams,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::GetPromptResponse, ErrorData> {
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
         require_http_grant(self, &context)?;
         // The point of the counter is to say which parts of this face anyone
         // actually uses, and a prompt nobody types is a paragraph to delete
         // rather than to maintain.
         self.note_usage(Face::Mcp, "prompt");
-        Ok(crate::prompts::render(&request.name, request.arguments.as_ref())?.into())
+        Ok(prompts::render(&request.name, request.arguments.as_ref())?.into())
     }
 
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         require_http_grant(self, &context)?;
         self.note_usage(Face::Mcp, "resources/list");
@@ -1108,34 +1172,34 @@ impl ServerHandler for Spacedeck {
         // names the fleet's resources, so it is the client's to cache and
         // nobody else's.
         Ok(ListResourcesResult::with_all_items(resource_manifest())
-            .with_ttl_ms(crate::resources::freshness(
-                crate::resources::SCHEMA_URI,
+            .with_ttl_ms(resources::freshness(
+                resources::SCHEMA_URI,
                 self.config().defaults.sampler_ttl,
             ))
-            .with_cache_scope(crate::resources::CACHE_SCOPE))
+            .with_cache_scope(resources::CACHE_SCOPE))
     }
 
     async fn list_resource_templates(
         &self,
         _request: Option<PaginatedRequestParams>,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         require_http_grant(self, &context)?;
         self.note_usage(Face::Mcp, "resources/templates");
         Ok(
             ListResourceTemplatesResult::with_all_items(template_manifest())
-                .with_ttl_ms(crate::resources::freshness(
-                    crate::resources::SCHEMA_URI,
+                .with_ttl_ms(resources::freshness(
+                    resources::SCHEMA_URI,
                     self.config().defaults.sampler_ttl,
                 ))
-                .with_cache_scope(crate::resources::CACHE_SCOPE),
+                .with_cache_scope(resources::CACHE_SCOPE),
         )
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         require_http_grant(self, &context)?;
         self.note_usage(Face::Mcp, "resources/read");
@@ -1144,7 +1208,7 @@ impl ServerHandler for Spacedeck {
         // (SEP-2549): the sampler's own window for the fleet, the watcher's
         // cadence for the jobs and a log, and the client alone in every case,
         // because each of these names hosts.
-        let ttl_ms = crate::resources::freshness(&request.uri, self.config().defaults.sampler_ttl);
+        let ttl_ms = resources::freshness(&request.uri, self.config().defaults.sampler_ttl);
         Ok(
             ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
                 uri: request.uri,
@@ -1153,7 +1217,7 @@ impl ServerHandler for Spacedeck {
                 meta: None,
             }])
             .with_ttl_ms(ttl_ms)
-            .with_cache_scope(crate::resources::CACHE_SCOPE)
+            .with_cache_scope(resources::CACHE_SCOPE)
             .into(),
         )
     }
@@ -1164,11 +1228,11 @@ impl ServerHandler for Spacedeck {
     async fn subscribe(
         &self,
         request: SubscribeRequestParams,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
         let grant = require_http_grant(self, &context)?;
         self.note_usage(Face::Mcp, "resources/subscribe");
-        if !crate::resources::is_known(&request.uri) {
+        if !resources::is_known(&request.uri) {
             return Err(ErrorData::resource_not_found(
                 format!("no resource at {}", request.uri),
                 None,
@@ -1180,11 +1244,11 @@ impl ServerHandler for Spacedeck {
         let scope = watch_scope(self, &hosts, grant);
         let key = session_key(&context)?;
         let deck = self.clone();
-        let peer = context.peer.clone();
+        let peer = context.peer;
         let uri = request.uri.clone();
         let poller = self.resource_poller();
         let handle = tokio::spawn(async move {
-            let mut watch = crate::resources::Watch::over_with(vec![uri], poller, scope);
+            let mut watch = Watch::over_with(vec![uri], poller, scope);
             loop {
                 // A cloned peer keeps the request's handle alive, but its
                 // channel reports the owning MCP service's disconnect. Check
@@ -1193,20 +1257,17 @@ impl ServerHandler for Spacedeck {
                 if peer.is_transport_closed() {
                     return;
                 }
-                tokio::time::sleep(crate::resources::WATCH_INTERVAL).await;
+                time::sleep(resources::WATCH_INTERVAL).await;
                 if peer.is_transport_closed() {
                     return;
                 }
                 for changed in watch.tick(&deck).await {
-                    let param = rmcp::model::ResourceUpdatedNotificationParam::new(changed);
+                    let param = ResourceUpdatedNotificationParam::new(changed);
                     // The peer's notification channel is finite. A client
                     // that stops draining it must not retain a watcher and its
                     // polling work forever.
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(1),
-                        peer.notify_resource_updated(param),
-                    )
-                    .await
+                    match time::timeout(Duration::from_secs(1), peer.notify_resource_updated(param))
+                        .await
                     {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) | Err(_) => return,
@@ -1216,34 +1277,32 @@ impl ServerHandler for Spacedeck {
         });
         match self.try_add_watcher_checked(key, request.uri, handle) {
             Ok(_) => Ok(()),
-            Err(crate::state::LegacyWatcherError::Unavailable) => Err(ErrorData::from(
-                crate::watch::registry_error(crate::watch::WatchError::Unavailable),
-            )),
-            Err(crate::state::LegacyWatcherError::Capacity) => Err(ErrorData::internal_error(
+            Err(LegacyWatcherError::Unavailable) => Err(ErrorData::from(watch::registry_error(
+                WatchError::Unavailable,
+            ))),
+            Err(LegacyWatcherError::Capacity) => Err(ErrorData::internal_error(
                 format!(
                     "resource subscription limit reached ({})",
-                    crate::state::MAX_LEGACY_WATCHERS
+                    state::MAX_LEGACY_WATCHERS
                 ),
                 None,
             )),
-            Err(crate::state::LegacyWatcherError::GenerationExhausted) => {
-                Err(ErrorData::internal_error(
-                    "resource subscription generation exhausted",
-                    Some(serde_json::json!({"code": "internal"})),
-                ))
-            }
+            Err(LegacyWatcherError::GenerationExhausted) => Err(ErrorData::internal_error(
+                "resource subscription generation exhausted",
+                Some(serde_json::json!({"code": "internal"})),
+            )),
         }
     }
 
     async fn unsubscribe(
         &self,
         request: UnsubscribeRequestParams,
-        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
         require_http_grant(self, &context)?;
         self.note_usage(Face::Mcp, "resources/unsubscribe");
         self.try_remove_watcher_checked(session_key(&context)?, &request.uri)
-            .map_err(crate::watch::registry_error)
+            .map_err(watch::registry_error)
             .map_err(ErrorData::from)
     }
 
@@ -1256,8 +1315,8 @@ impl ServerHandler for Spacedeck {
             .as_ref()
             .into_iter()
             .flatten()
-            .filter(|uri| crate::resources::is_known(uri))
-            .take(crate::resources::MAX_SUBSCRIPTION_URIS)
+            .filter(|uri| resources::is_known(uri))
+            .take(resources::MAX_SUBSCRIPTION_URIS)
             .cloned()
             .collect();
         Some(
@@ -1267,7 +1326,7 @@ impl ServerHandler for Spacedeck {
         )
     }
 
-    async fn listen(&self, context: rmcp::service::SubscriptionContext) -> Result<(), ErrorData> {
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
         require_http_grant(self, context.request_context())?;
         self.note_usage(Face::Mcp, "resources/listen");
         // A subscription without an initialized peer has no stable session
@@ -1283,18 +1342,18 @@ impl ServerHandler for Spacedeck {
             .hosts("@all")
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let scope = watch_scope(self, &hosts, grant_of(context.request_context()));
-        let mut watch = crate::resources::Watch::over_with(uris, self.resource_poller(), scope);
+        let mut watch = Watch::over_with(uris, self.resource_poller(), scope);
         loop {
             tokio::select! {
                 () = context.cancelled() => return Ok(()),
-                () = tokio::time::sleep(crate::resources::WATCH_INTERVAL) => {}
+                () = time::sleep(resources::WATCH_INTERVAL) => {}
             }
             for changed in watch.tick(self).await {
                 // A subscription sink is client-owned backpressure. Bound a
                 // blocked notification so a peer that stopped draining does
                 // not retain this watcher and its polling work forever.
-                let notified = tokio::time::timeout(
-                    std::time::Duration::from_secs(1),
+                let notified = time::timeout(
+                    Duration::from_secs(1),
                     context.sink().notify_resource_updated(changed),
                 )
                 .await;
@@ -1317,7 +1376,7 @@ impl ServerHandler for Spacedeck {
             .enable_resources()
             .enable_resources_subscribe()
             .build();
-        let mut experimental = rmcp::model::ExperimentalCapabilities::new();
+        let mut experimental = ExperimentalCapabilities::new();
         experimental.insert(SAFETY_CAPABILITY.to_owned(), safety_capability());
         capabilities.experimental = Some(experimental);
         info.capabilities = capabilities;
@@ -1393,15 +1452,15 @@ impl ServerHandler for Spacedeck {
 ///   class implies: `invalid_arguments` for `invalid_params`, `internal` for
 ///   anything else. A refusal that already names a code keeps it.
 fn coded_tool_result(
-    result: Result<rmcp::model::CallToolResponse, ErrorData>,
-) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+    result: Result<CallToolResponse, ErrorData>,
+) -> Result<CallToolResponse, ErrorData> {
     match result {
-        Ok(rmcp::model::CallToolResponse::Complete(mut answer)) => {
+        Ok(CallToolResponse::Complete(mut answer)) => {
             if answer.is_error.unwrap_or(false) && answer.structured_content.is_none() {
                 if let Some(message) = argument_refusal(&answer) {
-                    answer.content = vec![rmcp::model::ContentBlock::text(format!(
+                    answer.content = vec![ContentBlock::text(format!(
                         "{}: {message}",
-                        spacedeck::contract::ErrorCode::InvalidArguments
+                        contract::ErrorCode::InvalidArguments
                     ))];
                 }
             } else if answer.structured_content.as_ref().is_some_and(|body| {
@@ -1411,7 +1470,7 @@ fn coded_tool_result(
                 answer.is_error = Some(true);
             }
             keep_within_answer_budget(&mut answer);
-            Ok(rmcp::model::CallToolResponse::Complete(answer))
+            Ok(CallToolResponse::Complete(answer))
         }
         Ok(answer) => Ok(answer),
         Err(error) => Err(with_error_code(error)),
@@ -1432,7 +1491,7 @@ const ANSWER_BUDGET_BYTES: usize = 15 * 1024 * 1024;
 /// a message no official client would read. The structured content is the
 /// contract and stays whole; the text says where to read it. A result with
 /// no structured content keeps its text, since nothing else carries it.
-fn keep_within_answer_budget(answer: &mut rmcp::model::CallToolResult) {
+fn keep_within_answer_budget(answer: &mut CallToolResult) {
     if answer.structured_content.is_none() {
         return;
     }
@@ -1440,7 +1499,7 @@ fn keep_within_answer_budget(answer: &mut rmcp::model::CallToolResult) {
     if result_bytes <= ANSWER_BUDGET_BYTES {
         return;
     }
-    answer.content = vec![rmcp::model::ContentBlock::text(
+    answer.content = vec![ContentBlock::text(
         serde_json::json!({
             "notice": "text_omitted",
             "read": "structuredContent",
@@ -1452,14 +1511,14 @@ fn keep_within_answer_budget(answer: &mut rmcp::model::CallToolResult) {
 }
 
 /// The length of a value's compact JSON, counted without building it.
-fn serialized_len(value: &impl serde::Serialize) -> usize {
+fn serialized_len(value: &impl Serialize) -> usize {
     struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0 += bytes.len();
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
@@ -1476,7 +1535,7 @@ fn serialized_len(value: &impl serde::Serialize) -> usize {
 ///
 /// Recognised by rmcp's own prefix, which is the only mark the router leaves:
 /// a tool that returns `isError` for a reason of its own is left alone.
-fn argument_refusal(answer: &rmcp::model::CallToolResult) -> Option<String> {
+fn argument_refusal(answer: &CallToolResult) -> Option<String> {
     let [content] = answer.content.as_slice() else {
         return None;
     };
@@ -1504,10 +1563,10 @@ fn omit_compatibility_aliases(text: &str) -> String {
     if !fields.contains(&"`plan_only`") {
         return text.to_owned();
     }
-    let fields = fields
+    let fields: Vec<_> = fields
         .into_iter()
         .filter(|field| *field != "`plan_only`")
-        .collect::<Vec<_>>();
+        .collect();
     if fields.is_empty() {
         return text.to_owned();
     }
@@ -1524,10 +1583,10 @@ fn with_error_code(mut error: ErrorData) -> ErrorData {
     if has_code {
         return error;
     }
-    let code = if error.code == rmcp::model::ErrorCode::INVALID_PARAMS {
-        spacedeck::contract::ErrorCode::InvalidArguments
+    let code = if error.code == model::ErrorCode::INVALID_PARAMS {
+        contract::ErrorCode::InvalidArguments
     } else {
-        spacedeck::contract::ErrorCode::Internal
+        contract::ErrorCode::Internal
     };
     match &mut error.data {
         Some(Value::Object(fields)) => {
@@ -1544,13 +1603,11 @@ fn with_error_code(mut error: ErrorData) -> ErrorData {
 
 /// One connection's key for its watchers: the peer's own initialise record,
 /// which every request of a session shares and no other session does.
-fn session_key(
-    context: &rmcp::service::RequestContext<rmcp::RoleServer>,
-) -> Result<usize, ErrorData> {
+fn session_key(context: &RequestContext<RoleServer>) -> Result<usize, ErrorData> {
     context
         .peer
         .peer_info()
-        .map(|info| std::sync::Arc::as_ptr(&info) as usize)
+        .map(|info| Arc::as_ptr(&info) as usize)
         .ok_or_else(|| {
             ErrorData::invalid_params(
                 "resource subscriptions require an initialized MCP session",
@@ -1564,7 +1621,7 @@ fn session_key(
 /// The protocol is what the two sides settled on: the client's own version
 /// when this server knows it, and otherwise the newest version that still has
 /// an `initialize` handshake, which is the negotiation `rmcp` performs there.
-fn client_record(info: &rmcp::model::InitializeRequestParams) -> spacedeck::audit::ClientRecord {
+fn client_record(info: &InitializeRequestParams) -> ClientRecord {
     let known = ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version);
     let protocol = if known {
         info.protocol_version.clone()
@@ -1578,7 +1635,7 @@ fn client_record(info: &rmcp::model::InitializeRequestParams) -> spacedeck::audi
         .map(|map| map.keys().cloned().collect())
         .unwrap_or_default();
     extensions.sort();
-    spacedeck::audit::ClientRecord {
+    ClientRecord {
         name: info.client_info.name.clone(),
         version: info.client_info.version.clone(),
         protocol: protocol.to_string(),
@@ -1595,7 +1652,7 @@ fn client_record(info: &rmcp::model::InitializeRequestParams) -> spacedeck::audi
 /// `experimental` is not
 /// listed — it carries whatever a client wants and has no agreed meaning — and
 /// neither are the extensions, which have a field of their own.
-fn declared_capabilities(capabilities: &rmcp::model::ClientCapabilities) -> Vec<String> {
+fn declared_capabilities(capabilities: &ClientCapabilities) -> Vec<String> {
     let mut declared = Vec::new();
     if let Some(elicitation) = &capabilities.elicitation {
         declared.push("elicitation".to_owned());
@@ -1625,7 +1682,7 @@ fn declared_capabilities(capabilities: &rmcp::model::ClientCapabilities) -> Vec<
 /// most triples TOML text (a non-ASCII character as a `\u` surrogate pair),
 /// so four times that ceiling leaves the envelope room and refuses nothing
 /// the core would take.
-const STDIO_LINE_BYTES: usize = 4 * spacedeck::launch::MANIFEST_FRAME_CEILING;
+const STDIO_LINE_BYTES: usize = 4 * launch::MANIFEST_FRAME_CEILING;
 
 /// Serves over stdio until the client disconnects.
 ///
@@ -1635,13 +1692,13 @@ const STDIO_LINE_BYTES: usize = 4 * spacedeck::launch::MANIFEST_FRAME_CEILING;
 /// # Errors
 ///
 /// Propagates transport failures from the MCP layer.
-pub async fn serve_stdio(server: Spacedeck) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn serve_stdio(server: Spacedeck) -> Result<(), Box<dyn error::Error>> {
     use rmcp::ServiceExt;
 
     let service = server
         .serve((
-            BoundedLines::new(tokio::io::stdin(), STDIO_LINE_BYTES),
-            tokio::io::stdout(),
+            BoundedLines::new(tokio_io::stdin(), STDIO_LINE_BYTES),
+            tokio_io::stdout(),
         ))
         .await?;
     service.waiting().await?;
@@ -1664,15 +1721,15 @@ impl<R> BoundedLines<R> {
     }
 }
 
-impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BoundedLines<R> {
+impl<R: AsyncRead + Unpin> AsyncRead for BoundedLines<R> {
     fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+        self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
-        std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
         let mut overlong = false;
         for &byte in &buf.filled()[before..] {
             if byte == b'\n' {
@@ -1686,15 +1743,15 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BoundedLines<R> {
             // A read that fails hands nothing on (the `AsyncRead` contract),
             // and the session ends here, so what this one read is dropped.
             buf.set_filled(before);
-            return std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Poll::Ready(Err(io::Error::new(
+                ErrorKind::InvalidData,
                 format!(
                     "an MCP message over stdio ran past {} bytes without a newline",
                     this.cap
                 ),
             )));
         }
-        std::task::Poll::Ready(Ok(()))
+        Poll::Ready(Ok(()))
     }
 }
 

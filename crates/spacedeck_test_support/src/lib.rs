@@ -22,10 +22,16 @@
 
 #![allow(clippy::panic, clippy::expect_used)]
 
+use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::io::ErrorKind;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{env, fs, io, process, str, thread};
 
 /// The state files spacedeck writes under `$XDG_STATE_HOME/spacedeck`: the
 /// audit log, the read-path counter and the ledger.
@@ -92,7 +98,7 @@ fn check_root(root: &Path, workspace: &Path) -> Result<(), String> {
 pub fn scratch_root() -> PathBuf {
     static ROOT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     match ROOT.get_or_init(|| {
-        let root = std::env::temp_dir();
+        let root = env::temp_dir();
         check_root(&root, &workspace_root()).map(|()| root)
     }) {
         Ok(root) => root.clone(),
@@ -102,12 +108,12 @@ pub fn scratch_root() -> PathBuf {
 
 /// Creates `dir` and its parents, and makes `dir` private to its owner.
 fn create_private(dir: &Path) {
-    std::fs::create_dir_all(dir)
+    fs::create_dir_all(dir)
         .unwrap_or_else(|error| panic!("cannot create {}: {error}", dir.display()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        fs::set_permissions(dir, Permissions::from_mode(0o700))
             .unwrap_or_else(|error| panic!("cannot restrict {}: {error}", dir.display()));
     }
 }
@@ -134,10 +140,10 @@ pub fn scratch(label: &str) -> PathBuf {
     );
 
     let n = SCRATCH_NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = scratch_root().join(format!("spacedeck-{label}-{}-{n}", std::process::id()));
-    match std::fs::remove_dir_all(&dir) {
+    let dir = scratch_root().join(format!("spacedeck-{label}-{}-{n}", process::id()));
+    match fs::remove_dir_all(&dir) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => panic!(
             "cannot clear stale scratch directory {}: {error}",
             dir.display()
@@ -172,8 +178,8 @@ pub fn sh_wait_for(quoted_path: &str, owner: u32) -> String {
 /// `LLVM_PROFILE_FILE` it writes `default_*.profraw` into its working
 /// directory, the crate, and its coverage is lost. Empty otherwise.
 #[must_use]
-pub fn coverage_profile() -> Option<(&'static str, std::ffi::OsString)> {
-    std::env::var_os("LLVM_PROFILE_FILE").map(|profile| ("LLVM_PROFILE_FILE", profile))
+pub fn coverage_profile() -> Option<(&'static str, OsString)> {
+    env::var_os("LLVM_PROFILE_FILE").map(|profile| ("LLVM_PROFILE_FILE", profile))
 }
 
 /// A [`scratch`] directory that is removed when its test succeeds.
@@ -207,7 +213,7 @@ impl ScratchDir {
     }
 }
 
-impl std::ops::Deref for ScratchDir {
+impl Deref for ScratchDir {
     type Target = Path;
 
     fn deref(&self) -> &Path {
@@ -221,20 +227,20 @@ impl AsRef<Path> for ScratchDir {
     }
 }
 
-impl AsRef<std::ffi::OsStr> for ScratchDir {
-    fn as_ref(&self) -> &std::ffi::OsStr {
+impl AsRef<OsStr> for ScratchDir {
+    fn as_ref(&self) -> &OsStr {
         self.path.as_os_str()
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if thread::panicking() {
             return;
         }
-        match std::fs::remove_dir_all(&self.path) {
+        match fs::remove_dir_all(&self.path) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => panic!(
                 "cannot remove scratch directory {}: {error}",
                 self.path.display()
@@ -367,10 +373,10 @@ impl Sentinels {
     #[must_use]
     pub fn capture_operator() -> Self {
         let mut bases = Vec::new();
-        if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+        if let Some(path) = env::var_os("XDG_STATE_HOME") {
             bases.push(PathBuf::from(path));
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = env::var_os("HOME") {
             bases.push(PathBuf::from(home).join(".local/state"));
         }
         bases.sort();
@@ -499,9 +505,9 @@ pub fn assert_audited(state_home: &Path) {
 /// `NotFound`; a scan over every process on a busy machine meets that often
 /// enough to fail a quiescence check that has just passed.
 #[must_use]
-pub fn process_gone(error: &std::io::Error) -> bool {
+pub fn process_gone(error: &io::Error) -> bool {
     const ESRCH: i32 = 3;
-    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+    error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
 }
 
 /// A process's run state and process group, from its `/proc/<pid>/stat`
@@ -552,13 +558,13 @@ fn fields_after_command(stat: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
 
 /// A `stat` field that holds a `pid_t`, which is signed.
 fn pid_field(field: &[u8]) -> Option<i32> {
-    std::str::from_utf8(field).ok()?.parse().ok()
+    str::from_utf8(field).ok()?.parse().ok()
 }
 
 fn read(path: &Path) -> Option<Vec<u8>> {
-    match std::fs::read(path) {
+    match fs::read(path) {
         Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => panic!("cannot read state sentinel {}: {error}", path.display()),
     }
 }
@@ -567,6 +573,20 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::fs::File;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(target_os = "linux")]
+    use std::io;
+    #[cfg(target_os = "linux")]
+    use std::io::ErrorKind;
+    use std::panic::UnwindSafe;
+    #[cfg(unix)]
+    use std::process::Child;
+    #[cfg(unix)]
+    use std::time::Duration;
+    use std::{env, fs, panic, process, thread};
 
     #[cfg(unix)]
     #[test]
@@ -575,17 +595,17 @@ mod tests {
         let marker = dir.join("marker");
         let quoted = format!("'{}'", marker.display());
         let run = |owner: u32| {
-            std::process::Command::new("sh")
+            Command::new("sh")
                 .args(["-c", &format!("{}\nexit 0\n", sh_wait_for(&quoted, owner))])
                 .spawn()
                 .unwrap()
         };
-        let finish = |mut child: std::process::Child| {
+        let finish = |mut child: Child| {
             for _ in 0..500 {
                 if let Some(status) = child.try_wait().unwrap() {
                     return status.code();
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(10));
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -594,16 +614,16 @@ mod tests {
 
         // An owner that has exited and been reaped: nobody will ever write
         // the marker, so the loop gives up instead of polling forever.
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let mut gone = Command::new("true").spawn().unwrap();
         let owner = gone.id();
         gone.wait().unwrap();
         assert_eq!(finish(run(owner)), Some(OWNER_GONE_EXIT));
 
         // A living owner: the loop waits, and ends when the marker appears.
-        let mut waiting = run(std::process::id());
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut waiting = run(process::id());
+        thread::sleep(Duration::from_millis(50));
         assert!(waiting.try_wait().unwrap().is_none(), "it waits");
-        std::fs::write(&marker, b"").unwrap();
+        fs::write(&marker, b"").unwrap();
         assert_eq!(finish(waiting), Some(0));
     }
 
@@ -611,27 +631,27 @@ mod tests {
     fn a_scratch_dir_goes_with_a_passing_test_and_stays_after_a_failing_one() {
         let passed = ScratchDir::new("guard-pass");
         let path = passed.path().to_path_buf();
-        std::fs::create_dir(passed.join("nested")).unwrap();
-        std::fs::write(passed.join("nested").join("file"), b"x").unwrap();
+        fs::create_dir(passed.join("nested")).unwrap();
+        fs::write(passed.join("nested").join("file"), b"x").unwrap();
         drop(passed);
         assert!(!path.exists(), "{}", path.display());
 
         // Removed by the test itself already: nothing left to do.
         let gone = ScratchDir::new("guard-gone");
-        std::fs::remove_dir_all(gone.path()).unwrap();
+        fs::remove_dir_all(gone.path()).unwrap();
         drop(gone);
 
-        let kept = std::thread::spawn(|| {
+        let kept = thread::spawn(|| {
             let failed = ScratchDir::new("guard-fail");
             let path = failed.path().to_path_buf();
-            std::fs::write(failed.join("evidence"), b"x").unwrap();
-            std::panic::resume_unwind(Box::new(path));
+            fs::write(failed.join("evidence"), b"x").unwrap();
+            panic::resume_unwind(Box::new(path));
         })
         .join()
         .expect_err("the fixture's test failed");
         let kept = kept.downcast::<PathBuf>().unwrap();
         assert!(kept.join("evidence").is_file(), "{}", kept.display());
-        std::fs::remove_dir_all(&*kept).unwrap();
+        fs::remove_dir_all(&*kept).unwrap();
     }
 
     /// The race a `/proc` scan meets: the stat file opened while the process
@@ -642,18 +662,14 @@ mod tests {
         use std::io::Read;
 
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let mut stat = std::fs::File::open(format!("/proc/{}/stat", child.id())).unwrap();
+        let mut stat = File::open(format!("/proc/{}/stat", child.id())).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         let error = stat.read_to_end(&mut Vec::new()).unwrap_err();
-        assert_ne!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        assert_ne!(error.kind(), ErrorKind::NotFound, "{error}");
         assert!(process_gone(&error), "{error}");
-        assert!(process_gone(&std::io::Error::from(
-            std::io::ErrorKind::NotFound
-        )));
-        assert!(!process_gone(&std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied
-        )));
+        assert!(process_gone(&io::Error::from(ErrorKind::NotFound)));
+        assert!(!process_gone(&io::Error::from(ErrorKind::PermissionDenied)));
     }
 
     #[test]
@@ -723,41 +739,47 @@ mod tests {
         let (a, b) = (scratch("support-test"), scratch("support-test"));
         assert_ne!(a, b);
         assert!(a.starts_with(scratch_root()));
-        assert!(std::fs::read_dir(&a).unwrap().next().is_none());
+        assert!(fs::read_dir(&a).unwrap().next().is_none());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            let mode = fs::metadata(&a).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
-        let _ = std::fs::remove_dir_all(a);
-        let _ = std::fs::remove_dir_all(b);
+        let _ = fs::remove_dir_all(a);
+        let _ = fs::remove_dir_all(b);
     }
 
     #[test]
     fn scratch_rejects_path_labels_before_cleanup() {
-        if std::env::var_os("SPACEDECK_SCRATCH_LABEL_CHILD").is_some() {
+        if env::var_os("SPACEDECK_SCRATCH_LABEL_CHILD").is_some() {
             // The first malicious label resolves to this sentinel inside the
             // child process's private TMPDIR. It is outside the intended
             // `spacedeck-target` subdirectory, but cannot escape the fixture.
-            std::fs::create_dir(scratch_root().join("spacedeck-target")).unwrap();
-            let sentinel = scratch_root().join(format!("sentinel-{}-0", std::process::id()));
-            std::fs::create_dir(&sentinel).unwrap();
-            std::fs::write(sentinel.join("keep"), b"private fixture sentinel").unwrap();
+            fs::create_dir(scratch_root().join("spacedeck-target")).unwrap();
+            let sentinel = scratch_root().join(format!("sentinel-{}-0", process::id()));
+            fs::create_dir(&sentinel).unwrap();
+            fs::write(sentinel.join("keep"), b"private fixture sentinel").unwrap();
 
-            let rejected = std::panic::catch_unwind(|| scratch("target/../sentinel"));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test asserts that this call panics"
+            )]
+            let rejected = panic::catch_unwind(|| scratch("target/../sentinel"));
             assert!(rejected.is_err(), "path traversal label must be rejected");
             assert_eq!(
-                std::fs::read(sentinel.join("keep")).unwrap(),
+                fs::read(sentinel.join("keep")).unwrap(),
                 b"private fixture sentinel",
                 "validation must happen before cleanup"
             );
 
             for label in ["nested/label", "..", "/absolute/path"] {
-                assert!(
-                    std::panic::catch_unwind(|| scratch(label)).is_err(),
-                    "path label {label:?} must be rejected"
-                );
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the test asserts that this call panics"
+                )]
+                let rejected = panic::catch_unwind(|| scratch(label));
+                assert!(rejected.is_err(), "path label {label:?} must be rejected");
             }
 
             let ordinary = scratch("ordinary-label");
@@ -769,13 +791,13 @@ mod tests {
                     .to_string_lossy()
                     .starts_with("spacedeck-ordinary-label-")
             );
-            let _ = std::fs::remove_dir_all(ordinary);
-            std::fs::write(scratch_root().join("child-completed"), b"completed").unwrap();
+            let _ = fs::remove_dir_all(ordinary);
+            fs::write(scratch_root().join("child-completed"), b"completed").unwrap();
             return;
         }
 
         let fixture = scratch("scratch-label-validation");
-        let status = Command::new(std::env::current_exe().unwrap())
+        let status = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
                 "tests::scratch_rejects_path_labels_before_cleanup",
@@ -787,8 +809,8 @@ mod tests {
             .env("TMPDIR", &fixture)
             .status()
             .unwrap();
-        let completion = std::fs::read(fixture.join("child-completed")).ok();
-        let _ = std::fs::remove_dir_all(&fixture);
+        let completion = fs::read(fixture.join("child-completed")).ok();
+        let _ = fs::remove_dir_all(&fixture);
         assert_eq!(completion.as_deref(), Some(&b"completed"[..]));
         assert!(status.success(), "isolated scratch label check failed");
     }
@@ -798,7 +820,7 @@ mod tests {
     fn scratch_fails_closed_when_stale_contents_cannot_be_removed() {
         use std::os::unix::fs::PermissionsExt;
 
-        if std::env::var_os("SPACEDECK_SCRATCH_CLEANUP_CHILD").is_some() {
+        if env::var_os("SPACEDECK_SCRATCH_CLEANUP_CHILD").is_some() {
             let root = scratch_root();
 
             // Confirm this process cannot remove a directory without search
@@ -806,13 +828,12 @@ mod tests {
             // reported as an explicit skip rather than a false regression pass.
             let probe = root.join("cleanup-permission-probe");
             let probe_child = probe.join("locked");
-            std::fs::create_dir_all(&probe_child).unwrap();
-            std::fs::set_permissions(&probe_child, std::fs::Permissions::from_mode(0o0)).unwrap();
-            let blocked = std::fs::remove_dir_all(&probe).is_err();
+            fs::create_dir_all(&probe_child).unwrap();
+            fs::set_permissions(&probe_child, Permissions::from_mode(0o0)).unwrap();
+            let blocked = fs::remove_dir_all(&probe).is_err();
             if blocked {
-                std::fs::set_permissions(&probe_child, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
-                std::fs::remove_dir_all(&probe).expect("permission probe cleanup must succeed");
+                fs::set_permissions(&probe_child, Permissions::from_mode(0o700)).unwrap();
+                fs::remove_dir_all(&probe).expect("permission probe cleanup must succeed");
             }
             if !blocked {
                 eprintln!(
@@ -822,35 +843,39 @@ mod tests {
                     !probe.exists(),
                     "privileged process must have removed the permission probe"
                 );
-                std::fs::write(root.join("cleanup-result"), b"skipped-root").unwrap();
+                fs::write(root.join("cleanup-result"), b"skipped-root").unwrap();
                 return;
             }
 
-            let stale = root.join(format!("spacedeck-cleanup-stale-{}-0", std::process::id()));
+            let stale = root.join(format!("spacedeck-cleanup-stale-{}-0", process::id()));
             let locked = stale.join("locked");
-            std::fs::create_dir_all(&locked).unwrap();
-            std::fs::write(locked.join("keep"), b"stale contents").unwrap();
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+            fs::create_dir_all(&locked).unwrap();
+            fs::write(locked.join("keep"), b"stale contents").unwrap();
+            fs::set_permissions(&locked, Permissions::from_mode(0o0)).unwrap();
 
-            let result = std::panic::catch_unwind(|| scratch("cleanup-stale"));
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the fixture must clean up even when the checked code panics"
+            )]
+            let result = panic::catch_unwind(|| scratch("cleanup-stale"));
+            fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
             assert!(
                 result.is_err(),
                 "scratch must reject failed stale-directory cleanup"
             );
             assert_eq!(
-                std::fs::read(locked.join("keep")).unwrap(),
+                fs::read(locked.join("keep")).unwrap(),
                 b"stale contents",
                 "failed cleanup must not return a path that reuses stale contents"
             );
-            std::fs::remove_dir_all(&stale).expect("stale fixture cleanup must succeed");
-            std::fs::write(root.join("cleanup-result"), b"verified").unwrap();
+            fs::remove_dir_all(&stale).expect("stale fixture cleanup must succeed");
+            fs::write(root.join("cleanup-result"), b"verified").unwrap();
             eprintln!("verified stale scratch cleanup rejection marker");
             return;
         }
 
         let fixture = scratch("scratch-cleanup-regression");
-        let status = Command::new(std::env::current_exe().unwrap())
+        let status = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
                 "tests::scratch_fails_closed_when_stale_contents_cannot_be_removed",
@@ -862,8 +887,8 @@ mod tests {
             .env("TMPDIR", &fixture)
             .status()
             .unwrap();
-        let result = std::fs::read(fixture.join("cleanup-result")).ok();
-        std::fs::remove_dir_all(&fixture).expect("scratch cleanup fixture removal must succeed");
+        let result = fs::read(fixture.join("cleanup-result")).ok();
+        fs::remove_dir_all(&fixture).expect("scratch cleanup fixture removal must succeed");
         assert!(status.success(), "isolated scratch cleanup check failed");
         assert!(
             result.as_deref() == Some(&b"verified"[..])
@@ -893,11 +918,15 @@ mod tests {
                 .any(|(key, value)| *key == "SPACEDECK_CONFIG" && value.is_none()),
             "SPACEDECK_CONFIG must be removed"
         );
-        let _ = std::fs::remove_dir_all(env.root());
+        let _ = fs::remove_dir_all(env.root());
     }
 
-    fn panic_message(check: impl FnOnce() + std::panic::UnwindSafe) -> Option<String> {
-        let payload = std::panic::catch_unwind(check).err()?;
+    fn panic_message(check: impl FnOnce() + UnwindSafe) -> Option<String> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test asserts that this call panics"
+        )]
+        let payload = panic::catch_unwind(check).err()?;
         payload.downcast_ref::<String>().cloned().or_else(|| {
             payload
                 .downcast_ref::<&str>()
@@ -913,7 +942,7 @@ mod tests {
             panic_message(|| assert_audited(&state_home)).expect("an absent audit log must panic");
         let path = state_home.join("spacedeck/audit.jsonl");
         assert!(message.contains(&path.display().to_string()), "{message}");
-        let _ = std::fs::remove_dir_all(env.root());
+        let _ = fs::remove_dir_all(env.root());
     }
 
     #[test]
@@ -921,44 +950,44 @@ mod tests {
         let env = PrivateEnv::new("support-audited");
         let state_home = env.state_home();
         let path = state_home.join("spacedeck/audit.jsonl");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         for contents in ["", "\n\n"] {
-            std::fs::write(&path, contents).unwrap();
+            fs::write(&path, contents).unwrap();
             let message = panic_message(|| assert_audited(&state_home))
                 .unwrap_or_else(|| panic!("audit log {contents:?} must panic"));
             assert!(message.contains(&path.display().to_string()), "{message}");
         }
-        let _ = std::fs::remove_dir_all(env.root());
+        let _ = fs::remove_dir_all(env.root());
     }
 
     #[test]
     fn one_audit_record_is_evidence() {
         let env = PrivateEnv::new("support-audited");
         let state = env.state_home().join("spacedeck");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join("audit.jsonl"), "{\"action\":\"run\"}\n").unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("audit.jsonl"), "{\"action\":\"run\"}\n").unwrap();
         assert_audited(&env.state_home());
-        let _ = std::fs::remove_dir_all(env.root());
+        let _ = fs::remove_dir_all(env.root());
     }
 
     #[test]
     fn sentinels_name_written_created_and_removed_files() {
         let env = PrivateEnv::new("support-sentinels");
         let state = env.state_home().join("spacedeck");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join("audit.jsonl"), "one\n").unwrap();
-        std::fs::write(state.join("ledger.jsonl"), "kept\n").unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("audit.jsonl"), "one\n").unwrap();
+        fs::write(state.join("ledger.jsonl"), "kept\n").unwrap();
         let sentinels = env.sentinels();
         sentinels.assert_unchanged();
 
-        std::fs::write(state.join("audit.jsonl"), "one\ntwo\n").unwrap();
-        std::fs::write(state.join("usage.tsv"), "new\n").unwrap();
-        std::fs::remove_file(state.join("ledger.jsonl")).unwrap();
+        fs::write(state.join("audit.jsonl"), "one\ntwo\n").unwrap();
+        fs::write(state.join("usage.tsv"), "new\n").unwrap();
+        fs::remove_file(state.join("ledger.jsonl")).unwrap();
         assert_eq!(
             sentinels.changed(),
             ["audit.jsonl", "usage.tsv", "ledger.jsonl"].map(|name| state.join(name))
         );
-        let _ = std::fs::remove_dir_all(env.root());
+        let _ = fs::remove_dir_all(env.root());
     }
 
     /// Another session on the account appends records; nothing but an
@@ -967,24 +996,29 @@ mod tests {
     fn sentinels_tell_an_append_from_a_rewrite() {
         let env = PrivateEnv::new("support-sentinels-append");
         let state = env.state_home().join("spacedeck");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join("audit.jsonl"), "one\n").unwrap();
-        std::fs::write(state.join("ledger.jsonl"), "kept\n").unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("audit.jsonl"), "one\n").unwrap();
+        fs::write(state.join("ledger.jsonl"), "kept\n").unwrap();
         let sentinels = env.sentinels();
 
-        std::fs::write(state.join("audit.jsonl"), "one\ntwo\n").unwrap();
-        std::fs::write(state.join("usage.tsv"), "new\n").unwrap();
+        fs::write(state.join("audit.jsonl"), "one\ntwo\n").unwrap();
+        fs::write(state.join("usage.tsv"), "new\n").unwrap();
         assert_eq!(sentinels.rewritten(), Vec::<PathBuf>::new());
         sentinels.assert_only_appended();
 
-        std::fs::write(state.join("audit.jsonl"), "ONE\ntwo\n").unwrap();
+        fs::write(state.join("audit.jsonl"), "ONE\ntwo\n").unwrap();
         assert_eq!(sentinels.rewritten(), [state.join("audit.jsonl")]);
-        std::fs::write(state.join("audit.jsonl"), "on").unwrap();
+        fs::write(state.join("audit.jsonl"), "on").unwrap();
         assert_eq!(sentinels.rewritten(), [state.join("audit.jsonl")]);
-        std::fs::write(state.join("audit.jsonl"), "one\n").unwrap();
-        std::fs::remove_file(state.join("ledger.jsonl")).unwrap();
+        fs::write(state.join("audit.jsonl"), "one\n").unwrap();
+        fs::remove_file(state.join("ledger.jsonl")).unwrap();
         assert_eq!(sentinels.rewritten(), [state.join("ledger.jsonl")]);
-        assert!(std::panic::catch_unwind(|| sentinels.assert_only_appended()).is_err());
-        let _ = std::fs::remove_dir_all(env.root());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test asserts that this call panics"
+        )]
+        let rejected = panic::catch_unwind(|| sentinels.assert_only_appended());
+        assert!(rejected.is_err());
+        let _ = fs::remove_dir_all(env.root());
     }
 }

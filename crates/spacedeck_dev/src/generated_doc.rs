@@ -17,6 +17,7 @@
 //!   maintained and documents nothing.
 
 use crate::error::{Error, Result};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// One generated documentation region.
@@ -75,8 +76,8 @@ pub fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     manifest
         .parent()
-        .and_then(std::path::Path::parent)
-        .map_or(manifest.clone(), std::borrow::ToOwned::to_owned)
+        .and_then(Path::parent)
+        .map_or(manifest.clone(), ToOwned::to_owned)
 }
 
 /// The opening pragma for `label`.
@@ -115,7 +116,7 @@ fn run_one_at(doc: &dyn GeneratedDoc, mode: Mode, root: &Path) -> Result<Outcome
     // pragmas fail in every mode instead of letting dry-run print a plausible
     // fragment for a page that could never be regenerated.
     let path = root.join(doc.path());
-    let existing = std::fs::read_to_string(&path).map_err(|io| Error::io(doc.path(), io))?;
+    let existing = fs::read_to_string(&path).map_err(|io| Error::io(doc.path(), io))?;
     let wanted = normalise_final_newline(&splice(doc, &existing, &content)?);
 
     if mode == Mode::DryRun {
@@ -132,7 +133,7 @@ fn run_one_at(doc: &dyn GeneratedDoc, mode: Mode, root: &Path) -> Result<Outcome
     }
     match mode {
         Mode::Write => {
-            std::fs::write(&path, &wanted).map_err(|io| Error::io(doc.path(), io))?;
+            fs::write(&path, &wanted).map_err(|io| Error::io(doc.path(), io))?;
             Ok(Outcome::Updated)
         }
         Mode::Check => Err(Error::Drift {
@@ -235,19 +236,22 @@ fn sole_line(doc: &dyn GeneratedDoc, page: &str, marker: &str) -> Result<usize> 
         .map(|(index, _)| index)
         .collect();
 
-    match matches.len() {
-        1 => Ok(matches[0]),
-        0 if page.contains(marker) => Err(Error::Pragma {
+    match matches.as_slice() {
+        [line] => Ok(*line),
+        [] if page.contains(marker) => Err(Error::Pragma {
             path: doc.path().to_owned(),
             detail: format!("`{marker}` shares its line with other text"),
         }),
-        0 => Err(Error::Pragma {
+        [] => Err(Error::Pragma {
             path: doc.path().to_owned(),
             detail: format!("`{marker}` is missing"),
         }),
-        n => Err(Error::Pragma {
+        many => Err(Error::Pragma {
             path: doc.path().to_owned(),
-            detail: format!("`{marker}` appears {n} times; it must appear exactly once"),
+            detail: format!(
+                "`{marker}` appears {} times; it must appear exactly once",
+                many.len()
+            ),
         }),
     }
 }

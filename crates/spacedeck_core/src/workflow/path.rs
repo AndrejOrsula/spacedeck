@@ -1,4 +1,4 @@
-use crate::render::sh_quote;
+use crate::render;
 
 use super::WorkflowError;
 
@@ -19,7 +19,10 @@ pub fn rsync_path_for_directory_command(destination: &str) -> Result<String, Wor
     // `$0` keeps the first server argument intact without asking the login
     // shell to expand a second `"$@"`; the inner POSIX shell receives all
     // appended rsync arguments directly.
-    Ok(format!("sh -c {} spacedeck-rsync", sh_quote(&prepare)))
+    Ok(format!(
+        "sh -c {} spacedeck-rsync",
+        render::sh_quote(&prepare)
+    ))
 }
 
 #[cfg(feature = "system")]
@@ -28,14 +31,17 @@ pub(super) fn rsync_parent_payload(
     argv0: &str,
 ) -> Result<String, WorkflowError> {
     let prepare = rsync_parent_prepare(destination)?;
-    Ok(format!("sh -c {} {argv0} \"$@\"", sh_quote(&prepare)))
+    Ok(format!(
+        "sh -c {} {argv0} \"$@\"",
+        render::sh_quote(&prepare)
+    ))
 }
 
 fn rsync_parent_prepare(destination: &str) -> Result<String, WorkflowError> {
     let parent = rsync_parent_path(destination)?;
     let prepare = format!(
         "set -eu\nparent={}\ncase \"$parent\" in\n'~') parent=\"$HOME\" ;;\n'~/'*) parent=\"$HOME/${{parent#\\~/}}\" ;;\nesac\nmkdir -p -- \"$parent\"\nexec rsync \"$@\"",
-        sh_quote(parent)
+        render::sh_quote(parent)
     );
     Ok(prepare)
 }
@@ -49,7 +55,7 @@ pub(super) fn local_rsync_parent_prepare(destination: &str) -> Result<String, Wo
     let parent = rsync_parent_path(destination)?;
     let prepare = format!(
         "set -eu\nparent={}\ncase \"$parent\" in\n'~') parent=\"$HOME\" ;;\n'~/'*) parent=\"$HOME/${{parent#\\~/}}\" ;;\nesac\nmkdir -p -- \"$parent\"\nexec \"$@\"",
-        sh_quote(parent)
+        render::sh_quote(parent)
     );
     Ok(prepare)
 }

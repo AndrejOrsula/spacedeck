@@ -6,6 +6,12 @@ use std::time::Duration;
 use notify::{RecursiveMode, Watcher as _};
 
 use super::{SyncCancellation, SyncError};
+use notify::RecommendedWatcher;
+use notify::event::MetadataKind;
+use std::future::Future;
+use std::{fs, path};
+use tokio::sync::watch;
+use tokio::time;
 
 /// Whether an event describes a change worth syncing.
 ///
@@ -28,7 +34,7 @@ fn is_real_change(event: &notify::Result<notify::Event>) -> bool {
         // different hat. Permission and ownership changes still count,
         // because `rsync -a` propagates them.
         EventKind::Access(_)
-        | EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::AccessTime)) => false,
+        | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime)) => false,
         _ => true,
     }
 }
@@ -45,7 +51,7 @@ pub const DEBOUNCE: Duration = Duration::from_millis(400);
 /// The event itself is intentionally not retained. A resync reads the
 /// current tree, and a watcher error is treated as dirty so a dropped
 /// backend queue cannot turn into a silent missed update.
-fn signal(tx: &tokio::sync::watch::Sender<()>, event: &notify::Result<notify::Event>) {
+fn signal(tx: &watch::Sender<()>, event: &notify::Result<notify::Event>) {
     if is_real_change(event) {
         let _ = tx.send(());
     }
@@ -63,24 +69,24 @@ fn signal(tx: &tokio::sync::watch::Sender<()>, event: &notify::Result<notify::Ev
 /// next sync. Re-arming unwatches first: `FSEvents` appends a path to its
 /// stream on every `watch` without checking for one already there.
 struct SourceWatch {
-    watcher: notify::RecommendedWatcher,
+    watcher: RecommendedWatcher,
     sources: Arc<[PathBuf]>,
     rearm: Arc<AtomicBool>,
 }
 
 impl SourceWatch {
-    fn new(paths: &[PathBuf], tx: tokio::sync::watch::Sender<()>) -> Result<Self, SyncError> {
+    fn new(paths: &[PathBuf], tx: watch::Sender<()>) -> Result<Self, SyncError> {
         // Absolute, so the parent's events and the source's own name the
         // source the same way.
         let sources: Arc<[PathBuf]> = paths
             .iter()
-            .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()))
+            .map(|path| path::absolute(path).unwrap_or_else(|_| path.clone()))
             .collect();
         // FSEvents reports canonical paths, so a source under a symbolic
         // link (`/tmp` on macOS) is matched by its resolved name as well.
         let mut names: Vec<PathBuf> = sources.to_vec();
         for source in sources.iter() {
-            if let Ok(resolved) = std::fs::canonicalize(source)
+            if let Ok(resolved) = fs::canonicalize(source)
                 && !names.contains(&resolved)
             {
                 names.push(resolved);
@@ -178,14 +184,14 @@ fn names_a_source(event: &notify::Result<notify::Event>, sources: &[PathBuf]) ->
 /// event racing the callback's completion therefore advances the version
 /// again and is observed by the next `changed` call.
 async fn run_until_stopped<F, Fut>(
-    receiver: &mut tokio::sync::watch::Receiver<()>,
+    receiver: &mut watch::Receiver<()>,
     on_change: &mut F,
     cancellation: &SyncCancellation,
     debounce: Duration,
 ) -> Result<(), SyncError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<(), SyncError>>,
+    Fut: Future<Output = Result<(), SyncError>>,
 {
     if cancellation.is_cancelled() {
         return Ok(());
@@ -208,7 +214,7 @@ where
         loop {
             tokio::select! {
                 () = cancellation.cancelled() => return Ok(()),
-                () = tokio::time::sleep(debounce) => {}
+                () = time::sleep(debounce) => {}
             }
             let changed = receiver.has_changed().is_ok_and(|changed| changed);
             if !changed {
@@ -238,10 +244,10 @@ where
 pub async fn watch<F, Fut>(paths: &[PathBuf], mut on_change: F) -> Result<(), SyncError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: Future<Output = ()>,
 {
     let cancellation = SyncCancellation::new();
-    let (tx, mut rx) = tokio::sync::watch::channel(());
+    let (tx, mut rx) = watch::channel(());
     let mut sources = SourceWatch::new(paths, tx)?;
     if cancellation.is_cancelled() {
         return Ok(());
@@ -251,7 +257,7 @@ where
         loop {
             tokio::select! {
                 () = cancellation.cancelled() => return Ok(()),
-                () = tokio::time::sleep(DEBOUNCE) => {}
+                () = time::sleep(DEBOUNCE) => {}
             }
             let changed = rx.has_changed().is_ok_and(|changed| changed);
             if !changed {
@@ -287,12 +293,12 @@ pub async fn watch_with_cancel<F, Fut>(
 ) -> Result<(), SyncError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<(), SyncError>>,
+    Fut: Future<Output = Result<(), SyncError>>,
 {
     // The callback runs on notify's thread. A watch channel gives it a
     // nonblocking, one-value dirty signal instead of retaining one heap
     // event for every write in a build or editor save storm.
-    let (tx, mut rx) = tokio::sync::watch::channel(());
+    let (tx, mut rx) = watch::channel(());
     let mut sources = SourceWatch::new(paths, tx)?;
     let mut armed = || {
         sources.rearm();
@@ -308,10 +314,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use super::{names_a_source, run_until_stopped, signal};
+    use notify::event;
+    use notify::event::AccessKind;
+    use std::path;
+    use std::path::Path;
+    use tokio::sync::{oneshot, watch};
+    use tokio::time;
 
-    async fn wait_for(signal: tokio::sync::oneshot::Receiver<()>) {
-        tokio::time::timeout(Duration::from_secs(1), signal)
+    async fn wait_for(signal: oneshot::Receiver<()>) {
+        time::timeout(Duration::from_secs(1), signal)
             .await
             .unwrap()
             .unwrap();
@@ -325,31 +336,34 @@ mod tests {
             CreateKind, DataChange, EventKind, Flag, ModifyKind, RemoveKind, RenameMode,
         };
 
-        let source = std::path::PathBuf::from("/w/src/file.txt");
+        let source = path::PathBuf::from("/w/src/file.txt");
         let sources = [source.clone()];
-        let on = |kind: EventKind, path: &std::path::Path| {
+        let on = |kind: EventKind, path: &Path| {
             Ok(notify::Event::new(kind).add_path(path.to_path_buf()))
         };
         let edit = on(
             EventKind::Modify(ModifyKind::Data(DataChange::Content)),
             &source,
         );
-        assert!(!names_a_source(&edit, &sources));
+        assert!(!super::names_a_source(&edit, &sources));
         let inner = on(
             EventKind::Create(CreateKind::File),
-            std::path::Path::new("/w/src/other.txt"),
+            Path::new("/w/src/other.txt"),
         );
-        assert!(!names_a_source(&inner, &sources));
+        assert!(!super::names_a_source(&inner, &sources));
         for kind in [
             EventKind::Create(CreateKind::File),
             EventKind::Remove(RemoveKind::File),
             EventKind::Modify(ModifyKind::Name(RenameMode::To)),
         ] {
-            assert!(names_a_source(&on(kind, &source), &sources), "{kind:?}");
+            assert!(
+                super::names_a_source(&on(kind, &source), &sources),
+                "{kind:?}"
+            );
         }
         let rescan = Ok(notify::Event::new(EventKind::Other).set_flag(Flag::Rescan));
-        assert!(names_a_source(&rescan, &sources));
-        assert!(names_a_source(
+        assert!(super::names_a_source(&rescan, &sources));
+        assert!(super::names_a_source(
             &Err(notify::Error::generic("event queue overflow")),
             &sources
         ));
@@ -357,24 +371,24 @@ mod tests {
 
     #[test]
     fn access_events_are_filtered_but_watcher_errors_mark_dirty() {
-        let (tx, receiver) = tokio::sync::watch::channel(());
-        let access = Ok(notify::Event::new(notify::event::EventKind::Access(
-            notify::event::AccessKind::Any,
+        let (tx, receiver) = watch::channel(());
+        let access = Ok(notify::Event::new(event::EventKind::Access(
+            AccessKind::Any,
         )));
-        signal(&tx, &access);
+        super::signal(&tx, &access);
         assert!(!receiver.has_changed().unwrap());
 
         let error = Err(notify::Error::generic("event queue overflow"));
-        signal(&tx, &error);
+        super::signal(&tx, &error);
         assert!(receiver.has_changed().unwrap());
     }
 
     #[tokio::test]
     async fn an_idle_watch_stops_without_another_filesystem_event() {
-        let (_sender, mut receiver) = tokio::sync::watch::channel(());
+        let (_sender, mut receiver) = watch::channel(());
         let cancellation = super::SyncCancellation::new();
         let worker_cancellation = cancellation.clone();
-        let (started, ready) = tokio::sync::oneshot::channel();
+        let (started, ready) = oneshot::channel();
         let mut task = tokio::spawn(async move {
             let mut started = Some(started);
             let mut callback = || {
@@ -386,7 +400,7 @@ mod tests {
                     Ok(())
                 }
             };
-            run_until_stopped(
+            super::run_until_stopped(
                 &mut receiver,
                 &mut callback,
                 &worker_cancellation,
@@ -396,7 +410,7 @@ mod tests {
         });
         wait_for(ready).await;
         cancellation.cancel();
-        let stopped = tokio::time::timeout(Duration::from_secs(1), &mut task).await;
+        let stopped = time::timeout(Duration::from_secs(1), &mut task).await;
         if stopped.is_err() {
             task.abort();
             let _ = task.await;
@@ -410,16 +424,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_flood_during_a_blocked_callback_keeps_one_follow_up_and_the_final_race() {
-        let (tx, mut receiver) = tokio::sync::watch::channel(());
+        let (tx, mut receiver) = watch::channel(());
         let calls = Arc::new(AtomicUsize::new(0));
         let loop_calls = Arc::clone(&calls);
         let completion_signal = tx.clone();
 
-        let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel();
-        let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
-        let (third_started_tx, third_started_rx) = tokio::sync::oneshot::channel();
-        let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel();
-        let (release_second_tx, release_second_rx) = tokio::sync::oneshot::channel();
+        let (first_started_tx, first_started_rx) = oneshot::channel();
+        let (second_started_tx, second_started_rx) = oneshot::channel();
+        let (third_started_tx, third_started_rx) = oneshot::channel();
+        let (release_first_tx, release_first_rx) = oneshot::channel();
+        let (release_second_tx, release_second_rx) = oneshot::channel();
 
         let task = tokio::spawn(async move {
             let mut first_started = Some(first_started_tx);
@@ -461,7 +475,7 @@ mod tests {
             };
 
             let cancellation = super::SyncCancellation::new();
-            run_until_stopped(&mut receiver, &mut callback, &cancellation, Duration::ZERO)
+            super::run_until_stopped(&mut receiver, &mut callback, &cancellation, Duration::ZERO)
                 .await
                 .unwrap();
         });
@@ -482,7 +496,7 @@ mod tests {
 
         wait_for(third_started_rx).await;
         drop(tx);
-        tokio::time::timeout(Duration::from_secs(1), task)
+        time::timeout(Duration::from_secs(1), task)
             .await
             .unwrap()
             .unwrap();

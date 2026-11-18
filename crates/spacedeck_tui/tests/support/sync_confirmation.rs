@@ -4,9 +4,9 @@
 
 use spacedeck::inventory::Theme;
 use spacedeck::sync::SyncProfile;
-use spacedeck_tui::app::{Effect, Face, Key, PendingPlan, plan_text};
+use spacedeck_tui::app::{Effect, Face, Key, PendingPlan};
 use spacedeck_tui::ops::SyncRequest;
-use spacedeck_tui::{App, View};
+use spacedeck_tui::{App, View, app};
 
 #[cfg(not(target_arch = "wasm32"))]
 use ratatui::Terminal;
@@ -16,6 +16,7 @@ use ratatui::backend::TestBackend;
 use ratzilla::ratatui::Terminal;
 #[cfg(target_arch = "wasm32")]
 use ratzilla::ratatui::backend::TestBackend;
+use spacedeck_tui::view;
 
 const PRIVATE_OPTION: &str = "private-option-must-not-be-previewed";
 
@@ -24,10 +25,10 @@ fn fixture() -> (App, SyncRequest, Vec<String>) {
     let mut profile = SyncProfile::fetch("@all", "/remote results/", "/saved results/{host}/");
     profile.delete = true;
     profile.rsync_args = vec![format!("--rsh={PRIVATE_OPTION}")];
-    let transfers = hosts
+    let transfers: Vec<_> = hosts
         .iter()
         .map(|host| profile.transfer("results", host, host, false).unwrap())
-        .collect::<Vec<_>>();
+        .collect();
     let summary = profile.plan_summary("results", &transfers);
     assert!(!summary.contains(PRIVATE_OPTION));
     let request = SyncRequest {
@@ -43,7 +44,7 @@ fn fixture() -> (App, SyncRequest, Vec<String>) {
     app.now_ms = Some(1_700_000_000_000);
     app.set_pending_plan(PendingPlan::Sync(request.clone()));
     app.show_confirmation(
-        plan_text(&summary, &hosts),
+        app::plan_text(&summary, &hosts),
         Effect::Sync {
             profile: request.profile.clone(),
             on: request.on.clone(),
@@ -59,9 +60,7 @@ fn fixture() -> (App, SyncRequest, Vec<String>) {
 /// Native reference rows, preserving spaces and the fixed viewport.
 pub fn native_rows(app: &App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
-    terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
-        .unwrap();
+    terminal.draw(|frame| view::draw(frame, app)).unwrap();
     let buffer = terminal.backend().buffer();
     (0..20)
         .map(|y| {

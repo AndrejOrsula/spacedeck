@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::{McpReference, first_sentence, named_type_of, type_of};
+use super::McpReference;
 use crate::generated_doc::GeneratedDoc;
+use spacedeck::manifest::Prefer;
+use spacedeck_server::mcp;
+use std::sync::Arc;
 
 #[test]
 fn a_named_string_enum_answer_field_is_a_string() {
@@ -11,9 +14,9 @@ fn a_named_string_enum_answer_field_is_a_string() {
     });
     let document = document.as_object().expect("schema document is an object");
     let optional = serde_json::json!({"anyOf": [{"$ref": "#/$defs/ErrorCode"}, {"type": "null"}]});
-    assert_eq!(named_type_of(document, &optional), "string");
+    assert_eq!(super::named_type_of(document, &optional), "string");
     let bare = serde_json::json!({"$ref": "#/$defs/Status"});
-    assert_eq!(named_type_of(document, &bare), "string");
+    assert_eq!(super::named_type_of(document, &bare), "string");
 }
 
 #[test]
@@ -88,7 +91,7 @@ fn a_named_string_enum_argument_is_a_string() {
     );
     // Every value `Prefer` accepts, each named on the row.
     for value in ["most-disk", "least-loaded", "coolest", "fewest-jobs"] {
-        serde_json::from_value::<spacedeck::manifest::Prefer>(serde_json::json!(value)).unwrap();
+        serde_json::from_value::<Prefer>(serde_json::json!(value)).unwrap();
         assert!(prefer.contains(&format!("`{value}`")), "{value}: {prefer}");
     }
     assert!(run.contains("| `window` | `object` | no |"), "{run}");
@@ -142,7 +145,7 @@ fn an_index_row_is_one_line() {
     // a complete row rather than being hidden by a multiline description.
     assert_eq!(rows, 32, "one row per tool, each on its own line:\n{page}");
     assert_eq!(
-        first_sentence("Placement candidates.\nNamed for capacity. Because."),
+        super::first_sentence("Placement candidates.\nNamed for capacity. Because."),
         "Placement candidates."
     );
 }
@@ -153,14 +156,14 @@ fn an_optional_argument_is_typed_by_what_it_holds() {
     // `integer or null` in the type column would answer the Required
     // column's question a second time, in different words.
     let optional = serde_json::json!({"type": ["integer", "null"]});
-    assert_eq!(type_of(&optional), "integer");
+    assert_eq!(super::type_of(&optional), "integer");
     let list = serde_json::json!({"type": "array", "items": {"type": "string"}});
-    assert_eq!(type_of(&list), "array of string");
+    assert_eq!(super::type_of(&list), "array of string");
 }
 
 #[test]
 fn answer_fields_without_descriptions_stop_generation() {
-    let mut tool = spacedeck_server::mcp::tool_manifest()
+    let mut tool = mcp::tool_manifest()
         .into_iter()
         .find(|tool| tool.name == "run")
         .unwrap();
@@ -169,7 +172,7 @@ fn answer_fields_without_descriptions_stop_generation() {
         if let Some(description) = description {
             property["description"] = serde_json::json!(description);
         }
-        tool.output_schema = Some(std::sync::Arc::new(
+        tool.output_schema = Some(Arc::new(
             serde_json::json!({
                 "type": "object", "properties": {"answer": property}
             })
@@ -187,7 +190,7 @@ fn answer_fields_without_descriptions_stop_generation() {
             "{message}"
         );
     }
-    tool.output_schema = Some(std::sync::Arc::new(
+    tool.output_schema = Some(Arc::new(
         serde_json::json!({
             "type": "object", "properties": {"answer": {
                 "type": "string", "description": "The operation result."

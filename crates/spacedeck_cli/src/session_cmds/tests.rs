@@ -1,9 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::WatchSessionEvent;
-use super::list::sessions_exit_code;
-use super::shared::backend_hint;
+use super::{WatchSessionEvent, list, shared};
 use crate::error::CliError;
+use spacedeck::contract;
 use spacedeck::contract::ExitCode;
 use spacedeck::jobs::JobClientError;
 use spacedeck::session::Backend;
@@ -14,13 +13,13 @@ use spacedeck::transport::TransportError;
 /// could not be asked.
 #[test]
 fn a_sessions_listing_fails_only_when_it_reached_no_host() {
-    assert_eq!(sessions_exit_code(2, 2), ExitCode::TotalFailure);
-    assert_eq!(sessions_exit_code(1, 1), ExitCode::TotalFailure);
+    assert_eq!(list::sessions_exit_code(2, 2), ExitCode::TotalFailure);
+    assert_eq!(list::sessions_exit_code(1, 1), ExitCode::TotalFailure);
     // One host answered "no sessions", one was down: partial, still 0,
     // with the down host counted in `summary.unreachable`.
-    assert_eq!(sessions_exit_code(2, 1), ExitCode::Success);
-    assert_eq!(sessions_exit_code(2, 0), ExitCode::Success);
-    assert_eq!(sessions_exit_code(0, 0), ExitCode::Success);
+    assert_eq!(list::sessions_exit_code(2, 1), ExitCode::Success);
+    assert_eq!(list::sessions_exit_code(2, 0), ExitCode::Success);
+    assert_eq!(list::sessions_exit_code(0, 0), ExitCode::Success);
 }
 
 /// The hint is optional, and a name that is not a backend is refused rather
@@ -28,10 +27,16 @@ fn a_sessions_listing_fails_only_when_it_reached_no_host() {
 /// the wrong multiplexer and report the session missing.
 #[test]
 fn a_backend_hint_is_optional_and_a_typo_is_refused() {
-    assert_eq!(backend_hint(None).unwrap(), None);
-    assert_eq!(backend_hint(Some("tmux")).unwrap(), Some(Backend::Tmux));
-    assert_eq!(backend_hint(Some("zellij")).unwrap(), Some(Backend::Zellij));
-    let error = backend_hint(Some("screeen")).unwrap_err();
+    assert_eq!(shared::backend_hint(None).unwrap(), None);
+    assert_eq!(
+        shared::backend_hint(Some("tmux")).unwrap(),
+        Some(Backend::Tmux)
+    );
+    assert_eq!(
+        shared::backend_hint(Some("zellij")).unwrap(),
+        Some(Backend::Zellij)
+    );
+    let error = shared::backend_hint(Some("screeen")).unwrap_err();
     assert!(error.contains("screeen"), "{error}");
     assert!(error.contains("not a known session backend"), "{error}");
 }
@@ -43,7 +48,7 @@ fn pane_event_preserves_the_existing_wire_fields_and_bytes_as_text() {
     assert_eq!(
         value,
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "pane",
             "host": "edge",
             "session": "dev",
@@ -62,12 +67,12 @@ fn pane_event_preserves_the_existing_wire_fields_and_bytes_as_text() {
 
 #[test]
 fn read_error_summary_preserves_error_without_a_synthetic_counts_object() {
-    let event = WatchSessionEvent::error(CliError::usage("session ended"));
+    let event = WatchSessionEvent::error(CliError::usage("session ended".to_owned()));
     let value = serde_json::to_value(&event).unwrap();
     assert_eq!(
         value,
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary",
             "ok": false,
             "error": "session ended",
@@ -108,7 +113,7 @@ fn read_error_summary_preserves_transport_host_and_source_retryability() {
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
             serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "type": "summary",
                 "ok": false,
                 "error": message,
@@ -129,13 +134,13 @@ fn read_error_summary_preserves_transport_host_and_source_retryability() {
 fn legacy_watch_summaries_decode_without_inventing_error_metadata() {
     for value in [
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary",
             "ok": false,
             "error": "session ended",
         }),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary",
             "ok": false,
             "summary": { "total": 1, "cancelled": 1 },
@@ -153,7 +158,7 @@ fn cancellation_summary_preserves_the_existing_counts_object() {
     assert_eq!(
         value,
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary",
             "ok": false,
             "summary": { "total": 1, "cancelled": 1 },

@@ -1,22 +1,30 @@
 //! Matrix and coordinated resume command implementation.
 
-use super::super::{Printer, ResumeArgs};
-use super::super::{classify, drain, plan, submit, transfer};
+use super::super::{Printer, ResumeArgs, classify, drain, plan, submit, transfer};
 use super::{ResumeContext, gang};
 use crate::error::CliError;
-use spacedeck::Host;
 use spacedeck::contract::{ErrorCode, ExitCode};
-use spacedeck::job::JobId;
-use spacedeck::jobs::JobClient;
-use spacedeck::manifest::Manifest;
+use spacedeck::job::{JobId, JobMeta, JobStatus};
+use spacedeck::jobs::{JobClient, ManifestSearch};
+use spacedeck::ledger::Ledger;
+use spacedeck::manifest::{Manifest, ManifestKind};
+use spacedeck::run::RunId;
+use spacedeck::schedule::{
+    CoordinatedResumeError, CoordinatedResumption, ResumeError, Resumption, SubmitError,
+};
+use spacedeck::token::TokenAuthority;
+use spacedeck::{Host, contract, manifest, schedule};
+use std::collections::BTreeMap;
+use std::str;
+use std::sync::atomic::AtomicUsize;
 
 /// Prints the jobs a resume found already on the fleet.
 ///
 /// Its own function only because `resume` reached the line limit; the listing
 /// is what makes a resume readable — it says what it is *not* going to do.
 fn print_already_placed(
-    existing: &[(String, spacedeck::job::JobMeta, spacedeck::job::JobStatus)],
-    liveness_errors: &std::collections::BTreeMap<(String, JobId), String>,
+    existing: &[(String, JobMeta, JobStatus)],
+    liveness_errors: &BTreeMap<(String, JobId), String>,
 ) {
     for (host, meta, status) in existing {
         println!(
@@ -52,7 +60,7 @@ fn print_already_placed(
 fn report_resume_state(
     cli: &crate::Cli,
     args: &ResumeArgs,
-    found: &spacedeck::schedule::Resumption,
+    found: &Resumption,
     run_id: Option<&str>,
 ) -> Result<(), CliError> {
     let total = found.planned.len();
@@ -90,11 +98,11 @@ fn report_resume_state(
     print_already_placed(existing, &found.liveness_errors);
     warn_unread_excluded(&found.unread_excluded);
     if !found.remaining.is_empty() {
-        let previews = spacedeck::manifest::preview_matrix(&found.manifest, &found.remaining)
+        let previews = manifest::preview_matrix(&found.manifest, &found.remaining)
             .map_err(|error| plan::preview_error(&error))?;
         println!("  remaining commands:");
         let mut commands = String::new();
-        spacedeck::manifest::append_command_previews(&mut commands, &previews);
+        manifest::append_command_previews(&mut commands, &previews);
         print!("{commands}");
     }
     Ok(())
@@ -108,16 +116,16 @@ fn report_resume_state(
 /// follows, making the line the head of a stream.
 pub(super) fn resume_head_json(
     args: &ResumeArgs,
-    found: &spacedeck::schedule::Resumption,
+    found: &Resumption,
     will_drain: bool,
     run_id: Option<&str>,
 ) -> Result<serde_json::Value, CliError> {
     let total = found.planned.len();
     let remaining = found.remaining.len();
-    let previews = spacedeck::manifest::preview_matrix(&found.manifest, &found.remaining)
+    let previews = manifest::preview_matrix(&found.manifest, &found.remaining)
         .map_err(|error| plan::preview_error(&error))?;
     let mut body = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": true,
         "command": "resume",
         "manifest": args.manifest_id,
@@ -210,9 +218,9 @@ async fn find_stored_resume(
         .find_manifest_counted(search_hosts, manifest_id)
         .await
     {
-        spacedeck::jobs::ManifestSearch::Found { host, text } => (host, text),
-        spacedeck::jobs::ManifestSearch::Missing => return Ok(StoredResume::NotGang),
-        spacedeck::jobs::ManifestSearch::Unanswered(unanswered) => {
+        ManifestSearch::Found { host, text } => (host, text),
+        ManifestSearch::Missing => return Ok(StoredResume::NotGang),
+        ManifestSearch::Unanswered(unanswered) => {
             return Err(gang::unanswered_resume(manifest_id, on, unanswered));
         }
     };
@@ -222,7 +230,7 @@ async fn find_stored_resume(
             ErrorCode::InvalidManifest,
         )
     })?;
-    if stored.manifest.kind == spacedeck::manifest::ManifestKind::Gang {
+    if stored.manifest.kind == ManifestKind::Gang {
         Ok(StoredResume::Gang(Box::new(stored)))
     } else {
         Ok(StoredResume::NotGang)
@@ -233,9 +241,9 @@ async fn find_stored_resume(
 /// print a plan or drain them.
 async fn resume_matrix(
     context: &ResumeContext<'_, '_>,
-    authority: &spacedeck::token::TokenAuthority,
-    run_id: &spacedeck::run::RunId,
-    ledger: Option<spacedeck::ledger::Ledger>,
+    authority: &TokenAuthority,
+    run_id: &RunId,
+    ledger: Option<Ledger>,
 ) -> Result<ExitCode, CliError> {
     let ResumeContext {
         cli,
@@ -251,7 +259,7 @@ async fn resume_matrix(
     // core actually loads: it intersects each job's own host set and never
     // replaces it.
     let resolve = |expression: &str| hosts_for(expression).map_err(|error| error.message);
-    let found = spacedeck::schedule::find_coordinated_resumption(
+    let found = schedule::find_coordinated_resumption(
         client,
         authority,
         inventory,
@@ -281,9 +289,9 @@ async fn resume_matrix(
 /// Drains the points a matrix resume found, then runs its post-drain hook.
 async fn drain_resume(
     context: &ResumeContext<'_, '_>,
-    authority: &spacedeck::token::TokenAuthority,
-    found: &spacedeck::schedule::CoordinatedResumption,
-    ledger: Option<spacedeck::ledger::Ledger>,
+    authority: &TokenAuthority,
+    found: &CoordinatedResumption,
+    ledger: Option<Ledger>,
 ) -> Result<ExitCode, CliError> {
     let ResumeContext {
         cli,
@@ -296,7 +304,7 @@ async fn drain_resume(
     let printer = Printer {
         json: cli.json,
         run_id: Some(found.run_id.as_str().to_owned()),
-        placed: std::sync::atomic::AtomicUsize::new(0),
+        placed: AtomicUsize::new(0),
     };
     let observer = drain::recorder(
         &printer,
@@ -309,7 +317,7 @@ async fn drain_resume(
     let mut options = submit::submit_options(config, None, args.allow_degraded, true);
     options.run_id = Some(found.run_id.clone());
     let drained = Box::pin(drain::drain_until_interrupted(
-        spacedeck::schedule::resume_coordinated_manifest(
+        schedule::resume_coordinated_manifest(
             client, found, &options, authority, inventory, &observer,
         ),
     ))
@@ -318,11 +326,11 @@ async fn drain_resume(
         Some(Ok(report)) => report,
         Some(Err(error)) => {
             let indeterminate = match &error {
-                spacedeck::schedule::CoordinatedResumeError::Client(inner) => {
+                CoordinatedResumeError::Client(inner) => {
                     classify::submission_error_is_indeterminate(inner)
                 }
-                spacedeck::schedule::CoordinatedResumeError::Identity { .. }
-                | spacedeck::schedule::CoordinatedResumeError::CapIncrease { .. } => false,
+                CoordinatedResumeError::Identity { .. }
+                | CoordinatedResumeError::CapIncrease { .. } => false,
             };
             let classified = classify::classify_coordinated_resume(error);
             let message = classified.message.clone();
@@ -418,7 +426,7 @@ async fn resume_legacy_plan(
     }
 
     let resolve = |expression: &str| hosts_for(expression).map_err(|error| error.message);
-    let found = spacedeck::schedule::find_resumption(
+    let found = schedule::find_resumption(
         client,
         search_hosts,
         &args.manifest_id,
@@ -460,7 +468,7 @@ pub async fn resume(
     let requested_run_id = args.coordinated_run_id()?;
     if config.token_authority.is_none() && (!args.plan || requested_run_id.is_some()) {
         return Err(classify::classify_submit(
-            &spacedeck::schedule::SubmitError::RunCoordinationRequired,
+            &SubmitError::RunCoordinationRequired,
         ));
     }
     let transport = crate::transport_for(cli)?;
@@ -478,7 +486,7 @@ pub async fn resume(
     let Some(authority) = config.token_authority.as_ref() else {
         return resume_legacy_plan(cli, args, &client, config, &search_hosts, hosts_for).await;
     };
-    let selected = match spacedeck::schedule::select_coordinated_run(
+    let selected = match schedule::select_coordinated_run(
         &client,
         authority,
         inventory,
@@ -488,7 +496,7 @@ pub async fn resume(
     .await
     {
         Ok(selected) => selected,
-        Err(spacedeck::schedule::ResumeError::LegacyPlacementRefused { .. })
+        Err(ResumeError::LegacyPlacementRefused { .. })
             if args.plan && requested_run_id.is_none() =>
         {
             return resume_legacy_plan(cli, args, &client, config, &search_hosts, hosts_for).await;
@@ -506,8 +514,8 @@ pub async fn resume(
         hosts_for,
     };
     match selected.record.kind {
-        spacedeck::manifest::ManifestKind::Gang => {
-            let text = std::str::from_utf8(&selected.snapshot).map_err(|error| {
+        ManifestKind::Gang => {
+            let text = str::from_utf8(&selected.snapshot).map_err(|error| {
                 CliError::classified(
                     format!("coordinated run snapshot is not UTF-8 TOML: {error}"),
                     ErrorCode::InvalidManifest,
@@ -520,10 +528,10 @@ pub async fn resume(
                 )
             })?;
             if manifest.manifest.name != args.manifest_id
-                || manifest.manifest.kind != spacedeck::manifest::ManifestKind::Gang
+                || manifest.manifest.kind != ManifestKind::Gang
             {
                 return Err(CliError::classified(
-                    "coordinated run snapshot does not match its manifest selector",
+                    "coordinated run snapshot does not match its manifest selector".to_owned(),
                     ErrorCode::InvalidManifest,
                 ));
             }
@@ -536,10 +544,8 @@ pub async fn resume(
             )
             .await
         }
-        spacedeck::manifest::ManifestKind::Matrix => {
-            let ledger = (!args.plan)
-                .then(spacedeck::ledger::Ledger::discover)
-                .flatten();
+        ManifestKind::Matrix => {
+            let ledger = (!args.plan).then(Ledger::discover).flatten();
             Box::pin(resume_matrix(&context, authority, &selected_run_id, ledger)).await
         }
     }

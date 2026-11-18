@@ -10,6 +10,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::fs;
+use std::fs::Permissions;
 use std::io::Read;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,10 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use spacedeck_core::session::{Backend, SessionError, parse_peek, peek_script};
+use spacedeck_core::session;
+use spacedeck_core::session::{Backend, SessionError};
+use std::ffi::OsString;
+use std::{process, thread};
 
 const EXPECTED_SESSION: &str = "fixture session";
 /// How the peek script names the session to zellij: one `--session=` word, so
@@ -76,7 +80,7 @@ impl Fixture {
         let serial = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-session-peek-{}-{stamp}-{serial}",
-            std::process::id()
+            process::id()
         ));
         private_dir(&root);
 
@@ -227,10 +231,10 @@ impl Fixture {
     }
 
     fn assert_scratch_empty(&self) {
-        let entries = fs::read_dir(&self.tmp)
+        let entries: Vec<_> = fs::read_dir(&self.tmp)
             .expect("read private TMPDIR")
             .map(|entry| entry.expect("read TMPDIR entry").file_name())
-            .collect::<Vec<_>>();
+            .collect();
         assert!(entries.is_empty(), "owned scratch residue: {entries:?}");
     }
 
@@ -273,13 +277,13 @@ impl Drop for Fixture {
 
 fn private_dir(path: &Path) -> PathBuf {
     fs::create_dir_all(path).expect("create private directory");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("make directory private");
+    fs::set_permissions(path, Permissions::from_mode(0o700)).expect("make directory private");
     path.to_owned()
 }
 
 fn private_file(path: &Path, contents: &[u8]) {
     fs::write(path, contents).expect("write private file");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("make file private");
+    fs::set_permissions(path, Permissions::from_mode(0o600)).expect("make file private");
 }
 
 fn private_executable(path: &Path, contents: &[u8]) {
@@ -287,7 +291,7 @@ fn private_executable(path: &Path, contents: &[u8]) {
         .write()
         .expect("fake executable write lock poisoned");
     private_file(path, contents);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("make file executable");
+    fs::set_permissions(path, Permissions::from_mode(0o700)).expect("make file executable");
 }
 
 fn mode(path: &Path) -> u32 {
@@ -317,11 +321,11 @@ fn assert_dir_empty(path: &Path) {
     );
 }
 
-fn assert_dir_entries(path: &Path, expected: &[std::ffi::OsString]) {
-    let mut actual = fs::read_dir(path)
+fn assert_dir_entries(path: &Path, expected: &[OsString]) {
+    let mut actual: Vec<_> = fs::read_dir(path)
         .expect("read private state root")
         .map(|entry| entry.expect("read state entry").file_name())
-        .collect::<Vec<_>>();
+        .collect();
     actual.sort();
     let mut expected = expected.to_vec();
     expected.sort();
@@ -333,14 +337,14 @@ fn restore_permissions(path: &Path) {
         return;
     };
     if metadata.file_type().is_dir() {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
                 restore_permissions(&entry.path());
             }
         }
     } else {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(path, Permissions::from_mode(0o600));
     }
 }
 
@@ -360,7 +364,7 @@ fn bounded_output(mut command: Command) -> Run {
                 let _ = child.wait().expect("reap timed-out peek script");
                 panic!("generated peek script exceeded {COMMAND_BOUND:?}");
             }
-            None => std::thread::sleep(Duration::from_millis(10)),
+            None => thread::sleep(Duration::from_millis(10)),
         }
     };
     let stdout = read_bounded(child.stdout.take().expect("peek stdout pipe"));
@@ -448,7 +452,10 @@ fn assert_pane(run: &Run, expected: &[u8]) {
             .count(),
         1
     );
-    assert_eq!(parse_peek(&stdout, "fixture"), Ok(expected.to_vec()));
+    assert_eq!(
+        session::parse_peek(&stdout, "fixture"),
+        Ok(expected.to_vec())
+    );
 }
 
 fn assert_failed_without_data(run: &Run) {
@@ -466,7 +473,7 @@ fn modern_path_success_returns_tail_bounded_bytes_and_cleans_owned_scratch() {
     let run = fixture.run(
         "modern",
         "line-1\nline-2\nline-3\n",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 2),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 2),
     );
     assert_pane(&run, b"line-2\nline-3\n");
 
@@ -493,7 +500,7 @@ fn positional_fallback_uses_exact_arguments_and_reads_the_produced_dump() {
     let run = fixture.run(
         "fallback",
         "old-1\nold-2\n",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 10),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 10),
     );
     assert_pane(&run, b"old-1\nold-2\n");
 
@@ -529,7 +536,7 @@ fn a_produced_zero_byte_dump_is_a_successful_empty_pane() {
     let run = fixture.run(
         "modern-empty",
         "ignored",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
     );
     assert_pane(&run, b"");
 
@@ -547,7 +554,7 @@ fn a_successful_no_write_action_fails_after_both_zellij_spellings() {
     let run = fixture.run(
         "noop",
         "unused",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
     );
     assert_failed_without_data(&run);
 
@@ -567,7 +574,7 @@ fn a_successful_modern_no_write_does_not_trigger_the_old_fallback() {
     let run = fixture.run(
         "modern-noop",
         "unused",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
     );
     assert_failed_without_data(&run);
 
@@ -586,7 +593,7 @@ fn both_action_failures_are_failures_without_scratch_residue() {
     let run = fixture.run(
         "fail-both",
         "unused",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
     );
     assert_failed_without_data(&run);
     assert_eq!(fixture.calls().len(), 2);
@@ -600,7 +607,7 @@ fn a_partial_failed_first_dump_cannot_be_reused_by_a_noop_fallback() {
     let run = fixture.run(
         "partial",
         "stale-partial\n",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
     );
     assert_failed_without_data(&run);
 
@@ -620,7 +627,7 @@ fn read_and_cleanup_failures_never_become_success_records() {
     let run = fixture.run(
         "tail-failure",
         "unreadable\n",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
     );
     assert_failed_without_data(&run);
     fixture.assert_scratch_empty();
@@ -629,7 +636,7 @@ fn read_and_cleanup_failures_never_become_success_records() {
     let run = fixture.run(
         "cleanup-failure",
         "cleanup\n",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
     );
     assert_failed_without_data(&run);
     fixture.restore_tmp_permissions();
@@ -653,7 +660,7 @@ fn a_regular_dump_is_normalized_to_mode_0600_before_reading() {
     let run = fixture.run_with_path(
         "modern-insecure",
         "mode-check\n",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
         &tail,
     );
     assert_pane(&run, b"mode-check\n");
@@ -676,7 +683,7 @@ fn pipeline_utility_failures_emit_no_data_and_clean_owned_scratch() {
         let run = fixture.run_with_path(
             "modern",
             "pipeline\n",
-            &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+            &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
             &path,
         );
         assert_failed_without_data(&run);
@@ -692,7 +699,7 @@ fn mkdir_fallback_succeeds_and_cleans_when_mktemp_is_unavailable() {
     let run = fixture.run_with_path(
         "modern",
         "mkdir-fallback\n",
-        &peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
+        &session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1),
         &path,
     );
     assert_pane(&run, b"mkdir-fallback\n");
@@ -708,7 +715,7 @@ fn mkdir_fallback_succeeds_and_cleans_when_mktemp_is_unavailable() {
 #[test]
 fn an_unavailable_mktemp_refuses_a_preexisting_fallback_directory() {
     let fixture = Fixture::new();
-    let script = peek_script(Backend::Zellij, EXPECTED_SESSION, 1);
+    let script = session::peek_script(Backend::Zellij, EXPECTED_SESSION, 1);
     let wrapped = format!("umask 077\nmkdir \"$TMPDIR/spacedeck-peek.$$\" || exit 97\n{script}");
     let path = fixture.path_without_mktemp();
     let run = fixture.run_with_path("modern", "would-not-run", &wrapped, &path);
@@ -726,7 +733,8 @@ fn an_unavailable_mktemp_refuses_a_preexisting_fallback_directory() {
 
 #[test]
 fn parse_peek_rejects_an_encoding_failure() {
-    let error = parse_peek("data=not-valid-base64-%%%\n", "fixture").expect_err("invalid data");
+    let error =
+        session::parse_peek("data=not-valid-base64-%%%\n", "fixture").expect_err("invalid data");
     assert!(matches!(
         error,
         SessionError::MalformedPeek { host, reason }
@@ -740,7 +748,7 @@ fn run_tmux(fixture: &Fixture, mode: &str, bytes: &str, lines: u32, extra: &[(&s
     fixture.run_with_path(
         mode,
         bytes,
-        &peek_script(Backend::Tmux, EXPECTED_SESSION, lines),
+        &session::peek_script(Backend::Tmux, EXPECTED_SESSION, lines),
         &fixture.path_with_shims(&shims),
     )
 }
@@ -781,7 +789,7 @@ fn tmux_a_failed_capture_is_a_failure_rather_than_an_empty_pane() {
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(stderr.contains("can't find pane"), "{mode}: {stderr}");
         assert!(
-            parse_peek(&String::from_utf8_lossy(&run.stdout), "fixture").is_err(),
+            session::parse_peek(&String::from_utf8_lossy(&run.stdout), "fixture").is_err(),
             "{mode}: a failed capture parsed as a pane"
         );
         fixture.assert_roots_unchanged();

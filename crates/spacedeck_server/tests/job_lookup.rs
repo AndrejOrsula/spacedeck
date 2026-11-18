@@ -19,7 +19,22 @@ use tower::ServiceExt as _;
 
 #[path = "support/schema.rs"]
 mod schema;
-use schema::conforms;
+use axum::Router;
+use rmcp::RoleClient;
+use rmcp::service::RunningService;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use spacedeck::audit::AuditLog;
+use spacedeck::plan::PlanStore;
+use spacedeck::transport::LocalTransport;
+use spacedeck_server::http;
+use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Mutex, atomic};
+use std::time::{Duration, Instant};
+use std::{fs, future, io, process};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio::time;
 
 #[path = "support/log_bounds.rs"]
 mod log_bounds_fixture;
@@ -42,7 +57,7 @@ impl Transport for Unavailable {
     }
 }
 
-async fn rest_unavailable(router: &axum::Router, path: &str, token: &str) -> serde_json::Value {
+async fn rest_unavailable(router: &Router, path: &str, token: &str) -> serde_json::Value {
     let response = router
         .clone()
         .oneshot(
@@ -68,25 +83,22 @@ async fn rest_and_mcp_job_lookup_preserves_unavailable_host_evidence() {
         config,
         inventory,
         Arc::new(Unavailable),
-        spacedeck::plan::PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-lookup-plan-unused-{}",
-            std::process::id()
-        ))),
+        PlanStore::at(
+            spacedeck_test_support::scratch_root()
+                .join(format!("spacedeck-lookup-plan-unused-{}", process::id())),
+        ),
         None,
         None,
         None,
     );
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     assert_evidence(&rest_unavailable(&router, &format!("/api/v1/jobs/{JOB}/logs"), TOKEN).await);
     assert_evidence(&rest_unavailable(&router, &format!("/api/v1/jobs/{JOB}"), TOKEN).await);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let mut transport_config =
-        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
-            format!("{base}/mcp"),
-        );
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp"));
     transport_config.auth_header = Some(TOKEN.to_owned());
     let transport = StreamableHttpClientTransport::from_config(transport_config);
     let mut info = ClientConfig::new(
@@ -154,16 +166,16 @@ fn assert_evidence(body: &serde_json::Value) {
 /// The local transport, except that call number `fail_at` (one-based) is a
 /// retryable read timeout.
 struct FailNth {
-    inner: spacedeck::transport::LocalTransport,
-    calls: std::sync::atomic::AtomicUsize,
+    inner: LocalTransport,
+    calls: AtomicUsize,
     fail_at: usize,
 }
 
 impl FailNth {
     fn new(fail_at: usize) -> Arc<Self> {
         Arc::new(Self {
-            inner: spacedeck::transport::LocalTransport::new(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            inner: LocalTransport::new(),
+            calls: AtomicUsize::new(0),
             fail_at,
         })
     }
@@ -176,7 +188,7 @@ impl Transport for FailNth {
         command: &'a str,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let call = self.calls.fetch_add(1, atomic::Ordering::SeqCst) + 1;
         if call == self.fail_at {
             return Box::pin(async move {
                 Err(TransportError::ReadTimedOut {
@@ -197,9 +209,10 @@ async fn a_log_read_that_fails_after_its_lookup_stays_typed() {
     const TOKEN: &str = "log-read-test";
     // The log read is the last call of a request on a fresh deck; count them.
     let counting = FailNth::new(usize::MAX);
-    let fixture = log_bounds_fixture::stored_log_job_over("typed-count", counting.clone());
+    let fixture =
+        log_bounds_fixture::stored_log_job_over("typed-count", Arc::<FailNth>::clone(&counting));
     let job = fixture.job.clone();
-    let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+    let router = http::router(fixture.deck.clone(), TOKEN.to_owned());
     let response = router
         .oneshot(
             Request::builder()
@@ -214,11 +227,11 @@ async fn a_log_read_that_fails_after_its_lookup_stays_typed() {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["size"], fixture.stdout_bytes, "{body}");
-    let log_read = counting.calls.load(std::sync::atomic::Ordering::SeqCst);
+    let log_read = counting.calls.load(atomic::Ordering::SeqCst);
     fixture.cleanup();
 
     let fixture = log_bounds_fixture::stored_log_job_over("typed-rest", FailNth::new(log_read));
-    let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+    let router = http::router(fixture.deck.clone(), TOKEN.to_owned());
     let body = rest_unavailable(&router, &format!("/api/v1/jobs/{job}/logs"), TOKEN).await;
     assert_eq!(body["ok"], false, "{body}");
     assert_eq!(body["code"], "unreachable", "{body}");
@@ -227,7 +240,7 @@ async fn a_log_read_that_fails_after_its_lookup_stays_typed() {
     fixture.cleanup();
 
     let fixture = log_bounds_fixture::stored_log_job_over("typed-mcp", FailNth::new(log_read));
-    let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+    let router = http::router(fixture.deck.clone(), TOKEN.to_owned());
     let (client, server) = mcp_client(router, TOKEN).await;
     let error = client
         .call_tool(
@@ -263,15 +276,15 @@ async fn rest_cancel_of_a_job_whose_host_did_not_answer_is_unavailable() {
         config,
         inventory,
         Arc::new(Unavailable),
-        spacedeck::plan::PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-cancel-plan-unused-{}",
-            std::process::id()
-        ))),
+        PlanStore::at(
+            spacedeck_test_support::scratch_root()
+                .join(format!("spacedeck-cancel-plan-unused-{}", process::id())),
+        ),
         None,
         None,
         None,
     );
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let response = router
         .oneshot(
             Request::builder()
@@ -298,16 +311,16 @@ async fn rest_cancel_of_a_job_whose_host_did_not_answer_is_unavailable() {
 /// The local transport, except that call number `stall_at` (one-based) never
 /// finishes: the host answered its lookup and then went quiet.
 struct StallNth {
-    inner: spacedeck::transport::LocalTransport,
-    calls: std::sync::atomic::AtomicUsize,
+    inner: LocalTransport,
+    calls: AtomicUsize,
     stall_at: usize,
 }
 
 impl StallNth {
     fn new(stall_at: usize) -> Arc<Self> {
         Arc::new(Self {
-            inner: spacedeck::transport::LocalTransport::new(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            inner: LocalTransport::new(),
+            calls: AtomicUsize::new(0),
             stall_at,
         })
     }
@@ -320,9 +333,9 @@ impl Transport for StallNth {
         command: &'a str,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
-        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let call = self.calls.fetch_add(1, atomic::Ordering::SeqCst) + 1;
         if call == self.stall_at {
-            return Box::pin(std::future::pending());
+            return Box::pin(future::pending());
         }
         self.inner.exec(host, command, stdin)
     }
@@ -338,7 +351,7 @@ async fn a_read_that_stalls_after_its_lookup_is_unavailable_on_both_faces() {
     // Long enough that the real local reads before the stall finish under a
     // loaded test run; the stalled read is what the deadline must end.
     const CONFIG: &str = "[defaults]\ntelemetry_timeout = \"2s\"\n\n";
-    const BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    const BOUND: Duration = Duration::from_secs(20);
     let assert_stalled = |body: &serde_json::Value| {
         assert_eq!(body["code"], "unreachable", "{body}");
         assert_eq!(body["host"], "target", "{body}");
@@ -348,14 +361,17 @@ async fn a_read_that_stalls_after_its_lookup_is_unavailable_on_both_faces() {
     for (suffix, tool) in [("", "job_status"), ("/logs", "job_logs")] {
         // The read under test is the last call of a request on a fresh deck.
         let counting = StallNth::new(usize::MAX);
-        let fixture =
-            log_bounds_fixture::stored_log_job_configured("stall-count", counting.clone(), CONFIG);
+        let fixture = log_bounds_fixture::stored_log_job_configured(
+            "stall-count",
+            Arc::<StallNth>::clone(&counting),
+            CONFIG,
+        );
         let job = fixture.job.clone();
         let path = format!("/api/v1/jobs/{job}{suffix}");
-        let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+        let router = http::router(fixture.deck.clone(), TOKEN.to_owned());
         let (status, body) = rest(&router, "GET", &path, TOKEN, None).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
-        let rest_last = counting.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let rest_last = counting.calls.load(atomic::Ordering::SeqCst);
         fixture.cleanup();
 
         let fixture = log_bounds_fixture::stored_log_job_configured(
@@ -363,8 +379,8 @@ async fn a_read_that_stalls_after_its_lookup_is_unavailable_on_both_faces() {
             StallNth::new(rest_last),
             CONFIG,
         );
-        let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
-        let body = tokio::time::timeout(BOUND, rest_unavailable(&router, &path, TOKEN))
+        let router = http::router(fixture.deck.clone(), TOKEN.to_owned());
+        let body = time::timeout(BOUND, rest_unavailable(&router, &path, TOKEN))
             .await
             .unwrap_or_else(|_| panic!("{path} waited on the stalled read"));
         assert_stalled(&body);
@@ -374,10 +390,10 @@ async fn a_read_that_stalls_after_its_lookup_is_unavailable_on_both_faces() {
         let counting = StallNth::new(usize::MAX);
         let fixture = log_bounds_fixture::stored_log_job_configured(
             "stall-mcp-count",
-            counting.clone(),
+            Arc::<StallNth>::clone(&counting),
             CONFIG,
         );
-        let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+        let router = http::router(fixture.deck.clone(), TOKEN.to_owned());
         let (client, server) = mcp_client(router, TOKEN).await;
         client
             .call_tool(
@@ -386,7 +402,7 @@ async fn a_read_that_stalls_after_its_lookup_is_unavailable_on_both_faces() {
             )
             .await
             .unwrap_or_else(|error| panic!("{tool} on an answering host: {error:?}"));
-        let mcp_last = counting.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let mcp_last = counting.calls.load(atomic::Ordering::SeqCst);
         client.cancel().await.unwrap();
         server.abort();
         fixture.cleanup();
@@ -396,12 +412,12 @@ async fn a_read_that_stalls_after_its_lookup_is_unavailable_on_both_faces() {
             StallNth::new(mcp_last),
             CONFIG,
         );
-        let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+        let router = http::router(fixture.deck.clone(), TOKEN.to_owned());
         let (client, server) = mcp_client(router, TOKEN).await;
         let call = client.call_tool(
             CallToolRequestParams::new(tool).with_arguments(arguments.as_object().unwrap().clone()),
         );
-        let error = tokio::time::timeout(BOUND, call)
+        let error = time::timeout(BOUND, call)
             .await
             .unwrap_or_else(|_| panic!("{tool} waited on the stalled read"))
             .expect_err("a stalled read is not an answer");
@@ -425,7 +441,7 @@ impl Transport for Stalled {
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
-        Box::pin(std::future::pending())
+        Box::pin(future::pending())
     }
 }
 
@@ -436,7 +452,7 @@ impl Transport for Stalled {
 async fn a_stalled_host_is_unavailable_within_the_read_deadline_on_both_faces() {
     const TOKEN: &str = "stalled-lookup-test";
     const JOB: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
-    const BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    const BOUND: Duration = Duration::from_secs(20);
     let (config, inventory) = spacedeck::Inventory::from_toml(
         "[defaults]\ntelemetry_timeout = \"300ms\"\n\n[hosts.stalled]\n",
     )
@@ -445,15 +461,15 @@ async fn a_stalled_host_is_unavailable_within_the_read_deadline_on_both_faces() 
         config,
         inventory,
         Arc::new(Stalled),
-        spacedeck::plan::PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-stalled-plan-unused-{}",
-            std::process::id()
-        ))),
+        PlanStore::at(
+            spacedeck_test_support::scratch_root()
+                .join(format!("spacedeck-stalled-plan-unused-{}", process::id())),
+        ),
         None,
         None,
         None,
     );
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let assert_stalled = |body: &serde_json::Value| {
         assert_eq!(body["code"], "unreachable", "{body}");
         assert_eq!(body["host"], "stalled", "{body}");
@@ -464,13 +480,13 @@ async fn a_stalled_host_is_unavailable_within_the_read_deadline_on_both_faces() 
         format!("/api/v1/jobs/{JOB}"),
         format!("/api/v1/jobs/{JOB}/logs"),
     ] {
-        let body = tokio::time::timeout(BOUND, rest_unavailable(&router, &path, TOKEN))
+        let body = time::timeout(BOUND, rest_unavailable(&router, &path, TOKEN))
             .await
             .unwrap_or_else(|_| panic!("{path} waited on the stalled host"));
         assert_stalled(&body);
         assert_eq!(body["lookup"]["failures"][0]["host"], "stalled", "{body}");
     }
-    let (status, body) = tokio::time::timeout(
+    let (status, body) = time::timeout(
         BOUND,
         rest(
             &router,
@@ -495,7 +511,7 @@ async fn a_stalled_host_is_unavailable_within_the_read_deadline_on_both_faces() 
                     .clone(),
             ),
         );
-        let error = tokio::time::timeout(BOUND, call)
+        let error = time::timeout(BOUND, call)
             .await
             .unwrap_or_else(|_| panic!("{tool} waited on the stalled host"))
             .expect_err("a stalled lookup is not an answer");
@@ -512,7 +528,7 @@ async fn a_stalled_host_is_unavailable_within_the_read_deadline_on_both_faces() 
 /// the host accepted the session, said what it is, and went quiet.
 #[derive(Default)]
 struct StalledAfterProbe {
-    probed: std::sync::Mutex<std::collections::HashSet<String>>,
+    probed: Mutex<HashSet<String>>,
 }
 
 impl Transport for StalledAfterProbe {
@@ -524,7 +540,7 @@ impl Transport for StalledAfterProbe {
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let name = host.name.clone();
         if !self.probed.lock().unwrap().insert(name.clone()) {
-            return Box::pin(std::future::pending());
+            return Box::pin(future::pending());
         }
         let stdout = format!(
             "uname=Linux x86_64\nhost={name}\nsh=yes\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\n\
@@ -549,7 +565,7 @@ impl Transport for StalledAfterProbe {
 #[tokio::test]
 async fn a_gang_watch_over_a_stalled_host_is_unavailable_within_the_read_deadline() {
     const TOKEN: &str = "stalled-gang-watch-test";
-    const BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    const BOUND: Duration = Duration::from_secs(20);
     let (config, inventory) = spacedeck::Inventory::from_toml(
         "[defaults]\ntelemetry_timeout = \"300ms\"\n\n[hosts.stalled]\n",
     )
@@ -558,15 +574,15 @@ async fn a_gang_watch_over_a_stalled_host_is_unavailable_within_the_read_deadlin
         config,
         inventory,
         Arc::new(StalledAfterProbe::default()),
-        spacedeck::plan::PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
+        PlanStore::at(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-stalled-gang-plan-unused-{}",
-            std::process::id()
+            process::id()
         ))),
         None,
         None,
         None,
     );
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let request = serde_json::json!({
         "control_id": "stalled-gang-watch-caller",
         "kind": "gang",
@@ -583,8 +599,8 @@ async fn a_gang_watch_over_a_stalled_host_is_unavailable_within_the_read_deadlin
         assert_eq!(body["retryable"], true, "{body}");
     };
 
-    let started = std::time::Instant::now();
-    let (status, body) = tokio::time::timeout(
+    let started = Instant::now();
+    let (status, body) = time::timeout(
         BOUND,
         rest(
             &router,
@@ -596,7 +612,7 @@ async fn a_gang_watch_over_a_stalled_host_is_unavailable_within_the_read_deadlin
     )
     .await
     .expect("the watch start waited on the stalled host");
-    assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+    assert!(started.elapsed() >= Duration::from_millis(300));
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_stalled(&body);
     // The configured deadline is what ended the wait, not some other timer.
@@ -612,7 +628,7 @@ async fn a_gang_watch_over_a_stalled_host_is_unavailable_within_the_read_deadlin
         CallToolRequestParams::new("watch_start")
             .with_arguments(request.as_object().unwrap().clone()),
     );
-    let error = tokio::time::timeout(BOUND, call)
+    let error = time::timeout(BOUND, call)
         .await
         .expect("watch_start waited on the stalled host")
         .expect_err("a stalled watch start is not an answer");
@@ -632,16 +648,16 @@ fn offline_deck(name: &str) -> spacedeck_server::Spacedeck {
 /// As [`offline_deck`], over an inventory of the caller's choosing.
 fn offline_deck_over(name: &str, inventory: &str) -> spacedeck_server::Spacedeck {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-faces-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+        .join(format!("spacedeck-faces-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let (config, inventory) = spacedeck::Inventory::from_toml(inventory).unwrap();
     spacedeck_server::Spacedeck::new_with_transport(
         config,
         inventory,
         Arc::new(Unavailable),
-        spacedeck::plan::PlanStore::at(dir.join("plans")),
-        Some(spacedeck::audit::AuditLog::at(dir.join("audit.jsonl"))),
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
         None,
         None,
     )
@@ -649,19 +665,16 @@ fn offline_deck_over(name: &str, inventory: &str) -> spacedeck_server::Spacedeck
 
 /// An MCP client over `/mcp` on a loopback listener serving `router`.
 async fn mcp_client(
-    router: axum::Router,
+    router: Router,
     token: &str,
 ) -> (
-    rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
-    tokio::task::JoinHandle<Result<(), std::io::Error>>,
+    RunningService<RoleClient, ClientConfig>,
+    JoinHandle<Result<(), io::Error>>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let mut transport_config =
-        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
-            format!("{base}/mcp"),
-        );
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp"));
     transport_config.auth_header = Some(token.to_owned());
     let transport = StreamableHttpClientTransport::from_config(transport_config);
     let mut info = ClientConfig::new(
@@ -684,7 +697,7 @@ async fn mcp_client(
 /// A REST request and its decoded answer. Every answer under `/api/v1` is
 /// JSON, refusals included, so a body that does not parse fails here.
 async fn rest(
-    router: &axum::Router,
+    router: &Router,
     method: &str,
     path: &str,
     token: &str,
@@ -715,7 +728,7 @@ async fn rest(
 
 /// A tool call that must be refused, and the refusal's message and `data`.
 async fn mcp_refusal(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     tool: &str,
     arguments: serde_json::Value,
 ) -> (String, serde_json::Value) {
@@ -739,7 +752,7 @@ async fn mcp_refusal(
 #[tokio::test]
 async fn an_unanswered_host_is_a_failure_on_every_served_face() {
     const TOKEN: &str = "faces-unreachable";
-    let router = spacedeck_server::http::router(offline_deck("unreachable"), TOKEN.to_owned());
+    let router = http::router(offline_deck("unreachable"), TOKEN.to_owned());
 
     // Listings that reached no host: 503, not `ok: true` beside nothing.
     for path in ["/api/v1/jobs", "/api/v1/sessions"] {
@@ -826,7 +839,7 @@ async fn an_unanswered_host_is_a_failure_on_every_served_face() {
 #[tokio::test]
 async fn a_refusal_has_one_code_on_every_served_face() {
     const TOKEN: &str = "faces-codes";
-    let router = spacedeck_server::http::router(offline_deck("codes"), TOKEN.to_owned());
+    let router = http::router(offline_deck("codes"), TOKEN.to_owned());
 
     // An inventory miss: `unknown_host`, and no flag the served faces lack.
     let (status, body) = rest(
@@ -921,7 +934,7 @@ async fn a_refusal_has_one_code_on_every_served_face() {
 #[tokio::test]
 async fn a_malformed_mcp_argument_is_a_coded_tool_error() {
     const TOKEN: &str = "faces-arguments";
-    let router = spacedeck_server::http::router(offline_deck("arguments"), TOKEN.to_owned());
+    let router = http::router(offline_deck("arguments"), TOKEN.to_owned());
     let (client, server) = mcp_client(router, TOKEN).await;
     // A misspelled read argument is refused by name, not answered as the
     // active listing; a malformed one likewise. Each is a tool execution
@@ -964,7 +977,7 @@ async fn a_malformed_mcp_argument_is_a_coded_tool_error() {
 async fn unreachable_hosts_fold_by_reason_and_an_unanswered_listing_is_an_error() {
     const TOKEN: &str = "faces-fold";
     let deck = offline_deck_over("fold", "[hosts.a]\n[hosts.c]\n");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let (client, server) = mcp_client(router, TOKEN).await;
     let run = client
         .call_tool(
@@ -1006,7 +1019,7 @@ async fn unreachable_hosts_fold_by_reason_and_an_unanswered_listing_is_an_error(
 #[tokio::test]
 async fn every_error_result_s_structured_content_matches_its_output_schema() {
     const TOKEN: &str = "faces-schema";
-    let router = spacedeck_server::http::router(offline_deck("schema"), TOKEN.to_owned());
+    let router = http::router(offline_deck("schema"), TOKEN.to_owned());
     let (client, server) = mcp_client(router, TOKEN).await;
     let tools = client.list_all_tools().await.unwrap();
     let calls = [
@@ -1042,7 +1055,7 @@ async fn every_error_result_s_structured_content_matches_its_output_schema() {
             .expect("an output schema");
         let schema = serde_json::Value::Object((*schema).clone());
         assert!(
-            conforms(&schema, &schema, &structured),
+            schema::conforms(&schema, &schema, &structured),
             "{tool} {arguments}: {structured} does not match its outputSchema"
         );
     }

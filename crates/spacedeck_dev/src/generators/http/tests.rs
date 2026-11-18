@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::{
-    HttpReference, QueryKey, ROUTER, Route, collect_routes, literal, query_keys, serde_alias,
-};
-use crate::generated_doc::{GeneratedDoc, repo_root};
+use super::{HttpReference, QueryKey, ROUTER, Route, serde_alias};
+use crate::generated_doc;
+use crate::generated_doc::GeneratedDoc;
+use std::fs;
+use syn::Expr;
 
 fn routes(source: &str) -> Vec<Route> {
     let file = syn::parse_file(source).unwrap();
-    collect_routes(&file)
+    super::collect_routes(&file)
 }
 
 #[test]
@@ -93,7 +94,7 @@ fn query_keys_come_from_the_handler_s_query_struct_and_need_a_doc_comment() {
     )
     .unwrap();
     assert_eq!(
-        query_keys(&file, "jobs").unwrap(),
+        super::query_keys(&file, "jobs").unwrap(),
         vec![
             QueryKey {
                 name: "hosts".to_owned(),
@@ -109,7 +110,7 @@ fn query_keys_come_from_the_handler_s_query_struct_and_need_a_doc_comment() {
             },
         ]
     );
-    assert!(query_keys(&file, "bare").is_err());
+    assert!(super::query_keys(&file, "bare").is_err());
 }
 
 #[test]
@@ -125,14 +126,14 @@ fn generated_page_documents_queries_refusals_and_the_event_token() {
 
 #[test]
 fn generated_auth_and_shell_contract_matches_the_router_boundary() {
-    let source = std::fs::read_to_string(repo_root().join(ROUTER)).unwrap();
+    let source = fs::read_to_string(generated_doc::repo_root().join(ROUTER)).unwrap();
     let file = syn::parse_file(&source).unwrap();
     let shell_paths = file
         .items
         .iter()
         .find_map(|item| match item {
             syn::Item::Const(constant) if constant.ident == "SHELL" => {
-                let syn::Expr::Array(array) = &*constant.expr else {
+                let Expr::Array(array) = &*constant.expr else {
                     panic!("SHELL must remain an array of public shell assets");
                 };
                 Some(
@@ -140,7 +141,7 @@ fn generated_auth_and_shell_contract_matches_the_router_boundary() {
                         .elems
                         .iter()
                         .filter_map(|entry| match entry {
-                            syn::Expr::Tuple(tuple) => tuple.elems.first().and_then(literal),
+                            Expr::Tuple(tuple) => tuple.elems.first().and_then(super::literal),
                             _ => None,
                         })
                         .collect::<Vec<_>>(),
@@ -209,7 +210,7 @@ fn the_body_host_key_sentence_matches_the_router_s_bodies() {
     // The page said bodies take only `hosts`, while the sync body's key is
     // `on` with `hosts` as its alias. Pin which bodies read `on` so the
     // sentence has to change with them.
-    let text = std::fs::read_to_string(repo_root().join(ROUTER)).unwrap();
+    let text = fs::read_to_string(generated_doc::repo_root().join(ROUTER)).unwrap();
     let file = syn::parse_file(&text).unwrap();
     let reads_on: Vec<String> = file
         .items

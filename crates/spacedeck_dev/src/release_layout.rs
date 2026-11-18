@@ -6,6 +6,8 @@
 
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
+    use toml::map::Map;
+
     const CLI_MANIFEST: &str = include_str!("../../spacedeck_cli/Cargo.toml");
     const GATE_SCRIPT: &str = include_str!("../../../.github/scripts/ci-gates.sh");
     const RELEASE_WORKFLOW: &str = include_str!("../../../.github/workflows/release.yml");
@@ -313,7 +315,7 @@ mod tests {
         );
     }
 
-    fn value_string<'a>(table: &'a toml::map::Map<String, toml::Value>, key: &str) -> &'a str {
+    fn value_string<'a>(table: &'a Map<String, toml::Value>, key: &str) -> &'a str {
         table
             .get(key)
             .and_then(toml::Value::as_str)
@@ -330,12 +332,10 @@ mod tests {
                 Some(value)
             })
             .collect();
-        assert_eq!(
-            matches.len(),
-            1,
-            "release workflow must define {name}=\"...\" exactly once"
-        );
-        matches[0]
+        let [value] = matches.as_slice() else {
+            panic!("release workflow must define {name}=\"...\" exactly once");
+        };
+        value
     }
 
     fn job_header<'a>(workflow: &'a str, job: &str) -> &'a str {
@@ -363,12 +363,10 @@ mod tests {
                 Some((binary, destination))
             })
             .collect();
-        assert_eq!(
-            matches.len(),
-            1,
-            "release workflow must copy one target binary into the staging directory"
-        );
-        matches[0]
+        let [copy] = matches.as_slice() else {
+            panic!("release workflow must copy one target binary into the staging directory");
+        };
+        *copy
     }
 
     fn render_workflow(template: &str, version: &str, target: &str, staging: &str) -> String {

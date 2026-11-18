@@ -5,6 +5,16 @@ use spacedeck::jobs::JobClient;
 use spacedeck::session::Backend;
 
 use crate::error::CliError;
+use spacedeck::contract::ErrorCode;
+#[cfg(unix)]
+use spacedeck::local::HostTransport;
+use spacedeck::ops;
+#[cfg(unix)]
+use spacedeck::transport::TransportError;
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::process::Command;
 
 /// The refusal for a session target whose host half names no host here.
 ///
@@ -15,8 +25,8 @@ pub(super) fn not_in_host_set(host: &str) -> CliError {
     CliError::usage(format!(
         "{host} is not in the host set; `spacedeck config hosts` lists what is"
     ))
-    .with_code(spacedeck::contract::ErrorCode::UnknownHost)
-    .with_host(host)
+    .with_code(ErrorCode::UnknownHost)
+    .with_host(host.to_owned())
 }
 
 /// Finds the host and backend a named session lives on.
@@ -37,7 +47,7 @@ pub(super) async fn locate(
         .ok_or_else(|| not_in_host_set(host_name))?;
     // The seam's own class, not its sentence: a session that is not there
     // is `not_found` on that host — the caller's error, exit 2.
-    let backend = spacedeck::ops::locate_session(client, host, session_name, hint).await?;
+    let backend = ops::locate_session(client, host, session_name, hint).await?;
     Ok((host.clone(), backend))
 }
 
@@ -51,20 +61,20 @@ pub(super) fn backend_hint(raw: Option<&str>) -> Result<Option<Backend>, String>
 }
 
 #[cfg(unix)]
-pub(super) fn exec_replacing(argv: &[String]) -> std::io::Error {
+pub(super) fn exec_replacing(argv: &[String]) -> io::Error {
     use std::os::unix::process::CommandExt as _;
 
-    std::process::Command::new(&argv[0]).args(&argv[1..]).exec()
+    Command::new(&argv[0]).args(&argv[1..]).exec()
 }
 
 /// Replaces this process with a local attach command under the same sanitized
 /// environment used while discovering local sessions.
 #[cfg(unix)]
 pub(super) fn exec_replacing_local(
-    transport: &spacedeck::local::HostTransport,
+    transport: &HostTransport,
     host: &Host,
     argv: &[String],
-) -> Result<std::io::Error, spacedeck::transport::TransportError> {
+) -> Result<io::Error, TransportError> {
     use std::os::unix::process::CommandExt as _;
 
     let mut command = transport.local_command(host, argv)?;

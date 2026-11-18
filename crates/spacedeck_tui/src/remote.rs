@@ -11,35 +11,53 @@
 
 use std::collections::BTreeMap;
 
+use crate::ops;
 use crate::ops::{
-    CancelAnswer, CancelRequest, Cancelled, CapacityRow, CheckRow, Counted, FleetOps,
-    GangWatchSnapshot, Gated, HistoryRow, JobDetail, JobListing, JobRow, LedgerRow, Listing,
-    LogChunk, ManifestInput, OpsError, OpsFuture, Plan, PlanRow, ResumeAnswer, ResumeRequest,
-    RunAnswer, RunRow, SessionRow, SubmitAnswer, SubmitRequest, SyncAnswer, SyncRequest, SyncRow,
-    Trends, WakeAnswer, WakeRequest, WatchControlRequest, WatchEvent, WatchHeartbeat, WatchKind,
-    WatchLifecycle, WatchPolicy, WatchStartAnswer, WatchStartRequest, WatchStarted, WatchStatus,
-    WatchStopped, Woken,
+    CancelAnswer, CancelRequest, CancelUnreachable, Cancelled, CapacityRow, CheckRow, Counted,
+    FleetOps, GangWatchMember, GangWatchSnapshot, Gated, HistoryRow, JobDetail, JobListing, JobRow,
+    LedgerRow, Listing, LogChunk, ManifestInput, OpsError, OpsErrorKind, OpsFuture, Plan, PlanRow,
+    ResumeAnswer, ResumeRequest, RunAnswer, RunRow, SessionListing, SessionRow, SubmitAnswer,
+    SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Trends, WakeAnswer, WakeRequest,
+    WatchControlRequest, WatchEvent, WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy,
+    WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStarted, WatchStatus, WatchStopped, Woken,
 };
-use spacedeck::job::JobStatus;
+use reqwest::{Client, IntoUrl, Url};
+use serde::de::DeserializeOwned;
+use spacedeck::audit::AuditEntry;
+use spacedeck::contract::{Envelope, ErrorCode, HostResult};
+use spacedeck::env::SecretEnvironment;
+use spacedeck::job::{JobStatus, LifecycleEvent};
+use spacedeck::job_diagnostics::TelemetryContext;
+use spacedeck::manifest::JobPreview;
 use spacedeck::recovery::CapacityPolicy;
+use spacedeck::run::RunId;
+use spacedeck::session::Backend;
 use spacedeck::telemetry::HostSample;
+use spacedeck::{contract, env, session};
+use std::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time;
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
+use std::{error, mem};
 
 /// A cockpit data source backed by the REST API.
 pub struct HttpOps {
     base: String,
     token: String,
-    client: reqwest::Client,
+    client: Client,
     /// Reapplied at every request so WASM bounds fetch and response-body reads.
-    request_timeout: std::time::Duration,
+    request_timeout: Duration,
     /// Profiles are configuration, not fleet state, so they are fetched once at
     /// construction rather than on every frame.
     profiles: Vec<SyncRow>,
     /// The `trends` the last fleet answer carried, served to
     /// [`FleetOps::trends`] without a second round trip.
-    trends: std::sync::Mutex<Trends>,
+    trends: Mutex<Trends>,
     /// The hosts of the last run that did not run, for
     /// [`FleetOps::take_run_outcomes`].
-    run_outcomes: std::sync::Mutex<Vec<spacedeck::contract::HostResult>>,
+    run_outcomes: Mutex<Vec<HostResult>>,
     /// The largest response body read before the answer is refused;
     /// [`RESPONSE_CEILING_BYTES`] unless the caller lowered it.
     response_ceiling: usize,
@@ -77,7 +95,7 @@ pub const fn response_ceiling(output_bytes: usize, hosts: usize) -> usize {
 /// refused, not read. [`HttpOps::with_response_ceiling`] lowers it for one
 /// client.
 pub const RESPONSE_CEILING_BYTES: usize = response_ceiling(
-    spacedeck::contract::AGGREGATE_OUTPUT_CEILING_BYTES,
+    contract::AGGREGATE_OUTPUT_CEILING_BYTES,
     RESPONSE_CEILING_HOSTS,
 );
 
@@ -165,17 +183,17 @@ struct CapabilityFeatures {
 /// browser, `reqwest`'s builder has no such knob there, and a constant nothing
 /// can read is a warning in the WASM build rather than documentation.
 #[cfg(not(target_arch = "wasm32"))]
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long any one request may take, connection included.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Current Unix seconds for displaying the remaining lifetime of a server
 /// plan. Kept here because the browser build does not include the native plan
 /// store module.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
 }
 
@@ -197,7 +215,7 @@ fn now_secs() -> u64 {
 /// Client defaults. Native requests also use their per-request timeout below;
 /// the WASM client has no builder-level timeout, so each request carries it.
 #[cfg(not(target_arch = "wasm32"))]
-fn build_client(request_timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+fn build_client(request_timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(request_timeout)
@@ -209,7 +227,7 @@ fn build_client(request_timeout: std::time::Duration) -> Result<reqwest::Client,
 // reason this one has it: a browser's client cannot fail to be constructed.
 #[cfg(target_arch = "wasm32")]
 #[allow(clippy::unnecessary_wraps)]
-fn build_client(_request_timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+fn build_client(_request_timeout: Duration) -> Result<reqwest::Client, String> {
     Ok(reqwest::Client::new())
 }
 
@@ -221,7 +239,7 @@ fn build_client(_request_timeout: std::time::Duration) -> Result<reqwest::Client
 /// failed cannot tell a wrong port from a dead server.
 fn describe(error: &reqwest::Error) -> String {
     let mut text = error.to_string();
-    let mut source = std::error::Error::source(error);
+    let mut source = error::Error::source(error);
     while let Some(cause) = source {
         let line = cause.to_string();
         if !text.contains(&line) {
@@ -270,19 +288,17 @@ fn unanswered(error: &reqwest::Error, base: &str) -> OpsError {
 /// ran and printed nothing shared a row — both have no output, and one of them
 /// has no exit either. A host "did not run" on the rule the live view uses:
 /// unreachable, cancelled, or failed without an exit code.
-fn fold_run_results(
-    results: &[spacedeck::contract::HostResult],
-) -> (RunAnswer, Vec<spacedeck::contract::HostResult>) {
+fn fold_run_results(results: &[HostResult]) -> (RunAnswer, Vec<HostResult>) {
     use spacedeck::contract::HostStatus;
     /// A group's key: the class and reason of hosts that did not run.
     type Outcome = Option<(HostStatus, Option<String>)>;
-    let did_not_run = |result: &spacedeck::contract::HostResult| {
+    let did_not_run = |result: &HostResult| {
         matches!(
             result.status,
             HostStatus::Unreachable | HostStatus::Cancelled
         ) || (result.status == HostStatus::Failed && result.exit.is_none())
     };
-    let mut groups: Vec<(Outcome, Vec<spacedeck::contract::HostResult>)> = Vec::new();
+    let mut groups: Vec<(Outcome, Vec<HostResult>)> = Vec::new();
     let mut outcomes = Vec::new();
     for result in results {
         let key = did_not_run(result).then(|| (result.status, result.error.clone()));
@@ -299,11 +315,11 @@ fn fold_run_results(
     }
     let rows = groups
         .iter()
-        .flat_map(|(_, members)| spacedeck::contract::fold_results(members))
+        .flat_map(|(_, members)| contract::fold_results(members))
         .map(|fold| RunRow {
             hosts: fold.label(),
             exit: fold.exit,
-            output: fold.output.clone(),
+            output: fold.output,
         })
         .collect();
     (RunAnswer::Rows(rows), outcomes)
@@ -350,7 +366,7 @@ fn required_coordinated_run_id(
             false,
         )
     })?;
-    let parsed = spacedeck::run::RunId::parse(value.to_owned()).map_err(|error| {
+    let parsed = RunId::parse(value.to_owned()).map_err(|error| {
         OpsError::transport(format!("invalid {operation} run ID: {error}"), false)
     })?;
     if requested.is_some_and(|requested| requested != parsed.as_str()) {
@@ -392,13 +408,13 @@ impl HttpOps {
         env: &[String],
         plan_token: Option<&str>,
     ) -> Result<RunAnswer, OpsError> {
-        let carried = spacedeck::env::carried(env).map_err(|missing| {
+        let carried = env::carried(env).map_err(|missing| {
             OpsError::refused(format!(
                 "environment names are unavailable in this client: {}",
                 missing.join(", ")
             ))
         })?;
-        let environment = spacedeck::env::SecretEnvironment::new(carried)
+        let environment = SecretEnvironment::new(carried)
             .map_err(|error| OpsError::refused(error.to_string()))?;
         self.request_run_with_environment(host_set, command, cwd, environment, plan_token)
             .await
@@ -412,7 +428,7 @@ impl HttpOps {
         host_set: &str,
         command: &[String],
         cwd: Option<&str>,
-        environment: &spacedeck::env::SecretEnvironment,
+        environment: &SecretEnvironment,
         plan_token: Option<&str>,
     ) -> Result<RunAnswer, OpsError> {
         self.request_run_with_environment(host_set, command, cwd, environment.clone(), plan_token)
@@ -424,7 +440,7 @@ impl HttpOps {
         host_set: &str,
         command: &[String],
         cwd: Option<&str>,
-        environment: spacedeck::env::SecretEnvironment,
+        environment: SecretEnvironment,
         plan_token: Option<&str>,
     ) -> Result<RunAnswer, OpsError> {
         self.ensure_capabilities().await?;
@@ -460,7 +476,7 @@ impl HttpOps {
     async fn answer(
         response: reqwest::Response,
         ceiling: usize,
-    ) -> Result<(RunAnswer, Vec<spacedeck::contract::HostResult>), OpsError> {
+    ) -> Result<(RunAnswer, Vec<HostResult>), OpsError> {
         let status = response.status();
         let body = read_json(response, ceiling).await?;
         if status == reqwest::StatusCode::ACCEPTED {
@@ -489,7 +505,7 @@ impl HttpOps {
         // refusal — a spent token, a host set that names nothing — arrives as
         // the server's sentence rather than as an empty result table.
         let body = interpret(status, body)?;
-        let envelope: spacedeck::contract::Envelope = Self::decode(body, "run")?;
+        let envelope: Envelope = Self::decode(body, "run")?;
         Ok(fold_run_results(&envelope.results))
     }
 
@@ -503,7 +519,7 @@ impl HttpOps {
     ///
     /// When the client cannot be rebuilt, or the browser timer cannot express
     /// the requested bound.
-    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Result<Self, String> {
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self, String> {
         #[cfg(target_arch = "wasm32")]
         if timeout.as_millis() > i32::MAX as u128 {
             return Err(format!(
@@ -534,7 +550,7 @@ impl HttpOps {
     /// # Errors
     ///
     /// When the base URL is unusable.
-    pub fn new(base: &str, token: &str) -> Result<Self, String> {
+    pub fn try_new(base: &str, token: &str) -> Result<Self, String> {
         let base = base.trim_end_matches('/').to_owned();
         if base.is_empty() {
             return Err("a base URL is required, e.g. http://localhost:7878".to_owned());
@@ -554,8 +570,8 @@ impl HttpOps {
             client,
             request_timeout: REQUEST_TIMEOUT,
             profiles: Vec::new(),
-            trends: std::sync::Mutex::new(BTreeMap::new()),
-            run_outcomes: std::sync::Mutex::new(Vec::new()),
+            trends: Mutex::new(BTreeMap::new()),
+            run_outcomes: Mutex::new(Vec::new()),
             response_ceiling: RESPONSE_CEILING_BYTES,
         })
     }
@@ -603,10 +619,10 @@ impl HttpOps {
     /// path-segment API rather than joining strings. The URL builder encodes
     /// each component exactly once; in particular, a slash or percent sign in
     /// an identity remains data in that component.
-    fn session_url(&self, host: &str, session: &str) -> Result<reqwest::Url, OpsError> {
-        spacedeck::session::check_name(session).map_err(OpsError::from)?;
+    fn session_url(&self, host: &str, session: &str) -> Result<Url, OpsError> {
+        session::check_name(session).map_err(OpsError::from)?;
         let alias = matches!(host, "." | "..") || matches!(session, "." | "..");
-        let mut url = reqwest::Url::parse(&self.base).map_err(|error| {
+        let mut url = Url::parse(&self.base).map_err(|error| {
             OpsError::transport(format!("invalid HTTP base URL: {error}"), false)
         })?;
         {
@@ -658,7 +674,7 @@ impl HttpOps {
         self.get_url(self.url(path)).await
     }
 
-    async fn get_url(&self, url: impl reqwest::IntoUrl) -> Result<serde_json::Value, OpsError> {
+    async fn get_url(&self, url: impl IntoUrl) -> Result<serde_json::Value, OpsError> {
         let response = self
             .client
             .get(url)
@@ -683,7 +699,7 @@ impl HttpOps {
         let capabilities: Capabilities = serde_json::from_value(body).map_err(|error| {
             OpsError::transport(format!("invalid capabilities response: {error}"), false)
         })?;
-        if capabilities.schema != spacedeck::contract::SCHEMA
+        if capabilities.schema != contract::SCHEMA
             || capabilities.api_version != "spacedeck/http/v1"
             || capabilities.approval_version != "spacedeck/approval/v2"
         {
@@ -764,7 +780,7 @@ impl HttpOps {
     }
 
     /// Parses a required typed success object.
-    fn decode<T: serde::de::DeserializeOwned>(
+    fn decode<T: DeserializeOwned>(
         body: serde_json::Value,
         operation: &str,
     ) -> Result<T, OpsError> {
@@ -900,7 +916,7 @@ impl HttpOps {
         let mut planned = request.clone();
         planned.plan_only = false;
         planned.plan_token = Some(plan.token.clone());
-        let crate::ops::WatchSpec::Gang(spec) = &mut planned.spec else {
+        let WatchSpec::Gang(spec) = &mut planned.spec else {
             return Ok(planned);
         };
         let snapshot = snapshot
@@ -926,7 +942,7 @@ impl HttpOps {
             (Some(plan_run_id), Some(snapshot_run_id)) => {
                 let run_id = required_coordinated_run_id(
                     Some(plan_run_id),
-                    spec.run_id.as_ref().map(spacedeck::run::RunId::as_str),
+                    spec.run_id.as_ref().map(RunId::as_str),
                     "gang watch plan",
                 )?;
                 if snapshot_run_id.as_str() != run_id.as_str() {
@@ -953,7 +969,7 @@ impl HttpOps {
         request: &WatchStartRequest,
         snapshot: Option<&GangWatchSnapshot>,
     ) -> Result<(), OpsError> {
-        let crate::ops::WatchSpec::Gang(spec) = &request.spec else {
+        let WatchSpec::Gang(spec) = &request.spec else {
             return Ok(());
         };
         let Some(snapshot) = snapshot else {
@@ -1144,7 +1160,7 @@ struct PlanEnvelope {
     hosts: Vec<String>,
     next_step: String,
     #[serde(default)]
-    jobs: Option<Vec<spacedeck::manifest::JobPreview>>,
+    jobs: Option<Vec<JobPreview>>,
     #[serde(default)]
     run_id: Option<String>,
 }
@@ -1161,9 +1177,9 @@ struct RevokeEnvelope {
 struct WatchSnapshotEnvelope {
     manifest_id: String,
     #[serde(default)]
-    run_id: Option<spacedeck::run::RunId>,
+    run_id: Option<RunId>,
     found_on: String,
-    members: Vec<crate::ops::GangWatchMember>,
+    members: Vec<GangWatchMember>,
     policy: WatchPolicy,
     grace_secs: u32,
 }
@@ -1217,7 +1233,7 @@ fn watch_snapshot(snapshot: &GangWatchSnapshot) -> serde_json::Value {
 
 fn watch_request(request: &WatchStartRequest) -> serde_json::Value {
     let (kind, profile, gang_id, hosts, grace_secs, interval_secs, snapshot) = match &request.spec {
-        crate::ops::WatchSpec::Sync(spec) => (
+        WatchSpec::Sync(spec) => (
             WatchKind::Sync,
             Some(&spec.profile),
             None,
@@ -1226,7 +1242,7 @@ fn watch_request(request: &WatchStartRequest) -> serde_json::Value {
             None,
             None,
         ),
-        crate::ops::WatchSpec::Gang(spec) => (
+        WatchSpec::Gang(spec) => (
             WatchKind::Gang,
             None,
             Some(&spec.gang_id),
@@ -1250,7 +1266,7 @@ fn watch_request(request: &WatchStartRequest) -> serde_json::Value {
         "plan_token": request.plan_token,
         "snapshot": snapshot.map(watch_snapshot),
     });
-    if let crate::ops::WatchSpec::Gang(spec) = &request.spec
+    if let WatchSpec::Gang(spec) = &request.spec
         && let Some(run_id) = &spec.run_id
     {
         body["run_id"] = serde_json::Value::String(run_id.as_str().to_owned());
@@ -1271,7 +1287,7 @@ fn snapshot_from_wire(snapshot: Option<WatchSnapshotEnvelope>) -> Option<GangWat
 }
 
 fn validate_watch_schema(schema: &str, operation: &str) -> Result<(), OpsError> {
-    if schema == spacedeck::contract::SCHEMA {
+    if schema == contract::SCHEMA {
         Ok(())
     } else {
         Err(OpsError::transport(
@@ -1289,7 +1305,7 @@ struct JobsEnvelope {
     /// Which hosts `summary.unreachable` counts, each with why.
     /// Additive: a server that predates the array sends only the count.
     #[serde(default)]
-    unreachable: Vec<crate::ops::CancelUnreachable>,
+    unreachable: Vec<CancelUnreachable>,
     summary: JobsSummary,
 }
 
@@ -1379,7 +1395,7 @@ struct JobDetailEnvelope {
     liveness_error: Option<String>,
     /// Additive historical observations; old servers omit the field.
     #[serde(default)]
-    telemetry_context: Option<spacedeck::job_diagnostics::TelemetryContext>,
+    telemetry_context: Option<TelemetryContext>,
     /// Additive bounded stderr tail; old servers omit both fields.
     #[serde(default)]
     stderr_tail: Option<String>,
@@ -1391,7 +1407,7 @@ struct JobDetailEnvelope {
     meta: serde_json::Value,
     // Additive on the wire: an older server answers without them.
     #[serde(default)]
-    events: Vec<spacedeck::job::LifecycleEvent>,
+    events: Vec<LifecycleEvent>,
     #[serde(default)]
     events_skipped: usize,
 }
@@ -1402,7 +1418,7 @@ struct SessionsEnvelope {
     /// Which hosts `summary.unreachable` counts, each with why.
     /// Additive: a server that predates the array sends only the count.
     #[serde(default)]
-    unreachable: Vec<crate::ops::CancelUnreachable>,
+    unreachable: Vec<CancelUnreachable>,
     summary: SessionsSummaryEnvelope,
 }
 
@@ -1440,7 +1456,7 @@ struct PeekEnvelope {
 
 #[derive(Debug, serde::Deserialize)]
 struct HistoryEnvelope {
-    records: Vec<spacedeck::audit::AuditEntry>,
+    records: Vec<AuditEntry>,
     /// Additive: an older server sends none, which reads as none skipped.
     #[serde(default)]
     skipped_lines: usize,
@@ -1529,7 +1545,7 @@ fn interpret(
     let code = body
         .get("code")
         .and_then(serde_json::Value::as_str)
-        .and_then(|code| code.parse::<spacedeck::contract::ErrorCode>().ok());
+        .and_then(|code| code.parse::<ErrorCode>().ok());
     let host = body
         .get("host")
         .and_then(serde_json::Value::as_str)
@@ -1544,22 +1560,20 @@ fn interpret(
             | reqwest::StatusCode::GATEWAY_TIMEOUT
     );
     let (kind, retryable) = match code {
-        Some(spacedeck::contract::ErrorCode::Internal) => (crate::ops::OpsErrorKind::Other, false),
-        Some(spacedeck::contract::ErrorCode::Unreachable) => (
-            crate::ops::OpsErrorKind::Transport,
+        Some(ErrorCode::Internal) => (OpsErrorKind::Other, false),
+        Some(ErrorCode::Unreachable) => (
+            OpsErrorKind::Transport,
             body.get("retryable")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(status_retryable),
         ),
-        Some(spacedeck::contract::ErrorCode::NotFound) => {
-            (crate::ops::OpsErrorKind::NotFound, false)
-        }
-        Some(_) => (crate::ops::OpsErrorKind::Refused, false),
+        Some(ErrorCode::NotFound) => (OpsErrorKind::NotFound, false),
+        Some(_) => (OpsErrorKind::Refused, false),
         None => (
             if status.is_server_error() {
-                crate::ops::OpsErrorKind::Transport
+                OpsErrorKind::Transport
             } else {
-                crate::ops::OpsErrorKind::Refused
+                OpsErrorKind::Refused
             },
             status_retryable,
         ),
@@ -1571,11 +1585,11 @@ fn interpret(
     // A listing no host answered still carries who did not. This
     // failure keeps the previous rows on screen, so its sentence is the
     // only place the hosts of this attempt can be named.
-    let silent: Vec<crate::ops::CancelUnreachable> = body
+    let silent: Vec<CancelUnreachable> = body
         .get("unreachable")
         .and_then(|hosts| serde_json::from_value(hosts.clone()).ok())
         .unwrap_or_default();
-    let message = crate::ops::name_unanswered(&message, &silent);
+    let message = ops::name_unanswered(&message, &silent);
     Err(OpsError {
         host,
         kind,
@@ -1606,14 +1620,14 @@ impl FleetOps for HttpOps {
     }
 
     fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
-        crate::ops::jobs_without_diagnostics(self, all)
+        ops::jobs_without_diagnostics(self, all)
     }
 
     fn jobs_with_diagnostics(&self, all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
         Box::pin(async move {
             let body = self.get(&format!("/api/v1/jobs?all={all}")).await?;
             let envelope: JobsEnvelope = Self::decode(body, "jobs")?;
-            let rows = envelope
+            let rows: Vec<_> = envelope
                 .results
                 .into_iter()
                 .map(|row| {
@@ -1634,7 +1648,7 @@ impl FleetOps for HttpOps {
                         liveness_error: row.liveness_error,
                     })
                 })
-                .collect::<Result<Vec<_>, OpsError>>()?;
+                .collect::<Result<_, OpsError>>()?;
             Ok(JobListing {
                 listing: Listing {
                     rows,
@@ -1695,7 +1709,7 @@ impl FleetOps for HttpOps {
         host_set: &'a str,
         command: &'a [String],
         cwd: Option<&'a str>,
-        env: &'a spacedeck::env::SecretEnvironment,
+        env: &'a SecretEnvironment,
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         Box::pin(self.request_run_with_explicit_environment(host_set, command, cwd, env, None))
     }
@@ -1709,10 +1723,10 @@ impl FleetOps for HttpOps {
         Box::pin(self.request_run(host_set, command, None, &[], Some(plan_token)))
     }
 
-    fn take_run_outcomes(&self) -> Vec<spacedeck::contract::HostResult> {
+    fn take_run_outcomes(&self) -> Vec<HostResult> {
         self.run_outcomes
             .lock()
-            .map(|mut kept| std::mem::take(&mut *kept))
+            .map(|mut kept| mem::take(&mut *kept))
             .unwrap_or_default()
     }
 
@@ -1732,7 +1746,7 @@ impl FleetOps for HttpOps {
         host_set: &'a str,
         command: &'a [String],
         cwd: Option<&'a str>,
-        env: &'a spacedeck::env::SecretEnvironment,
+        env: &'a SecretEnvironment,
         plan_token: &'a str,
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         Box::pin(self.request_run_with_explicit_environment(
@@ -1863,7 +1877,7 @@ impl FleetOps for HttpOps {
                 "fleet",
             )?;
             if let Some(sample) = telemetry.results.into_iter().next() {
-                facts.extend(crate::ops::gpu_process_rows(&sample));
+                facts.extend(ops::gpu_process_rows(&sample));
             }
             Ok(facts)
         })
@@ -1954,16 +1968,14 @@ impl FleetOps for HttpOps {
     }
 
     fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
-        crate::ops::sessions_without_diagnostics(self)
+        ops::sessions_without_diagnostics(self)
     }
 
-    fn sessions_with_diagnostics(
-        &self,
-    ) -> OpsFuture<'_, Result<crate::ops::SessionListing, OpsError>> {
+    fn sessions_with_diagnostics(&self) -> OpsFuture<'_, Result<SessionListing, OpsError>> {
         Box::pin(async move {
             let envelope: SessionsEnvelope =
                 Self::decode(self.get("/api/v1/sessions").await?, "sessions")?;
-            Ok(crate::ops::SessionListing {
+            Ok(SessionListing {
                 listing: Listing {
                     rows: envelope
                         .sessions
@@ -2012,7 +2024,7 @@ impl FleetOps for HttpOps {
         &'a self,
         host: &'a str,
         session: &'a str,
-        backend: spacedeck::session::Backend,
+        backend: Backend,
     ) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let mut url = self.session_url(host, session)?;
@@ -2213,7 +2225,7 @@ impl FleetOps for HttpOps {
                 ));
             }
             if let Some(run_id) = request.run_id.as_deref() {
-                spacedeck::run::RunId::parse(run_id.to_owned())
+                RunId::parse(run_id.to_owned())
                     .map_err(|error| OpsError::refused(error.to_string()))?;
             }
             self.ensure_coordinated_run_capability().await?;
@@ -2244,7 +2256,7 @@ impl FleetOps for HttpOps {
                 ));
             }
             if let Some(run_id) = request.run_id.as_deref() {
-                spacedeck::run::RunId::parse(run_id.to_owned())
+                RunId::parse(run_id.to_owned())
                     .map_err(|error| OpsError::refused(error.to_string()))?;
             }
             self.ensure_coordinated_run_capability().await?;
@@ -2299,7 +2311,7 @@ impl FleetOps for HttpOps {
                 ));
             }
             self.ensure_watch_capabilities().await?;
-            if matches!(&request.spec, crate::ops::WatchSpec::Gang(_)) {
+            if matches!(&request.spec, WatchSpec::Gang(_)) {
                 self.ensure_coordinated_run_capability().await?;
             }
             let body = self.post("/api/v1/watch", &watch_request(request)).await?;

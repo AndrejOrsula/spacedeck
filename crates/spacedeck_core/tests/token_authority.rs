@@ -1,15 +1,20 @@
 #![allow(missing_docs)]
 
 use spacedeck_core::inventory::Host;
-use spacedeck_core::manifest::Manifest;
 #[cfg(feature = "system")]
-use spacedeck_core::schedule::{PreparedSubmission, prepare_submission};
+use spacedeck_core::inventory::Limits;
+use spacedeck_core::manifest::{Manifest, ManifestKind};
+#[cfg(feature = "system")]
+use spacedeck_core::schedule;
+#[cfg(feature = "system")]
+use spacedeck_core::schedule::PreparedSubmission;
+use spacedeck_core::token;
 use spacedeck_core::token::{
     AuthorityClaim, AuthorityError, LegacyClaim, LegacyScan, MigrationError, SubmissionAdmission,
     SubmissionHookPhase, SubmissionLaunchPhase, SubmissionMember, SubmissionOptions,
-    SubmissionRecord, TokenAuthority, TokenOwner, frame_owner, plan_legacy_migration,
-    plan_legacy_migration_from_scan, unframe_owner,
+    SubmissionRecord, TokenAuthority, TokenOwner,
 };
+use std::slice;
 
 fn host(name: &str) -> Host {
     Host {
@@ -90,7 +95,7 @@ fn authority_wire_shape_rejects_unknown_fields() {
 #[test]
 fn namespace_is_part_of_the_token_identity() {
     let first = authority().token("same-token").unwrap();
-    let second = TokenAuthority::new("authority", "machine-a", "fleet-v2")
+    let second = TokenAuthority::try_new("authority", "machine-a", "fleet-v2")
         .unwrap()
         .token("same-token")
         .unwrap();
@@ -103,10 +108,10 @@ fn namespace_is_part_of_the_token_identity() {
 #[test]
 fn owner_frame_roundtrips_untrusted_names_without_path_or_line_delimiters() {
     for owner in ["worker/name", "..", "line\nowner", "żółć/星"] {
-        let frame = frame_owner(owner).unwrap();
+        let frame = token::frame_owner(owner).unwrap();
         assert!(!frame.contains('/'));
         assert!(!frame.contains('\n'));
-        assert_eq!(unframe_owner(&frame).unwrap(), owner);
+        assert_eq!(token::unframe_owner(&frame).unwrap(), owner);
         assert_eq!(
             TokenOwner::from_frame(&frame, None)
                 .unwrap()
@@ -125,20 +130,23 @@ fn owner_frame_roundtrips_untrusted_names_without_path_or_line_delimiters() {
         // base64 bits are non-zero and must not be accepted as a second frame.
         "owner-v1.1.YR",
     ] {
-        assert!(unframe_owner(malformed).is_err(), "accepted {malformed:?}");
+        assert!(
+            token::unframe_owner(malformed).is_err(),
+            "accepted {malformed:?}"
+        );
     }
 }
 
 #[test]
 fn replay_with_changed_fingerprint_is_a_conflict() {
-    let existing = TokenOwner::new("client", Some(&"a".repeat(64))).unwrap();
+    let existing = TokenOwner::try_new("client", Some(&"a".repeat(64))).unwrap();
     let same = AuthorityClaim::for_existing(existing.clone(), &"a".repeat(64));
     assert!(matches!(same, AuthorityClaim::Existing(_)));
 
     let changed = AuthorityClaim::for_existing(existing, &"b".repeat(64));
     assert!(matches!(changed, AuthorityClaim::Conflict { .. }));
 
-    let legacy = TokenOwner::new("client", None).unwrap();
+    let legacy = TokenOwner::try_new("client", None).unwrap();
     assert!(matches!(
         AuthorityClaim::for_existing(legacy, &"a".repeat(64)),
         AuthorityClaim::Conflict { .. }
@@ -147,23 +155,19 @@ fn replay_with_changed_fingerprint_is_a_conflict() {
 
 #[test]
 fn stable_submission_and_member_ids_survive_retries_without_colliding() {
-    let first =
-        spacedeck_core::token::stable_submission_id("run", "matrix", "token-a", &"a".repeat(64));
-    let retry =
-        spacedeck_core::token::stable_submission_id("run", "matrix", "token-a", &"a".repeat(64));
-    let other_token =
-        spacedeck_core::token::stable_submission_id("run", "matrix", "token-b", &"a".repeat(64));
+    let first = token::stable_submission_id("run", "matrix", "token-a", &"a".repeat(64));
+    let retry = token::stable_submission_id("run", "matrix", "token-a", &"a".repeat(64));
+    let other_token = token::stable_submission_id("run", "matrix", "token-b", &"a".repeat(64));
     assert_eq!(first, retry);
     assert_ne!(first, other_token);
 }
 
 #[test]
 fn stable_member_ids_are_valid_job_ids_and_rank_specific() {
-    let submission =
-        spacedeck_core::token::stable_submission_id("gang", "gang", "token-a", &"a".repeat(64));
+    let submission = token::stable_submission_id("gang", "gang", "token-a", &"a".repeat(64));
     let created_at_ms = 1_725_000_000_123;
-    let rank_zero = spacedeck_core::token::stable_job_id(&submission, "gang-rank:0", created_at_ms);
-    let rank_one = spacedeck_core::token::stable_job_id(&submission, "gang-rank:1", created_at_ms);
+    let rank_zero = token::stable_job_id(&submission, "gang-rank:0", created_at_ms);
+    let rank_one = token::stable_job_id(&submission, "gang-rank:1", created_at_ms);
     assert_ne!(rank_zero, rank_one);
     assert_eq!(
         spacedeck_core::JobId::parse(rank_zero.as_str()).unwrap(),
@@ -172,11 +176,11 @@ fn stable_member_ids_are_valid_job_ids_and_rank_specific() {
     assert_eq!(rank_zero.submitted_at_ms(), Some(created_at_ms));
     assert_eq!(
         rank_zero,
-        spacedeck_core::token::stable_job_id(&submission, "gang-rank:0", created_at_ms)
+        token::stable_job_id(&submission, "gang-rank:0", created_at_ms)
     );
     assert_ne!(
         rank_zero,
-        spacedeck_core::token::stable_job_id(&submission, "gang-rank:0", created_at_ms + 1)
+        token::stable_job_id(&submission, "gang-rank:0", created_at_ms + 1)
     );
 }
 
@@ -194,16 +198,15 @@ fn submission_options() -> SubmissionOptions {
 
 #[test]
 fn durable_submission_record_keeps_phase_and_member_progress_across_retries() {
-    let submission_id =
-        spacedeck_core::token::stable_submission_id("gang", "gang", "token", &"a".repeat(64));
+    let submission_id = token::stable_submission_id("gang", "gang", "token", &"a".repeat(64));
     let members = vec![
         SubmissionMember::new("rank-0", 0),
         SubmissionMember::new("rank-1", 1),
     ];
-    let mut record = SubmissionRecord::new(
+    let mut record = SubmissionRecord::try_new(
         submission_id,
         "gang",
-        spacedeck_core::manifest::ManifestKind::Gang,
+        ManifestKind::Gang,
         "a".repeat(64),
         1_725_000_000_123,
         submission_options(),
@@ -221,7 +224,7 @@ fn durable_submission_record_keeps_phase_and_member_progress_across_retries() {
     assert!(record.mark_hook_running().is_err());
     record.mark_hook_completed().unwrap();
 
-    let admission = SubmissionAdmission::new(
+    let admission = SubmissionAdmission::try_new(
         vec!["worker-a".to_owned(), "worker-b".to_owned()],
         vec![
             SubmissionMember::on_host("rank-0", 0, "worker-a"),
@@ -255,18 +258,17 @@ fn durable_submission_record_keeps_phase_and_member_progress_across_retries() {
 
 #[test]
 fn legacy_submission_v3_remains_readable_without_authorizing_new_coordination() {
-    use spacedeck_core::token::{
-        LEGACY_SUBMISSION_RECORD_VERSION, SubmissionRecordVersion, stable_submission_id,
-    };
+    use spacedeck_core::token;
+    use spacedeck_core::token::{LEGACY_SUBMISSION_RECORD_VERSION, SubmissionRecordVersion};
 
     let fingerprint = "a".repeat(64);
     let submission_id =
-        stable_submission_id("legacy-manifest", "matrix", "legacy-token", &fingerprint);
+        token::stable_submission_id("legacy-manifest", "matrix", "legacy-token", &fingerprint);
     let mut value = serde_json::to_value(
-        SubmissionRecord::new(
+        SubmissionRecord::try_new(
             submission_id,
             "legacy-manifest",
-            spacedeck_core::manifest::ManifestKind::Matrix,
+            ManifestKind::Matrix,
             fingerprint,
             1_725_000_000_123,
             submission_options(),
@@ -297,12 +299,11 @@ fn legacy_submission_v3_remains_readable_without_authorizing_new_coordination() 
 
 #[test]
 fn durable_submission_record_rejects_changed_admission_and_unknown_members() {
-    let submission_id =
-        spacedeck_core::token::stable_submission_id("matrix", "matrix", "token", &"a".repeat(64));
-    let mut record = SubmissionRecord::new(
+    let submission_id = token::stable_submission_id("matrix", "matrix", "token", &"a".repeat(64));
+    let mut record = SubmissionRecord::try_new(
         submission_id,
         "matrix",
-        spacedeck_core::manifest::ManifestKind::Matrix,
+        ManifestKind::Matrix,
         "a".repeat(64),
         1_725_000_000_123,
         submission_options(),
@@ -311,18 +312,18 @@ fn durable_submission_record_rejects_changed_admission_and_unknown_members() {
     .unwrap();
     record.mark_hook_running().unwrap();
     record.mark_hook_completed().unwrap();
-    let admission = SubmissionAdmission::new(
+    let admission = SubmissionAdmission::try_new(
         vec!["worker-a".to_owned()],
         vec![SubmissionMember::on_host("point-0", 0, "worker-a")],
         "b".repeat(64),
     )
     .unwrap();
-    record.mark_launch_ready(admission.clone()).unwrap();
+    record.mark_launch_ready(admission).unwrap();
     assert!(record.mark_member_launched("point-unknown").is_err());
     assert!(
         record
             .mark_launch_ready(
-                SubmissionAdmission::new(
+                SubmissionAdmission::try_new(
                     vec!["worker-b".to_owned()],
                     vec![SubmissionMember::on_host("point-0", 0, "worker-b")],
                     "b".repeat(64),
@@ -339,12 +340,11 @@ fn durable_submission_record_never_serializes_secret_environment_values() {
         env_passthrough: vec!["SECRET_TOKEN".to_owned()],
         ..submission_options()
     };
-    let submission_id =
-        spacedeck_core::token::stable_submission_id("run", "matrix", "token", &"a".repeat(64));
-    let record = SubmissionRecord::new(
+    let submission_id = token::stable_submission_id("run", "matrix", "token", &"a".repeat(64));
+    let record = SubmissionRecord::try_new(
         submission_id,
         "run",
-        spacedeck_core::manifest::ManifestKind::Matrix,
+        ManifestKind::Matrix,
         "a".repeat(64),
         1_725_000_000_123,
         options,
@@ -361,17 +361,14 @@ fn durable_submission_record_never_serializes_secret_environment_values() {
 
 #[test]
 fn token_owner_rejects_timestamp_outside_ulid_range() {
-    let error = TokenOwner::new_at(
+    let error = TokenOwner::try_new_at(
         "client",
         Some(&"a".repeat(64)),
-        Some(spacedeck_core::token::MAX_ULID_TIMESTAMP_MS + 1),
+        Some(token::MAX_ULID_TIMESTAMP_MS + 1),
     )
     .expect_err("timestamp must fit the ULID time prefix");
-    assert!(matches!(
-        error,
-        spacedeck_core::token::AuthorityError::InvalidCreatedAt
-    ));
-    assert!(TokenOwner::new_at("client", None, Some(0)).is_err());
+    assert!(matches!(error, token::AuthorityError::InvalidCreatedAt));
+    assert!(TokenOwner::try_new_at("client", None, Some(0)).is_err());
 }
 
 #[test]
@@ -407,7 +404,7 @@ command = ["echo", "two"]
 #[test]
 fn shared_preparation_dispatches_matrix_and_gang_by_manifest_kind() {
     let hosts = vec![host("authority"), host("worker")];
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let resolve = |_: &str| Ok(hosts.clone());
     let matrix = r#"
 [manifest]
@@ -429,13 +426,13 @@ min_workers = 2
 command = ["echo", "{rank}"]
 "#;
 
-    let prepared = prepare_submission(matrix, None, None, &limits, &resolve).unwrap();
+    let prepared = schedule::prepare_submission(matrix, None, None, &limits, &resolve).unwrap();
     let PreparedSubmission::Matrix(prepared) = prepared else {
         panic!("matrix manifest was not prepared as a matrix");
     };
     assert_eq!(prepared.planned.len(), 2);
 
-    let prepared = prepare_submission(gang, None, None, &limits, &resolve).unwrap();
+    let prepared = schedule::prepare_submission(gang, None, None, &limits, &resolve).unwrap();
     let PreparedSubmission::Gang(prepared) = prepared else {
         panic!("gang manifest was sent through matrix preparation");
     };
@@ -460,22 +457,22 @@ fn migration_requires_fencing_complete_evidence_and_same_namespace() {
     let declared = vec!["old-a".to_owned(), "old-b".to_owned()];
 
     assert!(matches!(
-        plan_legacy_migration(
+        token::plan_legacy_migration(
             target.clone(),
             &declared,
-            std::slice::from_ref(&owners),
+            slice::from_ref(&owners),
             false,
             true
         ),
         Err(MigrationError::WritersNotFenced)
     ));
     assert!(matches!(
-        plan_legacy_migration(target.clone(), &declared, &[owners], true, false),
+        token::plan_legacy_migration(target, &declared, &[owners], true, false),
         Err(MigrationError::IncompleteScan { .. })
     ));
     assert!(matches!(
-        plan_legacy_migration(
-            TokenAuthority::new("authority", "machine-a", "fresh").unwrap(),
+        token::plan_legacy_migration(
+            TokenAuthority::try_new("authority", "machine-a", "fresh").unwrap(),
             &["old-a".to_owned()],
             &[claim("old-a", "token-a", "client", None)],
             true,
@@ -496,7 +493,7 @@ fn migration_merges_identical_owners_and_preserves_conflicts() {
         claim("old-b", "different", "client-b", Some("b".repeat(64))),
     ];
 
-    let plan = plan_legacy_migration(target, &declared, &claims, true, true).unwrap();
+    let plan = token::plan_legacy_migration(target, &declared, &claims, true, true).unwrap();
     assert_eq!(plan.claims.len(), 1);
     assert_eq!(plan.conflicts.len(), 1);
     assert!(!plan.ready_to_cutover);
@@ -505,7 +502,7 @@ fn migration_merges_identical_owners_and_preserves_conflicts() {
 
 #[test]
 fn migration_accepts_a_complete_scan_with_an_empty_authority() {
-    let plan = plan_legacy_migration(
+    let plan = token::plan_legacy_migration(
         authority(),
         &["old-a".to_owned(), "old-b".to_owned()],
         &[],
@@ -520,7 +517,7 @@ fn migration_accepts_a_complete_scan_with_an_empty_authority() {
 
 #[test]
 fn migration_refuses_malformed_owner_instead_of_synthesizing_one() {
-    let result = plan_legacy_migration(
+    let result = token::plan_legacy_migration(
         authority(),
         &["old-a".to_owned()],
         &[claim("old-a", "token-a", "owner-v1.3.a", None)],
@@ -535,12 +532,13 @@ fn migration_requires_scanner_evidence_for_each_declared_authority() {
     let declared = vec!["old-a".to_owned(), "old-b".to_owned()];
     let incomplete = LegacyScan::new(["old-a".to_owned()], Vec::new());
     assert!(matches!(
-        plan_legacy_migration_from_scan(authority(), &declared, &incomplete, true),
+        token::plan_legacy_migration_from_scan(authority(), &declared, &incomplete, true),
         Err(MigrationError::ScanSetMismatch { .. })
     ));
 
     let complete = LegacyScan::new(declared.clone(), Vec::new());
-    let plan = plan_legacy_migration_from_scan(authority(), &declared, &complete, true).unwrap();
+    let plan =
+        token::plan_legacy_migration_from_scan(authority(), &declared, &complete, true).unwrap();
     assert!(plan.ready_to_cutover);
 }
 
@@ -550,9 +548,8 @@ mod authority_required {
 
     use spacedeck_core::inventory::{Host, Limits};
     use spacedeck_core::jobs::JobClient;
-    use spacedeck_core::schedule::{
-        SubmitError, SubmitOptions, claim_store_and_prune, prepare_submit,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitError, SubmitOptions};
     use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 
     /// Counts every transport call and fails any that arrives.
@@ -589,10 +586,11 @@ command = ["true"]
 [matrix]
 seed = ["one"]
 "#;
-        let prepared = prepare_submit(manifest_text, None, None, &Limits::default(), &|_| {
-            Ok(hosts.clone())
-        })
-        .expect("prepared submission");
+        let prepared =
+            schedule::prepare_submit(manifest_text, None, None, &Limits::default(), &|_| {
+                Ok(hosts.clone())
+            })
+            .expect("prepared submission");
         let transport = Counting(AtomicUsize::new(0));
         let client = JobClient::new(&transport);
         let options = SubmitOptions {
@@ -600,7 +598,7 @@ seed = ["one"]
             ..SubmitOptions::default()
         };
 
-        let error = claim_store_and_prune(&client, &prepared, &options)
+        let error = schedule::claim_store_and_prune(&client, &prepared, &options)
             .await
             .expect_err("a tokened claim needs the authority");
 

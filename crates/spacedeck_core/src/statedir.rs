@@ -17,13 +17,26 @@
 //! The mode is applied on creation rather than afterwards, so there is no window
 //! in which the file exists and is readable.
 
+use sha2::Sha256;
+use std::ffi::{OsStr, OsString};
+use std::fmt::{Display, Formatter};
+#[cfg(unix)]
+use std::fs::DirBuilder;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Take};
+use std::path::{Path, PathBuf};
+use std::sync::atomic;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
+use std::{error, fmt, fs, io, process, str, thread};
+
 /// Creates `dir` and every missing parent, owner-only where the platform has
 /// the concept.
 ///
 /// # Errors
 ///
 /// Whatever `create_dir_all` returned.
-pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
@@ -34,10 +47,7 @@ pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
         // `recursive` applies the mode to every component this call creates and
         // leaves an existing one alone, which is the behaviour wanted: an
         // operator who deliberately widened a parent keeps their choice.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)
     }
     #[cfg(not(unix))]
     {
@@ -51,7 +61,7 @@ pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// State access is synchronous and sits on command paths. An unbounded wait
 /// would make a dead process, a suspended terminal or a stale network mount
 /// indistinguishable from a command that is still working.
-pub const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum bytes retained by one local state read.
 ///
@@ -63,7 +73,7 @@ pub const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 pub const MAX_STATE_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The delay between nonblocking lock attempts.
-const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+const LOCK_RETRY: Duration = Duration::from_millis(10);
 
 /// The stable sibling used to coordinate access to `path`.
 ///
@@ -71,11 +81,10 @@ const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
 /// data-file replacement. Callers therefore keep locking the same object even
 /// after [`replace_atomically`] publishes a new data inode.
 #[must_use]
-pub fn lock_path(path: &std::path::Path) -> std::path::PathBuf {
-    let mut name = path.file_name().map_or_else(
-        || std::ffi::OsString::from("state"),
-        std::ffi::OsStr::to_os_string,
-    );
+pub fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map_or_else(|| OsString::from("state"), OsStr::to_os_string);
     name.push(".lock");
     path.with_file_name(name)
 }
@@ -88,8 +97,8 @@ pub fn lock_path(path: &std::path::Path) -> std::path::PathBuf {
 /// a caller cannot wait forever for an unavailable process or filesystem.
 #[derive(Debug)]
 pub struct StateLock {
-    path: std::path::PathBuf,
-    file: std::fs::File,
+    path: PathBuf,
+    file: File,
     released: bool,
 }
 
@@ -104,34 +113,34 @@ impl StateLock {
     ///
     /// [`std::io::ErrorKind::WouldBlock`] when the lock remains held after
     /// [`LOCK_TIMEOUT`], or the underlying filesystem error.
-    pub fn acquire(path: &std::path::Path) -> std::io::Result<Self> {
+    pub fn acquire(path: &Path) -> io::Result<Self> {
         let sibling = lock_path(path);
         if let Some(parent) = sibling.parent() {
             create_private_dir(parent)?;
         }
-        match std::fs::symlink_metadata(&sibling) {
+        match fs::symlink_metadata(&sibling) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
                     format!("state lock {} is a symlink", sibling.display()),
                 ));
             }
             Ok(metadata) if !metadata.is_file() => {
                 let kind = if metadata.is_dir() {
-                    std::io::ErrorKind::IsADirectory
+                    ErrorKind::IsADirectory
                 } else {
-                    std::io::ErrorKind::InvalidInput
+                    ErrorKind::InvalidInput
                 };
-                return Err(std::io::Error::new(
+                return Err(io::Error::new(
                     kind,
                     format!("state lock {} is not a regular file", sibling.display()),
                 ));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = OpenOptions::new();
         options.create(true).read(true).write(true);
         #[cfg(unix)]
         {
@@ -140,7 +149,7 @@ impl StateLock {
             options.mode(0o600);
         }
         let file = options.open(&sibling)?;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         loop {
             match file.try_lock() {
                 Ok(()) => {
@@ -150,26 +159,26 @@ impl StateLock {
                         released: false,
                     });
                 }
-                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_TIMEOUT => {
-                    std::thread::sleep(LOCK_RETRY);
+                Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_TIMEOUT => {
+                    thread::sleep(LOCK_RETRY);
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        ErrorKind::WouldBlock,
                         format!(
                             "state lock {} remained held for {LOCK_TIMEOUT:?}",
                             sibling.display()
                         ),
                     ));
                 }
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                Err(TryLockError::Error(error)) => return Err(error),
             }
         }
     }
 
     /// The sibling lock path.
     #[must_use]
-    pub fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -182,7 +191,7 @@ impl StateLock {
     /// # Errors
     ///
     /// The underlying filesystem unlock operation failed.
-    pub fn release(mut self) -> std::io::Result<()> {
+    pub fn release(mut self) -> io::Result<()> {
         if self.released {
             return Ok(());
         }
@@ -210,15 +219,15 @@ impl Drop for StateLock {
 /// required for the name change to survive a crash. Other platforms do not
 /// expose a portable directory handle through `std`; the file sync remains in
 /// force there and this function is the documented platform boundary.
-pub(crate) fn sync_parent_dir(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     let dir = if dir.as_os_str().is_empty() {
-        std::path::Path::new(".")
+        Path::new(".")
     } else {
         dir
     };
     #[cfg(unix)]
     {
-        std::fs::File::open(dir)?.sync_all()
+        File::open(dir)?.sync_all()
     }
     #[cfg(not(unix))]
     {
@@ -230,7 +239,7 @@ pub(crate) fn sync_parent_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// A state file exceeded the input budget for one read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateReadBudgetExceeded {
-    path: std::path::PathBuf,
+    path: PathBuf,
     limit: u64,
     observed: u64,
 }
@@ -238,7 +247,7 @@ pub struct StateReadBudgetExceeded {
 impl StateReadBudgetExceeded {
     /// The file that exceeded the budget.
     #[must_use]
-    pub fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -255,8 +264,8 @@ impl StateReadBudgetExceeded {
     }
 }
 
-impl std::fmt::Display for StateReadBudgetExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for StateReadBudgetExceeded {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "state file {} exceeds the {} byte read budget (observed at least {})",
@@ -267,18 +276,18 @@ impl std::fmt::Display for StateReadBudgetExceeded {
     }
 }
 
-impl std::error::Error for StateReadBudgetExceeded {}
+impl error::Error for StateReadBudgetExceeded {}
 
 /// Whether an I/O result failed because a state-read budget was exceeded.
 #[must_use]
-pub fn is_read_budget_error(error: &std::io::Error) -> bool {
+pub fn is_read_budget_error(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(<dyn std::error::Error + Send + Sync + 'static>::is::<StateReadBudgetExceeded>)
+        .is_some_and(<dyn error::Error + Send + Sync + 'static>::is::<StateReadBudgetExceeded>)
 }
 
-fn read_budget_error(path: &std::path::Path, limit: u64, observed: u64) -> std::io::Error {
-    std::io::Error::other(StateReadBudgetExceeded {
+fn read_budget_error(path: &Path, limit: u64, observed: u64) -> io::Error {
+    io::Error::other(StateReadBudgetExceeded {
         path: path.to_path_buf(),
         limit,
         observed,
@@ -297,17 +306,17 @@ fn read_budget_error(path: &std::path::Path, limit: u64, observed: u64) -> std::
 ///
 /// The underlying metadata/open/read error, or [`StateReadBudgetExceeded`]
 /// when `max_bytes` is exceeded.
-pub fn read_bytes_bounded(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+pub fn read_bytes_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
 
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
         let kind = if metadata.is_dir() {
-            std::io::ErrorKind::IsADirectory
+            ErrorKind::IsADirectory
         } else {
-            std::io::ErrorKind::InvalidInput
+            ErrorKind::InvalidInput
         };
-        return Err(std::io::Error::new(
+        return Err(io::Error::new(
             kind,
             format!("state path {} is not a regular file", path.display()),
         ));
@@ -315,7 +324,7 @@ pub fn read_bytes_bounded(path: &std::path::Path, max_bytes: u64) -> std::io::Re
     if metadata.len() > max_bytes {
         return Err(read_budget_error(path, max_bytes, metadata.len()));
     }
-    let file = std::fs::File::open(path)?;
+    let file = File::open(path)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -334,9 +343,9 @@ pub fn read_bytes_bounded(path: &std::path::Path, max_bytes: u64) -> std::io::Re
 ///
 /// The underlying metadata/open/read error, invalid UTF-8, or
 /// [`StateReadBudgetExceeded`] when `max_bytes` is exceeded.
-pub fn read_to_string_bounded(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
+pub fn read_to_string_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
     String::from_utf8(read_bytes_bounded(path, max_bytes)?)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
 }
 
 /// Opens `path` for writing, owner-only, creating it if it is not there.
@@ -346,30 +355,30 @@ pub fn read_to_string_bounded(path: &std::path::Path, max_bytes: u64) -> std::io
 /// # Errors
 ///
 /// A non-regular existing state path, or whatever `OpenOptions::open` returned.
-pub fn open_private(path: &std::path::Path, append: bool) -> std::io::Result<std::fs::File> {
-    match std::fs::symlink_metadata(path) {
+pub fn open_private(path: &Path, append: bool) -> io::Result<File> {
+    match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
                 format!("state path {} is a symlink", path.display()),
             ));
         }
         Ok(metadata) if !metadata.is_file() => {
             let kind = if metadata.is_dir() {
-                std::io::ErrorKind::IsADirectory
+                ErrorKind::IsADirectory
             } else {
-                std::io::ErrorKind::InvalidInput
+                ErrorKind::InvalidInput
             };
-            return Err(std::io::Error::new(
+            return Err(io::Error::new(
                 kind,
                 format!("state path {} is not a regular file", path.display()),
             ));
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = OpenOptions::new();
     options.create(true);
     if append {
         options.append(true);
@@ -436,10 +445,10 @@ impl PruneReport {
 /// that does not exist is an empty report rather than an error: nothing to
 /// prune is not a failure.
 pub fn prune_lines(
-    path: &std::path::Path,
+    path: &Path,
     keep: &dyn Fn(&str) -> Option<bool>,
     dry_run: bool,
-) -> std::io::Result<PruneReport> {
+) -> io::Result<PruneReport> {
     // The callback is caller-supplied, so it runs outside every lock. A
     // snapshot/recheck closes the gap this creates: the bytes classified are
     // the snapshot's, and if a cooperating writer appended, or another prune
@@ -451,7 +460,7 @@ pub fn prune_lines(
             let _lock = StateLock::acquire(path)?;
             match snapshot_identity(path) {
                 Ok(identity) => identity,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
                     return Ok(PruneReport::default());
                 }
                 Err(e) => return Err(e),
@@ -475,7 +484,7 @@ pub fn prune_lines(
         let _lock = StateLock::acquire(path)?;
         let now = match snapshot_identity(path) {
             Ok(identity) => identity,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
         if now != before || digest_prefix(path, &before)? != Some(digest) {
@@ -484,8 +493,8 @@ pub fn prune_lines(
         staged.publish(path)?;
         return Ok(report);
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
+    Err(io::Error::new(
+        ErrorKind::WouldBlock,
         format!(
             "state file {} changed repeatedly during prune",
             path.display()
@@ -504,7 +513,7 @@ struct SnapshotIdentity {
 }
 
 impl SnapshotIdentity {
-    fn of(metadata: &std::fs::Metadata) -> Self {
+    fn of(metadata: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
 
@@ -518,11 +527,11 @@ impl SnapshotIdentity {
     }
 }
 
-fn snapshot_identity(path: &std::path::Path) -> std::io::Result<SnapshotIdentity> {
-    let metadata = std::fs::symlink_metadata(path)?;
+fn snapshot_identity(path: &Path) -> io::Result<SnapshotIdentity> {
+    let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
             format!("state path {} is not a regular file", path.display()),
         ));
     }
@@ -530,15 +539,12 @@ fn snapshot_identity(path: &std::path::Path) -> std::io::Result<SnapshotIdentity
 }
 
 /// Opens the snapshot's file, or `None` when the name now holds another one.
-fn open_snapshot(
-    path: &std::path::Path,
-    snapshot: &SnapshotIdentity,
-) -> std::io::Result<Option<std::io::Take<std::fs::File>>> {
+fn open_snapshot(path: &Path, snapshot: &SnapshotIdentity) -> io::Result<Option<Take<File>>> {
     use std::io::Read as _;
 
-    let file = match std::fs::File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let metadata = file.metadata()?;
@@ -558,18 +564,18 @@ fn open_snapshot(
 ///
 /// `None` when the file was replaced or shortened since the snapshot.
 fn classify_stream(
-    path: &std::path::Path,
+    path: &Path,
     snapshot: &SnapshotIdentity,
     keep: &dyn Fn(&str) -> Option<bool>,
     mut staged: Option<&mut StagedReplacement>,
-) -> std::io::Result<Option<(PruneReport, [u8; 32])>> {
+) -> io::Result<Option<(PruneReport, [u8; 32])>> {
     use sha2::Digest as _;
     use std::io::BufRead as _;
 
     let Some(file) = open_snapshot(path, snapshot)? else {
         return Ok(None);
     };
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut report = PruneReport {
         bytes_before: snapshot.len,
         ..PruneReport::default()
@@ -578,14 +584,14 @@ fn classify_stream(
     let mut segment = Vec::new();
     loop {
         segment.clear();
-        let read = std::io::Read::take(&mut reader, MAX_STATE_READ_BYTES.saturating_add(1))
+        let read = Read::take(&mut reader, MAX_STATE_READ_BYTES.saturating_add(1))
             .read_until(b'\n', &mut segment)?;
         if read == 0 {
             break;
         }
         if segment.len() as u64 > MAX_STATE_READ_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
                 format!(
                     "state file {} has a line longer than the {MAX_STATE_READ_BYTES} byte read \
                      budget",
@@ -594,8 +600,8 @@ fn classify_stream(
             ));
         }
         digest.update(&segment);
-        let text = std::str::from_utf8(&segment)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let text = str::from_utf8(&segment)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
         let without_newline = text.strip_suffix('\n').unwrap_or(text);
         let line = without_newline
             .strip_suffix('\r')
@@ -622,17 +628,14 @@ fn classify_stream(
 }
 
 /// The digest of the snapshot's bytes as the file holds them now.
-fn digest_prefix(
-    path: &std::path::Path,
-    snapshot: &SnapshotIdentity,
-) -> std::io::Result<Option<[u8; 32]>> {
+fn digest_prefix(path: &Path, snapshot: &SnapshotIdentity) -> io::Result<Option<[u8; 32]>> {
     use sha2::Digest as _;
     use std::io::Read as _;
 
     let Some(mut file) = open_snapshot(path, snapshot)? else {
         return Ok(None);
     };
-    let mut digest = sha2::Sha256::new();
+    let mut digest = Sha256::new();
     let mut buffer = vec![0_u8; 64 << 10];
     loop {
         let read = file.read(&mut buffer)?;
@@ -649,16 +652,16 @@ fn digest_prefix(
 /// Dropped unpublished, it removes itself: a prune that retried or failed
 /// leaves no temporary behind.
 struct StagedReplacement {
-    temp: std::path::PathBuf,
-    file: std::io::BufWriter<std::fs::File>,
+    temp: PathBuf,
+    file: BufWriter<File>,
 }
 
 impl StagedReplacement {
-    fn beside(path: &std::path::Path) -> std::io::Result<Self> {
+    fn beside(path: &Path) -> io::Result<Self> {
         let temp = temporary_path(path);
         #[cfg_attr(not(unix), allow(unused_variables))]
         let bits = existing_mode(path)?;
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
         {
@@ -669,11 +672,11 @@ impl StagedReplacement {
         let file = options.open(&temp)?;
         Ok(Self {
             temp,
-            file: std::io::BufWriter::new(file),
+            file: BufWriter::new(file),
         })
     }
 
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write as _;
 
         self.file.write_all(bytes)
@@ -683,22 +686,22 @@ impl StagedReplacement {
     ///
     /// The caller holds `path`'s [`StateLock`], as [`replace_atomically`]'s
     /// callers do; the durability order is the same.
-    fn publish(mut self, path: &std::path::Path) -> std::io::Result<()> {
+    fn publish(mut self, path: &Path) -> io::Result<()> {
         use std::io::Write as _;
 
         self.file.flush()?;
         self.file.get_ref().sync_all()?;
-        std::fs::rename(&self.temp, path)?;
+        fs::rename(&self.temp, path)?;
         // Renamed: nothing left for `Drop` to remove.
-        self.temp = std::path::PathBuf::new();
-        sync_parent_dir(path.parent().unwrap_or_else(|| std::path::Path::new(".")))
+        self.temp = PathBuf::new();
+        sync_parent_dir(path.parent().unwrap_or_else(|| Path::new(".")))
     }
 }
 
 impl Drop for StagedReplacement {
     fn drop(&mut self) {
         if !self.temp.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.temp);
+            let _ = fs::remove_file(&self.temp);
         }
     }
 }
@@ -740,14 +743,10 @@ impl Drop for StagedReplacement {
     not(unix),
     allow(clippy::unnecessary_lazy_evaluations, clippy::drop_non_drop)
 )]
-pub fn replace_atomically(
-    path: &std::path::Path,
-    contents: &[u8],
-    mode: Option<u32>,
-) -> std::io::Result<()> {
+pub fn replace_atomically(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<()> {
     use std::io::Write as _;
 
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let temp = temporary_path(path);
 
     #[cfg_attr(not(unix), allow(unused_variables))]
@@ -757,8 +756,8 @@ pub fn replace_atomically(
     };
 
     let mut owns_temp = false;
-    let result = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
+    let result = (|| -> io::Result<()> {
+        let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
         {
@@ -774,7 +773,7 @@ pub fn replace_atomically(
         // place and the bytes missing.
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)?;
+        fs::rename(&temp, path)?;
         // And the directory after it. `sync_all` above makes the *bytes*
         // durable; the rename that gives them their name is a directory
         // modification, and until the directory entry is flushed a crash can
@@ -785,7 +784,7 @@ pub fn replace_atomically(
         Ok(())
     })();
     if result.is_err() && owns_temp {
-        let _ = std::fs::remove_file(&temp);
+        let _ = fs::remove_file(&temp);
     }
     result
 }
@@ -798,7 +797,7 @@ pub fn replace_atomically(
 /// # Errors
 ///
 /// As [`replace_atomically`].
-pub fn replace_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+pub fn replace_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     replace_atomically(path, contents, Some(0o600))
 }
 
@@ -816,15 +815,15 @@ pub fn replace_private(path: &std::path::Path, contents: &[u8]) -> std::io::Resu
 ///
 /// The underlying create, write, file sync, hard-link, cleanup or directory
 /// sync error.
-pub fn publish_private_noclobber(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+pub fn publish_private_noclobber(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
 
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
     create_private_dir(dir)?;
     let temp = temporary_path(path);
     let mut owns_temp = false;
-    let result = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
+    let result = (|| -> io::Result<()> {
+        let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
         {
@@ -837,24 +836,24 @@ pub fn publish_private_noclobber(path: &std::path::Path, contents: &[u8]) -> std
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        std::fs::hard_link(&temp, path)?;
-        std::fs::remove_file(&temp)?;
+        fs::hard_link(&temp, path)?;
+        fs::remove_file(&temp)?;
         sync_parent_dir(dir)
     })();
     if result.is_err() && owns_temp {
-        let _ = std::fs::remove_file(&temp);
+        let _ = fs::remove_file(&temp);
     }
     result
 }
 
-fn existing_mode(path: &std::path::Path) -> std::io::Result<u32> {
+fn existing_mode(path: &Path) -> io::Result<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
 
-        match std::fs::metadata(path) {
+        match fs::metadata(path) {
             Ok(metadata) => Ok(metadata.permissions().mode() & 0o777),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0o600),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(0o600),
             Err(error) => Err(error),
         }
     }
@@ -865,19 +864,18 @@ fn existing_mode(path: &std::path::Path) -> std::io::Result<u32> {
     }
 }
 
-fn temporary_path(path: &std::path::Path) -> std::path::PathBuf {
+fn temporary_path(path: &Path) -> PathBuf {
     /// So two writers in one process cannot pick the same temporary name.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    let stem = path.file_name().map_or_else(
-        || std::ffi::OsString::from("state"),
-        std::ffi::OsStr::to_os_string,
-    );
-    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .map_or_else(|| OsString::from("state"), OsStr::to_os_string);
+    let unique = COUNTER.fetch_add(1, atomic::Ordering::Relaxed);
     let mut temp_name = stem;
-    temp_name.push(format!(".{}.{unique}.tmp", std::process::id()));
+    temp_name.push(format!(".{}.{unique}.tmp", process::id()));
     path.parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
+        .unwrap_or_else(|| Path::new("."))
         .join(temp_name)
 }
 

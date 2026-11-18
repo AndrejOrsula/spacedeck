@@ -3,10 +3,12 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use base64::Engine as _;
+use base64::engine::general_purpose;
 use spacedeck_core::gang::{AdmissionFailure, GangPlan};
 use spacedeck_core::inventory::{Host, Limits};
-use spacedeck_core::launch::env_payload;
+use spacedeck_core::launch;
 use spacedeck_core::manifest::Manifest;
+use std::str;
 
 fn host(name: &str, tags: &[&str], peer_addr: &str, slots: u32) -> Host {
     Host {
@@ -454,14 +456,14 @@ command = ["run"]
         "[fe80::1%eth0]:5555,[fe80::2%eth0]:5555"
     );
 
-    let payload = env_payload(&env).expect("portable env");
+    let payload = launch::env_payload(&env).expect("portable env");
     let decoded: Vec<(String, String)> = payload
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty())
         .map(|record| {
-            let text = std::str::from_utf8(record).expect("utf8 record");
+            let text = str::from_utf8(record).expect("utf8 record");
             let (name, value) = text.split_once('=').expect("name=value");
-            let bytes = base64::engine::general_purpose::STANDARD
+            let bytes = general_purpose::STANDARD
                 .decode(value)
                 .expect("base64 value");
             (

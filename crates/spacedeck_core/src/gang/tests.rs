@@ -1,8 +1,7 @@
-use super::{
-    AdmissionFailure, BTreeMap, GangError, GangPlan, Host, Manifest, Role, endpoint,
-    endpoint_address, peer_address, valid_peer_address,
-};
-use crate::manifest::RenderedCommand;
+use super::{AdmissionFailure, BTreeMap, GangError, GangPlan, Host, Manifest, Role};
+use crate::manifest;
+use crate::manifest::{Command, ManifestError, RenderedCommand};
+use std::collections::BTreeSet;
 
 fn host(name: &str, tags: &[&str], peer: Option<&str>) -> Host {
     Host {
@@ -66,7 +65,7 @@ fn a_rank_override_changes_the_command_and_the_cost() {
     assert_eq!(plan.ranks[1].slots, 1);
     assert_eq!(plan.ranks[0].role, Role::Coordinator);
     assert_eq!(plan.ranks[3].role, Role::Worker);
-    let crate::manifest::Command::Argv(argv) = plan.ranks[0].job.command.clone().unwrap() else {
+    let Command::Argv(argv) = plan.ranks[0].job.command.clone().unwrap() else {
         panic!("expected argv")
     };
     assert_eq!(argv, vec!["python", "learner.py"]);
@@ -146,13 +145,9 @@ env = { TOKEN = "super-secret{" }
     let plan = GangPlan::from_manifest(&Manifest::from_toml(text).unwrap()).unwrap();
     assert_eq!(plan.command_previews().unwrap().len(), 1);
 
-    let error =
-        crate::manifest::render_job(&plan.ranks[0].job, &plan.name, BTreeMap::new()).unwrap_err();
+    let error = manifest::render_job(&plan.ranks[0].job, &plan.name, BTreeMap::new()).unwrap_err();
     let message = error.to_string();
-    assert!(matches!(
-        error,
-        crate::manifest::ManifestError::UnbalancedBrace { .. }
-    ));
+    assert!(matches!(error, ManifestError::UnbalancedBrace { .. }));
     assert!(message.contains("env.TOKEN"), "{message}");
     assert!(!message.contains("super-secret"), "{message}");
 }
@@ -173,13 +168,9 @@ command = ["run"]
 env = { TOKEN = "{super-secret-placeholder}" }
 "#;
     let plan = GangPlan::from_manifest(&Manifest::from_toml(text).unwrap()).unwrap();
-    let error =
-        crate::manifest::render_job(&plan.ranks[0].job, &plan.name, BTreeMap::new()).unwrap_err();
+    let error = manifest::render_job(&plan.ranks[0].job, &plan.name, BTreeMap::new()).unwrap_err();
     let message = error.to_string();
-    assert!(matches!(
-        error,
-        crate::manifest::ManifestError::UnknownVariable { .. }
-    ));
+    assert!(matches!(error, ManifestError::UnknownVariable { .. }));
     assert!(message.contains("env.TOKEN"), "{message}");
     assert!(!message.contains("super-secret-placeholder"), "{message}");
 }
@@ -189,13 +180,17 @@ fn a_zoned_ipv6_peer_round_trips_through_the_endpoint_helpers() {
     // A link-local peer keeps its zone, is bracketed exactly once
     // with the port, and the address comes back out whole.
     for input in ["fe80::1%eth0", "[fe80::1%eth0]"] {
-        let rendered = endpoint(input, 5555);
+        let rendered = super::endpoint(input, 5555);
         assert_eq!(rendered, "[fe80::1%eth0]:5555", "{input}");
-        assert_eq!(endpoint_address(&rendered), "fe80::1%eth0", "{input}");
-        assert!(valid_peer_address(input), "{input}");
+        assert_eq!(
+            super::endpoint_address(&rendered),
+            "fe80::1%eth0",
+            "{input}"
+        );
+        assert!(super::valid_peer_address(input), "{input}");
     }
-    assert_eq!(endpoint_address("fe80::1%eth0"), "fe80::1%eth0");
-    assert_eq!(endpoint_address("10.254.0.2:5555"), "10.254.0.2");
+    assert_eq!(super::endpoint_address("fe80::1%eth0"), "fe80::1%eth0");
+    assert_eq!(super::endpoint_address("10.254.0.2:5555"), "10.254.0.2");
 }
 
 #[test]
@@ -239,13 +234,7 @@ fn spread_puts_one_rank_per_host_while_hosts_remain() {
         .map(|a| a.host.as_str())
         .collect();
     // Four ranks over three hosts: one each, then the fourth doubles up.
-    assert_eq!(
-        hosts
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        3
-    );
+    assert_eq!(hosts.iter().collect::<BTreeSet<_>>().len(), 3);
 }
 
 #[test]
@@ -373,18 +362,18 @@ fn a_host_with_no_usable_peer_address_is_refused() {
 #[test]
 fn a_dotted_address_counts_as_routable_and_a_bare_label_does_not() {
     assert_eq!(
-        peer_address(&host("x", &[], None)).as_deref(),
+        super::peer_address(&host("x", &[], None)).as_deref(),
         None,
         "a bare label is as likely to be an ssh alias as a hostname"
     );
     let mut dotted = host("x", &[], None);
     dotted.addr = "queue1.tailnet.ts.net".to_owned();
     assert_eq!(
-        peer_address(&dotted).as_deref(),
+        super::peer_address(&dotted).as_deref(),
         Some("queue1.tailnet.ts.net")
     );
     assert_eq!(
-        peer_address(&host("x", &[], Some("192.0.2.1"))).as_deref(),
+        super::peer_address(&host("x", &[], Some("192.0.2.1"))).as_deref(),
         Some("192.0.2.1")
     );
 }
@@ -394,10 +383,10 @@ fn a_local_host_never_infers_a_gang_peer_from_its_addr_placeholder() {
     let mut local = host("local", &[], None);
     local.local = true;
     local.addr = "127.0.0.1".to_owned();
-    assert_eq!(peer_address(&local), None);
+    assert_eq!(super::peer_address(&local), None);
 
     local.addr = "local-placeholder".to_owned();
-    assert_eq!(peer_address(&local), None);
+    assert_eq!(super::peer_address(&local), None);
 }
 
 #[test]
@@ -405,10 +394,10 @@ fn a_local_host_accepts_only_an_explicit_valid_gang_peer() {
     let local = host("local", &[], Some("192.0.2.10"));
     let mut local = local;
     local.local = true;
-    assert_eq!(peer_address(&local).as_deref(), Some("192.0.2.10"));
+    assert_eq!(super::peer_address(&local).as_deref(), Some("192.0.2.10"));
 
     local.peer_addr = Some("bad peer".to_owned());
-    assert_eq!(peer_address(&local), None);
+    assert_eq!(super::peer_address(&local), None);
 }
 
 #[test]
@@ -433,7 +422,7 @@ fn peer_addresses_reject_malformed_endpoints_before_admission() {
         // An explicit invalid value must not silently fall back to addr.
         candidate.addr = "valid.example".to_owned();
         assert!(
-            peer_address(&candidate).is_none(),
+            super::peer_address(&candidate).is_none(),
             "accepted invalid peer {peer:?}"
         );
         candidate.slots = 4;
@@ -455,7 +444,7 @@ fn peer_addresses_reject_malformed_endpoints_before_admission() {
         "[fe80::1%eth0]",
     ] {
         assert_eq!(
-            peer_address(&host("candidate", &[], Some(peer))).as_deref(),
+            super::peer_address(&host("candidate", &[], Some(peer))).as_deref(),
             Some(peer)
         );
     }
@@ -525,7 +514,7 @@ fn the_coordinator_port_is_never_offset_per_rank() {
     let text = ACTOR_LEARNER.replace("\"spread\"", "\"pack\"");
     let packed = GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap();
     let admission = packed.admit(&candidates, &always).unwrap();
-    let ports: std::collections::BTreeSet<String> = (0..4)
+    let ports: BTreeSet<String> = (0..4)
         .map(|rank| admission.rendezvous("g", rank, None)["coord_port"].clone())
         .collect();
     assert_eq!(ports.len(), 1, "the coordinator port varied by rank");
@@ -606,7 +595,7 @@ fn packed_peers_are_distinguishable_when_workers_have_their_own_ports() {
     let plan = GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap();
     let candidates = vec![(host("a", &[], Some("10.254.0.2")), 8)];
     let admission = plan.admit(&candidates, &always).unwrap();
-    let unique: std::collections::BTreeSet<&String> = admission.peers.iter().collect();
+    let unique: BTreeSet<&String> = admission.peers.iter().collect();
     assert_eq!(unique.len(), admission.peers.len(), "{:?}", admission.peers);
     // The rendezvous target is still the one coordinator port.
     assert!(admission.rendezvous("g", 1, plan.worker_port_base)["coord"].ends_with(":5555"));

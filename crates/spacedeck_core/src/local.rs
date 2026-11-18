@@ -8,11 +8,22 @@
 
 use std::sync::OnceLock;
 
+use crate::capability;
 use crate::inventory::{Host, LocalIdentity};
+use crate::render::WireCommand;
 use crate::ssh::SshTransport;
 use crate::transport::{
     BoxFuture, Chunk, ExecOutcome, LocalProcessContext, LocalTransport, Transport, TransportError,
 };
+#[cfg(unix)]
+use rustix::process;
+#[cfg(unix)]
+use rustix::system;
+use std::env;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tokio::sync::mpsc;
 
 /// A transport that routes explicit local inventory hosts to a sanitized
 /// process executor and all other hosts to SSH.
@@ -74,7 +85,7 @@ impl HostTransport {
     pub fn configure_local_command(
         &self,
         host: &Host,
-        command: &mut std::process::Command,
+        command: &mut Command,
     ) -> Result<(), TransportError> {
         if !host.local {
             return Err(TransportError::ExecFailed {
@@ -100,16 +111,12 @@ impl HostTransport {
     ///
     /// Returns a typed error for an empty argument vector, an SSH host, or an
     /// unavailable production local process context.
-    pub fn local_command(
-        &self,
-        host: &Host,
-        argv: &[String],
-    ) -> Result<std::process::Command, TransportError> {
+    pub fn local_command(&self, host: &Host, argv: &[String]) -> Result<Command, TransportError> {
         let executable = argv.first().ok_or_else(|| TransportError::ExecFailed {
             host: host.name.clone(),
             message: "cannot build a local command from an empty argv".to_owned(),
         })?;
-        let mut command = std::process::Command::new(executable);
+        let mut command = Command::new(executable);
         command.args(&argv[1..]);
         self.configure_local_command(host, &mut command)?;
         Ok(command)
@@ -175,15 +182,15 @@ impl Transport for HostTransport {
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a crate::render::WireCommand,
-    ) -> BoxFuture<'a, Result<crate::render::WireCommand, TransportError>> {
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
         if host.local && host.identity.is_some() {
             // A local entry that pins an identity is probed before it runs
             // anything; one without keeps the probe-free path.
             let wire = wire.clone();
             Box::pin(async move {
-                let capabilities = crate::capability::probe(self, host).await?;
-                crate::capability::check_identity(host, &capabilities)?;
+                let capabilities = capability::probe(self, host).await?;
+                capability::check_identity(host, &capabilities)?;
                 Ok(wire)
             })
         } else if host.local {
@@ -232,7 +239,7 @@ impl Transport for HostTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        chunks: mpsc::Sender<Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if host.local {
             let local = self.local_transport(host);
@@ -247,7 +254,7 @@ impl Transport for HostTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        chunks: mpsc::Sender<Chunk>,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if host.local {
@@ -280,7 +287,7 @@ pub fn local_identity() -> Result<LocalIdentity, TransportError> {
 fn current_local_identity(host: &str) -> Result<LocalIdentity, TransportError> {
     #[cfg(unix)]
     {
-        let hostname = rustix::system::uname()
+        let hostname = system::uname()
             .nodename()
             .to_str()
             .map_err(|error| TransportError::ExecFailed {
@@ -294,7 +301,7 @@ fn current_local_identity(host: &str) -> Result<LocalIdentity, TransportError> {
                 message: "kernel hostname is empty".to_owned(),
             });
         }
-        let uid = rustix::process::geteuid().as_raw();
+        let uid = process::geteuid().as_raw();
         Ok(LocalIdentity { uid, hostname })
     }
     #[cfg(not(unix))]
@@ -321,20 +328,20 @@ fn production_local_transport() -> Result<LocalTransport, String> {
 impl LocalProcessContext {
     #[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
     fn from_environment() -> Result<Self, String> {
-        let home = std::env::var_os("HOME")
+        let home = env::var_os("HOME")
             .filter(|value| !value.is_empty())
             .ok_or_else(|| "HOME is not set".to_owned())?;
         let home = absolute_process_path("HOME", home)?;
-        let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned());
-        let path = std::env::var("PATH").unwrap_or_else(|_| {
+        let user = env::var("USER").unwrap_or_else(|_| "unknown".to_owned());
+        let path = env::var("PATH").unwrap_or_else(|_| {
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()
         });
-        let lang = std::env::var("LANG").unwrap_or_else(|_| "C".to_owned());
-        let tmpdir = std::env::var_os("TMPDIR")
+        let lang = env::var("LANG").unwrap_or_else(|_| "C".to_owned());
+        let tmpdir = env::var_os("TMPDIR")
             .filter(|value| !value.is_empty())
             .map(|value| absolute_process_path("TMPDIR", value))
             .transpose()?
-            .unwrap_or_else(std::env::temp_dir);
+            .unwrap_or_else(env::temp_dir);
         if !tmpdir.is_absolute() {
             return Err("TMPDIR must be an absolute path".to_owned());
         }
@@ -358,7 +365,7 @@ impl LocalProcessContext {
 /// unbounded values.
 #[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
 fn sanitized_term() -> Option<String> {
-    std::env::var("TERM").ok().and_then(validate_term)
+    env::var("TERM").ok().and_then(validate_term)
 }
 
 #[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
@@ -381,7 +388,7 @@ fn validate_term(term: String) -> Option<String> {
 fn context_path_for_identity(
     host: &str,
     name: &str,
-    path: &std::path::Path,
+    path: &Path,
 ) -> Result<String, TransportError> {
     path.to_str()
         .map(ToOwned::to_owned)
@@ -392,11 +399,8 @@ fn context_path_for_identity(
 }
 
 #[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
-fn absolute_process_path(
-    name: &str,
-    value: std::ffi::OsString,
-) -> Result<std::path::PathBuf, String> {
-    let path = std::path::PathBuf::from(value);
+fn absolute_process_path(name: &str, value: OsString) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
     if path.is_absolute() {
         Ok(path)
     } else {

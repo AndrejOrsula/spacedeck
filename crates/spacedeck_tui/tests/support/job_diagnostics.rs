@@ -4,7 +4,8 @@
 
 use spacedeck::inventory::Theme;
 use spacedeck::job::{JobStatus, LifecycleEvent};
-use spacedeck::job_diagnostics::{self, TelemetryContext};
+use spacedeck::job_diagnostics;
+use spacedeck::job_diagnostics::TelemetryContext;
 use spacedeck::ring::{GpuPoint, Point};
 use spacedeck::telemetry::GpuProcess;
 use spacedeck_tui::app::Face;
@@ -19,6 +20,8 @@ use ratatui::backend::TestBackend;
 use ratzilla::ratatui::Terminal;
 #[cfg(target_arch = "wasm32")]
 use ratzilla::ratatui::backend::TestBackend;
+use spacedeck::job;
+use spacedeck_tui::view;
 
 const JOB_ID: &str = "sd-01JDIAGNOSTIC0000000000000";
 const HOST: &str = "target";
@@ -58,7 +61,7 @@ pub fn detail() -> App {
         events: (0..15)
             .map(|index| LifecycleEvent {
                 event: format!("event_{index}"),
-                schema: spacedeck::job::LIFECYCLE_EVENT_SCHEMA.to_owned(),
+                schema: job::LIFECYCLE_EVENT_SCHEMA.to_owned(),
             })
             .collect(),
         telemetry_context: Some(context()),
@@ -119,7 +122,7 @@ fn context() -> TelemetryContext {
 pub fn native_rows(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("TestBackend");
     terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
+        .draw(|frame| view::draw(frame, app))
         .expect("draw fixture");
     let buffer = terminal.backend().buffer();
     (0..height)

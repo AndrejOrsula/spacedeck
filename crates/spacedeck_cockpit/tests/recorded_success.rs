@@ -31,9 +31,10 @@ use ratzilla::DomBackend;
 use ratzilla::ratatui::backend::{Backend, TestBackend};
 use ratzilla::ratatui::layout::{Rect, Size};
 use ratzilla::ratatui::{Terminal, TerminalOptions, Viewport};
-use spacedeck_tui::App;
-use wasm_bindgen::prelude::*;
+use spacedeck_tui::{App, view};
+use wasm_bindgen::prelude::{Closure, JsValue, wasm_bindgen};
 use wasm_bindgen_test::wasm_bindgen_test;
+use web_sys::Element;
 
 wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
@@ -543,7 +544,7 @@ const HOST_STYLE: &str = "position:absolute;left:0;top:0;margin:0;padding:0;bord
     box-sizing:content-box;overflow:hidden;font:14px \"SpacedeckRecordedSuccessDejaVuSansMono\",monospace;line-height:normal;";
 
 /// Removes only this test's host, including during assertion unwinding.
-struct DomHost(web_sys::Element);
+struct DomHost(Element);
 
 impl DomHost {
     fn new(id: &str, columns: u16, rows: u16) -> Self {
@@ -621,9 +622,7 @@ fn render_dom_sized(name: &str, app: &App, width: u16, height: u16) -> String {
             },
         )
         .unwrap();
-        terminal
-            .draw(|frame| spacedeck_tui::view::draw(frame, app))
-            .unwrap();
+        terminal.draw(|frame| view::draw(frame, app)).unwrap();
         host.rows(height)
     }; // Drop the backend and its resize listener before removing the host.
     drop(host);
@@ -641,7 +640,7 @@ fn render_dom_sized(name: &str, app: &App, width: u16, height: u16) -> String {
 fn render_test_backend_sized(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("create TestBackend");
     terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
+        .draw(|frame| view::draw(frame, app))
         .expect("draw TestBackend");
     let buffer = terminal.backend().buffer();
     (0..height)

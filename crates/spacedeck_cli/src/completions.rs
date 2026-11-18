@@ -5,15 +5,17 @@
 //! Inventory values are read at completion time because they belong to the
 //! user's configuration, not to the binary.
 
+use clap::Arg;
+use clap_complete::Shell;
 use std::fmt::Write as _;
 use std::io;
 
 /// Writes the completion script for the requested shell to stdout.
-pub fn emit(command: &mut clap::Command, shell: clap_complete::Shell) {
+pub fn emit(command: &mut clap::Command, shell: Shell) {
     let name = command.get_name().to_string();
     clap_complete::generate(shell, command, &name, &mut io::stdout());
 
-    if shell == clap_complete::Shell::Fish {
+    if shell == Shell::Fish {
         print!("{}", fish_overlay(command, &name));
     } else {
         eprintln!(
@@ -170,7 +172,7 @@ fn fish_optspecs(root: &clap::Command, leaf: Option<&clap::Command>) -> Vec<Stri
     specs
 }
 
-fn push_fish_optspec(specs: &mut Vec<String>, argument: &clap::Arg) {
+fn push_fish_optspec(specs: &mut Vec<String>, argument: &Arg) {
     let value_suffix = if argument
         .get_num_args()
         .is_some_and(|range| range.takes_values())

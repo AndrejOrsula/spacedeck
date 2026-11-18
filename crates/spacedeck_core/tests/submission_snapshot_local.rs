@@ -20,7 +20,7 @@ fn options() -> SubmissionOptions {
 
 #[allow(clippy::unwrap_used)] // Fixed valid fixture fields; construction failure fails the test.
 fn candidate(local_identity: Option<LocalIdentity>) -> SubmissionCandidateHost {
-    let candidate = SubmissionCandidateHost::new(
+    let candidate = SubmissionCandidateHost::try_new(
         "edge",
         "edge.example.test",
         "machine-edge",
@@ -35,7 +35,7 @@ fn candidate(local_identity: Option<LocalIdentity>) -> SubmissionCandidateHost {
 
 #[allow(clippy::unwrap_used)] // Fixed valid fixture fields; construction failure fails the test.
 fn record(candidate: SubmissionCandidateHost) -> SubmissionRecord {
-    SubmissionRecord::new_with_candidates_and_identities(
+    SubmissionRecord::try_new_with_candidates_and_identities(
         "a".repeat(64),
         "snapshot",
         ManifestKind::Matrix,

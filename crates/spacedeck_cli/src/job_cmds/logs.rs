@@ -2,13 +2,21 @@
 
 use super::LogArgs;
 use crate::error::CliError;
-use spacedeck::Host;
+use crate::output;
+use crate::output::{JobStatusForOutput, LogEvent};
 use spacedeck::contract::{ExitCode, Stream, Summary};
-use spacedeck::job::{JobId, JobStatus};
+use spacedeck::job::{JobId, JobStatus, LogSlice};
 use spacedeck::jobs::{JobClient, JobClientError, LogFollowEnd, LogFollowRecord, LogFollowReport};
+use spacedeck::ops::ReadBounds;
+use spacedeck::{Host, jobs, transport};
+use std::io;
+use std::io::Write;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::{signal, time};
 
 /// How much of a log one call reads.
-const LOG_CHUNK_BYTES: u64 = spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES;
+const LOG_CHUNK_BYTES: u64 = jobs::LOG_FOLLOW_CHUNK_BYTES;
 
 /// Whether a following reader needs to ask the target how the job is doing.
 ///
@@ -30,11 +38,7 @@ fn status_worth_reading(progressed: bool) -> bool {
 /// `status` and `termination`, while the nested summary describes the query's
 /// one host. This keeps the long-standing distinction between a failed job and
 /// a failed CLI read observable to machines.
-fn log_status(
-    status: &JobStatus,
-    query_ok: bool,
-    termination: Option<&str>,
-) -> crate::output::JobStatusForOutput {
+fn log_status(status: &JobStatus, query_ok: bool, termination: Option<&str>) -> JobStatusForOutput {
     let summary = match (query_ok, termination) {
         (true, _) => Summary {
             total: 1,
@@ -52,7 +56,7 @@ fn log_status(
             ..Summary::default()
         },
     };
-    crate::output::JobStatusForOutput {
+    JobStatusForOutput {
         value: status.to_string(),
         terminal: status.is_terminal(),
         summary,
@@ -66,7 +70,7 @@ fn log_status(
 /// still owns the default terminal sink; tests can retain every record and
 /// assert the reconnect contract without scraping process output.
 trait LogSink: Send + Sync {
-    fn event(&self, event: &crate::output::LogEvent);
+    fn event(&self, event: &LogEvent);
     fn line(&self, text: &str);
     fn diagnostic(&self, text: &str);
 }
@@ -74,13 +78,13 @@ trait LogSink: Send + Sync {
 struct TerminalLogSink;
 
 impl LogSink for TerminalLogSink {
-    fn event(&self, event: &crate::output::LogEvent) {
-        crate::output::log_event(event);
+    fn event(&self, event: &LogEvent) {
+        output::log_event(event);
     }
 
     fn line(&self, text: &str) {
         print!("{text}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = Write::flush(&mut io::stdout());
     }
 
     fn diagnostic(&self, text: &str) {
@@ -101,7 +105,7 @@ struct LogView<'a> {
     /// The single-read deadline each finite log or status read runs
     /// under; zero, the default, is unbounded. The long-lived follow channel
     /// is not a single read and is not covered by it.
-    read_deadline: std::time::Duration,
+    read_deadline: Duration,
 }
 
 impl<'a> LogView<'a> {
@@ -127,12 +131,12 @@ impl<'a> LogView<'a> {
             },
             stderr,
             sink,
-            read_deadline: std::time::Duration::ZERO,
+            read_deadline: Duration::ZERO,
         }
     }
 
     /// The same view with every finite read bounded by `deadline`.
-    fn bounded(mut self, deadline: std::time::Duration) -> Self {
+    fn bounded(mut self, deadline: Duration) -> Self {
         self.read_deadline = deadline;
         self
     }
@@ -142,15 +146,15 @@ impl<'a> LogView<'a> {
         &self,
         client: &JobClient<'_>,
         offset: u64,
-    ) -> Result<spacedeck::job::LogSlice, JobClientError> {
+    ) -> Result<LogSlice, JobClientError> {
         let read = client.log(self.host, self.id, self.stderr, offset, LOG_CHUNK_BYTES);
-        spacedeck::transport::within(&self.host.name, self.read_deadline, read).await
+        transport::within(&self.host.name, self.read_deadline, read).await
     }
 
     /// The job's status, under the view's read deadline.
     async fn read_status(&self, client: &JobClient<'_>) -> Result<JobStatus, JobClientError> {
         let read = client.status(self.host, self.id);
-        spacedeck::transport::within(&self.host.name, self.read_deadline, read).await
+        transport::within(&self.host.name, self.read_deadline, read).await
     }
 
     /// Emit one closing record. Every JSON read path calls this exactly once.
@@ -167,7 +171,7 @@ impl<'a> LogView<'a> {
         }
         let query_ok = error.is_none() && termination.as_deref() != Some("cancelled");
         let status = log_status(status, query_ok, termination.as_deref());
-        let mut event = crate::output::LogEvent::summary(
+        let mut event = LogEvent::summary(
             &self.id.to_string(),
             &self.host.name,
             self.stream,
@@ -190,8 +194,7 @@ impl<'a> LogView<'a> {
     /// Tell a machine-readable follower which read path is active.
     fn mode(&self, mode: &str, reason: Option<&str>) {
         if self.cli.json {
-            let event =
-                crate::output::LogEvent::mode(&self.id.to_string(), &self.host.name, mode, reason);
+            let event = LogEvent::mode(&self.id.to_string(), &self.host.name, mode, reason);
             self.sink.event(&event);
         } else if let Some(reason) = reason {
             self.sink
@@ -203,8 +206,7 @@ impl<'a> LogView<'a> {
 
     fn rotated(&self, generation: u64) {
         if self.cli.json {
-            let event =
-                crate::output::LogEvent::rotated(&self.id.to_string(), &self.host.name, generation);
+            let event = LogEvent::rotated(&self.id.to_string(), &self.host.name, generation);
             self.sink.event(&event);
         } else {
             self.sink
@@ -212,9 +214,9 @@ impl<'a> LogView<'a> {
         }
     }
 
-    fn line(&self, slice: &spacedeck::job::LogSlice) {
+    fn line(&self, slice: &LogSlice) {
         if self.cli.json {
-            let event = crate::output::LogEvent::line(
+            let event = LogEvent::line(
                 &self.id.to_string(),
                 &self.host.name,
                 self.stream,
@@ -305,7 +307,7 @@ impl PolledSlice {
 /// Render one bounded read, discarding its bytes when a rotation is detected.
 fn render_polled_slice(
     view: &LogView<'_>,
-    slice: &spacedeck::job::LogSlice,
+    slice: &LogSlice,
     cursor: &mut LogCursor,
 ) -> PolledSlice {
     if cursor.generation.is_some_and(|old| old != slice.generation) {
@@ -380,8 +382,8 @@ async fn follow_logs_polling(
             continue;
         }
         tokio::select! {
-            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
-            _ = tokio::signal::ctrl_c() => {
+            () = time::sleep(Duration::from_millis(500)) => {}
+            _ = signal::ctrl_c() => {
                 view.close(&status, &cursor, false, Some("cancelled".to_owned()), None);
                 return Ok(ExitCode::Cancelled);
             }
@@ -402,7 +404,7 @@ async fn consume_log_stream(
     status: &mut JobStatus,
     cursor: &mut LogCursor,
 ) -> Result<Option<LogFollowReport>, JobClientError> {
-    let (records, mut incoming) = tokio::sync::mpsc::channel(32);
+    let (records, mut incoming) = mpsc::channel(32);
     let follow = client.log_follow(
         view.host,
         view.id,
@@ -431,7 +433,7 @@ async fn consume_log_stream(
                 *status = record.status.clone();
                 render_follow_record(view, record, cursor);
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = signal::ctrl_c() => {
                 view.close(status, cursor, false, Some("cancelled".to_owned()), None);
                 return Ok(None);
             }
@@ -554,7 +556,7 @@ pub async fn logs(
     cli: &crate::Cli,
     args: &LogArgs,
     hosts: &[Host],
-    bounds: spacedeck::ops::ReadBounds,
+    bounds: ReadBounds,
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);

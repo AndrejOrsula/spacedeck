@@ -4,21 +4,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::error::CliError;
-use spacedeck::Host;
+use jiff::Timestamp;
 use spacedeck::contract::ErrorCode;
 use spacedeck::jobs::JobClient;
-use spacedeck::manifest::{Command as ManifestCommand, Manifest, PlacementPolicy, Prefer};
-use spacedeck::schedule;
+use spacedeck::manifest::{
+    Command as ManifestCommand, JobPreview, Manifest, ManifestError, PlacementPolicy, Prefer,
+};
+use spacedeck::schedule::{AdmissionResult, CheckedPlacementRead};
+use spacedeck::{Host, contract, manifest, schedule, sync};
 
 /// Classifies a failed command-preview render as invalid manifest input.
-pub(super) fn preview_error(error: &spacedeck::manifest::ManifestError) -> CliError {
+pub(super) fn preview_error(error: &ManifestError) -> CliError {
     CliError::classified(
         format!("cannot render manifest command preview: {error}"),
         ErrorCode::InvalidManifest,
     )
 }
 
-pub(super) fn preview_json(preview: &spacedeck::manifest::JobPreview) -> serde_json::Value {
+pub(super) fn preview_json(preview: &JobPreview) -> serde_json::Value {
     serde_json::json!(preview)
 }
 
@@ -43,7 +46,7 @@ pub(super) async fn matrix_policy_plan(
     config: &spacedeck::Config,
 ) -> MatrixPolicyPlan {
     let options = super::submit::submit_options(config, None, false, false);
-    let (room, refused) = schedule::read_placement_checked(
+    let CheckedPlacementRead { room, refused } = schedule::read_placement_checked(
         client,
         &prepared.hosts,
         options.sampler.as_deref(),
@@ -58,7 +61,7 @@ pub(super) async fn matrix_policy_plan(
         &prepared.hosts,
         &prepared.planned,
         &prepared.host_sets,
-        jiff::Timestamp::now(),
+        Timestamp::now(),
     )
 }
 
@@ -68,7 +71,7 @@ pub(super) async fn matrix_policy_plan(
 fn reserved_for_all(
     hosts: &[Host],
     planned: &[spacedeck::PlannedJob],
-    now: jiff::Timestamp,
+    now: Timestamp,
 ) -> Vec<schedule::Exclusion> {
     hosts
         .iter()
@@ -102,9 +105,12 @@ fn policy_evidence(
     hosts: &[Host],
     planned: &[spacedeck::PlannedJob],
     host_sets: &BTreeMap<String, BTreeSet<String>>,
-    now: jiff::Timestamp,
+    now: Timestamp,
 ) -> MatrixPolicyPlan {
-    let (admitted, mut excluded) = schedule::admit(room, policy, |_| None);
+    let AdmissionResult {
+        admitted,
+        mut excluded,
+    } = schedule::admit(room, policy, |_| None);
     for host in hosts {
         if !room
             .iter()
@@ -179,7 +185,7 @@ fn policy_evidence(
 fn policy_plan_json(
     manifest: &Manifest,
     evidence: Option<&MatrixPolicyPlan>,
-    now: jiff::Timestamp,
+    now: Timestamp,
 ) -> serde_json::Value {
     let mut body = serde_json::Map::new();
     if let Some(window) = &manifest.manifest.window {
@@ -239,7 +245,7 @@ fn policy_plan_json(
 fn policy_plan_text(
     manifest: &Manifest,
     evidence: Option<&MatrixPolicyPlan>,
-    now: jiff::Timestamp,
+    now: Timestamp,
 ) -> String {
     let mut text = String::new();
     if let Some(window) = &manifest.manifest.window {
@@ -304,7 +310,7 @@ fn policy_plan_text(
 #[allow(clippy::too_many_arguments)]
 fn plan_json(
     manifest: &Manifest,
-    previews: &[spacedeck::manifest::JobPreview],
+    previews: &[JobPreview],
     planned: &[spacedeck::PlannedJob],
     hosts: &[Host],
     expression: &str,
@@ -315,7 +321,7 @@ fn plan_json(
 ) {
     let jobs: Vec<_> = previews.iter().map(preview_json).collect();
     let mut body = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": true,
         "command": "submit",
         "plan": true,
@@ -333,7 +339,7 @@ fn plan_json(
         "unknown_sync_profiles": unknown,
         "jobs": jobs,
     });
-    let reserved = reserved_for_all(hosts, planned, jiff::Timestamp::now());
+    let reserved = reserved_for_all(hosts, planned, Timestamp::now());
     if let (Some(body), false) = (body.as_object_mut(), reserved.is_empty()) {
         body.insert(
             "reserved".to_owned(),
@@ -347,7 +353,7 @@ fn plan_json(
     }
     if let (Some(body), Some(policy)) = (
         body.as_object_mut(),
-        policy_plan_json(manifest, policy_plan, jiff::Timestamp::now()).as_object(),
+        policy_plan_json(manifest, policy_plan, Timestamp::now()).as_object(),
     ) {
         body.extend(policy.clone());
     }
@@ -365,8 +371,8 @@ pub(super) fn plan(
     run_id: &str,
     policy_plan: Option<&MatrixPolicyPlan>,
 ) -> Result<(), CliError> {
-    let previews = spacedeck::manifest::preview_matrix(manifest, planned)
-        .map_err(|error| preview_error(&error))?;
+    let previews =
+        manifest::preview_matrix(manifest, planned).map_err(|error| preview_error(&error))?;
     let shell_form = manifest
         .job
         .command
@@ -381,7 +387,7 @@ pub(super) fn plan(
         .sync_before
         .iter()
         .chain(&manifest.manifest.sync_after)
-        .filter(|name| spacedeck::sync::lookup(&config.sync, name).is_err())
+        .filter(|name| sync::lookup(&config.sync, name).is_err())
         .map(String::as_str)
         .collect();
     if json {
@@ -451,7 +457,7 @@ pub(super) fn plan(
     if !previews.is_empty() {
         println!("  commands:");
         let mut commands = String::new();
-        spacedeck::manifest::append_command_previews(&mut commands, &previews);
+        manifest::append_command_previews(&mut commands, &previews);
         print!("{commands}");
     }
     let eligible = eligible_candidates(manifest, hosts);
@@ -459,12 +465,12 @@ pub(super) fn plan(
     if eligible.is_empty() {
         println!("  nothing matches the required tags, so nothing would be placed");
     }
-    for reserved in reserved_for_all(hosts, planned, jiff::Timestamp::now()) {
+    for reserved in reserved_for_all(hosts, planned, Timestamp::now()) {
         println!("  reserved {}: {}", reserved.host, reserved.reason);
     }
     print!(
         "{}",
-        policy_plan_text(manifest, policy_plan, jiff::Timestamp::now())
+        policy_plan_text(manifest, policy_plan, Timestamp::now())
     );
     Ok(())
 }

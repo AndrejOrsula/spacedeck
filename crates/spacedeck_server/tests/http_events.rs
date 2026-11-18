@@ -13,13 +13,22 @@ use futures::{SinkExt as _, StreamExt as _};
 use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
-use spacedeck_server::Spacedeck;
+use spacedeck_server::{Spacedeck, http};
+use std::sync::atomic;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+use std::{fs, process};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio::time;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
 
 const TOKEN: &str = "correct-horse-battery-staple";
 
 /// A server on a loopback port, over three hosts nobody can reach.
-async fn served() -> (String, tokio::task::JoinHandle<()>) {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+async fn served() -> (String, JoinHandle<()>) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let text = r#"
 [hosts."h[1-3]"]
 addr = "h[1-3].example"
@@ -27,10 +36,10 @@ addr = "h[1-3].example"
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     // One plan store per server: the tests run in parallel, and a shared
     // directory let one test's cleanup delete another's plans.
-    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sequence = NEXT.fetch_add(1, atomic::Ordering::Relaxed);
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-ws-{}-{sequence}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-ws-{}-{sequence}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let deck = Spacedeck::new(
         config,
         inventory,
@@ -39,9 +48,9 @@ addr = "h[1-3].example"
         None,
         None,
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -55,9 +64,7 @@ async fn the_event_stream_says_nothing_until_the_token_arrives() {
     // The wrong token: closed, and not one sample of telemetry sent first.
     let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
     socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            "not-the-token".into(),
-        ))
+        .send(Message::Text("not-the-token".into()))
         .await
         .unwrap();
     let mut frames = Vec::new();
@@ -75,19 +82,16 @@ async fn the_event_stream_says_nothing_until_the_token_arrives() {
     // No token at all: the same, once the deadline passes. Not waited out
     // here — what matters is that nothing is sent before one arrives.
     let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
-    let early = tokio::time::timeout(std::time::Duration::from_millis(300), socket.next()).await;
+    let early = time::timeout(Duration::from_millis(300), socket.next()).await;
     assert!(early.is_err(), "{early:?}");
 
     // The right token: the fleet, one event per host, even though no host in
     // it answers — an unreachable host is a sample that says so.
     let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(TOKEN.into()))
-        .await
-        .unwrap();
+    socket.send(Message::Text(TOKEN.into())).await.unwrap();
     let mut hosts = Vec::new();
     for _ in 0..3 {
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+        let frame = time::timeout(Duration::from_secs(10), socket.next())
             .await
             .expect("a sample within ten seconds")
             .expect("a frame")
@@ -112,23 +116,21 @@ async fn invalid_first_frame_tokens_never_open_the_event_stream() {
     for offered in [
         "not-the-token".to_owned(),
         String::new(),
-        "t".repeat(spacedeck_server::http::MAX_CLIENT_FRAME_BYTES + 1),
+        "t".repeat(http::MAX_CLIENT_FRAME_BYTES + 1),
     ] {
         let (uri, server) = served().await;
         let (mut socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
         socket
-            .send(tokio_tungstenite::tungstenite::Message::Text(
-                offered.clone().into(),
-            ))
+            .send(Message::Text(offered.clone().into()))
             .await
             .unwrap();
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        let frame = time::timeout(Duration::from_secs(3), socket.next())
             .await
             .expect("invalid token was answered")
             .expect("invalid token was closed")
             .expect("close frame was readable");
         match frame {
-            tokio_tungstenite::tungstenite::Message::Close(Some(frame)) => {
+            Message::Close(Some(frame)) => {
                 assert_eq!(u16::from(frame.code), 1008, "{offered:?}: {frame:?}");
             }
             other => panic!("invalid token opened an event stream: {other:?}"),
@@ -165,20 +167,17 @@ async fn the_queue_of_sockets_waiting_to_authenticate_has_a_ceiling() {
     drop(held.pop());
     // The deadline is what releases a socket that says nothing. Poll the
     // observable upgrade result so scheduling variance does not matter.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(7);
+    let deadline = Instant::now() + Duration::from_secs(7);
     let mut socket = loop {
         match tokio_tungstenite::connect_async(&uri).await {
             Ok((socket, _)) => break socket,
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Err(_) if Instant::now() < deadline => {
+                time::sleep(Duration::from_millis(50)).await;
             }
             Err(error) => panic!("an authentication place was not freed: {error}"),
         }
     };
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(TOKEN.into()))
-        .await
-        .unwrap();
+    socket.send(Message::Text(TOKEN.into())).await.unwrap();
 
     server.abort();
 }

@@ -5,15 +5,19 @@ use std::future::Future;
 use std::pin::Pin;
 
 use super::{DrainObserver, DrainReport, JobOutcome, Release};
+use crate::gang::Admission;
 use crate::inventory::Host;
-use crate::job::{JobId, JobStatus};
+use crate::job::{JobId, JobObservation, JobStatus};
 use crate::jobs::{JobClient, JobClientError};
 use crate::manifest::PlannedJob;
+use crate::run::{RunId, RunRecord};
+use crate::token::{SubmissionRecord, TokenAuthority, TokenIdentity, TokenOwner};
+use std::collections::VecDeque;
 
 /// The moving parts of one drain, kept together so the round functions can be
 /// read on their own.
 pub(super) struct DrainState<'a> {
-    pub(super) queue: std::collections::VecDeque<&'a PlannedJob>,
+    pub(super) queue: VecDeque<&'a PlannedJob>,
     pub(super) in_flight: BTreeMap<JobId, JobOutcome>,
     pub(super) earlier: BTreeMap<(String, JobId), EarlierJob>,
     pub(super) terminal_holds: BTreeMap<JobId, JobOutcome>,
@@ -148,7 +152,7 @@ pub(super) trait MatrixAdmission: Send {
         &'a mut self,
         _host: &'a str,
         _boot_id: &'a str,
-        _observation: &'a crate::job::JobObservation,
+        _observation: &'a JobObservation,
     ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }
@@ -161,25 +165,25 @@ pub(super) trait MatrixAdmission: Send {
 
 pub(super) struct RunMatrixAdmission<'client, 'transport, 'record> {
     pub(super) client: &'client JobClient<'transport>,
-    pub(super) authority: &'client crate::token::TokenAuthority,
+    pub(super) authority: &'client TokenAuthority,
     pub(super) inventory: &'client [Host],
-    pub(super) record: &'record mut crate::run::RunRecord,
-    pub(super) submission: Option<&'record mut crate::token::SubmissionRecord>,
-    pub(super) submission_identity: Option<&'record crate::token::TokenIdentity>,
-    pub(super) submission_owner: Option<&'record crate::token::TokenOwner>,
+    pub(super) record: &'record mut RunRecord,
+    pub(super) submission: Option<&'record mut SubmissionRecord>,
+    pub(super) submission_identity: Option<&'record TokenIdentity>,
+    pub(super) submission_owner: Option<&'record TokenOwner>,
     pub(super) caller_cap: usize,
 }
 
 pub(super) struct RunGangAcknowledgementSink<'sink, 'client, 'transport, 'record> {
     pub(super) run_admission: &'sink mut RunMatrixAdmission<'client, 'transport, 'record>,
     pub(super) client: &'sink JobClient<'transport>,
-    pub(super) authority: &'sink crate::token::TokenAuthority,
+    pub(super) authority: &'sink TokenAuthority,
     pub(super) inventory: &'sink [Host],
-    pub(super) identity: &'sink crate::token::TokenIdentity,
-    pub(super) owner: &'sink crate::token::TokenOwner,
-    pub(super) submission: &'sink mut crate::token::SubmissionRecord,
-    pub(super) expected_submission: crate::token::SubmissionRecord,
+    pub(super) identity: &'sink TokenIdentity,
+    pub(super) owner: &'sink TokenOwner,
+    pub(super) submission: &'sink mut SubmissionRecord,
+    pub(super) expected_submission: SubmissionRecord,
     pub(super) observer: &'sink dyn DrainObserver,
-    pub(super) admission: &'sink crate::gang::Admission,
-    pub(super) run_id: &'sink crate::run::RunId,
+    pub(super) admission: &'sink Admission,
+    pub(super) run_id: &'sink RunId,
 }

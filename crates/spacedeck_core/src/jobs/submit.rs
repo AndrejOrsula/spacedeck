@@ -6,13 +6,18 @@ use std::fmt::Write as _;
 use crate::capability::{Capabilities, JobSupport};
 use crate::inventory::Host;
 use crate::job::{JobId, JobMeta, StateRoot};
-use crate::launch::{self, LaunchSpec};
+use crate::launch;
+use crate::launch::LaunchSpec;
 use crate::manifest::RenderedCommand;
 use crate::transport::TransportError;
 
 use super::{
     ExistingJobState, HostContext, JobClient, JobClientError, SubmitOrigin, SubmitRequest,
 };
+use crate::workflow::Response;
+use crate::{capability, contract, render, workflow};
+use std::collections::BTreeSet;
+use std::env;
 
 /// Validates and wraps one workflow submission before the host is contacted.
 ///
@@ -84,7 +89,7 @@ pub(super) fn prepare_workflow_command(
                     vec!["sh".to_owned(), "-c".to_owned(), text.clone()]
                 }
             };
-            let guarded = crate::workflow::guarded_argv_with_external_work(
+            let guarded = workflow::guarded_argv_with_external_work(
                 context,
                 stage,
                 &argv,
@@ -141,7 +146,7 @@ fn check_current_workflow_context(
 }
 
 /// Verifies the target's positive quiescence proof after workflow fencing.
-pub(super) fn workflow_fence_confirmed(response: &crate::workflow::Response) -> Result<(), String> {
+pub(super) fn workflow_fence_confirmed(response: &Response) -> Result<(), String> {
     let lease = response
         .lease
         .as_ref()
@@ -448,7 +453,7 @@ impl JobClient<'_> {
 
     fn existing_command(context: &HostContext, id: &JobId) -> String {
         let command_path = format!("{}/cmd", context.state_root.job_dir(id));
-        format!("cat -- {}", crate::render::sh_quote(&command_path))
+        format!("cat -- {}", render::sh_quote(&command_path))
     }
 
     /// Reads one immutable launch file while preserving the distinction
@@ -466,7 +471,7 @@ impl JobClient<'_> {
             host,
             context,
             operation,
-            &format!("cat -- {}", crate::render::sh_quote(&path)),
+            &format!("cat -- {}", render::sh_quote(&path)),
             None,
         )
         .await
@@ -514,7 +519,7 @@ impl JobClient<'_> {
             reasons.push("setsid cannot wait, so an exit code is recovered indirectly");
         }
         if capabilities.lacks("python3") {
-            reasons.push(crate::capability::PYTHON3_LIVENESS_WARNING);
+            reasons.push(capability::PYTHON3_LIVENESS_WARNING);
         }
         if reasons.is_empty() {
             // `JobSupport::Degraded` currently has exactly the two branches
@@ -598,7 +603,7 @@ impl JobClient<'_> {
             id.clone(),
             request.command.clone(),
             JobMeta {
-                schema: crate::contract::SCHEMA.to_owned(),
+                schema: contract::SCHEMA.to_owned(),
                 job_id: id.clone(),
                 manifest_id: request.manifest_id.clone(),
                 run_id: None,
@@ -606,7 +611,7 @@ impl JobClient<'_> {
                 rank: request.rank,
                 tag: request.tag.clone(),
                 host: host.name.clone(),
-                owner: std::env::var("USER").unwrap_or_default(),
+                owner: env::var("USER").unwrap_or_default(),
                 submitted_at: super::clock::now_rfc3339(),
                 slots,
                 log_cap_bytes: request.log_cap_bytes,
@@ -883,19 +888,27 @@ impl JobClient<'_> {
 pub(super) fn release_script(state_root: &StateRoot, slots: &[String], id: &JobId) -> String {
     use std::fmt::Write as _;
 
-    use crate::render::sh_quote;
+    use crate::render;
 
     let mut s = String::new();
-    let _ = writeln!(s, "SD_JOB={}", sh_quote(id.as_str()));
-    let _ = writeln!(s, "SD_TENANTS={}", sh_quote(&tenant_lease_path(state_root)));
-    let _ = writeln!(s, "SD_JOB_DIR={}", sh_quote(&state_root.job_dir(id)));
+    let _ = writeln!(s, "SD_JOB={}", render::sh_quote(id.as_str()));
+    let _ = writeln!(
+        s,
+        "SD_TENANTS={}",
+        render::sh_quote(&tenant_lease_path(state_root))
+    );
+    let _ = writeln!(
+        s,
+        "SD_JOB_DIR={}",
+        render::sh_quote(&state_root.job_dir(id))
+    );
     let _ = writeln!(
         s,
         "SD_CLAIM={}",
-        sh_quote(&format!("{}/claims/{id}", state_root.path()))
+        render::sh_quote(&format!("{}/claims/{id}", state_root.path()))
     );
     for slot in slots {
-        let quoted = sh_quote(slot);
+        let quoted = render::sh_quote(slot);
         let _ = writeln!(
             s,
             "if [ {quoted} = \"$SD_TENANTS\" ] && [ -d \"$SD_JOB_DIR\" ]; then :; else"
@@ -1057,7 +1070,7 @@ pub(super) fn parse_slot_claim(
                 return Err("claimed response has the wrong slot count");
             }
             let prefix = format!("{}/slots/", state_root.path());
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = BTreeSet::new();
             for slot in &slots {
                 let Some(index) = slot.strip_prefix(&prefix) else {
                     return Err("claimed response contains an invalid or duplicate slot");
@@ -1089,8 +1102,8 @@ fn tenant_claim_script(state_root: &StateRoot, id: &JobId, cap: usize) -> String
     let root = tenant_lease_path(state_root);
     let _ = writeln!(s, "set -u");
     let _ = writeln!(s, "umask 077");
-    let _ = writeln!(s, "SD_TROOT={}", crate::render::sh_quote(&root));
-    let _ = writeln!(s, "SD_JOB={}", crate::render::sh_quote(id.as_str()));
+    let _ = writeln!(s, "SD_TROOT={}", render::sh_quote(&root));
+    let _ = writeln!(s, "SD_JOB={}", render::sh_quote(id.as_str()));
     let _ = writeln!(s, "SD_CAP={cap}");
     let _ = writeln!(s, "SD_LOCK=\"$SD_TROOT/.lock\"");
     let _ = writeln!(s, "SD_LEASE=\"$SD_TROOT/$SD_JOB\"");

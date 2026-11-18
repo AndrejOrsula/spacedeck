@@ -3,14 +3,32 @@
 
 use std::collections::BTreeMap;
 
-use crate::inventory::Host;
+use crate::gang::{AdmissionFailure, GangPlan};
+use crate::inventory::{Host, Inventory, Reservation, Weekday};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::job::JobObservation;
 use crate::job::{JobId, JobStatus};
 use crate::jobs::JobClient;
-use crate::manifest::{Manifest, PlacementPolicy, PlannedJob, Prefer};
-use crate::schedule::drain_loop as schedule_drain_loop;
-use crate::schedule::model::{Candidate, Exclusion, JobOutcome};
-use crate::schedule::placement;
-use crate::schedule::{DrainObserver, Recorder};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::launch::PollScope;
+use crate::ledger::Ledger;
+use crate::manifest::{Manifest, PlacementPolicy, PlannedJob, Prefer, Unattended, Window};
+use crate::ring::Point;
+use crate::schedule::model::{Candidate, JobOutcome};
+use crate::schedule::{
+    AdmissionResult, DrainObserver, Recorder, ReservationSplit, drain_loop as schedule_drain_loop,
+    placement,
+};
+use crate::telemetry::{DiskPathSample, GpuSample, HostSample};
+use jiff::Timestamp;
+use std::collections::BTreeSet;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::time::Duration;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::time::Instant;
+use std::{fs, process, slice, thread};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use tokio::time;
 
 mod drain_loop;
 mod pick;
@@ -18,15 +36,15 @@ mod resume;
 mod submit;
 
 fn sampled(host: &Host, free: u32, load: f64, temp: Option<u32>) -> Candidate<'_> {
-    let mut sample = crate::telemetry::HostSample {
+    let mut sample = HostSample {
         host: host.name.clone(),
         reachable: true,
         load: Some([load, load, load]),
         slots: host.slots,
-        ..crate::telemetry::HostSample::default()
+        ..HostSample::default()
     };
     if let Some(temp) = temp {
-        sample.gpus.push(crate::telemetry::GpuSample {
+        sample.gpus.push(GpuSample {
             index: 0,
             name: "GB10".to_owned(),
             memory_total_mb: None,
@@ -49,26 +67,21 @@ fn sampled(host: &Host, free: u32, load: f64, temp: Option<u32>) -> Candidate<'_
 #[test]
 fn policy_admission_fails_closed_and_exempts_login_users() {
     use crate::telemetry::{HostSample, SessionIdle, SessionSample};
-    fn check<'a>(
-        candidate: &Candidate<'a>,
-        policy: &PlacementPolicy,
-    ) -> (Vec<Candidate<'a>>, Vec<Exclusion>) {
-        placement::admit(std::slice::from_ref(candidate), policy, |_| {
-            Some("configured")
-        })
+    fn check<'a>(candidate: &Candidate<'a>, policy: &PlacementPolicy) -> AdmissionResult<'a> {
+        placement::admit(slice::from_ref(candidate), policy, |_| Some("configured"))
     }
     let host = host("policy", &[], 1);
     let mut candidate = Candidate::new(&host, 1);
     let mut policy = PlacementPolicy {
         min_disk_kib: Some(500),
-        unattended: Some(crate::manifest::Unattended { idle_hours: 24 }),
+        unattended: Some(Unattended { idle_hours: 24 }),
     };
     assert_eq!(
-        check(&candidate, &policy).1[0].reason,
+        check(&candidate, &policy).excluded[0].reason,
         "no telemetry sample"
     );
     assert_eq!(
-        check(&candidate, &PlacementPolicy::default()).0,
+        check(&candidate, &PlacementPolicy::default()).admitted,
         vec![candidate.clone()]
     );
     candidate.sample = Some(HostSample {
@@ -76,7 +89,7 @@ fn policy_admission_fails_closed_and_exempts_login_users() {
         ..HostSample::default()
     });
     assert_eq!(
-        check(&candidate, &policy).1[0].reason,
+        check(&candidate, &policy).excluded[0].reason,
         "no telemetry sample"
     );
     candidate.sample = Some(HostSample {
@@ -84,31 +97,34 @@ fn policy_admission_fails_closed_and_exempts_login_users() {
         probe_user: Some("probe".to_owned()),
         ..HostSample::default()
     });
-    assert_eq!(check(&candidate, &policy).1[0].reason, "free disk unknown");
+    assert_eq!(
+        check(&candidate, &policy).excluded[0].reason,
+        "free disk unknown"
+    );
     candidate.sample.as_mut().unwrap().disk_available_kb = Some(499);
     assert_eq!(
-        check(&candidate, &policy).1[0].reason,
+        check(&candidate, &policy).excluded[0].reason,
         "free disk 499 KiB below 500 KiB"
     );
     candidate.sample.as_mut().unwrap().disk_available_kb = Some(500);
-    assert!(check(&candidate, &policy).1.is_empty());
+    assert!(check(&candidate, &policy).excluded.is_empty());
     // Measured job paths replace the HOME figure, and each must clear it.
-    let disk = |path: &str, available_kb| crate::telemetry::DiskPathSample {
+    let disk = |path: &str, available_kb| DiskPathSample {
         path: path.to_owned(),
         total_kb: 1000,
         available_kb,
     };
     candidate.sample.as_mut().unwrap().disk_paths = vec![disk("~", 900), disk("/scratch", 499)];
     assert_eq!(
-        check(&candidate, &policy).1[0].reason,
+        check(&candidate, &policy).excluded[0].reason,
         "free disk 499 KiB below 500 KiB on \"/scratch\""
     );
     candidate.sample.as_mut().unwrap().disk_paths[1].available_kb = 500;
-    assert!(check(&candidate, &policy).1.is_empty());
+    assert!(check(&candidate, &policy).excluded.is_empty());
     candidate.sample.as_mut().unwrap().disk_path_errors =
         vec!["no filesystem figure for \"/state\"".to_owned()];
     assert_eq!(
-        check(&candidate, &policy).1[0].reason,
+        check(&candidate, &policy).excluded[0].reason,
         "free disk unknown: no filesystem figure for \"/state\""
     );
     let sample = candidate.sample.as_mut().unwrap();
@@ -125,25 +141,28 @@ fn policy_admission_fails_closed_and_exempts_login_users() {
             idle: SessionIdle::Active,
         });
     assert_eq!(
-        check(&candidate, &policy).1[0].reason,
+        check(&candidate, &policy).excluded[0].reason,
         "session foreign on pts/1 idle ."
     );
     assert_eq!(candidate.sample.as_ref().unwrap().gpu_processes, 0);
     candidate.sample.as_mut().unwrap().sessions[0].idle = SessionIdle::Old;
-    assert!(check(&candidate, &policy).1.is_empty());
+    assert!(check(&candidate, &policy).excluded.is_empty());
     policy.unattended.as_mut().unwrap().idle_hours = 0;
-    assert!(!check(&candidate, &policy).1.is_empty());
+    assert!(!check(&candidate, &policy).excluded.is_empty());
     for user in ["probe", "configured"] {
         candidate.sample.as_mut().unwrap().sessions[0].user = user.to_owned();
         candidate.sample.as_mut().unwrap().sessions[0].idle = SessionIdle::Active;
-        assert!(check(&candidate, &policy).1.is_empty());
+        assert!(check(&candidate, &policy).excluded.is_empty());
     }
     candidate.sample.as_mut().unwrap().sessions_error = Some("who unavailable".to_owned());
-    assert_eq!(check(&candidate, &policy).1[0].reason, "who unavailable");
+    assert_eq!(
+        check(&candidate, &policy).excluded[0].reason,
+        "who unavailable"
+    );
     candidate.sample.as_mut().unwrap().sessions_error = None;
     candidate.sample.as_mut().unwrap().probe_user = None;
     assert_eq!(
-        check(&candidate, &policy).1[0].reason,
+        check(&candidate, &policy).excluded[0].reason,
         "session telemetry unknown"
     );
 }
@@ -159,18 +178,15 @@ fn a_gang_rank_takes_a_reserved_host_only_on_its_days_or_by_name() {
             "[manifest]\nname = 'g'\nkind = 'gang'\non = '{on}'\nworkers = 2\n\
              coord_port = 5555\n[job]\ncommand = ['true']\nslots_per_job = 1\n"
         );
-        crate::gang::GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap()
+        GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap()
     };
     let mut open = host("a", &[], 1);
     open.peer_addr = Some("10.254.0.2".to_owned());
     let mut reserved = host("ops", &[], 1);
     reserved.peer_addr = Some("10.254.0.3".to_owned());
-    reserved.reserve = Some(crate::inventory::Reservation {
+    reserved.reserve = Some(Reservation {
         tz: "Europe/Paris".to_owned(),
-        days: vec![
-            crate::inventory::Weekday::Sat,
-            crate::inventory::Weekday::Sun,
-        ],
+        days: vec![Weekday::Sat, Weekday::Sun],
     });
     let candidates = vec![(open, 1), (reserved, 1)];
     let both: BTreeSet<String> = ["a".to_owned(), "ops".to_owned()].into();
@@ -180,9 +196,9 @@ fn a_gang_rank_takes_a_reserved_host_only_on_its_days_or_by_name() {
     ]
     .into();
     // 13:00 on Friday 2026-10-23 and on Saturday 2026-10-24 in Paris.
-    let friday: jiff::Timestamp = "2026-10-23T11:00Z".parse().unwrap();
-    let saturday: jiff::Timestamp = "2026-10-24T11:00Z".parse().unwrap();
-    let at = |now: jiff::Timestamp| {
+    let friday: Timestamp = "2026-10-23T11:00Z".parse().unwrap();
+    let saturday: Timestamp = "2026-10-24T11:00Z".parse().unwrap();
+    let at = |now: Timestamp| {
         let host_sets = host_sets.clone();
         move |expression: &str, host: &Host| {
             placement::rank_may_use(&host_sets, expression, host, now)
@@ -191,7 +207,7 @@ fn a_gang_rank_takes_a_reserved_host_only_on_its_days_or_by_name() {
 
     let error = gang("@all").admit(&candidates, &at(friday)).unwrap_err();
     assert!(
-        matches!(error, crate::gang::AdmissionFailure::BelowQuorum { .. }),
+        matches!(error, AdmissionFailure::BelowQuorum { .. }),
         "{error}"
     );
     assert!(gang("@all").admit(&candidates, &at(saturday)).is_ok());
@@ -205,8 +221,8 @@ fn a_gang_rank_takes_a_reserved_host_only_on_its_days_or_by_name() {
 }
 
 /// The night window the operator set on the shared workstations.
-fn night_window() -> crate::manifest::Window {
-    crate::manifest::Window {
+fn night_window() -> Window {
+    Window {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
@@ -223,7 +239,7 @@ fn a_host_window_keeps_new_work_off_the_host_whatever_names_it() {
     let open = host("a", &[], 1);
     let mut windowed = host("lab03", &[], 1);
     windowed.window = Some(night_window());
-    let at = |text: &str| -> jiff::Timestamp { text.parse().unwrap() };
+    let at = |text: &str| -> Timestamp { text.parse().unwrap() };
 
     // CET (UTC+1) after 2026-10-25: 16:00, 21:59, 22:00, 05:59 and 06:00.
     let afternoon = at("2026-10-29T15:00Z");
@@ -257,16 +273,16 @@ fn a_host_window_keeps_new_work_off_the_host_whatever_names_it() {
     );
     assert_eq!(placement::window_reason(&open, afternoon), None);
 
-    let (kept, excluded) =
+    let ReservationSplit { kept, excluded } =
         placement::split_by_reservation(vec![open.clone(), windowed.clone()], "a,lab03", afternoon);
-    assert_eq!(kept, std::slice::from_ref(&open));
+    assert_eq!(kept, slice::from_ref(&open));
     assert_eq!(excluded.len(), 1);
     assert_eq!(excluded[0].host, "lab03");
     assert!(
         excluded[0].reason.starts_with("host window closed"),
         "{excluded:?}"
     );
-    let (kept, excluded) = placement::split_by_reservation(
+    let ReservationSplit { kept, excluded } = placement::split_by_reservation(
         vec![open.clone(), windowed.clone()],
         "a,lab03",
         at("2026-10-29T21:00Z"),
@@ -280,19 +296,19 @@ fn a_host_window_keeps_new_work_off_the_host_whatever_names_it() {
         "{refusal}"
     );
     assert_eq!(
-        placement::window_refusal(std::slice::from_ref(&open), afternoon),
+        placement::window_refusal(slice::from_ref(&open), afternoon),
         None
     );
     assert_eq!(
-        placement::window_refusal(std::slice::from_ref(&windowed), at("2026-10-29T23:00Z")),
+        placement::window_refusal(slice::from_ref(&windowed), at("2026-10-29T23:00Z")),
         None
     );
 
     // An exact name lifts a weekday reservation, never the window: on a
     // Thursday night the reserved host takes work by name, by day it does not.
-    windowed.reserve = Some(crate::inventory::Reservation {
+    windowed.reserve = Some(Reservation {
         tz: "Europe/Paris".to_owned(),
-        days: vec![crate::inventory::Weekday::Sat],
+        days: vec![Weekday::Sat],
     });
     let night = at("2026-10-29T23:00Z");
     assert_eq!(
@@ -312,7 +328,7 @@ fn a_host_window_keeps_new_work_off_the_host_whatever_names_it() {
 
     // A zone this system cannot load closes the host rather than opening it.
     let mut unknown = host("x", &[], 1);
-    unknown.window = Some(crate::manifest::Window {
+    unknown.window = Some(Window {
         tz: "Mars/Olympus_Mons".to_owned(),
         ..night_window()
     });
@@ -332,8 +348,8 @@ fn a_gang_rank_takes_no_host_outside_its_window() {
     windowed.window = Some(night_window());
     let host_sets: BTreeMap<String, BTreeSet<String>> =
         [("lab03".to_owned(), ["lab03".to_owned()].into())].into();
-    let day: jiff::Timestamp = "2026-10-29T15:00Z".parse().unwrap();
-    let night: jiff::Timestamp = "2026-10-29T23:00Z".parse().unwrap();
+    let day: Timestamp = "2026-10-29T15:00Z".parse().unwrap();
+    let night: Timestamp = "2026-10-29T23:00Z".parse().unwrap();
     assert!(!placement::rank_may_use(
         &host_sets, "lab03", &windowed, day
     ));
@@ -433,9 +449,12 @@ fn recorded_fleet_reproduces_2026_10_18_snapshot() {
         .collect();
     let policy = PlacementPolicy {
         min_disk_kib: Some(200 * 1024 * 1024),
-        unattended: Some(crate::manifest::Unattended { idle_hours: 8 }),
+        unattended: Some(Unattended { idle_hours: 8 }),
     };
-    let (mut admitted, exclusions) = placement::admit(&candidates, &policy, |_| None);
+    let AdmissionResult {
+        mut admitted,
+        excluded: exclusions,
+    } = placement::admit(&candidates, &policy, |_| None);
     assert_eq!(exclusions.len(), 1);
     assert_eq!(exclusions[0].host, "queue5");
 
@@ -463,10 +482,13 @@ fn recorded_fleet_reproduces_2026_10_18_snapshot() {
     );
 
     let zero_idle_policy = PlacementPolicy {
-        unattended: Some(crate::manifest::Unattended { idle_hours: 0 }),
+        unattended: Some(Unattended { idle_hours: 0 }),
         ..policy
     };
-    let (_, zero_idle_exclusions) = placement::admit(&candidates, &zero_idle_policy, |_| None);
+    let AdmissionResult {
+        excluded: zero_idle_exclusions,
+        ..
+    } = placement::admit(&candidates, &zero_idle_policy, |_| None);
     assert_eq!(
         zero_idle_exclusions
             .iter()
@@ -546,7 +568,7 @@ fn a_preference_breaks_a_tie_and_nothing_else() {
 /// host of such cards was always the coolest.
 #[test]
 fn a_card_without_a_temperature_is_never_the_coolest() {
-    let parsed = crate::telemetry::HostSample::parse(
+    let parsed = HostSample::parse(
         &host("a", &["gpu"], 2),
         "gpu=0, NVIDIA A100, 81920, 1024, 3, [N/A], GPU-a\ngpu_procs=0\n",
     );
@@ -572,9 +594,9 @@ fn a_card_without_a_temperature_is_never_the_coolest() {
     let mut json = serde_json::to_value(&candidates[1].sample.as_ref().unwrap().gpus[0]).unwrap();
     assert!(json.get("temperature_unknown").is_none());
     json.as_object_mut().unwrap().remove("temperature_unknown");
-    let decoded: crate::telemetry::GpuSample = serde_json::from_value(json).unwrap();
+    let decoded: GpuSample = serde_json::from_value(json).unwrap();
     assert!(!decoded.temperature_unknown);
-    let point = crate::ring::Point::of(candidates[0].sample.as_ref().unwrap(), 1);
+    let point = Point::of(candidates[0].sample.as_ref().unwrap(), 1);
     assert!(point.gpus[0].temp_unknown);
 }
 
@@ -659,7 +681,7 @@ fn a_job_s_own_host_set_narrows_the_candidates() {
         on: "b".to_owned(),
     };
 
-    let allowed: std::collections::BTreeSet<String> = ["b".to_owned()].into_iter().collect();
+    let allowed: BTreeSet<String> = ["b".to_owned()].into_iter().collect();
     let eligible: Vec<Candidate<'_>> = room
         .iter()
         .filter(|c| allowed.contains(&c.host.name))
@@ -823,19 +845,11 @@ fn the_order_does_not_depend_on_inventory_iteration_order() {
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
-async fn await_quiescent_job(
-    client: &JobClient<'_>,
-    target: &Host,
-    id: &JobId,
-) -> crate::job::JobObservation {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+async fn await_quiescent_job(client: &JobClient<'_>, target: &Host, id: &JobId) -> JobObservation {
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let poll = client
-            .poll_scoped(
-                target,
-                std::slice::from_ref(id),
-                crate::launch::PollScope::All,
-            )
+            .poll_scoped(target, slice::from_ref(id), PollScope::All)
             .await
             .unwrap();
         if let Some(observation) = poll.jobs.iter().find(|observation| {
@@ -849,10 +863,10 @@ async fn await_quiescent_job(
             return observation.clone();
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "job {id} did not reach attributable terminal quiescence"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -872,14 +886,14 @@ fn the_recorder_writes_the_ledger_line_and_still_calls_the_face() {
 
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-recorder-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
+        process::id(),
+        thread::current().id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     let path = dir.join("ledger.jsonl");
     let face = Counting(AtomicUsize::new(0));
     let recorder = Recorder::for_manifest("sweep")
-        .with_ledger(crate::ledger::Ledger::at(&path))
+        .with_ledger(Ledger::at(&path))
         .with_inner(&face);
 
     let outcome = JobOutcome {
@@ -893,7 +907,7 @@ fn the_recorder_writes_the_ledger_line_and_still_calls_the_face() {
     };
     recorder.finished(&outcome);
 
-    let written = std::fs::read_to_string(&path).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
     assert!(written.contains("edge"), "{written}");
     assert!(written.contains("sweep"), "{written}");
     assert_eq!(
@@ -901,12 +915,12 @@ fn the_recorder_writes_the_ledger_line_and_still_calls_the_face() {
         1,
         "the face's own observer still runs; the recorder wraps it rather than replacing it"
     );
-    std::fs::remove_dir_all(&dir).ok();
+    fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn a_host_window_admits_weekend_ci_and_closes_on_weekday_mornings() {
-    let (_, inventory) = crate::inventory::Inventory::from_toml(
+    let (_, inventory) = Inventory::from_toml(
         r#"
 [hosts.fieldnode]
 addr = "fieldnode"

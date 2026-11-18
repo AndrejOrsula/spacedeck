@@ -41,6 +41,9 @@ mod watch_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use std::{fs, process, slice};
+    use tokio::time;
+    use tokio::time::Instant;
 
     #[tokio::test]
     async fn reading_the_sources_does_not_retrigger_the_watch() {
@@ -50,28 +53,28 @@ mod watch_tests {
         // files ran a transfer about twice a second.
         let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-watch-{}-{}",
-            std::process::id(),
+            process::id(),
             "loop"
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
         for name in ["a.txt", "b.txt", "c.txt"] {
-            std::fs::write(dir.join(name), "x").unwrap();
+            fs::write(dir.join(name), "x").unwrap();
         }
 
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
         let watched = dir.clone();
         let task = tokio::spawn(async move {
-            let _ = super::watch(std::slice::from_ref(&watched), || {
+            let _ = super::watch(slice::from_ref(&watched), || {
                 let counter = Arc::clone(&counter);
                 let watched = watched.clone();
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
                     // Stand in for rsync: open and read every source.
-                    if let Ok(entries) = std::fs::read_dir(&watched) {
+                    if let Ok(entries) = fs::read_dir(&watched) {
                         for entry in entries.flatten() {
-                            let _ = std::fs::read(entry.path());
+                            let _ = fs::read(entry.path());
                         }
                     }
                 }
@@ -85,26 +88,26 @@ mod watch_tests {
         let reached = |want: usize| {
             let calls = Arc::clone(&calls);
             async move {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while calls.load(Ordering::SeqCst) < want {
                     assert!(
-                        tokio::time::Instant::now() < deadline,
+                        Instant::now() < deadline,
                         "sync {want} did not run within 30 s"
                     );
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    time::sleep(Duration::from_millis(20)).await;
                 }
             }
         };
         let quiet = 5 * super::DEBOUNCE;
 
         reached(1).await;
-        tokio::time::sleep(quiet).await;
+        time::sleep(quiet).await;
         let idle = calls.load(Ordering::SeqCst);
         assert_eq!(idle, 1, "the watcher retriggered itself {idle} times");
 
-        std::fs::write(dir.join("d.txt"), "new").unwrap();
+        fs::write(dir.join("d.txt"), "new").unwrap();
         reached(2).await;
-        tokio::time::sleep(quiet).await;
+        time::sleep(quiet).await;
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
@@ -112,7 +115,7 @@ mod watch_tests {
         );
 
         task.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -124,19 +127,38 @@ pub use error::SyncError;
 #[cfg(feature = "system")]
 pub use plan::alias_resolution_hint;
 pub(crate) use plan::bracket_ipv6;
+#[cfg(feature = "system")]
+pub(crate) use plan::is_dry_run;
+#[cfg(feature = "system")]
+use plan::local_destination_parent;
+#[cfg(feature = "system")]
+pub(crate) use plan::strip_brackets;
+#[cfg(feature = "system")]
+use plan::validate_local_transfer;
 pub use plan::{Endpoint, LocalTransfer, PREVIEW_OUT_FORMAT, Transfer, lookup};
-#[cfg(feature = "system")]
-pub(crate) use plan::{is_dry_run, strip_brackets};
-#[cfg(feature = "system")]
-use plan::{local_destination_parent, validate_local_transfer};
 pub use profile::{Direction, SyncProfile};
 #[cfg(feature = "system")]
-pub use run::{
-    DeletionPreview, TransferOutcome, can_run_concurrently, every_source_absent, execute,
-    execute_all, execute_all_with_cancel, execute_with_cancel,
-};
+pub use run::DeletionPreview;
 #[cfg(feature = "system")]
-pub use watch::{DEBOUNCE, watch, watch_with_cancel};
+pub use run::TransferOutcome;
+#[cfg(feature = "system")]
+pub use run::can_run_concurrently;
+#[cfg(feature = "system")]
+pub use run::every_source_absent;
+#[cfg(feature = "system")]
+pub use run::execute;
+#[cfg(feature = "system")]
+pub use run::execute_all;
+#[cfg(feature = "system")]
+pub use run::execute_all_with_cancel;
+#[cfg(feature = "system")]
+pub use run::execute_with_cancel;
+#[cfg(feature = "system")]
+pub use watch::DEBOUNCE;
+#[cfg(feature = "system")]
+pub use watch::watch;
+#[cfg(feature = "system")]
+pub use watch::watch_with_cancel;
 
 #[cfg(test)]
 mod tests;

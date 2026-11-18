@@ -1,14 +1,22 @@
-use super::{
-    draw, ellipsis, fleet_groups, fleet_job_count, fleet_job_count_with_counts, fleet_key, gpus,
-    host_job_counts, run_output_spans, visible_diff_lines, visible_run_rows,
+use super::draw;
+use crate::app::{App, Effect, Face, Input, InputKind, Key, Overlay, RunField, View};
+use crate::ops::{
+    CancelUnreachable, CapacityRow, CheckRow, ConfigHostRow, JobDetail, JobListing, JobRow,
+    LedgerRow, Listing, LogChunk, RunRow, SessionListing, SessionRow, SyncResult, SyncRow,
+    SyncSummary, Synced,
 };
-use crate::app::{App, Face, InputKind, Overlay, RunField, View};
-use crate::ops::{CancelUnreachable, JobDetail, JobListing, JobRow, Listing, RunRow, SyncRow};
+use crate::{app, ops};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use ratatui::text::Span;
+use spacedeck::capability::JobSupport;
+use spacedeck::contract::{HostStatus, StreamEvent};
+use spacedeck::inventory::Theme;
+use spacedeck::job::JobStatus;
 use spacedeck::telemetry::{GpuSample, HostSample};
+use std::env;
+use std::time::Duration;
 
 /// Renders the cockpit and returns what is on the screen, as text.
 fn screen(app: &App) -> String {
@@ -90,7 +98,7 @@ fn sample(host: &str, reachable: bool) -> HostSample {
 
 fn job_support(
     mut sample: HostSample,
-    support: Option<spacedeck::capability::JobSupport>,
+    support: Option<JobSupport>,
     error: Option<&str>,
 ) -> HostSample {
     sample.job_support = support;
@@ -98,7 +106,7 @@ fn job_support(
     sample
 }
 
-fn job(id: &str, status: spacedeck::job::JobStatus) -> JobRow {
+fn job(id: &str, status: JobStatus) -> JobRow {
     JobRow {
         id: id.to_owned(),
         run_id: None,
@@ -122,7 +130,7 @@ fn selected_job_liveness_error_is_visible_at_wide_and_narrow_widths() {
         tag: None,
         manifest: Some("uncertain".to_owned()),
         gang: None,
-        status: spacedeck::job::JobStatus::Running,
+        status: JobStatus::Running,
         liveness_error: Some("process_group_liveness_unknown".to_owned()),
     }]);
     for width in [110, 40] {
@@ -157,7 +165,7 @@ fn jobs_retention_warning_shows_with_rows_and_stays_distinct_from_other_diagnost
                 tag: None,
                 manifest: Some("sweep".to_owned()),
                 gang: None,
-                status: spacedeck::job::JobStatus::Running,
+                status: JobStatus::Running,
                 liveness_error: Some("process_group_liveness_unknown".to_owned()),
             }],
             unreachable: 2,
@@ -169,7 +177,7 @@ fn jobs_retention_warning_shows_with_rows_and_stays_distinct_from_other_diagnost
 
     for width in [110, 40] {
         let rendered = screen_sized(&app, width, 20);
-        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+        if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
             println!("jobs retention warning {width}x20\n{rendered}\n");
         }
         let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -198,7 +206,7 @@ fn jobs_retention_warning_survives_empty_and_filter_empty_states() {
     app.view = View::Jobs;
     app.absorb_jobs_with_diagnostics(JobListing {
         listing: Listing {
-            rows: vec![job("sd-other", spacedeck::job::JobStatus::Running)],
+            rows: vec![job("sd-other", JobStatus::Running)],
             unreachable: 1,
         },
         unreachable_hosts: Vec::new(),
@@ -207,7 +215,7 @@ fn jobs_retention_warning_survives_empty_and_filter_empty_states() {
     app.filter = "no-match".to_owned();
 
     let filtered = screen_sized(&app, 110, 20);
-    if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+    if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
         println!("jobs retention filter-empty 110x20\n{filtered}\n");
     }
     assert!(filtered.contains("retention warning"), "{filtered}");
@@ -227,7 +235,7 @@ fn jobs_retention_warning_survives_empty_and_filter_empty_states() {
         retention_warnings: vec!["retention-host".to_owned()],
     });
     let empty = screen_sized(&app, 110, 20);
-    if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+    if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
         println!("jobs retention empty 110x20\n{empty}\n");
     }
     assert!(empty.contains("retention warning"), "{empty}");
@@ -253,7 +261,7 @@ fn stale_jobs_retention_warning_is_labeled_and_hostname_output_is_bounded() {
 
     for (width, height) in [(110, 20), (40, 20)] {
         let rendered = screen_sized(&app, width, height);
-        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+        if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
             println!("jobs retention stale {width}x{height}\n{rendered}\n");
         }
         let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -298,13 +306,13 @@ fn jobs_app(unreachable: usize, unreachable_hosts: Vec<CancelUnreachable>) -> Ap
     app.view = View::Jobs;
     let listing = JobListing {
         listing: Listing {
-            rows: vec![job("sd-readable", spacedeck::job::JobStatus::Running)],
+            rows: vec![job("sd-readable", JobStatus::Running)],
             unreachable,
         },
         unreachable_hosts,
         retention_warnings: Vec::new(),
     };
-    app.status = crate::app::jobs_summary(&listing.listing);
+    app.status = app::jobs_summary(&listing.listing);
     app.absorb_jobs_with_diagnostics(listing);
     app
 }
@@ -328,7 +336,7 @@ fn jobs_view_names_each_host_the_listing_could_not_poll() {
     );
     let frames = [(100, 20), (110, 20), (80, 24), (40, 20)]
         .map(|(width, height)| (width, height, screen_sized(&app, width, height)));
-    if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+    if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
         for (width, height, rendered) in &frames {
             println!("jobs unpolled hosts {width}x{height}\n{rendered}\n");
         }
@@ -370,7 +378,7 @@ fn a_multi_line_poll_error_keeps_the_unpolled_strip_on_its_rows() {
     );
     for (width, height) in [(110, 20), (40, 20)] {
         let rendered = screen_sized(&app, width, height);
-        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+        if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
             println!("jobs unpolled multi-line error {width}x{height}\n{rendered}\n");
         }
         let flat = flat(&rendered);
@@ -391,9 +399,9 @@ fn sessions_view_names_each_host_the_listing_could_not_ask() {
     let listed = |unreachable_hosts: Vec<CancelUnreachable>| {
         let mut app = App::new(Vec::new());
         app.view = View::Sessions;
-        app.absorb_sessions_with_diagnostics(crate::ops::SessionListing {
+        app.absorb_sessions_with_diagnostics(SessionListing {
             listing: Listing {
-                rows: vec![crate::ops::SessionRow {
+                rows: vec![SessionRow {
                     host: "edge".to_owned(),
                     name: "train".to_owned(),
                     backend: "tmux".to_owned(),
@@ -495,7 +503,7 @@ fn a_failed_jobs_refresh_says_so_above_the_rows_it_kept() {
     );
     for (width, height) in [(110, 20), (60, 24)] {
         let rendered = screen_sized(&app, width, height);
-        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+        if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
             println!("jobs refresh failed {width}x{height}\n{rendered}\n");
         }
         let flat = flat(&rendered);
@@ -545,7 +553,7 @@ fn the_jobs_strips_together_leave_the_table_its_rows_at_small_sizes() {
         (8, 6),
     ] {
         let rendered = screen_sized(&app, width, height);
-        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+        if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
             println!("jobs combined strips {width}x{height}\n{rendered}\n");
         }
         assert_eq!(rendered.lines().count(), usize::from(height));
@@ -639,7 +647,7 @@ fn ambiguous_resume_refusal_keeps_action_and_candidate_ids_visible_when_wrapped(
         for _ in 0..3 {
             let rendered = screen_sized(&app, width, 20);
             visible.push_str(&rendered);
-            app.on_key(crate::app::Key::Char('d'));
+            app.on_key(Key::Char('d'));
         }
         if width >= 110 {
             assert!(visible.contains("resume sweep --run-id ID"), "{visible}");
@@ -682,27 +690,27 @@ fn run_render_uses_only_visible_rows_and_borrows_retained_output() {
         })
         .collect();
 
-    let window = visible_run_rows(&app.run_results, 3, 0).collect::<Vec<_>>();
+    let window: Vec<_> = super::visible_run_rows(&app.run_results, 3, 0).collect();
     assert_eq!(
         window.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
         [0, 1, 2]
     );
     // The window follows the cursor once it passes the last visible row.
-    let window = visible_run_rows(&app.run_results, 3, 9_999).collect::<Vec<_>>();
+    let window: Vec<_> = super::visible_run_rows(&app.run_results, 3, 9_999).collect();
     assert_eq!(
         window.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
         [9_997, 9_998, 9_999]
     );
     let source = &app.run_results[0].output;
     let first = source.split('\n').next().unwrap();
-    let borrowed = run_output_spans(source, 100);
+    let borrowed = super::run_output_spans(source, 100);
     assert!(borrowed.iter().any(|span| {
         span.content.as_ref().as_ptr() == first.as_ptr()
             && span.content.as_ref().len() == first.len()
     }));
     // Output is cut at the pane width, on a character boundary.
     let long = format!("é{}", "x".repeat(1 << 20));
-    let cut = run_output_spans(&long, 5);
+    let cut = super::run_output_spans(&long, 5);
     assert_eq!(
         cut.iter()
             .map(|span| span.content.as_ref())
@@ -710,7 +718,7 @@ fn run_render_uses_only_visible_rows_and_borrows_retained_output() {
         "éxxxx"
     );
     let lines = "a\nb\nc".repeat(1 << 16);
-    assert!(run_output_spans(&lines, 8).len() <= 8);
+    assert!(super::run_output_spans(&lines, 8).len() <= 8);
     // Cut by display columns: a wide character takes two, and a
     // combining mark stays with its character.
     let text = |spans: Vec<Span<'_>>| {
@@ -719,22 +727,25 @@ fn run_render_uses_only_visible_rows_and_borrows_retained_output() {
             .map(|span| span.content.as_ref())
             .collect::<String>()
     };
-    assert_eq!(text(run_output_spans("甲乙丙", 5)), "甲乙");
-    assert_eq!(text(run_output_spans("e\u{301}xyz", 1)), "e\u{301}");
+    assert_eq!(text(super::run_output_spans("甲乙丙", 5)), "甲乙");
+    assert_eq!(text(super::run_output_spans("e\u{301}xyz", 1)), "e\u{301}");
     // A cut inside a grapheme cluster backs off to its start.
-    assert_eq!(text(run_output_spans("x\u{1F1F1}\u{1F1FA}y", 2)), "x");
+    assert_eq!(
+        text(super::run_output_spans("x\u{1F1F1}\u{1F1FA}y", 2)),
+        "x"
+    );
     // Trailing whitespace draws nothing; inner whitespace stays.
-    assert_eq!(text(run_output_spans("a\n \n\n", 80)), "a");
-    assert_eq!(text(run_output_spans("a\n b", 80)), "a ⏎  b");
-    assert!(run_output_spans(" \n\t\n", 80).is_empty());
+    assert_eq!(text(super::run_output_spans("a\n \n\n", 80)), "a");
+    assert_eq!(text(super::run_output_spans("a\n b", 80)), "a ⏎  b");
+    assert!(super::run_output_spans(" \n\t\n", 80).is_empty());
     // Neither a whitespace tail nor a run of zero-width marks is walked
     // past the pane.
     let tail = format!("a{}", "\n".repeat(1 << 20));
-    assert!(run_output_spans(&tail, 8).len() <= 8);
+    assert!(super::run_output_spans(&tail, 8).len() <= 8);
     let marks = format!("a{}", "\u{301}".repeat(1 << 20));
-    assert!(text(run_output_spans(&marks, 8)).chars().count() <= 8 * 8 + 8);
-    let diff_text = (0..10_000).map(|_| "line\n").collect::<String>();
-    assert_eq!(visible_diff_lines(&diff_text, 3).count(), 3);
+    assert!(text(super::run_output_spans(&marks, 8)).chars().count() <= 8 * 8 + 8);
+    let diff_text: String = (0..10_000).map(|_| "line\n").collect();
+    assert_eq!(super::visible_diff_lines(&diff_text, 3).count(), 3);
 
     let rendered = screen_sized(&app, 100, 12);
     assert!(rendered.contains("first ⏎ second"), "{rendered}");
@@ -778,8 +789,8 @@ fn every_view_survives_a_terminal_too_small_to_draw_in() {
     }]);
     app.absorb_fleet(vec![sample("edge", true), sample("queue1", false)]);
     app.absorb_jobs(vec![
-        job("sd-ok", spacedeck::job::JobStatus::Exited(0)),
-        job("sd-bad", spacedeck::job::JobStatus::Exited(1)),
+        job("sd-ok", JobStatus::Exited(0)),
+        job("sd-bad", JobStatus::Exited(1)),
     ]);
     app.log_job = Some("sd-ok".to_owned());
     app.log_text = (0..500)
@@ -825,10 +836,10 @@ fn every_view_has_a_deterministic_110x20_frame() {
         host_set: "edge".to_owned(),
     }]);
     app.absorb_fleet(vec![sample("edge", true), sample("queue1", false)]);
-    let mut gang = job("sd-gang", spacedeck::job::JobStatus::Running);
+    let mut gang = job("sd-gang", JobStatus::Running);
     gang.gang = Some("study-42".to_owned());
     app.absorb_jobs(vec![gang]);
-    app.absorb_sessions(vec![crate::ops::SessionRow {
+    app.absorb_sessions(vec![SessionRow {
         host: "edge".to_owned(),
         name: "main".to_owned(),
         backend: "zellij".to_owned(),
@@ -913,17 +924,17 @@ fn identical_fleet_rows_fold_to_a_rangeset_and_unfold_on_request() {
 fn a_host_whose_gpu_query_failed_is_not_shown_gpu_less() {
     let mut failed = sample("node1", true);
     failed.gpu_processes_error = Some("the GPU inventory query did not answer".to_owned());
-    assert_eq!(gpus(&failed), "?");
-    assert_eq!(gpus(&sample("node2", true)), "-");
+    assert_eq!(super::gpus(&failed), "?");
+    assert_eq!(super::gpus(&sample("node2", true)), "-");
     let mut app = App::new(Vec::new());
     app.absorb_fleet(vec![failed, sample("node2", true)]);
-    assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 2);
+    assert_eq!(super::fleet_groups(&app, &app.visible_hosts()).len(), 2);
 }
 
 #[test]
 fn an_unreported_gpu_temperature_is_drawn_as_a_question_mark() {
     let mut blind = sample("node1", true);
-    blind.gpus = vec![spacedeck::telemetry::GpuSample {
+    blind.gpus = vec![GpuSample {
         index: 0,
         name: "NVIDIA A100".to_owned(),
         memory_total_mb: Some(81920),
@@ -935,7 +946,7 @@ fn an_unreported_gpu_temperature_is_drawn_as_a_question_mark() {
         temperature_unknown: true,
         uuid: None,
     }];
-    let cell = gpus(&blind);
+    let cell = super::gpus(&blind);
     assert!(cell.starts_with("?% ") && cell.ends_with(" ?C"), "{cell}");
 }
 
@@ -948,12 +959,12 @@ fn fleet_rows_with_identical_telemetry_but_different_capacity_stay_distinct() {
 
     let rendered = screen_sized(&app, 110, 20);
     assert_eq!(fleet_rows(&rendered), 2, "{rendered}");
-    assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 2);
+    assert_eq!(super::fleet_groups(&app, &app.visible_hosts()).len(), 2);
 }
 
 #[test]
 fn fleet_rows_with_identical_telemetry_but_different_job_counts_stay_distinct() {
-    let mut first_job = job("sd-node1", spacedeck::job::JobStatus::Running);
+    let mut first_job = job("sd-node1", JobStatus::Running);
     first_job.host = "node1".to_owned();
     let mut app = App::new(Vec::new());
     app.absorb_fleet(vec![sample("node1", true), sample("node2", true)]);
@@ -961,14 +972,14 @@ fn fleet_rows_with_identical_telemetry_but_different_job_counts_stay_distinct() 
 
     let rendered = screen_sized(&app, 110, 20);
     assert_eq!(fleet_rows(&rendered), 2, "{rendered}");
-    assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 2);
+    assert_eq!(super::fleet_groups(&app, &app.visible_hosts()).len(), 2);
 }
 
 #[test]
 fn fleet_rows_fold_when_capacity_and_known_job_counts_match() {
-    let mut first_job = job("sd-node1", spacedeck::job::JobStatus::Running);
+    let mut first_job = job("sd-node1", JobStatus::Running);
     first_job.host = "node1".to_owned();
-    let mut second_job = job("sd-node2", spacedeck::job::JobStatus::Running);
+    let mut second_job = job("sd-node2", JobStatus::Running);
     second_job.host = "node2".to_owned();
     let mut app = App::new(Vec::new());
     app.absorb_fleet(vec![sample("node1", true), sample("node2", true)]);
@@ -976,18 +987,18 @@ fn fleet_rows_fold_when_capacity_and_known_job_counts_match() {
 
     let rendered = screen_sized(&app, 110, 20);
     assert_eq!(fleet_rows(&rendered), 1, "{rendered}");
-    assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 1);
+    assert_eq!(super::fleet_groups(&app, &app.visible_hosts()).len(), 1);
 }
 
 /// Fleet grouping counts jobs per host using a single precomputed pass over
 /// all listed jobs, keeping visible folding identical to individual counts.
 #[test]
 fn precomputed_host_job_counts_match_individual_job_counts_across_the_fleet() {
-    let mut j1 = job("sd-node1-1", spacedeck::job::JobStatus::Running);
+    let mut j1 = job("sd-node1-1", JobStatus::Running);
     j1.host = "node1".to_owned();
-    let mut j2 = job("sd-node1-2", spacedeck::job::JobStatus::Running);
+    let mut j2 = job("sd-node1-2", JobStatus::Running);
     j2.host = "node1".to_owned();
-    let mut j3 = job("sd-node2-1", spacedeck::job::JobStatus::Running);
+    let mut j3 = job("sd-node2-1", JobStatus::Running);
     j3.host = "node2".to_owned();
 
     let mut app = App::new(Vec::new());
@@ -998,21 +1009,21 @@ fn precomputed_host_job_counts_match_individual_job_counts_across_the_fleet() {
     ]);
     app.absorb_jobs(vec![j1, j2, j3]);
 
-    let counts = host_job_counts(&app);
+    let counts = super::host_job_counts(&app);
     assert_eq!(counts.get("node1").copied(), Some(2));
     assert_eq!(counts.get("node2").copied(), Some(1));
     assert_eq!(counts.get("node3").copied(), None);
 
-    assert_eq!(fleet_job_count(&app, "node1"), "2");
-    assert_eq!(fleet_job_count(&app, "node2"), "1");
-    assert_eq!(fleet_job_count(&app, "node3"), "0");
+    assert_eq!(super::fleet_job_count(&app, "node1"), "2");
+    assert_eq!(super::fleet_job_count(&app, "node2"), "1");
+    assert_eq!(super::fleet_job_count(&app, "node3"), "0");
     assert_eq!(
-        fleet_job_count_with_counts(&app, "node1", &counts),
-        fleet_job_count(&app, "node1")
+        super::fleet_job_count_with_counts(&app, "node1", &counts),
+        super::fleet_job_count(&app, "node1")
     );
     assert_eq!(
-        fleet_job_count_with_counts(&app, "node3", &counts),
-        fleet_job_count(&app, "node3")
+        super::fleet_job_count_with_counts(&app, "node3", &counts),
+        super::fleet_job_count(&app, "node3")
     );
 }
 
@@ -1034,7 +1045,7 @@ fn measured_job_support_is_full_word_and_reachability_stays_separate() {
         assert!(rendered.contains(status), "{status}: {rendered}");
     }
     assert!(rendered.contains("unreachable"), "{rendered}");
-    assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 4);
+    assert_eq!(super::fleet_groups(&app, &app.visible_hosts()).len(), 4);
 }
 
 #[test]
@@ -1100,10 +1111,10 @@ fn unknown_support_does_not_fold_with_measured_unsupported() {
     let mut app = App::new(Vec::new());
     app.absorb_fleet(vec![unknown, unsupported]);
 
-    assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 2);
+    assert_eq!(super::fleet_groups(&app, &app.visible_hosts()).len(), 2);
     assert_ne!(
-        fleet_key(&app, &app.hosts[0]),
-        fleet_key(&app, &app.hosts[1])
+        super::fleet_key(&app, &app.hosts[0]),
+        super::fleet_key(&app, &app.hosts[1])
     );
 }
 
@@ -1123,7 +1134,7 @@ fn differing_support_diagnostics_fold_but_selected_original_is_visible_on_phone(
         ),
     ]);
 
-    assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 1);
+    assert_eq!(super::fleet_groups(&app, &app.visible_hosts()).len(), 1);
     let first = screen_sized(&app, 40, 20);
     let first_flat = first.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
@@ -1164,8 +1175,8 @@ fn unknown_and_known_job_counts_have_distinct_fold_facts() {
     assert_eq!(fleet_rows(&unknown_rendered), 1, "{unknown_rendered}");
     assert_eq!(fleet_rows(&known_rendered), 1, "{known_rendered}");
     assert_ne!(
-        fleet_key(&unknown, &unknown.hosts[0]),
-        fleet_key(&known, &known.hosts[0])
+        super::fleet_key(&unknown, &unknown.hosts[0]),
+        super::fleet_key(&known, &known.hosts[0])
     );
 }
 
@@ -1327,8 +1338,8 @@ fn a_failed_job_is_red_and_a_successful_one_is_green() {
     let mut app = App::new(Vec::new());
     app.view = View::Jobs;
     app.absorb_jobs(vec![
-        job("sd-ok", spacedeck::job::JobStatus::Exited(0)),
-        job("sd-bad", spacedeck::job::JobStatus::Exited(1)),
+        job("sd-ok", JobStatus::Exited(0)),
+        job("sd-bad", JobStatus::Exited(1)),
     ]);
     assert_eq!(row_colour(&app, "sd-ok"), Some(Color::Green));
     assert_eq!(row_colour(&app, "sd-bad"), Some(Color::Red));
@@ -1344,7 +1355,7 @@ fn a_job_is_dated_from_its_own_id() {
     app.view = View::Jobs;
     app.absorb_jobs(vec![job(
         "sd-01M1HCZPRJTK0RXK0JM3BKNJQ0",
-        spacedeck::job::JobStatus::Exited(0),
+        JobStatus::Exited(0),
     )]);
 
     // Two hours after that id was minted.
@@ -1363,7 +1374,7 @@ fn a_job_is_undated_rather_than_misdated_when_no_face_has_read_a_clock() {
     app.view = View::Jobs;
     app.absorb_jobs(vec![job(
         "sd-01M1HCZPRJTK0RXK0JM3BKNJQ0",
-        spacedeck::job::JobStatus::Exited(0),
+        JobStatus::Exited(0),
     )]);
     assert_eq!(app.now_ms, None, "no face has spoken yet");
     let screen = screen_sized(&app, 120, 12);
@@ -1443,7 +1454,7 @@ fn an_idle_log_redraw_reads_only_the_lines_it_shows() {
         }
 
         // New output costs the lines it adds, not the lines before them.
-        app.absorb_logs(&crate::ops::LogChunk {
+        app.absorb_logs(&LogChunk {
             text: "line 17 newest\n".to_owned(),
             next_offset: 1,
             generation: 0,
@@ -1474,11 +1485,11 @@ fn the_help_overlay_shows_every_binding_for_the_view_it_was_opened_on() {
         for view in View::ALL {
             let mut app = App::new(Vec::new());
             app.view = view;
-            app.on_key(crate::app::Key::Char('?'));
+            app.on_key(Key::Char('?'));
             let mut seen = String::new();
             for _ in 0..app.bindings().len() {
                 seen.push_str(&screen_sized(&app, width, height));
-                app.on_key(crate::app::Key::Char('j'));
+                app.on_key(Key::Char('j'));
             }
             assert_eq!(app.overlay, Overlay::Help, "j closed the overlay");
             for (keys, what) in app.bindings() {
@@ -1500,7 +1511,7 @@ fn the_help_overlay_shows_every_binding_for_the_view_it_was_opened_on() {
     // A list that does not fit says so.
     let mut app = App::new(Vec::new());
     app.view = View::Jobs;
-    app.on_key(crate::app::Key::Char('?'));
+    app.on_key(Key::Char('?'));
     assert!(screen_sized(&app, 80, 24).contains("more ↓"));
 }
 
@@ -1515,11 +1526,11 @@ fn the_confirmation_modal_states_the_plan_and_the_one_key_that_approves() {
         tag: None,
         manifest: None,
         gang: None,
-        status: spacedeck::job::JobStatus::Running,
+        status: JobStatus::Running,
         liveness_error: None,
     }];
     app.view = View::Jobs;
-    app.on_key(crate::app::Key::Char('c'));
+    app.on_key(Key::Char('c'));
     let rendered = screen(&app);
     assert!(rendered.contains("sd-1"), "{rendered}");
     assert!(rendered.contains("worker01"), "{rendered}");
@@ -1538,7 +1549,7 @@ fn a_small_confirmation_viewport_keeps_the_run_settings_visible() {
     );
     app.show_confirmation(
         plan,
-        crate::app::Effect::RefreshFleet,
+        Effect::RefreshFleet,
         Some("plan-1".to_owned()),
         Some(99),
         Some("run".to_owned()),
@@ -1548,27 +1559,21 @@ fn a_small_confirmation_viewport_keeps_the_run_settings_visible() {
     assert!(rendered.contains("retries: 4"), "{rendered}");
     assert!(!rendered.contains("press y to run"), "{rendered}");
 
-    assert_eq!(
-        app.on_key(crate::app::Key::Char('d')),
-        crate::app::Effect::None
-    );
+    assert_eq!(app.on_key(Key::Char('d')), Effect::None);
     let rendered = screen_sized(&app, 110, 20);
     assert!(rendered.contains("press y to run"), "{rendered}");
     assert!(rendered.contains("offset 8"), "{rendered}");
-    assert_eq!(
-        app.on_key(crate::app::Key::Char('y')),
-        crate::app::Effect::RefreshFleet
-    );
+    assert_eq!(app.on_key(Key::Char('y')), Effect::RefreshFleet);
 }
 
 #[test]
 fn browser_run_form_masks_private_environment_values() {
     let mut app = App::new(Vec::new());
-    app.face = crate::app::Face::Browser;
+    app.face = app::Face::Browser;
     app.view = View::Run;
     app.run_env = "TOKEN='secret value' MODE=fast".to_owned();
     let rendered = screen_sized(&app, 100, 20);
-    if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+    if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
         println!("browser run form 100x20\n{rendered}\n");
     }
     assert!(rendered.contains("TOKEN=[redacted]"), "{rendered}");
@@ -1580,7 +1585,7 @@ fn browser_run_form_masks_private_environment_values() {
         "TOKEN='editing secret' MODE=fast",
         "TOKEN='unfinished secret",
     ] {
-        app.input = Some(crate::app::Input {
+        app.input = Some(Input {
             kind: InputKind::Run(RunField::Env),
             buffer: input.to_owned(),
         });
@@ -1593,7 +1598,7 @@ fn browser_run_form_masks_private_environment_values() {
     }
 
     app.face = Face::Terminal;
-    app.input = Some(crate::app::Input {
+    app.input = Some(Input {
         kind: InputKind::Run(RunField::Env),
         buffer: "TOKEN MODE".to_owned(),
     });
@@ -1603,13 +1608,13 @@ fn browser_run_form_masks_private_environment_values() {
 #[test]
 fn the_frame_shows_countdown_and_expiring_confirmation() {
     let mut app = App::new(Vec::new());
-    app.schedule_refresh(1_000, std::time::Duration::from_secs(5));
+    app.schedule_refresh(1_000, Duration::from_secs(5));
     let rendered = screen(&app);
     assert!(rendered.contains("refresh in 5s"), "{rendered}");
 
     app.show_confirmation(
         "run on edge".to_owned(),
-        crate::app::Effect::RefreshFleet,
+        Effect::RefreshFleet,
         Some("plan-1".to_owned()),
         Some(9),
         Some("run".to_owned()),
@@ -1645,13 +1650,13 @@ fn the_inline_submit_picker_renders_text_and_drain_state() {
 fn session_detail_explains_peek_and_attach_without_inventing_a_browser_tty() {
     let mut app = App::new(Vec::new());
     app.view = View::Sessions;
-    app.absorb_sessions(vec![crate::ops::SessionRow {
+    app.absorb_sessions(vec![SessionRow {
         host: "edge".to_owned(),
         name: "main".to_owned(),
         backend: "zellij".to_owned(),
         exited: false,
     }]);
-    app.on_key(crate::app::Key::Char('d'));
+    app.on_key(Key::Char('d'));
     let screen = screen(&app);
     assert!(screen.contains("edge/main"), "{screen}");
     assert!(
@@ -1680,9 +1685,9 @@ fn a_filter_is_visible_in_the_title_and_the_status_line() {
             ..HostSample::default()
         },
     ]);
-    app.on_key(crate::app::Key::Char('/'));
+    app.on_key(Key::Char('/'));
     for c in "nov".chars() {
-        app.on_key(crate::app::Key::Char(c));
+        app.on_key(Key::Char(c));
     }
     let screen = screen(&app);
     assert!(screen.contains("/nov"), "the filter is stated: {screen}");
@@ -1703,11 +1708,11 @@ fn the_free_slots_column_is_opt_in_and_honest_before_it_has_data() {
         ..HostSample::default()
     }]);
     assert!(!screen(&app).contains("free"));
-    app.on_key(crate::app::Key::Char('f'));
+    app.on_key(Key::Char('f'));
     assert!(screen(&app).contains("free"));
     app.free_slots.insert(
         "edge".to_owned(),
-        crate::ops::CapacityRow {
+        CapacityRow {
             free: 3,
             capacity_policy: None,
         },
@@ -1721,12 +1726,12 @@ fn a_relaunched_log_says_so_on_screen() {
     let mut app = App::new(Vec::new());
     app.view = View::Logs;
     app.log_job = Some("sd-1".to_owned());
-    app.absorb_logs(&crate::ops::LogChunk {
+    app.absorb_logs(&LogChunk {
         text: "before\n".to_owned(),
         next_offset: 7,
         generation: 0,
     });
-    app.absorb_logs(&crate::ops::LogChunk {
+    app.absorb_logs(&LogChunk {
         text: "after\n".to_owned(),
         next_offset: 6,
         generation: 1,
@@ -1784,7 +1789,7 @@ fn the_config_panes_say_where_the_inventory_is_when_it_is_not_here() {
     // And where the inventory *is* readable, nothing changed.
     app.inventory_is_readable = true;
     app.config_pane = 0;
-    app.config_hosts = vec![crate::ops::ConfigHostRow {
+    app.config_hosts = vec![ConfigHostRow {
         name: "nova".to_owned(),
         addr: "nova.example".to_owned(),
         tags: Vec::new(),
@@ -1800,17 +1805,17 @@ fn the_config_panes_say_where_the_inventory_is_when_it_is_not_here() {
 fn the_ledger_opens_under_the_jobs_it_totals() {
     let mut app = App::new(Vec::new());
     app.view = View::Jobs;
-    app.jobs = vec![crate::ops::JobRow {
+    app.jobs = vec![ops::JobRow {
         id: "01JQZ0000000000000000000".to_owned(),
         run_id: None,
         host: "edge".to_owned(),
-        status: spacedeck::job::JobStatus::Running,
+        status: JobStatus::Running,
         tag: None,
         manifest: Some("sweep".to_owned()),
         gang: None,
         liveness_error: None,
     }];
-    app.ledger = vec![crate::ops::LedgerRow {
+    app.ledger = vec![LedgerRow {
         key: "sweep".to_owned(),
         jobs: 12,
         slot_hours: 34.5,
@@ -1828,7 +1833,7 @@ fn the_ledger_opens_under_the_jobs_it_totals() {
 fn the_config_view_shows_what_this_machine_says_about_itself() {
     let mut app = App::new(Vec::new());
     app.view = View::Config;
-    app.config_hosts = vec![crate::ops::ConfigHostRow {
+    app.config_hosts = vec![ConfigHostRow {
         name: "edge".to_owned(),
         addr: "edge.example".to_owned(),
         tags: Vec::new(),
@@ -1838,12 +1843,12 @@ fn the_config_view_shows_what_this_machine_says_about_itself() {
         probe: None,
     }];
     app.checks = vec![
-        crate::ops::CheckRow {
+        CheckRow {
             name: "state".to_owned(),
             verdict: "ok".to_owned(),
             detail: "/home/x/.local/state/spacedeck".to_owned(),
         },
-        crate::ops::CheckRow {
+        CheckRow {
             name: "ssh-agent".to_owned(),
             verdict: "warn".to_owned(),
             detail: "SSH_AUTH_SOCK is not set".to_owned(),
@@ -1863,13 +1868,13 @@ fn an_exited_session_looks_different_from_a_live_one() {
     let mut app = App::new(Vec::new());
     app.view = View::Sessions;
     app.absorb_sessions(vec![
-        crate::ops::SessionRow {
+        SessionRow {
             host: "edge".to_owned(),
             name: "main".to_owned(),
             backend: "zellij".to_owned(),
             exited: false,
         },
-        crate::ops::SessionRow {
+        SessionRow {
             host: "edge".to_owned(),
             name: "old".to_owned(),
             backend: "zellij".to_owned(),
@@ -1886,7 +1891,7 @@ fn an_exited_session_looks_different_from_a_live_one() {
 fn the_config_view_names_its_panes_and_lists_the_inventory() {
     let mut app = App::new(Vec::new());
     app.view = View::Config;
-    app.config_hosts = vec![crate::ops::ConfigHostRow {
+    app.config_hosts = vec![ConfigHostRow {
         name: "queue1".to_owned(),
         addr: "queue1.tail".to_owned(),
         tags: vec!["gpu".to_owned()],
@@ -1925,7 +1930,7 @@ fn the_mono_theme_loses_colour_and_no_information() {
     let coloured = screen(&app);
     assert_eq!(row_colour(&app, "nova"), Some(Color::Red));
 
-    app.theme = spacedeck::inventory::Theme::Mono;
+    app.theme = Theme::Mono;
     assert_eq!(
         row_colour(&app, "nova"),
         Some(Color::Reset),
@@ -2097,9 +2102,9 @@ fn typed_command_text_survives_a_long_status_on_a_narrow_screen() {
     let mut app = App::new(Vec::new());
     app.view = View::Jobs;
     app.status = "0 job(s), 0 active — 5 host(s) unreachable, not counted".to_owned();
-    app.on_key(crate::app::Key::Char(':'));
+    app.on_key(Key::Char(':'));
     for c in "help".chars() {
-        app.on_key(crate::app::Key::Char(c));
+        app.on_key(Key::Char(c));
     }
     let screen = screen_sized(&app, 60, 20);
     assert!(screen.contains(":help"), "{screen}");
@@ -2133,7 +2138,7 @@ fn a_folded_row_names_the_host_the_cursor_is_on() {
         sample("node2", false),
         sample("node3", false),
     ]);
-    app.on_key(crate::app::Key::Char('j'));
+    app.on_key(Key::Char('j'));
     let screen = screen_sized(&app, 100, 20);
     assert!(screen.contains("node[1-3]"), "{screen}");
     assert!(screen.contains("Fleet: node2 (2 of 3"), "{screen}");
@@ -2162,7 +2167,7 @@ fn a_narrow_confirmation_still_says_which_key_approves() {
     let mut app = App::new(Vec::new());
     app.show_confirmation(
         "wake host localbad".to_owned(),
-        crate::app::Effect::RefreshFleet,
+        Effect::RefreshFleet,
         None,
         None,
         Some("wake".to_owned()),
@@ -2195,7 +2200,7 @@ fn every_tab_number_is_on_screen_at_narrow_widths() {
 fn an_unanswered_listing_is_not_drawn_as_an_empty_one() {
     let mut app = App::new(Vec::new());
     app.view = View::Jobs;
-    app.absorb_jobs_listing(crate::ops::Listing {
+    app.absorb_jobs_listing(ops::Listing {
         rows: Vec::new(),
         unreachable: 5,
     });
@@ -2227,7 +2232,7 @@ fn an_unanswered_listing_is_not_drawn_as_an_empty_one() {
     let mut app = App::new(Vec::new());
     app.view = View::Sessions;
     app.load_failed(View::Sessions, "no host answered");
-    app.on_key(crate::app::Key::Char('j'));
+    app.on_key(Key::Char('j'));
     let screen = screen_sized(&app, 100, 20);
     assert!(screen.contains("could not list sessions"), "{screen}");
     assert!(screen.contains("Sessions —"), "the title stays: {screen}");
@@ -2258,20 +2263,20 @@ fn a_failed_sync_is_remembered_on_its_row() {
         host_set: "@lab".to_owned(),
     }]);
     app.view = View::Sync;
-    app.absorb_sync_result(crate::ops::Synced {
+    app.absorb_sync_result(Synced {
         schema: "spacedeck/v1".to_owned(),
         ok: false,
         profile: "dots".to_owned(),
         direction: "push".to_owned(),
         hosts: vec!["node1".to_owned()],
-        results: vec![crate::ops::SyncResult {
+        results: vec![SyncResult {
             host: "node1".to_owned(),
             ok: false,
             exit: 255,
             files: None,
             truncated: false,
         }],
-        summary: crate::ops::SyncSummary {
+        summary: SyncSummary {
             total: 1,
             ok: 0,
             failed: 1,
@@ -2281,7 +2286,7 @@ fn a_failed_sync_is_remembered_on_its_row() {
     let screen = screen_sized(&app, 100, 20);
     assert!(screen.contains("last run failed 1/1"), "{screen}");
     assert!(!screen.contains("idle"), "{screen}");
-    app.on_key(crate::app::Key::Char('d'));
+    app.on_key(Key::Char('d'));
     let screen = screen_sized(&app, 100, 20);
     assert!(screen.contains("node1"), "{screen}");
     assert!(screen.contains("rsync exit 255"), "{screen}");
@@ -2292,11 +2297,11 @@ fn a_failed_sync_is_remembered_on_its_row() {
 fn an_unreachable_run_row_says_unreachable_and_why() {
     let mut app = App::new(Vec::new());
     app.view = View::Run;
-    app.absorb_stream_event(&spacedeck::contract::StreamEvent::HostDone {
+    app.absorb_stream_event(&StreamEvent::HostDone {
         schema: "spacedeck/v1".to_owned(),
         host: "hang".to_owned(),
         exit: None,
-        status: spacedeck::contract::HostStatus::Unreachable,
+        status: HostStatus::Unreachable,
         duration_ms: 30_000,
         error: Some("did not finish the SSH handshake".to_owned()),
         retryable: None,
@@ -2312,12 +2317,12 @@ fn an_unreachable_run_row_says_unreachable_and_why() {
 /// Cut by display width, not by character count.
 #[test]
 fn ellipsis_counts_display_columns() {
-    assert_eq!(ellipsis("甲乙丙", 4), "甲…");
-    assert_eq!(ellipsis("甲乙丙", 6), "甲乙丙");
-    assert_eq!(ellipsis("e\u{301}xyz", 3), "e\u{301}x…");
-    assert_eq!(ellipsis("a\u{1F1F1}\u{1F1FA}bc", 3), "a…");
-    assert_eq!(ellipsis("node[1-8]", 7), "node[1…");
-    assert_eq!(ellipsis("abc", 0), "");
+    assert_eq!(super::ellipsis("甲乙丙", 4), "甲…");
+    assert_eq!(super::ellipsis("甲乙丙", 6), "甲乙丙");
+    assert_eq!(super::ellipsis("e\u{301}xyz", 3), "e\u{301}x…");
+    assert_eq!(super::ellipsis("a\u{1F1F1}\u{1F1FA}bc", 3), "a…");
+    assert_eq!(super::ellipsis("node[1-8]", 7), "node[1…");
+    assert_eq!(super::ellipsis("abc", 0), "");
 }
 
 #[test]

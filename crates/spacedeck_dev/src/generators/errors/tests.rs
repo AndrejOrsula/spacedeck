@@ -1,9 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use super::{
-    ERROR_ENUMS, EXIT_CODES, Error, ErrorCatalog, collect_rust, delink, doc_comment,
-    error_enums_in, error_message, escape, find_enum, find_enum_in, source_text,
-};
+use super::{ERROR_ENUMS, EXIT_CODES, Error, ErrorCatalog};
 use std::path::Path;
 use syn::ItemEnum;
 
@@ -74,7 +71,7 @@ fn a_transparent_variant_says_so_instead_of_inventing_a_message() {
 #[test]
 fn a_variant_without_an_error_attribute_stops_the_run() {
     let declaration: ItemEnum = syn::parse_str("enum E { /// doc\n Bare }").unwrap();
-    let error = error_message("E", &declaration.variants[0]).unwrap_err();
+    let error = super::error_message("E", &declaration.variants[0]).unwrap_err();
     assert!(error.to_string().contains("has no `#[error(…)]` message"));
 }
 
@@ -83,14 +80,14 @@ fn a_formatted_error_attribute_keeps_its_literal_template() {
     // Parse the production declaration so this covers thiserror's leading
     // `.field` shorthand instead of reproducing the attribute in a fixture.
     let declaration =
-        find_enum("crates/spacedeck_core/src/jobs/error.rs", "JobClientError").unwrap();
+        super::find_enum("crates/spacedeck_core/src/jobs/error.rs", "JobClientError").unwrap();
     let variant = declaration
         .variants
         .iter()
         .find(|variant| variant.ident == "PartialGangLaunch")
         .unwrap();
     assert_eq!(
-        error_message("JobClientError", variant).unwrap(),
+        super::error_message("JobClientError", variant).unwrap(),
         "`gang launch for submission {submission_id} partially failed after acknowledging {} rank(s) [{}]: {source}`"
     );
 }
@@ -99,7 +96,7 @@ fn a_formatted_error_attribute_keeps_its_literal_template() {
 fn an_error_attribute_without_a_literal_template_stops_the_run() {
     let declaration: ItemEnum =
         syn::parse_str("enum E { #[error(fmt = display)] Variant }").unwrap();
-    let error = error_message("E", &declaration.variants[0]).unwrap_err();
+    let error = super::error_message("E", &declaration.variants[0]).unwrap_err();
     assert!(
         error
             .to_string()
@@ -111,14 +108,14 @@ fn an_error_attribute_without_a_literal_template_stops_the_run() {
 fn a_multi_paragraph_doc_comment_keeps_its_break() {
     let declaration: ItemEnum =
         syn::parse_str("enum E { /// first\n ///\n /// second\n V }").unwrap();
-    let text = doc_comment(&declaration.variants[0].attrs).unwrap();
+    let text = super::doc_comment(&declaration.variants[0].attrs).unwrap();
     assert_eq!(text, "first\n\nsecond");
-    assert_eq!(escape(&text), "first<br><br>second");
+    assert_eq!(super::escape(&text), "first<br><br>second");
 }
 
 #[test]
 fn a_missing_enum_is_an_error_rather_than_an_empty_section() {
-    let error = find_enum(EXIT_CODES.0, "NoSuchEnum").unwrap_err();
+    let error = super::find_enum(EXIT_CODES.0, "NoSuchEnum").unwrap_err();
     assert!(error.to_string().contains("has it moved?"), "{error}");
 }
 
@@ -126,7 +123,7 @@ fn a_missing_enum_is_an_error_rather_than_an_empty_section() {
 fn an_unreadable_source_is_an_error_with_file_context() {
     let root = Path::new("/tmp/spacedeck-dev-no-such-root");
     let path = root.join("crates/spacedeck_core/src/missing.rs");
-    let error = source_text(root, &path).unwrap_err();
+    let error = super::source_text(root, &path).unwrap_err();
     match error {
         Error::Io { path, .. } => assert_eq!(path, "crates/spacedeck_core/src/missing.rs"),
         other => panic!("expected source I/O error, got {other:?}"),
@@ -135,7 +132,7 @@ fn an_unreadable_source_is_an_error_with_file_context() {
 
 #[test]
 fn a_source_parse_failure_is_not_treated_as_an_empty_enum_set() {
-    let error = error_enums_in("enum {", "crates/spacedeck_core/src/broken.rs").unwrap_err();
+    let error = super::error_enums_in("enum {", "crates/spacedeck_core/src/broken.rs").unwrap_err();
     assert!(
         error
             .to_string()
@@ -185,22 +182,22 @@ fn inline_error_enums_are_discovered_but_test_only_enums_are_not() {
         "#;
 
     assert_eq!(
-        error_enums_in(source, "fixture.rs").unwrap(),
+        super::error_enums_in(source, "fixture.rs").unwrap(),
         ["NestedError", "ShippedError"]
     );
     assert_eq!(
-        find_enum_in(source, "fixture.rs", "NestedError")
+        super::find_enum_in(source, "fixture.rs", "NestedError")
             .unwrap()
             .ident,
         "NestedError"
     );
-    assert!(find_enum_in(source, "fixture.rs", "TestOnlyError").is_err());
-    assert!(find_enum_in(source, "fixture.rs", "NativeTestError").is_err());
+    assert!(super::find_enum_in(source, "fixture.rs", "TestOnlyError").is_err());
+    assert!(super::find_enum_in(source, "fixture.rs", "NativeTestError").is_err());
 
     // One name in two modules is refused rather than rendered from the
     // first declaration found.
     let twice = "enum SameError { A } mod inner { enum SameError { B } }";
-    let error = find_enum_in(twice, "fixture.rs", "SameError").unwrap_err();
+    let error = super::find_enum_in(twice, "fixture.rs", "SameError").unwrap_err();
     assert!(error.to_string().contains("more than one enum"), "{error}");
 }
 
@@ -209,7 +206,7 @@ fn source_enumeration_reports_a_missing_directory() {
     let root = Path::new("/tmp/spacedeck-dev-no-such-root");
     let directory = root.join("crates/spacedeck_core/src");
     let mut files = Vec::new();
-    let error = collect_rust(&directory, root, &mut files).unwrap_err();
+    let error = super::collect_rust(&directory, root, &mut files).unwrap_err();
     match error {
         Error::Io { path, .. } => assert_eq!(path, "crates/spacedeck_core/src"),
         other => panic!("expected directory I/O error, got {other:?}"),
@@ -219,15 +216,15 @@ fn source_enumeration_reports_a_missing_directory() {
 #[test]
 fn a_rustdoc_intra_doc_link_loses_its_brackets_but_keeps_its_text() {
     assert_eq!(
-        delink("see [`HostResult`] for that"),
+        super::delink("see [`HostResult`] for that"),
         "see `HostResult` for that"
     );
-    assert_eq!(delink("[`crate::x::Y`]"), "`crate::x::Y`");
+    assert_eq!(super::delink("[`crate::x::Y`]"), "`crate::x::Y`");
 }
 
 #[test]
 fn a_real_markdown_link_survives_delinking() {
-    assert_eq!(delink("[docs](errors.md)"), "[docs](errors.md)");
+    assert_eq!(super::delink("[docs](errors.md)"), "[docs](errors.md)");
 }
 
 #[test]
@@ -236,7 +233,7 @@ fn a_bracket_inside_a_code_span_is_not_a_link() {
     // strip turned it into `hosts."queue[1-10]"` — a TOML table header with
     // its brackets removed, which is not the syntax it is documenting.
     let source = r#"`[hosts."queue[1-10]"]` with `addr` is a typo"#;
-    assert_eq!(delink(source), source);
+    assert_eq!(super::delink(source), source);
 }
 
 #[test]

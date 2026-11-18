@@ -10,15 +10,25 @@ use crate::jobs::{JobClient, JobClientError, SubmitRequest};
 use crate::manifest::{Manifest, PlannedJob};
 
 use super::{
-    BARREN_ROUNDS_BEFORE_GIVING_UP, Candidate, DrainObserver, DrainOptions, DrainReport,
-    DrainState, EarlierJob, Exclusion, IDLE_POLL_INTERVAL, JobOutcome, MatrixAdmission,
-    PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP, Release, Resumption, SILENT_ROUNDS_BEFORE_GIVING_UP,
+    AdmissionResult, BARREN_ROUNDS_BEFORE_GIVING_UP, Candidate, CheckedPlacementRead,
+    DrainObserver, DrainOptions, DrainReport, DrainState, EarlierJob, Exclusion,
+    IDLE_POLL_INTERVAL, JobOutcome, MatrixAdmission, PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP,
+    Release, Resumption, SILENT_ROUNDS_BEFORE_GIVING_UP, placement, resume,
 };
-use super::{placement, resume};
+use crate::env::CapturedEnvironment;
+use crate::job::JobObservation;
+use crate::jobs::SubmitOrigin;
+use crate::manifest::PlacementPolicy;
+use crate::run::{RunPermitState, RunRecord};
+use crate::{fanout, job, ring, token};
+use jiff::Timestamp;
+use std::collections::{BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
+use tokio::time;
 
 pub(super) fn resumption_prior_jobs(
     resumption: &Resumption,
-    coordinated_run: Option<&crate::run::RunRecord>,
+    coordinated_run: Option<&RunRecord>,
 ) -> Vec<EarlierJob> {
     // Keyed once rather than formatted twice per (existing, planned) pair;
     // the first planned job with a key wins, as the scan's `find` did.
@@ -28,11 +38,11 @@ pub(super) fn resumption_prior_jobs(
             .entry(resume::axes_key(&job.axes))
             .or_insert(job);
     }
-    let unreleased: std::collections::BTreeSet<&str> = coordinated_run
+    let unreleased: BTreeSet<&str> = coordinated_run
         .map(|run| {
             run.permits
                 .iter()
-                .filter(|permit| permit.state != crate::run::RunPermitState::Released)
+                .filter(|permit| permit.state != RunPermitState::Released)
                 .map(|permit| permit.job_id.as_str())
                 .collect()
         })
@@ -69,10 +79,7 @@ pub(super) fn append_earlier_report(
     report: &mut DrainReport,
     earlier: impl IntoIterator<Item = EarlierJob>,
 ) {
-    let mut earlier = earlier
-        .into_iter()
-        .map(|job| job.outcome)
-        .collect::<Vec<_>>();
+    let mut earlier: Vec<_> = earlier.into_iter().map(|job| job.outcome).collect();
     earlier.sort_by_key(|outcome| outcome.index);
     for outcome in earlier {
         if outcome.status.is_terminal() {
@@ -110,7 +117,7 @@ pub async fn drain(
         planned,
         options,
         observer,
-        &std::time::Instant::now,
+        &Instant::now,
     )
     .await
 }
@@ -133,9 +140,9 @@ pub async fn drain_with_clock(
     planned: &[PlannedJob],
     options: &DrainOptions,
     observer: &dyn DrainObserver,
-    clock: &(dyn Fn() -> std::time::Instant + Send + Sync),
+    clock: &(dyn Fn() -> Instant + Send + Sync),
 ) -> Result<DrainReport, JobClientError> {
-    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let effective_environment = CapturedEnvironment::capture(&options.env_passthrough);
     drain_with_clock_and_submission_id(
         client,
         hosts,
@@ -171,12 +178,12 @@ pub(super) async fn drain_with_clock_and_submission_id(
     observer: &dyn DrainObserver,
     submission_id: Option<&str>,
     created_at_ms: Option<u64>,
-    effective_environment: &crate::env::CapturedEnvironment,
+    effective_environment: &CapturedEnvironment,
     mut admission: Option<&mut dyn MatrixAdmission>,
     earlier: Vec<EarlierJob>,
     observation_hosts: &[Host],
     report_earlier: bool,
-    clock: &(dyn Fn() -> std::time::Instant + Send + Sync),
+    clock: &(dyn Fn() -> Instant + Send + Sync),
 ) -> Result<DrainReport, JobClientError> {
     let earlier = earlier
         .into_iter()
@@ -251,7 +258,7 @@ struct DrainLoop<'r, 'c> {
     /// What every placement round reads and none of them changes.
     launch: RoundContext<'r, 'c>,
     /// The injected monotonic clock the capacity refresh deadline runs on.
-    clock: &'r (dyn Fn() -> std::time::Instant + Send + Sync),
+    clock: &'r (dyn Fn() -> Instant + Send + Sync),
     /// Consecutive rounds that reached out and heard nothing.
     silent_rounds: u32,
     /// Consecutive open rounds in which a reachable fleet placed and finished
@@ -259,12 +266,12 @@ struct DrainLoop<'r, 'c> {
     barren_rounds: u32,
     /// When a reachable eligible host was first found occupied by unrelated
     /// work, measured by the injected monotonic clock.
-    occupied_since: Option<std::time::Instant>,
+    occupied_since: Option<Instant>,
     /// Whether the last round changed what the fleet's room may be (see
     /// [`capacity_worth_reading`]).
     worth_asking: bool,
     /// When the next capacity read is due whatever the last round changed.
-    next_capacity_refresh: std::time::Instant,
+    next_capacity_refresh: Instant,
     /// Whether the manifest's window held the queue last round, so the
     /// observer hears each closing once.
     held: bool,
@@ -355,7 +362,7 @@ impl DrainLoop<'_, '_> {
             return Ok(ControlFlow::Break(()));
         }
         if idles_until_open(state, &evidence) {
-            tokio::time::sleep(IDLE_POLL_INTERVAL).await;
+            time::sleep(IDLE_POLL_INTERVAL).await;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -370,7 +377,7 @@ impl DrainLoop<'_, '_> {
             .launch
             .options
             .wall_clock
-            .map_or_else(jiff::Timestamp::now, |clock| clock());
+            .map_or_else(Timestamp::now, |clock| clock());
         match window.contains(now) {
             Ok(true) => None,
             Ok(false) => Some(
@@ -535,11 +542,7 @@ const fn waiting_on_occupied_hosts(finished: usize, watching: bool, occupied_hos
     finished == 0 && !watching && occupied_hosts > 0
 }
 
-fn occupied_wait_expired(
-    since: std::time::Instant,
-    now: std::time::Instant,
-    bound: std::time::Duration,
-) -> bool {
+fn occupied_wait_expired(since: Instant, now: Instant, bound: Duration) -> bool {
     now.saturating_duration_since(since) >= bound
 }
 
@@ -692,7 +695,7 @@ struct RoundContext<'r, 'c> {
     observer: &'r dyn DrainObserver,
     submission_id: Option<&'r str>,
     created_at_ms: Option<u64>,
-    effective_environment: &'r crate::env::CapturedEnvironment,
+    effective_environment: &'r CapturedEnvironment,
 }
 
 /// One placement round's reading of the fleet, narrowed as the round's
@@ -706,7 +709,7 @@ struct RoundState<'a> {
     /// Hosts out for the whole round, each with its reason.
     exclusions: Vec<Exclusion>,
     /// The clock the round judges weekday reservations on.
-    now: jiff::Timestamp,
+    now: Timestamp,
     /// How many hosts answered the capacity read.
     answered: usize,
     /// How many jobs this round launched.
@@ -739,10 +742,10 @@ impl<'a> RoundState<'a> {
             sampler.invalidate();
         }
         // Boxed so the read's large future is not held inline in every drain's.
-        let (room, refused) = Box::pin(placement::read_placement_checked(
+        let CheckedPlacementRead { room, refused } = Box::pin(placement::read_placement_checked(
             client,
             hosts,
-            sampler.map(std::convert::AsRef::as_ref),
+            sampler.map(AsRef::as_ref),
             &manifest.placement_disk_paths(),
         ))
         .await;
@@ -756,7 +759,7 @@ impl<'a> RoundState<'a> {
         // each job's own expression, whether or not a policy is set.
         let now = options
             .wall_clock
-            .map_or_else(jiff::Timestamp::now, |clock| clock());
+            .map_or_else(Timestamp::now, |clock| clock());
         let mut round = Self {
             answered: room.len(),
             room,
@@ -775,7 +778,7 @@ impl<'a> RoundState<'a> {
     /// by tags, host set and total slots but is short of free slots.
     fn has_occupied_for_queue(
         &self,
-        queue: &std::collections::VecDeque<&PlannedJob>,
+        queue: &VecDeque<&PlannedJob>,
         options: &DrainOptions,
     ) -> bool {
         queue.iter().any(|job| {
@@ -798,12 +801,7 @@ impl<'a> RoundState<'a> {
     /// Narrows the round by an active placement policy: without a sampler
     /// every host is out, and otherwise a host without a telemetry sample or
     /// whose sample the policy refuses.
-    fn apply_policy(
-        &mut self,
-        hosts: &[Host],
-        policy: &crate::manifest::PlacementPolicy,
-        options: &DrainOptions,
-    ) {
+    fn apply_policy(&mut self, hosts: &[Host], policy: &PlacementPolicy, options: &DrainOptions) {
         if options.sampler.is_none() {
             self.exclusions = hosts
                 .iter()
@@ -826,7 +824,10 @@ impl<'a> RoundState<'a> {
             }
             // Host carries no separate user; probe_user is the resolved login
             // account, including SSH configuration and deployment defaults.
-            let (admitted, rejected) = placement::admit(&self.room, policy, |_| None);
+            let AdmissionResult {
+                admitted,
+                excluded: rejected,
+            } = placement::admit(&self.room, policy, |_| None);
             self.room = admitted;
             self.exclusions.extend(rejected);
         }
@@ -868,7 +869,7 @@ impl<'a> RoundState<'a> {
         state: &mut DrainState<'_>,
         observer: &dyn DrainObserver,
         outcome: JobOutcome,
-        origin: crate::jobs::SubmitOrigin,
+        origin: SubmitOrigin,
     ) {
         state.queue.pop_front();
         state.placements += 1;
@@ -876,7 +877,7 @@ impl<'a> RoundState<'a> {
         if let Some(slot) = self.room.iter_mut().find(|c| c.host.name == outcome.host) {
             slot.free = slot.free.saturating_sub(outcome.slots);
         }
-        if origin == crate::jobs::SubmitOrigin::Created {
+        if origin == SubmitOrigin::Created {
             observer.placed(&outcome);
             state.in_flight.insert(outcome.id.clone(), outcome);
         } else {
@@ -1063,12 +1064,12 @@ impl<'r> RoundContext<'r, '_> {
     /// same submission, and freshly minted otherwise.
     fn job_id(&self, job: &PlannedJob) -> JobId {
         match (self.submission_id, self.created_at_ms) {
-            (Some(submission_id), Some(created_at_ms)) => crate::token::stable_job_id(
+            (Some(submission_id), Some(created_at_ms)) => token::stable_job_id(
                 submission_id,
                 &format!("matrix:{}", job.index),
                 created_at_ms,
             ),
-            _ => crate::job::JobId::mint(),
+            _ => job::JobId::mint(),
         }
     }
 
@@ -1137,7 +1138,7 @@ impl<'r> RoundContext<'r, '_> {
                     tag: request.tag,
                     status: JobStatus::Launching,
                     slots: job.slots,
-                    placed_at_unix_ms: crate::ring::now_unix_ms(),
+                    placed_at_unix_ms: ring::now_unix_ms(),
                 };
                 round.launched(state, self.observer, outcome, origin);
             }
@@ -1207,7 +1208,7 @@ fn sole_host(job: &PlannedJob, options: &DrainOptions, hosts: &[Host]) -> Option
 fn split_reserved<'a>(
     in_set: Vec<Candidate<'a>>,
     job: &PlannedJob,
-    now: jiff::Timestamp,
+    now: Timestamp,
 ) -> (Vec<Candidate<'a>>, Vec<Exclusion>) {
     let mut reserved_out = Vec::new();
     let mut eligible = Vec::with_capacity(in_set.len());
@@ -1256,7 +1257,7 @@ fn closed_at_launch(
 ) -> bool {
     let now = options
         .wall_clock
-        .map_or_else(jiff::Timestamp::now, |clock| clock());
+        .map_or_else(Timestamp::now, |clock| clock());
     let Some(reason) = placement::reservation_reason(host, &job.on, now) else {
         return false;
     };
@@ -1308,13 +1309,13 @@ pub(super) async fn observe_round(
         // Nothing to watch, so this round says nothing about reachability.
         return (0, None, false);
     }
-    tokio::time::sleep(options.poll_interval).await;
+    time::sleep(options.poll_interval).await;
     let (host_ids, unresolved) = polled_hosts(state, watched_ids(state, watch_earlier));
     let mut polls = Vec::with_capacity(host_ids.len());
     for (host, ids) in &host_ids {
         polls.push(async { client.poll(host, ids).await });
     }
-    let results = crate::fanout::buffered(polls, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+    let results = fanout::buffered(polls, fanout::DEFAULT_PROBE_CONCURRENCY).await;
     let mut tally = Tally {
         finished: 0,
         polled: 0,
@@ -1342,10 +1343,7 @@ pub(super) async fn observe_round(
 /// The ids each host is asked about this round: every job in flight and,
 /// when the round watches earlier work, the earlier and quiescing jobs that
 /// still owe an answer.
-fn watched_ids(
-    state: &DrainState<'_>,
-    watch_earlier: bool,
-) -> BTreeMap<String, std::collections::BTreeSet<JobId>> {
+fn watched_ids(state: &DrainState<'_>, watch_earlier: bool) -> BTreeMap<String, BTreeSet<JobId>> {
     let own = state
         .in_flight
         .values()
@@ -1354,7 +1352,7 @@ fn watched_ids(
         .then(|| earlier_watched(state))
         .into_iter()
         .flatten();
-    let mut ids_by_host = BTreeMap::<String, std::collections::BTreeSet<JobId>>::new();
+    let mut ids_by_host = BTreeMap::<String, BTreeSet<JobId>>::new();
     for (host, id) in own.chain(earlier) {
         ids_by_host
             .entry(host.clone())
@@ -1388,7 +1386,7 @@ fn earlier_watched<'s>(state: &'s DrainState<'_>) -> impl Iterator<Item = (&'s S
 /// unavailable. Hosts are cloned so the answers can be applied to `state`.
 fn polled_hosts(
     state: &DrainState<'_>,
-    ids_by_host: BTreeMap<String, std::collections::BTreeSet<JobId>>,
+    ids_by_host: BTreeMap<String, BTreeSet<JobId>>,
 ) -> (Vec<(Host, Vec<JobId>)>, bool) {
     let mut unresolved = false;
     let mut host_ids = Vec::new();
@@ -1429,13 +1427,13 @@ impl HostPoll<'_, '_> {
     /// unavailable.
     async fn apply(
         &self,
-        observations: &[crate::job::JobObservation],
+        observations: &[JobObservation],
         ids: &[JobId],
         state: &mut DrainState<'_>,
         admission: &mut Option<&mut dyn MatrixAdmission>,
         tally: &mut Tally,
     ) {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for observation in observations {
             let key = (self.host.name.clone(), observation.id.clone());
             if !ids.contains(&observation.id) || !speaks_for(state, &key) {
@@ -1455,7 +1453,7 @@ impl HostPoll<'_, '_> {
     /// an attributable status takes it.
     async fn apply_one(
         &self,
-        observation: &crate::job::JobObservation,
+        observation: &JobObservation,
         key: &(String, JobId),
         state: &mut DrainState<'_>,
         admission: &mut Option<&mut dyn MatrixAdmission>,
@@ -1488,7 +1486,7 @@ impl HostPoll<'_, '_> {
     async fn release_failed(
         &self,
         admission: &mut Option<&mut dyn MatrixAdmission>,
-        observation: &crate::job::JobObservation,
+        observation: &JobObservation,
     ) -> bool {
         let Some(driver) = admission.as_deref_mut() else {
             return false;
@@ -1581,7 +1579,7 @@ fn speaks_for(state: &DrainState<'_>, key: &(String, JobId)) -> bool {
 /// `killed` the supervisor releases the slot lease even if a member outlives
 /// the kill.
 fn release_evidence(
-    observation: &crate::job::JobObservation,
+    observation: &JobObservation,
     release_failed: bool,
     admission: Option<&dyn MatrixAdmission>,
 ) -> (bool, bool) {
@@ -1652,6 +1650,9 @@ fn keep_hold(
 
 #[cfg(test)]
 mod occupied_wait_tests {
+    use crate::schedule;
+    use std::time::{Duration, Instant};
+
     #[test]
     fn only_a_round_of_occupied_hosts_without_progress_or_own_work_waits() {
         assert!(super::waiting_on_occupied_hosts(0, false, 1));
@@ -1662,16 +1663,16 @@ mod occupied_wait_tests {
 
     #[test]
     fn occupied_wait_expires_at_two_hours_on_the_injected_monotonic_clock() {
-        let since = std::time::Instant::now();
+        let since = Instant::now();
         assert!(!super::occupied_wait_expired(
             since,
-            since + std::time::Duration::from_secs(2 * 60 * 60 - 1),
-            crate::schedule::OCCUPIED_FLEET_WAIT,
+            since + Duration::from_secs(2 * 60 * 60 - 1),
+            schedule::OCCUPIED_FLEET_WAIT,
         ));
         assert!(super::occupied_wait_expired(
             since,
-            since + std::time::Duration::from_secs(2 * 60 * 60),
-            crate::schedule::OCCUPIED_FLEET_WAIT,
+            since + Duration::from_secs(2 * 60 * 60),
+            schedule::OCCUPIED_FLEET_WAIT,
         ));
     }
 }

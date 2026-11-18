@@ -1,26 +1,98 @@
 //! Tests for the HTTP-backed fleet operations.
 
-use super::{
-    FleetEnvelope, FreeCandidateEnvelope, FreeEnvelope, HttpOps, RESPONSE_CEILING_BYTES,
-    browser_unanswered, fold_run_results, interpret, response_ceiling, watch_request,
-};
+use super::{FleetEnvelope, FreeCandidateEnvelope, FreeEnvelope, HttpOps, RESPONSE_CEILING_BYTES};
+use crate::ops;
+#[cfg(feature = "native")]
+use crate::ops::CancelUnreachable;
 use crate::ops::{
     CancelRequest, FleetOps, GangWatchMember, GangWatchSnapshot, GangWatchSpec, Gated, OpsError,
     OpsErrorKind, RunAnswer, Trends, WakeRequest, WatchControlId, WatchPolicy, WatchSpec,
     WatchStartAnswer, WatchStartRequest,
 };
+#[cfg(feature = "native")]
+use axum::extract;
+#[cfg(feature = "native")]
+use axum::extract::Path;
+#[cfg(feature = "native")]
+use axum::extract::Query;
+#[cfg(feature = "native")]
+use axum::extract::Request;
+#[cfg(feature = "native")]
+use axum::http;
+#[cfg(feature = "native")]
+use axum::middleware;
+#[cfg(feature = "native")]
+use axum::middleware::Next;
+#[cfg(feature = "native")]
+use axum::response::Response;
 use reqwest::StatusCode;
+use spacedeck::contract;
+#[cfg(feature = "native")]
+use spacedeck::contract::Envelope;
+#[cfg(feature = "native")]
+use spacedeck::contract::HostResult;
+#[cfg(feature = "native")]
+use spacedeck::listing::UnreachableHost;
+use spacedeck::run::RunId;
+#[cfg(feature = "native")]
+use spacedeck::session::Backend;
 use spacedeck::telemetry::HostSample;
+#[cfg(feature = "native")]
+use std::collections::BTreeMap;
+#[cfg(feature = "native")]
+use std::fs;
+#[cfg(feature = "native")]
+use std::io;
+#[cfg(feature = "native")]
+use std::iter;
+#[cfg(feature = "native")]
+use std::net as std_net;
+#[cfg(feature = "native")]
+use std::net::Ipv4Addr;
+#[cfg(feature = "native")]
+use std::net::TcpStream;
+#[cfg(feature = "native")]
+use std::path::PathBuf;
+#[cfg(feature = "native")]
+use std::process;
+#[cfg(feature = "native")]
+use std::process::Child;
+#[cfg(feature = "native")]
+use std::sync::Arc;
+#[cfg(feature = "native")]
+use std::sync::Mutex;
+#[cfg(feature = "native")]
+use std::sync::atomic;
+#[cfg(feature = "native")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "native")]
+use std::thread;
+#[cfg(feature = "native")]
+use std::time as std_time;
+#[cfg(feature = "native")]
+use std::time::Duration;
+#[cfg(feature = "native")]
+use std::time::Instant;
+#[cfg(feature = "native")]
+use std::time::SystemTime;
+#[cfg(feature = "native")]
+use tokio::net;
+#[cfg(feature = "native")]
+use tokio::sync::oneshot;
+#[cfg(feature = "native")]
+use tokio::task::JoinHandle;
+#[cfg(feature = "native")]
+use tokio::time;
 
-fn test_run_id(digit: char) -> spacedeck::run::RunId {
-    spacedeck::run::RunId::parse(digit.to_string().repeat(64)).expect("canonical test run ID")
+fn test_run_id(digit: char) -> RunId {
+    RunId::parse(digit.to_string().repeat(64)).expect("canonical test run ID")
 }
 
 #[cfg(feature = "native")]
 struct EchoServer {
     base: String,
-    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    task: Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+    task: Option<JoinHandle<Result<(), io::Error>>>,
 }
 
 #[cfg(feature = "native")]
@@ -35,20 +107,23 @@ impl Drop for EchoServer {
 #[cfg(feature = "native")]
 impl EchoServer {
     async fn start() -> Self {
-        use axum::routing::get;
+        use axum::routing;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap();
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let router = axum::Router::new()
-            .route("/prefix/api/v1/sessions/peek", get(echo_alias_request))
+            .route(
+                "/prefix/api/v1/sessions/peek",
+                routing::get(echo_alias_request),
+            )
             .route(
                 "/prefix/api/v1/sessions/{host}/{session}",
-                get(echo_path_request),
+                routing::get(echo_path_request),
             )
-            .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
-            .layer(axum::middleware::from_fn_with_state(
-                std::sync::Arc::clone(&requests),
+            .fallback(|| async { http::StatusCode::NOT_FOUND })
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&requests),
                 record_echo_request,
             ));
         let task = tokio::spawn(async move { axum::serve(listener, router).await });
@@ -62,7 +137,7 @@ impl EchoServer {
     async fn stop(mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            let outcome = time::timeout(Duration::from_secs(2), task)
                 .await
                 .expect("echo server did not stop");
             assert!(outcome.is_err_and(|error| error.is_cancelled()));
@@ -89,7 +164,7 @@ struct EchoPathQuery {
 }
 
 #[cfg(feature = "native")]
-fn echo_body(host: &str, session: &str) -> axum::response::Response {
+fn echo_body(host: &str, session: &str) -> Response {
     use axum::response::IntoResponse as _;
 
     axum::Json(serde_json::json!({
@@ -104,27 +179,25 @@ fn echo_body(host: &str, session: &str) -> axum::response::Response {
 
 #[cfg(feature = "native")]
 async fn record_echo_request(
-    state: axum::extract::State<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
+    state: extract::State<Arc<Mutex<Vec<String>>>>,
+    request: Request,
+    next: Next,
+) -> Response {
     state.0.lock().unwrap().push(request.uri().to_string());
     next.run(request).await
 }
 
 #[cfg(feature = "native")]
 async fn echo_path_request(
-    axum::extract::Path((host, session)): axum::extract::Path<(String, String)>,
-    axum::extract::Query(EchoPathQuery { backend, lines }): axum::extract::Query<EchoPathQuery>,
-) -> axum::response::Response {
+    Path((host, session)): Path<(String, String)>,
+    Query(EchoPathQuery { backend, lines }): Query<EchoPathQuery>,
+) -> Response {
     let _ = (backend, lines);
     echo_body(&host, &session)
 }
 
 #[cfg(feature = "native")]
-async fn echo_alias_request(
-    axum::extract::Query(query): axum::extract::Query<EchoAliasQuery>,
-) -> axum::response::Response {
+async fn echo_alias_request(Query(query): Query<EchoAliasQuery>) -> Response {
     let _ = (query.backend, query.lines);
     echo_body(&query.host, &query.session)
 }
@@ -277,7 +350,7 @@ fn free_responses_carry_fresh_capacity_policy_and_old_wire_defaults() {
 #[cfg(feature = "native")]
 #[tokio::test]
 async fn a_server_that_never_answers_is_a_timeout_not_a_hang() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     // Accept and hold: the socket stays open and nothing is ever written.
     let hold = tokio::spawn(async move {
@@ -287,16 +360,13 @@ async fn a_server_that_never_answers_is_a_timeout_not_a_hang() {
             kept.push(socket);
         }
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "t")
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "t")
         .unwrap()
-        .with_request_timeout(std::time::Duration::from_millis(300))
+        .with_request_timeout(Duration::from_millis(300))
         .unwrap();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let error = ops.fleet().await.unwrap_err();
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{error}"
-    );
+    assert!(started.elapsed() < Duration::from_secs(5), "{error}");
     assert!(
         error.message.contains("timed out") || error.message.contains("timeout"),
         "{error}"
@@ -309,11 +379,11 @@ async fn a_server_that_never_answers_is_a_timeout_not_a_hang() {
 /// connection open until `release` fires. `sent` counts the chunks written.
 #[cfg(feature = "native")]
 async fn respond_and_withhold(
-    listener: tokio::net::TcpListener,
+    listener: net::TcpListener,
     head: String,
     chunks: Vec<Vec<u8>>,
-    sent: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    release: tokio::sync::oneshot::Receiver<()>,
+    sent: Arc<AtomicUsize>,
+    release: oneshot::Receiver<()>,
 ) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -330,7 +400,7 @@ async fn respond_and_withhold(
         if socket.write_all(&chunk).await.is_err() {
             return;
         }
-        sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sent.fetch_add(1, atomic::Ordering::SeqCst);
     }
     let _ = release.await;
 }
@@ -345,33 +415,33 @@ async fn respond_and_withhold(
 async fn an_oversized_streamed_body_is_refused_before_the_sender_finishes() {
     const CEILING: usize = 64 * 1024;
     const CHUNK: usize = 16 * 1024;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     // Chunked transfer coding: the length is never declared.
     let chunks: Vec<Vec<u8>> = (0..(CEILING / CHUNK + 2))
         .map(|_| {
             let mut framed = format!("{CHUNK:x}\r\n").into_bytes();
-            framed.extend(std::iter::repeat_n(b' ', CHUNK));
+            framed.extend(iter::repeat_n(b' ', CHUNK));
             framed.extend_from_slice(b"\r\n");
             framed
         })
         .collect();
-    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (release, withheld) = tokio::sync::oneshot::channel();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (release, withheld) = oneshot::channel();
     let responder = tokio::spawn(respond_and_withhold(
         listener,
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
          transfer-encoding: chunked\r\n\r\n"
             .to_owned(),
         chunks,
-        sent.clone(),
+        Arc::clone(&sent),
         withheld,
     ));
-    let ops = HttpOps::new(&format!("http://{bound}"), "t")
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "t")
         .unwrap()
         .with_response_ceiling(CEILING);
 
-    let error = tokio::time::timeout(std::time::Duration::from_secs(10), ops.fleet())
+    let error = time::timeout(Duration::from_secs(10), ops.fleet())
         .await
         .expect("the reader waited for a body that never ends")
         .unwrap_err();
@@ -380,7 +450,7 @@ async fn an_oversized_streamed_body_is_refused_before_the_sender_finishes() {
     assert!(!error.retryable, "{error}");
     assert!(error.message.contains("65536-byte bound"), "{error}");
     assert!(
-        sent.load(std::sync::atomic::Ordering::SeqCst) > CEILING / CHUNK,
+        sent.load(atomic::Ordering::SeqCst) > CEILING / CHUNK,
         "the bound was not passed"
     );
     assert!(!responder.is_finished(), "the sender finished first");
@@ -395,10 +465,10 @@ async fn an_oversized_streamed_body_is_refused_before_the_sender_finishes() {
 #[tokio::test]
 async fn a_declared_length_above_the_bound_is_refused_before_the_body() {
     const CEILING: usize = 64 * 1024;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (release, withheld) = tokio::sync::oneshot::channel();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (release, withheld) = oneshot::channel();
     let responder = tokio::spawn(respond_and_withhold(
         listener,
         format!(
@@ -410,11 +480,11 @@ async fn a_declared_length_above_the_bound_is_refused_before_the_body() {
         sent,
         withheld,
     ));
-    let ops = HttpOps::new(&format!("http://{bound}"), "t")
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "t")
         .unwrap()
         .with_response_ceiling(CEILING);
 
-    let error = tokio::time::timeout(std::time::Duration::from_secs(10), ops.fleet())
+    let error = time::timeout(Duration::from_secs(10), ops.fleet())
         .await
         .expect("the reader waited for a body it should have refused")
         .unwrap_err();
@@ -435,7 +505,7 @@ async fn a_declared_length_above_the_bound_is_refused_before_the_body() {
 async fn a_misleading_short_content_length_does_not_admit_a_longer_body() {
     const CEILING: usize = 64 * 1024;
     const DECLARED: usize = 16;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let sample = HostSample {
         host: "dgx-queue-01".to_owned(),
@@ -444,7 +514,7 @@ async fn a_misleading_short_content_length_does_not_admit_a_longer_body() {
         ..HostSample::default()
     };
     let body = serde_json::to_vec(&serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": true,
         "results": [sample],
         "trends": Trends::from([("dgx-queue-01".to_owned(), vec![Some(1)])]),
@@ -453,8 +523,8 @@ async fn a_misleading_short_content_length_does_not_admit_a_longer_body() {
     let whole: FleetEnvelope = serde_json::from_slice(&body).unwrap();
     assert_eq!(whole.results.len(), 1, "the whole body is a fleet answer");
     assert!(body.len() > 4 * DECLARED, "{}", body.len());
-    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (release, withheld) = tokio::sync::oneshot::channel();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (release, withheld) = oneshot::channel();
     let responder = tokio::spawn(respond_and_withhold(
         listener,
         format!(
@@ -465,11 +535,11 @@ async fn a_misleading_short_content_length_does_not_admit_a_longer_body() {
         sent,
         withheld,
     ));
-    let ops = HttpOps::new(&format!("http://{bound}"), "t")
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "t")
         .unwrap()
         .with_response_ceiling(CEILING);
 
-    let error = tokio::time::timeout(std::time::Duration::from_secs(10), ops.fleet())
+    let error = time::timeout(Duration::from_secs(10), ops.fleet())
         .await
         .expect("the reader waited past the declared length")
         .unwrap_err();
@@ -491,10 +561,10 @@ async fn a_misleading_short_content_length_does_not_admit_a_longer_body() {
 fn the_response_ceiling_is_the_largest_run_answer_the_contract_admits() {
     assert_eq!(
         RESPONSE_CEILING_BYTES,
-        6 * spacedeck::contract::AGGREGATE_OUTPUT_CEILING_BYTES + (16 << 20)
+        6 * contract::AGGREGATE_OUTPUT_CEILING_BYTES + (16 << 20)
     );
     assert_eq!(RESPONSE_CEILING_BYTES, 400 << 20);
-    let ops = HttpOps::new("http://127.0.0.1:9", "t").unwrap();
+    let ops = HttpOps::try_new("http://127.0.0.1:9", "t").unwrap();
     assert_eq!(ops.response_ceiling, RESPONSE_CEILING_BYTES);
 }
 
@@ -511,7 +581,7 @@ async fn a_maximal_escaped_run_answer_is_read_whole_at_the_formula_bound() {
     const OUTPUT_PER_HOST: usize = 16 * 1024;
     let results: Vec<_> = (0..HOSTS)
         .map(|index| {
-            spacedeck::contract::HostResult::ok(
+            HostResult::ok(
                 format!("host-{index}"),
                 0,
                 "\u{1}".repeat(OUTPUT_PER_HOST),
@@ -519,15 +589,15 @@ async fn a_maximal_escaped_run_answer_is_read_whole_at_the_formula_bound() {
             )
         })
         .collect();
-    let body = serde_json::to_vec(&spacedeck::contract::Envelope::new("run", results)).unwrap();
-    let formula = response_ceiling(HOSTS * OUTPUT_PER_HOST, HOSTS);
+    let body = serde_json::to_vec(&Envelope::new("run", results)).unwrap();
+    let formula = super::response_ceiling(HOSTS * OUTPUT_PER_HOST, HOSTS);
     assert!(body.len() > 6 * HOSTS * OUTPUT_PER_HOST, "{}", body.len());
     assert!(body.len() <= formula, "{} > {formula}", body.len());
 
     for (ceiling, accepted) in [(formula, true), (body.len(), true), (body.len() - 1, false)] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap();
-        let (release, withheld) = tokio::sync::oneshot::channel::<()>();
+        let (release, withheld) = oneshot::channel::<()>();
         drop(release);
         let mut framed = format!("{:x}\r\n", body.len()).into_bytes();
         framed.extend_from_slice(&body);
@@ -538,7 +608,7 @@ async fn a_maximal_escaped_run_answer_is_read_whole_at_the_formula_bound() {
              transfer-encoding: chunked\r\n\r\n"
                 .to_owned(),
             vec![framed],
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
             withheld,
         ));
         let response = reqwest::Client::new()
@@ -573,7 +643,7 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    struct ChildGuard(std::process::Child);
+    struct ChildGuard(Child);
 
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -582,25 +652,25 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
         }
     }
 
-    struct DirectoryGuard(std::path::PathBuf);
+    struct DirectoryGuard(PathBuf);
 
     impl Drop for DirectoryGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
     let suffix = format!(
         "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     );
     let directory =
         spacedeck_test_support::scratch_root().join(format!("spacedeck-tui-tls-{suffix}"));
-    std::fs::create_dir(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
     let _directory = DirectoryGuard(directory.clone());
     let root_certificate = directory.join("root.pem");
     let root_key = directory.join("root-key.pem");
@@ -608,7 +678,7 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
     let key = directory.join("key.pem");
     let csr = directory.join("certificate.csr");
     let extensions = directory.join("extensions.cnf");
-    std::fs::write(directory.join("index.json"), br#"{"ok":true}"#).unwrap();
+    fs::write(directory.join("index.json"), br#"{"ok":true}"#).unwrap();
 
     let generated = Command::new("openssl")
         .args([
@@ -661,7 +731,7 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
         "openssl server CSR generation failed: {}",
         String::from_utf8_lossy(&generated.stderr)
     );
-    std::fs::write(
+    fs::write(
         &extensions,
         "[server]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n",
     )
@@ -687,7 +757,7 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
         String::from_utf8_lossy(&generated.stderr)
     );
 
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let listener = std_net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let server = Command::new("openssl")
@@ -707,37 +777,37 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
     let address = format!("127.0.0.1:{port}");
     let mut ready = false;
     for _ in 0..100 {
-        if let Ok(mut socket) = std::net::TcpStream::connect(&address) {
+        if let Ok(mut socket) = TcpStream::connect(&address) {
             // Complete and close a deliberately invalid TLS connection so
             // s_server returns to accept before the real requests.
             let _ = socket.write_all(b"not tls");
             ready = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     assert!(ready, "openssl s_server did not start");
 
     let base = format!("https://{address}");
-    let untrusted = HttpOps::new(&base, "test-token")
+    let untrusted = HttpOps::try_new(&base, "test-token")
         .unwrap()
-        .with_request_timeout(std::time::Duration::from_secs(3))
+        .with_request_timeout(Duration::from_secs(3))
         .unwrap();
     let error = untrusted.get("/index.json").await.unwrap_err();
-    assert_eq!(error.kind, crate::ops::OpsErrorKind::Transport);
+    assert_eq!(error.kind, ops::OpsErrorKind::Transport);
     assert!(
         error.message.to_ascii_lowercase().contains("certificate"),
         "{error}"
     );
 
-    let root = reqwest::Certificate::from_pem(&std::fs::read(&root_certificate).unwrap()).unwrap();
+    let root = reqwest::Certificate::from_pem(&fs::read(&root_certificate).unwrap()).unwrap();
     let client = reqwest::Client::builder()
         .no_proxy()
         .add_root_certificate(root)
-        .timeout(std::time::Duration::from_secs(3))
+        .timeout(Duration::from_secs(3))
         .build()
         .unwrap();
-    let mut trusted = HttpOps::new(&base, "test-token").unwrap();
+    let mut trusted = HttpOps::try_new(&base, "test-token").unwrap();
     trusted.client = client.clone();
     let body = trusted.get("/index.json").await.unwrap();
     assert_eq!(body["ok"], serde_json::json!(true));
@@ -745,11 +815,12 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
     // Trusting the test CA must not turn off hostname verification. The
     // leaf certificate is valid for the loopback IP only, so `localhost`
     // is a deliberate wrong-hostname request against the same server.
-    let mut wrong_host = HttpOps::new(&format!("https://localhost:{port}"), "test-token").unwrap();
+    let mut wrong_host =
+        HttpOps::try_new(&format!("https://localhost:{port}"), "test-token").unwrap();
     wrong_host.client = client.clone();
     let error = wrong_host.get("/index.json").await.unwrap_err();
     let message = error.message.to_ascii_lowercase();
-    assert_eq!(error.kind, crate::ops::OpsErrorKind::Transport);
+    assert_eq!(error.kind, ops::OpsErrorKind::Transport);
     assert!(message.contains("certificate"), "{error}");
     assert!(
         message.contains("localhost") || message.contains("hostname") || message.contains("name"),
@@ -763,8 +834,8 @@ async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
 #[cfg(feature = "native")]
 #[tokio::test]
 async fn the_servers_silent_hosts_reach_the_session_listing_named_or_counted() {
-    use axum::routing::get;
-    let down = spacedeck::listing::UnreachableHost {
+    use axum::routing;
+    let down = UnreachableHost {
         host: "down".to_owned(),
         error: "could not reach down: connection refused".to_owned(),
         retryable: true,
@@ -776,17 +847,17 @@ async fn the_servers_silent_hosts_reach_the_session_listing_named_or_counted() {
     });
     let mut current = older.clone();
     current["unreachable"] = serde_json::json!([down.to_json()]);
-    let named = crate::ops::CancelUnreachable {
+    let named = CancelUnreachable {
         host: down.host,
         error: down.error,
         retryable: down.retryable,
     };
     for (body, expected) in [(current, vec![named]), (older, Vec::new())] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap();
         let router = axum::Router::new().route(
             "/api/v1/sessions",
-            get(move || {
+            routing::get(move || {
                 let body = body.clone();
                 async move { axum::Json(body) }
             }),
@@ -794,7 +865,7 @@ async fn the_servers_silent_hosts_reach_the_session_listing_named_or_counted() {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        let ops = HttpOps::new(&format!("http://{bound}"), "t").unwrap();
+        let ops = HttpOps::try_new(&format!("http://{bound}"), "t").unwrap();
         let result = ops.sessions_with_diagnostics().await.unwrap();
         assert_eq!(result.listing.rows.len(), 1, "{result:?}");
         assert_eq!(result.listing.unreachable, 1, "{result:?}");
@@ -810,14 +881,14 @@ async fn the_servers_silent_hosts_reach_the_session_listing_named_or_counted() {
 #[cfg(feature = "native")]
 #[tokio::test]
 async fn the_servers_unreachable_hosts_reach_the_listing_named_or_counted() {
-    use axum::routing::get;
+    use axum::routing;
     // The server's own row builder, so a renamed field fails here as well.
-    let down = spacedeck::listing::UnreachableHost {
+    let down = UnreachableHost {
         host: "down".to_owned(),
         error: "could not reach down: connection refused".to_owned(),
         retryable: true,
     };
-    let locked = spacedeck::listing::UnreachableHost {
+    let locked = UnreachableHost {
         host: "locked".to_owned(),
         error: "authentication failed for locked: publickey".to_owned(),
         retryable: false,
@@ -829,17 +900,17 @@ async fn the_servers_unreachable_hosts_reach_the_listing_named_or_counted() {
     });
     let mut current = older.clone();
     current["unreachable"] = serde_json::json!([down.to_json(), locked.to_json()]);
-    let named = [down, locked].map(|host| crate::ops::CancelUnreachable {
+    let named = [down, locked].map(|host| CancelUnreachable {
         host: host.host,
         error: host.error,
         retryable: host.retryable,
     });
     for (body, expected) in [(current, named.to_vec()), (older, Vec::new())] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap();
         let router = axum::Router::new().route(
             "/api/v1/jobs",
-            get(move || {
+            routing::get(move || {
                 let body = body.clone();
                 async move { axum::Json(body) }
             }),
@@ -847,7 +918,7 @@ async fn the_servers_unreachable_hosts_reach_the_listing_named_or_counted() {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        let ops = HttpOps::new(&format!("http://{bound}"), "t").unwrap();
+        let ops = HttpOps::try_new(&format!("http://{bound}"), "t").unwrap();
         let result = ops.jobs_with_diagnostics(false).await.unwrap();
         assert_eq!(result.listing.rows.len(), 1, "{result:?}");
         assert_eq!(result.listing.unreachable, 2, "{result:?}");
@@ -868,7 +939,7 @@ fn a_refusal_becomes_the_message_the_server_sent() {
         "error": "no job sd-01M0 on any host in that set",
     });
     assert_eq!(
-        interpret(StatusCode::BAD_REQUEST, body),
+        super::interpret(StatusCode::BAD_REQUEST, body),
         Err(OpsError::refused("no job sd-01M0 on any host in that set"))
     );
 }
@@ -877,7 +948,7 @@ fn a_refusal_becomes_the_message_the_server_sent() {
 fn a_failure_with_no_body_still_says_something() {
     // A 404 from the router carries no JSON at all, and "expected value at
     // line 1" is not an answer to what went wrong.
-    let error = interpret(StatusCode::NOT_FOUND, serde_json::Value::Null).unwrap_err();
+    let error = super::interpret(StatusCode::NOT_FOUND, serde_json::Value::Null).unwrap_err();
     assert!(error.message.contains("404"), "{error}");
 }
 
@@ -886,7 +957,7 @@ fn a_server_error_is_not_an_empty_fleet() {
     // The shape that mattered: 500 used to arrive as a body with no
     // `results`, which `jobs` read as an empty array — a broken server and
     // an idle fleet looking identical.
-    let error = interpret(
+    let error = super::interpret(
         StatusCode::INTERNAL_SERVER_ERROR,
         serde_json::json!({"ok": false, "error": "the inventory could not be read"}),
     )
@@ -897,7 +968,7 @@ fn a_server_error_is_not_an_empty_fleet() {
 #[test]
 fn a_failed_browser_fetch_names_the_server_and_drops_the_script_wrapper() {
     assert_eq!(
-        browser_unanswered(
+        super::browser_unanswered(
             Some("http://127.0.0.1:47878/deck/api/v1/fleet?x=1"),
             "error sending request: JsValue(TypeError: NetworkError when attempting to fetch resource.)"
         ),
@@ -905,7 +976,7 @@ fn a_failed_browser_fetch_names_the_server_and_drops_the_script_wrapper() {
          NetworkError when attempting to fetch resource."
     );
     assert_eq!(
-        browser_unanswered(None, ""),
+        super::browser_unanswered(None, ""),
         "cannot reach the spacedeck server"
     );
 }
@@ -922,7 +993,7 @@ fn an_unreachable_host_is_its_own_row_with_its_reason_beside_it() {
     down.error = Some("192.0.2.1:22: No route to host".to_owned());
     let mut also_down = down.clone();
     also_down.host = "gone".to_owned();
-    let (answer, outcomes) = fold_run_results(&[ok, down, also_down]);
+    let (answer, outcomes) = super::fold_run_results(&[ok, down, also_down]);
     let RunAnswer::Rows(rows) = answer else {
         panic!("rows expected");
     };
@@ -953,7 +1024,7 @@ fn a_listing_no_host_answered_is_a_retryable_failure_in_the_server_s_words() {
     // fields still in the body when no host answered. That must reach the
     // cockpit as a failure — which keeps the previous rows — and never be
     // decoded as the empty listing the body also carries.
-    let error = interpret(
+    let error = super::interpret(
         StatusCode::SERVICE_UNAVAILABLE,
         serde_json::json!({
             "ok": false,
@@ -965,7 +1036,7 @@ fn a_listing_no_host_answered_is_a_retryable_failure_in_the_server_s_words() {
         }),
     )
     .expect_err("a listing nobody answered is not an answer");
-    assert_eq!(error.kind, crate::ops::OpsErrorKind::Transport);
+    assert_eq!(error.kind, ops::OpsErrorKind::Transport);
     assert!(error.retryable, "{error:?}");
     assert!(
         error
@@ -979,7 +1050,7 @@ fn a_listing_no_host_answered_is_a_retryable_failure_in_the_server_s_words() {
 fn a_listing_no_host_answered_names_the_hosts_the_server_could_not_ask() {
     // The 503 body still carries the `unreachable` array. Dropping
     // it left the cockpit naming the hosts of an earlier listing only.
-    let error = interpret(
+    let error = super::interpret(
         StatusCode::SERVICE_UNAVAILABLE,
         serde_json::json!({
             "ok": false,
@@ -1000,7 +1071,7 @@ fn a_listing_no_host_answered_names_the_hosts_the_server_could_not_ask() {
          — nova: connection refused; zeus: timed out"
     );
     // A body whose `unreachable` is not a list of named hosts adds nothing.
-    let count_only = interpret(
+    let count_only = super::interpret(
         StatusCode::SERVICE_UNAVAILABLE,
         serde_json::json!({"code": "unreachable", "error": "nobody", "unreachable": 2}),
     )
@@ -1049,7 +1120,7 @@ fn peek_http_error_codes_preserve_kind_host_and_retryability() {
     ];
 
     for (status, code, kind, body_retryable, retryable) in cases {
-        let error = interpret(
+        let error = super::interpret(
             status,
             serde_json::json!({
                 "schema": "spacedeck/v1",
@@ -1070,7 +1141,7 @@ fn peek_http_error_codes_preserve_kind_host_and_retryability() {
 
 #[test]
 fn peek_missing_or_unknown_error_code_keeps_status_fallback() {
-    let unknown = interpret(
+    let unknown = super::interpret(
         StatusCode::SERVICE_UNAVAILABLE,
         serde_json::json!({
             "ok": false,
@@ -1085,7 +1156,7 @@ fn peek_missing_or_unknown_error_code_keeps_status_fallback() {
     assert!(unknown.retryable, "{unknown:?}");
     assert_eq!(unknown.message, "legacy unavailable");
 
-    let missing = interpret(
+    let missing = super::interpret(
         StatusCode::BAD_REQUEST,
         serde_json::json!({
             "ok": false,
@@ -1109,20 +1180,20 @@ fn peek_success_preserves_a_valid_empty_pane() {
         "backend": "tmux",
         "text": "",
     });
-    assert_eq!(interpret(StatusCode::OK, body.clone()), Ok(body));
+    assert_eq!(super::interpret(StatusCode::OK, body.clone()), Ok(body));
 }
 
 #[cfg(feature = "native")]
 #[tokio::test]
 async fn http_peek_reads_empty_and_preserves_internal_failure_from_fixture() {
-    use axum::routing::get;
+    use axum::routing;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let router = axum::Router::new()
         .route(
             "/api/v1/sessions/edge/main",
-            get(|| async {
+            routing::get(|| async {
                 axum::Json(serde_json::json!({
                     "schema": "spacedeck/v1",
                     "host": "edge",
@@ -1134,9 +1205,9 @@ async fn http_peek_reads_empty_and_preserves_internal_failure_from_fixture() {
         )
         .route(
             "/api/v1/sessions/edge/broken",
-            get(|| async {
+            routing::get(|| async {
                 (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    http::StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(serde_json::json!({
                         "schema": "spacedeck/v1",
                         "ok": false,
@@ -1151,14 +1222,9 @@ async fn http_peek_reads_empty_and_preserves_internal_failure_from_fixture() {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
-    let empty =
-        tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek("edge", "main")).await;
-    let internal = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        ops.peek("edge", "broken"),
-    )
-    .await;
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "test-token").unwrap();
+    let empty = time::timeout(Duration::from_secs(2), ops.peek("edge", "main")).await;
+    let internal = time::timeout(Duration::from_secs(2), ops.peek("edge", "broken")).await;
     server.abort();
     let _ = server.await;
 
@@ -1176,22 +1242,22 @@ async fn http_peek_reads_empty_and_preserves_internal_failure_from_fixture() {
 #[tokio::test]
 async fn http_peek_decode_and_mismatch_failures_keep_requested_host() {
     use axum::http::StatusCode;
-    use axum::routing::get;
+    use axum::routing;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let router = axum::Router::new()
         .route(
             "/api/v1/sessions/edge/malformed",
-            get(|| async { (StatusCode::OK, "not json") }),
+            routing::get(|| async { (StatusCode::OK, "not json") }),
         )
         .route(
             "/api/v1/sessions/edge/shape",
-            get(|| async { axum::Json(serde_json::json!({"schema": "spacedeck/v1"})) }),
+            routing::get(|| async { axum::Json(serde_json::json!({"schema": "spacedeck/v1"})) }),
         )
         .route(
             "/api/v1/sessions/edge/identity",
-            get(|| async {
+            routing::get(|| async {
                 axum::Json(serde_json::json!({
                     "schema": "spacedeck/v1",
                     "host": "other",
@@ -1203,7 +1269,7 @@ async fn http_peek_decode_and_mismatch_failures_keep_requested_host() {
         )
         .route(
             "/api/v1/sessions/edge/backend",
-            get(|| async {
+            routing::get(|| async {
                 axum::Json(serde_json::json!({
                     "schema": "spacedeck/v1",
                     "host": "edge",
@@ -1216,28 +1282,22 @@ async fn http_peek_decode_and_mismatch_failures_keep_requested_host() {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
-    let malformed = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        ops.peek("edge", "malformed"),
-    )
-    .await
-    .expect("malformed peek fixture timed out")
-    .expect_err("malformed peek response unexpectedly succeeded");
-    let shape = tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek("edge", "shape"))
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "test-token").unwrap();
+    let malformed = time::timeout(Duration::from_secs(2), ops.peek("edge", "malformed"))
+        .await
+        .expect("malformed peek fixture timed out")
+        .expect_err("malformed peek response unexpectedly succeeded");
+    let shape = time::timeout(Duration::from_secs(2), ops.peek("edge", "shape"))
         .await
         .expect("shape peek fixture timed out")
         .expect_err("misshapen peek response unexpectedly succeeded");
-    let identity = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        ops.peek("edge", "identity"),
-    )
-    .await
-    .expect("identity peek fixture timed out")
-    .expect_err("mismatched identity response unexpectedly succeeded");
-    let backend = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        ops.peek_for_backend("edge", "backend", spacedeck::session::Backend::Tmux),
+    let identity = time::timeout(Duration::from_secs(2), ops.peek("edge", "identity"))
+        .await
+        .expect("identity peek fixture timed out")
+        .expect_err("mismatched identity response unexpectedly succeeded");
+    let backend = time::timeout(
+        Duration::from_secs(2),
+        ops.peek_for_backend("edge", "backend", Backend::Tmux),
     )
     .await
     .expect("backend peek fixture timed out")
@@ -1271,7 +1331,7 @@ async fn http_peek_decode_and_mismatch_failures_keep_requested_host() {
 #[tokio::test]
 async fn http_peek_keeps_literal_identity_and_prefix_for_path_route() {
     let server = EchoServer::start().await;
-    let ops = HttpOps::new(&server.base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&server.base, "test-token").unwrap();
     let cases = [
         ("edge", "main"),
         ("peek", "main"),
@@ -1283,7 +1343,7 @@ async fn http_peek_keeps_literal_identity_and_prefix_for_path_route() {
         ("host%2E", "session%2E"),
     ];
     for (host, session) in cases {
-        let text = tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek(host, session))
+        let text = time::timeout(Duration::from_secs(2), ops.peek(host, session))
             .await
             .unwrap()
             .unwrap_or_else(|error| panic!("peek {host:?}/{session:?}: {error}"));
@@ -1335,10 +1395,10 @@ async fn http_peek_keeps_literal_identity_and_prefix_for_path_route() {
 #[tokio::test]
 async fn http_peek_uses_prefixed_query_alias_for_dot_components() {
     let server = EchoServer::start().await;
-    let ops = HttpOps::new(&server.base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&server.base, "test-token").unwrap();
     let cases = [(".", "main"), ("edge", ".."), ("..", ".")];
     for (host, session) in cases {
-        let text = tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek(host, session))
+        let text = time::timeout(Duration::from_secs(2), ops.peek(host, session))
             .await
             .unwrap()
             .unwrap_or_else(|error| panic!("dot peek {host:?}/{session:?}: {error}"));
@@ -1357,7 +1417,7 @@ async fn http_peek_uses_prefixed_query_alias_for_dot_components() {
         );
         let query: Vec<_> = parsed.query_pairs().into_owned().collect();
         assert_eq!(query.len(), 2, "unexpected query fields: {request}");
-        let query: std::collections::BTreeMap<_, _> = query.into_iter().collect();
+        let query: BTreeMap<_, _> = query.into_iter().collect();
         assert_eq!(query.get("host").map(String::as_str), Some(host));
         assert_eq!(query.get("session").map(String::as_str), Some(session));
         assert!(!query.contains_key("backend"), "{request}");
@@ -1369,13 +1429,12 @@ async fn http_peek_uses_prefixed_query_alias_for_dot_components() {
 #[tokio::test]
 async fn http_peek_refuses_empty_and_control_session_before_network() {
     let server = EchoServer::start().await;
-    let ops = HttpOps::new(&server.base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&server.base, "test-token").unwrap();
     for session in ["", "bad\nname", "bad\u{7f}name"] {
-        let error =
-            tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek("edge", session))
-                .await
-                .unwrap()
-                .expect_err("invalid session unexpectedly reached HTTP");
+        let error = time::timeout(Duration::from_secs(2), ops.peek("edge", session))
+            .await
+            .unwrap()
+            .expect_err("invalid session unexpectedly reached HTTP");
         assert_eq!(error.kind, OpsErrorKind::Refused, "{session:?}: {error:?}");
     }
     assert!(server.requests.lock().unwrap().is_empty());
@@ -1386,17 +1445,17 @@ async fn http_peek_refuses_empty_and_control_session_before_network() {
 #[tokio::test]
 async fn http_peek_for_backend_sends_and_checks_selected_backend() {
     let server = EchoServer::start().await;
-    let ops = HttpOps::new(&server.base, "test-token").unwrap();
+    let ops = HttpOps::try_new(&server.base, "test-token").unwrap();
 
     let text = ops
-        .peek_for_backend("edge", "main", spacedeck::session::Backend::Tmux)
+        .peek_for_backend("edge", "main", Backend::Tmux)
         .await
         .expect("selected-backend peek");
     assert_eq!(text, "echo");
     let requests = server.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1, "unexpected requests: {requests:?}");
     let parsed = reqwest::Url::parse(&format!("http://fixture{}", requests[0])).unwrap();
-    let query: std::collections::BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
+    let query: BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
     assert_eq!(query.get("backend").map(String::as_str), Some("tmux"));
     assert_eq!(query.get("lines").map(String::as_str), None);
 }
@@ -1404,7 +1463,7 @@ async fn http_peek_for_backend_sends_and_checks_selected_backend() {
 #[test]
 fn the_token_refusal_keeps_its_own_words() {
     assert_eq!(
-        interpret(StatusCode::UNAUTHORIZED, serde_json::Value::Null),
+        super::interpret(StatusCode::UNAUTHORIZED, serde_json::Value::Null),
         Err(OpsError::refused("the server refused the token"))
     );
 }
@@ -1415,20 +1474,20 @@ fn a_gateway_failure_is_worth_asking_again_and_a_refusal_is_not() {
     // having failed to reach the fleet, which the next refresh may well
     // find working; a 403 is an answer, and asking again gets the same
     // one.
-    let gateway = interpret(StatusCode::BAD_GATEWAY, serde_json::Value::Null)
+    let gateway = super::interpret(StatusCode::BAD_GATEWAY, serde_json::Value::Null)
         .expect_err("a 502 is not an answer");
-    assert_eq!(gateway.kind, crate::ops::OpsErrorKind::Transport);
+    assert_eq!(gateway.kind, ops::OpsErrorKind::Transport);
     assert!(gateway.retryable, "{gateway:?}");
-    let refused = interpret(StatusCode::FORBIDDEN, serde_json::Value::Null)
+    let refused = super::interpret(StatusCode::FORBIDDEN, serde_json::Value::Null)
         .expect_err("a 403 is not an answer");
-    assert_eq!(refused.kind, crate::ops::OpsErrorKind::Refused);
+    assert_eq!(refused.kind, ops::OpsErrorKind::Refused);
     assert!(!refused.retryable, "{refused:?}");
 }
 
 #[test]
 fn a_success_is_passed_through_whole() {
     let body = serde_json::json!({"ok": true, "results": [1, 2, 3]});
-    assert_eq!(interpret(StatusCode::OK, body.clone()), Ok(body));
+    assert_eq!(super::interpret(StatusCode::OK, body.clone()), Ok(body));
 }
 
 /// Cancel and wake must retain a 202 plan as a plan, with its token and
@@ -1436,14 +1495,14 @@ fn a_success_is_passed_through_whole() {
 #[cfg(feature = "native")]
 #[tokio::test]
 async fn gated_cancel_and_wake_responses_remain_plans() {
-    use axum::routing::{get, post};
+    use axum::routing;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let router = axum::Router::new()
         .route(
             "/api/v1/capabilities",
-            get(|| async {
+            routing::get(|| async {
                 axum::Json(serde_json::json!({
                     "schema": "spacedeck/v1",
                     "api_version": "spacedeck/http/v1",
@@ -1459,7 +1518,7 @@ async fn gated_cancel_and_wake_responses_remain_plans() {
         )
         .route(
             "/api/v1/jobs/{id}/cancel",
-            post(|| async {
+            routing::post(|| async {
                 (
                     StatusCode::ACCEPTED,
                     axum::Json(serde_json::json!({
@@ -1476,7 +1535,7 @@ async fn gated_cancel_and_wake_responses_remain_plans() {
         )
         .route(
             "/api/v1/wake",
-            post(|| async {
+            routing::post(|| async {
                 (
                     StatusCode::ACCEPTED,
                     axum::Json(serde_json::json!({
@@ -1494,7 +1553,7 @@ async fn gated_cancel_and_wake_responses_remain_plans() {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+    let ops = HttpOps::try_new(&format!("http://{bound}"), "test-token").unwrap();
 
     let cancel = ops
         .cancel(&CancelRequest::new("sd-01JQZ0000000000000000000"))
@@ -1518,7 +1577,7 @@ async fn gated_cancel_and_wake_responses_remain_plans() {
 #[test]
 fn server_watch_status_decodes_the_canonical_snapshot() {
     let body = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": true,
         "operation_id": "watch-1",
         "kind": "gang",
@@ -1560,7 +1619,7 @@ fn server_watch_status_decodes_the_canonical_snapshot() {
 #[test]
 fn watch_confirmation_uses_the_canonical_snapshot_wire_shape() {
     let request = WatchStartRequest {
-        control_id: WatchControlId::new("browser-watch-control").expect("control id"),
+        control_id: WatchControlId::try_new("browser-watch-control").expect("control id"),
         spec: WatchSpec::Gang(GangWatchSpec {
             gang_id: "study-42".to_owned(),
             run_id: None,
@@ -1584,7 +1643,7 @@ fn watch_confirmation_uses_the_canonical_snapshot_wire_shape() {
         }),
     };
 
-    let body = watch_request(&request);
+    let body = super::watch_request(&request);
     assert_eq!(body["on_worker_exit"], serde_json::json!("kill"));
     assert_eq!(body["snapshot"]["found_on"], serde_json::json!("edge"));
     assert_eq!(body["snapshot"]["policy"], serde_json::json!("kill"));
@@ -1600,7 +1659,7 @@ fn watch_confirmation_uses_the_canonical_snapshot_wire_shape() {
     };
     spec.run_id = Some(run_id.clone());
     selected.snapshot.as_mut().unwrap().run_id = Some(run_id.clone());
-    let body = watch_request(&selected);
+    let body = super::watch_request(&selected);
     assert_eq!(body["run_id"], serde_json::json!(run_id.as_str()));
     assert_eq!(
         body["snapshot"]["run_id"],
@@ -1612,7 +1671,7 @@ fn watch_confirmation_uses_the_canonical_snapshot_wire_shape() {
 fn gang_watch_plan_binds_top_level_and_snapshot_run_identity() {
     let run_id = test_run_id('2');
     let request = WatchStartRequest {
-        control_id: WatchControlId::new("watch-plan-control").expect("control id"),
+        control_id: WatchControlId::try_new("watch-plan-control").expect("control id"),
         spec: WatchSpec::Gang(GangWatchSpec {
             gang_id: "study-42".to_owned(),
             run_id: None,
@@ -1665,7 +1724,7 @@ fn gang_watch_plan_refuses_changed_run_identity() {
     let requested = test_run_id('3');
     let resolved = test_run_id('4');
     let request = WatchStartRequest {
-        control_id: WatchControlId::new("watch-plan-change").expect("control id"),
+        control_id: WatchControlId::try_new("watch-plan-change").expect("control id"),
         spec: WatchSpec::Gang(GangWatchSpec {
             gang_id: "study-42".to_owned(),
             run_id: Some(requested),

@@ -4,10 +4,18 @@ use std::collections::BTreeMap;
 
 use crate::inventory::Host;
 use crate::job::{JobId, JobMeta, JobStatus};
-use crate::launch::{self, PollScope};
+use crate::launch;
+use crate::launch::PollScope;
 use crate::transport::TransportError;
 
-use super::{JobClient, JobClientError, ManifestJobs, ManifestSearch, UnreadableJob};
+use super::{
+    FoundManifest, JobClient, JobClientError, ManifestJob, ManifestJobKey, ManifestJobs,
+    ManifestSearch, UnreachableManifestHost, UnreadableJob,
+};
+use crate::job::JobObservation;
+use crate::{fanout, job, token, transport};
+use std::slice;
+use std::time::Duration;
 
 impl JobClient<'_> {
     /// Stores a manifest's text on the host that owns its record.
@@ -135,19 +143,25 @@ impl JobClient<'_> {
         &self,
         hosts: &[Host],
         manifest_id: &str,
-    ) -> Result<Option<(String, String)>, JobClientError> {
-        let home = crate::token::home(manifest_id, hosts);
+    ) -> Result<Option<FoundManifest>, JobClientError> {
+        let home = token::home(manifest_id, hosts);
         if let Some(home) = home
             && let Ok(Some(text)) = self.read_manifest(home, manifest_id).await
         {
-            return Ok(Some((home.name.clone(), text)));
+            return Ok(Some(FoundManifest {
+                host: home.name.clone(),
+                text,
+            }));
         }
         for host in hosts {
             if home.is_some_and(|h| h.name == host.name) {
                 continue;
             }
             if let Ok(Some(text)) = self.read_manifest(host, manifest_id).await {
-                return Ok(Some((host.name.clone(), text)));
+                return Ok(Some(FoundManifest {
+                    host: host.name.clone(),
+                    text,
+                }));
             }
         }
         Ok(None)
@@ -171,41 +185,45 @@ impl JobClient<'_> {
         &self,
         hosts: &[Host],
         manifest_id: &str,
-        deadline: std::time::Duration,
-    ) -> Result<Option<(String, String)>, JobClientError> {
-        let preferred = crate::token::home(manifest_id, hosts);
-        let mut found: Option<(String, String)> = None;
+        deadline: Duration,
+    ) -> Result<Option<FoundManifest>, JobClientError> {
+        let preferred = token::home(manifest_id, hosts);
+        let mut found: Option<FoundManifest> = None;
         if let Some(host) = preferred
-            && let Some(text) = crate::transport::within(
-                &host.name,
-                deadline,
-                self.read_manifest(host, manifest_id),
-            )
-            .await?
+            && let Some(text) =
+                transport::within(&host.name, deadline, self.read_manifest(host, manifest_id))
+                    .await?
         {
-            found = Some((host.name.clone(), text));
+            found = Some(FoundManifest {
+                host: host.name.clone(),
+                text,
+            });
         }
         for host in hosts {
             if preferred.is_some_and(|preferred| preferred.name == host.name) {
                 continue;
             }
             let read = self.read_manifest(host, manifest_id);
-            let Some(text) = crate::transport::within(&host.name, deadline, read).await? else {
+            let Some(text) = transport::within(&host.name, deadline, read).await? else {
                 continue;
             };
-            if let Some((found_on, existing)) = &found {
-                if existing != &text {
+            if let Some(existing) = &found {
+                if existing.text != text {
                     return Err(JobClientError::RemoteFailed {
                         host: host.name.clone(),
                         operation: "manifest consistency".to_owned(),
                         exit: 1,
                         stderr: format!(
-                            "manifest {manifest_id:?} differs from the copy on host {found_on:?}"
+                            "manifest {manifest_id:?} differs from the copy on host {:?}",
+                            existing.host
                         ),
                     });
                 }
             } else {
-                found = Some((host.name.clone(), text));
+                found = Some(FoundManifest {
+                    host: host.name.clone(),
+                    text,
+                });
             }
         }
         Ok(found)
@@ -224,7 +242,7 @@ impl JobClient<'_> {
         &self,
         hosts: &[Host],
         manifest_id: &str,
-    ) -> Result<Vec<(String, JobMeta, JobStatus)>, JobClientError> {
+    ) -> Result<Vec<ManifestJob>, JobClientError> {
         let mut out = Vec::new();
         for host in hosts {
             let Ok(report) = self.poll_scoped(host, &[], PollScope::All).await else {
@@ -235,11 +253,11 @@ impl JobClient<'_> {
                     continue;
                 };
                 if meta.manifest_id.as_deref() == Some(manifest_id) {
-                    out.push((
-                        host.name.clone(),
+                    out.push(ManifestJob {
+                        host: host.name.clone(),
                         meta,
-                        observation.reconcile(&report.boot_id),
-                    ));
+                        status: observation.reconcile(&report.boot_id),
+                    });
                 }
             }
         }
@@ -265,8 +283,8 @@ impl JobClient<'_> {
         &self,
         hosts: &[Host],
         manifest_id: &str,
-        deadline: std::time::Duration,
-    ) -> Result<Vec<(String, JobMeta, JobStatus)>, JobClientError> {
+        deadline: Duration,
+    ) -> Result<Vec<ManifestJob>, JobClientError> {
         let mut out = Vec::new();
         for host in hosts {
             let reads = async {
@@ -282,17 +300,17 @@ impl JobClient<'_> {
                         return Ok(());
                     };
                     if meta.manifest_id.as_deref() == Some(manifest_id) {
-                        out.push((
-                            host.name.clone(),
+                        out.push(ManifestJob {
+                            host: host.name.clone(),
                             meta,
-                            observation.reconcile(&report.boot_id),
-                        ));
+                            status: observation.reconcile(&report.boot_id),
+                        });
                     }
                     Ok(())
                 })
                 .await
             };
-            crate::transport::within(&host.name, deadline, reads).await?;
+            transport::within(&host.name, deadline, reads).await?;
         }
         Ok(out)
     }
@@ -354,7 +372,7 @@ impl JobClient<'_> {
         let mut out = ManifestJobs::default();
         for (host, read) in hosts
             .iter()
-            .zip(crate::fanout::buffered(reads, concurrency.max(1)).await)
+            .zip(fanout::buffered(reads, concurrency.max(1)).await)
         {
             match read {
                 Ok(host_jobs) => {
@@ -362,10 +380,13 @@ impl JobClient<'_> {
                     out.unreadable.extend(host_jobs.unreadable);
                     out.liveness_errors.extend(host_jobs.liveness_errors);
                 }
-                Err(error) => out.unreachable.push((host.name.clone(), error)),
+                Err(error) => out.unreachable.push(UnreachableManifestHost {
+                    host: host.name.clone(),
+                    error,
+                }),
             }
         }
-        out.unreachable.sort_by(|a, b| a.0.cmp(&b.0));
+        out.unreachable.sort_by(|a, b| a.host.cmp(&b.host));
         out.unreadable
             .sort_by(|a, b| (&a.host, &a.job_id).cmp(&(&b.host, &b.job_id)));
         out
@@ -380,12 +401,10 @@ impl JobClient<'_> {
         manifest_id: &str,
     ) -> Result<ManifestHostJobs, JobClientError> {
         let report = self.poll_scoped(host, &[], PollScope::All).await?;
-        let mut out = Vec::new();
-        let mut unreadable = Vec::new();
-        let mut liveness_errors = BTreeMap::new();
+        let mut out = ManifestHostJobs::default();
         // The poll line carries the name as `poll_label` leaves it, so that is
         // what it is compared with; the raw name is compared with `meta.json`.
-        let label = crate::job::poll_label(manifest_id);
+        let label = job::poll_label(manifest_id);
         let candidates: Vec<_> = report
             .jobs
             .iter()
@@ -401,81 +420,91 @@ impl JobClient<'_> {
             .collect();
         let reads = self.meta_each(host, &ids).await?;
         for (observation, read) in candidates.into_iter().zip(reads) {
-            let meta = match read {
-                Ok(meta) => meta,
-                // A launch that failed before handoff: never ran, see above.
-                // The raw status, not the reconciled one — reconciliation can
-                // call a launch still in progress `lost`. Only `lost`: that is
-                // the one status the pre-launch cleanup writes, and any other
-                // terminal status without metadata is not a record this path
-                // knows how to have produced.
-                Err(JobClientError::NoSuchJob { .. }) if observation.status == JobStatus::Lost => {
-                    continue;
-                }
-                // A launch the host rebooted under: still `launching` (or
-                // with no status file, which the poll reports as `launching`),
-                // with a start key from another boot. Whatever that directory
-                // started, it did not survive the boot boundary, so it cannot
-                // be running — the same conclusion reconciliation reaches, but
-                // only its boot rule, not its liveness guess, which can call a
-                // launch still in progress `lost`. A same-boot record stays a
-                // refusal: removing the directory is the fix there. So does
-                // one whose process group the poll still sees alive: that is
-                // live evidence the boot rule cannot outweigh — a boot id
-                // misread or rewritten is not a reason to count a running
-                // point as never launched and place it again beside itself.
-                Err(JobClientError::NoSuchJob { .. })
-                    if observation.status == JobStatus::Launching
-                        && !observation.group_alive
-                        && observation.start_key.as_ref().is_some_and(|key| {
-                            crate::job::valid_boot_id(&report.boot_id)
-                                && crate::job::valid_boot_id(&key.boot_id)
-                                && key.boot_id != report.boot_id
-                        }) =>
-                {
-                    continue;
-                }
-                Err(missing @ JobClientError::NoSuchJob { .. }) => {
-                    // Gone, or not written yet? Only the first is safe to skip.
-                    let again = self
-                        .poll_scoped(
-                            host,
-                            std::slice::from_ref(&observation.id),
-                            PollScope::Active,
-                        )
-                        .await?;
-                    if !again.jobs.iter().any(|j| j.id == observation.id) {
-                        continue;
-                    }
-                    unreadable.push(self.unreadable_job(host, &observation.id, missing).await?);
-                    continue;
-                }
-                Err(
-                    broken @ (JobClientError::CorruptMetadata { .. }
-                    | JobClientError::SchemaMismatch { .. }),
-                ) => {
-                    unreadable.push(self.unreadable_job(host, &observation.id, broken).await?);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if meta.manifest_id.as_deref() == Some(manifest_id) {
-                if let Some(error) = &observation.liveness_error {
-                    liveness_errors
-                        .insert((host.name.clone(), observation.id.clone()), error.clone());
-                }
-                out.push((
-                    host.name.clone(),
-                    meta,
-                    observation.reconcile(&report.boot_id),
-                ));
-            }
+            self.collect_manifest_record(host, manifest_id, &report, observation, read, &mut out)
+                .await?;
         }
-        Ok(ManifestHostJobs {
-            jobs: out,
-            unreadable,
-            liveness_errors,
-        })
+        Ok(out)
+    }
+
+    async fn collect_manifest_record(
+        &self,
+        host: &Host,
+        manifest_id: &str,
+        report: &job::PollReport,
+        observation: &JobObservation,
+        read: Result<JobMeta, JobClientError>,
+        out: &mut ManifestHostJobs,
+    ) -> Result<(), JobClientError> {
+        match read {
+            Ok(meta) => {
+                Self::push_matching_manifest_job(host, manifest_id, report, observation, meta, out);
+                Ok(())
+            }
+            Err(missing @ JobClientError::NoSuchJob { .. }) => {
+                self.handle_missing_manifest_record(host, report, observation, missing, out)
+                    .await
+            }
+            Err(
+                broken @ (JobClientError::CorruptMetadata { .. }
+                | JobClientError::SchemaMismatch { .. }),
+            ) => {
+                out.unreadable
+                    .push(self.unreadable_job(host, &observation.id, broken).await?);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn handle_missing_manifest_record(
+        &self,
+        host: &Host,
+        report: &job::PollReport,
+        observation: &JobObservation,
+        missing: JobClientError,
+        out: &mut ManifestHostJobs,
+    ) -> Result<(), JobClientError> {
+        if observation.status == JobStatus::Lost
+            || missing_launch_did_not_survive(observation, report)
+        {
+            return Ok(());
+        }
+        // Gone, or not written yet? Only the first is safe to skip.
+        let again = self
+            .poll_scoped(host, slice::from_ref(&observation.id), PollScope::Active)
+            .await?;
+        if again.jobs.iter().any(|job| job.id == observation.id) {
+            out.unreadable
+                .push(self.unreadable_job(host, &observation.id, missing).await?);
+        }
+        Ok(())
+    }
+
+    fn push_matching_manifest_job(
+        host: &Host,
+        manifest_id: &str,
+        report: &job::PollReport,
+        observation: &JobObservation,
+        meta: JobMeta,
+        out: &mut ManifestHostJobs,
+    ) {
+        if meta.manifest_id.as_deref() != Some(manifest_id) {
+            return;
+        }
+        if let Some(error) = &observation.liveness_error {
+            out.liveness_errors.insert(
+                ManifestJobKey {
+                    host: host.name.clone(),
+                    job_id: observation.id.clone(),
+                },
+                error.clone(),
+            );
+        }
+        out.jobs.push(ManifestJob {
+            host: host.name.clone(),
+            meta,
+            status: observation.reconcile(&report.boot_id),
+        });
     }
 
     /// Names a retained record that could not be read, with the directory an
@@ -512,7 +541,7 @@ impl JobClient<'_> {
     /// Unlike [`Self::find_manifest_strict`] divergent copies are not checked:
     /// the first copy found is the answer, as it is for the lenient search.
     pub async fn find_manifest_counted(&self, hosts: &[Host], manifest_id: &str) -> ManifestSearch {
-        let home = crate::token::home(manifest_id, hosts);
+        let home = token::home(manifest_id, hosts);
         let order = home.into_iter().chain(
             hosts
                 .iter()
@@ -528,13 +557,16 @@ impl JobClient<'_> {
                     };
                 }
                 Ok(None) => {}
-                Err(error) => unanswered.push((host.name.clone(), error)),
+                Err(error) => unanswered.push(UnreachableManifestHost {
+                    host: host.name.clone(),
+                    error,
+                }),
             }
         }
         if unanswered.is_empty() {
             ManifestSearch::Missing
         } else {
-            unanswered.sort_by(|a: &(String, JobClientError), b| a.0.cmp(&b.0));
+            unanswered.sort_by(|a, b| a.host.cmp(&b.host));
             ManifestSearch::Unanswered(unanswered)
         }
     }
@@ -548,16 +580,36 @@ impl JobClient<'_> {
 /// still be another manifest (`"sweep "` and `"sweep"` share one), and a job
 /// with no label predates the field or stopped before writing it; the
 /// metadata read settles both.
-fn may_be_of_manifest(observation: &crate::job::JobObservation, label: Option<&str>) -> bool {
+fn may_be_of_manifest(observation: &JobObservation, label: Option<&str>) -> bool {
     observation
         .manifest
         .as_deref()
         .is_none_or(|manifest| Some(manifest) == label)
 }
 
+/// Whether a missing record belongs to a launch that could not have survived.
+fn missing_launch_did_not_survive(observation: &JobObservation, report: &job::PollReport) -> bool {
+    // A launch the host rebooted under: still `launching` (or with no status
+    // file, which the poll reports as `launching`), with a start key from
+    // another boot. A live process group outweighs the boot rule: that is live
+    // evidence the boot id was misread or rewritten, not a point safe to place
+    // again beside itself.
+    observation.status == JobStatus::Launching
+        && !observation.group_alive
+        && observation.start_key.as_ref().is_some_and(|key| {
+            job::valid_boot_id(&report.boot_id)
+                && job::valid_boot_id(&key.boot_id)
+                && key.boot_id != report.boot_id
+        })
+}
+
+/// One host's contribution to [`ManifestJobs`].
 #[derive(Debug, Default)]
 struct ManifestHostJobs {
-    jobs: Vec<(String, JobMeta, JobStatus)>,
+    /// Matched jobs on this host.
+    jobs: Vec<ManifestJob>,
+    /// Retained jobs on this host whose metadata could not be read.
     unreadable: Vec<UnreadableJob>,
-    liveness_errors: BTreeMap<(String, JobId), String>,
+    /// Liveness diagnostics for matched jobs on this host.
+    liveness_errors: BTreeMap<ManifestJobKey, String>,
 }

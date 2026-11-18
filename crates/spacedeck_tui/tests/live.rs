@@ -14,12 +14,13 @@ use ratatui::backend::TestBackend;
 use spacedeck::Inventory;
 use spacedeck::ssh::{HostKeyPolicy, SshTransport};
 mod common;
-use common::require_private_local_state;
 
-use spacedeck_tui::{App, FleetOps, NativeOps, View};
+use spacedeck::job::JobId;
+use spacedeck_tui::{App, FleetOps, NativeOps, View, view};
+use std::env;
 
 fn live_target_state_root() -> String {
-    format!("/tmp/spacedeck-live-tui-{}", spacedeck::job::JobId::mint())
+    format!("/tmp/spacedeck-live-tui-{}", JobId::mint())
 }
 
 fn live_config_text(addr: &str, state_root: &str) -> String {
@@ -32,7 +33,7 @@ fn live_config_text(addr: &str, state_root: &str) -> String {
 fn live_fixture_config_uses_private_target_root_and_disables_retention() {
     let root = live_target_state_root();
     let id = root.strip_prefix("/tmp/spacedeck-live-tui-").unwrap();
-    spacedeck::job::JobId::parse(id).expect("private target root contains a minted job id");
+    JobId::parse(id).expect("private target root contains a minted job id");
     let (config, inventory) = Inventory::from_toml(&live_config_text("host.example", &root))
         .expect("parse private live fixture config");
     assert_eq!(config.defaults.job_retention_days, 0);
@@ -45,9 +46,7 @@ fn live_fixture_config_uses_private_target_root_and_disables_retention() {
 fn screen(app: &App) -> String {
     let backend = TestBackend::new(110, 24);
     let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
-        .unwrap();
+    terminal.draw(|frame| view::draw(frame, app)).unwrap();
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
         .map(|y| {
@@ -64,8 +63,8 @@ fn screen(app: &App) -> String {
 async fn the_fleet_view_renders_a_real_host() {
     // NativeOps discovers local ring, usage, plan and audit stores. Keep all of
     // them inside the caller's private HOME/XDG/TMP roots before any host IO.
-    require_private_local_state();
-    let addr = std::env::var("SPACEDECK_LIVE_HOST")
+    common::require_private_local_state();
+    let addr = env::var("SPACEDECK_LIVE_HOST")
         .expect("SPACEDECK_LIVE_HOST is required when this ignored test is selected");
     assert!(
         !addr.trim().is_empty(),
@@ -75,10 +74,10 @@ async fn the_fleet_view_renders_a_real_host() {
     let (mut config, inventory) =
         Inventory::from_toml(&live_config_text(&addr, &state_root)).unwrap();
     config.defaults.job_retention_days = 0;
-    let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+    let user = env::var("USER").unwrap_or_else(|_| "root".to_owned());
     let transport =
         SshTransport::from_user_config(user).with_host_key_policy(HostKeyPolicy::Strict);
-    let ops = NativeOps::new(config, inventory, transport).unwrap();
+    let ops = NativeOps::try_new(config, inventory, transport).unwrap();
 
     let mut app = App::new(ops.sync_profiles());
     let hosts = ops.fleet().await.unwrap();

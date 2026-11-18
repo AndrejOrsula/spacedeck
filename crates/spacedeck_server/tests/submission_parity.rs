@@ -9,33 +9,64 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+#[cfg(target_os = "linux")]
+use std::time::SystemTime;
+#[cfg(target_os = "linux")]
+use std::time::UNIX_EPOCH;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use rmcp::ClientServiceExt as _;
+#[cfg(target_os = "linux")]
+use rmcp::model::ReadResourceRequestParams;
+#[cfg(target_os = "linux")]
+use rmcp::model::ResourceContents;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
 };
-#[cfg(target_os = "linux")]
-use rmcp::model::{ReadResourceRequestParams, ResourceContents};
-use rmcp::service::ClientLifecycleMode;
+use rmcp::service::{ClientLifecycleMode, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientServiceExt as _, RoleClient};
 use spacedeck::audit::AuditLog;
+#[cfg(target_os = "linux")]
+use spacedeck::jobs::run;
+#[cfg(target_os = "linux")]
+use spacedeck::launch::PollScope;
+use spacedeck::ledger::Ledger;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::token::TokenAuthority;
 #[cfg(target_os = "linux")]
 use spacedeck::usage::UsageCounter;
 use spacedeck::{HostTransport, Inventory};
-use spacedeck_server::Spacedeck;
+#[cfg(target_os = "linux")]
+use spacedeck_server::resources;
+use spacedeck_server::{Spacedeck, http};
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
+use std::fs::{DirBuilder, Permissions};
+#[cfg(target_os = "linux")]
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::thread;
+use std::{env, fs, path, process};
+use tokio::net::TcpListener;
+#[cfg(target_os = "linux")]
+use tokio::task::JoinHandle;
+use tokio::time;
 use tower::ServiceExt as _;
 
 const API_TOKEN: &str = "submission-parity-api-token";
@@ -55,8 +86,8 @@ const RESOURCE_STDOUT: &str = "r26-public-stdout\n";
 const RESOURCE_STDERR: &str = "r26-public-stderr\n";
 static FIXTURE_SERIAL: AtomicU64 = AtomicU64::new(0);
 
-fn create_private_directory(path: &std::path::Path) {
-    let mut builder = std::fs::DirBuilder::new();
+fn create_private_directory(path: &Path) {
+    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -88,10 +119,10 @@ impl Fixture {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
         let mut root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-submission-parity-{}-{serial}",
-            std::process::id()
+            process::id()
         ));
         if !root.is_absolute() {
-            root = std::env::current_dir()
+            root = env::current_dir()
                 .expect("fixture current directory")
                 .join(root);
         }
@@ -108,7 +139,7 @@ impl Fixture {
         );
         let (mut config, inventory) = Inventory::from_toml(&config_text).expect("fixture config");
         config.token_authority = Some(
-            TokenAuthority::new("target", local_machine_id(), "submission-parity")
+            TokenAuthority::try_new("target", local_machine_id(), "submission-parity")
                 .expect("fixture authority"),
         );
         let manifest = format!(
@@ -185,7 +216,7 @@ impl Fixture {
     }
 
     fn marker_lines(&self) -> Vec<String> {
-        std::fs::read_to_string(&self.marker)
+        fs::read_to_string(&self.marker)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -193,7 +224,7 @@ impl Fixture {
     }
 
     fn ledger_lines(&self) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&self.ledger)
+        fs::read_to_string(&self.ledger)
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str(line).expect("scratch ledger entry"))
@@ -203,7 +234,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -241,16 +272,13 @@ impl ResourceFixture {
             .as_nanos();
         let root = base.join(format!(
             "sd-r26-resource-{}-{serial}-{nonce}",
-            std::process::id()
+            process::id()
         ));
-        let release = base.join(format!(
-            "sd-r26-release-{}-{serial}-{nonce}",
-            std::process::id()
-        ));
+        let release = base.join(format!("sd-r26-release-{}-{serial}-{nonce}", process::id()));
         assert!(!root.exists(), "fixture root already exists");
         assert!(!release.exists(), "release marker already exists");
         mkdir_0700(&root);
-        let xdg_state = std::env::var_os("XDG_STATE_HOME")
+        let xdg_state = env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .expect("fixture requires private XDG_STATE_HOME");
         assert!(
@@ -284,7 +312,7 @@ impl ResourceFixture {
         let (mut config, inventory) =
             Inventory::from_toml(&config_text).expect("resource fixture config");
         config.token_authority = Some(
-            TokenAuthority::new("target", machine_id, "r26-resource-projection")
+            TokenAuthority::try_new("target", machine_id, "r26-resource-projection")
                 .expect("resource fixture authority"),
         );
         let deck = Spacedeck::new_with_transport(
@@ -308,20 +336,20 @@ impl ResourceFixture {
         ] {
             let path = outer.join(name);
             let (contents, mode, owned) = if path.exists() {
-                let existing = std::fs::read(&path).expect("existing outer sentinel");
+                let existing = fs::read(&path).expect("existing outer sentinel");
                 assert!(
                     existing.is_empty(),
                     "existing outer sentinel is not empty: {name}"
                 );
-                let mode = std::fs::metadata(&path)
+                let mode = fs::metadata(&path)
                     .expect("existing outer sentinel metadata")
                     .permissions()
                     .mode()
                     & 0o777;
                 (existing, mode, false)
             } else {
-                std::fs::write(&path, contents).expect("outer sentinel");
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                fs::write(&path, contents).expect("outer sentinel");
+                fs::set_permissions(&path, Permissions::from_mode(0o600))
                     .expect("outer sentinel mode");
                 (contents.to_vec(), 0o600, true)
             };
@@ -425,7 +453,7 @@ impl ResourceFixture {
     fn assert_outer_sentinels(&self) {
         for sentinel in &self.outer_sentinels {
             assert_private_mode(&sentinel.path, sentinel.mode);
-            let actual = std::fs::read(&sentinel.path).expect("outer sentinel");
+            let actual = fs::read(&sentinel.path).expect("outer sentinel");
             assert_eq!(
                 actual.as_slice(),
                 sentinel.contents.as_slice(),
@@ -436,7 +464,7 @@ impl ResourceFixture {
     }
 
     fn release_and_wait(&self) {
-        std::fs::write(&self.release, b"release\n").expect("release marker");
+        fs::write(&self.release, b"release\n").expect("release marker");
         let deadline = Instant::now() + Duration::from_secs(40);
         let not_before = Instant::now() + Duration::from_secs(1);
         loop {
@@ -444,7 +472,7 @@ impl ResourceFixture {
                 break;
             }
             assert!(Instant::now() < deadline, "target job did not quiesce");
-            std::thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(25));
         }
         assert!(target_quiesced(&self.state_root), "target job still live");
     }
@@ -461,7 +489,7 @@ impl ResourceFixture {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let report = client
-                .poll_scoped(host, &[], spacedeck::launch::PollScope::All)
+                .poll_scoped(host, &[], PollScope::All)
                 .await
                 .expect("terminal target poll");
             if let Some(observation) = report
@@ -484,7 +512,7 @@ impl ResourceFixture {
                 "terminal target poll did not prove quiescence: {:?}",
                 report.jobs
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            time::sleep(Duration::from_millis(25)).await;
         }
     }
 }
@@ -492,7 +520,7 @@ impl ResourceFixture {
 #[cfg(target_os = "linux")]
 impl Drop for ResourceFixture {
     fn drop(&mut self) {
-        let _ = std::fs::write(&self.release, b"release\n");
+        let _ = fs::write(&self.release, b"release\n");
         let deadline = Instant::now() + Duration::from_secs(40);
         let mut quiesced = false;
         while Instant::now() < deadline {
@@ -500,19 +528,19 @@ impl Drop for ResourceFixture {
                 quiesced = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(25));
         }
         if quiesced && !processes_reference_path(&self.root) {
-            let _ = std::fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.root);
             for sentinel in &self.outer_sentinels {
                 if sentinel.owned {
-                    let _ = std::fs::remove_file(&sentinel.path);
+                    let _ = fs::remove_file(&sentinel.path);
                 }
             }
             if self.outer_owned {
-                let _ = std::fs::remove_dir(&self.outer);
+                let _ = fs::remove_dir(&self.outer);
             }
-            let _ = std::fs::remove_file(&self.release);
+            let _ = fs::remove_file(&self.release);
         } else {
             eprintln!(
                 "fixture retained uncertain target state at {}",
@@ -523,8 +551,8 @@ impl Drop for ResourceFixture {
 }
 
 #[cfg(target_os = "linux")]
-fn mkdir_0700(path: &std::path::Path) {
-    let mut builder = std::fs::DirBuilder::new();
+fn mkdir_0700(path: &Path) {
+    let mut builder = DirBuilder::new();
     builder.mode(0o700);
     builder.create(path).expect("private directory");
 }
@@ -534,13 +562,13 @@ fn mkdir_0700(path: &std::path::Path) {
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
 #[cfg(target_os = "linux")]
-fn write_executable(path: &std::path::Path, text: &str) {
+fn write_executable(path: &Path, text: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = path::PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -552,19 +580,19 @@ fn write_executable(path: &std::path::Path, text: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
 #[cfg(target_os = "linux")]
-fn shell_quote(value: impl AsRef<std::ffi::OsStr>) -> String {
+fn shell_quote(value: impl AsRef<OsStr>) -> String {
     let text = value.as_ref().to_string_lossy();
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 #[cfg(target_os = "linux")]
-fn assert_private_mode(path: &std::path::Path, mode: u32) {
-    let actual = std::fs::metadata(path)
+fn assert_private_mode(path: &Path, mode: u32) {
+    let actual = fs::metadata(path)
         .unwrap_or_else(|error| panic!("metadata {}: {error}", path.display()))
         .permissions()
         .mode()
@@ -585,7 +613,7 @@ fn assert_no_secret(text: &str, label: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn target_quiesced(state_root: &std::path::Path) -> bool {
+fn target_quiesced(state_root: &Path) -> bool {
     directory_empty_or_missing(&state_root.join("active"))
         && directory_tree_empty_or_missing(&state_root.join("slots"))
         && directory_tree_empty_or_missing(&state_root.join("claims"))
@@ -593,19 +621,19 @@ fn target_quiesced(state_root: &std::path::Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn directory_empty_or_missing(path: &std::path::Path) -> bool {
-    match std::fs::read_dir(path) {
+fn directory_empty_or_missing(path: &Path) -> bool {
+    match fs::read_dir(path) {
         Ok(mut entries) => entries.next().is_none(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => true,
         Err(_) => false,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn directory_tree_empty_or_missing(path: &std::path::Path) -> bool {
-    let entries = match std::fs::read_dir(path) {
+fn directory_tree_empty_or_missing(path: &Path) -> bool {
+    let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if error.kind() == ErrorKind::NotFound => return true,
         Err(_) => return false,
     };
     for entry in entries {
@@ -625,10 +653,10 @@ fn directory_tree_empty_or_missing(path: &std::path::Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn target_processes_absent(jobs_root: &std::path::Path) -> bool {
-    let entries = match std::fs::read_dir(jobs_root) {
+fn target_processes_absent(jobs_root: &Path) -> bool {
+    let entries = match fs::read_dir(jobs_root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if error.kind() == ErrorKind::NotFound => return true,
         Err(_) => return false,
     };
     for entry in entries {
@@ -644,8 +672,8 @@ fn target_processes_absent(jobs_root: &std::path::Path) -> bool {
         // supervisor publishes the terminal record and removes the active
         // index. Retained identities are then checked against /proc so a
         // positive number alone cannot be mistaken for process quiescence.
-        let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
-        let controller = std::fs::read_to_string(path.join("controller_state")).unwrap_or_default();
+        let status = fs::read_to_string(path.join("status")).unwrap_or_default();
+        let controller = fs::read_to_string(path.join("controller_state")).unwrap_or_default();
         let Some(pgid) = identity(&path.join("pgid")) else {
             return false;
         };
@@ -674,17 +702,17 @@ fn target_processes_absent(jobs_root: &std::path::Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn identity(path: &std::path::Path) -> Option<u32> {
-    let raw = std::fs::read_to_string(path).ok()?;
+fn identity(path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(path).ok()?;
     let pid = raw.trim().parse::<u32>().ok()?;
     (pid > 0).then_some(pid)
 }
 
 #[cfg(target_os = "linux")]
-fn optional_identity(path: &std::path::Path) -> Result<Option<u32>, ()> {
-    let raw = match std::fs::read_to_string(path) {
+fn optional_identity(path: &Path) -> Result<Option<u32>, ()> {
+    let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
     };
     let pid = raw.trim().parse::<u32>().map_err(|_| ())?;
@@ -697,7 +725,7 @@ fn optional_identity(path: &std::path::Path) -> Result<Option<u32>, ()> {
 #[cfg(target_os = "linux")]
 fn proc_record(pid: u32) -> Result<Option<spacedeck_test_support::ProcStat>, ()> {
     let path = format!("/proc/{pid}/stat");
-    let raw = match std::fs::read(path) {
+    let raw = match fs::read(path) {
         Ok(raw) => raw,
         Err(error) if spacedeck_test_support::process_gone(&error) => return Ok(None),
         Err(_) => return Err(()),
@@ -718,7 +746,7 @@ fn process_identity_absent(pid: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn process_group_absent(pgid: u32) -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
+    let Ok(entries) = fs::read_dir("/proc") else {
         return false;
     };
     for entry in entries {
@@ -740,8 +768,8 @@ fn process_group_absent(pgid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn processes_reference_path(root: &std::path::Path) -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
+fn processes_reference_path(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
         return true;
     };
     let needle = root.as_os_str().as_encoded_bytes();
@@ -759,7 +787,7 @@ fn processes_reference_path(root: &std::path::Path) -> bool {
         {
             continue;
         }
-        let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let cmdline = match fs::read(format!("/proc/{pid}/cmdline")) {
             Ok(bytes) => bytes,
             Err(error) if spacedeck_test_support::process_gone(&error) => continue,
             Err(_) => return true,
@@ -767,7 +795,7 @@ fn processes_reference_path(root: &std::path::Path) -> bool {
         if cmdline.windows(needle.len()).any(|window| window == needle) {
             return true;
         }
-        if std::fs::read_link(format!("/proc/{pid}/cwd"))
+        if fs::read_link(format!("/proc/{pid}/cwd"))
             .ok()
             .is_some_and(|cwd| cwd.starts_with(root))
         {
@@ -778,10 +806,10 @@ fn processes_reference_path(root: &std::path::Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn child_resource_roots_quiesced(tmp: &std::path::Path) -> bool {
-    let entries = match std::fs::read_dir(tmp) {
+fn child_resource_roots_quiesced(tmp: &Path) -> bool {
+    let entries = match fs::read_dir(tmp) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if error.kind() == ErrorKind::NotFound => return true,
         Err(_) => return false,
     };
     for entry in entries {
@@ -817,12 +845,12 @@ fn resource_text(contents: &[ResourceContents]) -> String {
 
 #[cfg(target_os = "linux")]
 async fn mcp_tool_json(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<rmcp::RoleClient, ClientConfig>,
     name: &str,
     arguments: serde_json::Value,
 ) -> serde_json::Value {
     let arguments = arguments.as_object().expect("MCP object arguments").clone();
-    let answer = tokio::time::timeout(
+    let answer = time::timeout(
         Duration::from_secs(5),
         client.call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(arguments)),
     )
@@ -837,7 +865,7 @@ async fn mcp_tool_json(
 
 #[cfg(target_os = "linux")]
 struct ResourceServer {
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -861,14 +889,14 @@ impl Drop for ResourceServer {
 
 fn local_machine_id() -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();
             }
         }
     }
-    let output = std::process::Command::new("uname")
+    let output = Command::new("uname")
         .arg("-n")
         .output()
         .expect("uname target identity");
@@ -880,10 +908,7 @@ fn local_machine_id() -> String {
     value
 }
 
-async fn rest_submit(
-    app: &axum::Router,
-    request: Request<Body>,
-) -> (StatusCode, serde_json::Value) {
+async fn rest_submit(app: &Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
     let response = app.clone().oneshot(request).await.expect("REST response");
     let status = response.status();
     let bytes = response
@@ -923,9 +948,8 @@ fn resume_request(
         .expect("resume request")
 }
 
-async fn connect_mcp(uri: &str) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
-    let mut config =
-        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(uri);
+async fn connect_mcp(uri: &str) -> RunningService<RoleClient, ClientConfig> {
+    let mut config = StreamableHttpClientTransportConfig::with_uri(uri);
     config.auth_header = Some(API_TOKEN.to_owned());
     let transport = StreamableHttpClientTransport::from_config(config);
     let mut info = ClientConfig::new(
@@ -944,7 +968,7 @@ async fn connect_mcp(uri: &str) -> rmcp::service::RunningService<rmcp::RoleClien
 }
 
 async fn mcp_submit(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     arguments: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Value {
     let answer = client
@@ -997,7 +1021,7 @@ fn assert_already_done(body: &serde_json::Value) -> String {
     owner.to_owned()
 }
 
-async fn assert_one_target_job_set(fixture: &Fixture, app: &axum::Router) {
+async fn assert_one_target_job_set(fixture: &Fixture, app: &Router) {
     assert_target_job_set(fixture, app, MANIFEST_ID, &["first", "second"]).await;
     let entries = fixture.ledger_lines();
     assert_eq!(entries.len(), 2, "production injected ledger: {entries:?}");
@@ -1006,7 +1030,7 @@ async fn assert_one_target_job_set(fixture: &Fixture, app: &axum::Router) {
 
 async fn assert_target_job_set(
     fixture: &Fixture,
-    app: &axum::Router,
+    app: &Router,
     manifest_id: &str,
     expected_marker: &[&str],
 ) {
@@ -1018,7 +1042,7 @@ async fn assert_target_job_set(
         if fixture.marker_lines() == expected_marker {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(fixture.marker_lines(), expected_marker);
     let (status, body) = rest_submit(
@@ -1043,7 +1067,7 @@ async fn assert_target_job_set(
 #[tokio::test]
 async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
     let fixture = Fixture::new();
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let token = "rest-then-mcp-token";
 
     let (status, first) = rest_submit(&app, fixture.rest_request(token)).await;
@@ -1056,7 +1080,7 @@ async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
     assert_eq!(assert_run_id(&rest_retry), first_run_id, "{rest_retry}");
     let rest_owner = assert_already_done(&rest_retry);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("MCP listener");
     let uri = format!("http://{}/mcp", listener.local_addr().expect("MCP address"));
@@ -1074,7 +1098,7 @@ async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
 
     assert_one_target_job_set(
         &fixture,
-        &spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned()),
+        &http::router(fixture.deck.clone(), API_TOKEN.to_owned()),
     )
     .await;
 }
@@ -1086,10 +1110,7 @@ fn resource_projection_child_root() -> (PathBuf, PathBuf) {
         .duration_since(UNIX_EPOCH)
         .expect("child clock")
         .as_nanos();
-    let root = base.join(format!(
-        "sd-r26-resource-child-{}-{nonce}",
-        std::process::id()
-    ));
+    let root = base.join(format!("sd-r26-resource-child-{}-{nonce}", process::id()));
     assert!(!root.exists(), "child root already exists");
     mkdir_0700(&root);
     for name in ["home", "state", "config", "cache", "tmp"] {
@@ -1099,8 +1120,8 @@ fn resource_projection_child_root() -> (PathBuf, PathBuf) {
     mkdir_0700(&outer);
     for name in ["audit.jsonl", "usage.tsv", "ledger.jsonl"] {
         let path = outer.join(name);
-        std::fs::write(&path, []).expect("child outer sentinel");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        fs::write(&path, []).expect("child outer sentinel");
+        fs::set_permissions(&path, Permissions::from_mode(0o600))
             .expect("child outer sentinel mode");
     }
     (root, outer)
@@ -1109,31 +1130,29 @@ fn resource_projection_child_root() -> (PathBuf, PathBuf) {
 #[cfg(target_os = "linux")]
 fn run_resource_projection_child() {
     let (root, outer) = resource_projection_child_root();
-    let mut child = std::process::Command::new(
-        std::env::current_exe().expect("submission parity test executable"),
-    )
-    .args([
-        "--exact",
-        "rest_mcp_resource_managed_secret_projection",
-        "--nocapture",
-    ])
-    .env_clear()
-    .env("SPACEDECK_Z5_CHILD", "1")
-    .env("SPACEDECK_Z5_CHILD_MARKER", root.join("child-completed"))
-    .env("HOME", root.join("home"))
-    .env("XDG_STATE_HOME", root.join("state"))
-    .env("XDG_CONFIG_HOME", root.join("config"))
-    .env("XDG_CACHE_HOME", root.join("cache"))
-    .env("TMPDIR", root.join("tmp"))
-    .env("PATH", "/usr/bin:/bin")
-    .env("LC_ALL", "C.UTF-8")
-    .env("LANG", "C.UTF-8")
-    .env("RUST_BACKTRACE", "0")
-    .spawn()
-    .unwrap_or_else(|error| {
-        let _ = std::fs::remove_dir_all(&root);
-        panic!("run isolated resource regression: {error}");
-    });
+    let mut child = Command::new(env::current_exe().expect("submission parity test executable"))
+        .args([
+            "--exact",
+            "rest_mcp_resource_managed_secret_projection",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("SPACEDECK_Z5_CHILD", "1")
+        .env("SPACEDECK_Z5_CHILD_MARKER", root.join("child-completed"))
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C.UTF-8")
+        .env("LANG", "C.UTF-8")
+        .env("RUST_BACKTRACE", "0")
+        .spawn()
+        .unwrap_or_else(|error| {
+            let _ = fs::remove_dir_all(&root);
+            panic!("run isolated resource regression: {error}");
+        });
     let child_deadline = Instant::now() + Duration::from_secs(90);
     let status = loop {
         match child.try_wait() {
@@ -1147,10 +1166,10 @@ fn run_resource_projection_child() {
                         "timed-out child retained live target state under {}",
                         root.display()
                     );
-                    let _ = std::fs::remove_dir_all(&root);
+                    let _ = fs::remove_dir_all(&root);
                     panic!("isolated resource regression timed out");
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(25));
             }
             Err(error) => {
                 let _ = child.kill();
@@ -1160,7 +1179,7 @@ fn run_resource_projection_child() {
                     "child wait failed with live target state under {}: {error}",
                     root.display()
                 );
-                let _ = std::fs::remove_dir_all(&root);
+                let _ = fs::remove_dir_all(&root);
                 panic!("child wait failed: {error}");
             }
         }
@@ -1172,7 +1191,7 @@ fn run_resource_projection_child() {
         let path = outer.join(name);
         assert_private_mode(&path, 0o600);
         assert!(
-            std::fs::read(&path)
+            fs::read(&path)
                 .expect("child outer sentinel read")
                 .is_empty(),
             "child outer sentinel changed: {}",
@@ -1185,8 +1204,8 @@ fn run_resource_projection_child() {
         "child retained live target state under {}",
         root.display()
     );
-    let child_marker = std::fs::read(root.join("child-completed")).unwrap_or_default();
-    std::fs::remove_dir_all(&root).expect("child root cleanup");
+    let child_marker = fs::read(root.join("child-completed")).unwrap_or_default();
+    fs::remove_dir_all(&root).expect("child root cleanup");
     assert!(status.success(), "isolated resource regression failed");
     assert_eq!(
         child_marker, b"resource-projection-assertions-passed\n",
@@ -1196,60 +1215,57 @@ fn run_resource_projection_child() {
 
 #[tokio::test]
 async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
-    if std::env::var_os("SPACEDECK_Z5_CHILD").is_none() {
+    if env::var_os("SPACEDECK_Z5_CHILD").is_none() {
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-submission-parity-ambient-{}",
-            std::process::id()
+            process::id()
         ));
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root);
         for directory in ["home", "state", "config", "cache", "tmp"] {
-            std::fs::create_dir_all(root.join(directory)).expect("ambient regression root");
-            std::fs::set_permissions(root.join(directory), std::fs::Permissions::from_mode(0o700))
+            fs::create_dir_all(root.join(directory)).expect("ambient regression root");
+            fs::set_permissions(root.join(directory), Permissions::from_mode(0o700))
                 .expect("restrict ambient regression directory");
         }
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        fs::set_permissions(&root, Permissions::from_mode(0o700))
             .expect("restrict ambient regression root");
-        let status = std::process::Command::new(
-            std::env::current_exe().expect("submission parity test executable"),
-        )
-        .args([
-            "--exact",
-            "submit_without_an_injected_ledger_writes_no_ledger_record",
-            "--nocapture",
-        ])
-        .env("SPACEDECK_Z5_CHILD", "1")
-        .env("SPACEDECK_Z5_CHILD_MARKER", root.join("child-completed"))
-        .env("HOME", root.join("home"))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("TMPDIR", root.join("tmp"))
-        .status()
-        .expect("run isolated no-ledger regression");
+        let status = Command::new(env::current_exe().expect("submission parity test executable"))
+            .args([
+                "--exact",
+                "submit_without_an_injected_ledger_writes_no_ledger_record",
+                "--nocapture",
+            ])
+            .env("SPACEDECK_Z5_CHILD", "1")
+            .env("SPACEDECK_Z5_CHILD_MARKER", root.join("child-completed"))
+            .env("HOME", root.join("home"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("TMPDIR", root.join("tmp"))
+            .status()
+            .expect("run isolated no-ledger regression");
         assert!(status.success(), "isolated no-ledger regression failed");
         assert_eq!(
-            std::fs::read(root.join("child-completed")).unwrap_or_default(),
+            fs::read(root.join("child-completed")).unwrap_or_default(),
             b"no-ledger-assertions-passed\n",
             "isolated no-ledger child assertions did not run"
         );
-        let _ = std::fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root);
         return;
     }
 
     let fixture = Fixture::new_without_ledger();
-    let state_root = std::path::PathBuf::from(
-        std::env::var_os("XDG_STATE_HOME").expect("private XDG state root"),
-    );
+    let state_root =
+        path::PathBuf::from(env::var_os("XDG_STATE_HOME").expect("private XDG state root"));
     assert!(
-        std::fs::read_dir(&state_root)
+        fs::read_dir(&state_root)
             .expect("read private XDG state root")
             .next()
             .is_none(),
         "ambient XDG state is not empty before the test"
     );
-    let ambient = spacedeck::ledger::Ledger::default_path().expect("private XDG state root");
+    let ambient = Ledger::default_path().expect("private XDG state root");
     assert!(!ambient.exists(), "ambient ledger exists before the test");
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
 
     let (status, body) = rest_submit(&app, fixture.rest_request("without-ledger-token")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1257,14 +1273,14 @@ async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
     assert!(fixture.ledger_lines().is_empty());
     assert!(!ambient.exists(), "a no-ledger submit discovered XDG state");
     assert!(
-        std::fs::read_dir(state_root)
+        fs::read_dir(state_root)
             .expect("read private XDG state root after submit")
             .next()
             .is_none(),
         "a no-ledger submit created ambient XDG state"
     );
-    std::fs::write(
-        std::env::var_os("SPACEDECK_Z5_CHILD_MARKER").unwrap(),
+    fs::write(
+        env::var_os("SPACEDECK_Z5_CHILD_MARKER").unwrap(),
         b"no-ledger-assertions-passed\n",
     )
     .unwrap();
@@ -1273,8 +1289,8 @@ async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
 #[tokio::test]
 async fn mcp_retry_and_rest_retry_share_one_durable_submission() {
     let fixture = Fixture::new();
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("MCP listener");
     let uri = format!("http://{}/mcp", listener.local_addr().expect("MCP address"));
@@ -1291,7 +1307,7 @@ async fn mcp_retry_and_rest_retry_share_one_durable_submission() {
     assert_eq!(assert_run_id(&mcp_retry), first_run_id, "{mcp_retry}");
     let mcp_owner = assert_already_done(&mcp_retry);
 
-    let rest_app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let rest_app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let (status, rest_retry) = rest_submit(&rest_app, fixture.rest_request(token)).await;
     assert_eq!(status, StatusCode::OK, "{rest_retry}");
     assert_eq!(assert_run_id(&rest_retry), first_run_id, "{rest_retry}");
@@ -1304,7 +1320,7 @@ async fn mcp_retry_and_rest_retry_share_one_durable_submission() {
     let _ = server.await;
 }
 
-async fn submit_two_independent_runs(fixture: &Fixture, app: &axum::Router) -> (String, String) {
+async fn submit_two_independent_runs(fixture: &Fixture, app: &Router) -> (String, String) {
     let (status, first) = rest_submit(app, fixture.rest_request("independent-run-one")).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     let first_run_id = assert_run_id(&first).to_owned();
@@ -1318,7 +1334,7 @@ async fn submit_two_independent_runs(fixture: &Fixture, app: &axum::Router) -> (
     (first_run_id, second_run_id)
 }
 
-async fn assert_resume_selector_is_ambiguous(app: &axum::Router, expected_run_ids: &[&str]) {
+async fn assert_resume_selector_is_ambiguous(app: &Router, expected_run_ids: &[&str]) {
     let request = Request::builder()
         .uri("/api/v1/resume")
         .method("POST")
@@ -1344,7 +1360,7 @@ async fn assert_resume_selector_is_ambiguous(app: &axum::Router, expected_run_id
     }
 }
 
-async fn assert_unknown_resume_run_is_not_found(app: &axum::Router) {
+async fn assert_unknown_resume_run_is_not_found(app: &Router) {
     let request = Request::builder()
         .uri("/api/v1/resume")
         .method("POST")
@@ -1367,7 +1383,7 @@ async fn assert_unknown_resume_run_is_not_found(app: &axum::Router) {
 
 async fn assert_changed_catalog_approval_is_spent(
     fixture: &Fixture,
-    app: &axum::Router,
+    app: &Router,
     first_run_id: &str,
     second_run_id: &str,
     third_run_id: &str,
@@ -1389,11 +1405,7 @@ async fn assert_changed_catalog_approval_is_spent(
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{changed_catalog}");
     assert_eq!(changed_catalog["code"], "plan_refused", "{changed_catalog}");
-    let diagnostic = changed_catalog
-        .to_string()
-        .chars()
-        .take(2_048)
-        .collect::<String>();
+    let diagnostic: String = changed_catalog.to_string().chars().take(2_048).collect();
     assert!(
         changed_catalog["error"]
             .as_str()
@@ -1424,7 +1436,7 @@ async fn assert_changed_catalog_approval_is_spent(
 #[tokio::test]
 async fn resume_requires_a_stable_run_selector_when_manifest_has_multiple_runs() {
     let fixture = Fixture::new();
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let (first_run_id, second_run_id) = submit_two_independent_runs(&fixture, &app).await;
     assert_resume_selector_is_ambiguous(&app, &[first_run_id.as_str(), second_run_id.as_str()])
         .await;
@@ -1498,7 +1510,7 @@ async fn resume_requires_a_stable_run_selector_when_manifest_has_multiple_runs()
 #[tokio::test]
 async fn a_name_only_resume_plan_confirms_with_its_resolved_run_id() {
     let fixture = Fixture::new();
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let (status, submitted) = rest_submit(&app, fixture.rest_request("name-only-resume")).await;
     assert_eq!(status, StatusCode::OK, "{submitted}");
     let submitted_run_id = assert_run_id(&submitted).to_owned();
@@ -1532,7 +1544,7 @@ async fn a_legacy_manifest_is_readable_but_cannot_authorize_resume_placement() {
         .await
         .expect("write legacy name-path manifest in private fixture state");
 
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let request = Request::builder()
         .uri("/api/v1/resume")
         .method("POST")
@@ -1559,7 +1571,7 @@ async fn a_legacy_manifest_is_readable_but_cannot_authorize_resume_placement() {
 async fn rest_and_mcp_gang_retry_share_one_durable_submission() {
     let fixture = Fixture::new();
     let manifest = fixture.gang_manifest();
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let token = "gang-rest-then-mcp-token";
 
     let (status, first) =
@@ -1572,7 +1584,7 @@ async fn rest_and_mcp_gang_retry_share_one_durable_submission() {
     assert_eq!(status, StatusCode::OK, "{rest_retry}");
     let rest_owner = assert_already_done(&rest_retry);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("MCP listener");
     let uri = format!("http://{}/mcp", listener.local_addr().expect("MCP address"));
@@ -1588,7 +1600,7 @@ async fn rest_and_mcp_gang_retry_share_one_durable_submission() {
     let mcp_owner = assert_already_done(&mcp_retry);
     assert_eq!(mcp_owner, rest_owner);
 
-    let rest_app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let rest_app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     assert_target_job_set(&fixture, &rest_app, GANG_MANIFEST_ID, &["gang"]).await;
     client.cancel().await.ok();
     server.abort();
@@ -1599,13 +1611,13 @@ async fn rest_and_mcp_gang_retry_share_one_durable_submission() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn rest_mcp_resource_managed_secret_projection() {
-    if std::env::var_os("SPACEDECK_Z5_CHILD").is_none() {
+    if env::var_os("SPACEDECK_Z5_CHILD").is_none() {
         run_resource_projection_child();
         return;
     }
     let fixture = ResourceFixture::new();
-    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let app = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("MCP listener");
     let uri = format!("http://{}/mcp", listener.local_addr().expect("MCP address"));
@@ -1614,7 +1626,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
             let _ = axum::serve(listener, app).await;
         })),
     };
-    let client = tokio::time::timeout(Duration::from_secs(5), connect_mcp(&uri))
+    let client = time::timeout(Duration::from_secs(5), connect_mcp(&uri))
         .await
         .expect("MCP handshake timeout");
 
@@ -1659,7 +1671,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
     assert_no_secret(&schema_text, "MCP schema resource");
 
     let token = "r26-resource-token";
-    let app_for_plan = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let app_for_plan = http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let (status, refused_run_id) = rest_submit(
         &app_for_plan,
         fixture.rest_submit_request("caller-chosen-run", None, None, Some(&"f".repeat(64))),
@@ -1774,7 +1786,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
             Instant::now() < active_deadline,
             "active REST observation timeout"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        time::sleep(Duration::from_millis(25)).await;
     };
     assert_no_secret(&rest_jobs.to_string(), "REST jobs");
     assert_no_secret(&rest_detail.to_string(), "REST job detail");
@@ -1848,9 +1860,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
     assert_no_secret(&mcp_logs.to_string(), "MCP job logs");
     assert_eq!(mcp_logs["text"], rest_logs["text"], "{mcp_logs}");
     let mcp_log_resource = client
-        .read_resource(ReadResourceRequestParams::new(
-            spacedeck_server::resources::log_uri(&job_id),
-        ))
+        .read_resource(ReadResourceRequestParams::new(resources::log_uri(&job_id)))
         .await
         .expect("active job log resource");
     let mcp_log_resource_json =
@@ -1869,7 +1879,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
     else {
         panic!("active job log resource was not text")
     };
-    assert_eq!(uri, &spacedeck_server::resources::log_uri(&job_id));
+    assert_eq!(uri, &resources::log_uri(&job_id));
     assert_eq!(mime_type.as_deref(), Some("text/plain"));
     let mcp_log_resource_text = text.clone();
     assert_no_secret(&mcp_log_resource_text, "MCP active job log resource");
@@ -1905,7 +1915,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
 
     fixture.release_and_wait();
     assert_eq!(
-        std::fs::read_to_string(&fixture.receipt).expect("private receipt"),
+        fs::read_to_string(&fixture.receipt).expect("private receipt"),
         RESOURCE_SECRET
     );
     assert_private_mode(&fixture.receipt, 0o600);
@@ -1932,7 +1942,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
             Instant::now() < terminal_deadline,
             "terminal observation timeout"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        time::sleep(Duration::from_millis(25)).await;
     };
     assert_eq!(terminal_detail["status"], "exited:0", "{terminal_detail}");
     assert_no_secret(&terminal_detail.to_string(), "REST terminal detail");
@@ -1958,7 +1968,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
         .expect("ledger observation job id")
         .to_owned();
     assert_eq!(
-        std::fs::read_to_string(&fixture.ledger_receipt).expect("private ledger receipt"),
+        fs::read_to_string(&fixture.ledger_receipt).expect("private ledger receipt"),
         RESOURCE_SECRET
     );
     assert_private_mode(&fixture.ledger_receipt, 0o600);
@@ -1966,7 +1976,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
     let ledger_env_path = ledger_job_dir.join("env");
     assert_private_mode(&ledger_job_dir, 0o700);
     assert_private_mode(&ledger_env_path, 0o600);
-    let ledger_env_bytes = std::fs::read(&ledger_env_path).expect("ledger private env");
+    let ledger_env_bytes = fs::read(&ledger_env_path).expect("ledger private env");
     assert!(
         ledger_env_bytes
             .windows(RESOURCE_SECRET_B64.len())
@@ -1976,7 +1986,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
         if entry.file_name().is_some_and(|name| name == "env") {
             continue;
         }
-        let bytes = std::fs::read(&entry).expect("ledger target command record");
+        let bytes = fs::read(&entry).expect("ledger target command record");
         assert!(
             !bytes
                 .windows(RESOURCE_SECRET.len())
@@ -2067,15 +2077,15 @@ async fn rest_mcp_resource_managed_secret_projection() {
         }
     }
 
-    let audit = std::fs::read_to_string(fixture.root.join("audit.jsonl")).expect("injected audit");
+    let audit = fs::read_to_string(fixture.root.join("audit.jsonl")).expect("injected audit");
     assert_no_secret(&audit, "injected audit");
     assert!(!audit.trim().is_empty(), "injected audit was empty");
     assert!(audit.contains("\"action\":\"submit\""), "{audit}");
-    let usage = std::fs::read_to_string(fixture.root.join("usage.tsv")).expect("injected usage");
+    let usage = fs::read_to_string(fixture.root.join("usage.tsv")).expect("injected usage");
     assert_no_secret(&usage, "injected usage");
     assert!(!usage.trim().is_empty(), "injected usage was empty");
     let ledger_path = fixture.root.join("ledger.jsonl");
-    let injected_ledger = std::fs::read_to_string(ledger_path).expect("injected ledger record");
+    let injected_ledger = fs::read_to_string(ledger_path).expect("injected ledger record");
     assert_no_secret(&injected_ledger, "injected ledger");
     assert!(
         !injected_ledger.trim().is_empty(),
@@ -2093,13 +2103,10 @@ async fn rest_mcp_resource_managed_secret_projection() {
         "injected ledger did not contain the terminal job: {injected_ledger}"
     );
     let job_dir = fixture.state_root.join("jobs").join(&job_id);
-    let manifest_catalog =
-        fixture
-            .state_root
-            .join("runs")
-            .join(spacedeck::jobs::run::run_manifest_directory_digest(
-                RESOURCE_MANIFEST_ID,
-            ));
+    let manifest_catalog = fixture
+        .state_root
+        .join("runs")
+        .join(run::run_manifest_directory_digest(RESOURCE_MANIFEST_ID));
     let run_dir = manifest_catalog.join(&planned_run_id);
     let manifest_path = run_dir.join("manifest.snapshot");
     let env_path = job_dir.join("env");
@@ -2110,9 +2117,9 @@ async fn rest_mcp_resource_managed_secret_projection() {
     assert_private_mode(&run_dir, 0o700);
     assert_private_mode(&manifest_path, 0o600);
     assert_private_mode(&env_path, 0o600);
-    let stored_manifest = std::fs::read_to_string(&manifest_path).expect("private stored manifest");
+    let stored_manifest = fs::read_to_string(&manifest_path).expect("private stored manifest");
     assert!(stored_manifest.contains(RESOURCE_SECRET));
-    let env_bytes = std::fs::read(&env_path).expect("private environment payload");
+    let env_bytes = fs::read(&env_path).expect("private environment payload");
     assert!(
         env_bytes
             .windows(RESOURCE_SECRET_B64.len())
@@ -2122,7 +2129,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
         if entry.file_name().is_some_and(|name| name == "env") {
             continue;
         }
-        let bytes = std::fs::read(&entry).expect("target command record");
+        let bytes = fs::read(&entry).expect("target command record");
         assert!(
             !bytes
                 .windows(RESOURCE_SECRET.len())
@@ -2141,19 +2148,19 @@ async fn rest_mcp_resource_managed_secret_projection() {
     fixture.assert_outer_sentinels();
     client.cancel().await.expect("MCP client close");
     server.stop().await;
-    std::fs::write(
-        std::env::var_os("SPACEDECK_Z5_CHILD_MARKER").unwrap(),
+    fs::write(
+        env::var_os("SPACEDECK_Z5_CHILD_MARKER").unwrap(),
         b"resource-projection-assertions-passed\n",
     )
     .unwrap();
 }
 
 #[cfg(target_os = "linux")]
-fn walk_files(root: &std::path::Path) -> Vec<PathBuf> {
+fn walk_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
-        for entry in std::fs::read_dir(path).expect("target state directory") {
+        for entry in fs::read_dir(path).expect("target state directory") {
             let entry = entry.expect("target state entry");
             let path = entry.path();
             if path.is_dir() {

@@ -4,13 +4,19 @@ use std::time::Duration;
 
 use futures::stream::StreamExt as _;
 
-use super::{
-    SyncCancellation, SyncError, Transfer, is_dry_run, only_missing_source_diagnostics,
-    validate_local_transfer,
-};
+use super::{SyncCancellation, SyncError, Transfer};
+use crate::{contract, transport};
+use futures::stream;
+use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::{fs, io};
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tokio::time;
 
 /// Maximum output retained for either stream of one local process.
-pub const OUTPUT_CEILING_BYTES: usize = crate::transport::OUTPUT_CEILING_BYTES;
+pub const OUTPUT_CEILING_BYTES: usize = transport::OUTPUT_CEILING_BYTES;
 
 const OUTPUT_STREAMS_PER_TRANSFER: usize = 2;
 const OUTPUT_STREAMS_PER_TRANSFER_WITH_VERIFY: usize = 4;
@@ -91,7 +97,7 @@ impl TransferOutcome {
     /// line it lost may be the real failure.
     #[must_use]
     pub fn source_absent(&self) -> bool {
-        self.exit == 23 && !self.truncated && only_missing_source_diagnostics(&self.stderr)
+        self.exit == 23 && !self.truncated && super::only_missing_source_diagnostics(&self.stderr)
     }
 
     /// Whether this transfer counts against the fan-out it belongs to.
@@ -239,7 +245,7 @@ impl TransferOutcome {
 /// is worse. So the profile decides the concurrency rather than a flag.
 #[must_use]
 pub fn can_run_concurrently(transfers: &[Transfer]) -> bool {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     transfers.iter().all(|t| {
         // A remote destination is a path *on that host*, and a push names
         // the same path on every one of them — `to = "@queues:~/ws"` is one
@@ -270,7 +276,7 @@ struct DestinationGuard {
 }
 
 struct CreatedDirectory {
-    path: std::path::PathBuf,
+    path: PathBuf,
     #[cfg(unix)]
     identity: DirectoryIdentity,
 }
@@ -283,10 +289,10 @@ struct DirectoryIdentity {
 }
 
 #[cfg(unix)]
-fn directory_identity(path: &Path) -> Result<DirectoryIdentity, std::io::Error> {
+fn directory_identity(path: &Path) -> Result<DirectoryIdentity, io::Error> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path)?;
     Ok(DirectoryIdentity {
         device: metadata.dev(),
         inode: metadata.ino(),
@@ -294,14 +300,14 @@ fn directory_identity(path: &Path) -> Result<DirectoryIdentity, std::io::Error> 
 }
 
 impl DestinationGuard {
-    fn prepare(path: &Path) -> Result<Self, std::io::Error> {
-        let mut current = std::path::PathBuf::new();
+    fn prepare(path: &Path) -> Result<Self, io::Error> {
+        let mut current = PathBuf::new();
         let mut guard = Self {
             created: Vec::new(),
         };
         for component in path.components() {
             current.push(component.as_os_str());
-            match std::fs::create_dir(&current) {
+            match fs::create_dir(&current) {
                 Ok(()) => {
                     #[cfg(unix)]
                     let identity = directory_identity(&current)?;
@@ -311,13 +317,13 @@ impl DestinationGuard {
                         identity,
                     });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     // `create_dir` is the ownership decision. This check
                     // only validates that a pre-existing component is a
                     // directory; it never turns it into an owned path.
-                    if !std::fs::metadata(&current)?.is_dir() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::NotADirectory,
+                    if !fs::metadata(&current)?.is_dir() {
+                        return Err(io::Error::new(
+                            ErrorKind::NotADirectory,
                             format!("{} is not a directory", current.display()),
                         ));
                     }
@@ -340,7 +346,7 @@ impl DestinationGuard {
             }
             // Empty-only removal preserves partial transfers and a path
             // that another operation populated after this one created it.
-            let _ = std::fs::remove_dir(&created.path);
+            let _ = fs::remove_dir(&created.path);
         }
         self.created.clear();
     }
@@ -357,11 +363,11 @@ fn spawn_process(
     argv: &[String],
     cwd: Option<&Path>,
     command: &'static str,
-) -> Result<tokio::process::Child, SyncError> {
+) -> Result<Child, SyncError> {
     let Some(program) = argv.first() else {
         return Err(SyncError::EmptyCommand { command });
     };
-    let mut command_line = tokio::process::Command::new(program);
+    let mut command_line = Command::new(program);
     command_line
         .args(&argv[1..])
         .stdin(Stdio::null())
@@ -384,11 +390,11 @@ fn spawn_process(
 /// Joins bounded stream readers, aborting them if an inherited descriptor
 /// stays open after the direct child is gone.
 async fn drain_readers(
-    stdout: &mut tokio::task::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>,
-    stderr: &mut tokio::task::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>,
+    stdout: &mut JoinHandle<Result<(Vec<u8>, bool), io::Error>>,
+    stderr: &mut JoinHandle<Result<(Vec<u8>, bool), io::Error>>,
     command: &'static str,
 ) -> Result<(Vec<u8>, Vec<u8>, bool), SyncError> {
-    let joined = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, async {
+    let joined = time::timeout(OUTPUT_DRAIN_TIMEOUT, async {
         tokio::join!((&mut *stdout), (&mut *stderr))
     })
     .await;
@@ -439,8 +445,8 @@ async fn run_process(
     // Both streams are consumed independently. Reading one to EOF first
     // can deadlock a child that fills the other pipe, while `output()` also
     // retained both streams without a bound.
-    let mut stdout_reader = tokio::spawn(crate::transport::read_bounded(stdout, output_ceiling));
-    let mut stderr_reader = tokio::spawn(crate::transport::read_bounded(stderr, output_ceiling));
+    let mut stdout_reader = tokio::spawn(transport::read_bounded(stdout, output_ceiling));
+    let mut stderr_reader = tokio::spawn(transport::read_bounded(stderr, output_ceiling));
 
     let status = loop {
         if cancellation.is_cancelled() {
@@ -448,7 +454,7 @@ async fn run_process(
             // this path finite even when a kill races with natural exit
             // or the operating system refuses the signal.
             let kill_error = child.start_kill().err();
-            let wait = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+            let wait = time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
             let drained = drain_readers(&mut stdout_reader, &mut stderr_reader, command).await;
             let wait_error = match wait {
                 Ok(Ok(_)) => None,
@@ -475,12 +481,12 @@ async fn run_process(
             Ok(None) => {
                 tokio::select! {
                     () = cancellation.cancelled() => {}
-                    () = tokio::time::sleep(CHILD_POLL_INTERVAL) => {}
+                    () = time::sleep(CHILD_POLL_INTERVAL) => {}
                 }
             }
             Err(error) => {
                 let _ = child.start_kill();
-                let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+                let _ = time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
                 let _ = drain_readers(&mut stdout_reader, &mut stderr_reader, command).await;
                 return Err(SyncError::NotRunnable {
                     message: format!("could not poll {command}: {error}"),
@@ -504,7 +510,7 @@ async fn run_process(
 }
 
 fn truncate_to(text: &mut String, max_bytes: usize) -> bool {
-    let length = crate::contract::utf8_prefix_len(text, max_bytes);
+    let length = contract::utf8_prefix_len(text, max_bytes);
     let truncated = length < text.len();
     text.truncate(length);
     truncated
@@ -540,7 +546,7 @@ fn aggregate_stream_ceiling(transfer_count: usize, verify: bool) -> usize {
     } else {
         OUTPUT_STREAMS_PER_TRANSFER
     };
-    (crate::contract::AGGREGATE_OUTPUT_CEILING_BYTES / count / streams).min(OUTPUT_CEILING_BYTES)
+    (contract::AGGREGATE_OUTPUT_CEILING_BYTES / count / streams).min(OUTPUT_CEILING_BYTES)
 }
 
 /// Runs every transfer, concurrently when that is safe.
@@ -581,7 +587,7 @@ pub async fn execute_all_with_cancel(
     }
     if !can_run_concurrently(transfers) {
         let mut outcomes = Vec::with_capacity(transfers.len());
-        let mut remaining = crate::contract::AGGREGATE_OUTPUT_CEILING_BYTES;
+        let mut remaining = contract::AGGREGATE_OUTPUT_CEILING_BYTES;
         let output_ceiling = aggregate_stream_ceiling(transfers.len(), !verify.is_empty());
         for transfer in transfers {
             let mut outcome =
@@ -605,9 +611,9 @@ pub async fn execute_all_with_cancel(
             output_ceiling,
         ));
     }
-    let mut stream = futures::stream::iter(pending).buffered(concurrency.max(1));
+    let mut stream = stream::iter(pending).buffered(concurrency.max(1));
     let mut outcomes = Vec::with_capacity(transfers.len());
-    let mut remaining = crate::contract::AGGREGATE_OUTPUT_CEILING_BYTES;
+    let mut remaining = contract::AGGREGATE_OUTPUT_CEILING_BYTES;
     let mut first_error = None;
     while let Some(result) = stream.next().await {
         match result {
@@ -670,7 +676,7 @@ fn prepare_local_destination(
     // and needs no version test. A push's remote root is the operator's own
     // declared destination and is left alone.
     if let Some(local) = &transfer.local {
-        validate_local_transfer(
+        super::validate_local_transfer(
             &local.profile,
             &local.sources,
             &transfer.destination,
@@ -715,7 +721,7 @@ async fn execute_with_cancel_limited(
             remote_state_unknown: false,
         });
     }
-    let dry_run = is_dry_run(&transfer.argv);
+    let dry_run = super::is_dry_run(&transfer.argv);
     let local_push = transfer
         .local
         .as_ref()

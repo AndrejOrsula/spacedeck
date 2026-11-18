@@ -12,6 +12,8 @@
 //! only one face can reach is a fix only one face gets.
 
 use crate::inventory::Host;
+use futures::stream;
+use std::future::Future;
 
 /// How many hosts a fan-out keeps in flight when nothing else says.
 ///
@@ -30,7 +32,7 @@ pub async fn for_each_host<'h, T, Fut>(
     task: impl Fn(&'h Host) -> Fut,
 ) -> Vec<T>
 where
-    Fut: std::future::Future<Output = T>,
+    Fut: Future<Output = T>,
 {
     buffered(hosts.iter().map(task), concurrency).await
 }
@@ -42,11 +44,11 @@ where
 /// for instance, where the borrow of the client outlives no named lifetime.
 pub async fn buffered<T, Fut>(futures: impl IntoIterator<Item = Fut>, concurrency: usize) -> Vec<T>
 where
-    Fut: std::future::Future<Output = T>,
+    Fut: Future<Output = T>,
 {
     use futures::stream::StreamExt as _;
 
-    futures::stream::iter(futures)
+    stream::iter(futures)
         .buffered(concurrency.max(1))
         .collect()
         .await

@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use spacedeck_core::job;
 use spacedeck_core::job::{JobId, JobMeta, JobStatus, PollReport, StateRoot};
 use spacedeck_core::launch::{
     LaunchSpec, PollScope, Reclaim, claim_slots_script, launch, outcome_script, parse_claim,
@@ -30,6 +31,11 @@ use spacedeck_core::launch::{
 };
 use spacedeck_core::manifest::RenderedCommand;
 use spacedeck_core::render::WireCommand;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::process::Child;
+use std::time::SystemTime;
+use std::{env, fs, process, slice, thread};
 
 /// A scratch directory that stands in for a target's `$HOME`.
 struct Sandbox {
@@ -39,9 +45,9 @@ struct Sandbox {
 impl Sandbox {
     fn new(name: &str) -> Self {
         let home = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-lifecycle-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
+            .join(format!("spacedeck-lifecycle-{}-{name}", process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
         Self { home }
     }
 
@@ -54,7 +60,7 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         // Best effort: a leaked job's supervisor may still hold the directory
         // open, and failing a passing test over that would be noise.
-        let _ = std::fs::remove_dir_all(&self.home);
+        let _ = fs::remove_dir_all(&self.home);
     }
 }
 
@@ -63,13 +69,13 @@ struct ReleaseOnDrop(PathBuf);
 /// A payload's wait for `path`, fenced on this test process: a run that is
 /// killed must not leave a supervised payload polling for a marker nobody
 /// will write.
-fn wait_for(path: &std::path::Path) -> String {
-    spacedeck_test_support::sh_wait_for(&format!("'{}'", path.display()), std::process::id())
+fn wait_for(path: &Path) -> String {
+    spacedeck_test_support::sh_wait_for(&format!("'{}'", path.display()), process::id())
 }
 
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        let _ = std::fs::write(&self.0, "release");
+        let _ = fs::write(&self.0, "release");
     }
 }
 
@@ -123,12 +129,12 @@ fn run_wire_detached(script: &str, stdin: &[u8], release: &Path) -> (String, i32
     let started = Instant::now();
     let deadline = started + Duration::from_secs(20);
     while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     let elapsed = started.elapsed();
     let detached = child.try_wait().unwrap().is_some() && !release.exists();
     if !detached {
-        std::fs::write(release, "release").unwrap();
+        fs::write(release, "release").unwrap();
     }
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -156,7 +162,7 @@ fn run_wire_with_path(script: &str, stdin: &[u8], prepend: Option<&Path>) -> (St
     let mut command = Command::new("sh");
     command.arg("-c").arg(&wire);
     if let Some(dir) = prepend {
-        let existing = std::env::var("PATH").unwrap_or_default();
+        let existing = env::var("PATH").unwrap_or_default();
         command.env("PATH", format!("{}:{existing}", dir.display()));
     }
     let mut child = command
@@ -188,14 +194,14 @@ fn await_terminal(root: &StateRoot, id: &JobId, timeout: Duration) -> JobStatus 
     let deadline = Instant::now() + timeout;
     let mut last = JobStatus::Launching;
     while Instant::now() < deadline {
-        let report = poll(root, std::slice::from_ref(id));
+        let report = poll(root, slice::from_ref(id));
         if let Some(observation) = report.jobs.iter().find(|j| &j.id == id) {
             last = observation.reconcile(&report.boot_id);
             if last.is_terminal() {
                 return last;
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
     }
     last
 }
@@ -210,14 +216,14 @@ fn await_status(
     let deadline = Instant::now() + timeout;
     let mut last = JobStatus::Launching;
     while Instant::now() < deadline {
-        let report = poll(root, std::slice::from_ref(id));
+        let report = poll(root, slice::from_ref(id));
         if let Some(observation) = report.jobs.iter().find(|j| &j.id == id) {
             last = observation.reconcile(&report.boot_id);
             if &last == expected {
                 return last;
             }
         }
-        std::thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(25));
     }
     last
 }
@@ -236,7 +242,7 @@ fn assert_running_release_gate(root: &StateRoot, id: &JobId, release: &Path) {
 fn assert_initial_journal(events: &Path, id: &JobId, secret: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     let initial = loop {
-        let text = std::fs::read_to_string(events).unwrap_or_default();
+        let text = fs::read_to_string(events).unwrap_or_default();
         if text.contains("payload_started") && text.contains("supervisor_started") {
             break text;
         }
@@ -244,9 +250,9 @@ fn assert_initial_journal(events: &Path, id: &JobId, secret: &str) -> String {
             Instant::now() < deadline,
             "detached journal never recorded startup"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     };
-    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(events).unwrap());
+    let mode = MetadataExt::mode(&fs::metadata(events).unwrap());
     assert_eq!(mode & 0o777, 0o600, "lifecycle journal is not private");
     assert!(
         !initial.contains(secret),
@@ -277,7 +283,7 @@ fn assert_initial_journal(events: &Path, id: &JobId, secret: &str) -> String {
 }
 
 fn read(dir: &Path, name: &str) -> String {
-    std::fs::read_to_string(dir.join(name))
+    fs::read_to_string(dir.join(name))
         .unwrap_or_default()
         .trim_end()
         .to_owned()
@@ -313,13 +319,13 @@ fn start_live_slot_job(sandbox: &Sandbox, suffix: char) -> (JobId, String, u32, 
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let (Ok(pgid), Ok(supervisor)) = (
-            std::fs::read_to_string(dir.join("pgid")),
-            std::fs::read_to_string(dir.join("supervisor_pgid")),
+            fs::read_to_string(dir.join("pgid")),
+            fs::read_to_string(dir.join("supervisor_pgid")),
         ) {
             let pgid = pgid.trim().parse::<u32>();
             let supervisor = supervisor.trim().parse::<u32>();
             if let (Ok(pgid), Ok(supervisor)) = (pgid, supervisor) {
-                let report = poll(&root, std::slice::from_ref(&id));
+                let report = poll(&root, slice::from_ref(&id));
                 if report
                     .jobs
                     .iter()
@@ -329,7 +335,7 @@ fn start_live_slot_job(sandbox: &Sandbox, suffix: char) -> (JobId, String, u32, 
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(25));
     }
     panic!("live job did not publish running process-group markers");
 }
@@ -345,7 +351,7 @@ fn kill_group(pgid: u32) {
 
 fn unknown_probe_path(sandbox: &Sandbox) -> PathBuf {
     let bin = sandbox.home.join("unknown-probe-bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&bin).unwrap();
     let python = bin.join("python3");
     // This stands in for Python raising PermissionError from os.killpg: the
     // generated shell must classify the helper result as unknown and refuse
@@ -360,11 +366,11 @@ fn request_cancel(dir: &Path, id: &JobId, grace: u32) {
     let frame = format!(
         "SPACDECK_CONTROL_V2\nnonce={}\nrequest={}\nop=cancel\ngrace={grace}\n",
         id.as_str(),
-        std::process::id()
+        process::id()
     );
     let tmp = dir.join("control.tmp.test");
-    std::fs::write(&tmp, frame).unwrap();
-    std::fs::rename(&tmp, dir.join("control")).unwrap();
+    fs::write(&tmp, frame).unwrap();
+    fs::rename(&tmp, dir.join("control")).unwrap();
 }
 
 /// Everything a drain test needs to know about a launched job.
@@ -417,7 +423,7 @@ fn start_controlled_job(
                 supervisor,
             };
         }
-        std::thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(25));
     }
     panic!("the job never published its group, controller and supervisor markers");
 }
@@ -437,16 +443,16 @@ fn strip_controller(job: &ControlledJob) {
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && process_alive(job.controller) {
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     for marker in ["controller_pgid", "controller_ready", "controller_state"] {
-        let _ = std::fs::remove_file(job.dir.join(marker));
+        let _ = fs::remove_file(job.dir.join(marker));
     }
 }
 
 /// A process group that belongs to nobody spacedeck knows about, standing in
 /// for a same-boot recycle of a finished job's pgid.
-fn spawn_stranger_group() -> (std::process::Child, u32) {
+fn spawn_stranger_group() -> (Child, u32) {
     let child = Command::new("setsid")
         .arg("sleep")
         .arg("300")
@@ -458,7 +464,7 @@ fn spawn_stranger_group() -> (std::process::Child, u32) {
     let pgid = child.id();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !group_alive(pgid) {
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     assert!(group_alive(pgid), "the stranger group never appeared");
     (child, pgid)
@@ -466,8 +472,8 @@ fn spawn_stranger_group() -> (std::process::Child, u32) {
 
 fn write_atomic(dir: &Path, name: &str, value: &str) {
     let tmp = dir.join(format!("{name}.tmp.test"));
-    std::fs::write(&tmp, format!("{value}\n")).unwrap();
-    std::fs::rename(&tmp, dir.join(name)).unwrap();
+    fs::write(&tmp, format!("{value}\n")).unwrap();
+    fs::rename(&tmp, dir.join(name)).unwrap();
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -488,7 +494,7 @@ fn process_alive(pid: u32) -> bool {
 /// happy path and the extra signal is harmless.
 struct GroupGuard {
     pgids: Vec<u32>,
-    children: Vec<std::process::Child>,
+    children: Vec<Child>,
 }
 
 impl GroupGuard {
@@ -499,7 +505,7 @@ impl GroupGuard {
         }
     }
 
-    fn adopt(&mut self, child: std::process::Child) {
+    fn adopt(&mut self, child: Child) {
         self.children.push(child);
     }
 }
@@ -526,7 +532,7 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
         if done() {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
     done()
 }
@@ -612,14 +618,14 @@ fn an_unknown_probe_after_the_group_exits_never_releases() {
     while Instant::now() < deadline
         && (group_alive(job.pgid) || !job.dir.join("payload_done").exists())
     {
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
     assert!(!group_alive(job.pgid), "the payload never finished");
     assert!(job.dir.join("payload_done").exists());
 
     // Give a supervisor that treats `unknown` as absence ample time to write
     // its verdict; a correct one writes nothing.
-    std::thread::sleep(Duration::from_secs(4));
+    thread::sleep(Duration::from_secs(4));
     let status = read(&job.dir, "status");
     assert!(
         matches!(status.as_str(), "launching" | "running"),
@@ -695,7 +701,7 @@ fn a_vanished_job_directory_releases_the_supervisor_and_the_controller() {
         let job = start_controlled_job(&sandbox, suffix, payload, setsid_wait, None, Vec::new());
         let _guard = GroupGuard::new([job.pgid, job.supervisor]);
 
-        std::fs::remove_dir_all(&job.dir).unwrap();
+        fs::remove_dir_all(&job.dir).unwrap();
 
         assert!(
             wait_until(Duration::from_secs(15), || !process_alive(job.controller)),
@@ -720,8 +726,8 @@ fn a_live_payload_with_a_missing_pgid_keeps_its_lease() {
     kill_group(supervisor);
 
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::remove_file(dir.join("pgid")).unwrap();
-    std::fs::write(dir.join("status"), "lost\n").unwrap();
+    fs::remove_file(dir.join("pgid")).unwrap();
+    fs::write(dir.join("status"), "lost\n").unwrap();
 
     let (out, code) = run_wire(
         &reclaim_slot_script(&root, &slot, &id, "missing-pgid-tomb"),
@@ -744,9 +750,9 @@ fn a_nonterminal_poll_with_a_missing_pgid_is_explicitly_unavailable() {
     kill_group(supervisor);
 
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::remove_file(dir.join("pgid")).unwrap();
+    fs::remove_file(dir.join("pgid")).unwrap();
     let (_out, code) = run_wire(
-        &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+        &poll_script(&root, slice::from_ref(&id), PollScope::Active),
         b"",
     );
     assert_ne!(
@@ -765,23 +771,23 @@ fn a_complete_poll_keeps_healthy_terminal_and_unknown_rows() {
 
     let unknown = job_id('N');
     let terminal = job_id('R');
-    std::fs::create_dir_all(root.active_dir()).unwrap();
-    std::fs::create_dir_all(root.job_dir(&unknown)).unwrap();
-    std::fs::write(root.active_entry(&unknown), b"").unwrap();
-    std::fs::write(
+    fs::create_dir_all(root.active_dir()).unwrap();
+    fs::create_dir_all(root.job_dir(&unknown)).unwrap();
+    fs::write(root.active_entry(&unknown), b"").unwrap();
+    fs::write(
         PathBuf::from(root.job_dir(&unknown)).join("status"),
         "running\n",
     )
     .unwrap();
 
-    std::fs::create_dir_all(root.job_dir(&terminal)).unwrap();
-    std::fs::write(root.active_entry(&terminal), b"").unwrap();
+    fs::create_dir_all(root.job_dir(&terminal)).unwrap();
+    fs::write(root.active_entry(&terminal), b"").unwrap();
     let terminal_dir = PathBuf::from(root.job_dir(&terminal));
-    std::fs::write(terminal_dir.join("status"), "exited:0\n").unwrap();
+    fs::write(terminal_dir.join("status"), "exited:0\n").unwrap();
     // Terminal status remains authoritative, while malformed markers must be
     // reduced to empty safe fields rather than forging another poll frame.
-    std::fs::write(terminal_dir.join("pgid"), "bad\tmarker\n").unwrap();
-    std::fs::write(terminal_dir.join("start_key"), "bad\nkey\n").unwrap();
+    fs::write(terminal_dir.join("pgid"), "bad\tmarker\n").unwrap();
+    fs::write(terminal_dir.join("start_key"), "bad\nkey\n").unwrap();
 
     let duplicate_extras = [terminal.clone(), terminal.clone()];
     let (stdout, code) = run_wire(
@@ -840,8 +846,8 @@ fn a_live_payload_with_a_malformed_pgid_keeps_its_lease() {
     kill_group(supervisor);
 
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::write(dir.join("pgid"), "not-a-pgid\n").unwrap();
-    std::fs::write(dir.join("status"), "lost\n").unwrap();
+    fs::write(dir.join("pgid"), "not-a-pgid\n").unwrap();
+    fs::write(dir.join("status"), "lost\n").unwrap();
 
     let (out, code) = run_wire(
         &reclaim_slot_script(&root, &slot, &id, "malformed-pgid-tomb"),
@@ -865,7 +871,7 @@ fn a_permission_denied_liveness_probe_keeps_the_owner_lease() {
     kill_group(supervisor);
 
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::write(dir.join("status"), "lost\n").unwrap();
+    fs::write(dir.join("status"), "lost\n").unwrap();
     let (out, code) = run_wire_with_path(
         &reclaim_slot_script(&root, &slot, &id, "eperm-pgid-tomb"),
         b"",
@@ -889,8 +895,8 @@ fn a_prepublication_launching_record_cannot_be_reclaimed() {
     assert_eq!(code, 0, "{claimed}");
     let slots = parse_claim(&claimed).unwrap();
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("status"), "launching\n").unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("status"), "launching\n").unwrap();
 
     let (out, code) = run_wire(
         &reclaim_slot_script(&root, &slots[0], &id, "prepublication-tomb"),
@@ -914,8 +920,8 @@ fn a_published_launching_group_is_not_reported_lost() {
     // of `running` has not happened yet from this reader's point of view.
     // Liveness probes must remain visible while the status is still launching.
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::write(dir.join("status"), "launching\n").unwrap();
-    let report = poll(&root, std::slice::from_ref(&id));
+    fs::write(dir.join("status"), "launching\n").unwrap();
+    let report = poll(&root, slice::from_ref(&id));
     let observation = report.jobs.iter().find(|job| job.id == id).unwrap();
     assert_eq!(observation.status, JobStatus::Launching);
     assert_eq!(observation.pgid, Some(pgid));
@@ -937,7 +943,7 @@ fn a_published_launching_group_is_not_reported_lost() {
     // booleans into Lost while the status is still launching.
     let probe_path = unknown_probe_path(&sandbox);
     let (_out, code) = run_wire_with_path(
-        &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+        &poll_script(&root, slice::from_ref(&id), PollScope::Active),
         b"",
         Some(&probe_path),
     );
@@ -955,11 +961,11 @@ fn malformed_start_key_cannot_hide_missing_pgid_from_poll() {
     kill_group(supervisor);
 
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::remove_file(dir.join("pgid")).unwrap();
-    std::fs::write(dir.join("start_key"), "garbage\n").unwrap();
-    std::fs::write(dir.join("status"), "running\n").unwrap();
+    fs::remove_file(dir.join("pgid")).unwrap();
+    fs::write(dir.join("start_key"), "garbage\n").unwrap();
+    fs::write(dir.join("status"), "running\n").unwrap();
     let (_out, code) = run_wire(
-        &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+        &poll_script(&root, slice::from_ref(&id), PollScope::Active),
         b"",
     );
     assert_ne!(
@@ -1005,18 +1011,18 @@ fn running_malformed_start_keys_are_diagnosed_without_frame_injection() {
         "boot\t1\n",
         "boot\n1\n",
     ] {
-        std::fs::write(dir.join("start_key"), raw).unwrap();
+        fs::write(dir.join("start_key"), raw).unwrap();
         let (stdout, code) = run_wire(
-            &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+            &poll_script(&root, slice::from_ref(&id), PollScope::Active),
             b"",
         );
         assert!(!stdout.contains(raw.trim_end()));
         assert_unknown(&stdout, code);
     }
 
-    std::fs::remove_file(dir.join("start_key")).unwrap();
+    fs::remove_file(dir.join("start_key")).unwrap();
     let (stdout, code) = run_wire(
-        &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+        &poll_script(&root, slice::from_ref(&id), PollScope::Active),
         b"",
     );
     assert_unknown(&stdout, code);
@@ -1030,9 +1036,9 @@ fn malformed_start_key_cannot_reclaim_a_missing_pgid() {
     kill_group(supervisor);
 
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::remove_file(dir.join("pgid")).unwrap();
-    std::fs::write(dir.join("start_key"), "garbage\n").unwrap();
-    std::fs::write(dir.join("status"), "lost\n").unwrap();
+    fs::remove_file(dir.join("pgid")).unwrap();
+    fs::write(dir.join("start_key"), "garbage\n").unwrap();
+    fs::write(dir.join("status"), "lost\n").unwrap();
     let (out, code) = run_wire(
         &reclaim_slot_script(&root, &slot, &id, "malformed-start-key-tomb"),
         b"",
@@ -1068,9 +1074,9 @@ fn a_terminal_poll_remains_readable_after_liveness_markers_disappear() {
     );
 
     let dir = PathBuf::from(root.job_dir(&id));
-    std::fs::remove_file(dir.join("pgid")).unwrap();
-    std::fs::remove_file(dir.join("supervisor_pgid")).unwrap();
-    let report = poll(&root, std::slice::from_ref(&id));
+    fs::remove_file(dir.join("pgid")).unwrap();
+    fs::remove_file(dir.join("supervisor_pgid")).unwrap();
+    let report = poll(&root, slice::from_ref(&id));
     let observation = report.jobs.iter().find(|job| job.id == id).unwrap();
     assert_eq!(observation.status, JobStatus::Exited(0));
     assert_eq!(observation.reconcile(&report.boot_id), JobStatus::Exited(0));
@@ -1109,7 +1115,7 @@ fn a_job_runs_detached_and_records_its_own_outcome() {
     // The release file keeps the payload alive while proving launch returned.
     assert!(submit_time < Duration::from_secs(5));
     assert_running_release_gate(&root, &id, &release);
-    std::fs::write(&release, "release").unwrap();
+    fs::write(&release, "release").unwrap();
 
     let status = await_terminal(&root, &id, Duration::from_secs(20));
     assert_eq!(status, JobStatus::Exited(7));
@@ -1163,12 +1169,12 @@ fn a_detached_job_journal_is_versioned_private_and_env_free() {
     let events = dir.join("events.jsonl");
     assert_initial_journal(&events, &id, secret);
 
-    std::fs::write(&release, "release").unwrap();
+    fs::write(&release, "release").unwrap();
     assert_eq!(
         await_terminal(&root, &id, Duration::from_secs(20)),
         JobStatus::Exited(0)
     );
-    let final_events = std::fs::read_to_string(&events).unwrap();
+    let final_events = fs::read_to_string(&events).unwrap();
     assert!(
         !final_events.contains(secret),
         "environment leaked after terminal write"
@@ -1195,7 +1201,7 @@ fn a_detached_job_journal_is_versioned_private_and_env_free() {
         ]),
         "concurrent detached journal writers lost an event"
     );
-    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&events).unwrap());
+    let mode = MetadataExt::mode(&fs::metadata(&events).unwrap());
     assert_eq!(
         mode & 0o777,
         0o600,
@@ -1232,7 +1238,7 @@ fn terminal_status_survives_a_detached_journal_write_failure() {
             Instant::now() < status_deadline,
             "detached job never reached running before journal fault"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     assert!(
         !release.exists(),
@@ -1244,9 +1250,9 @@ fn terminal_status_survives_a_detached_journal_write_failure() {
     // the authoritative lifecycle record and must still publish the payload's
     // real exit code.
     let events = dir.join("events.jsonl");
-    std::fs::remove_file(&events).unwrap();
-    std::fs::create_dir(&events).unwrap();
-    std::fs::write(&release, "release").unwrap();
+    fs::remove_file(&events).unwrap();
+    fs::create_dir(&events).unwrap();
+    fs::write(&release, "release").unwrap();
     assert_eq!(
         await_terminal(&root, &id, Duration::from_secs(20)),
         JobStatus::Exited(7),
@@ -1281,7 +1287,7 @@ fn detached_journal_retention_stays_bounded() {
             Instant::now() < status_deadline,
             "detached job never reached running before retention fixture"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     assert!(
         !release.exists(),
@@ -1292,19 +1298,19 @@ fn detached_journal_retention_stays_bounded() {
     let record = format!(
         "{{\"schema\":\"spacedeck/lifecycle-v1\",\"event\":\"fixture\",\"job_id\":\"{id}\"}}\n"
     );
-    let cap = usize::try_from(spacedeck_core::job::LIFECYCLE_EVENT_CAP_BYTES).unwrap();
+    let cap = usize::try_from(job::LIFECYCLE_EVENT_CAP_BYTES).unwrap();
     let mut oversized = String::new();
     while oversized.len() <= cap + record.len() {
         oversized.push_str(&record);
     }
-    std::fs::write(&events, oversized).unwrap();
+    fs::write(&events, oversized).unwrap();
 
-    std::fs::write(&release, "release").unwrap();
+    fs::write(&release, "release").unwrap();
     assert_eq!(
         await_terminal(&root, &id, Duration::from_secs(20)),
         JobStatus::Exited(0)
     );
-    let retained = std::fs::read_to_string(&events).unwrap();
+    let retained = fs::read_to_string(&events).unwrap();
     assert!(
         retained.len() <= cap,
         "lifecycle journal exceeded its byte cap: {}",
@@ -1354,7 +1360,7 @@ fn the_environment_arrives_as_data_and_never_as_code() {
     );
     let dir = PathBuf::from(root.job_dir(&id));
     assert_eq!(
-        std::fs::read_to_string(dir.join("stdout.log")).unwrap(),
+        fs::read_to_string(dir.join("stdout.log")).unwrap(),
         format!(
             "$(touch {}) 'quoted' \"double\"|one\ntwo\n",
             canary.display()
@@ -1366,7 +1372,7 @@ fn the_environment_arrives_as_data_and_never_as_code() {
     );
 
     // The env file holds secrets and is the reason the launcher sets umask 077.
-    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(dir.join("env")).unwrap());
+    let mode = MetadataExt::mode(&fs::metadata(dir.join("env")).unwrap());
     assert_eq!(mode & 0o077, 0, "env file is group- or world-readable");
 }
 
@@ -1414,7 +1420,7 @@ fn an_environment_value_survives_whatever_its_base64_padding_is() {
     // than GNU's is entitled to be. Without it this test passes against the
     // defect it exists to catch.
     let bin = sandbox.home.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&bin).unwrap();
     let shim = bin.join("base64");
     install_executable(
         &shim,
@@ -1448,7 +1454,7 @@ fn an_environment_value_survives_whatever_its_base64_padding_is() {
         acc
     });
     assert_eq!(
-        std::fs::read_to_string(dir.join("stdout.log")).unwrap(),
+        fs::read_to_string(dir.join("stdout.log")).unwrap(),
         expected,
         "an environment value did not survive the stdin channel"
     );
@@ -1486,7 +1492,7 @@ fn a_job_that_finishes_is_never_reported_as_vanished() {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut last = JobStatus::Launching;
         while Instant::now() < deadline {
-            let report = poll(&root, std::slice::from_ref(&id));
+            let report = poll(&root, slice::from_ref(&id));
             if let Some(observation) = report.jobs.iter().find(|j| j.id == id) {
                 last = observation.reconcile(&report.boot_id);
                 if last.is_terminal() {
@@ -1522,7 +1528,7 @@ fn the_result_line_and_the_payload_path_both_reach_the_client() {
     let id = job_id('O');
 
     let bin = sandbox.home.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&bin).unwrap();
     let tool = bin.join("only-on-this-path");
     install_executable(
         &tool,
@@ -1608,7 +1614,7 @@ fn the_lifecycle_journal_reads_back_in_order_through_the_outcome_read() {
         journal
             .events
             .iter()
-            .all(|e| e.schema == spacedeck_core::job::LIFECYCLE_EVENT_SCHEMA),
+            .all(|e| e.schema == job::LIFECYCLE_EVENT_SCHEMA),
         "{journal:?}"
     );
     // The supervisor starts before it forks the payload, and the status is
@@ -1634,7 +1640,7 @@ fn the_lifecycle_journal_reads_back_in_order_through_the_outcome_read() {
     assert!(names.contains(&"payload_drained"), "{names:?}");
     // Every writer went through the bounded append, so the journal itself is
     // under the cap the target trims to.
-    assert!(journal.events.len() <= spacedeck_core::job::LIFECYCLE_EVENT_CAP_LINES);
+    assert!(journal.events.len() <= job::LIFECYCLE_EVENT_CAP_LINES);
     // And nothing in it moved the truth: the status file still says what
     // happened.
     assert_eq!(
@@ -1687,8 +1693,8 @@ fn pruning_removes_finished_jobs_and_never_a_live_one() {
     // supervisor wrote, which is the file the check reads.
     let ended = finished.join("ended");
     assert!(ended.exists(), "the supervisor did not mark the job ended");
-    let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 86_400 + 60);
-    let file = std::fs::File::options().write(true).open(&ended).unwrap();
+    let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 86_400 + 60);
+    let file = File::options().write(true).open(&ended).unwrap();
     file.set_modified(two_days_ago).unwrap();
 
     let (stdout, code) = run_wire(&prune_script(&root, 1), b"");
@@ -1739,7 +1745,7 @@ fn a_cancelled_job_still_records_an_outcome() {
             .iter()
             .find(|j| j.id == id)
             .and_then(|j| j.pgid);
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
     let pgid = pgid.expect("the payload never recorded a pgid");
 
@@ -1756,7 +1762,7 @@ fn a_cancelled_job_still_records_an_outcome() {
             "terminated" | "killed"
         )
     {
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
     let state = read(&dir, "controller_state");
     assert!(
@@ -1806,7 +1812,7 @@ fn a_job_whose_leader_exits_keeps_its_slot_until_the_group_drains() {
 
     // A second and a half in: the leader is long gone, the background sleep is
     // not, and the job must still be running with its lease held.
-    std::thread::sleep(Duration::from_millis(1500));
+    thread::sleep(Duration::from_millis(1500));
     let report = poll(&root, &[]);
     let observation = report
         .jobs
@@ -1893,7 +1899,7 @@ fn a_record_from_another_boot_reconciles_as_lost_without_a_signal() {
     let dir = PathBuf::from(root.job_dir(&id));
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && !dir.join("start_key").exists() {
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
 
     // Forge the boot id the payload recorded. This is what a reboot looks like
@@ -1901,7 +1907,7 @@ fn a_record_from_another_boot_reconciles_as_lost_without_a_signal() {
     // SIGKILL to whatever now owns that recycled pgid — someone else's work.
     let key = read(&dir, "start_key");
     let ticks = key.split_once(' ').unwrap().1.to_owned();
-    std::fs::write(dir.join("start_key"), format!("a-previous-boot {ticks}\n")).unwrap();
+    fs::write(dir.join("start_key"), format!("a-previous-boot {ticks}\n")).unwrap();
 
     let pgid = read(&dir, "pgid").parse::<u32>().unwrap();
 
@@ -1937,14 +1943,14 @@ fn group_alive(pgid: u32) -> bool {
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+fn install_executable(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
     let path = path.as_ref();
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -1956,6 +1962,6 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

@@ -22,7 +22,22 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
+use spacedeck::contract;
+use spacedeck::inventory::Host;
+use spacedeck::job::{JobId, JobMeta, StateRoot};
+use spacedeck::launch::PollScope;
+use spacedeck::local::HostTransport;
+use spacedeck::run::RunId;
+use spacedeck::ssh::{SshConfigFile, SshTransport};
+use spacedeck_test_support::Sentinels;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, FileType, OpenOptions, Permissions};
+use std::process::ExitStatus;
+use std::{env, fs, io, process, thread};
+use tokio::{runtime, time};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 static NEXT_CHILD: AtomicU64 = AtomicU64::new(0);
@@ -42,7 +57,7 @@ struct Spawned {
 #[derive(Default)]
 struct TargetStateSnapshot {
     active: Vec<String>,
-    retained: Vec<spacedeck::job::JobId>,
+    retained: Vec<JobId>,
 }
 
 struct ReleaseGate {
@@ -58,9 +73,9 @@ impl ReleaseGate {
         }
     }
 
-    fn release(&mut self) -> std::io::Result<()> {
+    fn release(&mut self) -> io::Result<()> {
         if !self.released {
-            std::fs::write(&self.path, b"release")?;
+            fs::write(&self.path, b"release")?;
             self.released = true;
         }
         Ok(())
@@ -79,8 +94,8 @@ impl Drop for Spawned {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        let _ = std::fs::remove_file(&self.stdout_path);
-        let _ = std::fs::remove_file(&self.stderr_path);
+        let _ = fs::remove_file(&self.stdout_path);
+        let _ = fs::remove_file(&self.stderr_path);
     }
 }
 
@@ -102,7 +117,7 @@ struct Fixture {
     tmux_socket: PathBuf,
     ssh_calls: PathBuf,
     gpu_calls: PathBuf,
-    state_sentinels: spacedeck_test_support::Sentinels,
+    state_sentinels: Sentinels,
     user: String,
 }
 
@@ -128,12 +143,11 @@ impl Fixture {
             .as_nanos();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "sd-ls-{:x}-{stamp:x}-{:x}",
-            std::process::id(),
+            process::id(),
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&root).expect("create fixture root");
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .expect("restrict fixture root");
+        fs::create_dir(&root).expect("create fixture root");
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("restrict fixture root");
 
         let home = root.join("home");
         let state = root.join("state");
@@ -160,12 +174,12 @@ impl Fixture {
             &bin,
             &source,
         ] {
-            std::fs::create_dir_all(dir).expect("create fixture directory");
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            fs::create_dir_all(dir).expect("create fixture directory");
+            fs::set_permissions(dir, Permissions::from_mode(0o700))
                 .expect("restrict fixture directory");
         }
-        std::fs::create_dir(&target_root).expect("create exclusive fixture target root");
-        std::fs::set_permissions(&target_root, std::fs::Permissions::from_mode(0o700))
+        fs::create_dir(&target_root).expect("create exclusive fixture target root");
+        fs::set_permissions(&target_root, Permissions::from_mode(0o700))
             .expect("restrict fixture target root");
         assert!(root.is_absolute(), "fixture root must be absolute");
         assert!(target_root.is_absolute(), "target state must be absolute");
@@ -174,8 +188,8 @@ impl Fixture {
         let ssh_calls = root.join("ssh.calls");
         let gpu_calls = root.join("gpu.calls");
         let config = root.join("config.toml");
-        let user = std::env::var("USER").unwrap_or_else(|_| "spacedeck-fixture".to_owned());
-        let machine_id = std::fs::read_to_string("/etc/machine-id")
+        let user = env::var("USER").unwrap_or_else(|_| "spacedeck-fixture".to_owned());
+        let machine_id = fs::read_to_string("/etc/machine-id")
             .expect("local success fixture needs /etc/machine-id")
             .trim()
             .to_owned();
@@ -206,7 +220,7 @@ impl Fixture {
         // operator has zellij installed or an active zellij server.
         write_executable(&bin.join("zellij"), "#!/bin/sh\nexit 127\n");
 
-        std::fs::write(source.join("payload.txt"), b"sync-payload\n").expect("write source");
+        fs::write(source.join("payload.txt"), b"sync-payload\n").expect("write source");
         let config_text = format!(
             r#"[defaults]
 max_concurrent = 2
@@ -251,14 +265,13 @@ into = "~/pulled/{{host}}/"
             source = toml_string(&format!("{}/", source.display())),
             target = target_root.display(),
         );
-        std::fs::write(&config, config_text).expect("write fixture config");
+        fs::write(&config, config_text).expect("write fixture config");
         // Every child runs with XDG_STATE_HOME set, so spacedeck's state must
         // land there and never in HOME's default location. Watching that
         // default proves the redirection without reading the account's real
         // state, which other spacedeck users change; an audit record in
         // the private state home shows the state did land there.
-        let state_sentinels =
-            spacedeck_test_support::Sentinels::capture(&home.join(".local/state"));
+        let state_sentinels = Sentinels::capture(&home.join(".local/state"));
 
         Self {
             root,
@@ -309,7 +322,7 @@ into = "~/pulled/{{host}}/"
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let owned = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let owned: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
         self.run_owned(&owned)
     }
 
@@ -380,7 +393,7 @@ into = "~/pulled/{{host}}/"
                 Instant::now() < deadline,
                 "job {id} did not reach terminal state"
             );
-            std::thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -396,7 +409,7 @@ into = "~/pulled/{{host}}/"
                 return;
             }
             assert!(Instant::now() < deadline, "job {id} did not start running");
-            std::thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -407,7 +420,7 @@ into = "~/pulled/{{host}}/"
 
     fn active_jobs(&self) -> Vec<String> {
         fn visit(path: &Path, jobs: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(path) else {
+            let Ok(entries) = fs::read_dir(path) else {
                 return;
             };
             for entry in entries.flatten() {
@@ -417,12 +430,12 @@ into = "~/pulled/{{host}}/"
                 };
                 if file_type.is_dir() {
                     if entry.file_name() == "active" {
-                        if let Ok(active) = std::fs::read_dir(&entry_path) {
+                        if let Ok(active) = fs::read_dir(&entry_path) {
                             jobs.extend(active.flatten().filter_map(|entry| {
                                 entry
                                     .file_type()
                                     .ok()
-                                    .filter(std::fs::FileType::is_file)
+                                    .filter(FileType::is_file)
                                     .map(|_| entry.file_name().to_string_lossy().into_owned())
                             }));
                         }
@@ -466,7 +479,7 @@ into = "~/pulled/{{host}}/"
                     "fixture cleanup",
                 );
             }
-            std::thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(50));
         }
         let remaining = self.active_jobs_for_cleanup()?;
         if remaining.is_empty() {
@@ -485,7 +498,7 @@ into = "~/pulled/{{host}}/"
     fn prove_retained_jobs_quiescent(&self) -> Result<(), String> {
         let expected = self.target_state_snapshot()?.retained;
 
-        let host = spacedeck::inventory::Host {
+        let host = Host {
             name: "local".to_owned(),
             addr: "local".to_owned(),
             local: true,
@@ -503,38 +516,37 @@ into = "~/pulled/{{host}}/"
             window: None,
             identity: None,
         };
-        let transport =
-            spacedeck::local::HostTransport::from_ssh(spacedeck::ssh::SshTransport::new(
-                spacedeck::ssh::SshConfigFile::default(),
-                self.user.clone(),
-            ));
+        let transport = HostTransport::from_ssh(SshTransport::new(
+            SshConfigFile::default(),
+            self.user.clone(),
+        ));
         let client = spacedeck::jobs::JobClient::new(&transport);
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| format!("create bounded fixture cleanup runtime: {error}"))?;
 
         runtime.block_on(async {
-            let deadline = tokio::time::Instant::now() + CLEANUP_TIMEOUT;
+            let deadline = time::Instant::now() + CLEANUP_TIMEOUT;
             let mut last = "all-jobs cleanup proof did not complete".to_owned();
             loop {
-                let poll = tokio::time::timeout_at(
+                let poll = time::timeout_at(
                     deadline,
-                    client.poll_scoped(&host, &[], spacedeck::launch::PollScope::All),
+                    client.poll_scoped(&host, &[], PollScope::All),
                 )
                 .await
                 .map_err(|_| format!("{last}; cleanup poll deadline expired"))?
                 .map_err(|error| format!("complete private all-jobs poll failed: {error}"))?;
 
-                let mut observed = std::collections::BTreeMap::new();
+                let mut observed = BTreeMap::new();
                 for observation in &poll.jobs {
                     let id = observation.id.clone();
                     if observed.insert(id.clone(), observation).is_some() {
                         return Err(format!("duplicate all-jobs observation for {id}"));
                     }
                 }
-                let expected_set = expected.iter().cloned().collect::<std::collections::BTreeSet<_>>();
-                let observed_set = observed.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+                let expected_set: BTreeSet<_> = expected.iter().cloned().collect();
+                let observed_set: BTreeSet<_> = observed.keys().cloned().collect();
                 if expected_set != observed_set {
                     last = format!(
                         "all-jobs poll identity set differed from retained target directories: expected={expected_set:?}, observed={observed_set:?}"
@@ -558,18 +570,18 @@ into = "~/pulled/{{host}}/"
                     return Ok(());
                 }
 
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining = deadline.saturating_duration_since(time::Instant::now());
                 if remaining.is_zero() {
                     return Err(last);
                 }
-                tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+                time::sleep(remaining.min(Duration::from_millis(100))).await;
             }
         })
     }
 
     fn target_state_snapshot(&self) -> Result<TargetStateSnapshot, String> {
         fn require_private_directory(path: &Path, description: &str) -> Result<(), String> {
-            let metadata = std::fs::symlink_metadata(path)
+            let metadata = fs::symlink_metadata(path)
                 .map_err(|error| format!("inspect {description} {}: {error}", path.display()))?;
             if !metadata.file_type().is_dir() || metadata.mode() & 0o777 != 0o700 {
                 return Err(format!(
@@ -581,14 +593,14 @@ into = "~/pulled/{{host}}/"
         }
 
         fn validate_job_tree(path: &Path) -> Result<(), String> {
-            let entries = std::fs::read_dir(path)
+            let entries = fs::read_dir(path)
                 .map_err(|error| format!("read retained job state {}: {error}", path.display()))?;
             for entry in entries {
                 let entry = entry.map_err(|error| {
                     format!("read retained job entry under {}: {error}", path.display())
                 })?;
                 let entry_path = entry.path();
-                let metadata = std::fs::symlink_metadata(&entry_path).map_err(|error| {
+                let metadata = fs::symlink_metadata(&entry_path).map_err(|error| {
                     format!(
                         "inspect retained job state {}: {error}",
                         entry_path.display()
@@ -607,7 +619,7 @@ into = "~/pulled/{{host}}/"
         }
 
         fn visit(path: &Path, snapshot: &mut TargetStateSnapshot) -> Result<(), String> {
-            let entries = std::fs::read_dir(path).map_err(|error| {
+            let entries = fs::read_dir(path).map_err(|error| {
                 format!("read private target state {}: {error}", path.display())
             })?;
             for entry in entries {
@@ -641,7 +653,7 @@ into = "~/pulled/{{host}}/"
                 }
                 let directory = entry.file_name();
                 if directory == "active" {
-                    for active in std::fs::read_dir(&entry_path).map_err(|error| {
+                    for active in fs::read_dir(&entry_path).map_err(|error| {
                         format!(
                             "read private active index {}: {error}",
                             entry_path.display()
@@ -672,13 +684,13 @@ into = "~/pulled/{{host}}/"
                         let name = active.file_name().into_string().map_err(|_| {
                             format!("non-UTF-8 private active job ID: {}", active_path.display())
                         })?;
-                        spacedeck::job::JobId::parse(&name).map_err(|error| {
+                        JobId::parse(&name).map_err(|error| {
                             format!("invalid private active job ID {name:?}: {error}")
                         })?;
                         snapshot.active.push(name);
                     }
                 } else if directory == "jobs" {
-                    for job in std::fs::read_dir(&entry_path).map_err(|error| {
+                    for job in fs::read_dir(&entry_path).map_err(|error| {
                         format!("read retained jobs under {}: {error}", entry_path.display())
                     })? {
                         let job = job.map_err(|error| {
@@ -700,7 +712,7 @@ into = "~/pulled/{{host}}/"
                         let name = job.file_name().into_string().map_err(|_| {
                             format!("non-UTF-8 retained job ID: {}", job_path.display())
                         })?;
-                        let id = spacedeck::job::JobId::parse(&name).map_err(|error| {
+                        let id = JobId::parse(&name).map_err(|error| {
                             format!("invalid retained job ID {name:?}: {error}")
                         })?;
                         validate_job_tree(&job_path)?;
@@ -736,7 +748,7 @@ into = "~/pulled/{{host}}/"
             if self.active_jobs().is_empty() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(50));
         }
         panic!(
             "private target jobs remained active after bounded cancellation: {:?}",
@@ -777,7 +789,7 @@ into = "~/pulled/{{host}}/"
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let failed = std::thread::panicking();
+        let failed = thread::panicking();
         let mut tmux = Command::new("/usr/bin/tmux");
         tmux.env_clear()
             .env("HOME", &self.home)
@@ -803,7 +815,7 @@ impl Drop for Fixture {
                 "retained local CLI fixture without cleanup proof: {}; {error}",
                 self.root.display()
             );
-        } else if let Err(error) = std::fs::remove_dir_all(&self.root) {
+        } else if let Err(error) = fs::remove_dir_all(&self.root) {
             eprintln!(
                 "could not remove proven local CLI fixture {}: {error}",
                 self.root.display()
@@ -816,12 +828,12 @@ fn spawn_captured_command(mut command: Command, root: &Path) -> Spawned {
     let output_id = NEXT_CHILD.fetch_add(1, Ordering::Relaxed);
     let stdout_path = root.join(format!("child-{output_id}.stdout"));
     let stderr_path = root.join(format!("child-{output_id}.stderr"));
-    let stdout = std::fs::OpenOptions::new()
+    let stdout = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&stdout_path)
         .expect("create bounded child stdout file");
-    let stderr = std::fs::OpenOptions::new()
+    let stderr = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&stderr_path)
@@ -843,18 +855,18 @@ fn spawn_captured_command(mut command: Command, root: &Path) -> Spawned {
 }
 
 fn read_child_file(path: &Path) -> Vec<u8> {
-    let file = std::fs::File::open(path).expect("read child output file");
+    let file = File::open(path).expect("read child output file");
     let mut bounded = file.take((MAX_CHILD_OUTPUT + 1) as u64);
     let mut bytes = Vec::new();
     bounded.read_to_end(&mut bytes).expect("read child output");
     bytes
 }
 
-fn finish_captured(status: std::process::ExitStatus, spawned: Spawned) -> Output {
+fn finish_captured(status: ExitStatus, spawned: Spawned) -> Output {
     let stdout = read_child_file(&spawned.stdout_path);
     let stderr = read_child_file(&spawned.stderr_path);
-    let _ = std::fs::remove_file(&spawned.stdout_path);
-    let _ = std::fs::remove_file(&spawned.stderr_path);
+    let _ = fs::remove_file(&spawned.stdout_path);
+    let _ = fs::remove_file(&spawned.stderr_path);
     drop(spawned);
     Output {
         status,
@@ -872,7 +884,7 @@ enum WaitFailure {
 fn output_exceeded(spawned: &Spawned) -> bool {
     [&spawned.stdout_path, &spawned.stderr_path]
         .into_iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
+        .filter_map(|path| fs::metadata(path).ok())
         .any(|metadata| metadata.len() > MAX_CHILD_OUTPUT as u64)
 }
 
@@ -897,7 +909,7 @@ fn try_wait_captured(
                 let _ = finish_captured(status, spawned);
                 return Err(WaitFailure::Timeout);
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            None => thread::sleep(Duration::from_millis(20)),
         }
     };
     let output = finish_captured(status, spawned);
@@ -931,7 +943,7 @@ fn wait_for_first_line(path: &Path, timeout: Duration) -> String {
             Instant::now() < deadline,
             "jobs watch did not emit a bounded first tick"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -939,12 +951,12 @@ fn wait_for_file(path: &Path, timeout: Duration, label: &str) {
     let deadline = Instant::now() + timeout;
     while !path.is_file() {
         assert!(Instant::now() < deadline, "{label} did not appear");
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
 fn process_groups_started(path: &Path) -> Vec<i32> {
-    std::fs::read_to_string(path)
+    fs::read_to_string(path)
         .expect("read private job process-group log")
         .lines()
         .map(|line| {
@@ -976,11 +988,11 @@ fn wait_for_process_groups_to_exit(path: &Path) {
     assert!(!groups.is_empty(), "no job process groups recorded");
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
     loop {
-        let alive = groups
+        let alive: Vec<_> = groups
             .iter()
             .copied()
             .filter(|pgid| process_group_is_alive(*pgid))
-            .collect::<Vec<_>>();
+            .collect();
         if alive.is_empty() {
             return;
         }
@@ -988,7 +1000,7 @@ fn wait_for_process_groups_to_exit(path: &Path) {
             Instant::now() < deadline,
             "job process groups remained alive: {alive:?}"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1013,20 +1025,22 @@ fn parse_framed_ndjson(output: &Output, args: &[&str]) -> Vec<Value> {
 }
 
 fn assert_stream_closes_for(events: &[Value], hosts: &[&str]) {
-    let summaries = events
+    let summaries: Vec<_> = events
         .iter()
         .enumerate()
         .filter(|(_, event)| event["type"] == "summary")
-        .collect::<Vec<_>>();
-    assert_eq!(summaries.len(), 1, "expected one summary: {events:?}");
-    assert_eq!(summaries[0].0, events.len() - 1, "summary must be final");
+        .collect();
+    let [summary] = summaries.as_slice() else {
+        panic!("expected one summary: {events:?}");
+    };
+    assert_eq!(summary.0, events.len() - 1, "summary must be final");
 
     for host in hosts {
-        let done = events
+        let done: Vec<_> = events
             .iter()
             .enumerate()
             .filter(|(_, event)| event["type"] == "host_done" && event["host"] == *host)
-            .collect::<Vec<_>>();
+            .collect();
         assert_eq!(
             done.len(),
             1,
@@ -1051,16 +1065,16 @@ fn local_cli_run_stream_emits_framed_ndjson_for_success_and_failures() {
     );
 
     let missing_root = fixture.root.join("missing-target-state");
-    std::fs::create_dir(&missing_root).expect("create second private target root");
+    fs::create_dir(&missing_root).expect("create second private target root");
     let missing_path = toml_string("/usr/bin:/bin");
     let missing_root = toml_string(&missing_root.display().to_string());
-    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let mut config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     write!(
         config,
         "\n[hosts.missing]\nlocal = true\nslots = 1\npath = {missing_path}\nstate_root = {missing_root}\n",
     )
     .expect("append second private local host");
-    std::fs::write(&fixture.config, config).expect("write private fixture config");
+    fs::write(&fixture.config, config).expect("write private fixture config");
 
     let success_args = [
         "--json",
@@ -1080,10 +1094,10 @@ fn local_cli_run_stream_emits_framed_ndjson_for_success_and_failures() {
             .all(|event| event["schema"] == "spacedeck/v1")
     );
     assert_stream_closes_for(&success_events, &["local"]);
-    let success_lines = success_events
+    let success_lines: Vec<_> = success_events
         .iter()
         .filter(|event| event["type"] == "line")
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(
         success_lines.len(),
         3,
@@ -1138,10 +1152,10 @@ fn local_cli_run_stream_emits_framed_ndjson_for_success_and_failures() {
             .all(|event| event["schema"] == "spacedeck/v1")
     );
     assert_stream_closes_for(&partial_events, &["local", "missing"]);
-    let partial_done = partial_events
+    let partial_done: Vec<_> = partial_events
         .iter()
         .filter(|event| event["type"] == "host_done")
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(partial_done.len(), 2);
     assert!(partial_done.iter().any(|event| {
         event["host"] == "local" && event["status"] == "ok" && event["exit"] == 0
@@ -1182,10 +1196,10 @@ fn local_cli_run_stream_emits_framed_ndjson_for_success_and_failures() {
             .all(|event| event["schema"] == "spacedeck/v1")
     );
     assert_stream_closes_for(&failure_events, &["local", "missing"]);
-    let failure_done = failure_events
+    let failure_done: Vec<_> = failure_events
         .iter()
         .filter(|event| event["type"] == "host_done")
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(failure_done.len(), 2);
     assert!(
         failure_done
@@ -1205,10 +1219,7 @@ fn local_cli_run_stream_emits_framed_ndjson_for_success_and_failures() {
         "stream run left private active jobs"
     );
     assert!(
-        !fixture.ssh_calls.exists()
-            || std::fs::read(&fixture.ssh_calls)
-                .unwrap_or_default()
-                .is_empty(),
+        !fixture.ssh_calls.exists() || fs::read(&fixture.ssh_calls).unwrap_or_default().is_empty(),
         "local stream run invoked SSH"
     );
 }
@@ -1217,7 +1228,7 @@ fn local_cli_run_stream_emits_framed_ndjson_for_success_and_failures() {
 fn local_cli_run_selection_is_exact_and_legacy_state_cannot_place() {
     let fixture = Fixture::new();
     let manifest = fixture.root.join("selection.toml");
-    std::fs::write(
+    fs::write(
         &manifest,
         r#"[manifest]
 name = "selection"
@@ -1308,8 +1319,8 @@ command = ["true"]
 
     let legacy_name = "legacy-selection";
     let legacy_dir = fixture.target_root.join("manifests").join(legacy_name);
-    std::fs::create_dir_all(&legacy_dir).expect("create legacy manifest directory");
-    std::fs::write(
+    fs::create_dir_all(&legacy_dir).expect("create legacy manifest directory");
+    fs::write(
         legacy_dir.join("manifest.toml"),
         format!(
             "[manifest]\nname = {legacy_name:?}\non = \"local\"\n\n[job]\ncommand = [\"true\"]\n"
@@ -1340,24 +1351,23 @@ command = ["true"]
 #[test]
 fn legacy_gang_watch_falls_back_only_for_an_empty_catalog() {
     fn private_directory(path: &Path) {
-        std::fs::create_dir_all(path).expect("create private fixture state directory");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        fs::create_dir_all(path).expect("create private fixture state directory");
+        fs::set_permissions(path, Permissions::from_mode(0o700))
             .expect("restrict private fixture state directory");
     }
 
     fn private_file(path: &Path, contents: &[u8]) {
-        std::fs::write(path, contents).expect("write private fixture state file");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        fs::write(path, contents).expect("write private fixture state file");
+        fs::set_permissions(path, Permissions::from_mode(0o600))
             .expect("restrict private fixture state file");
     }
 
     let fixture = Fixture::new();
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .expect("read local machine id for the private fixture")
         .trim()
         .to_owned();
-    let state_root =
-        spacedeck::job::StateRoot::under(&fixture.target_root.to_string_lossy(), &machine_id);
+    let state_root = StateRoot::under(&fixture.target_root.to_string_lossy(), &machine_id);
     let state_root_dir = PathBuf::from(state_root.path());
     private_directory(&state_root_dir);
     private_directory(&state_root_dir.join("jobs"));
@@ -1381,17 +1391,16 @@ command = ["true"]
         .as_bytes(),
     );
 
-    let legacy_id = spacedeck::job::JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ0")
-        .expect("canonical legacy job id");
-    let coordinated_id = spacedeck::job::JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ1")
-        .expect("canonical coordinated job id");
-    let run_id = spacedeck::run::RunId::parse("a".repeat(64)).expect("canonical run id");
+    let legacy_id = JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ0").expect("canonical legacy job id");
+    let coordinated_id =
+        JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ1").expect("canonical coordinated job id");
+    let run_id = RunId::parse("a".repeat(64)).expect("canonical run id");
     for (id, coordinated) in [(&legacy_id, false), (&coordinated_id, true)] {
-        let mut axes = std::collections::BTreeMap::new();
+        let mut axes = BTreeMap::new();
         axes.insert("rank".to_owned(), "0".to_owned());
         axes.insert("world_size".to_owned(), "1".to_owned());
-        let mut meta = spacedeck::job::JobMeta {
-            schema: spacedeck::contract::SCHEMA.to_owned(),
+        let mut meta = JobMeta {
+            schema: contract::SCHEMA.to_owned(),
             run_id: None,
             job_id: id.clone(),
             manifest_id: Some(gang_id.to_owned()),
@@ -1438,10 +1447,10 @@ command = ["true"]
         "1",
     ];
     let watch = fixture.json_lines(&watch_args);
-    let worker_events = watch
+    let worker_events: Vec<_> = watch
         .iter()
         .filter(|line| line["type"] == "worker_exited")
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(worker_events.len(), 1, "legacy watch events: {watch:?}");
     assert_eq!(worker_events[0]["job_id"], legacy_id.as_str());
     assert!(watch.iter().all(|line| line.get("run_id").is_none()));
@@ -1491,7 +1500,7 @@ command = ["true"]
 fn coordinated_matrix_watch_keeps_invalid_manifest_classification() {
     let fixture = Fixture::new();
     let manifest_path = fixture.root.join("matrix-watch.toml");
-    std::fs::write(
+    fs::write(
         &manifest_path,
         r#"[manifest]
 name = "matrix-watch"
@@ -1608,7 +1617,7 @@ fn local_cli_success_matrix() {
     );
 
     let success_manifest = fixture.root.join("success.toml");
-    std::fs::write(
+    fs::write(
         &success_manifest,
         r#"[manifest]
 name = "success"
@@ -1707,7 +1716,7 @@ command = ["sh", "-c", "printf 'job-output\\n'; printf 'job-error\\n' >&2"]
     assert!(followed.iter().any(|line| line["type"] == "summary"));
 
     let cancel_manifest = fixture.root.join("cancel.toml");
-    std::fs::write(
+    fs::write(
         &cancel_manifest,
         r#"[manifest]
 name = "cancel"
@@ -1807,7 +1816,7 @@ while not os.path.exists(release):
     time.sleep(0.01)
 ";
     let held_job_toml = format!("\"{}\"", held_job.replace('\n', "\\n"));
-    std::fs::write(
+    fs::write(
         &resume_manifest,
         format!(
             r#"[manifest]
@@ -1905,7 +1914,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
     );
     assert_eq!(fixture.active_jobs(), vec![initial_job.clone()]);
     assert_eq!(
-        std::fs::read_to_string(&resume_started)
+        fs::read_to_string(&resume_started)
             .expect("read initial job start")
             .lines()
             .count(),
@@ -1918,10 +1927,10 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
     let resumed_output = wait_captured(resumed, COMMAND_TIMEOUT, "draining matrix resume");
     assert_eq!(resumed_output.status.code(), Some(0), "resume should drain");
     let resumed_lines = parse_json_lines(&resumed_output, &["--json", "resume", "resume"]);
-    let resumed_placements = resumed_lines
+    let resumed_placements: Vec<_> = resumed_lines
         .iter()
         .filter(|line| line["type"] == "job_placed")
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(
         resumed_placements.len(),
         1,
@@ -1931,10 +1940,10 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
         .as_str()
         .expect("pending resumed job id");
     assert_ne!(pending_job, initial_job, "resume replayed the prior job");
-    let resumed_finishes = resumed_lines
+    let resumed_finishes: Vec<_> = resumed_lines
         .iter()
         .filter(|line| line["type"] == "job_finished")
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(
         resumed_finishes.len(),
         1,
@@ -1952,7 +1961,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
     assert_eq!(resume_summary["summary"]["unplaced"], 0);
     assert_eq!(resume_summary["unplaced"].as_array().map(Vec::len), Some(0));
     assert_eq!(
-        std::fs::read_to_string(&resume_started)
+        fs::read_to_string(&resume_started)
             .expect("read both matrix job starts")
             .lines()
             .count(),
@@ -1968,7 +1977,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
     let completed_job = toml_string(
         "import os, sys; open(sys.argv[1], 'a').write('%d %d\\n' % (os.getpid(), os.getpgid(0)))",
     );
-    std::fs::write(
+    fs::write(
         &refusal_manifest,
         format!(
             r#"[manifest]
@@ -2007,8 +2016,8 @@ command = ["python3", "-c", {job}, {started}]
     let unrelated_started = fixture.root.join("unrelated.started");
     let unrelated_release = fixture.root.join("unrelated.release");
     let mut unrelated_gate = ReleaseGate::new(unrelated_release.clone());
-    let unrelated_job = held_job_toml.clone();
-    std::fs::write(
+    let unrelated_job = held_job_toml;
+    fs::write(
         &unrelated_manifest,
         format!(
             r#"[manifest]
@@ -2087,7 +2096,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
     assert_eq!(pulled["command"], "sync");
     assert_eq!(pulled["ok"], true);
     assert_eq!(
-        std::fs::read_to_string(fixture.home.join("pulled/local/payload.txt"))
+        fs::read_to_string(fixture.home.join("pulled/local/payload.txt"))
             .expect("read pulled sync payload"),
         "sync-payload\n"
     );
@@ -2111,7 +2120,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
     assert_eq!(copied_lines[0]["command"], "copy");
     assert_eq!(copied_lines[0]["ok"], true);
     assert_eq!(
-        std::fs::read_to_string(fixture.target_root.join("copy/nested/payload.txt"))
+        fs::read_to_string(fixture.target_root.join("copy/nested/payload.txt"))
             .expect("read copied payload"),
         "sync-payload\n"
     );
@@ -2134,7 +2143,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
     assert_eq!(fetched_lines[0]["command"], "fetch");
     assert_eq!(fetched_lines[0]["ok"], true);
     assert_eq!(
-        std::fs::read_to_string(fixture.home.join("fetched/local/payload.txt"))
+        fs::read_to_string(fixture.home.join("fetched/local/payload.txt"))
             .expect("read fetched payload"),
         "sync-payload\n"
     );
@@ -2160,7 +2169,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
         if has_pane || Instant::now() >= peek_deadline {
             break candidate;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(100));
     };
     assert!(
         peek.iter().any(|line| {
@@ -2186,10 +2195,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
 
     fixture.assert_state_redirected();
     assert!(
-        !fixture.ssh_calls.exists()
-            || std::fs::read(&fixture.ssh_calls)
-                .unwrap_or_default()
-                .is_empty(),
+        !fixture.ssh_calls.exists() || fs::read(&fixture.ssh_calls).unwrap_or_default().is_empty(),
         "local matrix invoked SSH: {}",
         fixture.ssh_calls.display()
     );
@@ -2203,7 +2209,7 @@ fn mixed_sync_preflights_remote_path_before_local_rsync() {
     let source = toml_string(&format!("{}/", fixture.source.display()));
     let mixed_destination = toml_string(&format!("@mixed:{}/", destination.display()));
     let local_destination = toml_string(&format!("local:{}/", destination.display()));
-    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let mut config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     write!(
         config,
         r#"
@@ -2229,7 +2235,7 @@ mkpath = true
 "#,
     )
     .expect("format mixed sync fixture config");
-    std::fs::write(&fixture.config, config).expect("append mixed sync fixture config");
+    fs::write(&fixture.config, config).expect("append mixed sync fixture config");
 
     let mixed = fixture.run(&["--json", "sync", "mixed-dollar"]);
     assert_eq!(
@@ -2261,10 +2267,7 @@ mkpath = true
         "mixed preflight created local destination parent"
     );
     assert!(
-        !fixture.ssh_calls.exists()
-            || std::fs::read(&fixture.ssh_calls)
-                .unwrap_or_default()
-                .is_empty(),
+        !fixture.ssh_calls.exists() || fs::read(&fixture.ssh_calls).unwrap_or_default().is_empty(),
         "mixed preflight reached SSH"
     );
 
@@ -2273,14 +2276,11 @@ mkpath = true
     assert_eq!(local_body["command"], "sync");
     assert_eq!(local_body["ok"], true);
     assert_eq!(
-        std::fs::read_to_string(destination.join("payload.txt")).expect("local dollar payload"),
+        fs::read_to_string(destination.join("payload.txt")).expect("local dollar payload"),
         "sync-payload\n"
     );
     assert!(
-        !fixture.ssh_calls.exists()
-            || std::fs::read(&fixture.ssh_calls)
-                .unwrap_or_default()
-                .is_empty(),
+        !fixture.ssh_calls.exists() || fs::read(&fixture.ssh_calls).unwrap_or_default().is_empty(),
         "local dollar sync invoked SSH"
     );
     fixture.assert_state_redirected();
@@ -2293,10 +2293,10 @@ mkpath = true
 fn write_executable(path: &Path, text: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = process::Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -2308,7 +2308,7 @@ fn write_executable(path: &Path, text: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -2359,8 +2359,8 @@ fn parse_json_text(text: &str, command: &str) -> Vec<Value> {
 fn local_cli_run_pick_runs_on_one_host_and_names_every_exclusion() {
     let fixture = Fixture::new();
     let names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-    let today = jiff::Timestamp::now()
-        .to_zoned(jiff::tz::TimeZone::UTC)
+    let today = Timestamp::now()
+        .to_zoned(TimeZone::UTC)
         .weekday()
         .to_monday_zero_offset();
     let today = usize::try_from(today).expect("weekday offset");
@@ -2372,11 +2372,11 @@ fn local_cli_run_pick_runs_on_one_host_and_names_every_exclusion() {
     let mut roots = Vec::new();
     for name in ["second", "reserved"] {
         let root = fixture.root.join(format!("{name}-pick-state"));
-        std::fs::create_dir(&root).expect("create private target root");
+        fs::create_dir(&root).expect("create private target root");
         roots.push(toml_string(&root.display().to_string()));
     }
     let path = toml_string("/usr/bin:/bin");
-    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let mut config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     write!(
         config,
         "\n[hosts.second]\nlocal = true\nslots = 1\npath = {path}\nstate_root = {}\n\
@@ -2385,7 +2385,7 @@ fn local_cli_run_pick_runs_on_one_host_and_names_every_exclusion() {
         roots[0], roots[1],
     )
     .expect("append pick hosts");
-    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+    fs::write(&fixture.config, &config).expect("write private fixture config");
     let marker = fixture.root.join("pick-ran");
     let touch = format!("touch {}", shell_quote(&marker));
 
@@ -2539,9 +2539,9 @@ fn local_cli_run_pick_runs_on_one_host_and_names_every_exclusion() {
     );
 
     // A closed window excludes every host before any is read.
-    let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+    let now = Timestamp::now().to_zoned(TimeZone::UTC);
     let at = |hours: i64| {
-        now.checked_add(jiff::SignedDuration::from_hours(hours))
+        now.checked_add(SignedDuration::from_hours(hours))
             .expect("window edge")
             .strftime("%H:%M")
             .to_string()
@@ -2680,8 +2680,8 @@ fn local_cli_run_skips_reserved_hosts_and_refuses_an_impostor() {
     // Two days that are neither today nor tomorrow in UTC, so the host stays
     // reserved even if the test crosses midnight.
     let names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-    let today = jiff::Timestamp::now()
-        .to_zoned(jiff::tz::TimeZone::UTC)
+    let today = Timestamp::now()
+        .to_zoned(TimeZone::UTC)
         .weekday()
         .to_monday_zero_offset();
     let today = usize::try_from(today).expect("weekday offset");
@@ -2693,18 +2693,18 @@ fn local_cli_run_skips_reserved_hosts_and_refuses_an_impostor() {
     let mut roots = Vec::new();
     for name in ["reserved", "impostor"] {
         let root = fixture.root.join(format!("{name}-target-state"));
-        std::fs::create_dir(&root).expect("create private target root");
+        fs::create_dir(&root).expect("create private target root");
         roots.push(toml_string(&root.display().to_string()));
     }
     let path = toml_string("/usr/bin:/bin");
-    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let mut config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     write!(
         config,
         "\n[hosts.reserved]\nlocal = true\nslots = 1\npath = {path}\nstate_root = {}\nreserve = {{ tz = \"UTC\", days = {days} }}\n",
         roots[0],
     )
     .expect("append reserved host");
-    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+    fs::write(&fixture.config, &config).expect("write private fixture config");
 
     let broad = ["--json", "run", "--on", "@all", "--", "true"];
     let output = fixture.run(&broad);
@@ -2760,7 +2760,7 @@ fn local_cli_run_skips_reserved_hosts_and_refuses_an_impostor() {
         roots[1],
     )
     .expect("append impostor host");
-    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+    fs::write(&fixture.config, &config).expect("write private fixture config");
     let marker = fixture.root.join("impostor-ran");
     let touch = format!("touch {}", shell_quote(&marker));
     let impostor = [
@@ -2783,10 +2783,10 @@ fn local_cli_run_skips_reserved_hosts_and_refuses_an_impostor() {
 /// so it is closed for the whole of a test that starts now.
 fn closed_window_now() -> String {
     let minute = |offset: i64| {
-        let at = jiff::Timestamp::now()
-            .checked_add(jiff::SignedDuration::from_hours(offset))
+        let at = Timestamp::now()
+            .checked_add(SignedDuration::from_hours(offset))
             .expect("window edge")
-            .to_zoned(jiff::tz::TimeZone::UTC);
+            .to_zoned(TimeZone::UTC);
         format!("{:02}:{:02}", at.hour(), at.minute())
     };
     format!(
@@ -2803,8 +2803,8 @@ fn closed_window_now() -> String {
 fn local_cli_run_starts_nothing_on_a_host_outside_its_window() {
     let fixture = Fixture::new();
     let root = fixture.root.join("windowed-target-state");
-    std::fs::create_dir(&root).expect("create private target root");
-    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    fs::create_dir(&root).expect("create private target root");
+    let mut config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     write!(
         config,
         "\n[hosts.windowed]\nlocal = true\nslots = 1\npath = {}\nstate_root = {}\nwindow = {}\n",
@@ -2813,7 +2813,7 @@ fn local_cli_run_starts_nothing_on_a_host_outside_its_window() {
         closed_window_now(),
     )
     .expect("append windowed host");
-    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+    fs::write(&fixture.config, &config).expect("write private fixture config");
 
     let broad = ["--json", "run", "--on", "@all", "--", "true"];
     let output = fixture.run(&broad);
@@ -2865,7 +2865,7 @@ fn local_cli_run_starts_nothing_on_a_host_outside_its_window() {
 
     // A workflow stage is new work too, whatever lease it carries.
     let lease = fixture.root.join("windowed-lease.json");
-    std::fs::write(
+    fs::write(
         &lease,
         serde_json::json!({
             "host": "windowed",
@@ -2924,9 +2924,9 @@ fn local_cli_run_starts_nothing_on_a_host_outside_its_window() {
 fn local_cli_pushes_wakes_and_logins_refuse_a_host_outside_its_window() {
     let fixture = Fixture::new();
     let root = fixture.root.join("windowed-reach-state");
-    std::fs::create_dir(&root).expect("create private target root");
+    fs::create_dir(&root).expect("create private target root");
     let pushed = fixture.root.join("windowed-pushed");
-    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let mut config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     write!(
         config,
         "\n[sync.push-windowed]\ndirection = \"push\"\nsources = [{source}]\nto = {to}\nmkpath = true\n\
@@ -2940,7 +2940,7 @@ fn local_cli_pushes_wakes_and_logins_refuse_a_host_outside_its_window() {
         window = closed_window_now(),
     )
     .expect("append windowed hosts");
-    std::fs::write(&fixture.config, &config).expect("write private fixture config");
+    fs::write(&fixture.config, &config).expect("write private fixture config");
 
     let source_file = fixture.source.join("payload.txt").display().to_string();
     let copy_to = format!("{}/", pushed.display());
@@ -3000,7 +3000,7 @@ fn local_cli_pushes_wakes_and_logins_refuse_a_host_outside_its_window() {
         &fetch_into,
     ]);
     assert_eq!(
-        std::fs::read_to_string(fixture.home.join("fetched-windowed/windowed/payload.txt"))
+        fs::read_to_string(fixture.home.join("fetched-windowed/windowed/payload.txt"))
             .expect("read fetched payload"),
         "sync-payload\n"
     );
@@ -3011,16 +3011,16 @@ fn local_cli_pushes_wakes_and_logins_refuse_a_host_outside_its_window() {
 /// Writes a one-rank gang manifest on `local` that pushes before and pulls
 /// after, giving the fixture host the peer address gang admission needs.
 fn write_gang_drain_manifest(fixture: &Fixture, name: &str, port: u16, script: &str) -> PathBuf {
-    let config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     let config = config.replacen(
         "[hosts.local]\nlocal = true\n",
         "[hosts.local]\nlocal = true\npeer_addr = \"127.0.0.1\"\n",
         1,
     );
     assert!(config.contains("peer_addr"), "fixture config changed shape");
-    std::fs::write(&fixture.config, config).expect("write private fixture config");
+    fs::write(&fixture.config, config).expect("write private fixture config");
     let manifest = fixture.root.join(format!("{name}.toml"));
-    std::fs::write(
+    fs::write(
         &manifest,
         format!(
             r#"[manifest]
@@ -3096,7 +3096,7 @@ fn wait_for_stdout_line(spawned: &mut Spawned, timeout: Duration, wanted: impl F
                 String::from_utf8_lossy(&read_child_file(&spawned.stderr_path)),
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -3284,9 +3284,9 @@ fn local_cli_gang_resume_interrupted_at_its_head_ends_cancelled() {
 #[test]
 fn local_cli_jobs_all_users_names_an_unread_foreign_scan() {
     let fixture = Fixture::new();
-    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let mut config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     config.push_str("\n[hosts.gone]\naddr = \"gone.invalid\"\n");
-    std::fs::write(&fixture.config, config).expect("write private fixture config");
+    fs::write(&fixture.config, config).expect("write private fixture config");
 
     let listing = fixture.json(&["--json", "jobs", "--all-users", "--on", "local,gone"]);
     let unread = listing["foreign_unread"]
@@ -3315,9 +3315,9 @@ fn local_cli_gang_resume_ignores_an_unanswering_host_outside_the_gang() {
         .find_map(|event| event["run_id"].as_str())
         .unwrap_or_else(|| panic!("no run id: {submitted:?}"))
         .to_owned();
-    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    let mut config = fs::read_to_string(&fixture.config).expect("read private fixture config");
     config.push_str("\n[hosts.gone]\naddr = \"gone.invalid\"\n");
-    std::fs::write(&fixture.config, config).expect("write private fixture config");
+    fs::write(&fixture.config, config).expect("write private fixture config");
 
     let args = [
         "--json",

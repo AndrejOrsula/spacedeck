@@ -13,8 +13,41 @@ use super::{Candidate, Exclusion, PlacementScope};
 use super::DrainOptions;
 #[cfg(doc)]
 use super::drain_loop::drain;
+use crate::gang::{Admission, GangPlan};
 #[cfg(doc)]
 use crate::manifest::Manifest;
+use crate::placement_read::Read;
+use crate::telemetry::{HostSample, Sampler};
+use crate::{fanout, hostset};
+use jiff::Timestamp;
+use std::collections::BTreeSet;
+
+/// Outcome of filtering placement candidates against a policy.
+#[derive(Debug, Clone)]
+pub struct AdmissionResult<'a> {
+    /// Candidates that passed every policy check.
+    pub admitted: Vec<Candidate<'a>>,
+    /// Candidates kept out by the policy, with reasons.
+    pub excluded: Vec<Exclusion>,
+}
+
+/// Hosts partitioned by window and weekday reservations.
+#[derive(Debug, Clone)]
+pub struct ReservationSplit {
+    /// Hosts eligible to take work.
+    pub kept: Vec<Host>,
+    /// Hosts kept out by a reservation or window, with reasons.
+    pub excluded: Vec<Exclusion>,
+}
+
+/// Results of a checked placement read across hosts.
+#[derive(Debug)]
+pub struct CheckedPlacementRead<'a> {
+    /// Hosts that answered with a free-slot reading.
+    pub room: Vec<Candidate<'a>>,
+    /// Hosts whose probe contradicted their identity expectation.
+    pub refused: Vec<IdentityRefusal>,
+}
 
 /// Filters candidates by required disk and interactive-session evidence.
 ///
@@ -25,7 +58,7 @@ pub fn admit<'a>(
     candidates: &[Candidate<'a>],
     policy: &PlacementPolicy,
     host_user: impl Fn(&Host) -> Option<&str>,
-) -> (Vec<Candidate<'a>>, Vec<Exclusion>) {
+) -> AdmissionResult<'a> {
     let mut admitted = Vec::new();
     let mut excluded = Vec::new();
     for candidate in candidates {
@@ -43,7 +76,7 @@ pub fn admit<'a>(
             admitted.push(candidate.clone());
         }
     }
-    (admitted, excluded)
+    AdmissionResult { admitted, excluded }
 }
 
 fn admission_reason(
@@ -109,7 +142,7 @@ fn admission_reason(
 /// this system cannot judge, such as one in a timezone it cannot load,
 /// fails closed. The client clock decides, with no target read.
 #[must_use]
-pub fn window_reason(host: &Host, now: jiff::Timestamp) -> Option<String> {
+pub fn window_reason(host: &Host, now: Timestamp) -> Option<String> {
     let window = host.window.as_ref()?;
     match window.contains(now) {
         Ok(true) => None,
@@ -131,12 +164,12 @@ pub fn window_reason(host: &Host, now: jiff::Timestamp) -> Option<String> {
 /// faces answer it with the code `no_eligible_host`.
 #[must_use]
 pub fn window_refusal_now(hosts: &[Host]) -> Option<String> {
-    window_refusal(hosts, jiff::Timestamp::now())
+    window_refusal(hosts, Timestamp::now())
 }
 
 /// [`window_refusal_now`] at `now`.
 #[must_use]
-pub fn window_refusal(hosts: &[Host], now: jiff::Timestamp) -> Option<String> {
+pub fn window_refusal(hosts: &[Host], now: Timestamp) -> Option<String> {
     let closed: Vec<String> = hosts
         .iter()
         .filter_map(|host| {
@@ -162,12 +195,12 @@ pub fn window_refusal(hosts: &[Host], now: jiff::Timestamp) -> Option<String> {
 /// load fails closed. The client clock decides, with no target read, so the
 /// same answer holds whether or not a placement policy is set.
 #[must_use]
-pub fn reservation_reason(host: &Host, expression: &str, now: jiff::Timestamp) -> Option<String> {
+pub fn reservation_reason(host: &Host, expression: &str, now: Timestamp) -> Option<String> {
     if let Some(reason) = window_reason(host, now) {
         return Some(reason);
     }
     let reservation = host.reserve.as_ref()?;
-    if crate::hostset::named_exactly(expression).contains(&host.name) {
+    if hostset::named_exactly(expression).contains(&host.name) {
         return None;
     }
     match reservation.is_open_at(now) {
@@ -189,10 +222,10 @@ pub fn reservation_reason(host: &Host, expression: &str, now: jiff::Timestamp) -
 /// this as their constraint.
 #[must_use]
 pub fn rank_may_use(
-    host_sets: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    host_sets: &BTreeMap<String, BTreeSet<String>>,
     expression: &str,
     host: &Host,
-    now: jiff::Timestamp,
+    now: Timestamp,
 ) -> bool {
     host_sets
         .get(expression)
@@ -216,9 +249,9 @@ pub fn rank_may_use(
 /// order.
 pub(super) fn gang_may_start(
     hosts: &[Host],
-    plan: &crate::gang::GangPlan,
-    admission: &crate::gang::Admission,
-    now: jiff::Timestamp,
+    plan: &GangPlan,
+    admission: &Admission,
+    now: Timestamp,
 ) -> Result<(), JobClientError> {
     for assignment in &admission.assignments {
         let Some(host) = hosts.iter().find(|host| host.name == assignment.host) else {
@@ -247,8 +280,8 @@ pub(super) fn gang_may_start(
 pub fn split_by_reservation(
     hosts: Vec<Host>,
     expression: &str,
-    now: jiff::Timestamp,
-) -> (Vec<Host>, Vec<Exclusion>) {
+    now: Timestamp,
+) -> ReservationSplit {
     let mut kept = Vec::with_capacity(hosts.len());
     let mut excluded = Vec::new();
     for host in hosts {
@@ -260,14 +293,14 @@ pub fn split_by_reservation(
             None => kept.push(host),
         }
     }
-    (kept, excluded)
+    ReservationSplit { kept, excluded }
 }
 
 /// [`split_by_reservation`] on the client clock now, for a face that runs a
 /// command at once — `run` on every face.
 #[must_use]
-pub fn split_by_reservation_now(hosts: Vec<Host>, expression: &str) -> (Vec<Host>, Vec<Exclusion>) {
-    split_by_reservation(hosts, expression, jiff::Timestamp::now())
+pub fn split_by_reservation_now(hosts: Vec<Host>, expression: &str) -> ReservationSplit {
+    split_by_reservation(hosts, expression, Timestamp::now())
 }
 
 /// The refusal sentence when [`split_by_reservation`] left nothing of what
@@ -395,7 +428,7 @@ fn preferred(candidates: &[Candidate<'_>], tied: &[usize], prefer: Prefer) -> Ve
             Prefer::MostDisk => candidates[i]
                 .sample
                 .as_ref()
-                .and_then(crate::telemetry::HostSample::required_disk_available_kb)
+                .and_then(HostSample::required_disk_available_kb)
                 .map_or((true, 0), |disk| (false, u64::MAX - disk)),
         }
     };
@@ -430,12 +463,12 @@ pub async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec
 pub async fn read_placement<'a>(
     client: &JobClient<'_>,
     hosts: &'a [Host],
-    sampler: Option<&crate::telemetry::Sampler>,
+    sampler: Option<&Sampler>,
     disk_paths: &[String],
 ) -> Vec<Candidate<'a>> {
     read_placement_checked(client, hosts, sampler, disk_paths)
         .await
-        .0
+        .room
 }
 
 /// A host placement left out because its capability probe contradicted the
@@ -476,11 +509,14 @@ impl IdentityRefusal {
 pub async fn read_placement_checked<'a>(
     client: &JobClient<'_>,
     hosts: &'a [Host],
-    sampler: Option<&crate::telemetry::Sampler>,
+    sampler: Option<&Sampler>,
     disk_paths: &[String],
-) -> (Vec<Candidate<'a>>, Vec<IdentityRefusal>) {
+) -> CheckedPlacementRead<'a> {
     let round = read_placement_round(client, hosts, sampler, disk_paths).await;
-    (round.room, round.refused)
+    CheckedPlacementRead {
+        room: round.room,
+        refused: round.refused,
+    }
 }
 
 /// Everything one placement read found, host by host: the candidates, the
@@ -499,14 +535,14 @@ pub(super) struct PlacementRound<'a> {
 pub(super) async fn read_placement_round<'a>(
     client: &JobClient<'_>,
     hosts: &'a [Host],
-    sampler: Option<&crate::telemetry::Sampler>,
+    sampler: Option<&Sampler>,
     disk_paths: &[String],
 ) -> PlacementRound<'a> {
     let reads: Vec<_> = hosts
         .iter()
         .map(|host| client.placement_read(host, sampler, disk_paths))
         .collect();
-    let reads = crate::fanout::buffered(reads, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+    let reads = fanout::buffered(reads, fanout::DEFAULT_PROBE_CONCURRENCY).await;
     let mut observations = Vec::new();
     let mut round = PlacementRound {
         room: Vec::with_capacity(hosts.len()),
@@ -540,7 +576,7 @@ pub(super) async fn read_placement_round<'a>(
                 continue;
             }
         };
-        let crate::placement_read::Read { free, sample } = read;
+        let Read { free, sample } = read;
         if let Some(sample) = &sample {
             let mut observed = sample.clone();
             observed.disk_paths.clear();
@@ -590,16 +626,10 @@ pub fn resolve_job_host_sets(
     manifest_expression: &str,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
 ) -> Result<PlacementScope, String> {
-    use std::collections::BTreeSet;
-
     let mut sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut hosts = manifest_hosts.to_vec();
 
-    for expression in planned
-        .iter()
-        .map(|job| job.on.clone())
-        .collect::<BTreeSet<_>>()
-    {
+    for expression in planned.iter().map(|job| job.on.clone()) {
         if expression == manifest_expression {
             // The ordinary case, and the one worth not paying for: every job
             // inherits the manifest's set, which is already resolved.
@@ -620,5 +650,8 @@ pub fn resolve_job_host_sets(
             }
         }
     }
-    Ok((hosts, sets))
+    Ok(PlacementScope {
+        hosts,
+        host_sets: sets,
+    })
 }

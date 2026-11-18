@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::WorkflowError;
+use serde::Deserializer;
+use std::fmt;
+use std::fmt::{Debug, Formatter};
 
 /// The explicit capability and target record protocol.
 pub const SCHEMA: &str = "spacedeck/workflow-v1";
@@ -68,8 +71,8 @@ pub struct Acquire {
     pub ttl_seconds: u32,
 }
 
-impl std::fmt::Debug for Acquire {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Acquire {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Acquire")
             .field("operation_id", &self.operation_id)
             .field("attempt_id", &self.attempt_id)
@@ -149,9 +152,7 @@ pub struct Response {
     pub lease: Option<Lease>,
 }
 
-fn required_lease<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Lease>, D::Error> {
+fn required_lease<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Lease>, D::Error> {
     Option::<Lease>::deserialize(deserializer)
 }
 

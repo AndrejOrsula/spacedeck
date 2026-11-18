@@ -4,14 +4,10 @@ fn the_documented_ntfy_line_delivers_one_post_per_terminal_transition() {
     // The recipe in `docs/reference/configuration.md`, run against a
     // listener on this machine standing in for ntfy. Skipped, not failed,
     // where there is no `curl` to run it with.
-    if std::process::Command::new("curl")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if Command::new("curl").arg("--version").output().is_err() {
         return;
     }
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/fleet", listener.local_addr().unwrap());
     let argv: Vec<String> = [
         "curl",
@@ -25,7 +21,7 @@ fn the_documented_ntfy_line_delivers_one_post_per_terminal_transition() {
     .into_iter()
     .map(str::to_owned)
     .collect();
-    let reader = std::thread::spawn(move || {
+    let reader = thread::spawn(move || {
         use std::io::{Read as _, Write as _};
         let mut requests = Vec::new();
         for _ in 0..2 {
@@ -39,7 +35,7 @@ fn the_documented_ntfy_line_delivers_one_post_per_terminal_transition() {
     });
     for (job, status) in [("sd-01A", "exited:0"), ("sd-01B", "killed")] {
         assert!(
-            fire_hook(
+            super::fire_hook(
                 &argv,
                 &[
                     ("job_id", job),
@@ -81,13 +77,17 @@ fn a_hook_value_containing_a_placeholder_is_not_expanded_again() {
 
 #[cfg(feature = "system")]
 use super::Reservation;
-#[cfg(feature = "system")]
-use super::fire_hook;
 use super::{
     ExpectedIdentity, Inventory, InventoryError, LocalIdentity, NO_EXEC_TAG, Weekday, duration_str,
-    no_exec_refusal,
 };
 use crate::hostset::{Allowlist, HostCatalog, HostSet};
+#[cfg(feature = "system")]
+use std::net::TcpListener;
+#[cfg(feature = "system")]
+use std::process::Command;
+use std::slice;
+#[cfg(feature = "system")]
+use std::thread;
 use std::time::Duration;
 
 const SAMPLE: &str = r#"
@@ -342,8 +342,8 @@ fn naming_a_no_exec_host_directly_is_refused_rather_than_obeyed() {
     let tagged = inv.get("hpc1-cluster").cloned().unwrap();
     let plain = inv.get("edge").cloned().unwrap();
 
-    assert!(no_exec_refusal(std::slice::from_ref(&plain)).is_none());
-    let refusal = no_exec_refusal(&[plain, tagged]).expect("a tagged host must be refused");
+    assert!(super::no_exec_refusal(slice::from_ref(&plain)).is_none());
+    let refusal = super::no_exec_refusal(&[plain, tagged]).expect("a tagged host must be refused");
     // The message names the host, because "some host in your set" sends the
     // reader back to the inventory to work out which.
     assert!(refusal.contains("hpc1-cluster"), "{refusal}");

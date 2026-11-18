@@ -2,7 +2,15 @@
 
 use super::Printer;
 use spacedeck::contract::ExitCode;
-use spacedeck::schedule;
+use spacedeck::ledger::Ledger;
+use spacedeck::schedule::Recorder;
+use spacedeck::{contract, schedule};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic;
+use std::task::Waker;
+use tokio::signal;
 
 /// Adds the coordinated lineage to successful output without changing legacy
 /// command shapes that do not have one.
@@ -16,11 +24,11 @@ pub(super) fn attach_run_id(body: &mut serde_json::Value, run_id: Option<&str>) 
 /// writes the explicitly selected ledger and fires `job_done`.
 pub(super) fn recorder<'a>(
     printer: &'a Printer,
-    ledger: Option<spacedeck::ledger::Ledger>,
+    ledger: Option<Ledger>,
     manifest: &str,
     config: &spacedeck::Config,
     warn: &'a (dyn Fn(&str) + Send + Sync),
-) -> spacedeck::schedule::Recorder<'a> {
+) -> Recorder<'a> {
     spacedeck::schedule::Recorder::for_manifest(manifest)
         .with_ledger(ledger)
         .with_job_done(config.hooks.job_done.clone())
@@ -44,7 +52,7 @@ pub(super) fn warn_to_stderr(message: &str) {
 ///
 /// `Ok(None)` means the operator interrupted it.
 pub(super) async fn drain_until_interrupted<T, E>(
-    drain: impl std::future::Future<Output = Result<T, E>>,
+    drain: impl Future<Output = Result<T, E>>,
 ) -> Option<Result<T, E>> {
     // Listening before the drain is first polled, so before its first launch.
     let mut interrupt = Interrupt::listen();
@@ -55,7 +63,7 @@ pub(super) async fn drain_until_interrupted<T, E>(
 }
 
 /// Waits for Ctrl-C: `tokio::signal::ctrl_c()`, boxed so it can be held.
-type CtrlC = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+type CtrlC = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 /// One Ctrl-C listener for the whole of a command, listening from the moment
 /// it is made.
@@ -73,11 +81,11 @@ pub(super) struct Interrupt(Option<CtrlC>);
 impl Interrupt {
     /// Installs the handler and subscribes now, before the caller's next step.
     pub(super) fn listen() -> Self {
-        let mut ctrl_c: CtrlC = Box::pin(tokio::signal::ctrl_c());
+        let mut ctrl_c: CtrlC = Box::pin(signal::ctrl_c());
         // The first poll is what registers. Only a handler that could not be
         // installed finishes it, and that counts as received, as it did for
         // every `select!` on `ctrl_c()` this replaces.
-        let waker = std::task::Waker::noop();
+        let waker = Waker::noop();
         let registered = ctrl_c
             .as_mut()
             .poll(&mut std::task::Context::from_waker(waker))
@@ -107,10 +115,10 @@ pub(super) fn interrupted(
     printer: &Printer,
     manifest: &str,
 ) -> ExitCode {
-    let placed = printer.placed.load(std::sync::atomic::Ordering::Relaxed);
+    let placed = printer.placed.load(atomic::Ordering::Relaxed);
     if cli.json {
         let mut body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": false,
             "command": verb,
             "type": "summary",
@@ -161,7 +169,7 @@ fn summary_body(
     run_id: Option<&str>,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "type": "summary",
         "ok": report.failed() == 0 && report.unplaced.is_empty(),
         "command": command,

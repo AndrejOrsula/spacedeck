@@ -9,15 +9,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
-use spacedeck_core::Host;
+use base64::engine::general_purpose;
+use jiff::Timestamp;
+use spacedeck_core::contract::Stream;
 use spacedeck_core::jobs::JobClient;
 use spacedeck_core::manifest::{Manifest, Prefer};
 use spacedeck_core::recovery::RecoveryState;
-use spacedeck_core::schedule::{
-    Candidate, DrainObserver, DrainOptions, admit, choose, drain, read_capacity, read_placement,
-};
+use spacedeck_core::ring::Ring;
+use spacedeck_core::schedule::{AdmissionResult, Candidate, DrainObserver, DrainOptions};
 use spacedeck_core::telemetry::Sampler;
-use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use spacedeck_core::transport::{BoxFuture, Chunk, ExecOutcome, Transport, TransportError};
+use spacedeck_core::{Host, launch, schedule};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::{env, fs, slice};
+use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::time;
+use ulid::Ulid;
 
 const HELP: &str =
     "gpu_recovery_action\nremapped_rows.pending\nremapped_rows.failure\nretired_pages.pending\n";
@@ -56,7 +65,7 @@ fn outcome(text: impl Into<String>) -> ExecOutcome {
 fn frame(marker: &str, name: &str, text: &str, exit: i32) -> String {
     format!(
         "{marker} {name} {exit} 0 {}\n",
-        base64::engine::general_purpose::STANDARD.encode(text)
+        general_purpose::STANDARD.encode(text)
     )
 }
 
@@ -91,7 +100,7 @@ fn disk(host: &Host, script: &str) -> String {
         writeln!(
             out,
             "disk_path={},536870912,{available}",
-            base64::engine::general_purpose::STANDARD.encode(path)
+            general_purpose::STANDARD.encode(path)
         )
         .unwrap();
     }
@@ -222,12 +231,8 @@ impl Transport for Fleet {
                 .split_whitespace()
                 .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
                 .unwrap();
-            let script = String::from_utf8(
-                base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .unwrap(),
-            )
-            .unwrap();
+            let script =
+                String::from_utf8(general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
             self.scripts.lock().unwrap().push(script.clone());
             let fault = self
                 .fault
@@ -331,7 +336,7 @@ async fn synthetic_hosts_use_one_exec_per_round_and_keep_policy_placement() {
     fleet.calls.lock().unwrap().clear();
 
     for round in 1..=2 {
-        let room = read_placement(
+        let room = schedule::read_placement(
             &client,
             &hosts,
             Some(&sampler),
@@ -343,26 +348,28 @@ async fn synthetic_hosts_use_one_exec_per_round_and_keep_policy_placement() {
             assert_eq!(fleet.calls.lock().unwrap()[&host.name], round);
         }
         let policy_manifest = manifest(8);
-        let (admitted, excluded) = admit(&room, &policy_manifest.manifest.policy(), |_| None);
+        let AdmissionResult { admitted, excluded } =
+            schedule::admit(&room, &policy_manifest.manifest.policy(), |_| None);
         assert_eq!(excluded.len(), 1);
         assert_eq!(excluded[0].host, "queue5");
         let jobs = policy_manifest.expand(100).unwrap();
         assert_eq!(
-            choose(&jobs[0], &admitted, &mut 0, Some(Prefer::MostDisk))
+            schedule::choose(&jobs[0], &admitted, &mut 0, Some(Prefer::MostDisk))
                 .unwrap()
                 .name,
             "queue10"
         );
-        let (_, excluded) = admit(&room, &manifest(0).manifest.policy(), |_| None);
+        let AdmissionResult { excluded, .. } =
+            schedule::admit(&room, &manifest(0).manifest.policy(), |_| None);
         let excluded: Vec<_> = excluded.iter().map(|e| e.host.as_str()).collect();
         assert_eq!(excluded, ["queue1", "queue5", "queue8"]);
     }
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Exec));
-    let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
+    let room = schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
     assert_eq!(room.len(), 9);
     assert!(room.iter().all(|c| c.host.name != "queue2"));
     let jobs = manifest(8).expand(100).unwrap();
-    assert!(choose(&jobs[0], &room, &mut 0, Some(Prefer::MostDisk)).is_some());
+    assert!(schedule::choose(&jobs[0], &room, &mut 0, Some(Prefer::MostDisk)).is_some());
 }
 
 /// Outside its window a policy drain over the ten synthetic hosts holds once
@@ -377,7 +384,7 @@ async fn synthetic_hosts_hold_outside_the_window_without_contacting_any_host() {
             self.0.lock().unwrap().push(reason.to_owned());
         }
     }
-    fn outside() -> jiff::Timestamp {
+    fn outside() -> Timestamp {
         "2024-01-07T12:00Z".parse().unwrap()
     }
     let fleet = Fleet::default();
@@ -397,17 +404,17 @@ async fn synthetic_hosts_hold_outside_the_window_without_contacting_any_host() {
     };
     // Advance over three idle polls; a closed window never lets the drain
     // finish, so the timeout elapsing is the expected outcome.
-    tokio::time::pause();
+    time::pause();
     assert!(
-        tokio::time::timeout(
+        time::timeout(
             Duration::from_secs(46),
-            drain(&client, &hosts, &manifest, &planned, &options, &events)
+            schedule::drain(&client, &hosts, &manifest, &planned, &options, &events)
         )
         .await
         .is_err(),
         "the drain returned while its window was closed"
     );
-    tokio::time::resume();
+    time::resume();
     let reasons = events.0.lock().unwrap().clone();
     assert_eq!(reasons.len(), 1, "{reasons:?}");
     assert!(reasons[0].contains("Europe/Paris"), "{reasons:?}");
@@ -433,23 +440,23 @@ async fn strict_runner_hosts_yield_to_actions_jobs() {
     };
 
     *fleet.fault.lock().unwrap() = Some(("queue1".to_owned(), Fault::BusyRunner));
-    let room = read_capacity(&client, &hosts).await;
+    let room = schedule::read_capacity(&client, &hosts).await;
     assert_eq!(free(&room, "queue1"), Some(0));
     assert_eq!(free(&room, "queue3"), Some(1));
 
     *fleet.fault.lock().unwrap() = Some(("queue1".to_owned(), Fault::RunnerProbe));
-    let room = read_capacity(&client, &hosts).await;
+    let room = schedule::read_capacity(&client, &hosts).await;
     assert_eq!(free(&room, "queue1"), None);
     assert_eq!(room.len(), 9);
 
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::BusyRunner));
-    let room = read_capacity(&client, &hosts).await;
+    let room = schedule::read_capacity(&client, &hosts).await;
     assert_eq!(free(&room, "queue2"), Some(1));
 
     // Only a host that opted in pays for the probe.
     for (host, probed) in [(&hosts[0], true), (&hosts[1], false)] {
         fleet.scripts.lock().unwrap().clear();
-        read_capacity(&client, std::slice::from_ref(host)).await;
+        schedule::read_capacity(&client, slice::from_ref(host)).await;
         let scripts = fleet.scripts.lock().unwrap();
         assert!(!scripts.is_empty());
         assert_eq!(
@@ -465,33 +472,32 @@ async fn strict_runner_hosts_yield_to_actions_jobs() {
 /// while its errors and its absence are not.
 #[test]
 fn busy_runner_script_separates_no_match_from_no_answer() {
-    let scratch = std::env::temp_dir().join(format!("sd-pgrep-{}", ulid::Ulid::generate()));
-    std::fs::create_dir(&scratch).unwrap();
-    let run = |path: &std::path::Path| {
-        std::process::Command::new("/bin/sh")
+    let scratch = env::temp_dir().join(format!("sd-pgrep-{}", Ulid::generate()));
+    fs::create_dir(&scratch).unwrap();
+    let run = |path: &Path| {
+        Command::new("/bin/sh")
             .arg("-c")
-            .arg(spacedeck_core::launch::BUSY_RUNNER_SCRIPT)
+            .arg(launch::BUSY_RUNNER_SCRIPT)
             .env("PATH", path)
             .output()
             .unwrap()
     };
     for (status, stdout, ok) in [(0, "12345\n", true), (1, "", true), (2, "", false)] {
         let bin = scratch.join(format!("status-{status}"));
-        std::fs::create_dir(&bin).unwrap();
+        fs::create_dir(&bin).unwrap();
         let script = format!(
             "#!/bin/sh\nprintf '{}'\nexit {status}\n",
             stdout.replace('\n', "\\n")
         );
         let pgrep = bin.join("pgrep");
-        std::fs::write(&pgrep, script).unwrap();
-        std::fs::set_permissions(&pgrep, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        fs::write(&pgrep, script).unwrap();
+        fs::set_permissions(&pgrep, PermissionsExt::from_mode(0o755)).unwrap();
         let output = run(&bin);
         assert_eq!(output.status.success(), ok, "pgrep status {status}");
         assert_eq!(String::from_utf8_lossy(&output.stdout), stdout);
     }
     assert!(!run(&scratch).status.success(), "pgrep is missing");
-    std::fs::remove_dir_all(&scratch).unwrap();
+    fs::remove_dir_all(&scratch).unwrap();
 }
 
 #[tokio::test]
@@ -503,14 +509,15 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
     let sampler = Sampler::new(Duration::ZERO);
     for fault in [Fault::MissingOccupancy, Fault::Occupancy, Fault::Foreign] {
         *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), fault));
-        let room = read_capacity(&client, &hosts).await;
+        let room = schedule::read_capacity(&client, &hosts).await;
         assert_eq!(room.len(), 9);
         assert!(room.iter().all(|c| c.host.name != "queue2"));
     }
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Sample));
-    let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
+    let room = schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
     assert_eq!(room.len(), 10);
-    let (_, excluded) = admit(&room, &manifest(8).manifest.policy(), |_| None);
+    let AdmissionResult { excluded, .. } =
+        schedule::admit(&room, &manifest(8).manifest.policy(), |_| None);
     assert!(
         excluded
             .iter()
@@ -521,7 +528,7 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
     // unmeasured, and a disk floor refuses it rather than falling back to
     // the HOME figure.
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Disk));
-    let room = read_placement(
+    let room = schedule::read_placement(
         &client,
         &hosts,
         Some(&sampler),
@@ -529,7 +536,8 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
     )
     .await;
     assert_eq!(room.len(), 10);
-    let (_, excluded) = admit(&room, &manifest(8).manifest.policy(), |_| None);
+    let AdmissionResult { excluded, .. } =
+        schedule::admit(&room, &manifest(8).manifest.policy(), |_| None);
     let hosts_out: Vec<_> = excluded.iter().map(|e| e.host.as_str()).collect();
     assert_eq!(hosts_out, ["queue2", "queue5"]);
     assert_eq!(
@@ -537,7 +545,7 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
         "free disk unknown: placement disk section did not complete"
     );
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Unhealthy));
-    let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
+    let room = schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
     let candidate = room.iter().find(|c| c.host.name == "queue2").unwrap();
     assert_eq!(candidate.free, 0);
     let policy = candidate
@@ -553,7 +561,7 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
     // Strict evidence still runs when occupied, but its failure cannot free
     // a held lease or remove an already full host's observation.
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::BusyForeign));
-    let room = read_capacity(&client, &hosts).await;
+    let room = schedule::read_capacity(&client, &hosts).await;
     assert_eq!(room.len(), 10);
     assert_eq!(
         room.iter().find(|c| c.host.name == "queue2").unwrap().free,
@@ -566,7 +574,7 @@ async fn section_failures_and_unhealthy_recovery_preserve_admission_rules() {
     measured.slots_explicit = true;
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Unhealthy));
     let hosts = [measured];
-    let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
+    let room = schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
     assert_eq!(room[0].free, 2);
     let policy = room[0]
         .sample
@@ -585,15 +593,13 @@ async fn folded_samples_share_the_ordinary_cache_and_record_only_fresh_probes() 
     let client = JobClient::new(&fleet);
     let hosts = hosts();
     warm(&client, &hosts, &fleet).await;
-    let root = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-placement-ring-{}",
-        ulid::Ulid::generate()
-    ));
-    let ring = spacedeck_core::ring::Ring::at(&root, 10);
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-placement-ring-{}", Ulid::generate()));
+    let ring = Ring::at(&root, 10);
     let sampler = Sampler::new(Duration::from_secs(60)).with_ring(Some(ring.clone()));
     let (first, second) = tokio::join!(
-        read_placement(&client, &hosts, Some(&sampler), &[]),
-        read_placement(&client, &hosts, Some(&sampler), &[])
+        schedule::read_placement(&client, &hosts, Some(&sampler), &[]),
+        schedule::read_placement(&client, &hosts, Some(&sampler), &[])
     );
     assert_eq!((first.len(), second.len()), (10, 10));
     assert_eq!(
@@ -620,7 +626,7 @@ async fn folded_samples_share_the_ordinary_cache_and_record_only_fresh_probes() 
         );
     }
     *fleet.fault.lock().unwrap() = Some(("queue2".to_owned(), Fault::Unhealthy));
-    let cached = read_placement(&client, &hosts, Some(&sampler), &[]).await;
+    let cached = schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
     let changed = cached.iter().find(|c| c.host.name == "queue2").unwrap();
     assert_eq!(changed.free, 0);
     assert_eq!(
@@ -643,18 +649,18 @@ async fn folded_samples_share_the_ordinary_cache_and_record_only_fresh_probes() 
         );
     }
     sampler.invalidate();
-    read_placement(&client, &hosts, Some(&sampler), &[]).await;
+    schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
     for host in &hosts {
         assert_eq!(ring.read(&host.name).len(), 2);
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
     assert!(!root.exists());
 }
 
 struct StreamingFleet {
     fleet: Fleet,
-    sampled: tokio::sync::Notify,
-    recovery: tokio::sync::Semaphore,
+    sampled: Notify,
+    recovery: Semaphore,
 }
 
 impl Transport for StreamingFleet {
@@ -672,14 +678,14 @@ impl Transport for StreamingFleet {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<spacedeck_core::transport::Chunk>,
+        chunks: mpsc::Sender<Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             let out = self.fleet.exec(host, command, stdin).await?;
             let end = out.stdout.find(" sample_done\n").unwrap() + " sample_done\n".len();
             chunks
-                .send(spacedeck_core::transport::Chunk {
-                    stream: spacedeck_core::contract::Stream::Stdout,
+                .send(Chunk {
+                    stream: Stream::Stdout,
                     text: out.stdout[..end].to_owned(),
                 })
                 .await
@@ -687,8 +693,8 @@ impl Transport for StreamingFleet {
             self.sampled.notify_one();
             let _permit = self.recovery.acquire().await.unwrap();
             chunks
-                .send(spacedeck_core::transport::Chunk {
-                    stream: spacedeck_core::contract::Stream::Stdout,
+                .send(Chunk {
+                    stream: Stream::Stdout,
                     text: out.stdout[end..].to_owned(),
                 })
                 .await
@@ -704,8 +710,8 @@ async fn ordinary_readers_can_use_folded_telemetry_before_its_recovery_finishes(
     // origin, rather than keeping viewers behind a slow recovery section.
     let transport = StreamingFleet {
         fleet: Fleet::default(),
-        sampled: tokio::sync::Notify::new(),
-        recovery: tokio::sync::Semaphore::new(0),
+        sampled: Notify::new(),
+        recovery: Semaphore::new(0),
     };
     let client = JobClient::new(&transport);
     let hosts = [hosts().remove(0)];
@@ -713,7 +719,7 @@ async fn ordinary_readers_can_use_folded_telemetry_before_its_recovery_finishes(
     let sampler = Sampler::new(Duration::from_secs(60));
     let observer = async {
         transport.sampled.notified().await;
-        let observations = tokio::time::timeout(
+        let observations = time::timeout(
             Duration::from_secs(3),
             sampler.sample(&transport, &hosts, 1),
         )
@@ -726,7 +732,7 @@ async fn ordinary_readers_can_use_folded_telemetry_before_its_recovery_finishes(
         transport.recovery.add_permits(1);
     };
     let (room, ()) = tokio::join!(
-        read_placement(&client, &hosts, Some(&sampler), &[]),
+        schedule::read_placement(&client, &hosts, Some(&sampler), &[]),
         observer
     );
     assert_eq!(room.len(), 1);

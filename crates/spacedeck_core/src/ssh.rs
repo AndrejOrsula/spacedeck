@@ -33,12 +33,30 @@ use std::time::{Duration, Instant};
 
 use crate::sync::{bracket_ipv6, strip_brackets};
 
-use russh::client::{self, Handler};
-use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts};
-use russh::{ChannelMsg, Disconnect};
+use russh::client::Handler;
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::{ChannelMsg, Disconnect, client};
 
+use crate::capability::Capabilities;
+use crate::contract::Stream;
 use crate::inventory::Host;
-use crate::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use crate::render::WireCommand;
+use crate::transport::{BoxFuture, Chunk, ExecOutcome, Transport, TransportError};
+use crate::{capability, paths, transport};
+use russh::keys;
+#[cfg(unix)]
+use russh::keys::agent::AgentIdentity;
+#[cfg(unix)]
+use russh::keys::agent::client::AgentClient;
+use russh::keys::known_hosts;
+use std::fmt::{Debug, Formatter};
+use std::fs::File;
+use std::io::ErrorKind;
+use std::sync::PoisonError;
+use std::{env, fmt, fs, mem, path, str, sync as std_sync};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::{sync, time};
 
 /// One `Host` block from an SSH configuration file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -419,7 +437,7 @@ fn scope_id(zone: &str) -> Option<u32> {
     }
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string(format!("/sys/class/net/{zone}/ifindex"))
+        fs::read_to_string(format!("/sys/class/net/{zone}/ifindex"))
             .ok()?
             .trim()
             .parse()
@@ -440,7 +458,7 @@ impl SshConfigFile {
     /// [`Self::load_result`].
     #[must_use]
     pub fn parse(text: &str) -> Self {
-        let base = std::env::current_dir().unwrap_or_default();
+        let base = env::current_dir().unwrap_or_default();
         match Self::parse_with_base(text, &base) {
             Ok(config) => config,
             Err(error) => {
@@ -519,9 +537,9 @@ impl SshConfigFile {
     /// Returns an actionable [`SshConfigError`] for filesystem failures, bad
     /// includes, cycles, or exceeded include bounds.
     pub fn load_result(path: &Path) -> Result<Self, SshConfigError> {
-        match std::fs::metadata(path) {
+        match fs::metadata(path) {
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
             Err(error) => {
@@ -552,9 +570,9 @@ impl SshConfigFile {
     /// When the root file itself cannot be read. A missing root is the empty
     /// configuration, as for [`Self::load_result`].
     pub fn load_lenient(path: &Path) -> Result<Self, SshConfigError> {
-        match std::fs::metadata(path) {
+        match fs::metadata(path) {
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
             Err(error) => {
@@ -598,8 +616,7 @@ impl SshConfigFile {
                     SshConfigDiagnostic::Include(error) => Some(error.to_string()),
                     SshConfigDiagnostic::Malformed { .. }
                     | SshConfigDiagnostic::UnsupportedMatch { .. } => None,
-                })
-                .collect::<Vec<_>>(),
+                }),
         );
 
         apply_entry(
@@ -1118,7 +1135,7 @@ fn read_bounded_config(
     limit: usize,
     bytes_already_read: usize,
 ) -> Result<Vec<u8>, SshConfigError> {
-    let metadata = std::fs::metadata(path).map_err(|error| SshConfigError::Io {
+    let metadata = fs::metadata(path).map_err(|error| SshConfigError::Io {
         path: path.to_owned(),
         message: error.to_string(),
     })?;
@@ -1128,7 +1145,7 @@ fn read_bounded_config(
             message: "included path is not a regular file".to_owned(),
         });
     }
-    let file = std::fs::File::open(path).map_err(|error| SshConfigError::Io {
+    let file = File::open(path).map_err(|error| SshConfigError::Io {
         path: path.to_owned(),
         message: error.to_string(),
     })?;
@@ -1151,7 +1168,7 @@ fn read_bounded_config(
 }
 
 fn canonical_path(path: &Path) -> Result<PathBuf, SshConfigError> {
-    std::fs::canonicalize(path).map_err(|error| SshConfigError::Io {
+    fs::canonicalize(path).map_err(|error| SshConfigError::Io {
         path: path.to_owned(),
         message: error.to_string(),
     })
@@ -1478,7 +1495,7 @@ fn tokenize_line(raw: &str) -> Result<Vec<String>, String> {
             '#' if current.is_empty() => break,
             c if c.is_whitespace() || c == '=' => {
                 if token_started {
-                    tokens.push(std::mem::take(&mut current));
+                    tokens.push(mem::take(&mut current));
                 }
                 token_started = false;
             }
@@ -1513,9 +1530,9 @@ fn expand_include_pattern(
         base_dir.join(path)
     };
     if !has_path_wildcards(&path) {
-        match std::fs::metadata(&path) {
+        match fs::metadata(&path) {
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Err(SshConfigError::IncludeNotFound {
                     path,
                     including: including_path.to_owned(),
@@ -1559,7 +1576,7 @@ fn has_path_wildcards(path: &Path) -> bool {
 
 fn expand_path_glob(path: &Path, max_matches: usize) -> Result<Vec<PathBuf>, SshConfigError> {
     let mut candidates = vec![if path.is_absolute() {
-        PathBuf::from(std::path::MAIN_SEPARATOR.to_string())
+        PathBuf::from(path::MAIN_SEPARATOR.to_string())
     } else {
         PathBuf::new()
     }];
@@ -1585,13 +1602,12 @@ fn expand_path_glob(path: &Path, max_matches: usize) -> Result<Vec<PathBuf>, Ssh
                         } else {
                             candidate.clone()
                         };
-                        let entries = match std::fs::read_dir(&directory) {
+                        let entries = match fs::read_dir(&directory) {
                             Ok(entries) => entries,
                             Err(error)
                                 if matches!(
                                     error.kind(),
-                                    std::io::ErrorKind::NotFound
-                                        | std::io::ErrorKind::NotADirectory
+                                    ErrorKind::NotFound | ErrorKind::NotADirectory
                                 ) =>
                             {
                                 // A missing wildcard directory has no
@@ -1601,7 +1617,7 @@ fn expand_path_glob(path: &Path, max_matches: usize) -> Result<Vec<PathBuf>, Ssh
                             }
                             Err(error) => {
                                 return Err(SshConfigError::Io {
-                                    path: directory.clone(),
+                                    path: directory,
                                     message: error.to_string(),
                                 });
                             }
@@ -1662,7 +1678,7 @@ fn expand_tilde(path: &str) -> PathBuf {
 /// answer, because rooting `~` there would read files from whatever directory
 /// spacedeck was started in.
 fn home_dir() -> Option<PathBuf> {
-    crate::paths::home()
+    paths::home()
 }
 
 /// The client configuration file spacedeck resolves aliases from.
@@ -1789,11 +1805,11 @@ type Session = Arc<client::Handle<KeyVerifier>>;
 /// different hosts never serialise against each other; the cell itself is
 /// locked only while connecting, so two execs to the *same* host share one
 /// handshake instead of racing to open two.
-type SessionCell = Arc<tokio::sync::Mutex<Option<Session>>>;
+type SessionCell = Arc<sync::Mutex<Option<Session>>>;
 
 /// Empties `cell` only while it still holds `failed`, so a late failure cannot
 /// evict the session a concurrent retry has just put there.
-async fn clear_if_current<T>(cell: &tokio::sync::Mutex<Option<Arc<T>>>, failed: &Arc<T>) {
+async fn clear_if_current<T>(cell: &sync::Mutex<Option<Arc<T>>>, failed: &Arc<T>) {
     let mut guard = cell.lock().await;
     if guard
         .as_ref()
@@ -1810,7 +1826,7 @@ async fn clear_if_current<T>(cell: &tokio::sync::Mutex<Option<Arc<T>>>, failed: 
 /// waits for it, and the session that connect stores is newer than the wish
 /// to forget: dropping it bought nothing but a second handshake. `stores`
 /// reads how many sessions have been stored in this cell.
-async fn clear_unless_restored<T>(cell: &tokio::sync::Mutex<Option<T>>, stores: impl Fn() -> u64) {
+async fn clear_unless_restored<T>(cell: &sync::Mutex<Option<T>>, stores: impl Fn() -> u64) {
     let seen = stores();
     let mut guard = cell.lock().await;
     if stores() == seen {
@@ -1824,7 +1840,7 @@ async fn clear_unless_restored<T>(cell: &tokio::sync::Mutex<Option<T>>, stores: 
 /// operations for one endpoint does not launch one full probe per operation.
 /// Failed probes are not stored, so a transient unreachable result does not
 /// make a recovered host look permanently unsupported.
-type CapabilityCell = Arc<tokio::sync::Mutex<Option<crate::capability::Capabilities>>>;
+type CapabilityCell = Arc<sync::Mutex<Option<Capabilities>>>;
 
 fn target_identity(target: &ResolvedTarget) -> String {
     let jump = target.proxy_jump.as_ref().map(|jump| {
@@ -1849,10 +1865,7 @@ fn target_identity(target: &ResolvedTarget) -> String {
 /// The window is three times what the attempt that failed actually cost. See
 /// [`SshTransport::session`] for why it is measured rather than derived from
 /// the two configured bounds.
-async fn recall(
-    memo: &tokio::sync::Mutex<HashMap<String, Timeout>>,
-    key: &str,
-) -> Option<TransportError> {
+async fn recall(memo: &sync::Mutex<HashMap<String, Timeout>>, key: &str) -> Option<TransportError> {
     let map = memo.lock().await;
     map.get(key)
         .filter(|seen| seen.at.elapsed() < seen.cost * 3)
@@ -1861,7 +1874,7 @@ async fn recall(
 
 /// Remembers `failure` against `key`, if waiting for it is what it cost.
 async fn record(
-    memo: &tokio::sync::Mutex<HashMap<String, Timeout>>,
+    memo: &sync::Mutex<HashMap<String, Timeout>>,
     key: &str,
     began: Instant,
     failure: &ConnectFailure,
@@ -1936,11 +1949,11 @@ pub struct SshTransport {
     policy: HostKeyPolicy,
     connect_timeout: Duration,
     handshake_timeout: Duration,
-    sessions: tokio::sync::Mutex<HashMap<String, SessionCell>>,
-    jump_sessions: tokio::sync::Mutex<HashMap<String, SessionCell>>,
+    sessions: sync::Mutex<HashMap<String, SessionCell>>,
+    jump_sessions: sync::Mutex<HashMap<String, SessionCell>>,
     /// How many sessions each host's cell in `sessions` has been given, so a
     /// forget can tell that one arrived while it waited for the cell.
-    session_stores: std::sync::Mutex<HashMap<String, u64>>,
+    session_stores: std_sync::Mutex<HashMap<String, u64>>,
     connections_opened: AtomicUsize,
     /// Hosts that ran out of time, and when they were last asked.
     ///
@@ -1971,7 +1984,7 @@ pub struct SshTransport {
     /// fixed span — an off host on this fleet's `connect_timeout = "1s"` is
     /// remembered for about three seconds, which is inside one tick of
     /// `status --watch`'s five-second default.
-    unreachable: tokio::sync::Mutex<HashMap<String, Timeout>>,
+    unreachable: sync::Mutex<HashMap<String, Timeout>>,
     /// Bastions that ran out of time, on the same rule and window.
     ///
     /// Kept apart from `unreachable` because the keys are different things —
@@ -1985,13 +1998,13 @@ pub struct SshTransport {
     /// where the waiting happens, so the first host through pays once and every
     /// host behind it is answered rather than made to queue for its own turn to
     /// wait.
-    unreachable_jumps: tokio::sync::Mutex<HashMap<String, Timeout>>,
+    unreachable_jumps: sync::Mutex<HashMap<String, Timeout>>,
     /// Capability probes keyed by resolved target identity, not inventory alias.
-    capabilities: tokio::sync::Mutex<HashMap<String, CapabilityCell>>,
+    capabilities: sync::Mutex<HashMap<String, CapabilityCell>>,
 }
 
-impl std::fmt::Debug for SshTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for SshTransport {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshTransport")
             .field("default_user", &self.default_user)
             .field("policy", &self.policy)
@@ -2016,13 +2029,13 @@ impl SshTransport {
             policy: HostKeyPolicy::Strict,
             connect_timeout: Duration::from_secs(15),
             handshake_timeout: Duration::from_secs(10),
-            sessions: tokio::sync::Mutex::new(HashMap::new()),
-            jump_sessions: tokio::sync::Mutex::new(HashMap::new()),
-            session_stores: std::sync::Mutex::new(HashMap::new()),
+            sessions: sync::Mutex::new(HashMap::new()),
+            jump_sessions: sync::Mutex::new(HashMap::new()),
+            session_stores: std_sync::Mutex::new(HashMap::new()),
             connections_opened: AtomicUsize::new(0),
-            unreachable: tokio::sync::Mutex::new(HashMap::new()),
-            unreachable_jumps: tokio::sync::Mutex::new(HashMap::new()),
-            capabilities: tokio::sync::Mutex::new(HashMap::new()),
+            unreachable: sync::Mutex::new(HashMap::new()),
+            unreachable_jumps: sync::Mutex::new(HashMap::new()),
+            capabilities: sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -2161,7 +2174,7 @@ impl SshTransport {
                 *self
                     .session_stores
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(PoisonError::into_inner)
                     .entry(host.name.clone())
                     .or_default() += 1;
                 Ok(fresh)
@@ -2195,7 +2208,7 @@ impl SshTransport {
             clear_unless_restored(&cell, || {
                 self.session_stores
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(PoisonError::into_inner)
                     .get(host)
                     .copied()
                     .unwrap_or(0)
@@ -2238,7 +2251,7 @@ impl SshTransport {
         // A direct-tcpip channel on the bastion is the transport for the real
         // session: the target's SSH handshake happens inside it, so the bastion
         // never sees the credentials used on the far side.
-        let channel = match tokio::time::timeout(
+        let channel = match time::timeout(
             self.connect_timeout,
             bastion.channel_open_direct_tcpip(
                 strip_brackets(&target.hostname).to_owned(),
@@ -2282,7 +2295,7 @@ impl SshTransport {
         // The dial itself was the bastion's `direct-tcpip` open above, which
         // has its own error. What is left here is the handshake, so it takes
         // the handshake's bound.
-        let mut session = match tokio::time::timeout(self.handshake_timeout, connecting).await {
+        let mut session = match time::timeout(self.handshake_timeout, connecting).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
@@ -2315,7 +2328,7 @@ impl SshTransport {
             }
         };
 
-        match tokio::time::timeout(
+        match time::timeout(
             self.handshake_timeout,
             authenticate(&mut session, target, label),
         )
@@ -2449,14 +2462,11 @@ impl SshTransport {
         };
         let dial = async {
             match literal {
-                Some(address) => tokio::net::TcpStream::connect(address).await,
-                None => {
-                    tokio::net::TcpStream::connect((strip_brackets(&target.hostname), target.port))
-                        .await
-                }
+                Some(address) => TcpStream::connect(address).await,
+                None => TcpStream::connect((strip_brackets(&target.hostname), target.port)).await,
             }
         };
-        let stream = match tokio::time::timeout(self.connect_timeout, dial).await {
+        let stream = match time::timeout(self.connect_timeout, dial).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
@@ -2479,7 +2489,7 @@ impl SshTransport {
         }
 
         let connecting = client::connect_stream(Arc::clone(&self.config), stream, verifier);
-        let mut session = match tokio::time::timeout(self.handshake_timeout, connecting).await {
+        let mut session = match time::timeout(self.handshake_timeout, connecting).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
@@ -2506,7 +2516,7 @@ impl SshTransport {
             }
         };
 
-        match tokio::time::timeout(
+        match time::timeout(
             self.handshake_timeout,
             authenticate(&mut session, target, label),
         )
@@ -2566,10 +2576,10 @@ impl SshTransport {
 /// experiment. `$HOME` is read here and not cached, because the error path is
 /// rare and a stale answer would be worse than a slow one.
 fn known_hosts_path_hint() -> String {
-    std::env::var_os("HOME").map_or_else(
+    env::var_os("HOME").map_or_else(
         || "the user's known_hosts file ($HOME is not set)".to_owned(),
         |home| {
-            std::path::Path::new(&home)
+            Path::new(&home)
                 .join(".ssh")
                 .join("known_hosts")
                 .display()
@@ -2718,7 +2728,7 @@ impl Handler for KeyVerifier {
             // not something this client can evaluate.
             return Ok(false);
         };
-        let answer = match check_known_hosts(&self.host, self.port, key) {
+        let answer = match keys::check_known_hosts(&self.host, self.port, key) {
             Ok(true) => KnownHostsAnswer::Match,
             Ok(false) => KnownHostsAnswer::Unknown,
             // A key that changed is the only thing this call reports as an
@@ -2726,7 +2736,7 @@ impl Handler for KeyVerifier {
             Err(_) => KnownHostsAnswer::Changed,
         };
         let (accept, verdict) = decide_host_key(answer, self.policy, || {
-            russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key).is_ok()
+            known_hosts::learn_known_hosts(&self.host, self.port, key).is_ok()
         });
         if let Some(verdict) = verdict {
             self.verdict.store(verdict.as_u8(), Ordering::Relaxed);
@@ -2832,8 +2842,8 @@ impl Transport for SshTransport {
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        _wire: &'a crate::render::WireCommand,
-    ) -> BoxFuture<'a, Result<crate::render::WireCommand, TransportError>> {
+        _wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
         Box::pin(async move {
             let target = self.resolve(host);
             if !target.unresolved.is_empty() {
@@ -2852,7 +2862,7 @@ impl Transport for SshTransport {
             };
             let mut guard = cell.lock().await;
             if let Some(capabilities) = guard.as_ref() {
-                crate::capability::check_identity(host, capabilities)?;
+                capability::check_identity(host, capabilities)?;
                 return capabilities.wire_command_if_supported().ok_or_else(|| {
                     TransportError::ExecFailed {
                         host: host.name.clone(),
@@ -2861,9 +2871,9 @@ impl Transport for SshTransport {
                 });
             }
 
-            let capabilities = crate::capability::probe(self, host).await?;
+            let capabilities = capability::probe(self, host).await?;
             let wire = capabilities.wire_command_if_supported();
-            let identity = crate::capability::check_identity(host, &capabilities);
+            let identity = capability::check_identity(host, &capabilities);
             // A successful probe that found no usable decoder is still a
             // measured capability result. Keep it so every operation reports
             // the same refusal without probing the host again; only transport
@@ -2885,7 +2895,7 @@ impl Transport for SshTransport {
         command: &'a str,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
-        self.exec_with_limit(host, command, stdin, crate::transport::OUTPUT_CEILING_BYTES)
+        self.exec_with_limit(host, command, stdin, transport::OUTPUT_CEILING_BYTES)
     }
 
     fn exec_with_limit<'a>(
@@ -2920,14 +2930,14 @@ impl Transport for SshTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<crate::transport::Chunk>,
+        chunks: mpsc::Sender<Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         self.exec_streaming_with_limit(
             host,
             command,
             stdin,
             chunks,
-            crate::transport::OUTPUT_CEILING_BYTES,
+            transport::OUTPUT_CEILING_BYTES,
         )
     }
 
@@ -2936,7 +2946,7 @@ impl Transport for SshTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<crate::transport::Chunk>,
+        chunks: mpsc::Sender<Chunk>,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
@@ -3011,7 +3021,7 @@ impl SshTransport {
         host: &Host,
         command: &str,
         stdin: Option<&[u8]>,
-        chunks: Option<&tokio::sync::mpsc::Sender<crate::transport::Chunk>>,
+        chunks: Option<&mpsc::Sender<Chunk>>,
         max_bytes: usize,
     ) -> Result<ExecOutcome, TransportError> {
         let session = self.session(host).await?;
@@ -3079,26 +3089,14 @@ impl SshTransport {
             match msg {
                 ChannelMsg::Data { ref data } => {
                     truncated |= keep_bounded_to(&mut stdout, data, max_bytes);
-                    forward(
-                        chunks,
-                        crate::contract::Stream::Stdout,
-                        &mut stdout_forwarder,
-                        data,
-                    )
-                    .await;
+                    forward(chunks, Stream::Stdout, &mut stdout_forwarder, data).await;
                 }
                 ChannelMsg::ExtendedData { ref data, ext } => {
                     // ext 1 is stderr; anything else is not something this
                     // client asked for.
                     if ext == 1 {
                         truncated |= keep_bounded_to(&mut stderr, data, max_bytes);
-                        forward(
-                            chunks,
-                            crate::contract::Stream::Stderr,
-                            &mut stderr_forwarder,
-                            data,
-                        )
-                        .await;
+                        forward(chunks, Stream::Stderr, &mut stderr_forwarder, data).await;
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => {
@@ -3108,12 +3106,8 @@ impl SshTransport {
             }
         }
         if let Some(chunks) = chunks {
-            stdout_forwarder
-                .flush(chunks, crate::contract::Stream::Stdout)
-                .await;
-            stderr_forwarder
-                .flush(chunks, crate::contract::Stream::Stderr)
-                .await;
+            stdout_forwarder.flush(chunks, Stream::Stdout).await;
+            stderr_forwarder.flush(chunks, Stream::Stderr).await;
         }
 
         // Keep the raw cap occupied until EOF. Below the cap SSH retains its
@@ -3121,13 +3115,13 @@ impl SshTransport {
         // may stand in for a scalar whose remaining bytes were discarded.
         for output in [&mut stdout, &mut stderr] {
             if output.len() == max_bytes {
-                truncated |= crate::transport::finalize_bounded_bytes(output);
+                truncated |= transport::finalize_bounded_bytes(output);
             }
         }
         Ok(ExecOutcome {
             exit,
-            stdout: crate::transport::utf8_lossy_owned(stdout),
-            stderr: crate::transport::utf8_lossy_owned(stderr),
+            stdout: transport::utf8_lossy_owned(stdout),
+            stderr: transport::utf8_lossy_owned(stderr),
             truncated,
         })
     }
@@ -3140,11 +3134,11 @@ impl SshTransport {
 /// suffix only at EOF, so discarded bytes never reopen retention capacity.
 #[cfg(test)]
 fn keep_bounded(buffer: &mut Vec<u8>, data: &[u8]) -> bool {
-    keep_bounded_to(buffer, data, crate::transport::OUTPUT_CEILING_BYTES)
+    keep_bounded_to(buffer, data, transport::OUTPUT_CEILING_BYTES)
 }
 
 fn keep_bounded_to(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize) -> bool {
-    crate::transport::retain_bounded_bytes(buffer, data, max_bytes)
+    transport::retain_bounded_bytes(buffer, data, max_bytes)
 }
 
 const UTF8_PENDING_MAX_BYTES: usize = 3;
@@ -3158,13 +3152,8 @@ struct Utf8Forwarder {
 }
 
 impl Utf8Forwarder {
-    async fn push(
-        &mut self,
-        chunks: &tokio::sync::mpsc::Sender<crate::transport::Chunk>,
-        stream: crate::contract::Stream,
-        data: &[u8],
-    ) {
-        for piece in data.chunks(crate::transport::STREAM_CHUNK_CEILING_BYTES) {
+    async fn push(&mut self, chunks: &mpsc::Sender<Chunk>, stream: Stream, data: &[u8]) {
+        for piece in data.chunks(transport::STREAM_CHUNK_CEILING_BYTES) {
             if self.pending_len == 0 {
                 self.decode(chunks, stream, piece).await;
                 continue;
@@ -3178,15 +3167,10 @@ impl Utf8Forwarder {
         }
     }
 
-    async fn decode(
-        &mut self,
-        chunks: &tokio::sync::mpsc::Sender<crate::transport::Chunk>,
-        stream: crate::contract::Stream,
-        data: &[u8],
-    ) {
+    async fn decode(&mut self, chunks: &mpsc::Sender<Chunk>, stream: Stream, data: &[u8]) {
         let mut scan = 0;
         let complete_len = loop {
-            match std::str::from_utf8(&data[scan..]) {
+            match str::from_utf8(&data[scan..]) {
                 Ok(_) => break data.len(),
                 Err(error) => {
                     let invalid_start = scan + error.valid_up_to();
@@ -3204,7 +3188,7 @@ impl Utf8Forwarder {
         };
 
         let text = String::from_utf8_lossy(&data[..complete_len]);
-        crate::transport::send_bounded_chunks(chunks, stream, text.as_ref()).await;
+        transport::send_bounded_chunks(chunks, stream, text.as_ref()).await;
 
         let pending = &data[complete_len..];
         if !pending.is_empty() {
@@ -3216,24 +3200,20 @@ impl Utf8Forwarder {
         }
     }
 
-    async fn flush(
-        &mut self,
-        chunks: &tokio::sync::mpsc::Sender<crate::transport::Chunk>,
-        stream: crate::contract::Stream,
-    ) {
+    async fn flush(&mut self, chunks: &mpsc::Sender<Chunk>, stream: Stream) {
         if self.pending_len == 0 {
             return;
         }
         let text = String::from_utf8_lossy(&self.pending[..self.pending_len]);
-        crate::transport::send_bounded_chunks(chunks, stream, text.as_ref()).await;
+        transport::send_bounded_chunks(chunks, stream, text.as_ref()).await;
         self.pending_len = 0;
     }
 }
 
 /// Decodes one channel chunk with bounded carry and hands it to a listener.
 async fn forward(
-    chunks: Option<&tokio::sync::mpsc::Sender<crate::transport::Chunk>>,
-    stream: crate::contract::Stream,
+    chunks: Option<&mpsc::Sender<Chunk>>,
+    stream: Stream,
     forwarder: &mut Utf8Forwarder,
     data: &[u8],
 ) {
@@ -3258,11 +3238,11 @@ async fn authenticate(
     // `SSH_AUTH_SOCK` is a Unix socket; elsewhere (a compile surface only,
     // native Windows being a non-goal) authentication goes to key files.
     #[cfg(unix)]
-    if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
+    if let Ok(mut agent) = AgentClient::connect_env().await
         && let Ok(identities) = agent.request_identities().await
     {
         for identity in identities {
-            let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = &identity else {
+            let AgentIdentity::PublicKey { key, .. } = &identity else {
                 // Certificates need a configured authority; skip them
                 // rather than pretending to evaluate one.
                 continue;
@@ -3288,7 +3268,7 @@ async fn authenticate(
         if !path.exists() {
             continue;
         }
-        let Ok(key) = russh::keys::load_secret_key(&path, None) else {
+        let Ok(key) = keys::load_secret_key(&path, None) else {
             attempts.push(format!("{}: could not be loaded", path.display()));
             continue;
         };

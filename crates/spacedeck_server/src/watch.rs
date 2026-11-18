@@ -18,15 +18,33 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use spacedeck::job::JobId;
 
-use crate::answers;
+use crate::answers::PlanRequired;
 use crate::state::{FaceError, Spacedeck};
 
 // The lifecycle, kind, event and gang snapshot are core operation facts.
 // Server response wrappers add only HTTP/MCP metadata (schema, lease and
 // ownership); they must not grow a second semantic model.
+use crate::state;
+use spacedeck::contract::ErrorCode;
+use spacedeck::jobs::JobClientError;
+use spacedeck::ops::{
+    GangWatchError, GangWatchSpec, ReadBounds, WatchControlId, WatchPolicy,
+    WatchSurvivorCancellation, WatchWorkerExit,
+};
 pub use spacedeck::ops::{
     GangWatchMember, GangWatchSnapshot, WatchEvent, WatchKind, WatchLifecycle,
 };
+use spacedeck::run::{RunAuthorityPin, RunId, RunPermitState, RunRecord};
+use spacedeck::schedule::ResumeError;
+use spacedeck::sync::{Direction, SyncCancellation, Transfer};
+use spacedeck::{contract, launch, ops, paths, schedule, sync, transport};
+use std::fmt;
+use std::fmt::{Debug, Formatter};
+use std::path::PathBuf;
+use std::sync::MutexGuard;
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
+use tokio::time;
 
 /// Client lease duration.  A heartbeat renews this lease while the operation
 /// remains attached; expiration detaches it and never revives it.
@@ -77,7 +95,7 @@ pub struct WatchStartRequest {
     /// Gang polling interval. Values below one second are normalised.
     pub interval_secs: Option<u64>,
     /// Gang worker-exit policy, captured before approval.
-    pub on_worker_exit: Option<spacedeck::ops::WatchPolicy>,
+    pub on_worker_exit: Option<WatchPolicy>,
     /// Explicit plan-only request.
     #[serde(default)]
     pub plan: bool,
@@ -116,8 +134,8 @@ pub struct WatchStatusRequest {
     pub after: u64,
 }
 
-impl std::fmt::Debug for WatchStartRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for WatchStartRequest {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WatchStartRequest")
             .field("control_id", &"[redacted]")
@@ -167,13 +185,13 @@ pub struct WatchStarted {
 #[serde(untagged)]
 pub enum WatchStartAnswer {
     /// The request was admitted to the approval rail but did no work.
-    Plan(answers::PlanRequired),
+    Plan(PlanRequired),
     /// The operation was admitted and its runner was started.
     Started(WatchStarted),
 }
 
-impl std::fmt::Debug for WatchStarted {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for WatchStarted {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WatchStarted")
             .field("schema", &self.schema)
@@ -246,11 +264,11 @@ pub enum WatchRunOutcome {
 pub struct WatchCancellation {
     cancelled: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
-    notify: Arc<tokio::sync::Notify>,
+    notify: Arc<Notify>,
 }
 
-impl std::fmt::Debug for WatchCancellation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for WatchCancellation {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WatchCancellation")
             .field("cancelled", &self.is_cancelled())
@@ -264,7 +282,7 @@ impl WatchCancellation {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             detached: Arc::new(AtomicBool::new(false)),
-            notify: Arc::new(tokio::sync::Notify::new()),
+            notify: Arc::new(Notify::new()),
         }
     }
 
@@ -311,7 +329,7 @@ pub type WatchFuture = Pin<Box<dyn Future<Output = WatchRunOutcome> + Send + 'st
 /// Work factory installed after a watch has passed admission and approval.
 pub type WatchRunner = Box<dyn FnOnce(WatchContext) -> WatchFuture + Send + 'static>;
 
-fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, WatchError> {
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WatchError> {
     mutex.lock().map_err(|_| WatchError::Unavailable)
 }
 
@@ -323,8 +341,8 @@ pub struct WatchContext {
     emitter: WatchEmitter,
 }
 
-impl std::fmt::Debug for WatchContext {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for WatchContext {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WatchContext")
             .field("cancellation", &self.cancellation)
@@ -364,8 +382,8 @@ impl WatchEmitter {
         kind: String,
         text: String,
         source_truncated: bool,
-        worker_exit: Option<spacedeck::ops::WatchWorkerExit>,
-        survivor_cancellation: Option<spacedeck::ops::WatchSurvivorCancellation>,
+        worker_exit: Option<WatchWorkerExit>,
+        survivor_cancellation: Option<WatchSurvivorCancellation>,
     ) {
         let Some(registry) = self.registry.upgrade() else {
             return;
@@ -407,6 +425,15 @@ struct OperationState {
     error: Option<String>,
     finished_at: Option<Instant>,
     runner_started: bool,
+}
+
+/// Whether a watch start spawned a runner that must observe cancellation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunnerStart {
+    /// A runner task was started for the operation.
+    Started,
+    /// No runner was supplied; the operation has nothing to stop.
+    Absent,
 }
 
 impl Operation {
@@ -463,7 +490,7 @@ impl Operation {
             None
         };
         Ok(WatchStatus {
-            schema: spacedeck::contract::SCHEMA,
+            schema: contract::SCHEMA,
             ok: true,
             operation_id: self.id.clone(),
             kind: self.kind,
@@ -486,12 +513,12 @@ impl Operation {
         })
     }
 
-    fn mark_running(&self, runner_started: bool) -> Result<(), WatchError> {
+    fn mark_running(&self, runner: RunnerStart) -> Result<(), WatchError> {
         let mut state = lock(&self.state)?;
         if state.state == WatchState::Starting {
             state.state = WatchState::Running;
         }
-        state.runner_started = runner_started;
+        state.runner_started = matches!(runner, RunnerStart::Started);
         Ok(())
     }
 
@@ -596,7 +623,7 @@ impl Operation {
             }
             WatchRunOutcome::Failed { error } => {
                 state.state = WatchState::Failed;
-                state.error = Some(bound_text(error).0);
+                state.error = Some(bound_text(error).text);
             }
             WatchRunOutcome::Cancelled { summary } => {
                 state.state = WatchState::Cancelled;
@@ -621,15 +648,21 @@ impl Operation {
         kind: String,
         text: String,
         source_truncated: bool,
-        worker_exit: Option<spacedeck::ops::WatchWorkerExit>,
-        survivor_cancellation: Option<spacedeck::ops::WatchSurvivorCancellation>,
+        worker_exit: Option<WatchWorkerExit>,
+        survivor_cancellation: Option<WatchSurvivorCancellation>,
     ) {
         let fixed_bytes =
             event_fixed_bytes(&kind, worker_exit.as_ref(), survivor_cancellation.as_ref());
-        let (text, text_truncated) = if fixed_bytes <= MAX_EVENT_BYTES {
+        let BoundedText {
+            text,
+            truncated: text_truncated,
+        } = if fixed_bytes <= MAX_EVENT_BYTES {
             bound_text_to(text, MAX_EVENT_BYTES - fixed_bytes)
         } else {
-            (String::new(), !text.is_empty())
+            BoundedText {
+                truncated: !text.is_empty(),
+                text: String::new(),
+            }
         };
         let truncated = source_truncated || text_truncated;
         let Ok(mut state) = self.state.lock() else {
@@ -705,8 +738,8 @@ impl RegistryInner {
         kind: String,
         text: String,
         source_truncated: bool,
-        worker_exit: Option<spacedeck::ops::WatchWorkerExit>,
-        survivor_cancellation: Option<spacedeck::ops::WatchSurvivorCancellation>,
+        worker_exit: Option<WatchWorkerExit>,
+        survivor_cancellation: Option<WatchSurvivorCancellation>,
     ) {
         let Ok(state) = self.state.lock() else {
             return;
@@ -813,8 +846,8 @@ pub struct WatchRegistry {
     inner: Arc<RegistryInner>,
 }
 
-impl std::fmt::Debug for WatchRegistry {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for WatchRegistry {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let Ok(state) = self.inner.state.lock() else {
             return formatter
                 .debug_struct("WatchRegistry")
@@ -891,11 +924,11 @@ impl WatchRegistry {
                 terminal: VecDeque::new(),
             }),
         });
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Ok(handle) = Handle::try_current() {
             let weak = Arc::downgrade(&inner);
             handle.spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    time::sleep(Duration::from_secs(1)).await;
                     let Some(inner) = weak.upgrade() else {
                         break;
                     };
@@ -937,45 +970,18 @@ impl WatchRegistry {
         validate_control(&control_id)?;
         let (operation, runner) = {
             let mut state = lock(&self.inner.state)?;
-            if let Some(existing_id) = state.by_control.get(&control_id).cloned() {
-                let existing = state
-                    .active
-                    .get(&existing_id)
-                    .cloned()
-                    .or_else(|| {
-                        state
-                            .terminal
-                            .iter()
-                            .find(|operation| operation.id == existing_id)
-                            .cloned()
-                    })
-                    .ok_or(WatchError::NotFound)?;
-                if existing.kind != kind || existing.fingerprint != fingerprint {
-                    return Err(WatchError::ControlConflict);
-                }
-                let started = started_view(&existing, true)?;
-                return Ok(StartResult {
-                    started,
-                    newly_admitted: false,
-                });
+            if let Some(existing) = existing_start(&state, &control_id, kind, &fingerprint)? {
+                return Ok(existing);
             }
-            if self.inner.limit == 0 || state.active.len() >= self.inner.limit {
-                return Err(WatchError::Capacity {
-                    limit: self.inner.limit,
-                });
-            }
-            let operation = Arc::new(Operation::new(
-                JobId::mint().to_string(),
+            let operation = admit_operation(
+                &mut state,
+                self.inner.limit,
                 kind,
-                control_id.clone(),
+                control_id,
                 fingerprint,
                 summary,
                 snapshot,
-            ));
-            state.by_control.insert(control_id, operation.id.clone());
-            state
-                .active
-                .insert(operation.id.clone(), Arc::clone(&operation));
+            )?;
             (operation, runner)
         };
 
@@ -983,38 +989,7 @@ impl WatchRegistry {
             "started".to_owned(),
             "watch admitted and awaiting runner".to_owned(),
         );
-        if let Some(runner) = runner {
-            let context = WatchContext {
-                cancellation: operation.cancellation.clone(),
-                emitter: WatchEmitter {
-                    id: operation.id.clone(),
-                    registry: Arc::downgrade(&self.inner),
-                },
-            };
-            operation.mark_running(true)?;
-            let weak = Arc::downgrade(&self.inner);
-            let id = operation.id.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let outcome = runner(context).await;
-                    if let Some(registry) = weak.upgrade() {
-                        registry.finish(&id, outcome);
-                    }
-                });
-            } else {
-                operation.finish(WatchRunOutcome::Failed {
-                    error: "watch runner requires a Tokio runtime".to_owned(),
-                })?;
-                self.inner.finish(
-                    &operation.id,
-                    WatchRunOutcome::Failed {
-                        error: "watch runner requires a Tokio runtime".to_owned(),
-                    },
-                );
-            }
-        } else {
-            operation.mark_running(false)?;
-        }
+        start_runner(&self.inner, &operation, runner)?;
         Ok(StartResult {
             started: started_view(&operation, false)?,
             newly_admitted: true,
@@ -1180,8 +1155,100 @@ impl WatchRegistry {
     }
 }
 
+fn existing_start(
+    state: &RegistryState,
+    control_id: &str,
+    kind: WatchKind,
+    fingerprint: &serde_json::Value,
+) -> Result<Option<StartResult>, WatchError> {
+    let Some(existing_id) = state.by_control.get(control_id) else {
+        return Ok(None);
+    };
+    let existing = state
+        .active
+        .get(existing_id)
+        .cloned()
+        .or_else(|| {
+            state
+                .terminal
+                .iter()
+                .find(|operation| operation.id == *existing_id)
+                .cloned()
+        })
+        .ok_or(WatchError::NotFound)?;
+    if existing.kind != kind || existing.fingerprint != *fingerprint {
+        return Err(WatchError::ControlConflict);
+    }
+    Ok(Some(StartResult {
+        started: started_view(&existing, true)?,
+        newly_admitted: false,
+    }))
+}
+
+fn admit_operation(
+    state: &mut RegistryState,
+    limit: usize,
+    kind: WatchKind,
+    control_id: String,
+    fingerprint: serde_json::Value,
+    summary: String,
+    snapshot: Option<GangWatchSnapshot>,
+) -> Result<Arc<Operation>, WatchError> {
+    if limit == 0 || state.active.len() >= limit {
+        return Err(WatchError::Capacity { limit });
+    }
+    let operation = Arc::new(Operation::new(
+        JobId::mint().to_string(),
+        kind,
+        control_id.clone(),
+        fingerprint,
+        summary,
+        snapshot,
+    ));
+    state.by_control.insert(control_id, operation.id.clone());
+    state
+        .active
+        .insert(operation.id.clone(), Arc::clone(&operation));
+    Ok(operation)
+}
+
+fn start_runner(
+    registry: &Arc<RegistryInner>,
+    operation: &Arc<Operation>,
+    runner: Option<WatchRunner>,
+) -> Result<(), WatchError> {
+    let Some(runner) = runner else {
+        return operation.mark_running(RunnerStart::Absent);
+    };
+    let context = WatchContext {
+        cancellation: operation.cancellation.clone(),
+        emitter: WatchEmitter {
+            id: operation.id.clone(),
+            registry: Arc::downgrade(registry),
+        },
+    };
+    operation.mark_running(RunnerStart::Started)?;
+    let weak = Arc::downgrade(registry);
+    let id = operation.id.clone();
+    if let Ok(handle) = Handle::try_current() {
+        handle.spawn(async move {
+            let outcome = runner(context).await;
+            if let Some(registry) = weak.upgrade() {
+                registry.finish(&id, outcome);
+            }
+        });
+    } else {
+        let outcome = WatchRunOutcome::Failed {
+            error: "watch runner requires a Tokio runtime".to_owned(),
+        };
+        operation.finish(outcome.clone())?;
+        registry.finish(&operation.id, outcome);
+    }
+    Ok(())
+}
+
 fn validate_control(control_id: &str) -> Result<(), WatchError> {
-    spacedeck::ops::WatchControlId::new(control_id.to_owned())
+    WatchControlId::try_new(control_id.to_owned())
         .map(|_| ())
         .map_err(|_| WatchError::InvalidControl)
 }
@@ -1189,7 +1256,7 @@ fn validate_control(control_id: &str) -> Result<(), WatchError> {
 fn started_view(operation: &Operation, idempotent: bool) -> Result<WatchStarted, WatchError> {
     let state = lock(&operation.state)?.state;
     Ok(WatchStarted {
-        schema: spacedeck::contract::SCHEMA,
+        schema: contract::SCHEMA,
         ok: true,
         operation_id: operation.id.clone(),
         kind: operation.kind,
@@ -1202,30 +1269,45 @@ fn started_view(operation: &Operation, idempotent: bool) -> Result<WatchStarted,
     })
 }
 
+/// Event text after applying a byte budget.
+#[derive(Debug)]
+struct BoundedText {
+    /// The kept text, cut on a UTF-8 character boundary.
+    text: String,
+    /// Whether any bytes were removed.
+    truncated: bool,
+}
+
 /// Truncates one event while preserving valid UTF-8 and makes the truncation
 /// observable to clients.
-fn bound_text(text: String) -> (String, bool) {
+fn bound_text(text: String) -> BoundedText {
     bound_text_to(text, MAX_EVENT_BYTES)
 }
 
 /// Truncates one event text to a caller-supplied byte budget while preserving
 /// valid UTF-8.
-fn bound_text_to(text: String, max_bytes: usize) -> (String, bool) {
+fn bound_text_to(text: String, max_bytes: usize) -> BoundedText {
     if text.len() <= max_bytes {
-        return (text, false);
+        return BoundedText {
+            text,
+            truncated: false,
+        };
     }
     let mut end = max_bytes;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    (text[..end].to_owned(), true)
+    BoundedText {
+        text: text[..end].to_owned(),
+        truncated: true,
+    }
 }
 
 /// Bytes that cannot be shortened without losing a structured watch identity.
 fn event_fixed_bytes(
     kind: &str,
-    worker_exit: Option<&spacedeck::ops::WatchWorkerExit>,
-    survivor_cancellation: Option<&spacedeck::ops::WatchSurvivorCancellation>,
+    worker_exit: Option<&WatchWorkerExit>,
+    survivor_cancellation: Option<&WatchSurvivorCancellation>,
 ) -> usize {
     kind.len()
         .saturating_add(worker_exit.map_or(0, |worker| {
@@ -1257,9 +1339,9 @@ fn event_total_bytes(event: &WatchEvent) -> usize {
 #[derive(Clone)]
 struct CoordinatedWatchBinding {
     manifest_id: String,
-    run_id: Option<spacedeck::run::RunId>,
-    authority_pin: spacedeck::run::RunAuthorityPin,
-    catalog_run_ids: Vec<spacedeck::run::RunId>,
+    run_id: Option<RunId>,
+    authority_pin: RunAuthorityPin,
+    catalog_run_ids: Vec<RunId>,
 }
 
 /// Prepared, approved-input work for one server watch.
@@ -1370,13 +1452,10 @@ pub async fn start(
 #[must_use]
 pub fn registry_error(error: WatchError) -> FaceError {
     match error {
-        other @ WatchError::NotFound => {
-            FaceError::coded(spacedeck::contract::ErrorCode::NotFound, other.to_string())
+        other @ WatchError::NotFound => FaceError::coded(ErrorCode::NotFound, other.to_string()),
+        other @ WatchError::Capacity { .. } => {
+            FaceError::coded(ErrorCode::InvalidArguments, other.to_string())
         }
-        other @ WatchError::Capacity { .. } => FaceError::coded(
-            spacedeck::contract::ErrorCode::InvalidArguments,
-            other.to_string(),
-        ),
         other @ (WatchError::InvalidControl
         | WatchError::ControlConflict
         | WatchError::NotOwner
@@ -1403,13 +1482,32 @@ async fn prepare(
     deck: &Spacedeck,
     request: &WatchStartRequest,
 ) -> Result<PreparedWatch, FaceError> {
-    spacedeck::ops::WatchControlId::new(request.control_id.clone())
+    validate_watch_request(request)?;
+    let parts = match request.kind {
+        WatchKind::Sync => prepare_sync(deck, request)?,
+        WatchKind::Gang => prepare_gang(deck, request).await?,
+    };
+    let fingerprint = prepared_fingerprint(request, &parts)?;
+    Ok(PreparedWatch {
+        kind: parts.kind,
+        summary: parts.summary,
+        on: parts.on,
+        hosts: parts.hosts,
+        fingerprint,
+        snapshot: parts.snapshot,
+        run_binding: parts.run_binding,
+        runner: parts.runner,
+    })
+}
+
+fn validate_watch_request(request: &WatchStartRequest) -> Result<(), FaceError> {
+    WatchControlId::try_new(request.control_id.clone())
         .map_err(|_| FaceError::refused(WatchError::InvalidControl.to_string()))?;
     if request.kind == WatchKind::Sync && request.run_id.is_some() {
         return Err(FaceError::refused_with_data(
             "run_id applies only to gang watches",
             Some(serde_json::json!({
-                "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                "code": ErrorCode::InvalidArguments,
                 "run_error": {
                     "schema": "spacedeck/run-error-v1",
                     "kind": "selector_not_applicable",
@@ -1417,10 +1515,13 @@ async fn prepare(
             })),
         ));
     }
-    let parts = match request.kind {
-        WatchKind::Sync => prepare_sync(deck, request)?,
-        WatchKind::Gang => prepare_gang(deck, request).await?,
-    };
+    Ok(())
+}
+
+fn prepared_fingerprint(
+    request: &WatchStartRequest,
+    parts: &PreparedWatchParts,
+) -> Result<serde_json::Value, FaceError> {
     let mut canonical = request.clone();
     canonical.plan = false;
     canonical.plan_token = None;
@@ -1436,20 +1537,7 @@ async fn prepare(
     if let Some(binding) = &parts.run_binding
         && let Some(object) = fingerprint.as_object_mut()
     {
-        object.insert(
-            "authority".to_owned(),
-            serde_json::json!(binding.authority_pin),
-        );
-        object.insert(
-            "catalog_run_ids".to_owned(),
-            serde_json::json!(
-                binding
-                    .catalog_run_ids
-                    .iter()
-                    .map(spacedeck::run::RunId::as_str)
-                    .collect::<Vec<_>>()
-            ),
-        );
+        add_run_binding_fingerprint(object, binding);
     }
     if let Some(mkpath) = parts.mkpath
         && let Some(object) = fingerprint.as_object_mut()
@@ -1464,16 +1552,27 @@ async fn prepare(
             serde_json::Value::Array(parts.transfer_bindings.clone()),
         );
     }
-    Ok(PreparedWatch {
-        kind: parts.kind,
-        summary: parts.summary,
-        on: parts.on,
-        hosts: parts.hosts,
-        fingerprint,
-        snapshot: parts.snapshot,
-        run_binding: parts.run_binding,
-        runner: parts.runner,
-    })
+    Ok(fingerprint)
+}
+
+fn add_run_binding_fingerprint(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    binding: &CoordinatedWatchBinding,
+) {
+    object.insert(
+        "authority".to_owned(),
+        serde_json::json!(binding.authority_pin),
+    );
+    object.insert(
+        "catalog_run_ids".to_owned(),
+        serde_json::json!(
+            binding
+                .catalog_run_ids
+                .iter()
+                .map(RunId::as_str)
+                .collect::<Vec<_>>()
+        ),
+    );
 }
 
 fn prepare_sync(
@@ -1484,15 +1583,13 @@ fn prepare_sync(
         .profile
         .as_deref()
         .ok_or_else(|| FaceError::refused("sync watch requires a profile"))?;
-    let profile = spacedeck::sync::lookup(&deck.config().sync, profile_name)
-        .map_err(|error| {
-            FaceError::coded(spacedeck::contract::ErrorCode::NotFound, error.to_string())
-        })?
+    let profile = sync::lookup(&deck.config().sync, profile_name)
+        .map_err(|error| FaceError::coded(ErrorCode::NotFound, error.to_string()))?
         .clone();
     profile
         .validate(profile_name)
         .map_err(|error| FaceError::refused(error.to_string()))?;
-    if profile.direction != spacedeck::sync::Direction::Push {
+    if profile.direction != Direction::Push {
         return Err(FaceError::refused(
             "watch only supports configured push profiles",
         ));
@@ -1506,7 +1603,7 @@ fn prepare_sync(
         transfers.push(
             profile
                 .transfer_for_host(profile_name, host, false)
-                .map_err(|error| crate::state::transfer_error(&error))?,
+                .map_err(|error| state::transfer_error(&error))?,
         );
     }
     let paths: Vec<_> = profile
@@ -1532,14 +1629,14 @@ fn prepare_sync(
 }
 
 fn sync_watch_runner(
-    paths: Vec<std::path::PathBuf>,
-    transfers: Vec<spacedeck::sync::Transfer>,
+    paths: Vec<PathBuf>,
+    transfers: Vec<Transfer>,
     verify: Vec<String>,
     max_concurrent: usize,
 ) -> WatchRunner {
     Box::new(move |context| {
         Box::pin(async move {
-            let cancellation = spacedeck::sync::SyncCancellation::new();
+            let cancellation = SyncCancellation::new();
             let bridge_cancellation = cancellation.clone();
             let control = context.cancellation.clone();
             let bridge = tokio::spawn(async move {
@@ -1555,7 +1652,7 @@ fn sync_watch_runner(
                     let verify = verify.clone();
                     async move {
                         context.event("sync_started", "source change detected");
-                        match spacedeck::sync::execute_all_with_cancel(
+                        match sync::execute_all_with_cancel(
                             &transfers,
                             &verify,
                             max_concurrent,
@@ -1589,7 +1686,7 @@ fn sync_watch_runner(
                     }
                 }
             };
-            let result = spacedeck::sync::watch_with_cancel(&paths, &cancellation, callback).await;
+            let result = sync::watch_with_cancel(&paths, &cancellation, callback).await;
             bridge.abort();
             if !context.cancellation.is_attached() {
                 return WatchRunOutcome::Cancelled {
@@ -1630,13 +1727,13 @@ async fn prepare_gang(
     let run_id = request
         .run_id
         .as_deref()
-        .map(|raw| spacedeck::run::RunId::parse(raw.to_owned()))
+        .map(|raw| RunId::parse(raw.to_owned()))
         .transpose()
         .map_err(|error| {
             FaceError::refused_with_data(
                 format!("invalid coordinated run_id: {error}"),
                 Some(serde_json::json!({
-                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "code": ErrorCode::InvalidArguments,
                     "run_error": {
                         "schema": "spacedeck/run-error-v1",
                         "kind": "invalid_run_id",
@@ -1644,23 +1741,23 @@ async fn prepare_gang(
                 })),
             )
         })?;
-    let mut spec = spacedeck::ops::GangWatchSpec {
+    let mut spec = GangWatchSpec {
         gang_id: gang_id.to_owned(),
         run_id: run_id.clone(),
         on: on.clone(),
         interval_secs: request.interval_secs.unwrap_or(2),
         grace_secs: request
             .grace_secs
-            .unwrap_or(spacedeck::launch::DEFAULT_KILL_GRACE_SECS),
+            .unwrap_or(launch::DEFAULT_KILL_GRACE_SECS),
     };
     let client = deck.job_client();
     // Every read before approval — the snapshot, the run selection that
     // re-reads it, the authority pin — is one read under the deadline;
     // a host that stalls is an unavailable host.
-    let bounds = spacedeck::ops::ReadBounds::of(deck.config());
+    let bounds = ReadBounds::of(deck.config());
     let snapshot = if deck.token_authority().is_some() {
         let (authority, _) = deck.require_run_authority()?;
-        match spacedeck::ops::snapshot_gang_watch_with_authority(
+        match ops::snapshot_gang_watch_with_authority(
             &client,
             &authority,
             deck.inventory().hosts(),
@@ -1675,7 +1772,7 @@ async fn prepare_gang(
                     FaceError::internal_with_data(
                         "coordinated gang watch returned no run identity",
                         Some(serde_json::json!({
-                            "code": spacedeck::contract::ErrorCode::Internal,
+                            "code": ErrorCode::Internal,
                             "run_error": {
                                 "schema": "spacedeck/run-error-v1",
                                 "kind": "run_identity_missing",
@@ -1683,10 +1780,10 @@ async fn prepare_gang(
                         })),
                     )
                 })?;
-                let selected = spacedeck::transport::within(
+                let selected = transport::within(
                     &authority.locator,
                     bounds.deadline,
-                    spacedeck::schedule::select_coordinated_run(
+                    schedule::select_coordinated_run(
                         &client,
                         &authority,
                         deck.inventory().hosts(),
@@ -1695,12 +1792,12 @@ async fn prepare_gang(
                     ),
                 )
                 .await
-                .map_err(|error| crate::state::coordinated_selection_error(&error))?;
+                .map_err(|error| state::coordinated_selection_error(&error))?;
                 if !snapshot_matches_run_record(&snapshot, &selected.record) {
                     return Err(FaceError::refused_with_data(
                         "gang membership changed while preparing watch approval; request a fresh plan",
                         Some(serde_json::json!({
-                            "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                            "code": ErrorCode::InvalidArguments,
                             "run_error": {
                                 "schema": "spacedeck/run-error-v1",
                                 "kind": "selection_changed",
@@ -1753,23 +1850,23 @@ async fn prepare_gang(
                     summary,
                 });
             }
-            Err(spacedeck::ops::GangWatchError::NoCoordinatedRun { .. }) if run_id.is_none() => {
+            Err(GangWatchError::NoCoordinatedRun { .. }) if run_id.is_none() => {
                 // A name-only legacy watch is permitted only after the
                 // authority catalog proves there is no coordinated run.
-                let pin = spacedeck::transport::within(
+                let pin = transport::within(
                     &authority.locator,
                     bounds.deadline,
                     client.measure_run_authority_pin(Some(&authority), deck.inventory().hosts()),
                 )
                 .await
-                .map_err(crate::state::coordinated_job_client_error)?;
+                .map_err(state::coordinated_job_client_error)?;
                 let binding = CoordinatedWatchBinding {
                     manifest_id: gang_id.to_owned(),
                     run_id: None,
                     authority_pin: pin,
                     catalog_run_ids: Vec::new(),
                 };
-                let snapshot = spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec, bounds)
+                let snapshot = ops::snapshot_gang_watch(&client, &hosts, &spec, bounds)
                     .await
                     .map_err(core_gang_error)?;
                 if let Some(expected) = &request.snapshot
@@ -1813,7 +1910,7 @@ async fn prepare_gang(
         if run_id.is_some() {
             let _ = deck.require_run_authority()?;
         }
-        spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec, bounds)
+        ops::snapshot_gang_watch(&client, &hosts, &spec, bounds)
             .await
             .map_err(core_gang_error)?
     };
@@ -1852,10 +1949,7 @@ async fn prepare_gang(
     })
 }
 
-fn snapshot_matches_run_record(
-    snapshot: &GangWatchSnapshot,
-    record: &spacedeck::run::RunRecord,
-) -> bool {
+fn snapshot_matches_run_record(snapshot: &GangWatchSnapshot, record: &RunRecord) -> bool {
     if snapshot.run_id.as_ref() != Some(&record.run_id)
         || snapshot.manifest_id != record.manifest_id
         || snapshot.members.len() != record.permits.len()
@@ -1884,7 +1978,7 @@ fn snapshot_matches_run_record(
         else {
             return false;
         };
-        permit.state != spacedeck::run::RunPermitState::Reserved
+        permit.state != RunPermitState::Reserved
             && snapshot.members.iter().any(|observed| {
                 observed.rank == Some(member.ordinal)
                     && observed.host == permit.host
@@ -1904,11 +1998,11 @@ async fn revalidate_coordinated_binding(
     let client = deck.job_client();
     // The same deadline as preparation: approval must not wait on a host
     // that stalled since the plan was made.
-    let deadline = spacedeck::ops::ReadBounds::of(deck.config()).deadline;
-    let selected = spacedeck::transport::within(
+    let deadline = ReadBounds::of(deck.config()).deadline;
+    let selected = transport::within(
         &authority.locator,
         deadline,
-        spacedeck::schedule::select_coordinated_run(
+        schedule::select_coordinated_run(
             &client,
             &authority,
             deck.inventory().hosts(),
@@ -1929,33 +2023,31 @@ async fn revalidate_coordinated_binding(
                 identity_changed,
             )
         }
-        Err(spacedeck::schedule::ResumeError::LegacyPlacementRefused { .. })
-            if binding.run_id.is_none() =>
-        {
-            let latest_pin = spacedeck::transport::within(
+        Err(ResumeError::LegacyPlacementRefused { .. }) if binding.run_id.is_none() => {
+            let latest_pin = transport::within(
                 &authority.locator,
                 deadline,
                 client.measure_run_authority_pin(Some(&authority), deck.inventory().hosts()),
             )
             .await
-            .map_err(crate::state::coordinated_job_client_error)?;
+            .map_err(state::coordinated_job_client_error)?;
             (
                 latest_pin != binding.authority_pin,
                 !binding.catalog_run_ids.is_empty(),
                 false,
             )
         }
-        Err(error) => return Err(crate::state::coordinated_selection_error(&error)),
+        Err(error) => return Err(state::coordinated_selection_error(&error)),
     };
     if authority_changed || catalog_changed || identity_changed {
         return Err(FaceError::refused_with_data(
             "the coordinated gang run authority or catalog changed while preparing watch approval",
             Some(serde_json::json!({
-                "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                "code": ErrorCode::InvalidArguments,
                 "run_error": {
                     "schema": "spacedeck/run-error-v1",
                     "kind": "selection_changed",
-                    "run_id": binding.run_id.as_ref().map(spacedeck::run::RunId::as_str),
+                    "run_id": binding.run_id.as_ref().map(RunId::as_str),
                     "authority_changed": authority_changed,
                     "catalog_changed": catalog_changed,
                 },
@@ -1973,7 +2065,7 @@ fn gang_watch_runner(
 ) -> WatchRunner {
     Box::new(move |context| {
         Box::pin(async move {
-            let (signal, mut receiver) = tokio::sync::watch::channel(false);
+            let (signal, mut receiver) = watch::channel(false);
             let bridge_signal = signal.clone();
             let control = context.cancellation.clone();
             let bridge = tokio::spawn(async move {
@@ -1981,18 +2073,12 @@ fn gang_watch_runner(
                 let _ = bridge_signal.send(true);
             });
             let client = deck.job_client();
-            let result = spacedeck::ops::run_gang_watch(
-                &client,
-                hosts,
-                snapshot,
-                interval,
-                &mut receiver,
-                |event| {
+            let result =
+                ops::run_gang_watch(&client, hosts, snapshot, interval, &mut receiver, |event| {
                     context.event_from_core(event);
                     Ok(())
-                },
-            )
-            .await;
+                })
+                .await;
             bridge.abort();
             if !context.cancellation.is_attached() {
                 return WatchRunOutcome::Cancelled {
@@ -2006,7 +2092,7 @@ fn gang_watch_runner(
             }
             match result {
                 Ok(result) => match result.lifecycle {
-                    spacedeck::ops::WatchLifecycle::Failed => WatchRunOutcome::Failed {
+                    ops::WatchLifecycle::Failed => WatchRunOutcome::Failed {
                         error: result.summary,
                     },
                     _ => WatchRunOutcome::Completed {
@@ -2021,14 +2107,14 @@ fn gang_watch_runner(
     })
 }
 
-fn local_path(source: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(spacedeck::paths::expand_tilde(source))
+fn local_path(source: &str) -> PathBuf {
+    PathBuf::from(paths::expand_tilde(source))
 }
 
 /// Private approval projection for a concrete sync transfer. Local canonical
 /// paths and the route bit stay inside the fingerprint; watch status and
 /// events never expose this value.
-fn transfer_binding(transfer: &spacedeck::sync::Transfer) -> serde_json::Value {
+fn transfer_binding(transfer: &Transfer) -> serde_json::Value {
     serde_json::json!({
         "host": transfer.host,
         "argv": transfer.argv,
@@ -2038,33 +2124,31 @@ fn transfer_binding(transfer: &spacedeck::sync::Transfer) -> serde_json::Value {
     })
 }
 
-fn core_gang_error(error: spacedeck::ops::GangWatchError) -> FaceError {
+fn core_gang_error(error: GangWatchError) -> FaceError {
     match error {
-        spacedeck::ops::GangWatchError::NotFound { gang_id } => FaceError::coded(
-            spacedeck::contract::ErrorCode::NotFound,
+        GangWatchError::NotFound { gang_id } => FaceError::coded(
+            ErrorCode::NotFound,
             format!("no stored gang manifest {gang_id:?} on the requested hosts"),
         ),
-        spacedeck::ops::GangWatchError::AmbiguousRuns { gang_id, run_ids } => {
-            FaceError::refused_with_data(
-                format!("gang {gang_id:?} has multiple coordinated runs; select one"),
-                Some(serde_json::json!({
-                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
-                    "run_error": {
-                        "schema": "spacedeck/run-error-v1",
-                        "kind": "ambiguous_run",
-                        "manifest_id": gang_id,
-                        "candidate_run_ids": run_ids.iter().map(spacedeck::run::RunId::as_str).collect::<Vec<_>>(),
-                    },
-                })),
-            )
-        }
-        spacedeck::ops::GangWatchError::Polling(spacedeck::jobs::JobClientError::RunNotFound {
+        GangWatchError::AmbiguousRuns { gang_id, run_ids } => FaceError::refused_with_data(
+            format!("gang {gang_id:?} has multiple coordinated runs; select one"),
+            Some(serde_json::json!({
+                "code": ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "ambiguous_run",
+                    "manifest_id": gang_id,
+                    "candidate_run_ids": run_ids.iter().map(RunId::as_str).collect::<Vec<_>>(),
+                },
+            })),
+        ),
+        GangWatchError::Polling(JobClientError::RunNotFound {
             manifest_id,
             run_id,
         }) => FaceError::refused_with_data(
             format!("coordinated run {run_id} for manifest {manifest_id:?} was not found"),
             Some(serde_json::json!({
-                "code": spacedeck::contract::ErrorCode::NotFound,
+                "code": ErrorCode::NotFound,
                 "run_error": {
                     "schema": "spacedeck/run-error-v1",
                     "kind": "unknown_run",
@@ -2075,9 +2159,7 @@ fn core_gang_error(error: spacedeck::ops::GangWatchError) -> FaceError {
         ),
         // The failing host and whether a retry can help travel with the code,
         // as they do for every other read that did not finish.
-        spacedeck::ops::GangWatchError::Polling(error) => {
-            crate::state::coordinated_job_client_error(error)
-        }
+        GangWatchError::Polling(error) => state::coordinated_job_client_error(error),
         other => FaceError::refused(other.to_string()),
     }
 }
@@ -2086,6 +2168,15 @@ fn core_gang_error(error: spacedeck::ops::GangWatchError) -> FaceError {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use spacedeck::manifest::ManifestKind;
+    use spacedeck::ops::{GangWatchError, WatchPolicy, WatchWorkerExit};
+    use spacedeck::run;
+    use spacedeck::run::{
+        RunAuthorityPin, RunBackend, RunId, RunPermit, RunPermitState, RunRecord,
+    };
+    use spacedeck::token::{SubmissionMember, SubmissionOptions};
+    use std::{str, thread};
+    use tokio::time;
 
     fn fingerprint(name: &str) -> serde_json::Value {
         serde_json::json!({"name": name})
@@ -2093,43 +2184,38 @@ mod tests {
 
     #[test]
     fn ambiguous_gang_watch_error_preserves_every_candidate_run_id() {
-        let run_ids = [
+        let run_ids: Vec<_> = [
             "0000000000000000000000000000000000000000000000000000000000000001",
             "0000000000000000000000000000000000000000000000000000000000000002",
             "0000000000000000000000000000000000000000000000000000000000000003",
         ]
         .into_iter()
-        .map(|id| spacedeck::run::RunId::parse(id.to_owned()).unwrap())
-        .collect::<Vec<_>>();
-        let error = core_gang_error(spacedeck::ops::GangWatchError::AmbiguousRuns {
+        .map(|id| RunId::parse(id.to_owned()).unwrap())
+        .collect();
+        let error = core_gang_error(GangWatchError::AmbiguousRuns {
             gang_id: "sweep".to_owned(),
             run_ids: run_ids.clone(),
         });
         let data = error.data.expect("typed ambiguity data");
         assert_eq!(
             data["run_error"]["candidate_run_ids"],
-            serde_json::json!(
-                run_ids
-                    .iter()
-                    .map(spacedeck::run::RunId::as_str)
-                    .collect::<Vec<_>>()
-            )
+            serde_json::json!(run_ids.iter().map(RunId::as_str).collect::<Vec<_>>())
         );
         assert_eq!(data["run_error"]["kind"], "ambiguous_run");
     }
 
     #[test]
     fn coordinated_snapshot_matches_admitted_permits_with_unplaced_ranks() {
-        let run_id = spacedeck::run::RunId::parse("a".repeat(64)).unwrap();
-        let record = spacedeck::run::RunRecord {
-            schema: spacedeck::run::RUN_RECORD_VERSION.to_owned(),
+        let run_id = RunId::parse("a".repeat(64)).unwrap();
+        let record = RunRecord {
+            schema: run::RUN_RECORD_VERSION.to_owned(),
             run_id: run_id.clone(),
             revision: 1,
             manifest_id: "elastic-gang".to_owned(),
-            kind: spacedeck::manifest::ManifestKind::Gang,
+            kind: ManifestKind::Gang,
             fingerprint: "fingerprint".to_owned(),
             created_at_ms: 1,
-            options: spacedeck::token::SubmissionOptions {
+            options: SubmissionOptions {
                 allow_degraded: false,
                 drain_to_completion: true,
                 max_parallel: 2,
@@ -2139,11 +2225,11 @@ mod tests {
                 env_passthrough: Vec::new(),
             },
             snapshot_digest: "digest".to_owned(),
-            authority: spacedeck::run::RunAuthorityPin {
+            authority: RunAuthorityPin {
                 namespace: "test".to_owned(),
                 locator: "authority".to_owned(),
                 endpoint: "authority".to_owned(),
-                backend: spacedeck::run::RunBackend::Local,
+                backend: RunBackend::Local,
                 machine_id: "machine".to_owned(),
                 physical_state_root: "/state".to_owned(),
                 execution_uid: 1,
@@ -2151,14 +2237,14 @@ mod tests {
             },
             candidates: Vec::new(),
             members: vec![
-                spacedeck::token::SubmissionMember {
+                SubmissionMember {
                     id: "gang-rank:0".to_owned(),
                     ordinal: 0,
                     host: Some("h1".to_owned()),
                     local_rank: 0,
                     slots: 1,
                 },
-                spacedeck::token::SubmissionMember {
+                SubmissionMember {
                     id: "gang-rank:1".to_owned(),
                     ordinal: 1,
                     host: None,
@@ -2167,11 +2253,11 @@ mod tests {
                 },
             ],
             token_identity: None,
-            permits: vec![spacedeck::run::RunPermit {
+            permits: vec![RunPermit {
                 member_id: "gang-rank:0".to_owned(),
                 job_id: "job-0".to_owned(),
                 host: "h1".to_owned(),
-                state: spacedeck::run::RunPermitState::Submitted,
+                state: RunPermitState::Submitted,
             }],
         };
         let snapshot = GangWatchSnapshot {
@@ -2183,13 +2269,13 @@ mod tests {
                 host: "h1".to_owned(),
                 rank: Some(0),
             }],
-            policy: spacedeck::ops::WatchPolicy::Kill,
+            policy: WatchPolicy::Kill,
             grace_secs: 30,
         };
 
         assert!(snapshot_matches_run_record(&snapshot, &record));
 
-        let mut omitted_permit = snapshot.clone();
+        let mut omitted_permit = snapshot;
         omitted_permit.members.clear();
         assert!(!snapshot_matches_run_record(&omitted_permit, &record));
     }
@@ -2253,13 +2339,13 @@ mod tests {
             registry.heartbeat(&started.operation_id, "caller-one-000000"),
             Err(WatchError::TooSoon { .. })
         ));
-        tokio::time::advance(CLIENT_LEASE + Duration::from_secs(1)).await;
+        time::advance(CLIENT_LEASE + Duration::from_secs(1)).await;
         let status = registry
             .heartbeat(&started.operation_id, "caller-one-000000")
             .unwrap();
         assert_eq!(status.state, WatchState::Unsupervised);
         assert!(!status.attached);
-        tokio::time::advance(CLIENT_LEASE).await;
+        time::advance(CLIENT_LEASE).await;
         let late = registry
             .heartbeat(&started.operation_id, "caller-one-000000")
             .unwrap();
@@ -2290,7 +2376,7 @@ mod tests {
             .find_owned(&started.operation_id, "caller-one-000000")
             .unwrap();
         let reaper_sample = Instant::now() + CLIENT_LEASE;
-        tokio::time::advance(CLIENT_LEASE.saturating_sub(Duration::from_millis(1))).await;
+        time::advance(CLIENT_LEASE.saturating_sub(Duration::from_millis(1))).await;
         assert!(matches!(
             operation.heartbeat().unwrap(),
             HeartbeatDecision::Renewed
@@ -2311,7 +2397,7 @@ mod tests {
         );
 
         // The renewed lease still runs out on its own.
-        tokio::time::advance(CLIENT_LEASE).await;
+        time::advance(CLIENT_LEASE).await;
         registry.inner.reap(Instant::now());
         let status = registry
             .status(&started.operation_id, "caller-one-000000", 0)
@@ -2329,7 +2415,7 @@ mod tests {
     fn poisoned_registry_fails_admission_and_observation_closed() {
         let registry = WatchRegistry::new(1);
         let inner = Arc::clone(&registry.inner);
-        let poisoned = std::thread::spawn(move || {
+        let poisoned = thread::spawn(move || {
             let _state = inner.state.lock().unwrap();
             panic!("poison registry lock");
         })
@@ -2380,7 +2466,7 @@ mod tests {
             .unwrap();
         let poisoned_operation = Arc::clone(&operation);
         assert!(
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let _state = poisoned_operation.state.lock().unwrap();
                 panic!("poison operation lock");
             })
@@ -2462,10 +2548,10 @@ mod tests {
 
     #[test]
     fn event_text_is_utf8_safe_and_visibly_bounded() {
-        let (text, truncated) = bound_text("é".repeat(MAX_EVENT_BYTES));
+        let BoundedText { text, truncated } = bound_text("é".repeat(MAX_EVENT_BYTES));
         assert!(truncated);
         assert!(text.len() <= MAX_EVENT_BYTES);
-        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        assert!(str::from_utf8(text.as_bytes()).is_ok());
     }
 
     #[test]
@@ -2484,7 +2570,7 @@ mod tests {
             .unwrap()
             .started;
         let operation = registry.find_owned(&started.operation_id, control).unwrap();
-        let worker_exit = spacedeck::ops::WatchWorkerExit {
+        let worker_exit = WatchWorkerExit {
             job_id: "job-1".to_owned(),
             host: "edge".to_owned(),
             rank: Some(2),
@@ -2503,7 +2589,7 @@ mod tests {
         let event = &status.events[0];
         assert!(event.truncated);
         assert!(event.text.len() <= MAX_EVENT_BYTES - fixed);
-        assert!(std::str::from_utf8(event.text.as_bytes()).is_ok());
+        assert!(str::from_utf8(event.text.as_bytes()).is_ok());
     }
 
     #[test]

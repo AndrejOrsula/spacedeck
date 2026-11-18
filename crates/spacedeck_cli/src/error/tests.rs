@@ -2,6 +2,8 @@ use super::{
     CliError, ErrorCode, ExitCode, HostSetError, JobClientError, SessionError, TransportError,
     WorkflowError,
 };
+use spacedeck::job::JobId;
+use spacedeck::jobs::{GangRankAcknowledgement, SubmitOrigin};
 
 #[test]
 fn a_workflow_refusal_is_internal_only_when_the_target_reports_its_own_fault() {
@@ -79,11 +81,11 @@ fn a_job_client_failure_exits_by_its_code() {
 fn partial_gang_launch_preserves_source_class_and_failure_host_without_retry() {
     let error = JobClientError::PartialGangLaunch {
         submission_id: "submission-a".to_owned(),
-        acknowledged: vec![spacedeck::jobs::GangRankAcknowledgement {
+        acknowledged: vec![GangRankAcknowledgement {
             rank: 0,
             host: "alpha".to_owned(),
-            job_id: spacedeck::job::JobId::mint(),
-            origin: spacedeck::jobs::SubmitOrigin::Created,
+            job_id: JobId::mint(),
+            origin: SubmitOrigin::Created,
         }],
         source: Box::new(JobClientError::RemoteFailed {
             operation: "launch gang rank".to_owned(),
@@ -93,7 +95,7 @@ fn partial_gang_launch_preserves_source_class_and_failure_host_without_retry() {
         }),
     };
 
-    let classified = CliError::from(error.clone());
+    let classified = CliError::from(error);
     assert_eq!(classified.exit, ExitCode::TotalFailure);
     assert_eq!(classified.code, Some(ErrorCode::Internal));
     assert_eq!(classified.host.as_deref(), Some("beta"));
@@ -140,11 +142,11 @@ fn usage_codes_exit_two_and_the_rest_exit_three() {
 fn not_found_is_the_callers_error_and_says_so() {
     // As amended: what is not there was never run, so exit 2, and
     // the code tells an agent it was the name and not the fleet.
-    let e = CliError::not_found("no such thing");
+    let e = CliError::not_found("no such thing".to_owned());
     assert_eq!(e.exit, ExitCode::Usage);
     assert_eq!(e.code, Some(ErrorCode::NotFound));
     assert_eq!(
-        CliError::classified("gone", ErrorCode::NotFound).exit,
+        CliError::classified("gone".to_owned(), ErrorCode::NotFound).exit,
         ExitCode::Usage
     );
 

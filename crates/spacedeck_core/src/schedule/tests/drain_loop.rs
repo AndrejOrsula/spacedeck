@@ -4,13 +4,65 @@
 use std::collections::BTreeMap;
 
 use super::{host, job};
+#[cfg(unix)]
+use crate::contract::ErrorCode;
+use crate::env::CapturedEnvironment;
+#[cfg(unix)]
+use crate::inventory::ExpectedIdentity;
 use crate::inventory::Host;
-use crate::job::{JobId, JobStatus};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::inventory::Limits;
+#[cfg(unix)]
+use crate::inventory::Reservation;
+#[cfg(unix)]
+use crate::inventory::Weekday;
+use crate::job::{JobId, JobObservation, JobStatus, PollReport};
 use crate::jobs::{JobClient, JobClientError, SubmitRequest};
-use crate::manifest::Manifest;
+#[cfg(target_os = "linux")]
+use crate::launch::PollScope;
+#[cfg(any(target_os = "linux", unix))]
+use crate::manifest::RenderedCommand;
+use crate::manifest::{Manifest, PlannedJob, Window};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::ring;
 use crate::schedule::model::{DrainOptions, DrainReport, JobOutcome, Release};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::schedule::prepare;
 use crate::schedule::state::{DrainState, EarlierJob};
-use crate::schedule::{DrainObserver, RELEASE_POLLS_BEFORE_HOLDING, Recorder, SilentObserver};
+use crate::schedule::{
+    DrainObserver, MatrixAdmission, RELEASE_POLLS_BEFORE_HOLDING, Recorder, SilentObserver,
+    drain_loop, placement,
+};
+#[cfg(unix)]
+use crate::telemetry::Sampler;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::token;
+use crate::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
+use crate::{capability, render, schedule};
+use base64::engine::general_purpose;
+use jiff::Timestamp;
+use std::collections::{BTreeSet, VecDeque};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::fs::Permissions;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+#[cfg(any(target_os = "linux", unix))]
+use std::process;
+use std::process::Child;
+#[cfg(unix)]
+use std::process::Command;
+#[cfg(unix)]
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::{Mutex, atomic};
+use std::time::{Duration, Instant};
+use std::{fs, slice, thread};
+#[cfg(target_os = "linux")]
+use tokio::sync::Notify;
+use tokio::time;
 
 fn earlier_job(status: JobStatus, liveness_uncertain: bool) -> EarlierJob {
     EarlierJob {
@@ -34,22 +86,22 @@ fn earlier_job(status: JobStatus, liveness_uncertain: bool) -> EarlierJob {
 /// group, so a payload that waited for its release file alone outlived a test
 /// killed or panicking before writing it, together with its supervisor. Tying
 /// the wait to the test process ends both with it.
-fn wait_for_release(release: &std::path::Path, owner: u32) -> String {
+fn wait_for_release(release: &Path, owner: u32) -> String {
     format!(
         "while [ ! -e {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.01; done",
-        crate::render::sh_quote(&release.to_string_lossy())
+        render::sh_quote(&release.to_string_lossy())
     )
 }
 
 /// Whether `child` exits successfully within `limit`; one still running then
 /// is killed and reaped.
-fn exits_within(child: &mut std::process::Child, limit: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + limit;
-    while std::time::Instant::now() < deadline {
+fn exits_within(child: &mut Child, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
         if let Some(status) = child.try_wait().unwrap() {
             return status.success();
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     child.kill().unwrap();
     child.wait().unwrap();
@@ -64,26 +116,26 @@ fn exits_within(child: &mut std::process::Child, limit: std::time::Duration) -> 
 fn a_release_wait_ends_with_its_release_or_its_owner() {
     let root = spacedeck_test_support::scratch_root()
         .join(format!("spacedeck-release-wait-{}", JobId::mint()));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let release = root.join("release");
     let wait = |owner| {
-        std::process::Command::new("sh")
+        Command::new("sh")
             .arg("-c")
             .arg(wait_for_release(&release, owner))
             .spawn()
             .unwrap()
     };
-    let mut held = wait(std::process::id());
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut held = wait(process::id());
+    thread::sleep(Duration::from_millis(200));
     let still_waiting = held.try_wait().unwrap().is_none();
-    std::fs::write(&release, "release").unwrap();
-    let released = exits_within(&mut held, std::time::Duration::from_secs(5));
-    std::fs::remove_file(&release).unwrap();
-    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    fs::write(&release, "release").unwrap();
+    let released = exits_within(&mut held, Duration::from_secs(5));
+    fs::remove_file(&release).unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
     let owner = gone.id();
     gone.wait().unwrap();
-    let orphaned = exits_within(&mut wait(owner), std::time::Duration::from_secs(5));
-    std::fs::remove_dir_all(root).unwrap();
+    let orphaned = exits_within(&mut wait(owner), Duration::from_secs(5));
+    fs::remove_dir_all(root).unwrap();
     assert!(still_waiting, "the wait ended before its release");
     assert!(released, "the wait outlived its release");
     assert!(orphaned, "the wait outlived the process that owns it");
@@ -122,7 +174,7 @@ fn a_terminal_job_holds_capacity_until_it_releases_what_it_held() {
 
     let queued = job(1, &[]);
     let mut state = DrainState {
-        queue: std::collections::VecDeque::from([&queued]),
+        queue: VecDeque::from([&queued]),
         in_flight: BTreeMap::new(),
         earlier: BTreeMap::from([(
             ("prior".to_owned(), quiescing.outcome.id.clone()),
@@ -200,7 +252,7 @@ fn unavailable_prior_observation_retains_capacity_and_diagnostic_terminal_does_n
     assert!(terminal.needs_observation());
     assert_eq!(terminal.outcome.status, JobStatus::Running);
     let mut diagnostic_report = DrainReport::default();
-    crate::schedule::drain_loop::append_earlier_report(&mut diagnostic_report, [terminal.clone()]);
+    drain_loop::append_earlier_report(&mut diagnostic_report, [terminal.clone()]);
     assert!(diagnostic_report.finished.is_empty());
     assert_eq!(diagnostic_report.running[0].status, JobStatus::Running);
 
@@ -222,21 +274,18 @@ fn unavailable_prior_observation_retains_capacity_and_diagnostic_terminal_does_n
 
 #[tokio::test]
 async fn zero_queue_reports_initial_terminal_uncertainty_without_replaying_work() {
-    struct CountCalls(std::sync::atomic::AtomicUsize);
+    struct CountCalls(atomic::AtomicUsize);
 
-    impl crate::transport::Transport for CountCalls {
+    impl Transport for CountCalls {
         fn exec<'a>(
             &'a self,
             host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(crate::transport::TransportError::Unreachable {
+                self.0.fetch_add(1, atomic::Ordering::Relaxed);
+                Err(TransportError::Unreachable {
                     host: host.name.clone(),
                     message: "zero-queue drain must not call transport".to_owned(),
                 })
@@ -244,18 +293,18 @@ async fn zero_queue_reports_initial_terminal_uncertainty_without_replaying_work(
         }
     }
 
-    struct Hooks(std::sync::atomic::AtomicUsize);
+    struct Hooks(atomic::AtomicUsize);
     impl DrainObserver for Hooks {
         fn placed(&self, _outcome: &JobOutcome) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.fetch_add(1, atomic::Ordering::Relaxed);
         }
 
         fn finished(&self, _outcome: &JobOutcome) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.fetch_add(1, atomic::Ordering::Relaxed);
         }
     }
 
-    let transport = CountCalls(std::sync::atomic::AtomicUsize::new(0));
+    let transport = CountCalls(atomic::AtomicUsize::new(0));
     let client = JobClient::new(&transport);
     let target = host("initial-terminal", &[], 1);
     let earlier = EarlierJob {
@@ -276,22 +325,22 @@ async fn zero_queue_reports_initial_terminal_uncertainty_without_replaying_work(
              [job]\ncommand = [\"true\"]\n",
     )
     .unwrap();
-    let hooks = Hooks(std::sync::atomic::AtomicUsize::new(0));
-    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let hooks = Hooks(atomic::AtomicUsize::new(0));
+    let report = drain_loop::drain_with_clock_and_submission_id(
         &client,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &[],
         &DrainOptions::default(),
         &hooks,
         None,
         None,
-        &crate::env::CapturedEnvironment::default(),
+        &CapturedEnvironment::default(),
         None,
         vec![earlier],
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         true,
-        &std::time::Instant::now,
+        &Instant::now,
     )
     .await
     .unwrap();
@@ -299,8 +348,8 @@ async fn zero_queue_reports_initial_terminal_uncertainty_without_replaying_work(
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert_eq!(report.finished[0].status, JobStatus::Exited(0));
     assert!(report.running.is_empty(), "{report:?}");
-    assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert_eq!(hooks.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(transport.0.load(atomic::Ordering::Relaxed), 0);
+    assert_eq!(hooks.0.load(atomic::Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -314,7 +363,7 @@ fn drain_capacity_includes_earlier_and_terminal_owned_holds() {
         earlier_job(JobStatus::Running, false).outcome,
     );
     let state = DrainState {
-        queue: std::collections::VecDeque::new(),
+        queue: VecDeque::new(),
         in_flight,
         earlier: BTreeMap::from([(earlier_key, earlier)]),
         terminal_holds: BTreeMap::from([(own_terminal.id.clone(), own_terminal)]),
@@ -346,7 +395,7 @@ fn drain_capacity_includes_earlier_and_terminal_owned_holds() {
 #[tokio::test]
 async fn policy_round_requires_sampler_and_reports_each_exclusion() {
     #[derive(Default)]
-    struct Waiting(std::sync::Mutex<Vec<String>>);
+    struct Waiting(Mutex<Vec<String>>);
     impl DrainObserver for Waiting {
         fn waiting(&self, _index: usize, reason: &str) {
             self.0.lock().unwrap().push(reason.to_owned());
@@ -354,10 +403,10 @@ async fn policy_round_requires_sampler_and_reports_each_exclusion() {
     }
     let root = spacedeck_test_support::scratch_root()
         .join(format!("spacedeck-policy-round-{}", JobId::mint()));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let mut target = host("policy", &[], 1);
     target.state_root = Some(root.to_string_lossy().into_owned());
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = Manifest::from_toml("[manifest]\nname = 'policy'\non = 'policy'\nmin_disk_avail = '18446744073709551615'\n[job]\ncommand = ['true']").unwrap();
     let planned = manifest.expand(256).unwrap();
@@ -366,9 +415,9 @@ async fn policy_round_requires_sampler_and_reports_each_exclusion() {
         ..DrainOptions::default()
     };
     let events = Waiting::default();
-    let report = crate::schedule::drain_loop::drain(
+    let report = drain_loop::drain(
         &client,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &planned,
         &options,
@@ -386,12 +435,10 @@ async fn policy_round_requires_sampler_and_reports_each_exclusion() {
             .any(|reason| reason == "policy: no sampler attached")
     );
     events.0.lock().unwrap().clear();
-    options.sampler = Some(std::sync::Arc::new(crate::telemetry::Sampler::new(
-        std::time::Duration::ZERO,
-    )));
-    let report = crate::schedule::drain_loop::drain(
+    options.sampler = Some(Arc::new(Sampler::new(Duration::ZERO)));
+    let report = drain_loop::drain(
         &client,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &planned,
         &options,
@@ -410,7 +457,7 @@ async fn policy_round_requires_sampler_and_reports_each_exclusion() {
         "{:?}",
         events.0
     );
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -433,28 +480,28 @@ async fn window_holds_once_without_contact_and_open_window_places() {
     }
     let root =
         spacedeck_test_support::scratch_root().join(format!("spacedeck-window-{}", JobId::mint()));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let mut target = host("window", &[], 1);
     target.state_root = Some(root.to_string_lossy().into_owned());
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = Manifest::from_toml("[manifest]\nname = 'window'\non = 'window'\nwindow = { tz = 'Europe/Paris', open = '22:00', close = '06:00' }\n[job]\ncommand = ['true']").unwrap();
     let planned = manifest.expand(256).unwrap();
     let events = Held(AtomicUsize::new(0));
     let mut options = DrainOptions {
         wall_clock: Some(outside),
-        poll_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
     // Advance over three idle polls while no target work is running.
-    tokio::time::pause();
+    time::pause();
     assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_secs(46),
-            crate::schedule::drain_loop::drain(
+        time::timeout(
+            Duration::from_secs(46),
+            drain_loop::drain(
                 &client,
-                std::slice::from_ref(&target),
+                slice::from_ref(&target),
                 &manifest,
                 &planned,
                 &options,
@@ -466,17 +513,17 @@ async fn window_holds_once_without_contact_and_open_window_places() {
     );
     assert_eq!(events.0.load(Ordering::Relaxed), 1);
     assert_eq!(
-        std::fs::read_dir(&root).unwrap().count(),
+        fs::read_dir(&root).unwrap().count(),
         0,
         "closed window contacted target state"
     );
-    tokio::time::resume();
+    time::resume();
     options.wall_clock = Some(inside);
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -489,7 +536,7 @@ async fn window_holds_once_without_contact_and_open_window_places() {
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert!(report.unplaced.is_empty());
     assert_eq!(events.0.load(Ordering::Relaxed), 1);
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -499,7 +546,7 @@ async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
     static OPEN: AtomicBool = AtomicBool::new(true);
     struct Events {
         held: AtomicUsize,
-        release: std::path::PathBuf,
+        release: PathBuf,
     }
     impl DrainObserver for Events {
         fn placed(&self, outcome: &JobOutcome) {
@@ -509,7 +556,7 @@ async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
         }
         fn held(&self, _reason: &str) {
             self.held.fetch_add(1, Ordering::Relaxed);
-            std::fs::write(&self.release, "release").unwrap();
+            fs::write(&self.release, "release").unwrap();
         }
         fn finished(&self, outcome: &JobOutcome) {
             if outcome.index == 0 {
@@ -528,11 +575,11 @@ async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
     }
     let root = spacedeck_test_support::scratch_root()
         .join(format!("spacedeck-window-observe-{}", JobId::mint()));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let release = root.join("release");
     let mut target = host("window", &[], 1);
     target.state_root = Some(root.join("state").to_string_lossy().into_owned());
-    let command = wait_for_release(&release, std::process::id());
+    let command = wait_for_release(&release, process::id());
     let manifest = Manifest::from_toml(&format!("[manifest]\nname = 'window-observe'\non = 'window'\nwindow = {{ tz = 'Europe/Paris', open = '22:00', close = '06:00' }}\n[matrix]\nseed = [1, 2]\n[job]\ncommand = ['sh', '-c', {}]", serde_json::to_string(&command).unwrap())).unwrap();
     let planned = manifest.expand(256).unwrap();
     let events = Events {
@@ -542,17 +589,17 @@ async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
     let options = DrainOptions {
         wall_clock: Some(wall_clock),
         max_parallel: 1,
-        poll_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let result = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -560,34 +607,31 @@ async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
         ),
     )
     .await;
-    std::fs::write(&release, "release").unwrap();
+    fs::write(&release, "release").unwrap();
     let report = result.unwrap().unwrap();
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert_eq!(events.held.load(Ordering::Relaxed), 1);
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A transport where every exec takes the same, deliberately long time.
 ///
 /// It answers nothing useful — the point is the clock, not the content.
 struct Slow {
-    delay: std::time::Duration,
+    delay: Duration,
 }
 
-impl crate::transport::Transport for Slow {
+impl Transport for Slow {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let delay = self.delay;
         Box::pin(async move {
-            tokio::time::sleep(delay).await;
-            Err(crate::transport::TransportError::Unreachable {
+            time::sleep(delay).await;
+            Err(TransportError::Unreachable {
                 host: host.name.clone(),
                 message: "slow and then silent".to_owned(),
             })
@@ -599,52 +643,43 @@ impl crate::transport::Transport for Slow {
 /// liveness diagnostic. The first poll remains genuine, giving the
 /// scheduler an attributable status to preserve.
 struct TerminalDiagnosticPolls {
-    inner: crate::transport::LocalTransport,
-    diagnostic_polls: std::sync::atomic::AtomicUsize,
-    diagnostic_frames: std::sync::atomic::AtomicUsize,
-    cancellations: std::sync::atomic::AtomicUsize,
-    reclaims: std::sync::atomic::AtomicUsize,
-    first_attributable_id: std::sync::Mutex<Option<JobId>>,
-    last_attributable_status: std::sync::Mutex<Option<JobStatus>>,
+    inner: LocalTransport,
+    diagnostic_polls: atomic::AtomicUsize,
+    diagnostic_frames: atomic::AtomicUsize,
+    cancellations: atomic::AtomicUsize,
+    reclaims: atomic::AtomicUsize,
+    first_attributable_id: Mutex<Option<JobId>>,
+    last_attributable_status: Mutex<Option<JobStatus>>,
 }
 
-impl crate::transport::Transport for TerminalDiagnosticPolls {
+impl Transport for TerminalDiagnosticPolls {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             use base64::Engine as _;
 
             let script = command
                 .split_whitespace()
                 .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
-                .and_then(|encoded| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .ok()
-                })
+                .and_then(|encoded| general_purpose::STANDARD.decode(encoded).ok())
                 .and_then(|bytes| String::from_utf8(bytes).ok());
             if let Some(script) = &script {
                 if script.contains("op=cancel") {
-                    self.cancellations
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.cancellations.fetch_add(1, atomic::Ordering::Relaxed);
                 }
                 if script.contains("SD_TOMB=") {
-                    self.reclaims
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.reclaims.fetch_add(1, atomic::Ordering::Relaxed);
                 }
             }
             let mut outcome = self.inner.exec(host, command, stdin).await?;
             if script.is_some_and(|script| script.contains("SD_ANY_UNKNOWN=no")) {
                 let mut captured_baseline = false;
                 if self.first_attributable_id.lock().unwrap().is_none()
-                    && let Ok(report) = crate::job::PollReport::parse_complete(&outcome.stdout)
+                    && let Ok(report) = PollReport::parse_complete(&outcome.stdout)
                     && let Some(job) = report.jobs.first()
                     && job.status == JobStatus::Running
                     && job.liveness_error.is_none()
@@ -656,8 +691,8 @@ impl crate::transport::Transport for TerminalDiagnosticPolls {
                 let diagnostic_round = self
                     .diagnostic_polls
                     .fetch_update(
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
+                        atomic::Ordering::Relaxed,
+                        atomic::Ordering::Relaxed,
                         |round| {
                             (self.first_attributable_id.lock().unwrap().is_some()
                                 && !captured_baseline
@@ -695,7 +730,7 @@ impl crate::transport::Transport for TerminalDiagnosticPolls {
                         outcome.stdout = stdout;
                         outcome.exit = Some(75);
                         self.diagnostic_frames
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            .fetch_add(1, atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -714,9 +749,9 @@ async fn repeated_diagnostic_on_owned_job_is_bounded_and_keeps_last_status() {
     use std::sync::atomic::Ordering;
 
     struct Events {
-        placed: std::sync::atomic::AtomicUsize,
-        finished: std::sync::atomic::AtomicUsize,
-        placed_id: std::sync::Mutex<Option<JobId>>,
+        placed: atomic::AtomicUsize,
+        finished: atomic::AtomicUsize,
+        placed_id: Mutex<Option<JobId>>,
     }
     impl DrainObserver for Events {
         fn placed(&self, outcome: &JobOutcome) {
@@ -730,24 +765,24 @@ async fn repeated_diagnostic_on_owned_job_is_bounded_and_keeps_last_status() {
 
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-own-terminal-diagnostic-{}-{}",
-        std::process::id(),
+        process::id(),
         JobId::mint().as_str()
     ));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let mut target = host("terminal-diagnostic", &[], 1);
     target.state_root = Some(root.to_string_lossy().into_owned());
     let transport = TerminalDiagnosticPolls {
-        inner: crate::transport::LocalTransport::new(),
-        diagnostic_polls: std::sync::atomic::AtomicUsize::new(0),
-        diagnostic_frames: std::sync::atomic::AtomicUsize::new(0),
-        cancellations: std::sync::atomic::AtomicUsize::new(0),
-        reclaims: std::sync::atomic::AtomicUsize::new(0),
-        first_attributable_id: std::sync::Mutex::new(None),
-        last_attributable_status: std::sync::Mutex::new(None),
+        inner: LocalTransport::new(),
+        diagnostic_polls: atomic::AtomicUsize::new(0),
+        diagnostic_frames: atomic::AtomicUsize::new(0),
+        cancellations: atomic::AtomicUsize::new(0),
+        reclaims: atomic::AtomicUsize::new(0),
+        first_attributable_id: Mutex::new(None),
+        last_attributable_status: Mutex::new(None),
     };
     let client = JobClient::new(&transport);
     let release_file = root.join("release-payload");
-    let command = wait_for_release(&release_file, std::process::id());
+    let command = wait_for_release(&release_file, process::id());
     let manifest_text = format!(
         r#"
 [manifest]
@@ -765,30 +800,30 @@ seed = ["running", "queued"]
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         max_parallel: 1,
-        poll_interval: std::time::Duration::from_millis(5),
-        capacity_refresh_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
+        capacity_refresh_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
     let observer = Events {
-        placed: std::sync::atomic::AtomicUsize::new(0),
-        finished: std::sync::atomic::AtomicUsize::new(0),
-        placed_id: std::sync::Mutex::new(None),
+        placed: atomic::AtomicUsize::new(0),
+        finished: atomic::AtomicUsize::new(0),
+        placed_id: Mutex::new(None),
     };
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        crate::schedule::drain_loop::drain_with_clock(
+    let result = time::timeout(
+        Duration::from_secs(30),
+        drain_loop::drain_with_clock(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
             &observer,
-            &std::time::Instant::now,
+            &Instant::now,
         ),
     )
     .await;
-    std::fs::write(&release_file, "release\n").unwrap();
+    fs::write(&release_file, "release\n").unwrap();
     let report = result.ok().and_then(Result::ok);
     let running_id = transport
         .first_attributable_id
@@ -800,15 +835,11 @@ seed = ["running", "queued"]
         panic!("the drain did not place an owned job");
     };
     let real_client = JobClient::with_contexts(&transport.inner, client.contexts());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut last_observation = None;
     loop {
         let poll = real_client
-            .poll_scoped(
-                &target,
-                std::slice::from_ref(&running_id),
-                crate::launch::PollScope::All,
-            )
+            .poll_scoped(&target, slice::from_ref(&running_id), PollScope::All)
             .await;
         if let Ok(poll) = poll {
             if let Some(observation) = poll.jobs.iter().find(|job| job.id == running_id) {
@@ -832,12 +863,12 @@ seed = ["running", "queued"]
             last_observation = Some((error.to_string(), false, false, None));
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "owned payload did not settle cleanly after release: {last_observation:?}"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
     assert_eq!(transport.diagnostic_polls.load(Ordering::Relaxed), 10);
     assert_eq!(transport.diagnostic_frames.load(Ordering::Relaxed), 10);
     let Some(report) = report else {
@@ -862,38 +893,30 @@ seed = ["running", "queued"]
 /// poll and then dropped the connection before the reclaim.
 #[cfg(target_os = "linux")]
 struct LostWithFailingReclaim {
-    inner: crate::transport::LocalTransport,
-    reclaims: std::sync::atomic::AtomicUsize,
+    inner: LocalTransport,
+    reclaims: atomic::AtomicUsize,
 }
 
 #[cfg(target_os = "linux")]
-impl crate::transport::Transport for LostWithFailingReclaim {
+impl Transport for LostWithFailingReclaim {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             use base64::Engine as _;
 
             let script = command
                 .split_whitespace()
                 .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
-                .and_then(|encoded| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .ok()
-                })
+                .and_then(|encoded| general_purpose::STANDARD.decode(encoded).ok())
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .unwrap_or_default();
             if script.contains("SD_TOMB=") {
-                self.reclaims
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(crate::transport::TransportError::ExecFailed {
+                self.reclaims.fetch_add(1, atomic::Ordering::Relaxed);
+                return Err(TransportError::ExecFailed {
                     host: host.name.clone(),
                     message: "injected reclaim failure".to_owned(),
                 });
@@ -940,8 +963,8 @@ async fn a_failed_lost_job_reclaim_is_reported_and_the_drain_continues() {
 
     #[derive(Default)]
     struct Events {
-        finished: std::sync::Mutex<Vec<JobOutcome>>,
-        reclaim_failures: std::sync::Mutex<Vec<(JobOutcome, String)>>,
+        finished: Mutex<Vec<JobOutcome>>,
+        reclaim_failures: Mutex<Vec<(JobOutcome, String)>>,
     }
     impl DrainObserver for Events {
         fn finished(&self, outcome: &JobOutcome) {
@@ -957,15 +980,15 @@ async fn a_failed_lost_job_reclaim_is_reported_and_the_drain_continues() {
 
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-failed-reclaim-{}-{}",
-        std::process::id(),
+        process::id(),
         JobId::mint().as_str()
     ));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let mut target = host("failed-reclaim", &[], 1);
     target.state_root = Some(root.to_string_lossy().into_owned());
     let transport = LostWithFailingReclaim {
-        inner: crate::transport::LocalTransport::new(),
-        reclaims: std::sync::atomic::AtomicUsize::new(0),
+        inner: LocalTransport::new(),
+        reclaims: atomic::AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
     let manifest = Manifest::from_toml(
@@ -982,27 +1005,27 @@ command = ["true"]
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         max_parallel: 1,
-        poll_interval: std::time::Duration::from_millis(5),
-        capacity_refresh_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
+        capacity_refresh_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
     let events = Events::default();
-    let warnings = std::sync::Mutex::new(Vec::<String>::new());
+    let warnings = Mutex::new(Vec::<String>::new());
     let warn = |message: &str| warnings.lock().unwrap().push(message.to_owned());
     let recorder = Recorder::for_manifest("failed-reclaim")
         .with_inner(&events)
         .reporting_to(&warn);
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        crate::schedule::drain_loop::drain_with_clock(
+    let report = time::timeout(
+        Duration::from_secs(30),
+        drain_loop::drain_with_clock(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
             &recorder,
-            &std::time::Instant::now,
+            &Instant::now,
         ),
     )
     .await
@@ -1013,14 +1036,10 @@ command = ["true"]
     // state root goes, observed without the lying transport.
     let id = report.finished[0].id.clone();
     let real_client = JobClient::with_contexts(&transport.inner, client.contexts());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let settled = real_client
-            .poll_scoped(
-                &target,
-                std::slice::from_ref(&id),
-                crate::launch::PollScope::All,
-            )
+            .poll_scoped(&target, slice::from_ref(&id), PollScope::All)
             .await
             .is_ok_and(|poll| {
                 poll.jobs.iter().any(|job| {
@@ -1033,13 +1052,10 @@ command = ["true"]
         if settled {
             break;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "payload did not settle"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(Instant::now() < deadline, "payload did not settle");
+        time::sleep(Duration::from_millis(10)).await;
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert_eq!(report.finished[0].status, JobStatus::Lost);
@@ -1089,17 +1105,17 @@ async fn existing_origin_respects_plain_drain_report_policy() {
 
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-existing-origin-report-{}-{}",
-        std::process::id(),
+        process::id(),
         JobId::mint().as_str()
     ));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
     }
     let mut target = host("existing-origin", &[], 1);
     target.state_root = Some(root.to_string_lossy().into_owned());
-    let prepared = crate::schedule::prepare::prepare_submit(
+    let prepared = prepare::prepare_submit(
         r#"
 [manifest]
 name = "existing-origin-report"
@@ -1113,18 +1129,18 @@ seed = ["only"]
 "#,
         None,
         Some(1),
-        &crate::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(vec![target.clone()]),
     )
     .unwrap();
     let submission_id = "raced-existing-origin";
-    let created_at_ms = crate::ring::now_unix_ms();
+    let created_at_ms = ring::now_unix_ms();
     let planned = &prepared.planned[0];
-    let id = crate::token::stable_job_id(submission_id, "matrix:0", created_at_ms);
+    let id = token::stable_job_id(submission_id, "matrix:0", created_at_ms);
     let rendered = planned
         .render(&prepared.manifest, id.as_str(), &target.name)
         .unwrap();
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     client
         .submit(
@@ -1144,13 +1160,13 @@ seed = ["only"]
         )
         .await
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !client.status(&target, &id).await.unwrap().is_terminal() {
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "concurrent existing job did not reach a terminal state"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
 
     let observer = Events {
@@ -1159,13 +1175,13 @@ seed = ["only"]
     };
     let options = DrainOptions {
         max_parallel: 1,
-        poll_interval: std::time::Duration::from_millis(5),
-        capacity_refresh_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
+        capacity_refresh_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
-    let environment = crate::env::CapturedEnvironment::capture(&[]);
-    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let environment = CapturedEnvironment::capture(&[]);
+    let report = drain_loop::drain_with_clock_and_submission_id(
         &client,
         &prepared.hosts,
         &prepared.manifest,
@@ -1179,7 +1195,7 @@ seed = ["only"]
         Vec::new(),
         &prepared.hosts,
         false,
-        &std::time::Instant::now,
+        &Instant::now,
     )
     .await
     .unwrap();
@@ -1188,14 +1204,10 @@ seed = ["only"]
     assert!(report.unplaced.is_empty(), "{report:?}");
     assert_eq!(observer.placed.load(Ordering::Relaxed), 0);
     assert_eq!(observer.finished.load(Ordering::Relaxed), 0);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let poll = client
-            .poll_scoped(
-                &target,
-                std::slice::from_ref(&id),
-                crate::launch::PollScope::All,
-            )
+            .poll_scoped(&target, slice::from_ref(&id), PollScope::All)
             .await
             .unwrap();
         if poll.jobs.iter().any(|observation| {
@@ -1208,12 +1220,12 @@ seed = ["only"]
             break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "existing-origin job did not become attributable and quiescent"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
     assert!(!root.exists(), "owned target root remained after cleanup");
 }
 
@@ -1224,20 +1236,20 @@ async fn a_capacity_read_costs_one_slow_host_and_not_all_of_them() {
     // full `connect_timeout` per host per round. Eight hosts at 200 ms is
     // 1.6 s serially and one 200 ms wait with a bound of eight.
     let transport = Slow {
-        delay: std::time::Duration::from_millis(200),
+        delay: Duration::from_millis(200),
     };
     let client = JobClient::new(&transport);
     let hosts: Vec<Host> = (0..8).map(|n| host(&format!("h{n}"), &[], 1)).collect();
 
-    let started = std::time::Instant::now();
-    let candidates = crate::schedule::placement::read_capacity(&client, &hosts).await;
+    let started = Instant::now();
+    let candidates = placement::read_capacity(&client, &hosts).await;
     let elapsed = started.elapsed();
 
     // Nothing answered, so nothing is a candidate — an unreachable host is
     // not an error here, it is simply not somewhere to place work.
     assert!(candidates.is_empty());
     assert!(
-        elapsed < std::time::Duration::from_millis(900),
+        elapsed < Duration::from_millis(900),
         "the reads were serial: {elapsed:?} for eight hosts at 200 ms"
     );
 }
@@ -1245,31 +1257,24 @@ async fn a_capacity_read_costs_one_slow_host_and_not_all_of_them() {
 /// A local target whose GPU probe answers as configured, without running
 /// the machine's real `nvidia-smi`.
 struct GpuProbe {
-    inner: crate::transport::LocalTransport,
+    inner: LocalTransport,
     fails: bool,
 }
 
-impl crate::transport::Transport for GpuProbe {
+impl Transport for GpuProbe {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             use base64::Engine as _;
 
             let script = command
                 .split_whitespace()
                 .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
-                .and_then(|encoded| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .ok()
-                })
+                .and_then(|encoded| general_purpose::STANDARD.decode(encoded).ok())
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
             let probe = script
                 .as_ref()
@@ -1286,23 +1291,23 @@ impl crate::transport::Transport for GpuProbe {
                     .take_while(char::is_ascii_alphanumeric)
                     .collect();
                 let marker = format!("SD_PLACEMENT_{token}");
-                return Ok(crate::transport::ExecOutcome {
+                return Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: format!(
                         "{marker} occupancy 0 0 \n{marker} foreign {} 0 \n{marker} readiness 0 0 YWJzZW50Cg==\n{marker} sample_done\n{marker} done\n",
                         i32::from(self.fails)
                     ),
-                    ..crate::transport::ExecOutcome::default()
+                    ..ExecOutcome::default()
                 });
             }
-            Ok(crate::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(if self.fails { 3 } else { 0 }),
                 stderr: if self.fails {
                     "nvidia-smi could not list GPU compute processes".to_owned()
                 } else {
                     String::new()
                 },
-                ..crate::transport::ExecOutcome::default()
+                ..ExecOutcome::default()
             })
         })
     }
@@ -1316,10 +1321,10 @@ async fn a_strict_gpu_host_whose_probe_fails_is_not_a_candidate() {
     // exactly when it could not be checked.
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-strict-gpu-probe-{}-{}",
-        std::process::id(),
+        process::id(),
         JobId::mint().as_str()
     ));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let mut target = host("strict", &[], 1);
     target.state_root = Some(root.to_string_lossy().into_owned());
     target.strict_gpu = true;
@@ -1327,18 +1332,18 @@ async fn a_strict_gpu_host_whose_probe_fails_is_not_a_candidate() {
 
     for (fails, expected) in [(true, None), (false, Some(1))] {
         let transport = GpuProbe {
-            inner: crate::transport::LocalTransport::new(),
+            inner: LocalTransport::new(),
             fails,
         };
         let client = JobClient::new(&transport);
-        let candidates = crate::schedule::placement::read_capacity(&client, &hosts).await;
+        let candidates = placement::read_capacity(&client, &hosts).await;
         assert_eq!(
             candidates.first().map(|candidate| candidate.free),
             expected,
             "fails={fails}"
         );
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -1353,7 +1358,7 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
     struct Placed {
         indices: Mutex<Vec<usize>>,
         ids: Mutex<BTreeMap<usize, JobId>>,
-        changed: tokio::sync::Notify,
+        changed: Notify,
     }
 
     impl DrainObserver for Placed {
@@ -1372,8 +1377,8 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
             self.ids.lock().unwrap().get(&index).cloned()
         }
 
-        async fn wait_for(&self, index: usize, timeout: std::time::Duration) -> bool {
-            tokio::time::timeout(timeout, async {
+        async fn wait_for(&self, index: usize, timeout: Duration) -> bool {
+            time::timeout(timeout, async {
                 loop {
                     let notified = self.changed.notified();
                     if self.indices.lock().unwrap().contains(&index) {
@@ -1391,16 +1396,12 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
         client: &JobClient<'_>,
         host: &Host,
         id: &JobId,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         loop {
             let poll = client
-                .poll_scoped(
-                    host,
-                    std::slice::from_ref(id),
-                    crate::launch::PollScope::All,
-                )
+                .poll_scoped(host, slice::from_ref(id), PollScope::All)
                 .await
                 .map_err(|error| error.to_string())?;
             if let Some(observation) = poll.jobs.iter().find(|job| &job.id == id)
@@ -1411,19 +1412,19 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
             {
                 return Ok(());
             }
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Err(format!("job {id} did not settle cleanly"));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     }
 
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-capacity-refresh-{}-{}",
-        std::process::id(),
+        process::id(),
         JobId::mint().as_str()
     ));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let host = Host {
         name: "refresh".to_owned(),
         addr: "refresh".to_owned(),
@@ -1442,20 +1443,20 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
         window: None,
         identity: None,
     };
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let external = JobClient::new(&transport);
     let held = external
         .submit(
             &host,
-            &crate::jobs::SubmitRequest {
-                command: crate::manifest::RenderedCommand::Argv(vec![
+            &SubmitRequest {
+                command: RenderedCommand::Argv(vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
                     "sleep 30".to_owned(),
                 ]),
                 slots: 1,
                 log_cap_bytes: 0,
-                ..crate::jobs::SubmitRequest::default()
+                ..SubmitRequest::default()
             },
         )
         .await
@@ -1469,60 +1470,47 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
     let observer = Arc::new(Placed {
         indices: Mutex::new(Vec::new()),
         ids: Mutex::new(BTreeMap::new()),
-        changed: tokio::sync::Notify::new(),
+        changed: Notify::new(),
     });
     let release_observer = Arc::clone(&observer);
     let own_started_by_release = own_started.clone();
     let own_release_by_task = own_release.clone();
     let release = tokio::spawn(async move {
-        let transport = crate::transport::LocalTransport::new();
+        let transport = LocalTransport::new();
         let client = JobClient::with_contexts(&transport, release_contexts);
         let result: Result<(), String> = async {
-            let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let start_deadline = Instant::now() + Duration::from_secs(10);
             while !own_started_by_release.exists() {
-                if std::time::Instant::now() >= start_deadline {
+                if Instant::now() >= start_deadline {
                     return Err("owned payload did not publish its start marker".to_owned());
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
 
             client
                 .cancel(&release_host, &release_id, 1)
                 .await
                 .map_err(|error| error.to_string())?;
-            wait_for_settled(
-                &client,
-                &release_host,
-                &release_id,
-                std::time::Duration::from_secs(10),
-            )
-            .await?;
+            wait_for_settled(&client, &release_host, &release_id, Duration::from_secs(10)).await?;
 
-            let capacity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let capacity_deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let capacity = crate::schedule::placement::read_capacity(
-                    &client,
-                    std::slice::from_ref(&release_host),
-                )
-                .await;
+                let capacity =
+                    placement::read_capacity(&client, slice::from_ref(&release_host)).await;
                 if capacity.iter().any(|candidate| candidate.free >= 1) {
                     break;
                 }
-                if std::time::Instant::now() >= capacity_deadline {
+                if Instant::now() >= capacity_deadline {
                     return Err("external lease release did not free one slot".to_owned());
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
 
             let own_id = release_observer
                 .id(0)
                 .ok_or_else(|| "owned placement was not observed".to_owned())?;
             let own_poll = client
-                .poll_scoped(
-                    &release_host,
-                    std::slice::from_ref(&own_id),
-                    crate::launch::PollScope::All,
-                )
+                .poll_scoped(&release_host, slice::from_ref(&own_id), PollScope::All)
                 .await
                 .map_err(|error| error.to_string())?;
             let own_observation = own_poll
@@ -1540,10 +1528,7 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
                 ));
             }
 
-            if !release_observer
-                .wait_for(1, std::time::Duration::from_secs(10))
-                .await
-            {
+            if !release_observer.wait_for(1, Duration::from_secs(10)).await {
                 return Err("queued point was not placed while owned job was held".to_owned());
             }
             if own_release_by_task.exists() {
@@ -1556,22 +1541,17 @@ async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
         if result.is_err() {
             let cleanup = client.cancel(&release_host, &release_id, 1).await;
             if let Err(error) = cleanup {
-                let _ = std::fs::write(&own_release_by_task, "release\n");
+                let _ = fs::write(&own_release_by_task, "release\n");
                 return Err(format!("could not clean up external job: {error}"));
             }
-            if let Err(error) = wait_for_settled(
-                &client,
-                &release_host,
-                &release_id,
-                std::time::Duration::from_secs(10),
-            )
-            .await
+            if let Err(error) =
+                wait_for_settled(&client, &release_host, &release_id, Duration::from_secs(10)).await
             {
-                let _ = std::fs::write(&own_release_by_task, "release\n");
+                let _ = fs::write(&own_release_by_task, "release\n");
                 return Err(format!("external job cleanup uncertain: {error}"));
             }
         }
-        std::fs::write(&own_release_by_task, "release\n").map_err(|error| error.to_string())?;
+        fs::write(&own_release_by_task, "release\n").map_err(|error| error.to_string())?;
         result
     });
 
@@ -1588,32 +1568,32 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; __OWN
 "#
     .replace(
         "__OWN_STARTED__",
-        &crate::render::sh_quote(&own_started.to_string_lossy()),
+        &render::sh_quote(&own_started.to_string_lossy()),
     )
     .replace(
         "__OWN_RELEASE__",
-        &wait_for_release(&own_release, std::process::id()),
+        &wait_for_release(&own_release, process::id()),
     );
     let manifest = Manifest::from_toml(&manifest_text).unwrap();
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         max_parallel: 2,
-        poll_interval: std::time::Duration::from_millis(20),
-        capacity_refresh_interval: std::time::Duration::from_millis(50),
+        poll_interval: Duration::from_millis(20),
+        capacity_refresh_interval: Duration::from_millis(50),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
     let client = JobClient::new(&transport);
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        crate::schedule::drain_loop::drain_with_clock(
+    let report = time::timeout(
+        Duration::from_secs(30),
+        drain_loop::drain_with_clock(
             &client,
-            std::slice::from_ref(&host),
+            slice::from_ref(&host),
             &manifest,
             &planned,
             &options,
             observer.as_ref(),
-            &std::time::Instant::now,
+            &Instant::now,
         ),
     )
     .await
@@ -1627,26 +1607,23 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; __OWN
     assert!(report.unplaced.is_empty(), "{:?}", report.unplaced);
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert_eq!(*observer.indices.lock().unwrap(), vec![0, 1]);
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn observation_batches_owned_and_earlier_jobs_once_per_host() {
-    struct CountPolls(std::sync::atomic::AtomicUsize);
+    struct CountPolls(atomic::AtomicUsize);
 
-    impl crate::transport::Transport for CountPolls {
+    impl Transport for CountPolls {
         fn exec<'a>(
             &'a self,
             host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(crate::transport::TransportError::Unreachable {
+                self.0.fetch_add(1, atomic::Ordering::Relaxed);
+                Err(TransportError::Unreachable {
                     host: host.name.clone(),
                     message: "counting poll transport".to_owned(),
                 })
@@ -1654,7 +1631,7 @@ async fn observation_batches_owned_and_earlier_jobs_once_per_host() {
         }
     }
 
-    let transport = CountPolls(std::sync::atomic::AtomicUsize::new(0));
+    let transport = CountPolls(atomic::AtomicUsize::new(0));
     let client = JobClient::new(&transport);
     let target = host("batch", &[], 2);
     let owned_id = JobId::mint();
@@ -1683,7 +1660,7 @@ async fn observation_batches_owned_and_earlier_jobs_once_per_host() {
     };
     let queued = job(1, &[]);
     let mut state = DrainState {
-        queue: std::collections::VecDeque::from([&queued]),
+        queue: VecDeque::from([&queued]),
         in_flight: BTreeMap::from([(owned_id, owned)]),
         earlier: BTreeMap::from([((target.name.clone(), earlier_id), earlier)]),
         terminal_holds: BTreeMap::new(),
@@ -1697,12 +1674,12 @@ async fn observation_batches_owned_and_earlier_jobs_once_per_host() {
         report: DrainReport::default(),
     };
     let options = DrainOptions {
-        poll_interval: std::time::Duration::ZERO,
+        poll_interval: Duration::ZERO,
         ..DrainOptions::default()
     };
 
     let mut admission = None;
-    let (_, polled, unavailable) = crate::schedule::drain_loop::observe_round(
+    let (_, polled, unavailable) = drain_loop::observe_round(
         &client,
         &options,
         &SilentObserver,
@@ -1711,7 +1688,7 @@ async fn observation_batches_owned_and_earlier_jobs_once_per_host() {
     )
     .await;
 
-    assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(transport.0.load(atomic::Ordering::Relaxed), 1);
     assert_eq!(polled, Some(0));
     assert!(unavailable);
 }
@@ -1741,7 +1718,7 @@ fn a_drain_report_counts_success_and_failure_separately() {
 }
 
 #[derive(Default)]
-struct Reasons(std::sync::Mutex<Vec<String>>);
+struct Reasons(Mutex<Vec<String>>);
 
 impl DrainObserver for Reasons {
     fn waiting(&self, _index: usize, reason: &str) {
@@ -1765,10 +1742,10 @@ impl Reasons {
 }
 
 /// One local host in its own scratch state root, for the drains.
-fn scratch_host(name: &str, label: &str) -> (Host, std::path::PathBuf) {
+fn scratch_host(name: &str, label: &str) -> (Host, PathBuf) {
     let root =
         spacedeck_test_support::scratch_root().join(format!("spacedeck-{label}-{}", JobId::mint()));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     let mut target = host(name, &[], 1);
     target.state_root = Some(root.to_string_lossy().into_owned());
     (target, root)
@@ -1788,14 +1765,11 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
         "2026-10-23T22:30Z".parse().unwrap()
     }
     let (mut target, root) = scratch_host("w1", "reserve");
-    target.reserve = Some(crate::inventory::Reservation {
+    target.reserve = Some(Reservation {
         tz: "Europe/Paris".to_owned(),
-        days: vec![
-            crate::inventory::Weekday::Sat,
-            crate::inventory::Weekday::Sun,
-        ],
+        days: vec![Weekday::Sat, Weekday::Sun],
     });
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let broad =
         Manifest::from_toml("[manifest]\nname = 'reserve'\non = '@all'\n[job]\ncommand = ['true']")
@@ -1804,14 +1778,14 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
     let mut options = DrainOptions {
         wall_clock: Some(friday),
         wait_for_completion: false,
-        poll_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
     let events = Reasons::default();
-    let report = crate::schedule::drain_loop::drain(
+    let report = drain_loop::drain(
         &client,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &broad,
         &planned,
         &options,
@@ -1842,11 +1816,11 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
     ] {
         options.wall_clock = Some(clock);
         let planned = manifest.expand(256).unwrap();
-        let report = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            crate::schedule::drain_loop::drain(
+        let report = time::timeout(
+            Duration::from_secs(20),
+            drain_loop::drain(
                 &client,
-                std::slice::from_ref(&target),
+                slice::from_ref(&target),
                 &manifest,
                 &planned,
                 &options,
@@ -1858,7 +1832,7 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
         .unwrap();
         assert_eq!(report.finished.len(), 1, "{report:?}");
     }
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A host window holds a drain's queued work, even work naming the host
@@ -1867,23 +1841,23 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_closed_host_window_holds_a_drain_until_it_opens() {
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static CALLS: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
     fn clock() -> jiff::Timestamp {
         // 16:00 in Paris for the first rounds, then 22:30.
-        if CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
+        if CALLS.fetch_add(1, atomic::Ordering::SeqCst) < 3 {
             "2026-10-29T15:00Z".parse().unwrap()
         } else {
             "2026-10-29T21:30Z".parse().unwrap()
         }
     }
     let (mut target, root) = scratch_host("w1", "host-window");
-    target.window = Some(crate::manifest::Window {
+    target.window = Some(Window {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
         all_day: Vec::new(),
     });
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest =
         Manifest::from_toml("[manifest]\nname = 'window'\non = 'w1'\n[job]\ncommand = ['true']")
@@ -1892,16 +1866,16 @@ async fn a_closed_host_window_holds_a_drain_until_it_opens() {
     let options = DrainOptions {
         wall_clock: Some(clock),
         wait_for_completion: true,
-        poll_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -1925,7 +1899,7 @@ async fn a_closed_host_window_holds_a_drain_until_it_opens() {
     );
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert!(report.unplaced.is_empty(), "{report:?}");
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A window that closes between a round's clock and its launch launches
@@ -1934,24 +1908,24 @@ async fn a_closed_host_window_holds_a_drain_until_it_opens() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_window_that_closes_during_a_round_launches_nothing_after_it() {
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static CALLS: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
     fn clock() -> jiff::Timestamp {
         // The round's read at 05:59:30 in Paris, the launch check at
         // 06:00:30, then closed until 22:30.
-        match CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+        match CALLS.fetch_add(1, atomic::Ordering::SeqCst) {
             0 => "2026-10-29T04:59:30Z".parse().unwrap(),
             1..=3 => "2026-10-29T05:00:30Z".parse().unwrap(),
             _ => "2026-10-29T21:30Z".parse().unwrap(),
         }
     }
     let (mut target, root) = scratch_host("w1", "window-mid-round");
-    target.window = Some(crate::manifest::Window {
+    target.window = Some(Window {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
         all_day: Vec::new(),
     });
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest =
         Manifest::from_toml("[manifest]\nname = 'late'\non = 'w1'\n[job]\ncommand = ['true']")
@@ -1960,16 +1934,16 @@ async fn a_window_that_closes_during_a_round_launches_nothing_after_it() {
     let options = DrainOptions {
         wall_clock: Some(clock),
         wait_for_completion: true,
-        poll_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -1990,7 +1964,7 @@ async fn a_window_that_closes_during_a_round_launches_nothing_after_it() {
     );
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert!(report.unplaced.is_empty(), "{report:?}");
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// What a drain says when `w1`'s window, 22:00–06:00 in Paris, closed
@@ -2006,15 +1980,15 @@ const CLOSED_AT_LAUNCH: &str = "w1: host window closed — Europe/Paris 06:00, o
 /// and runs `during_admit` inside the awaited admission, where the
 /// authority's work gives a window time to close.
 struct PinningFence {
-    clock: fn() -> jiff::Timestamp,
+    clock: fn() -> Timestamp,
     during_admit: fn(),
     permits: BTreeMap<String, (String, String)>,
-    admitted_at: Vec<jiff::Timestamp>,
-    launched: Vec<(String, String, jiff::Timestamp)>,
+    admitted_at: Vec<Timestamp>,
+    launched: Vec<(String, String, Timestamp)>,
 }
 
 impl PinningFence {
-    fn new(clock: fn() -> jiff::Timestamp, during_admit: fn()) -> Self {
+    fn new(clock: fn() -> Timestamp, during_admit: fn()) -> Self {
         Self {
             clock,
             during_admit,
@@ -2025,7 +1999,7 @@ impl PinningFence {
     }
 }
 
-impl crate::schedule::MatrixAdmission for PinningFence {
+impl MatrixAdmission for PinningFence {
     fn pinned_host(&self, member_id: &str) -> Option<String> {
         self.permits.get(member_id).map(|(_, host)| host.clone())
     }
@@ -2035,9 +2009,7 @@ impl crate::schedule::MatrixAdmission for PinningFence {
         member_id: &str,
         job_id: &str,
         host: &str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, JobClientError>> + Send + 'a>,
-    > {
+    ) -> Pin<Box<dyn Future<Output = Result<bool, JobClientError>> + Send + 'a>> {
         let member_id = member_id.to_owned();
         let permit = (job_id.to_owned(), host.to_owned());
         Box::pin(async move {
@@ -2056,8 +2028,7 @@ impl crate::schedule::MatrixAdmission for PinningFence {
         _member_id: &str,
         job_id: &str,
         host: &str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JobClientError>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
         self.launched
             .push((job_id.to_owned(), host.to_owned(), (self.clock)()));
         Box::pin(async { Ok(()) })
@@ -2069,17 +2040,17 @@ impl crate::schedule::MatrixAdmission for PinningFence {
 /// admission before each launch.
 async fn drain_windowed_through(
     fence: &mut PinningFence,
-    clock: fn() -> jiff::Timestamp,
+    clock: fn() -> Timestamp,
     label: &str,
 ) -> (DrainReport, Reasons) {
     let (mut target, root) = scratch_host("w1", label);
-    target.window = Some(crate::manifest::Window {
+    target.window = Some(Window {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
         all_day: Vec::new(),
     });
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest =
         Manifest::from_toml("[manifest]\nname = 'fenced'\non = 'w1'\n[job]\ncommand = ['true']")
@@ -2088,34 +2059,34 @@ async fn drain_windowed_through(
     let options = DrainOptions {
         wall_clock: Some(clock),
         wait_for_completion: true,
-        poll_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain_with_clock_and_submission_id(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
             &events,
             Some("window-fence"),
             Some(1_790_000_000_000),
-            &crate::env::CapturedEnvironment::default(),
+            &CapturedEnvironment::default(),
             Some(fence),
             Vec::new(),
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             false,
-            &std::time::Instant::now,
+            &Instant::now,
         ),
     )
     .await
     .unwrap()
     .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     (report, events)
 }
 
@@ -2127,8 +2098,8 @@ async fn drain_windowed_through(
 #[tokio::test]
 async fn a_window_that_closes_during_admission_launches_nothing_after_it() {
     use std::sync::atomic::Ordering::SeqCst;
-    static ADMITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static CLOSED_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static ADMITTING: AtomicBool = AtomicBool::new(false);
+    static CLOSED_READS: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
     fn clock() -> jiff::Timestamp {
         // 05:59:30 in Paris until the first admission, which outlasts
         // the 06:00 closing; 06:00:30 for the next three reads, then 22:30.
@@ -2174,11 +2145,11 @@ async fn a_window_that_closes_during_admission_launches_nothing_after_it() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_window_closed_before_admission_takes_no_reservation() {
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static CALLS: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
     fn clock() -> jiff::Timestamp {
         // The round's read at 05:59:30 in Paris, the launch check at
         // 06:00:30, then closed until 22:30.
-        match CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+        match CALLS.fetch_add(1, atomic::Ordering::SeqCst) {
             0 => "2026-10-29T04:59:30Z".parse().unwrap(),
             1..=3 => "2026-10-29T05:00:30Z".parse().unwrap(),
             _ => "2026-10-29T21:30Z".parse().unwrap(),
@@ -2208,10 +2179,10 @@ async fn a_window_closed_before_admission_takes_no_reservation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let (mut impostor, impostor_root) = scratch_host("w1", "identity-a");
-    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+    impostor.identity = Some(ExpectedIdentity {
         machine_id: Some("00000000000000000000000000000000".to_owned()),
         hostname: None,
     });
@@ -2222,14 +2193,14 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
     .unwrap();
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
-        poll_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     };
 
-    let error = crate::schedule::drain_loop::drain(
+    let error = drain_loop::drain(
         &client,
-        std::slice::from_ref(&impostor),
+        slice::from_ref(&impostor),
         &manifest,
         &planned,
         &options,
@@ -2241,16 +2212,13 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
         matches!(&error, JobClientError::IdentityMismatch { host, field: "machine_id", .. } if host == "w1"),
         "{error:?}"
     );
-    assert_eq!(
-        crate::contract::ErrorCode::from(&error),
-        crate::contract::ErrorCode::IdentityMismatch
-    );
+    assert_eq!(ErrorCode::from(&error), ErrorCode::IdentityMismatch);
 
     let events = Reasons::default();
     let both = [impostor.clone(), honest.clone()];
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(&client, &both, &manifest, &planned, &options, &events),
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(&client, &both, &manifest, &planned, &options, &events),
     )
     .await
     .unwrap()
@@ -2264,17 +2232,17 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
     );
 
     // The probed values themselves pass.
-    let probed = crate::capability::probe(&transport, &honest).await.unwrap();
+    let probed = capability::probe(&transport, &honest).await.unwrap();
     let mut pinned = honest.clone();
-    pinned.identity = Some(crate::inventory::ExpectedIdentity {
+    pinned.identity = Some(ExpectedIdentity {
         machine_id: probed.machine_id.clone().map(|id| id.to_uppercase()),
         hostname: Some(probed.hostname.clone()),
     });
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&pinned),
+            slice::from_ref(&pinned),
             &manifest,
             &planned,
             &options,
@@ -2286,29 +2254,26 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
     .unwrap();
     assert_eq!(report.finished.len(), 1, "{report:?}");
     for root in [impostor_root, honest_root] {
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
 /// A local target on which one named host never answers.
 struct OneDown {
-    inner: crate::transport::LocalTransport,
+    inner: LocalTransport,
     down: &'static str,
 }
 
-impl crate::transport::Transport for OneDown {
+impl Transport for OneDown {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if host.name == self.down {
             return Box::pin(async move {
-                Err(crate::transport::TransportError::Unreachable {
+                Err(TransportError::Unreachable {
                     host: host.name.clone(),
                     message: "down for this test".to_owned(),
                 })
@@ -2321,7 +2286,7 @@ impl crate::transport::Transport for OneDown {
 /// Waits until every job in `ids` has finished on `target` and its supervisor
 /// has exited, so the scratch root under it can be removed.
 async fn settle(client: &JobClient<'_>, target: &Host, ids: &[JobId]) {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    time::timeout(Duration::from_secs(20), async {
         loop {
             let poll = client.poll(target, ids).await.unwrap();
             if ids.iter().all(|id| {
@@ -2333,7 +2298,7 @@ async fn settle(client: &JobClient<'_>, target: &Host, ids: &[JobId]) {
             }) {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -2351,7 +2316,7 @@ fn sweep(label: &str, on: &str, command: &str) -> Manifest {
 
 fn quick_options() -> DrainOptions {
     DrainOptions {
-        poll_interval: std::time::Duration::from_millis(5),
+        poll_interval: Duration::from_millis(5),
         log_cap_bytes: 0,
         ..DrainOptions::default()
     }
@@ -2364,20 +2329,20 @@ fn quick_options() -> DrainOptions {
 #[tokio::test]
 async fn a_round_with_nothing_new_reads_no_capacity() {
     let (target, root) = scratch_host("w1", "unchanged-round");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = sweep("unchanged-round", "w1", "['sleep', '0.5']");
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
-        capacity_refresh_interval: std::time::Duration::from_secs(3600),
+        capacity_refresh_interval: Duration::from_secs(3600),
         ..quick_options()
     };
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -2392,7 +2357,7 @@ async fn a_round_with_nothing_new_reads_no_capacity() {
     // one of them would wait the second job that many times.
     let waits = events.count("no host with a free slot and the required tags");
     assert!((1..10).contains(&waits), "{waits} waits: {:?}", events.0);
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Under an active policy, a host that gave no reading sits the round out as
@@ -2403,7 +2368,7 @@ async fn a_policy_round_names_a_silent_host_as_unsampled() {
     let (target, root) = scratch_host("w1", "unsampled");
     let hosts = [target, host("w2", &[], 1)];
     let transport = OneDown {
-        inner: crate::transport::LocalTransport::new(),
+        inner: LocalTransport::new(),
         down: "w2",
     };
     let client = JobClient::new(&transport);
@@ -2413,15 +2378,13 @@ async fn a_policy_round_names_a_silent_host_as_unsampled() {
     .unwrap();
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
-        sampler: Some(std::sync::Arc::new(crate::telemetry::Sampler::new(
-            std::time::Duration::ZERO,
-        ))),
+        sampler: Some(Arc::new(Sampler::new(Duration::ZERO))),
         ..quick_options()
     };
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(&client, &hosts, &manifest, &planned, &options, &events),
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(&client, &hosts, &manifest, &planned, &options, &events),
     )
     .await
     .unwrap()
@@ -2429,7 +2392,7 @@ async fn a_policy_round_names_a_silent_host_as_unsampled() {
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert_eq!(report.finished[0].host, "w1");
     assert!(events.any("w2: no telemetry sample"), "{:?}", events.0);
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A placement cap ends the round at the cap even while the host has room,
@@ -2439,7 +2402,7 @@ async fn a_policy_round_names_a_silent_host_as_unsampled() {
 async fn a_placement_cap_stops_the_round_with_room_left() {
     let (mut target, root) = scratch_host("w1", "placement-cap");
     target.slots = 2;
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = sweep("placement-cap", "w1", "['true']");
     let planned = manifest.expand(256).unwrap();
@@ -2448,11 +2411,11 @@ async fn a_placement_cap_stops_the_round_with_room_left() {
         ..quick_options()
     };
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -2472,7 +2435,7 @@ async fn a_placement_cap_stops_the_round_with_room_left() {
         "{report:?}"
     );
     assert!(report.running.is_empty() && report.unplaced.is_empty());
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A job whose own `on` set names several hosts is never refused because one
@@ -2481,12 +2444,12 @@ async fn a_placement_cap_stops_the_round_with_room_left() {
 #[tokio::test]
 async fn a_several_host_set_places_past_an_impostor() {
     let (mut impostor, impostor_root) = scratch_host("w1", "set-impostor-a");
-    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+    impostor.identity = Some(ExpectedIdentity {
         machine_id: Some("00000000000000000000000000000000".to_owned()),
         hostname: None,
     });
     let (honest, honest_root) = scratch_host("w2", "set-impostor-b");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = Manifest::from_toml(
         "[manifest]\nname = 'set-impostor'\non = '@all'\n[job]\ncommand = ['true']",
@@ -2496,14 +2459,14 @@ async fn a_several_host_set_places_past_an_impostor() {
     let options = DrainOptions {
         host_sets: BTreeMap::from([(
             "@all".to_owned(),
-            std::collections::BTreeSet::from(["w1".to_owned(), "w2".to_owned()]),
+            BTreeSet::from(["w1".to_owned(), "w2".to_owned()]),
         )]),
         ..quick_options()
     };
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
             &[impostor, honest],
             &manifest,
@@ -2523,7 +2486,7 @@ async fn a_several_host_set_places_past_an_impostor() {
         events.0
     );
     for root in [impostor_root, honest_root] {
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -2535,7 +2498,7 @@ async fn a_job_whose_own_set_is_unreachable_says_so() {
     let (target, root) = scratch_host("w1", "set-unreachable");
     let hosts = [target, host("w2", &[], 1)];
     let transport = OneDown {
-        inner: crate::transport::LocalTransport::new(),
+        inner: LocalTransport::new(),
         down: "w2",
     };
     let client = JobClient::new(&transport);
@@ -2546,17 +2509,13 @@ async fn a_job_whose_own_set_is_unreachable_says_so() {
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         wait_for_completion: false,
-        host_sets: BTreeMap::from([(
-            "w2".to_owned(),
-            std::collections::BTreeSet::from(["w2".to_owned()]),
-        )]),
+        host_sets: BTreeMap::from([("w2".to_owned(), BTreeSet::from(["w2".to_owned()]))]),
         ..quick_options()
     };
     let events = Reasons::default();
-    let report =
-        crate::schedule::drain_loop::drain(&client, &hosts, &manifest, &planned, &options, &events)
-            .await
-            .unwrap();
+    let report = drain_loop::drain(&client, &hosts, &manifest, &planned, &options, &events)
+        .await
+        .unwrap();
     assert!(
         report.running.is_empty() && report.finished.is_empty() && report.unplaced.is_empty(),
         "{report:?}"
@@ -2567,7 +2526,7 @@ async fn a_job_whose_own_set_is_unreachable_says_so() {
         "{:?}",
         events.0
     );
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A job whose template no longer renders leaves the queue unplaced with the
@@ -2576,7 +2535,7 @@ async fn a_job_whose_own_set_is_unreachable_says_so() {
 #[tokio::test]
 async fn a_job_that_fails_to_render_is_unplaced_and_the_round_goes_on() {
     let (target, root) = scratch_host("w1", "render-failure");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = sweep("render-failure", "w1", "['echo', '{seed}']");
     let mut planned = manifest.expand(256).unwrap();
@@ -2585,9 +2544,9 @@ async fn a_job_that_fails_to_render_is_unplaced_and_the_round_goes_on() {
         wait_for_completion: false,
         ..quick_options()
     };
-    let report = crate::schedule::drain_loop::drain(
+    let report = drain_loop::drain(
         &client,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &planned,
         &options,
@@ -2608,7 +2567,7 @@ async fn a_job_that_fails_to_render_is_unplaced_and_the_round_goes_on() {
         "{report:?}"
     );
     settle(&client, &target, &[report.running[0].id.clone()]).await;
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A slot another client claims between the round's read and the launch
@@ -2622,14 +2581,14 @@ async fn a_slot_lost_between_read_and_claim_keeps_the_job_queued() {
     let mut second = first.clone();
     second.name = "w2".to_owned();
     second.addr = "w2".to_owned();
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = sweep("lost-slot", "@all", "['sleep', '0.3']");
     let planned = manifest.expand(256).unwrap();
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
             &[first, second],
             &manifest,
@@ -2648,7 +2607,7 @@ async fn a_slot_lost_between_read_and_claim_keeps_the_job_queued() {
         "{:?}",
         events.0
     );
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A launch the target refuses leaves the queue unplaced with the target's
@@ -2657,7 +2616,7 @@ async fn a_slot_lost_between_read_and_claim_keeps_the_job_queued() {
 #[tokio::test]
 async fn a_refused_launch_is_unplaced_and_the_round_goes_on() {
     let (target, root) = scratch_host("w1", "refused-launch");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = sweep("refused-launch", "w1", "['true']");
     let mut planned = manifest.expand(256).unwrap();
@@ -2669,9 +2628,9 @@ async fn a_refused_launch_is_unplaced_and_the_round_goes_on() {
         max_tenants: Some(0),
         ..quick_options()
     };
-    let report = crate::schedule::drain_loop::drain(
+    let report = drain_loop::drain(
         &client,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &planned,
         &options,
@@ -2696,7 +2655,7 @@ async fn a_refused_launch_is_unplaced_and_the_round_goes_on() {
         "{report:?}"
     );
     assert!(report.running.is_empty(), "{report:?}");
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A coordinated run that answers each admission and launch acknowledgement
@@ -2725,7 +2684,7 @@ impl Scripted {
     }
 }
 
-impl crate::schedule::MatrixAdmission for Scripted {
+impl MatrixAdmission for Scripted {
     fn pinned_host(&self, _member_id: &str) -> Option<String> {
         self.pinned.map(str::to_owned)
     }
@@ -2735,9 +2694,7 @@ impl crate::schedule::MatrixAdmission for Scripted {
         _member_id: &str,
         job_id: &str,
         _host: &str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, JobClientError>> + Send + 'a>,
-    > {
+    ) -> Pin<Box<dyn Future<Output = Result<bool, JobClientError>> + Send + 'a>> {
         self.admitted.push(job_id.to_owned());
         let answer = (self.admit)();
         Box::pin(async move { answer })
@@ -2748,8 +2705,7 @@ impl crate::schedule::MatrixAdmission for Scripted {
         _member_id: &str,
         job_id: &str,
         _host: &str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JobClientError>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
         self.acknowledged.push(job_id.to_owned());
         let answer = (self.submitted)();
         Box::pin(async move { answer })
@@ -2763,7 +2719,7 @@ async fn drain_scripted(
     label: &str,
 ) -> (Result<DrainReport, JobClientError>, Reasons) {
     let (target, root) = scratch_host("w1", label);
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest =
         Manifest::from_toml("[manifest]\nname = 'scripted'\non = 'w1'\n[job]\ncommand = ['true']")
@@ -2774,30 +2730,30 @@ async fn drain_scripted(
         ..quick_options()
     };
     let events = Reasons::default();
-    let result = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let result = drain_loop::drain_with_clock_and_submission_id(
         &client,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &planned,
         &options,
         &events,
         None,
         None,
-        &crate::env::CapturedEnvironment::default(),
+        &CapturedEnvironment::default(),
         Some(&mut *fence),
         Vec::new(),
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         false,
-        &std::time::Instant::now,
+        &Instant::now,
     )
     .await;
-    let launched = fence
+    let launched: Vec<_> = fence
         .acknowledged
         .iter()
         .map(|id| id.parse::<JobId>().unwrap())
-        .collect::<Vec<_>>();
+        .collect();
     settle(&client, &target, &launched).await;
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     (result, events)
 }
 
@@ -2856,7 +2812,7 @@ async fn an_unrecorded_launch_without_a_run_id_returns_the_error_as_is() {
 /// Counts the drain's own jobs between placement and finish, and keeps the
 /// most that ever ran at once.
 #[derive(Default)]
-struct Concurrency(std::sync::Mutex<(usize, usize)>);
+struct Concurrency(Mutex<(usize, usize)>);
 
 impl DrainObserver for Concurrency {
     fn placed(&self, _outcome: &JobOutcome) {
@@ -2877,7 +2833,7 @@ impl DrainObserver for Concurrency {
 async fn max_parallel_caps_running_jobs_below_the_hosts_room() {
     let (mut target, root) = scratch_host("w1", "parallel-cap");
     target.slots = 2;
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = sweep("parallel-cap", "w1", "['true']");
     let planned = manifest.expand(256).unwrap();
@@ -2886,11 +2842,11 @@ async fn max_parallel_caps_running_jobs_below_the_hosts_room() {
         ..quick_options()
     };
     let running = Concurrency::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -2900,7 +2856,7 @@ async fn max_parallel_caps_running_jobs_below_the_hosts_room() {
     .await
     .unwrap()
     .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert_eq!(running.0.lock().unwrap().1, 1);
 }
@@ -2912,14 +2868,14 @@ async fn max_parallel_caps_running_jobs_below_the_hosts_room() {
 async fn a_round_fills_each_host_once_without_retrying_a_full_one() {
     let (first, first_root) = scratch_host("w1", "spread-a");
     let (second, second_root) = scratch_host("w2", "spread-b");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = sweep("spread", "@all", "['sleep', '0.3']");
     let planned = manifest.expand(256).unwrap();
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
             &[first, second],
             &manifest,
@@ -2932,13 +2888,13 @@ async fn a_round_fills_each_host_once_without_retrying_a_full_one() {
     .unwrap()
     .unwrap();
     for root in [first_root, second_root] {
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
-    let mut hosts = report
+    let mut hosts: Vec<_> = report
         .finished
         .iter()
         .map(|job| job.host.as_str())
-        .collect::<Vec<_>>();
+        .collect();
     hosts.sort_unstable();
     assert_eq!(hosts, ["w1", "w2"], "{report:?}");
     assert!(!events.any("no host with a free slot"), "{:?}", events.0);
@@ -2948,14 +2904,14 @@ async fn a_round_fills_each_host_once_without_retrying_a_full_one() {
 /// says a job waits for a free slot.
 struct ReleaseOnSecondWait {
     reasons: Reasons,
-    release: std::path::PathBuf,
+    release: PathBuf,
 }
 
 impl DrainObserver for ReleaseOnSecondWait {
     fn waiting(&self, index: usize, reason: &str) {
         self.reasons.waiting(index, reason);
         if self.reasons.count("no host with a free slot") == 2 {
-            std::fs::write(&self.release, b"").unwrap();
+            fs::write(&self.release, b"").unwrap();
         }
     }
 }
@@ -2968,7 +2924,7 @@ impl DrainObserver for ReleaseOnSecondWait {
 async fn a_placement_makes_the_next_round_ask_for_room_again() {
     let (target, root) = scratch_host("w1", "ask-after-placement");
     let release = root.join("release");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     // Each job waits up to five seconds for `release`, which only a second
     // capacity read before the first job finishes creates.
@@ -2982,18 +2938,18 @@ async fn a_placement_makes_the_next_round_ask_for_room_again() {
     );
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
-        capacity_refresh_interval: std::time::Duration::from_secs(3600),
+        capacity_refresh_interval: Duration::from_secs(3600),
         ..quick_options()
     };
     let events = ReleaseOnSecondWait {
         reasons: Reasons::default(),
         release,
     };
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(30),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -3003,7 +2959,7 @@ async fn a_placement_makes_the_next_round_ask_for_room_again() {
     .await
     .unwrap()
     .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert_eq!(report.failed(), 0, "{report:?}");
 }
@@ -3016,7 +2972,7 @@ async fn a_pinned_member_launches_on_its_host_within_its_own_set() {
     let (first, first_root) = scratch_host("w1", "pinned-set-a");
     let (second, second_root) = scratch_host("w2", "pinned-set-b");
     let hosts = [first, second];
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = Manifest::from_toml(
         "[manifest]\nname = 'pinned-set'\non = '@all'\n[job]\ncommand = ['true']",
@@ -3027,13 +2983,13 @@ async fn a_pinned_member_launches_on_its_host_within_its_own_set() {
         wait_for_completion: false,
         host_sets: BTreeMap::from([(
             "@all".to_owned(),
-            std::collections::BTreeSet::from(["w1".to_owned(), "w2".to_owned()]),
+            BTreeSet::from(["w1".to_owned(), "w2".to_owned()]),
         )]),
         ..quick_options()
     };
     let mut fence = Scripted::new(|| Ok(true), || Ok(()));
     fence.pinned = Some("w2");
-    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let report = drain_loop::drain_with_clock_and_submission_id(
         &client,
         &hosts,
         &manifest,
@@ -3042,21 +2998,21 @@ async fn a_pinned_member_launches_on_its_host_within_its_own_set() {
         &Reasons::default(),
         None,
         None,
-        &crate::env::CapturedEnvironment::default(),
+        &CapturedEnvironment::default(),
         Some(&mut fence),
         Vec::new(),
         &hosts,
         false,
-        &std::time::Instant::now,
+        &Instant::now,
     )
     .await
     .unwrap();
     for job in &report.running {
         let target = hosts.iter().find(|host| host.name == job.host).unwrap();
-        settle(&client, target, std::slice::from_ref(&job.id)).await;
+        settle(&client, target, slice::from_ref(&job.id)).await;
     }
     for root in [first_root, second_root] {
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
     assert_eq!(
         report
@@ -3075,12 +3031,12 @@ async fn a_pinned_member_launches_on_its_host_within_its_own_set() {
 #[tokio::test]
 async fn a_policy_round_names_an_impostor_only_for_its_identity() {
     let (mut impostor, impostor_root) = scratch_host("w1", "policy-impostor-a");
-    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+    impostor.identity = Some(ExpectedIdentity {
         machine_id: Some("00000000000000000000000000000000".to_owned()),
         hostname: None,
     });
     let (honest, honest_root) = scratch_host("w2", "policy-impostor-b");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = Manifest::from_toml(
         "[manifest]\nname = 'policy-impostor'\non = '@all'\nmin_disk_avail = '1'\n[job]\ncommand = ['true']",
@@ -3088,15 +3044,13 @@ async fn a_policy_round_names_an_impostor_only_for_its_identity() {
     .unwrap();
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
-        sampler: Some(std::sync::Arc::new(crate::telemetry::Sampler::new(
-            std::time::Duration::ZERO,
-        ))),
+        sampler: Some(Arc::new(Sampler::new(Duration::ZERO))),
         ..quick_options()
     };
     let events = Reasons::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
             &[impostor, honest],
             &manifest,
@@ -3109,7 +3063,7 @@ async fn a_policy_round_names_an_impostor_only_for_its_identity() {
     .unwrap()
     .unwrap();
     for root in [impostor_root, honest_root] {
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert_eq!(report.finished[0].host, "w2");
@@ -3127,12 +3081,12 @@ async fn a_policy_round_names_an_impostor_only_for_its_identity() {
 #[tokio::test]
 async fn a_job_whose_one_host_set_is_an_impostor_refuses() {
     let (mut impostor, impostor_root) = scratch_host("w1", "sole-impostor-a");
-    impostor.identity = Some(crate::inventory::ExpectedIdentity {
+    impostor.identity = Some(ExpectedIdentity {
         machine_id: Some("00000000000000000000000000000000".to_owned()),
         hostname: None,
     });
     let (honest, honest_root) = scratch_host("w2", "sole-impostor-b");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = Manifest::from_toml(
         "[manifest]\nname = 'sole-impostor'\non = 'w1'\n[job]\ncommand = ['true']",
@@ -3141,13 +3095,10 @@ async fn a_job_whose_one_host_set_is_an_impostor_refuses() {
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         wait_for_completion: false,
-        host_sets: BTreeMap::from([(
-            "w1".to_owned(),
-            std::collections::BTreeSet::from(["w1".to_owned()]),
-        )]),
+        host_sets: BTreeMap::from([("w1".to_owned(), BTreeSet::from(["w1".to_owned()]))]),
         ..quick_options()
     };
-    let result = crate::schedule::drain_loop::drain(
+    let result = drain_loop::drain(
         &client,
         &[impostor, honest],
         &manifest,
@@ -3157,7 +3108,7 @@ async fn a_job_whose_one_host_set_is_an_impostor_refuses() {
     )
     .await;
     for root in [impostor_root, honest_root] {
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
     assert!(
         matches!(&result, Err(JobClientError::IdentityMismatch { host, .. }) if host == "w1"),
@@ -3168,10 +3119,10 @@ async fn a_job_whose_one_host_set_is_an_impostor_refuses() {
 /// Everything a drain told its observer, in order of kind.
 #[derive(Default)]
 struct Heard {
-    held: std::sync::Mutex<Vec<String>>,
+    held: Mutex<Vec<String>>,
     waiting: Reasons,
-    finished: std::sync::Mutex<Vec<JobOutcome>>,
-    reclaim_failed: std::sync::Mutex<Vec<(JobOutcome, String)>>,
+    finished: Mutex<Vec<JobOutcome>>,
+    reclaim_failed: Mutex<Vec<(JobOutcome, String)>>,
 }
 
 impl DrainObserver for Heard {
@@ -3198,14 +3149,14 @@ impl DrainObserver for Heard {
 /// A fleet that answers nothing, at once.
 fn unanswering() -> Slow {
     Slow {
-        delay: std::time::Duration::ZERO,
+        delay: Duration::ZERO,
     }
 }
 
 /// A one-job manifest on `w1` that may only run inside `window`, with its
 /// plan expanded before the window is set, so a window the manifest parser
 /// would refuse still reaches the drain.
-fn windowed(window: crate::manifest::Window) -> (Manifest, Vec<crate::manifest::PlannedJob>) {
+fn windowed(window: Window) -> (Manifest, Vec<PlannedJob>) {
     let mut manifest =
         Manifest::from_toml("[manifest]\nname = 'windowed'\non = 'w1'\n[job]\ncommand = ['true']")
             .unwrap();
@@ -3219,16 +3170,16 @@ fn windowed(window: crate::manifest::Window) -> (Manifest, Vec<crate::manifest::
 /// once, and contacts no host.
 #[tokio::test]
 async fn a_held_queue_is_unplaced_with_the_window_reason_when_the_drain_does_not_wait() {
-    fn noon() -> jiff::Timestamp {
+    fn noon() -> Timestamp {
         "2026-10-29T11:00Z".parse().unwrap()
     }
-    let night = crate::manifest::Window {
+    let night = Window {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
         all_day: Vec::new(),
     };
-    let unusable = crate::manifest::Window {
+    let unusable = Window {
         tz: "Not/A_Zone".to_owned(),
         ..night.clone()
     };
@@ -3241,7 +3192,7 @@ async fn a_held_queue_is_unplaced_with_the_window_reason_when_the_drain_does_not
     for (window, starts) in [(night, closed.as_str()), (unusable, "invalid window: ")] {
         let (manifest, planned) = windowed(window);
         let heard = Heard::default();
-        let report = crate::schedule::drain_loop::drain(
+        let report = drain_loop::drain(
             &JobClient::new(&unanswering()),
             &[host("w1", &[], 1)],
             &manifest,
@@ -3277,21 +3228,21 @@ async fn a_static_hold_on_the_whole_budget_ends_the_drain_with_its_reason() {
         ..quick_options()
     };
     let heard = Heard::default();
-    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let report = drain_loop::drain_with_clock_and_submission_id(
         &JobClient::new(&unanswering()),
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &planned,
         &options,
         &heard,
         None,
         None,
-        &crate::env::CapturedEnvironment::default(),
+        &CapturedEnvironment::default(),
         None,
         vec![earlier.clone()],
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         true,
-        &std::time::Instant::now,
+        &Instant::now,
     )
     .await
     .unwrap();
@@ -3316,9 +3267,9 @@ async fn a_fleet_that_answers_nothing_ends_the_drain_after_its_silent_rounds() {
             .unwrap();
     let planned = manifest.expand(256).unwrap();
     let heard = Heard::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &JobClient::new(&unanswering()),
             &[host("w1", &[], 1)],
             &manifest,
@@ -3341,7 +3292,7 @@ async fn a_fleet_that_answers_nothing_ends_the_drain_after_its_silent_rounds() {
         heard
             .waiting
             .count("no host with a free slot and the required tags"),
-        usize::try_from(crate::schedule::SILENT_ROUNDS_BEFORE_GIVING_UP).unwrap()
+        usize::try_from(schedule::SILENT_ROUNDS_BEFORE_GIVING_UP).unwrap()
     );
 }
 
@@ -3351,13 +3302,13 @@ async fn a_fleet_that_answers_nothing_ends_the_drain_after_its_silent_rounds() {
 #[tokio::test]
 async fn an_independent_job_releasing_the_only_slot_is_placed() {
     let (target, root) = scratch_host("w1", "occupied-release");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     client
         .submit(
             &target,
             &SubmitRequest {
-                command: crate::manifest::RenderedCommand::Argv(vec![
+                command: RenderedCommand::Argv(vec![
                     "sleep".to_owned(),
                     // Outlasts the barren bound, or the test proves nothing.
                     "8".to_owned(),
@@ -3377,15 +3328,15 @@ async fn an_independent_job_releasing_the_only_slot_is_placed() {
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         max_parallel: 1,
-        capacity_refresh_interval: std::time::Duration::from_millis(5),
-        occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+        capacity_refresh_interval: Duration::from_millis(5),
+        occupied_wait: Some(schedule::OCCUPIED_FLEET_WAIT),
         ..quick_options()
     };
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(30),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -3395,7 +3346,7 @@ async fn an_independent_job_releasing_the_only_slot_is_placed() {
     .await
     .unwrap()
     .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     assert!(report.unplaced.is_empty(), "{:?}", report.unplaced);
     assert_eq!(report.finished.len(), 1);
     assert!(report.running.is_empty());
@@ -3407,16 +3358,13 @@ async fn an_independent_job_releasing_the_only_slot_is_placed() {
 #[tokio::test]
 async fn an_independent_occupied_job_expires_on_the_injected_clock() {
     let (target, root) = scratch_host("w1", "occupied-expiry");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let independent = client
         .submit(
             &target,
             &SubmitRequest {
-                command: crate::manifest::RenderedCommand::Argv(vec![
-                    "sleep".to_owned(),
-                    "30".to_owned(),
-                ]),
+                command: RenderedCommand::Argv(vec!["sleep".to_owned(), "30".to_owned()]),
                 tag: Some("independent".to_owned()),
                 slots: 1,
                 log_cap_bytes: 0,
@@ -3432,20 +3380,16 @@ async fn an_independent_occupied_job_expires_on_the_injected_clock() {
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         max_parallel: 1,
-        occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+        occupied_wait: Some(schedule::OCCUPIED_FLEET_WAIT),
         ..quick_options()
     };
-    let origin = std::time::Instant::now();
-    let ticks = std::sync::atomic::AtomicU64::new(0);
-    let clock = || {
-        origin
-            + std::time::Duration::from_secs(
-                ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * 10 * 60,
-            )
-    };
-    let report = crate::schedule::drain_loop::drain_with_clock(
+    let origin = Instant::now();
+    let ticks = AtomicU64::new(0);
+    let clock =
+        || origin + Duration::from_secs(ticks.fetch_add(1, atomic::Ordering::Relaxed) * 10 * 60);
+    let report = drain_loop::drain_with_clock(
         &client,
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &planned,
         &options,
@@ -3462,7 +3406,7 @@ async fn an_independent_occupied_job_expires_on_the_injected_clock() {
         )]
     );
     client.cancel(&target, &independent, 1).await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A manifest window, not the two-hour bound, ends a wait on an occupied fleet:
@@ -3483,16 +3427,13 @@ async fn an_occupied_fleet_ends_the_drain_when_its_window_closes() {
         .unwrap()
     }
     let (target, root) = scratch_host("w1", "occupied-window");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let independent = client
         .submit(
             &target,
             &SubmitRequest {
-                command: crate::manifest::RenderedCommand::Argv(vec![
-                    "sleep".to_owned(),
-                    "30".to_owned(),
-                ]),
+                command: RenderedCommand::Argv(vec!["sleep".to_owned(), "30".to_owned()]),
                 tag: Some("independent".to_owned()),
                 slots: 1,
                 log_cap_bytes: 0,
@@ -3509,15 +3450,15 @@ async fn an_occupied_fleet_ends_the_drain_when_its_window_closes() {
     let options = DrainOptions {
         wall_clock: Some(wall_clock),
         max_parallel: 1,
-        capacity_refresh_interval: std::time::Duration::from_millis(5),
-        occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+        capacity_refresh_interval: Duration::from_millis(5),
+        occupied_wait: Some(schedule::OCCUPIED_FLEET_WAIT),
         ..quick_options()
     };
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
@@ -3528,7 +3469,7 @@ async fn an_occupied_fleet_ends_the_drain_when_its_window_closes() {
     .expect("a closed window should end the occupied wait")
     .unwrap();
     client.cancel(&target, &independent, 1).await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     assert_eq!(
         report.unplaced,
         [(
@@ -3545,39 +3486,35 @@ async fn an_occupied_fleet_ends_the_drain_when_its_window_closes() {
 #[tokio::test]
 async fn own_running_job_clears_occupied_clock_until_it_releases_capacity() {
     let (target, root) = scratch_host("w1", "own-occupied-clock");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = sweep("own-occupied-clock", "w1", "['sleep', '2']");
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         max_parallel: 2,
-        capacity_refresh_interval: std::time::Duration::from_millis(5),
-        occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+        capacity_refresh_interval: Duration::from_millis(5),
+        occupied_wait: Some(schedule::OCCUPIED_FLEET_WAIT),
         ..quick_options()
     };
-    let origin = std::time::Instant::now();
-    let ticks = std::sync::atomic::AtomicU64::new(0);
-    let clock = || {
-        origin
-            + std::time::Duration::from_secs(
-                ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * 60 * 60,
-            )
-    };
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let origin = Instant::now();
+    let ticks = AtomicU64::new(0);
+    let clock =
+        || origin + Duration::from_secs(ticks.fetch_add(1, atomic::Ordering::Relaxed) * 60 * 60);
+    let report = time::timeout(
+        Duration::from_secs(10),
+        drain_loop::drain_with_clock_and_submission_id(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
             &Heard::default(),
             None,
             None,
-            &crate::env::CapturedEnvironment::default(),
+            &CapturedEnvironment::default(),
             None,
             Vec::new(),
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             false,
             &clock,
         ),
@@ -3585,7 +3522,7 @@ async fn own_running_job_clears_occupied_clock_until_it_releases_capacity() {
     .await
     .expect("occupied clock must not expire while the drain watches its own job")
     .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     assert!(report.unplaced.is_empty(), "{report:?}");
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert!(report.running.is_empty(), "{report:?}");
@@ -3597,7 +3534,7 @@ async fn own_running_job_clears_occupied_clock_until_it_releases_capacity() {
 #[tokio::test]
 async fn a_reachable_fleet_without_room_ends_the_drain_after_its_barren_rounds() {
     let (target, root) = scratch_host("w1", "barren");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest =
         Manifest::from_toml("[manifest]\nname = 'barren'\non = 'w1'\n[job]\ncommand = ['true']")
@@ -3605,11 +3542,11 @@ async fn a_reachable_fleet_without_room_ends_the_drain_after_its_barren_rounds()
     let mut planned = manifest.expand(256).unwrap();
     planned[0].require = vec!["absent-tag".to_owned()];
     let heard = Heard::default();
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(60),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &quick_options(),
@@ -3619,7 +3556,7 @@ async fn a_reachable_fleet_without_room_ends_the_drain_after_its_barren_rounds()
     .await
     .unwrap()
     .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     assert_eq!(
         report.unplaced,
         [(0, "no host ever had room for it".to_owned())]
@@ -3628,7 +3565,7 @@ async fn a_reachable_fleet_without_room_ends_the_drain_after_its_barren_rounds()
         heard
             .waiting
             .count("no host with a free slot and the required tags"),
-        usize::try_from(crate::schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap()
+        usize::try_from(schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap()
     );
 }
 
@@ -3638,7 +3575,7 @@ async fn a_reachable_fleet_without_room_ends_the_drain_after_its_barren_rounds()
 #[tokio::test]
 async fn a_job_exceeding_host_total_slots_ends_at_the_barren_bound() {
     let (target, root) = scratch_host("w1", "impossible-capacity");
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let manifest = Manifest::from_toml(
         "[manifest]\nname = 'impossible-capacity'\non = 'w1'\n[job]\ncommand = ['true']",
@@ -3646,15 +3583,15 @@ async fn a_job_exceeding_host_total_slots_ends_at_the_barren_bound() {
     .unwrap();
     let mut planned = manifest.expand(256).unwrap();
     planned[0].slots = target.slots + 1;
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(90),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &DrainOptions {
-                occupied_wait: Some(crate::schedule::OCCUPIED_FLEET_WAIT),
+                occupied_wait: Some(schedule::OCCUPIED_FLEET_WAIT),
                 ..quick_options()
             },
             &Heard::default(),
@@ -3663,7 +3600,7 @@ async fn a_job_exceeding_host_total_slots_ends_at_the_barren_bound() {
     .await
     .expect("impossible capacity should end at the barren bound")
     .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     assert_eq!(
         report.unplaced,
         [(0, "no host ever had room for it".to_owned())]
@@ -3677,9 +3614,7 @@ fn wire_script(command: &str) -> Option<String> {
     let encoded = command
         .split_whitespace()
         .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
+    let bytes = general_purpose::STANDARD.decode(encoded).ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -3690,8 +3625,8 @@ fn wire_script(command: &str) -> Option<String> {
 struct PollAnswers {
     rows: Vec<String>,
     room: bool,
-    polls: std::sync::atomic::AtomicUsize,
-    reads: std::sync::atomic::AtomicUsize,
+    polls: atomic::AtomicUsize,
+    reads: atomic::AtomicUsize,
 }
 
 impl PollAnswers {
@@ -3699,8 +3634,8 @@ impl PollAnswers {
         Self {
             rows,
             room: false,
-            polls: std::sync::atomic::AtomicUsize::new(0),
-            reads: std::sync::atomic::AtomicUsize::new(0),
+            polls: atomic::AtomicUsize::new(0),
+            reads: atomic::AtomicUsize::new(0),
         }
     }
 
@@ -3713,16 +3648,16 @@ impl PollAnswers {
     }
 
     fn polls(&self) -> usize {
-        self.polls.load(std::sync::atomic::Ordering::Relaxed)
+        self.polls.load(atomic::Ordering::Relaxed)
     }
 
     /// How many placement reads the target was asked for.
     fn reads(&self) -> usize {
-        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+        self.reads.load(atomic::Ordering::Relaxed)
     }
 
-    fn answer(&self, host: &Host, script: &str) -> Option<crate::transport::ExecOutcome> {
-        let (exit, stdout) = if script == crate::capability::PROBE_SCRIPT {
+    fn answer(&self, host: &Host, script: &str) -> Option<ExecOutcome> {
+        let (exit, stdout) = if script == capability::PROBE_SCRIPT {
             let name = &host.name;
             (
                 0,
@@ -3733,8 +3668,7 @@ impl PollAnswers {
                 ),
             )
         } else if script.contains("SD_ANY_UNKNOWN=no") {
-            self.polls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.polls.fetch_add(1, atomic::Ordering::Relaxed);
             let mut lines = vec![format!("boot_id\tboot-{}", host.name)];
             lines.extend(self.rows.iter().map(|row| format!("job\t{row}")));
             lines.push(format!("poll_complete\t{}", self.rows.len()));
@@ -3742,8 +3676,7 @@ impl PollAnswers {
             let unknown = self.rows.iter().any(|row| row.contains("liveness=unknown"));
             (if unknown { 75 } else { 0 }, frame)
         } else if let Some(at) = script.find("SD_PLACEMENT_") {
-            self.reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.reads.fetch_add(1, atomic::Ordering::Relaxed);
             if !self.room {
                 return None;
             }
@@ -3758,27 +3691,24 @@ impl PollAnswers {
         } else {
             return None;
         };
-        Some(crate::transport::ExecOutcome {
+        Some(ExecOutcome {
             exit: Some(exit),
             stdout,
-            ..crate::transport::ExecOutcome::default()
+            ..ExecOutcome::default()
         })
     }
 }
 
-impl crate::transport::Transport for PollAnswers {
+impl Transport for PollAnswers {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let answer = wire_script(command).and_then(|script| self.answer(host, &script));
         Box::pin(async move {
-            answer.ok_or_else(|| crate::transport::TransportError::ExecFailed {
+            answer.ok_or_else(|| TransportError::ExecFailed {
                 host: host.name.clone(),
                 message: "this target only answers probes and polls".to_owned(),
             })
@@ -3806,7 +3736,7 @@ fn own_outcome(id: &JobId, host: &Host, status: JobStatus) -> JobOutcome {
 }
 
 /// A drain with `queue` waiting that observes `host` and has nothing else.
-fn observing<'a>(queue: &[&'a crate::manifest::PlannedJob], host: &Host) -> DrainState<'a> {
+fn observing<'a>(queue: &[&'a PlannedJob], host: &Host) -> DrainState<'a> {
     DrainState {
         queue: queue.iter().copied().collect(),
         in_flight: BTreeMap::new(),
@@ -3827,7 +3757,7 @@ fn observing<'a>(queue: &[&'a crate::manifest::PlannedJob], host: &Host) -> Drai
 /// every observation it is asked to record, in order, and fails each one
 /// when `fails` is set.
 struct Permits {
-    held: std::collections::BTreeSet<String>,
+    held: BTreeSet<String>,
     fails: bool,
     observed: Vec<String>,
 }
@@ -3842,7 +3772,7 @@ impl Permits {
     }
 }
 
-impl crate::schedule::MatrixAdmission for Permits {
+impl MatrixAdmission for Permits {
     fn pinned_host(&self, _member_id: &str) -> Option<String> {
         None
     }
@@ -3852,9 +3782,7 @@ impl crate::schedule::MatrixAdmission for Permits {
         _member_id: &str,
         _job_id: &str,
         _host: &str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, JobClientError>> + Send + 'a>,
-    > {
+    ) -> Pin<Box<dyn Future<Output = Result<bool, JobClientError>> + Send + 'a>> {
         Box::pin(async { Ok(true) })
     }
 
@@ -3862,9 +3790,8 @@ impl crate::schedule::MatrixAdmission for Permits {
         &'a mut self,
         _host: &'a str,
         _boot_id: &'a str,
-        observation: &'a crate::job::JobObservation,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JobClientError>> + Send + 'a>>
-    {
+        observation: &'a JobObservation,
+    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
         self.observed.push(observation.id.to_string());
         let fails = self.fails;
         Box::pin(async move {
@@ -3885,17 +3812,16 @@ impl crate::schedule::MatrixAdmission for Permits {
 async fn observe_once(
     target: &PollAnswers,
     state: &mut DrainState<'_>,
-    admission: Option<&mut dyn crate::schedule::MatrixAdmission>,
+    admission: Option<&mut dyn MatrixAdmission>,
     observer: &dyn DrainObserver,
 ) -> (usize, Option<usize>, bool) {
     let client = JobClient::new(target);
     let options = DrainOptions {
-        poll_interval: std::time::Duration::ZERO,
+        poll_interval: Duration::ZERO,
         ..DrainOptions::default()
     };
     let mut admission = admission;
-    crate::schedule::drain_loop::observe_round(&client, &options, observer, state, &mut admission)
-        .await
+    drain_loop::observe_round(&client, &options, observer, state, &mut admission).await
 }
 
 /// One of this drain's jobs that finishes is reported finished and leaves
@@ -3943,7 +3869,7 @@ async fn an_own_job_that_finishes_stays_counted_until_it_releases_what_it_held()
             holds.then_some(&done),
             "{status} {alive}"
         );
-        assert_eq!(state.report.finished, std::slice::from_ref(&done));
+        assert_eq!(state.report.finished, slice::from_ref(&done));
         assert_eq!(*heard.finished.lock().unwrap(), [done]);
     }
 }
@@ -4072,27 +3998,27 @@ async fn an_unobserved_capacity_holder_ends_the_drain_after_its_observation_roun
     let planned = manifest.expand(256).unwrap();
     let options = DrainOptions {
         max_parallel: 1,
-        poll_interval: std::time::Duration::ZERO,
+        poll_interval: Duration::ZERO,
         ..quick_options()
     };
     let answers = PollAnswers::new(Vec::new());
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let report = time::timeout(
+        Duration::from_secs(20),
+        drain_loop::drain_with_clock_and_submission_id(
             &JobClient::new(&answers),
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &options,
             &SilentObserver,
             None,
             None,
-            &crate::env::CapturedEnvironment::default(),
+            &CapturedEnvironment::default(),
             None,
             vec![earlier],
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             false,
-            &std::time::Instant::now,
+            &Instant::now,
         ),
     )
     .await
@@ -4108,7 +4034,7 @@ async fn an_unobserved_capacity_holder_ends_the_drain_after_its_observation_roun
     );
     assert_eq!(
         answers.polls(),
-        usize::try_from(crate::schedule::PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP).unwrap()
+        usize::try_from(schedule::PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP).unwrap()
     );
     // With the whole budget held, no round asks the fleet for room.
     assert_eq!(answers.reads(), 0);
@@ -4117,25 +4043,22 @@ async fn an_unobserved_capacity_holder_ends_the_drain_after_its_observation_roun
 /// A local target that answers while it is switched on and fails every exec
 /// while it is off.
 struct Flapping {
-    inner: crate::transport::LocalTransport,
-    answering: std::sync::atomic::AtomicBool,
+    inner: LocalTransport,
+    answering: AtomicBool,
 }
 
-impl crate::transport::Transport for Flapping {
+impl Transport for Flapping {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
-        if self.answering.load(std::sync::atomic::Ordering::Relaxed) {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        if self.answering.load(atomic::Ordering::Relaxed) {
             return self.inner.exec(host, command, stdin);
         }
         Box::pin(async move {
-            Err(crate::transport::TransportError::Unreachable {
+            Err(TransportError::Unreachable {
                 host: host.name.clone(),
                 message: "dropped out for this test".to_owned(),
             })
@@ -4147,7 +4070,7 @@ impl crate::transport::Transport for Flapping {
 /// report, alternating until round `flips` and leaving it off from then on.
 struct FlipEachRound<'t> {
     target: &'t Flapping,
-    rounds: std::sync::atomic::AtomicUsize,
+    rounds: atomic::AtomicUsize,
     flips: usize,
 }
 
@@ -4168,8 +4091,8 @@ impl DrainObserver for FlipEachRound<'_> {
 async fn a_fleet_that_drops_out_every_other_round_is_never_barren() {
     let (target, root) = scratch_host("w1", "flapping");
     let transport = Flapping {
-        inner: crate::transport::LocalTransport::new(),
-        answering: std::sync::atomic::AtomicBool::new(true),
+        inner: LocalTransport::new(),
+        answering: AtomicBool::new(true),
     };
     let client = JobClient::new(&transport);
     let manifest =
@@ -4177,17 +4100,17 @@ async fn a_fleet_that_drops_out_every_other_round_is_never_barren() {
             .unwrap();
     let mut planned = manifest.expand(256).unwrap();
     planned[0].require = vec!["absent-tag".to_owned()];
-    let flips = 2 * usize::try_from(crate::schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap();
+    let flips = 2 * usize::try_from(schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap();
     let observer = FlipEachRound {
         target: &transport,
-        rounds: std::sync::atomic::AtomicUsize::new(0),
+        rounds: atomic::AtomicUsize::new(0),
         flips,
     };
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        crate::schedule::drain_loop::drain(
+    let report = time::timeout(
+        Duration::from_secs(60),
+        drain_loop::drain(
             &client,
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &manifest,
             &planned,
             &quick_options(),
@@ -4197,7 +4120,7 @@ async fn a_fleet_that_drops_out_every_other_round_is_never_barren() {
     .await
     .unwrap()
     .unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
     assert_eq!(
         report.unplaced,
         [(
@@ -4206,8 +4129,8 @@ async fn a_fleet_that_drops_out_every_other_round_is_never_barren() {
         )]
     );
     assert_eq!(
-        observer.rounds.load(std::sync::atomic::Ordering::Relaxed),
-        flips - 1 + usize::try_from(crate::schedule::SILENT_ROUNDS_BEFORE_GIVING_UP).unwrap()
+        observer.rounds.load(atomic::Ordering::Relaxed),
+        flips - 1 + usize::try_from(schedule::SILENT_ROUNDS_BEFORE_GIVING_UP).unwrap()
     );
 }
 
@@ -4220,7 +4143,7 @@ async fn a_fleet_that_drops_out_every_other_round_is_never_barren() {
 async fn a_closed_round_never_counts_toward_the_barren_bound() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static WALL_CLOCK_READS: AtomicUsize = AtomicUsize::new(0);
-    fn closed_then_open() -> jiff::Timestamp {
+    fn closed_then_open() -> Timestamp {
         // Noon in Paris for the first round, midnight from then on.
         if WALL_CLOCK_READS.fetch_add(1, Ordering::Relaxed) == 0 {
             "2026-10-29T11:00Z"
@@ -4233,7 +4156,7 @@ async fn a_closed_round_never_counts_toward_the_barren_bound() {
     let target = host("w1", &[], 1);
     let mut earlier = earlier_job(JobStatus::Running, false);
     earlier.outcome.host = target.name.clone();
-    let (manifest, mut planned) = windowed(crate::manifest::Window {
+    let (manifest, mut planned) = windowed(Window {
         tz: "Europe/Paris".to_owned(),
         open: "22:00".to_owned(),
         close: "06:00".to_owned(),
@@ -4252,21 +4175,21 @@ async fn a_closed_round_never_counts_toward_the_barren_bound() {
         ..quick_options()
     };
     let heard = Heard::default();
-    let report = crate::schedule::drain_loop::drain_with_clock_and_submission_id(
+    let report = drain_loop::drain_with_clock_and_submission_id(
         &JobClient::new(&answers),
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         &manifest,
         &planned,
         &options,
         &heard,
         None,
         None,
-        &crate::env::CapturedEnvironment::default(),
+        &CapturedEnvironment::default(),
         None,
         vec![earlier],
-        std::slice::from_ref(&target),
+        slice::from_ref(&target),
         false,
-        &std::time::Instant::now,
+        &Instant::now,
     )
     .await
     .unwrap();
@@ -4280,7 +4203,7 @@ async fn a_closed_round_never_counts_toward_the_barren_bound() {
         heard
             .waiting
             .count("no host with a free slot and the required tags"),
-        usize::try_from(crate::schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap()
+        usize::try_from(schedule::BARREN_ROUNDS_BEFORE_GIVING_UP).unwrap()
     );
 }
 

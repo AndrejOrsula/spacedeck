@@ -1,18 +1,19 @@
-use super::{
-    Action, ControlArgs, CopyArgs, DEFAULT_COPY_TIMEOUT, QueryArgs, SubmitArgs, control,
-    is_rsync_daemon_destination, prepare_copy, query, reject_unsafe_rsync_args, submit_safe_argv,
-    workflow_error,
-};
-use crate::answers;
+use super::{Action, ControlArgs, CopyArgs, DEFAULT_COPY_TIMEOUT, QueryArgs, SubmitArgs};
 use crate::state::Spacedeck;
+use crate::{answers, state};
 use rmcp::handler::server::wrapper::Json;
-use spacedeck::Inventory;
+use rmcp::model::ErrorCode;
+use spacedeck::env::SecretEnvironment;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck::workflow::{Acquire, Context};
+use spacedeck::workflow::{Acquire, Context, WorkflowError};
+use spacedeck::{Inventory, workflow};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use std::{fs, process, time};
+use tokio::sync::mpsc;
 
 struct RecordingTransport {
     calls: Arc<AtomicUsize>,
@@ -24,15 +25,15 @@ static FIXTURE_SERIAL: AtomicUsize = AtomicUsize::new(0);
 #[test]
 fn a_target_fault_refusal_is_an_internal_error_and_keeps_its_code() {
     let refused = |code: &str| {
-        workflow_error(spacedeck::workflow::WorkflowError::Refused {
+        super::workflow_error(WorkflowError::Refused {
             code: code.to_owned(),
             message: "m".to_owned(),
         })
     };
     let busy = refused("busy");
-    assert_eq!(busy.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(busy.code, ErrorCode::INVALID_PARAMS);
     let fault = refused("corrupt_state");
-    assert_eq!(fault.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    assert_eq!(fault.code, ErrorCode::INTERNAL_ERROR);
     assert_eq!(
         fault.data.as_ref().and_then(|data| data.get("code")),
         Some(&serde_json::json!("corrupt_state"))
@@ -78,10 +79,10 @@ addr = "h1.example"
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-workflow-mcp-{}-{}",
-        std::process::id(),
+        process::id(),
         serial
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     Spacedeck::new_with_transport(
         config,
         inventory,
@@ -138,7 +139,7 @@ fn control_args(acquire: Acquire, plan: Option<bool>, token: Option<String>) -> 
 #[test]
 fn submit_audit_argv_keeps_the_command_private() {
     assert_eq!(
-        submit_safe_argv("bootstrap", false),
+        super::submit_safe_argv("bootstrap", false),
         [
             "workflow_submit",
             "--stage",
@@ -148,7 +149,7 @@ fn submit_audit_argv_keeps_the_command_private() {
         ]
     );
     assert_eq!(
-        submit_safe_argv("bootstrap", true),
+        super::submit_safe_argv("bootstrap", true),
         [
             "workflow_submit",
             "--stage",
@@ -168,7 +169,7 @@ fn external_work_defaults_to_process_only_when_mcp_field_is_omitted() {
         job_id: None,
         argv: vec!["true".to_owned()],
         external_work: false,
-        env: spacedeck::env::SecretEnvironment::default(),
+        env: SecretEnvironment::default(),
         plan: None,
         plan_token: None,
     })
@@ -188,22 +189,16 @@ fn workflow_copy_default_timeout_is_bounded() {
 
 #[test]
 fn workflow_copy_guard_binds_parent_and_rejects_named_user_paths() {
-    let guarded =
-        spacedeck::workflow::rsync_path_for_directory(&context("h1"), "snapshot", "/srv/workflow")
-            .expect("workflow copy guard");
-    let other =
-        spacedeck::workflow::rsync_path_for_directory(&context("h1"), "snapshot", "/other/target")
-            .expect("second workflow copy guard");
+    let guarded = workflow::rsync_path_for_directory(&context("h1"), "snapshot", "/srv/workflow")
+        .expect("workflow copy guard");
+    let other = workflow::rsync_path_for_directory(&context("h1"), "snapshot", "/other/target")
+        .expect("second workflow copy guard");
     assert_ne!(guarded, other);
     assert!(guarded.contains("SPACEDECK_SCRIPT_B64="), "{guarded}");
     assert!(guarded.contains("spacedeck-workflow"), "{guarded}");
     assert!(
-        spacedeck::workflow::rsync_path_for_directory(
-            &context("h1"),
-            "snapshot",
-            "~otheruser/workflow",
-        )
-        .is_err()
+        workflow::rsync_path_for_directory(&context("h1"), "snapshot", "~otheruser/workflow",)
+            .is_err()
     );
 }
 
@@ -212,12 +207,12 @@ fn local_workflow_copy_wraps_rsync_and_binds_parent_creation() {
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-workflow-local-copy-{}-{serial}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let source = root.join("snapshots/source");
     let destination = root.join("destination/nested");
-    std::fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&source).unwrap();
     let text = format!(
         "[hosts.local]\nlocal = true\n\n[groups]\nwork = [\"local\"]\n\n[sync.workflow]\ndirection = \"push\"\nmkpath = true\nsources = [{:?}]\nto = \"@work:{}\"\n",
         source.display().to_string(),
@@ -257,7 +252,7 @@ fn local_workflow_copy_wraps_rsync_and_binds_parent_creation() {
         plan: Some(true),
         plan_token: None,
     };
-    let prepared = prepare_copy(&deck, &args).unwrap();
+    let prepared = super::prepare_copy(&deck, &args).unwrap();
     assert!(!prepared.transfer.destination_is_remote);
     assert!(prepared.transfer.mkpath);
     assert!(
@@ -281,7 +276,7 @@ fn local_workflow_copy_wraps_rsync_and_binds_parent_creation() {
             .iter()
             .any(|argument| argument == "rsync")
     );
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -289,11 +284,11 @@ fn remote_workflow_copy_replaces_profile_mkpath_wrapper_with_guard() {
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-workflow-remote-copy-{}-{serial}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let source = root.join("snapshots/source");
-    std::fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&source).unwrap();
     let text = format!(
         "[hosts.remote]\naddr = \"remote.example\"\n\n[groups]\nwork = [\"remote\"]\n\n[sync.workflow]\ndirection = \"push\"\nmkpath = true\nsources = [{:?}]\nto = \"@work:/remote/target\"\n",
         source.display().to_string()
@@ -320,18 +315,18 @@ fn remote_workflow_copy_replaces_profile_mkpath_wrapper_with_guard() {
         plan: Some(true),
         plan_token: None,
     };
-    let prepared = prepare_copy(&deck, &args).unwrap();
+    let prepared = super::prepare_copy(&deck, &args).unwrap();
     assert!(prepared.transfer.destination_is_remote);
     assert!(prepared.transfer.mkpath);
-    let wrappers = prepared
+    let wrappers: Vec<_> = prepared
         .transfer
         .argv
         .iter()
         .filter(|argument| argument.starts_with("--rsync-path="))
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(wrappers.len(), 1, "{:?}", prepared.transfer.argv);
     assert!(wrappers[0].contains("SPACEDECK_SCRIPT_B64="));
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -350,13 +345,15 @@ fn workflow_copy_rejects_rsync_escape_arguments() {
         "--remove-source-files",
     ] {
         assert!(
-            reject_unsafe_rsync_args(&[argument.to_owned()]).is_err(),
+            super::reject_unsafe_rsync_args(&[argument.to_owned()]).is_err(),
             "{argument}"
         );
     }
-    assert!(reject_unsafe_rsync_args(&["--stats".to_owned()]).is_ok());
-    assert!(is_rsync_daemon_destination("@targets::module"));
-    assert!(!is_rsync_daemon_destination("@targets:/srv/workflow"));
+    assert!(super::reject_unsafe_rsync_args(&["--stats".to_owned()]).is_ok());
+    assert!(super::is_rsync_daemon_destination("@targets::module"));
+    assert!(!super::is_rsync_daemon_destination(
+        "@targets:/srv/workflow"
+    ));
 }
 
 #[tokio::test]
@@ -372,7 +369,7 @@ async fn query_uses_the_read_only_workflow_transport_once() {
     })
     .to_string();
     let (deck, calls) = deck(&output);
-    let Json(answer) = query(
+    let Json(answer) = super::query(
         &deck,
         QueryArgs {
             host: "h1".to_owned(),
@@ -389,7 +386,7 @@ async fn query_uses_the_read_only_workflow_transport_once() {
 #[tokio::test]
 async fn plan_only_control_makes_no_remote_call() {
     let (deck, calls) = deck("");
-    let Json(answer) = control(&deck, control_args(acquire(), Some(true), None))
+    let Json(answer) = super::control(&deck, control_args(acquire(), Some(true), None))
         .await
         .expect("workflow control plan");
     assert!(matches!(answer, answers::Gated::Plan(_)));
@@ -425,7 +422,7 @@ async fn an_unreachable_submit_keeps_its_host_and_retryability() {
         job_id: None,
         argv: vec!["true".to_owned()],
         external_work: false,
-        env: spacedeck::env::SecretEnvironment::default(),
+        env: SecretEnvironment::default(),
         plan,
         plan_token,
     };
@@ -450,8 +447,8 @@ async fn an_unreachable_submit_keeps_its_host_and_retryability() {
 #[tokio::test]
 async fn a_submit_outside_the_host_window_is_refused_before_transport() {
     // A UTC window opening two hours from now and closing an hour later.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .expect("clock after the epoch")
         .as_secs();
     let edge = |hours: u64| {
@@ -468,10 +465,10 @@ async fn a_submit_outside_the_host_window_is_refused_before_transport() {
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-workflow-window-{}-{}",
-        std::process::id(),
+        process::id(),
         serial
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
@@ -493,7 +490,7 @@ async fn a_submit_outside_the_host_window_is_refused_before_transport() {
                 job_id: None,
                 argv: vec!["true".to_owned()],
                 external_work: false,
-                env: spacedeck::env::SecretEnvironment::default(),
+                env: SecretEnvironment::default(),
                 plan,
                 plan_token: None,
             },
@@ -511,7 +508,7 @@ async fn a_submit_outside_the_host_window_is_refused_before_transport() {
         );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let Json(answer) = control(&deck, control_args(acquire(), Some(true), None))
+    let Json(answer) = super::control(&deck, control_args(acquire(), Some(true), None))
         .await
         .expect("lease bookkeeping ignores the window");
     assert!(matches!(answer, answers::Gated::Plan(_)));
@@ -528,7 +525,7 @@ async fn invalid_context_is_refused_before_transport() {
             job_id: None,
             argv: vec!["echo".to_owned(), "private".to_owned()],
             external_work: false,
-            env: spacedeck::env::SecretEnvironment::default(),
+            env: SecretEnvironment::default(),
             plan: None,
             plan_token: None,
         },
@@ -544,7 +541,7 @@ async fn invalid_context_is_refused_before_transport() {
 #[tokio::test]
 async fn changing_private_inputs_rejects_a_plan_token() {
     let (deck, calls) = deck("");
-    let Json(answer) = control(&deck, control_args(acquire(), Some(true), None))
+    let Json(answer) = super::control(&deck, control_args(acquire(), Some(true), None))
         .await
         .expect("workflow control plan");
     let answers::Gated::Plan(plan) = answer else {
@@ -552,7 +549,8 @@ async fn changing_private_inputs_rejects_a_plan_token() {
     };
     let mut changed = acquire();
     changed.token_digest = "d".repeat(64);
-    let Err(error) = control(&deck, control_args(changed, None, Some(plan.plan_token))).await
+    let Err(error) =
+        super::control(&deck, control_args(changed, None, Some(plan.plan_token))).await
     else {
         panic!("changed private inputs spent this plan");
     };
@@ -565,7 +563,7 @@ async fn workflow_copy_refuses_when_blocking_admission_is_full() {
     let root = spacedeck_test_support::scratch("workflow-copy-admission");
     let source = root.join("snapshots/source");
     let destination = root.join("destination/nested");
-    std::fs::create_dir_all(&source).expect("private workflow snapshot source");
+    fs::create_dir_all(&source).expect("private workflow snapshot source");
     let config_text = format!(
         "[hosts.local]\nlocal = true\n\n[groups]\nwork = [\"local\"]\n\n[sync.workflow]\ndirection = \"push\"\nmkpath = true\nsources = [{:?}]\nto = \"@work:{}\"\n",
         source.display().to_string(),
@@ -601,8 +599,8 @@ async fn workflow_copy_refuses_when_blocking_admission_is_full() {
     };
 
     let release = Arc::new((Mutex::new(false), Condvar::new()));
-    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-    let blockers = (0..crate::state::DEFAULT_BLOCKING_READS)
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let blockers: Vec<_> = (0..state::DEFAULT_BLOCKING_READS)
         .map(|_| {
             let deck = deck.clone();
             let release = Arc::clone(&release);
@@ -622,9 +620,9 @@ async fn workflow_copy_refuses_when_blocking_admission_is_full() {
                 .expect("blocking operation completed");
             })
         })
-        .collect::<Vec<_>>();
+        .collect();
     drop(started_tx);
-    for _ in 0..crate::state::DEFAULT_BLOCKING_READS {
+    for _ in 0..state::DEFAULT_BLOCKING_READS {
         started_rx.recv().await.expect("all blocking permits held");
     }
     assert_eq!(deck.blocking_reads_available(), 0);
@@ -637,8 +635,8 @@ async fn workflow_copy_refuses_when_blocking_admission_is_full() {
     for blocker in blockers {
         blocker.await.expect("blocking admission task");
     }
-    let destination_was_created = destination.parent().is_some_and(std::path::Path::exists);
-    let _ = std::fs::remove_dir_all(&root);
+    let destination_was_created = destination.parent().is_some_and(Path::exists);
+    let _ = fs::remove_dir_all(&root);
 
     let Err(error) = result else {
         panic!("workflow copy proceeded while blocking admission was full");

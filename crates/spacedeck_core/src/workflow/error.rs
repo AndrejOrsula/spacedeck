@@ -1,3 +1,6 @@
+#[cfg(feature = "system")]
+use crate::transport::TransportError;
+
 /// Why workflow ownership could not be established or used.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkflowError {
@@ -23,7 +26,7 @@ pub enum WorkflowError {
     /// A transport failure can leave an already-delivered operation uncertain.
     #[cfg(feature = "system")]
     #[error(transparent)]
-    Transport(#[from] crate::transport::TransportError),
+    Transport(#[from] TransportError),
 }
 
 /// Target refusal codes that report the target's own state or platform —

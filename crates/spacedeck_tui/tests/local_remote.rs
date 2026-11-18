@@ -19,23 +19,31 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::FutureExt;
 use serde_json::{Value, json};
-use spacedeck::HostTransport;
-use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
-use spacedeck::capability::{self, JobSupport};
+use spacedeck::capability::JobSupport;
 use spacedeck::job::JobStatus;
 use spacedeck::plan::PlanStore;
 use spacedeck::ring::Ring;
+use spacedeck::run::RunId;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::transport::Transport;
 use spacedeck::usage::UsageCounter;
-use spacedeck_server::Spacedeck;
+use spacedeck::{HostTransport, Inventory, capability};
+use spacedeck_server::{Spacedeck, http};
 use spacedeck_tui::HttpOps;
 use spacedeck_tui::ops::{
-    CancelRequest, FleetOps, GangWatchSpec, Gated, ResumeAnswer, ResumeRequest, RunAnswer,
-    SubmitAnswer, SubmitRequest, SyncRequest, SyncWatchSpec, WatchControlId, WatchControlRequest,
-    WatchSpec, WatchStartAnswer, WatchStartRequest,
+    CancelRequest, FleetOps, GangWatchSpec, Gated, JobDetail, JobRow, Listing, LogChunk,
+    ResumeAnswer, ResumeRequest, RunAnswer, RunRow, SubmitAnswer, SubmitRequest, SyncRequest,
+    SyncWatchSpec, WatchControlId, WatchControlRequest, WatchKind, WatchLifecycle, WatchSpec,
+    WatchStartAnswer, WatchStartRequest, WatchStatus,
 };
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::{env, fs, panic, process, thread};
+use tokio::net::TcpListener;
+use tokio::{process as tokio_process, time};
 
 // Upper bounds, not expected durations: a submit took over 20 s on a loaded
 // gate host, so they leave the same room as the server's suite.
@@ -77,13 +85,13 @@ impl StorePaths {
             .map_or(0, |duration| duration.as_nanos());
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-x2-local-remote-{}-{stamp}",
-            std::process::id()
+            process::id()
         ));
-        std::fs::create_dir(&root).expect("create exclusive private fixture root");
+        fs::create_dir(&root).expect("create exclusive private fixture root");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            fs::set_permissions(&root, Permissions::from_mode(0o700))
                 .expect("restrict fixture root permissions");
         }
         let source = root.join("source");
@@ -96,11 +104,11 @@ impl StorePaths {
         let usage = root.join("usage.tsv");
         let telemetry = root.join("telemetry");
         for directory in [&source, &target_data, &pull, &bin] {
-            std::fs::create_dir_all(directory).expect("create transfer fixture directory");
+            fs::create_dir_all(directory).expect("create transfer fixture directory");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                fs::set_permissions(directory, Permissions::from_mode(0o700))
                     .expect("restrict transfer fixture directory");
             }
         }
@@ -110,13 +118,13 @@ impl StorePaths {
                 "#!/bin/sh\nprintf 'invoked\\n' >> \"$0.invoked\"\nexit 127\n",
             );
         }
-        std::fs::write(source.join("payload.txt"), b"remote-sync-payload\n")
+        fs::write(source.join("payload.txt"), b"remote-sync-payload\n")
             .expect("write remote sync source");
-        std::fs::create_dir_all(&plans).expect("create plan store");
+        fs::create_dir_all(&plans).expect("create plan store");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&plans, std::fs::Permissions::from_mode(0o700))
+            fs::set_permissions(&plans, Permissions::from_mode(0o700))
                 .expect("restrict plan store");
         }
         Self {
@@ -145,11 +153,11 @@ impl Drop for StorePaths {
             // A root that cannot be removed is a failure to report, not a
             // tree to leave behind quietly; a test already failing keeps its
             // own panic.
-            let removed = std::fs::remove_dir_all(&self.root);
-            if !std::thread::panicking() {
+            let removed = fs::remove_dir_all(&self.root);
+            if !thread::panicking() {
                 if let Err(error) = &removed {
                     assert!(
-                        error.kind() == std::io::ErrorKind::NotFound,
+                        error.kind() == ErrorKind::NotFound,
                         "cannot remove fixture root {}: {error}",
                         self.root.display()
                     );
@@ -178,7 +186,7 @@ fn store_paths_drop_removes_only_verified_fixture_roots() {
         retained_root.is_dir(),
         "unverified fixture root was removed before cleanup proof"
     );
-    std::fs::remove_dir_all(&retained_root).expect("remove retained regression root");
+    fs::remove_dir_all(&retained_root).expect("remove retained regression root");
 
     let mut removed = StorePaths::new();
     let removed_root = removed.root.clone();
@@ -194,7 +202,7 @@ async fn bounded_with_timeout<F, T>(label: &str, timeout: Duration, future: F) -
 where
     F: Future<Output = T>,
 {
-    tokio::time::timeout(timeout, future)
+    time::timeout(timeout, future)
         .await
         .unwrap_or_else(|_| panic!("{label} timed out after {timeout:?}"))
 }
@@ -247,13 +255,13 @@ async fn stop_watch_and_verify(ops: &HttpOps, control: &WatchControlRequest) {
     );
 
     for _ in 0..40 {
-        let status = tokio::time::timeout(WATCH_STATUS_TIMEOUT, ops.watch_status(control)).await;
+        let status = time::timeout(WATCH_STATUS_TIMEOUT, ops.watch_status(control)).await;
         if let Ok(Ok(status)) = status
             && status.lifecycle.is_terminal()
         {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     panic!("gang watch did not reach a terminal state");
 }
@@ -262,7 +270,7 @@ async fn wait_sync_watch_event(
     ops: &HttpOps,
     control: &WatchControlRequest,
     expected: &str,
-) -> spacedeck_tui::ops::WatchStatus {
+) -> WatchStatus {
     let deadline = Instant::now() + OP_TIMEOUT;
     loop {
         let status = bounded("sync watch status", ops.watch_status(control))
@@ -279,17 +287,14 @@ async fn wait_sync_watch_event(
             Instant::now() < deadline,
             "sync watch did not emit {expected}: {status:?}"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-async fn wait_watch_terminal(
-    ops: &HttpOps,
-    control: &WatchControlRequest,
-) -> spacedeck_tui::ops::WatchStatus {
+async fn wait_watch_terminal(ops: &HttpOps, control: &WatchControlRequest) -> WatchStatus {
     let deadline = Instant::now() + OP_TIMEOUT;
     loop {
-        let status = tokio::time::timeout(WATCH_STATUS_TIMEOUT, ops.watch_status(control)).await;
+        let status = time::timeout(WATCH_STATUS_TIMEOUT, ops.watch_status(control)).await;
         if let Ok(Ok(status)) = status
             && status.lifecycle.is_terminal()
         {
@@ -299,7 +304,7 @@ async fn wait_watch_terminal(
             Instant::now() < deadline,
             "watch did not reach a terminal state"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -313,7 +318,7 @@ where
         return Err(format!("{label}: cleanup deadline reached"));
     }
     let timeout = remaining.min(CLEANUP_REQUEST_TIMEOUT);
-    match tokio::time::timeout(timeout, future).await {
+    match time::timeout(timeout, future).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(format!("{label} failed: {error:?}")),
         Err(error) => Err(format!("{label} timed out after {timeout:?}: {error}")),
@@ -325,7 +330,7 @@ async fn cleanup_sleep(deadline: Instant) -> bool {
     if remaining.is_zero() {
         return false;
     }
-    tokio::time::sleep(Duration::from_millis(100).min(remaining)).await;
+    time::sleep(Duration::from_millis(100).min(remaining)).await;
     true
 }
 
@@ -350,8 +355,7 @@ async fn cleanup(
                 if !stopped.detached
                     && !matches!(
                         stopped.lifecycle,
-                        spacedeck_tui::ops::WatchLifecycle::Stopping
-                            | spacedeck_tui::ops::WatchLifecycle::Cancelled
+                        WatchLifecycle::Stopping | WatchLifecycle::Cancelled
                     )
                 {
                     failures.push(format!("gang watch stop did not detach: {stopped:?}"));
@@ -470,11 +474,11 @@ async fn cleanup(
 }
 
 fn x4_recording_value(
-    run: &spacedeck_tui::ops::RunRow,
-    jobs: &spacedeck_tui::ops::Listing<spacedeck_tui::ops::JobRow>,
-    detail: &spacedeck_tui::ops::JobDetail,
-    stdout: &spacedeck_tui::ops::LogChunk,
-    stderr: &spacedeck_tui::ops::LogChunk,
+    run: &RunRow,
+    jobs: &Listing<JobRow>,
+    detail: &JobDetail,
+    stdout: &LogChunk,
+    stderr: &LogChunk,
     command: &[String],
 ) -> Value {
     let extra: Vec<Value> = detail
@@ -622,18 +626,18 @@ command = ["sh", "-c", "printf 'x4-success\nresult: x4-success\n'; printf 'x4-st
 
     let value = x4_recording_value(&run_rows[0], &jobs, &detail, &stdout, &stderr, &command);
     let document = serde_json::to_string_pretty(&value).expect("serialize x4 recording");
-    if std::env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE").is_some() {
+    if env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE").is_some() {
         let fixture = x4_fixture_path();
-        std::fs::create_dir_all(fixture.parent().expect("fixture parent"))
+        fs::create_dir_all(fixture.parent().expect("fixture parent"))
             .expect("create fixture directory");
-        std::fs::write(&fixture, format!("{document}\n")).expect("write x4 fixture");
+        fs::write(&fixture, format!("{document}\n")).expect("write x4 fixture");
     } else {
         success_recording::assert_stable_match(&document);
     }
 
     // include_str! is compile-time so the browser gets one immutable fixture.
     // The writer run validates native rows on the next ordinary fresh run.
-    if std::env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE").is_none() {
+    if env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE").is_none() {
         let rows = success_recording::native_rows();
         assert!(
             rows.jobs.contains("x4-success"),
@@ -823,12 +827,12 @@ command = ["python3", "-c", "import sys; sys.stdout.write('x'*70000); sys.stderr
     };
     assert!(pulled.ok, "HTTP sync pull failed: {pulled:?}");
     assert_eq!(
-        std::fs::read_to_string(paths.pull.join("target/payload.txt"))
+        fs::read_to_string(paths.pull.join("target/payload.txt"))
             .expect("read HTTP sync pull payload"),
         "remote-sync-payload\n"
     );
     assert_eq!(
-        std::fs::read_to_string(paths.pull.join("target/remote-sync-verify.txt"))
+        fs::read_to_string(paths.pull.join("target/remote-sync-verify.txt"))
             .expect("read HTTP sync verify artifact"),
         "remote-sync-verified"
     );
@@ -836,7 +840,8 @@ command = ["python3", "-c", "import sys; sys.stdout.write('x'*70000); sys.stderr
     // HttpOps also owns the sync watch lifecycle. Keep its control request in
     // the shared cleanup slot until detached, so a panic cannot leave the
     // server-side watcher running before the gang watch starts.
-    let sync_control_id = WatchControlId::new("x2-sync-watch-control").expect("sync control id");
+    let sync_control_id =
+        WatchControlId::try_new("x2-sync-watch-control").expect("sync control id");
     let sync_request = WatchStartRequest {
         control_id: sync_control_id.clone(),
         spec: WatchSpec::Sync(SyncWatchSpec {
@@ -856,11 +861,11 @@ command = ["python3", "-c", "import sys; sys.stdout.write('x'*70000); sys.stderr
     let sync_control = WatchControlRequest::new(started.operation_id.clone(), sync_control_id)
         .expect("sync watch control request");
     *watch.lock().expect("watch cleanup state") = Some(sync_control.clone());
-    assert_eq!(started.kind, spacedeck_tui::ops::WatchKind::Sync);
+    assert_eq!(started.kind, WatchKind::Sync);
     assert!(!started.operation_id.is_empty());
     let status = wait_sync_watch_event(ops, &sync_control, "sync_completed").await;
     assert_eq!(status.operation_id, sync_control.operation_id);
-    assert_eq!(status.kind, spacedeck_tui::ops::WatchKind::Sync);
+    assert_eq!(status.kind, WatchKind::Sync);
     assert!(!status.lifecycle.is_terminal(), "{status:?}");
     let stopped = bounded("sync watch stop", ops.watch_stop(&sync_control))
         .await
@@ -870,16 +875,12 @@ command = ["python3", "-c", "import sys; sys.stdout.write('x'*70000); sys.stderr
         stopped.detached
             || matches!(
                 stopped.lifecycle,
-                spacedeck_tui::ops::WatchLifecycle::Stopping
-                    | spacedeck_tui::ops::WatchLifecycle::Cancelled
+                WatchLifecycle::Stopping | WatchLifecycle::Cancelled
             ),
         "sync watch stop returned an unexpected lifecycle: {stopped:?}"
     );
     let status = wait_watch_terminal(ops, &sync_control).await;
-    assert_eq!(
-        status.lifecycle,
-        spacedeck_tui::ops::WatchLifecycle::Cancelled
-    );
+    assert_eq!(status.lifecycle, WatchLifecycle::Cancelled);
     watch.lock().expect("watch cleanup state").take();
 
     // The design records one small deterministic success after the existing bounded
@@ -924,7 +925,7 @@ command = ["sleep", "8"]
             free_after_cancel = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
         free_after_cancel,
@@ -974,11 +975,11 @@ command = ["sleep", "8"]
     assert_eq!(gang.total, 1);
     assert_eq!(gang.running.len(), 1, "{gang:?}");
     let gang_run_id = gang.run_id.clone().expect("coordinated gang run id");
-    let gang_run_selector = spacedeck::run::RunId::parse(gang_run_id.clone())
-        .expect("canonical coordinated gang run id");
+    let gang_run_selector =
+        RunId::parse(gang_run_id.clone()).expect("canonical coordinated gang run id");
     let gang_job = gang.running[0].job_id.clone();
 
-    let control_id = WatchControlId::new("x2-gang-watch-control").expect("watch control id");
+    let control_id = WatchControlId::try_new("x2-gang-watch-control").expect("watch control id");
     let request = WatchStartRequest {
         control_id: control_id.clone(),
         spec: WatchSpec::Gang(GangWatchSpec {
@@ -1003,12 +1004,12 @@ command = ["sleep", "8"]
     if let Ok(mut slot) = watch.lock() {
         *slot = Some(control.clone());
     }
-    assert_eq!(started.kind, spacedeck_tui::ops::WatchKind::Gang);
+    assert_eq!(started.kind, WatchKind::Gang);
     assert!(!started.operation_id.is_empty());
     let snapshot = started.snapshot.as_ref().expect("gang watch snapshot");
     assert_eq!(snapshot.manifest_id, "x2-gang");
     assert_eq!(
-        snapshot.run_id.as_ref().map(spacedeck::run::RunId::as_str),
+        snapshot.run_id.as_ref().map(RunId::as_str),
         Some(gang_run_id.as_str()),
         "watch snapshot did not preserve the selected coordinated run"
     );
@@ -1017,7 +1018,7 @@ command = ["sleep", "8"]
 
     let wrong = WatchControlRequest::new(
         started.operation_id.clone(),
-        WatchControlId::new("x2-gang-watch-wrong").expect("wrong control id"),
+        WatchControlId::try_new("x2-gang-watch-wrong").expect("wrong control id"),
     )
     .expect("wrong control request");
     assert!(
@@ -1037,7 +1038,7 @@ command = ["sleep", "8"]
         .await
         .expect("gang watch status");
     assert_eq!(status.operation_id, control.operation_id);
-    assert_eq!(status.kind, spacedeck_tui::ops::WatchKind::Gang);
+    assert_eq!(status.kind, WatchKind::Gang);
     assert!(!status.lifecycle.is_terminal());
     assert!(status.snapshot.is_some());
     stop_watch_and_verify(ops, &control).await;
@@ -1057,32 +1058,17 @@ command = ["sleep", "8"]
     assert!(paths.ledger.is_file());
     assert!(paths.usage.is_file());
     assert!(paths.telemetry.is_dir());
+    assert!(fs::metadata(&paths.audit).expect("audit metadata").len() > 0);
+    assert!(fs::metadata(&paths.ledger).expect("ledger metadata").len() > 0);
+    assert!(fs::metadata(&paths.usage).expect("usage metadata").len() > 0);
     assert!(
-        std::fs::metadata(&paths.audit)
-            .expect("audit metadata")
-            .len()
-            > 0
-    );
-    assert!(
-        std::fs::metadata(&paths.ledger)
-            .expect("ledger metadata")
-            .len()
-            > 0
-    );
-    assert!(
-        std::fs::metadata(&paths.usage)
-            .expect("usage metadata")
-            .len()
-            > 0
-    );
-    assert!(
-        std::fs::read_dir(&paths.telemetry)
+        fs::read_dir(&paths.telemetry)
             .expect("telemetry directory")
             .next()
             .is_some(),
         "fleet did not write a telemetry ring sample"
     );
-    let audit = std::fs::read_to_string(&paths.audit).expect("audit contents");
+    let audit = fs::read_to_string(&paths.audit).expect("audit contents");
     for action in ["run", "submit", "job_cancel", "resume", "sync"] {
         assert!(
             audit.contains(&format!("\"action\":\"{action}\"")),
@@ -1097,7 +1083,7 @@ async fn run_isolated_child() {
         .map_or(0, |duration| duration.as_nanos());
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-x2-local-remote-env-{}-{stamp}",
-        std::process::id()
+        process::id()
     ));
     let home = root.join("home");
     let state = root.join("state");
@@ -1106,24 +1092,23 @@ async fn run_isolated_child() {
     let tmp = root.join("tmp");
     let child_marker = root.join("child-result");
     for directory in [&home, &state, &config, &cache, &tmp] {
-        std::fs::create_dir_all(directory).expect("create isolated child directory");
+        fs::create_dir_all(directory).expect("create isolated child directory");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            fs::set_permissions(directory, Permissions::from_mode(0o700))
                 .expect("restrict isolated child directory");
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        fs::set_permissions(&root, Permissions::from_mode(0o700))
             .expect("restrict isolated child root");
     }
 
-    let mut command = tokio::process::Command::new(
-        std::env::current_exe().expect("local remote TUI test executable"),
-    );
+    let mut command =
+        tokio_process::Command::new(env::current_exe().expect("local remote TUI test executable"));
     command
         .args([
             "--exact",
@@ -1131,7 +1116,7 @@ async fn run_isolated_child() {
             "--nocapture",
         ])
         .env_clear();
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     let command = command
         .env("PATH", path)
         .env("SPACEDECK_LOCAL_REMOTE_CHILD", "1")
@@ -1142,18 +1127,18 @@ async fn run_isolated_child() {
         .env("TMPDIR", &tmp);
     command.env("SPACEDECK_LOCAL_REMOTE_MARKER", &child_marker);
     command.envs(spacedeck_test_support::coverage_profile());
-    if let Some(update) = std::env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE") {
+    if let Some(update) = env::var_os("SPACEDECK_LOCAL_SUCCESS_UPDATE") {
         command.env("SPACEDECK_LOCAL_SUCCESS_UPDATE", update);
     }
     let mut child = command
         .spawn()
         .expect("spawn isolated local remote TUI test");
 
-    let status = match tokio::time::timeout(CHILD_TIMEOUT, child.wait()).await {
+    let status = match time::timeout(CHILD_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(OP_TIMEOUT, child.wait()).await;
+            let _ = time::timeout(OP_TIMEOUT, child.wait()).await;
             panic!(
                 "isolated local remote TUI child wait failed: {error}; root retained at {}",
                 root.display()
@@ -1161,7 +1146,7 @@ async fn run_isolated_child() {
         }
         Err(error) => {
             let kill = child.start_kill();
-            let reap = tokio::time::timeout(OP_TIMEOUT, child.wait()).await;
+            let reap = time::timeout(OP_TIMEOUT, child.wait()).await;
             panic!(
                 "isolated local remote TUI child timed out after {CHILD_TIMEOUT:?}: {error}; kill={kill:?} reap={reap:?}; root retained at {}",
                 root.display()
@@ -1173,31 +1158,31 @@ async fn run_isolated_child() {
         "isolated local remote TUI child failed: status={status:?}; root retained at {}",
         root.display()
     );
-    let child_result = std::fs::read_to_string(&child_marker)
-        .expect("isolated local remote TUI child result marker");
+    let child_result =
+        fs::read_to_string(&child_marker).expect("isolated local remote TUI child result marker");
     assert!(
         child_result == "assertions-passed\n" || child_result.starts_with("capability-skip: "),
         "isolated local remote TUI child reported no exercised result: {child_result:?}"
     );
-    std::fs::remove_dir_all(&root).expect("remove isolated child root");
+    fs::remove_dir_all(&root).expect("remove isolated child root");
 }
 
 fn record_isolated_child_result(result: &str) {
-    if let Some(marker) = std::env::var_os("SPACEDECK_LOCAL_REMOTE_MARKER") {
-        std::fs::write(marker, result).expect("write isolated local remote TUI result marker");
+    if let Some(marker) = env::var_os("SPACEDECK_LOCAL_REMOTE_MARKER") {
+        fs::write(marker, result).expect("write isolated local remote TUI result marker");
     }
 }
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn local_http_remote_tui_covers_successful_operations() {
-    if std::env::var_os("SPACEDECK_LOCAL_REMOTE_CHILD").is_none() {
+    if env::var_os("SPACEDECK_LOCAL_REMOTE_CHILD").is_none() {
         run_isolated_child().await;
         return;
     }
 
     let mut paths = StorePaths::new();
-    let user = std::env::var("USER").unwrap_or_else(|_| "spacedeck-fixture".to_owned());
+    let user = env::var("USER").unwrap_or_else(|_| "spacedeck-fixture".to_owned());
     let transport = Arc::new(HostTransport::from_ssh(SshTransport::new(
         SshConfigFile::default(),
         user,
@@ -1208,7 +1193,7 @@ async fn local_http_remote_tui_covers_successful_operations() {
         .get("target")
         .cloned()
         .expect("probe host");
-    let capabilities = match tokio::time::timeout(
+    let capabilities = match time::timeout(
         OP_TIMEOUT,
         capability::probe(transport.as_ref(), &probe_host),
     )
@@ -1261,28 +1246,32 @@ async fn local_http_remote_tui_covers_successful_operations() {
         Some(Ring::at(paths.telemetry.clone(), 4)),
     );
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind local HTTP listener");
     let address = listener.local_addr().expect("local HTTP address");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let mut server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let ops = HttpOps::new(&format!("http://{address}"), TOKEN)
+    let ops = HttpOps::try_new(&format!("http://{address}"), TOKEN)
         .expect("HTTP operations")
         .with_request_timeout(HTTP_REQUEST_TIMEOUT)
         .expect("HTTP request timeout");
     let watch = Arc::new(Mutex::new(None));
 
-    let outcome = tokio::time::timeout(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the fixture must clean up even when the checked code panics"
+    )]
+    let outcome = time::timeout(
         EXERCISE_TIMEOUT,
         AssertUnwindSafe(exercise(&ops, &watch, &paths)).catch_unwind(),
     )
     .await;
     let cleanup_result = cleanup(&ops, &watch).await;
     server.abort();
-    let server_result = tokio::time::timeout(OP_TIMEOUT, &mut server).await;
+    let server_result = time::timeout(OP_TIMEOUT, &mut server).await;
     let server_failure = match server_result {
         Ok(Ok(())) => None,
         Ok(Err(error)) if error.is_cancelled() => None,
@@ -1308,7 +1297,7 @@ async fn local_http_remote_tui_covers_successful_operations() {
             if let Some(error) = server_failure {
                 eprintln!("local remote TUI server cleanup after exercise failure: {error}");
             }
-            std::panic::resume_unwind(payload);
+            panic::resume_unwind(payload);
         }
         Err(elapsed) => {
             if let Err(error) = cleanup_result {
@@ -1326,13 +1315,13 @@ async fn local_http_remote_tui_covers_successful_operations() {
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn write_executable(path: &std::path::Path, text: &str) {
+fn write_executable(path: &Path, text: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = process::Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -1344,6 +1333,6 @@ fn write_executable(path: &std::path::Path, text: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

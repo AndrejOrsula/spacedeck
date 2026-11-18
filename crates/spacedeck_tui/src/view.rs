@@ -14,13 +14,19 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Tabs, Wrap};
 
-use crate::app::{
-    App, Face, InputKind, Overlay, RunField, View, capacity_policy_summary,
-    display_run_environment, format_gpu_memory, recovery_state_label,
-};
+use crate::app;
+use crate::app::{App, Face, InputKind, Overlay, RunField, View};
+use crate::ops::{CancelUnreachable, JobRow, RunRow};
+use ratatui::widgets::Clear;
 use spacedeck::capability::JobSupport;
 use spacedeck::inventory::Theme;
+use spacedeck::job::JobId;
 use spacedeck::recovery::CapacityPolicy;
+use spacedeck::telemetry::HostSample;
+use spacedeck::{contract, hostset, job, ring};
+use std::collections::{BTreeMap, HashMap, hash_map};
+use unicode_segmentation::GraphemeCursor;
+use unicode_width::UnicodeWidthStr;
 
 /// The palette, as roles rather than colours.
 ///
@@ -182,7 +188,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
     let table = Table::new(rows, [Constraint::Length(14), Constraint::Min(10)])
         .column_spacing(1)
         .block(Block::default().borders(Borders::ALL).title(title));
-    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Clear, area);
     frame.render_widget(table, area);
 }
 
@@ -233,7 +239,7 @@ fn draw_confirm(frame: &mut Frame, area: Rect, app: &App, plan: &str) {
                 .border_style(Style::default().fg(palette.warn))
                 .title(title),
         );
-    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Clear, area);
     frame.render_widget(paragraph, area);
 }
 
@@ -273,7 +279,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App, title: &str, body: &[St
         .wrap(Wrap { trim: false })
         .scroll((u16::try_from(top).unwrap_or(u16::MAX), 0))
         .block(Block::default().borders(Borders::ALL).title(heading));
-    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Clear, area);
     frame.render_widget(paragraph, area);
 }
 
@@ -308,7 +314,7 @@ fn wrapped_rows(line: &str, width: usize) -> usize {
 #[allow(clippy::too_many_lines)]
 fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
     let area = modal(area, 82, 75);
-    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(Clear, area);
     let mut constraints = vec![Constraint::Min(3), Constraint::Length(3)];
     if !app.submit_plan_lines.is_empty() {
         constraints.push(Constraint::Min(4));
@@ -530,7 +536,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         + if show_usage { 26 } else { 0 }
         + if show_gpu { 11 } else { 0 }
         + if show_trend {
-            spacedeck::ring::TREND_POINTS + 9
+            ring::TREND_POINTS + 9
         } else {
             0
         }
@@ -541,7 +547,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         .iter()
         .map(|group| {
             let names: Vec<String> = group.iter().map(|sample| sample.host.clone()).collect();
-            spacedeck::contract::fold_hosts(&names).chars().count()
+            contract::fold_hosts(&names).chars().count()
         })
         .max()
         .unwrap_or(4)
@@ -559,12 +565,9 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 ("unreachable", Style::default().fg(palette.bad))
             };
-            let hosts = group
-                .iter()
-                .map(|sample| sample.host.clone())
-                .collect::<Vec<_>>();
+            let hosts: Vec<_> = group.iter().map(|sample| sample.host.clone()).collect();
             let mut cells = vec![
-                ellipsis(&spacedeck::contract::fold_hosts(&hosts), label_width),
+                ellipsis(&contract::fold_hosts(&hosts), label_width),
                 state.to_owned(),
             ];
             if show_job_support {
@@ -589,7 +592,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
                 let trend = app
                     .trends
                     .get(&sample.host)
-                    .map(|series| spacedeck::ring::sparkline(series))
+                    .map(|series| ring::sparkline(series))
                     .unwrap_or_default();
                 cells.push(match app.idle_gpus.get(&sample.host) {
                     Some(idle) => format!("{trend} idle:{idle}"),
@@ -633,7 +636,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
     if show_trend {
         // The trend, plus room for the idle mark beside it.
         widths.push(Constraint::Length(
-            u16::try_from(spacedeck::ring::TREND_POINTS).unwrap_or(12) + 8,
+            u16::try_from(ring::TREND_POINTS).unwrap_or(12) + 8,
         ));
         header_cells.push("trend");
     }
@@ -738,7 +741,7 @@ fn ellipsis(text: &str, width: usize) -> String {
 /// `at`, or the start of the grapheme cluster it falls inside, so that a cut
 /// keeps a flag, an emoji sequence or a base and its marks whole.
 fn grapheme_floor(text: &str, at: usize) -> usize {
-    let mut cursor = unicode_segmentation::GraphemeCursor::new(at, text.len(), true);
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
     match cursor.is_boundary(text, 0) {
         Ok(false) => cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0),
         Ok(true) | Err(_) => at,
@@ -762,10 +765,7 @@ fn no_answer_yet(app: &App, empty: &str) -> String {
 /// Groups hosts whose visible cells are identical. Host names stay in each
 /// group's concrete member list, so folding never changes cursor identity or
 /// the host an action receives.
-fn fleet_groups<'a>(
-    app: &App,
-    visible: &[&'a spacedeck::telemetry::HostSample],
-) -> Vec<Vec<&'a spacedeck::telemetry::HostSample>> {
+fn fleet_groups<'a>(app: &App, visible: &[&'a HostSample]) -> Vec<Vec<&'a HostSample>> {
     if app.fleet_unfolded {
         return visible.iter().map(|sample| vec![*sample]).collect();
     }
@@ -773,13 +773,13 @@ fn fleet_groups<'a>(
     let job_counts = host_job_counts(app);
     // Indexed by key, in first-seen order: a linear search per host made a
     // fleet of distinct rows quadratic on every draw.
-    let mut groups: Vec<Vec<&'a spacedeck::telemetry::HostSample>> = Vec::new();
-    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut groups: Vec<Vec<&'a HostSample>> = Vec::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
     for sample in visible {
         let key = fleet_key_with_job_counts(app, sample, &job_counts);
         match by_key.entry(key) {
-            std::collections::hash_map::Entry::Occupied(slot) => groups[*slot.get()].push(*sample),
-            std::collections::hash_map::Entry::Vacant(slot) => {
+            hash_map::Entry::Occupied(slot) => groups[*slot.get()].push(*sample),
+            hash_map::Entry::Vacant(slot) => {
                 slot.insert(groups.len());
                 groups.push(vec![*sample]);
             }
@@ -790,20 +790,20 @@ fn fleet_groups<'a>(
 
 /// The rendered cells that must match before two host rows can fold together.
 #[cfg(test)]
-fn fleet_key(app: &App, sample: &spacedeck::telemetry::HostSample) -> String {
+fn fleet_key(app: &App, sample: &HostSample) -> String {
     let job_counts = host_job_counts(app);
     fleet_key_with_job_counts(app, sample, &job_counts)
 }
 
 fn fleet_key_with_job_counts(
     app: &App,
-    sample: &spacedeck::telemetry::HostSample,
-    job_counts: &std::collections::BTreeMap<&str, usize>,
+    sample: &HostSample,
+    job_counts: &BTreeMap<&str, usize>,
 ) -> String {
     let trend = app
         .trends
         .get(&sample.host)
-        .map(|series| spacedeck::ring::sparkline(series))
+        .map(|series| ring::sparkline(series))
         .unwrap_or_default();
     let trend = match app.idle_gpus.get(&sample.host) {
         Some(idle) => format!("{trend} idle:{idle}"),
@@ -849,7 +849,7 @@ fn capacity_policy_key(policy: &CapacityPolicy) -> String {
             format!(
                 "{}:{}:{}",
                 card.id,
-                recovery_state_label(card.state),
+                app::recovery_state_label(card.state),
                 card.reasons.join("\u{1f}")
             )
         })
@@ -859,7 +859,7 @@ fn capacity_policy_key(policy: &CapacityPolicy) -> String {
         "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{cards}",
         policy.configured,
         policy.effective,
-        recovery_state_label(policy.recovery.state),
+        app::recovery_state_label(policy.recovery.state),
         policy.warning.as_deref().unwrap_or_default(),
         policy.recovery.error.as_deref().unwrap_or_default(),
     )
@@ -878,10 +878,7 @@ fn job_support_label(support: Option<JobSupport>) -> &'static str {
 
 /// Selects the policy with the freshest provenance available to the Fleet
 /// view. A completed free-capacity read outranks the older Fleet sample.
-fn fleet_policy<'a>(
-    app: &'a App,
-    sample: &'a spacedeck::telemetry::HostSample,
-) -> Option<&'a CapacityPolicy> {
+fn fleet_policy<'a>(app: &'a App, sample: &'a HostSample) -> Option<&'a CapacityPolicy> {
     app.free_slots
         .get(&sample.host)
         .and_then(|row| row.capacity_policy.as_ref())
@@ -889,7 +886,7 @@ fn fleet_policy<'a>(
 }
 
 /// Compact Fleet cell retaining effective capacity and recovery state.
-fn free_capacity_cell(app: &App, sample: &spacedeck::telemetry::HostSample) -> String {
+fn free_capacity_cell(app: &App, sample: &HostSample) -> String {
     let Some(row) = app.free_slots.get(&sample.host) else {
         return fleet_policy(app, sample).map_or_else(
             || "-".to_owned(),
@@ -897,7 +894,7 @@ fn free_capacity_cell(app: &App, sample: &spacedeck::telemetry::HostSample) -> S
                 format!(
                     "-/{} {}",
                     policy.effective,
-                    recovery_state_label(policy.recovery.state)
+                    app::recovery_state_label(policy.recovery.state)
                 )
             },
         );
@@ -913,14 +910,14 @@ fn free_capacity_cell(app: &App, sample: &spacedeck::telemetry::HostSample) -> S
         "{}/{} {}{}",
         row.free,
         policy.effective,
-        recovery_state_label(policy.recovery.state),
+        app::recovery_state_label(policy.recovery.state),
         if warning { " !" } else { "" }
     )
 }
 
 /// Precomputes job counts per host across all listed jobs for one draw pass.
-fn host_job_counts(app: &App) -> std::collections::BTreeMap<&str, usize> {
-    let mut counts = std::collections::BTreeMap::new();
+fn host_job_counts(app: &App) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
     if app.jobs_loaded {
         for job in &app.jobs {
             *counts.entry(job.host.as_str()).or_default() += 1;
@@ -930,11 +927,7 @@ fn host_job_counts(app: &App) -> std::collections::BTreeMap<&str, usize> {
 }
 
 /// Formats the job count for one host using precomputed job counts.
-fn fleet_job_count_with_counts(
-    app: &App,
-    host: &str,
-    counts: &std::collections::BTreeMap<&str, usize>,
-) -> String {
+fn fleet_job_count_with_counts(app: &App, host: &str, counts: &BTreeMap<&str, usize>) -> String {
     if !app.jobs_loaded {
         return "unknown".to_owned();
     }
@@ -973,7 +966,7 @@ fn fleet_selection_fact(app: &App) -> Option<String> {
         let _ = write!(fact, " — {error}");
     }
     if let Some(policy) = fleet_policy(app, sample) {
-        let _ = write!(fact, " — {}", capacity_policy_summary(policy));
+        let _ = write!(fact, " — {}", app::capacity_policy_summary(policy));
     }
     Some(fact)
 }
@@ -1010,7 +1003,7 @@ fn title_for(name: &str, app: &App, hint: &str) -> String {
     format!("{title} — {hint}")
 }
 
-fn memory(sample: &spacedeck::telemetry::HostSample) -> String {
+fn memory(sample: &HostSample) -> String {
     // Used, not available: an operator asks "how much is in use", and the probe
     // answers "how much is free", so the subtraction belongs here rather than in
     // the reader's head.
@@ -1024,7 +1017,7 @@ fn memory(sample: &spacedeck::telemetry::HostSample) -> String {
     }
 }
 
-fn disk(sample: &spacedeck::telemetry::HostSample) -> String {
+fn disk(sample: &HostSample) -> String {
     match (sample.disk_total_kb, sample.disk_available_kb) {
         (Some(total), Some(available)) if total > 0 => format!(
             "{}/{} GiB",
@@ -1035,7 +1028,7 @@ fn disk(sample: &spacedeck::telemetry::HostSample) -> String {
     }
 }
 
-fn gpus(sample: &spacedeck::telemetry::HostSample) -> String {
+fn gpus(sample: &HostSample) -> String {
     if sample.gpus.is_empty() {
         // A GPU-less host is a first-class member of a fleet, not an error;
         // a host whose GPU query failed established neither.
@@ -1049,7 +1042,7 @@ fn gpus(sample: &spacedeck::telemetry::HostSample) -> String {
         .gpus
         .iter()
         .map(|gpu| {
-            let memory = format_gpu_memory(gpu);
+            let memory = app::format_gpu_memory(gpu);
             let utilization = if gpu.utilization_unknown {
                 "?".to_owned()
             } else {
@@ -1155,7 +1148,7 @@ fn empty_jobs_message(app: &App) -> String {
 
 /// The Jobs table's rows: one per visible job, under a heading per manifest
 /// when grouped, coloured by outcome and reversed under the cursor.
-fn job_rows(app: &App, visible: &[&crate::ops::JobRow]) -> Vec<Row<'static>> {
+fn job_rows(app: &App, visible: &[&JobRow]) -> Vec<Row<'static>> {
     let palette = Palette::of(app);
     let mut rows: Vec<Row> = Vec::new();
     let mut last_manifest: Option<&str> = None;
@@ -1236,7 +1229,7 @@ fn draw_unreachable_hosts(
     frame: &mut Frame,
     area: Rect,
     app: &App,
-    hosts: &[crate::ops::CancelUnreachable],
+    hosts: &[CancelUnreachable],
     what: &str,
     stale: &str,
 ) -> Rect {
@@ -1840,7 +1833,7 @@ fn draw_run_fields(frame: &mut Frame, areas: &[Rect], app: &App) {
         extras[0],
     );
     frame.render_widget(
-        Paragraph::new(display_run_environment(
+        Paragraph::new(app::display_run_environment(
             app.face,
             &text(RunField::Env, &app.run_env),
         ))
@@ -1947,7 +1940,7 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
             let outcome = app.row_outcome(result);
             let exit = match (result.exit, outcome) {
                 (Some(code), _) => code.to_string(),
-                (None, Some(outcome)) => crate::app::status_word(outcome.status).to_owned(),
+                (None, Some(outcome)) => app::status_word(outcome.status).to_owned(),
                 (None, None) => "-".to_owned(),
             };
             let spans = run_output_spans(&result.output, output_cols);
@@ -1975,9 +1968,7 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
                 u16::try_from(
                     window
                         .iter()
-                        .map(|(_, row)| {
-                            unicode_width::UnicodeWidthStr::width(row.hosts.as_str()) + 1
-                        })
+                        .map(|(_, row)| UnicodeWidthStr::width(row.hosts.as_str()) + 1)
                         .max()
                         .unwrap_or(6)
                         .clamp(6, 24),
@@ -2003,10 +1994,10 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
 /// from the top until the cursor would fall below the pane, then scrolled so
 /// that the cursor row is the last one shown.
 fn visible_run_rows(
-    rows: &[crate::ops::RunRow],
+    rows: &[RunRow],
     visible_rows: usize,
     cursor: usize,
-) -> impl Iterator<Item = (usize, &crate::ops::RunRow)> {
+) -> impl Iterator<Item = (usize, &RunRow)> {
     let offset = cursor.saturating_sub(visible_rows.saturating_sub(1));
     rows.iter().enumerate().skip(offset).take(visible_rows)
 }
@@ -2153,7 +2144,7 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
 
 /// How many hosts a folded label names.
 fn host_count(label: &str) -> usize {
-    spacedeck::hostset::expand_rangeset(label).map_or(1, |hosts| hosts.len())
+    hostset::expand_rangeset(label).map_or(1, |hosts| hosts.len())
 }
 
 fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
@@ -2283,7 +2274,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     let mut spans = Vec::new();
     if let Some(input) = &app.input {
         let buffer = match &input.kind {
-            InputKind::Run(RunField::Env) => display_run_environment(app.face, &input.buffer),
+            InputKind::Run(RunField::Env) => app::display_run_environment(app.face, &input.buffer),
             _ => input.buffer.clone(),
         };
         // A newline typed into inline TOML is shown, not swallowed.
@@ -2357,7 +2348,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
         // a second row just to repeat the help.
         let used: usize = spans.iter().map(Span::width).sum();
         // A browser tab has nothing to quit, so its footer never offers `q`.
-        let browser = app.face == crate::app::Face::Browser;
+        let browser = app.face == app::Face::Browser;
         let full = match (
             matches!(app.view, View::Run | View::Sync | View::Config),
             browser,
@@ -2398,10 +2389,10 @@ fn job_age(id: &str, now_ms: Option<u64>) -> String {
     let Some(now) = now_ms else {
         return "-".to_owned();
     };
-    spacedeck::job::JobId::parse(id)
+    JobId::parse(id)
         .ok()
         .and_then(|id| id.age_seconds(now))
-        .map_or_else(|| "-".to_owned(), spacedeck::job::short_span)
+        .map_or_else(|| "-".to_owned(), job::short_span)
 }
 
 /// is is the text nobody is reading.

@@ -14,13 +14,40 @@ use std::fmt::Write as _;
 #[cfg(feature = "system")]
 use std::io::Write as _;
 #[cfg(feature = "system")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(feature = "system")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+#[cfg(feature = "system")]
+use std::time::SystemTime;
+#[cfg(feature = "system")]
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "system")]
+use crate::contract;
 use crate::contract::Summary;
+#[cfg(feature = "system")]
+use crate::paths;
+#[cfg(feature = "system")]
+use crate::statedir;
+#[cfg(feature = "system")]
+use crate::statedir::PruneReport;
+#[cfg(feature = "system")]
+use crate::statedir::StateLock;
+#[cfg(feature = "system")]
+use std::collections::VecDeque;
+#[cfg(feature = "system")]
+use std::env;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::io;
+#[cfg(feature = "system")]
+use std::io::ErrorKind;
+use std::path;
+#[cfg(feature = "system")]
+use std::process;
 
 /// Which interface performed the action.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -199,7 +226,7 @@ impl AuditEntry {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         Self {
-            schema: crate::contract::SCHEMA.to_owned(),
+            schema: contract::SCHEMA.to_owned(),
             id: record_id(at_unix_ms),
             at_unix_ms,
             at: rfc3339_utc(at_unix_ms / 1000),
@@ -345,7 +372,7 @@ impl AuditEntry {
 fn record_id(at_unix_ms: u64) -> String {
     use std::sync::atomic::{AtomicU16, Ordering};
     static TAIL: AtomicU16 = AtomicU16::new(0);
-    let salt = u16::try_from(std::process::id() & 0xffff).unwrap_or(0);
+    let salt = u16::try_from(process::id() & 0xffff).unwrap_or(0);
     let tail = TAIL.fetch_add(1, Ordering::Relaxed) ^ salt;
     format!("{at_unix_ms:x}-{tail:04x}")
 }
@@ -399,7 +426,7 @@ impl AuditLog {
     /// The conventional location, `~/.local/state/spacedeck/audit.jsonl`.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        let base = crate::paths::state_home()?;
+        let base = paths::state_home()?;
         Some(base.join("spacedeck").join("audit.jsonl"))
     }
 
@@ -443,7 +470,7 @@ impl AuditLog {
         &self,
         limit: usize,
         filter: &dyn Fn(&AuditEntry) -> bool,
-    ) -> std::io::Result<Vec<AuditEntry>> {
+    ) -> io::Result<Vec<AuditEntry>> {
         self.read_counted(limit, filter).map(|read| read.entries)
     }
 
@@ -460,10 +487,10 @@ impl AuditLog {
         &self,
         limit: usize,
         filter: &dyn Fn(&AuditEntry) -> bool,
-    ) -> std::io::Result<AuditRead> {
+    ) -> io::Result<AuditRead> {
         if limit > MAX_AUDIT_RESULTS {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
                 format!(
                     "history requests {limit} records, but the maximum retained result is \
                      {MAX_AUDIT_RESULTS}"
@@ -473,7 +500,7 @@ impl AuditLog {
         let Some(text) = self.snapshot()? else {
             return Ok(AuditRead::default());
         };
-        let mut entries = std::collections::VecDeque::new();
+        let mut entries = VecDeque::new();
         let retained_limit = limit;
         let mut skipped = 0usize;
         for line in text.lines().rev() {
@@ -484,7 +511,7 @@ impl AuditLog {
                 skipped = skipped.saturating_add(1);
                 continue;
             };
-            if entry.schema != crate::contract::SCHEMA {
+            if entry.schema != contract::SCHEMA {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
@@ -510,7 +537,7 @@ impl AuditLog {
     /// # Errors
     ///
     /// The underlying lock, read or state-read budget error.
-    pub fn count(&self, filter: &dyn Fn(&AuditEntry) -> bool) -> std::io::Result<AuditCount> {
+    pub fn count(&self, filter: &dyn Fn(&AuditEntry) -> bool) -> io::Result<AuditCount> {
         let Some(text) = self.snapshot()? else {
             return Ok(AuditCount::default());
         };
@@ -523,7 +550,7 @@ impl AuditLog {
                 count.skipped = count.skipped.saturating_add(1);
                 continue;
             };
-            if entry.schema != crate::contract::SCHEMA {
+            if entry.schema != contract::SCHEMA {
                 count.skipped = count.skipped.saturating_add(1);
                 continue;
             }
@@ -536,14 +563,11 @@ impl AuditLog {
 
     /// Takes a bounded, lock-consistent snapshot of the trail.
     #[cfg(feature = "system")]
-    fn snapshot(&self) -> std::io::Result<Option<String>> {
-        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
-        match crate::statedir::read_to_string_bounded(
-            &self.path,
-            crate::statedir::MAX_STATE_READ_BYTES,
-        ) {
+    fn snapshot(&self) -> io::Result<Option<String>> {
+        let _lock = StateLock::acquire(&self.path)?;
+        match statedir::read_to_string_bounded(&self.path, statedir::MAX_STATE_READ_BYTES) {
             Ok(text) => Ok(Some(text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -564,14 +588,14 @@ impl AuditLog {
         older_than_ms: u64,
         now_unix_ms: u64,
         dry_run: bool,
-    ) -> std::io::Result<crate::statedir::PruneReport> {
+    ) -> io::Result<PruneReport> {
         let floor = now_unix_ms.saturating_sub(older_than_ms);
-        crate::statedir::prune_lines(
+        statedir::prune_lines(
             &self.path,
             &|line| {
                 serde_json::from_str::<AuditEntry>(line)
                     .ok()
-                    .filter(|entry| entry.schema == crate::contract::SCHEMA)
+                    .filter(|entry| entry.schema == contract::SCHEMA)
                     .map(|entry| entry.at_unix_ms >= floor)
             },
             dry_run,
@@ -586,7 +610,7 @@ impl AuditLog {
     /// audit as worth reporting but not worth aborting a completed action over:
     /// the action already happened, and swallowing the error silently is what
     /// makes an audit trail untrustworthy.
-    pub fn append(&self, entry: &AuditEntry) -> std::io::Result<()> {
+    pub fn append(&self, entry: &AuditEntry) -> io::Result<()> {
         // Attribution is stamped here, at the one place a record is written,
         // rather than by each face before it calls. It used to live in the
         // server's own `record`, which is the only face that had it: a `run`
@@ -601,18 +625,18 @@ impl AuditLog {
         #[cfg(feature = "system")]
         let entry = &stamped(entry);
         if let Some(parent) = self.path.parent() {
-            crate::statedir::create_private_dir(parent)?;
+            statedir::create_private_dir(parent)?;
         }
-        let mut line = serde_json::to_string(entry)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut line =
+            serde_json::to_string(entry).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
         line.push('\n');
-        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
+        let _lock = StateLock::acquire(&self.path)?;
         // One write of one line, opened O_APPEND, so concurrent clients
         // interleave records rather than corrupting each other's. Owner-only,
         // for the same reason the target-side recipe sets `umask 077`: this
         // file is a record of every command run against the fleet, and a
         // shared `$HOME` is a case the inventory already contains.
-        let mut file = crate::statedir::open_private(&self.path, true)?;
+        let mut file = statedir::open_private(&self.path, true)?;
         file.write_all(line.as_bytes())?;
         // Audit records are the security trail, so an acknowledged append is
         // synchronously durable on the local filesystem. Telemetry accepts a
@@ -620,7 +644,7 @@ impl AuditLog {
         file.sync_all()?;
         drop(file);
         if let Some(parent) = self.path.parent() {
-            crate::statedir::sync_parent_dir(parent)?;
+            statedir::sync_parent_dir(parent)?;
         }
         Ok(())
     }
@@ -679,7 +703,7 @@ pub fn stamped(entry: &AuditEntry) -> AuditEntry {
 #[must_use]
 pub fn current_actor() -> String {
     // Literal names, so the generated environment reference can name both.
-    actor_from([std::env::var("USER").ok(), std::env::var("LOGNAME").ok()])
+    actor_from([env::var("USER").ok(), env::var("LOGNAME").ok()])
 }
 
 /// [`current_actor`] over an injected `[$USER, $LOGNAME]`, so the fallback
@@ -703,7 +727,7 @@ fn actor_from(candidates: [Option<String>; 2]) -> String {
 #[cfg(feature = "system")]
 pub(crate) fn local_hostname() -> String {
     for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
-        if let Ok(name) = std::fs::read_to_string(path) {
+        if let Ok(name) = fs::read_to_string(path) {
             let name = name.trim();
             if !name.is_empty() {
                 return name.to_owned();
@@ -766,14 +790,14 @@ pub enum Replay {
         /// The names of the environment variables it was given, never their values.
         env: Vec<String>,
         /// The script it ran, by path.
-        script: Option<std::path::PathBuf>,
+        script: Option<path::PathBuf>,
     },
     /// A `submit` of the manifest at this path, whose digest must still match.
     Submit {
         /// The host-set override the record carried, when it carried one.
         on: Option<String>,
         /// The manifest's path, as the record named it.
-        manifest: std::path::PathBuf,
+        manifest: path::PathBuf,
         /// The digest it had then: a file that has changed is a different
         /// submission, not a replay of this one.
         digest: String,
@@ -809,7 +833,7 @@ pub enum AuditLookupError {
         path: PathBuf,
         /// The underlying read failure.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 }
 
@@ -860,7 +884,7 @@ pub fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
                     .clone()
                     .ok_or_else(|| format!("record {} names no host set", entry.id))?
             };
-            let script = entry.script.clone().map(std::path::PathBuf::from);
+            let script = entry.script.clone().map(path::PathBuf::from);
             let argv = if script.is_some() {
                 Vec::new()
             } else {
@@ -890,7 +914,7 @@ pub fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
             };
             Ok(Replay::Submit {
                 on: entry.on.clone(),
-                manifest: std::path::PathBuf::from(path),
+                manifest: path::PathBuf::from(path),
                 digest,
             })
         }
@@ -925,7 +949,7 @@ pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, 
         let Ok(entry) = serde_json::from_str::<AuditEntry>(line) else {
             continue;
         };
-        if entry.schema != crate::contract::SCHEMA {
+        if entry.schema != contract::SCHEMA {
             continue;
         }
         if (actor.is_empty() || entry.actor == actor)

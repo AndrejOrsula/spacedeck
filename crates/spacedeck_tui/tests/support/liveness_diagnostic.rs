@@ -15,6 +15,8 @@ use ratatui::backend::TestBackend;
 use ratzilla::ratatui::Terminal;
 #[cfg(target_arch = "wasm32")]
 use ratzilla::ratatui::backend::TestBackend;
+use spacedeck_tui::app::Face;
+use spacedeck_tui::view;
 
 const JOB_ID: &str = "sd-01JQZ000000000000000000000";
 const HOST: &str = "target";
@@ -56,7 +58,7 @@ pub fn detail() -> App {
 pub fn native_rows(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("TestBackend");
     terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
+        .draw(|frame| view::draw(frame, app))
         .expect("draw fixture");
     let buffer = terminal.backend().buffer();
     (0..height)
@@ -95,6 +97,6 @@ fn base(view: View) -> App {
     app.view = view;
     app.now_ms = Some(1_700_000_000_000);
     app.theme = Theme::Mono;
-    app.face = spacedeck_tui::app::Face::Browser;
+    app.face = Face::Browser;
     app
 }

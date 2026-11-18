@@ -12,11 +12,36 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use spacedeck_core::inventory::Host;
-use spacedeck_core::job::JobStatus;
-use spacedeck_core::jobs::{CancelOutcome, JobClient, JobClientError, SubmitRequest};
+use base64::engine::general_purpose;
+use spacedeck_core::gang::{Admission, GangPlan};
+use spacedeck_core::inventory::{Host, Limits};
+use spacedeck_core::job::{JobId, JobStatus, PollReport};
+use spacedeck_core::jobs::{
+    CancelOutcome, JobClient, JobClientError, LaunchedGangRank, SubmitOrigin, SubmitRequest,
+};
 use spacedeck_core::manifest::{Manifest, RenderedCommand};
-use spacedeck_core::transport::LocalTransport;
+use spacedeck_core::ops::ReadBounds;
+use spacedeck_core::render::WireCommand;
+use spacedeck_core::run::{RunId, RunRecord, RunReleaseEvidence};
+use spacedeck_core::schedule::{
+    CoordinatedResumeError, DrainObserver, JobOutcome, PreparedSubmission,
+};
+use spacedeck_core::ssh::{SshConfigFile, SshTransport};
+use spacedeck_core::token::TokenAuthority;
+use spacedeck_core::transport::{
+    BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,
+};
+use spacedeck_core::{contract, job, jobs, launch, run, schedule};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{DirBuilder, Permissions};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Mutex, atomic};
+use std::{fs, io, iter, mem, process, slice, time as std_time};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::time;
 
 /// A host whose state root is a scratch directory rather than the real `$HOME`.
 struct Fixture {
@@ -27,9 +52,9 @@ struct Fixture {
 impl Fixture {
     fn new(name: &str, slots: u32) -> Self {
         let root = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-client-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+            .join(format!("spacedeck-client-{}-{name}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
         Self::at_root(root, slots)
     }
 
@@ -61,8 +86,8 @@ impl Fixture {
 impl Fixture {
     /// The job directory the recipe wrote, found by walking past the machine-id
     /// component the client derived.
-    fn job_dir(&self, id: &spacedeck_core::job::JobId) -> PathBuf {
-        std::fs::read_dir(&self.root)
+    fn job_dir(&self, id: &JobId) -> PathBuf {
+        fs::read_dir(&self.root)
             .unwrap()
             .flatten()
             .map(|e| e.path().join("jobs").join(id.to_string()))
@@ -71,8 +96,8 @@ impl Fixture {
     }
 
     /// Whether any job directory for `id` is still on disk.
-    fn job_dir_exists(&self, id: &spacedeck_core::job::JobId) -> bool {
-        std::fs::read_dir(&self.root)
+    fn job_dir_exists(&self, id: &JobId) -> bool {
+        fs::read_dir(&self.root)
             .unwrap()
             .flatten()
             .any(|e| e.path().join("jobs").join(id.to_string()).exists())
@@ -81,7 +106,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -93,11 +118,7 @@ fn request(argv: &[&str]) -> SubmitRequest {
     }
 }
 
-async fn await_terminal(
-    client: &JobClient<'_>,
-    host: &Host,
-    id: &spacedeck_core::job::JobId,
-) -> JobStatus {
+async fn await_terminal(client: &JobClient<'_>, host: &Host, id: &JobId) -> JobStatus {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last = JobStatus::Launching;
     while Instant::now() < deadline {
@@ -105,7 +126,7 @@ async fn await_terminal(
         if last.is_terminal() {
             return last;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     last
 }
@@ -142,7 +163,7 @@ async fn submit_claims_a_slot_and_the_supervisor_gives_it_back() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut free = client.occupancy(&fixture.host).await.unwrap().free();
     while free != 2 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
         free = client.occupancy(&fixture.host).await.unwrap().free();
     }
     assert_eq!(free, 2, "the supervisor did not release the lease");
@@ -150,27 +171,20 @@ async fn submit_claims_a_slot_and_the_supervisor_gives_it_back() {
     let meta = client.meta(&fixture.host, &id).await.unwrap();
     assert_eq!(meta.job_id, id);
     assert_eq!(meta.host, "sandbox");
-    assert_eq!(meta.schema, spacedeck_core::contract::SCHEMA);
+    assert_eq!(meta.schema, contract::SCHEMA);
 
     // The field exists so an older client can refuse a newer layout, and
     // nothing read it until now: a record from a contract this client does not
     // speak is refused rather than interpreted with today's meanings.
     let meta_path = fixture.job_dir(&id).join("meta.json");
-    let text = std::fs::read_to_string(&meta_path).unwrap();
-    std::fs::write(
-        &meta_path,
-        text.replace(spacedeck_core::contract::SCHEMA, "spacedeck/v99"),
-    )
-    .unwrap();
+    let text = fs::read_to_string(&meta_path).unwrap();
+    fs::write(&meta_path, text.replace(contract::SCHEMA, "spacedeck/v99")).unwrap();
     let refused = client.meta(&fixture.host, &id).await;
     assert!(
-        matches!(
-            refused,
-            Err(spacedeck_core::jobs::JobClientError::SchemaMismatch { .. })
-        ),
+        matches!(refused, Err(jobs::JobClientError::SchemaMismatch { .. })),
         "{refused:?}"
     );
-    std::fs::write(&meta_path, text).unwrap();
+    fs::write(&meta_path, text).unwrap();
     assert_eq!(meta.slots.len(), 1);
     assert!(
         meta.submitted_at.starts_with("20") && meta.submitted_at.ends_with('Z'),
@@ -188,7 +202,8 @@ async fn one_listing_answers_for_every_face() {
     // the hosts one at a time. What this pins is the reconciled behaviour they
     // all get now — the part a face could quietly drift from again.
     use spacedeck_core::launch::PollScope;
-    use spacedeck_core::listing::{Retention, UnreachableHost, list_jobs};
+    use spacedeck_core::listing;
+    use spacedeck_core::listing::{Retention, UnreachableHost};
 
     let fixture = Fixture::new("listing", 4);
     let transport = LocalTransport::new().with_unreachable("gone");
@@ -210,7 +225,7 @@ async fn one_listing_answers_for_every_face() {
 
     // Active means what is running. A job that exited a moment before the poll
     // is still in the index and is not.
-    let active = list_jobs(&client, &hosts, PollScope::Active, 4, Retention::Skip).await;
+    let active = listing::list_jobs(&client, &hosts, PollScope::Active, 4, Retention::Skip).await;
     let ids: Vec<String> = active.rows.iter().map(|r| r.job_id.to_string()).collect();
     assert!(ids.contains(&long.to_string()), "{ids:?}");
     assert!(
@@ -220,7 +235,7 @@ async fn one_listing_answers_for_every_face() {
     assert!(active.unreachable.is_empty(), "{:?}", active.unreachable);
 
     // All means the directories, finished ones included.
-    let all = list_jobs(&client, &hosts, PollScope::All, 4, Retention::Skip).await;
+    let all = listing::list_jobs(&client, &hosts, PollScope::All, 4, Retention::Skip).await;
     let ids: Vec<String> = all.rows.iter().map(|r| r.job_id.to_string()).collect();
     assert!(
         ids.contains(&long.to_string()) && ids.contains(&short.to_string()),
@@ -246,7 +261,7 @@ async fn one_listing_answers_for_every_face() {
     // jobs yet, which answers.
     let mut absent = fixture.host.clone();
     absent.name = "gone".to_owned();
-    let mixed = list_jobs(
+    let mixed = listing::list_jobs(
         &client,
         &[fixture.host.clone(), absent],
         PollScope::Active,
@@ -289,11 +304,11 @@ async fn a_half_written_record_is_not_a_missing_job() {
         JobStatus::Exited(0)
     );
     let meta_path = fixture.job_dir(&id).join("meta.json");
-    let whole = std::fs::read_to_string(&meta_path).unwrap();
+    let whole = fs::read_to_string(&meta_path).unwrap();
     assert!(client.meta(&fixture.host, &id).await.is_ok());
 
     // Half of it, which is what a partial write leaves behind.
-    std::fs::write(&meta_path, &whole[..whole.len() / 2]).unwrap();
+    fs::write(&meta_path, &whole[..whole.len() / 2]).unwrap();
     match client.meta(&fixture.host, &id).await {
         Err(JobClientError::CorruptMetadata { id: reported, .. }) => {
             assert_eq!(reported, id.to_string());
@@ -306,7 +321,7 @@ async fn a_half_written_record_is_not_a_missing_job() {
     // `cat` of this file was indistinguishable from "no meta.json" and a job
     // that is there was reported gone. Absence is now an exit status that
     // file contents cannot produce.
-    std::fs::write(&meta_path, "spacedeck-meta=absent\n").unwrap();
+    fs::write(&meta_path, "spacedeck-meta=absent\n").unwrap();
     match client.meta(&fixture.host, &id).await {
         Err(JobClientError::CorruptMetadata { id: reported, .. }) => {
             assert_eq!(reported, id.to_string());
@@ -317,7 +332,7 @@ async fn a_half_written_record_is_not_a_missing_job() {
     }
 
     // And nothing there is still nothing there.
-    std::fs::remove_file(&meta_path).unwrap();
+    fs::remove_file(&meta_path).unwrap();
     assert!(matches!(
         client.meta(&fixture.host, &id).await,
         Err(JobClientError::NoSuchJob { .. })
@@ -347,8 +362,8 @@ async fn an_unreadable_record_is_not_a_missing_job() {
     );
     let job_dir = fixture.job_dir(&id);
     let meta_path = job_dir.join("meta.json");
-    let mode = |path: &std::path::Path, bits: u32| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    let mode = |path: &Path, bits: u32| {
+        fs::set_permissions(path, Permissions::from_mode(bits)).unwrap();
     };
 
     mode(&meta_path, 0o000);
@@ -380,7 +395,7 @@ async fn an_unreadable_record_is_not_a_missing_job() {
     // cannot be reached rather than a job that never existed, and a lost-job
     // reclaim must not take it as nothing to do.
     mode(&fixture.root, 0o600);
-    let root_user = std::fs::metadata(&meta_path).is_ok();
+    let root_user = fs::metadata(&meta_path).is_ok();
     let above = client.meta(&fixture.host, &id).await;
     let reclaim = client.reclaim_lost(&fixture.host, &id).await;
     mode(&fixture.root, 0o700);
@@ -401,18 +416,18 @@ async fn an_unreadable_record_is_not_a_missing_job() {
     // way; a path component that exists and is not a directory is damage to
     // report, not absence.
     let moved = job_dir.with_extension("moved");
-    std::fs::rename(&job_dir, &moved).unwrap();
-    std::fs::write(&job_dir, b"not a directory").unwrap();
+    fs::rename(&job_dir, &moved).unwrap();
+    fs::write(&job_dir, b"not a directory").unwrap();
     let blocked = client.meta(&fixture.host, &id).await;
-    std::fs::remove_file(&job_dir).unwrap();
-    std::fs::rename(&moved, &job_dir).unwrap();
+    fs::remove_file(&job_dir).unwrap();
+    fs::rename(&moved, &job_dir).unwrap();
     assert!(
         matches!(blocked, Err(JobClientError::CorruptMetadata { .. })),
         "a record behind a non-directory path component is not a missing job: {blocked:?}"
     );
 
     assert!(client.meta(&fixture.host, &id).await.is_ok());
-    std::fs::remove_file(&meta_path).unwrap();
+    fs::remove_file(&meta_path).unwrap();
     assert!(matches!(
         client.meta(&fixture.host, &id).await,
         Err(JobClientError::NoSuchJob { .. })
@@ -430,7 +445,8 @@ async fn the_listing_collects_what_the_retention_window_has_released() {
     // bounds. It now travels with the listing every face calls, and this is
     // the test that it actually deletes something.
     use spacedeck_core::launch::PollScope;
-    use spacedeck_core::listing::{Retention, list_jobs};
+    use spacedeck_core::listing;
+    use spacedeck_core::listing::Retention;
 
     let fixture = Fixture::new("retention", 2);
     let transport = LocalTransport::new();
@@ -459,7 +475,7 @@ async fn the_listing_collects_what_the_retention_window_has_released() {
     // runs through one: the recipe under test is shell, and the fixture is a
     // real directory.
     let old_dir = fixture.job_dir(&old);
-    let status = std::process::Command::new("touch")
+    let status = Command::new("touch")
         .arg("-d")
         .arg("10 days ago")
         .arg(old_dir.join("ended"))
@@ -468,14 +484,15 @@ async fn the_listing_collects_what_the_retention_window_has_released() {
     assert!(status.success(), "the fixture could not be aged");
 
     // Retention off sweeps nothing, whatever the ages are.
-    let untouched = list_jobs(&client, &hosts, PollScope::All, 4, Retention::Days(0)).await;
+    let untouched =
+        listing::list_jobs(&client, &hosts, PollScope::All, 4, Retention::Days(0)).await;
     assert!(untouched.prune_failed.is_empty());
     assert!(
         old_dir.is_dir(),
         "`days = 0` is retention off, not delete all"
     );
 
-    let swept = list_jobs(&client, &hosts, PollScope::All, 4, Retention::Days(1)).await;
+    let swept = listing::list_jobs(&client, &hosts, PollScope::All, 4, Retention::Days(1)).await;
     assert!(swept.prune_failed.is_empty(), "{:?}", swept.prune_failed);
     assert!(
         !old_dir.is_dir(),
@@ -494,20 +511,17 @@ async fn the_listing_collects_what_the_retention_window_has_released() {
 /// Delegates to [`LocalTransport`] and counts every command it carries.
 struct CountingLocal {
     inner: LocalTransport,
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
-impl spacedeck_core::transport::Transport for CountingLocal {
+impl Transport for CountingLocal {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.calls.fetch_add(1, atomic::Ordering::SeqCst);
         self.inner.exec(host, command, stdin)
     }
 }
@@ -537,7 +551,7 @@ async fn legacy_prune_reads_candidate_metadata_in_one_batch() {
             await_terminal(&submitter, &fixture.host, id).await,
             JobStatus::Exited(0)
         );
-        let aged = std::process::Command::new("touch")
+        let aged = Command::new("touch")
             .arg("-d")
             .arg("10 days ago")
             .arg(fixture.job_dir(id).join("ended"))
@@ -548,7 +562,7 @@ async fn legacy_prune_reads_candidate_metadata_in_one_batch() {
 
     let transport = CountingLocal {
         inner: LocalTransport::new(),
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
     let removed = client.prune(&fixture.host, 1).await.unwrap();
@@ -558,7 +572,7 @@ async fn legacy_prune_reads_candidate_metadata_in_one_batch() {
     }
     // Probe, candidate scan, one metadata batch, one removal batch.
     assert_eq!(
-        transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+        transport.calls.load(atomic::Ordering::SeqCst),
         4,
         "legacy prune read candidate metadata one exec at a time"
     );
@@ -605,18 +619,18 @@ async fn resume_reads_launched_point_metadata_in_one_batch() {
 
     let transport = CountingLocal {
         inner: LocalTransport::new(),
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
     let read = client
-        .jobs_of_manifest_counted(std::slice::from_ref(&fixture.host), "resume-batched", 1)
+        .jobs_of_manifest_counted(slice::from_ref(&fixture.host), "resume-batched", 1)
         .await;
     assert!(read.unreachable.is_empty(), "{:?}", read.unreachable);
     assert!(read.unreadable.is_empty(), "{:?}", read.unreadable);
     let mut found: Vec<String> = read
         .jobs
         .iter()
-        .map(|(_, meta, _)| meta.job_id.to_string())
+        .map(|job| job.meta.job_id.to_string())
         .collect();
     let mut expected: Vec<String> = ids.iter().map(ToString::to_string).collect();
     found.sort();
@@ -624,7 +638,7 @@ async fn resume_reads_launched_point_metadata_in_one_batch() {
     assert_eq!(found, expected);
     // Probe, poll, one metadata batch.
     assert_eq!(
-        transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+        transport.calls.load(atomic::Ordering::SeqCst),
         3,
         "resume read launched-point metadata one exec at a time"
     );
@@ -651,7 +665,7 @@ async fn run_authority_prune_reads_legacy_metadata_in_one_batch() {
             await_terminal(&submitter, &fixture.host, id).await,
             JobStatus::Exited(0)
         );
-        let aged = std::process::Command::new("touch")
+        let aged = Command::new("touch")
             .arg("-d")
             .arg("10 days ago")
             .arg(fixture.job_dir(id).join("ended"))
@@ -662,7 +676,7 @@ async fn run_authority_prune_reads_legacy_metadata_in_one_batch() {
 
     let transport = CountingLocal {
         inner: LocalTransport::new(),
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
     let hosts = [fixture.host.clone()];
@@ -676,7 +690,7 @@ async fn run_authority_prune_reads_legacy_metadata_in_one_batch() {
     }
     // Probe, candidate scan, one metadata batch, one removal batch.
     assert_eq!(
-        transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+        transport.calls.load(atomic::Ordering::SeqCst),
         4,
         "the run-authority sweep read legacy metadata one exec at a time"
     );
@@ -695,10 +709,10 @@ async fn prune_preserves_a_quiescent_coordinated_job_with_a_held_permit() {
     create_prune_environment(&env_root);
 
     let transport = IsolatedPruneLocal {
-        inner: std::sync::Arc::new(explicit_local_host_transport()),
+        inner: Arc::new(explicit_local_host_transport()),
         root: env_root,
         authority_locator: fixture.host.name.clone(),
-        authority_contacts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        authority_contacts: Arc::new(AtomicUsize::new(0)),
     };
     let client = JobClient::new(&transport);
     let hosts = vec![fixture.host.clone()];
@@ -707,17 +721,17 @@ async fn prune_preserves_a_quiescent_coordinated_job_with_a_held_permit() {
     let job_dir = fixture.job_dir(&job_id);
     let machine_dir = job_dir
         .parent()
-        .and_then(std::path::Path::parent)
+        .and_then(Path::parent)
         .expect("job directory has no machine directory");
     assert!(
         !machine_dir
-            .join(spacedeck_core::job::ACTIVE_DIR)
+            .join(job::ACTIVE_DIR)
             .join(job_id.to_string())
             .exists(),
         "terminal job remained in the active index"
     );
     let meta_path = job_dir.join("meta.json");
-    let metadata_before = std::fs::read(&meta_path).expect("coordinated job metadata missing");
+    let metadata_before = fs::read(&meta_path).expect("coordinated job metadata missing");
     let meta = client.meta(&fixture.host, &job_id).await.unwrap();
     assert_eq!(meta.run_id.as_ref(), Some(&run_id));
 
@@ -734,7 +748,7 @@ async fn prune_preserves_a_quiescent_coordinated_job_with_a_held_permit() {
     assert_eq!(permit_before.host, fixture.host.name);
     assert_eq!(permit_before.state, RunPermitState::Submitted);
 
-    let age = std::process::Command::new("touch")
+    let age = Command::new("touch")
         .arg("-d")
         .arg("10 days ago")
         .arg(job_dir.join("ended"))
@@ -759,7 +773,7 @@ async fn prune_preserves_a_quiescent_coordinated_job_with_a_held_permit() {
         "low-level prune removed a held coordinated job: {prune_outcome:?}"
     );
     assert_eq!(
-        std::fs::read(&meta_path).expect("prune removed coordinated metadata"),
+        fs::read(&meta_path).expect("prune removed coordinated metadata"),
         metadata_before,
         "prune changed the held job evidence"
     );
@@ -790,12 +804,11 @@ async fn prune_preserves_a_quiescent_coordinated_job_with_a_held_permit() {
 async fn submit_quiescent_prune_job(
     client: &JobClient<'_>,
     fixture: &Fixture,
-    authority: &spacedeck_core::token::TokenAuthority,
+    authority: &TokenAuthority,
     hosts: &[Host],
-) -> (spacedeck_core::run::RunId, spacedeck_core::job::JobId) {
-    use spacedeck_core::schedule::{
-        SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
-    };
+) -> (RunId, JobId) {
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::SubmittedSubmission;
 
     let manifest_text = r#"
 [manifest]
@@ -810,15 +823,16 @@ seed = ["only"]
 command = ["sh", "-c", "sleep 2; exit 0"]
 "#;
     let resolve = |_: &str| Ok(hosts.to_vec());
-    let limits = spacedeck_core::inventory::Limits::default();
-    let prepared = prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
-    let submitted = submit_prepared_with_run_authority(
+    let limits = Limits::default();
+    let prepared =
+        schedule::prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
+    let submitted = schedule::submit_prepared_with_run_authority(
         client,
         &prepared,
-        &spacedeck_core::schedule::SubmitOptions::default(),
+        &schedule::SubmitOptions::default(),
         authority,
         hosts,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -842,20 +856,21 @@ command = ["sh", "-c", "sleep 2; exit 0"]
 
 async fn submit_successful_selector_run(
     client: &JobClient<'_>,
-    prepared: &spacedeck_core::schedule::PreparedSubmission,
-    options: &spacedeck_core::schedule::SubmitOptions,
-    authority: &spacedeck_core::token::TokenAuthority,
+    prepared: &PreparedSubmission,
+    options: &schedule::SubmitOptions,
+    authority: &TokenAuthority,
     hosts: &[Host],
-) -> spacedeck_core::run::RunId {
-    use spacedeck_core::schedule::{SubmittedSubmission, submit_prepared_with_run_authority};
+) -> RunId {
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::SubmittedSubmission;
 
-    let submitted = submit_prepared_with_run_authority(
+    let submitted = schedule::submit_prepared_with_run_authority(
         client,
         prepared,
         options,
         authority,
         hosts,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -873,7 +888,8 @@ async fn submit_successful_selector_run(
 #[tokio::test]
 async fn coordinated_prune_requires_authority_then_releases_only_its_exact_members() {
     use spacedeck_core::launch::PollScope;
-    use spacedeck_core::listing::{Retention, list_jobs_with_run_authority};
+    use spacedeck_core::listing;
+    use spacedeck_core::listing::Retention;
     use spacedeck_core::run::RunPermitState;
 
     let mut alpha_owner = ResumeCapFixture::new("prune-authority-alpha", 2);
@@ -889,20 +905,20 @@ async fn coordinated_prune_requires_authority_then_releases_only_its_exact_membe
     let env_root = alpha.root.join("isolated-environment");
     create_prune_environment(&env_root);
 
-    let (alpha_poll_tx, _alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
-    let poll_transport = std::sync::Arc::new(ResumeCapPollTrace {
+    let (alpha_poll_tx, _alpha_poll_rx) = mpsc::unbounded_channel();
+    let poll_transport = Arc::new(ResumeCapPollTrace {
         inner: explicit_local_host_transport(),
-        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
-        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_unavailable: AtomicBool::new(false),
+        gated_alpha_polls: AtomicUsize::new(0),
         alpha_poll: alpha_poll_tx,
-        continue_poll: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        continue_poll: Arc::new(Semaphore::new(0)),
     });
-    let authority_contacts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let authority_contacts = Arc::new(AtomicUsize::new(0));
     let transport = IsolatedPruneLocal {
-        inner: poll_transport.clone(),
+        inner: Arc::<ResumeCapPollTrace>::clone(&poll_transport),
         root: env_root,
         authority_locator: beta.host.name.clone(),
-        authority_contacts: authority_contacts.clone(),
+        authority_contacts: Arc::clone(&authority_contacts),
     };
     let client = JobClient::new(&transport);
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -977,11 +993,11 @@ async fn coordinated_prune_requires_authority_then_releases_only_its_exact_membe
 
     // Retention::Skip lists both rows without consulting even a malformed
     // authority or issuing any run-sidecar command.
-    authority_contacts.store(0, std::sync::atomic::Ordering::Release);
+    authority_contacts.store(0, atomic::Ordering::Release);
     for supplied_authority in [None, Some(&changed_authority)] {
-        let listing = list_jobs_with_run_authority(
+        let listing = listing::list_jobs_with_run_authority(
             &client,
-            std::slice::from_ref(&alpha.host),
+            slice::from_ref(&alpha.host),
             PollScope::All,
             2,
             Retention::Skip,
@@ -1000,7 +1016,7 @@ async fn coordinated_prune_requires_authority_then_releases_only_its_exact_membe
         );
         assert!(listing.prune_failed.is_empty(), "{listing:?}");
         assert_eq!(
-            authority_contacts.load(std::sync::atomic::Ordering::Acquire),
+            authority_contacts.load(atomic::Ordering::Acquire),
             0,
             "Retention::Skip contacted run authority"
         );
@@ -1010,7 +1026,7 @@ async fn coordinated_prune_requires_authority_then_releases_only_its_exact_membe
     // remains available as the configured sidecar authority.
     poll_transport
         .alpha_unavailable
-        .store(true, std::sync::atomic::Ordering::Release);
+        .store(true, atomic::Ordering::Release);
     let uncertain = client
         .prune_with_run_authority(&alpha.host, 1, Some(&authority), &hosts)
         .await;
@@ -1022,7 +1038,7 @@ async fn coordinated_prune_requires_authority_then_releases_only_its_exact_membe
     );
     poll_transport
         .alpha_unavailable
-        .store(false, std::sync::atomic::Ordering::Release);
+        .store(false, atomic::Ordering::Release);
     assert_held_prune_evidence(
         &client,
         &authority,
@@ -1087,19 +1103,19 @@ async fn coordinated_prune_still_requires_fresh_diagnostics_for_released_permits
     let fixture = fixture_owner.fixture();
     let env_root = fixture.root.join("isolated-environment");
     create_prune_environment(&env_root);
-    let (alpha_poll_tx, _alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
-    let poll_transport = std::sync::Arc::new(ResumeCapPollTrace {
+    let (alpha_poll_tx, _alpha_poll_rx) = mpsc::unbounded_channel();
+    let poll_transport = Arc::new(ResumeCapPollTrace {
         inner: explicit_local_host_transport(),
-        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
-        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_unavailable: AtomicBool::new(false),
+        gated_alpha_polls: AtomicUsize::new(0),
         alpha_poll: alpha_poll_tx,
-        continue_poll: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        continue_poll: Arc::new(Semaphore::new(0)),
     });
     let transport = IsolatedPruneLocal {
-        inner: poll_transport.clone(),
+        inner: Arc::<ResumeCapPollTrace>::clone(&poll_transport),
         root: env_root,
         authority_locator: fixture.host.name.clone(),
-        authority_contacts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        authority_contacts: Arc::new(AtomicUsize::new(0)),
     };
     let client = JobClient::new(&transport);
     let hosts = vec![fixture.host.clone()];
@@ -1127,13 +1143,13 @@ async fn coordinated_prune_still_requires_fresh_diagnostics_for_released_permits
             &job_id
         )
         .await,
-        spacedeck_core::run::RunPermitState::Released
+        run::RunPermitState::Released
     );
     age_prune_job(&job_dir);
 
     poll_transport
         .alpha_unavailable
-        .store(true, std::sync::atomic::Ordering::Release);
+        .store(true, atomic::Ordering::Release);
     let uncertain = client
         .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
         .await;
@@ -1145,7 +1161,7 @@ async fn coordinated_prune_still_requires_fresh_diagnostics_for_released_permits
     );
     poll_transport
         .alpha_unavailable
-        .store(false, std::sync::atomic::Ordering::Release);
+        .store(false, atomic::Ordering::Release);
     assert!(job_dir.is_dir(), "uncertain poll deleted the released job");
     assert_eq!(
         read_prune_permit(
@@ -1157,7 +1173,7 @@ async fn coordinated_prune_still_requires_fresh_diagnostics_for_released_permits
             &job_id
         )
         .await,
-        spacedeck_core::run::RunPermitState::Released
+        run::RunPermitState::Released
     );
 
     assert_eq!(
@@ -1178,18 +1194,14 @@ async fn coordinated_prune_still_requires_fresh_diagnostics_for_released_permits
 /// `connect_timeout` edit changes an SSH transport's, so the authority pin
 /// changes while the authority store stays the same.
 struct ApprovalPolicyFlip {
-    inner: std::sync::Arc<dyn spacedeck_core::transport::Transport>,
-    changed: std::sync::atomic::AtomicBool,
+    inner: Arc<dyn Transport>,
+    changed: AtomicBool,
 }
 
-impl spacedeck_core::transport::Transport for ApprovalPolicyFlip {
-    fn approval_identity(
-        &self,
-        host: &Host,
-    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
-        let mut identity =
-            spacedeck_core::transport::Transport::approval_identity(self.inner.as_ref(), host)?;
-        if self.changed.load(std::sync::atomic::Ordering::SeqCst)
+impl Transport for ApprovalPolicyFlip {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        let mut identity = Transport::approval_identity(self.inner.as_ref(), host)?;
+        if self.changed.load(atomic::Ordering::SeqCst)
             && let Some(object) = identity.as_object_mut()
         {
             object.insert("fixture_policy".to_owned(), serde_json::json!("changed"));
@@ -1200,12 +1212,9 @@ impl spacedeck_core::transport::Transport for ApprovalPolicyFlip {
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a spacedeck_core::render::WireCommand,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
-    > {
-        spacedeck_core::transport::Transport::wire_command_for(self.inner.as_ref(), host, wire)
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+        Transport::wire_command_for(self.inner.as_ref(), host, wire)
     }
 
     fn exec<'a>(
@@ -1213,11 +1222,8 @@ impl spacedeck_core::transport::Transport for ApprovalPolicyFlip {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
-        spacedeck_core::transport::Transport::exec(self.inner.as_ref(), host, command, stdin)
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Transport::exec(self.inner.as_ref(), host, command, stdin)
     }
 }
 
@@ -1239,23 +1245,23 @@ async fn coordinated_prune_ages_out_released_members_of_a_run_pinned_to_an_earli
     let fixture = fixture_owner.fixture();
     let env_root = fixture.root.join("isolated-environment");
     create_prune_environment(&env_root);
-    let (alpha_poll_tx, _alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
-    let poll_transport = std::sync::Arc::new(ResumeCapPollTrace {
+    let (alpha_poll_tx, _alpha_poll_rx) = mpsc::unbounded_channel();
+    let poll_transport = Arc::new(ResumeCapPollTrace {
         inner: explicit_local_host_transport(),
-        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
-        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_unavailable: AtomicBool::new(false),
+        gated_alpha_polls: AtomicUsize::new(0),
         alpha_poll: alpha_poll_tx,
-        continue_poll: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        continue_poll: Arc::new(Semaphore::new(0)),
     });
-    let flip = std::sync::Arc::new(ApprovalPolicyFlip {
+    let flip = Arc::new(ApprovalPolicyFlip {
         inner: poll_transport,
-        changed: std::sync::atomic::AtomicBool::new(false),
+        changed: AtomicBool::new(false),
     });
     let transport = IsolatedPruneLocal {
-        inner: flip.clone(),
+        inner: Arc::<ApprovalPolicyFlip>::clone(&flip),
         root: env_root,
         authority_locator: fixture.host.name.clone(),
-        authority_contacts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        authority_contacts: Arc::new(AtomicUsize::new(0)),
     };
     let client = JobClient::new(&transport);
     let hosts = vec![fixture.host.clone()];
@@ -1278,8 +1284,7 @@ async fn coordinated_prune_ages_out_released_members_of_a_run_pinned_to_an_earli
     let held_dir = fixture.job_dir(&held_job);
     age_prune_job(&released_dir);
 
-    flip.changed
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    flip.changed.store(true, atomic::Ordering::SeqCst);
     let fenced = client
         .read_run_with_authority(Some(&authority), &hosts, "prune-released", &released_run)
         .await;
@@ -1320,12 +1325,11 @@ async fn coordinated_prune_ages_out_released_members_of_a_run_pinned_to_an_earli
             &held_job
         )
         .await,
-        spacedeck_core::run::RunPermitState::Released,
+        run::RunPermitState::Released,
         "the re-pinned run does not read under the changed transport"
     );
 
-    flip.changed
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    flip.changed.store(false, atomic::Ordering::SeqCst);
     let earlier = client
         .read_run_with_authority(Some(&authority), &hosts, "prune-held", &held_run)
         .await;
@@ -1562,19 +1566,19 @@ async fn an_unreachable_host_is_an_error_and_not_a_lost_job() {
 /// on the final report.
 #[derive(Default)]
 struct Recorder {
-    placed: std::sync::Mutex<Vec<String>>,
-    finished: std::sync::Mutex<Vec<String>>,
+    placed: Mutex<Vec<String>>,
+    finished: Mutex<Vec<String>>,
 }
 
-impl spacedeck_core::schedule::DrainObserver for Recorder {
-    fn placed(&self, outcome: &spacedeck_core::schedule::JobOutcome) {
+impl DrainObserver for Recorder {
+    fn placed(&self, outcome: &JobOutcome) {
         self.placed
             .lock()
             .unwrap()
             .push(outcome.tag.clone().unwrap_or_default());
     }
 
-    fn finished(&self, outcome: &spacedeck_core::schedule::JobOutcome) {
+    fn finished(&self, outcome: &JobOutcome) {
         self.finished
             .lock()
             .unwrap()
@@ -1584,7 +1588,8 @@ impl spacedeck_core::schedule::DrainObserver for Recorder {
 
 #[tokio::test]
 async fn draining_a_matrix_runs_every_point_and_respects_the_parallelism_cap() {
-    use spacedeck_core::schedule::{DrainOptions, drain};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::DrainOptions;
 
     let mut fixture_owner = ResumeCapFixture::new("drain", 2);
     let fixture = fixture_owner.fixture();
@@ -1617,7 +1622,7 @@ tag = "s{seed}"
         ..DrainOptions::default()
     };
     let hosts = vec![fixture.host.clone()];
-    let report = drain(&client, &hosts, &manifest, &planned, &options, &recorder)
+    let report = schedule::drain(&client, &hosts, &manifest, &planned, &options, &recorder)
         .await
         .unwrap();
 
@@ -1659,7 +1664,8 @@ tag = "s{seed}"
 
 #[tokio::test]
 async fn every_drained_job_renders_its_own_id_and_not_a_placeholder() {
-    use spacedeck_core::schedule::{DrainOptions, drain};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::DrainOptions;
 
     // `{job_id}` is a documented template built-in, and the reason it exists is
     // collision-free artifact paths. The drain loop used to render it against
@@ -1698,7 +1704,7 @@ command = ["sh", "-c", "echo id={job_id} tag={tag}"]
         ..DrainOptions::default()
     };
     let hosts = vec![fixture.host.clone()];
-    let report = drain(&client, &hosts, &manifest, &planned, &options, &recorder)
+    let report = schedule::drain(&client, &hosts, &manifest, &planned, &options, &recorder)
         .await
         .unwrap();
     assert_eq!(report.finished.len(), 3, "{:?}", report.unplaced);
@@ -1752,7 +1758,7 @@ async fn one_poll_carries_every_label_so_listing_costs_no_extra_round_trips() {
 
     // One poll. Not one per job.
     let report = client
-        .poll_scoped(&fixture.host, &[], spacedeck_core::launch::PollScope::All)
+        .poll_scoped(&fixture.host, &[], launch::PollScope::All)
         .await
         .unwrap();
 
@@ -1784,7 +1790,7 @@ async fn one_poll_carries_every_label_so_listing_costs_no_extra_round_trips() {
         .await
         .unwrap();
     let report = client
-        .poll_scoped(&fixture.host, &[], spacedeck_core::launch::PollScope::All)
+        .poll_scoped(&fixture.host, &[], launch::PollScope::All)
         .await
         .unwrap();
     let observation = report.jobs.iter().find(|j| j.id == plain).unwrap();
@@ -1870,12 +1876,13 @@ async fn zero_slot_jobs_are_capped_because_nothing_else_counts_them() {
         )
         .await
         .expect("no cap means no cap");
-    std::fs::write(&release, b"").unwrap();
+    fs::write(&release, b"").unwrap();
 }
 
 #[tokio::test]
 async fn a_drain_never_exceeds_a_host_s_capacity() {
-    use spacedeck_core::schedule::{DrainOptions, SilentObserver, drain};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{DrainOptions, SilentObserver};
 
     // One slot, three jobs: the queue must serialise rather than overcommit.
     let fixture = Fixture::new("serial", 1);
@@ -1911,7 +1918,7 @@ SD_MARK = {marker:?}
         ..DrainOptions::default()
     };
     let hosts = vec![fixture.host.clone()];
-    let report = drain(
+    let report = schedule::drain(
         &client,
         &hosts,
         &manifest,
@@ -1936,7 +1943,8 @@ SD_MARK = {marker:?}
 
 #[tokio::test]
 async fn max_parallel_is_the_number_of_jobs_that_actually_run() {
-    use spacedeck_core::schedule::{DrainOptions, SilentObserver, drain};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{DrainOptions, SilentObserver};
 
     // Regression: `in_flight` grows on each placement, so a loop that also
     // counted a local `placed` halved the cap — max_parallel = 4 ran two.
@@ -1968,7 +1976,7 @@ tag = "s{seed}"
         ..DrainOptions::default()
     };
     let hosts = vec![fixture.host.clone()];
-    let report = drain(
+    let report = schedule::drain(
         &client,
         &hosts,
         &manifest,
@@ -2004,9 +2012,9 @@ impl ResumeCapRelease {
         }
     }
 
-    fn release(&mut self) -> std::io::Result<()> {
+    fn release(&mut self) -> io::Result<()> {
         if !self.released {
-            std::fs::write(&self.path, b"release")?;
+            fs::write(&self.path, b"release")?;
             self.released = true;
         }
         Ok(())
@@ -2028,13 +2036,13 @@ impl ResumeCapFixture {
     fn new(name: &str, slots: u32) -> Self {
         use std::os::unix::fs::DirBuilderExt as _;
 
-        let id = spacedeck_core::job::JobId::mint();
+        let id = JobId::mint();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-client-{}-{name}-{}",
-            std::process::id(),
+            process::id(),
             id.as_str()
         ));
-        std::fs::DirBuilder::new()
+        DirBuilder::new()
             .mode(0o700)
             .create(&root)
             .unwrap_or_else(|error| {
@@ -2069,7 +2077,7 @@ impl Drop for ResumeCapFixture {
         {
             // Keep target records and process evidence for recovery when a
             // panic or uncertain poll prevents us from proving full cleanup.
-            std::mem::forget(fixture);
+            mem::forget(fixture);
         }
     }
 }
@@ -2078,9 +2086,9 @@ async fn explicit_run_authority(
     client: &JobClient<'_>,
     host: &Host,
     namespace: &str,
-) -> spacedeck_core::token::TokenAuthority {
+) -> TokenAuthority {
     let capabilities = client.capabilities(host).await.unwrap();
-    spacedeck_core::token::TokenAuthority::new(
+    TokenAuthority::try_new(
         host.name.clone(),
         capabilities.machine_id.clone().unwrap(),
         namespace,
@@ -2091,17 +2099,17 @@ async fn explicit_run_authority(
 /// Coordinated fixtures mark every target `local`, so `HostTransport` supplies
 /// production local approval identity and execution without opening SSH.
 fn explicit_local_host_transport() -> spacedeck_core::HostTransport {
-    spacedeck_core::HostTransport::from_ssh(spacedeck_core::ssh::SshTransport::new(
-        spacedeck_core::ssh::SshConfigFile::default(),
+    spacedeck_core::HostTransport::from_ssh(SshTransport::new(
+        SshConfigFile::default(),
         "fixture-user".to_owned(),
     ))
 }
 
 struct IsolatedPruneLocal {
-    inner: std::sync::Arc<dyn spacedeck_core::transport::Transport>,
+    inner: Arc<dyn Transport>,
     root: PathBuf,
     authority_locator: String,
-    authority_contacts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    authority_contacts: Arc<AtomicUsize>,
 }
 
 impl IsolatedPruneLocal {
@@ -2134,27 +2142,21 @@ impl IsolatedPruneLocal {
     }
 }
 
-impl spacedeck_core::transport::Transport for IsolatedPruneLocal {
-    fn approval_identity(
-        &self,
-        host: &Host,
-    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
+impl Transport for IsolatedPruneLocal {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
         if host.name == self.authority_locator {
             self.authority_contacts
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                .fetch_add(1, atomic::Ordering::AcqRel);
         }
-        spacedeck_core::transport::Transport::approval_identity(self.inner.as_ref(), host)
+        Transport::approval_identity(self.inner.as_ref(), host)
     }
 
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a spacedeck_core::render::WireCommand,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
-    > {
-        spacedeck_core::transport::Transport::wire_command_for(self.inner.as_ref(), host, wire)
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+        Transport::wire_command_for(self.inner.as_ref(), host, wire)
     }
 
     fn exec<'a>(
@@ -2162,16 +2164,13 @@ impl spacedeck_core::transport::Transport for IsolatedPruneLocal {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let is_run_sidecar = command
             .split_whitespace()
             .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
             .any(|encoded| {
                 use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD
+                general_purpose::STANDARD
                     .decode(encoded)
                     .ok()
                     .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -2179,22 +2178,22 @@ impl spacedeck_core::transport::Transport for IsolatedPruneLocal {
             });
         if is_run_sidecar {
             self.authority_contacts
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                .fetch_add(1, atomic::Ordering::AcqRel);
         }
         let command = self.scoped_command(command);
         Box::pin(async move { self.inner.exec(host, &command, stdin).await })
     }
 }
 
-fn create_private_dir(path: &std::path::Path) {
+fn create_private_dir(path: &Path) {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
-    std::fs::DirBuilder::new()
+    DirBuilder::new()
         .mode(0o700)
         .create(path)
         .unwrap_or_else(|error| panic!("private fixture directory {}: {error}", path.display()));
     assert_eq!(
-        std::fs::metadata(path)
+        fs::metadata(path)
             .expect("private fixture directory metadata")
             .permissions()
             .mode()
@@ -2205,7 +2204,7 @@ fn create_private_dir(path: &std::path::Path) {
     );
 }
 
-fn create_prune_environment(root: &std::path::Path) {
+fn create_prune_environment(root: &Path) {
     create_private_dir(root);
     for name in [
         "home",
@@ -2224,14 +2223,13 @@ fn create_prune_environment(root: &std::path::Path) {
 
 async fn submit_held_prune_member(
     client: &JobClient<'_>,
-    authority: &spacedeck_core::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     target: &Host,
     manifest_id: &str,
-) -> (spacedeck_core::run::RunId, spacedeck_core::job::JobId) {
-    use spacedeck_core::schedule::{
-        SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
-    };
+) -> (RunId, JobId) {
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::SubmittedSubmission;
 
     let manifest_text = format!(
         r#"
@@ -2258,15 +2256,16 @@ command = ["sh", "-c", "sleep 2; exit 0"]
             ))
         }
     };
-    let limits = spacedeck_core::inventory::Limits::default();
-    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
-    let submitted = submit_prepared_with_run_authority(
+    let limits = Limits::default();
+    let prepared =
+        schedule::prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let submitted = schedule::submit_prepared_with_run_authority(
         client,
         &prepared,
-        &spacedeck_core::schedule::SubmitOptions::default(),
+        &schedule::SubmitOptions::default(),
         authority,
         inventory,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -2288,8 +2287,8 @@ command = ["sh", "-c", "sleep 2; exit 0"]
     (run_id, job_id)
 }
 
-fn age_prune_job(job_dir: &std::path::Path) {
-    let age = std::process::Command::new("touch")
+fn age_prune_job(job_dir: &Path) {
+    let age = Command::new("touch")
         .arg("-d")
         .arg("10 days ago")
         .arg(job_dir.join("ended"))
@@ -2304,12 +2303,12 @@ fn age_prune_job(job_dir: &std::path::Path) {
 
 async fn read_prune_permit(
     client: &JobClient<'_>,
-    authority: &spacedeck_core::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     manifest_id: &str,
-    run_id: &spacedeck_core::run::RunId,
-    job_id: &spacedeck_core::job::JobId,
-) -> spacedeck_core::run::RunPermitState {
+    run_id: &RunId,
+    job_id: &JobId,
+) -> run::RunPermitState {
     client
         .read_run_with_authority(Some(authority), inventory, manifest_id, run_id)
         .await
@@ -2324,11 +2323,11 @@ async fn read_prune_permit(
 
 async fn release_prune_member(
     client: &JobClient<'_>,
-    authority: &spacedeck_core::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     manifest_id: &str,
-    run_id: &spacedeck_core::run::RunId,
-    job_id: &spacedeck_core::job::JobId,
+    run_id: &RunId,
+    job_id: &JobId,
 ) {
     let stored = client
         .read_run_with_authority(Some(authority), inventory, manifest_id, run_id)
@@ -2346,8 +2345,8 @@ async fn release_prune_member(
                 .iter()
                 .find(|host| host.name == permit.host)
                 .expect("permit host missing from inventory"),
-            std::slice::from_ref(job_id),
-            spacedeck_core::launch::PollScope::All,
+            slice::from_ref(job_id),
+            launch::PollScope::All,
         )
         .await
         .unwrap();
@@ -2356,7 +2355,7 @@ async fn release_prune_member(
         .iter()
         .find(|row| row.id == *job_id)
         .expect("fresh poll omitted coordinated job");
-    let evidence = spacedeck_core::run::RunReleaseEvidence::from_observation(
+    let evidence = RunReleaseEvidence::from_observation(
         &stored.record,
         &permit.member_id,
         &permit.host,
@@ -2381,16 +2380,11 @@ async fn release_prune_member(
 
 async fn assert_held_prune_evidence(
     client: &JobClient<'_>,
-    authority: &spacedeck_core::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     target: &Fixture,
-    members: &[(
-        &str,
-        &spacedeck_core::run::RunId,
-        &spacedeck_core::job::JobId,
-        &std::path::Path,
-    )],
-    expected_state: spacedeck_core::run::RunPermitState,
+    members: &[(&str, &RunId, &JobId, &Path)],
+    expected_state: run::RunPermitState,
 ) {
     for &(manifest_id, run_id, job_id, directory) in members {
         assert!(directory.is_dir(), "prune removed held job {job_id}");
@@ -2406,8 +2400,8 @@ async fn assert_held_prune_evidence(
 #[tokio::test]
 async fn coordinated_resume_requires_a_unique_run_or_an_explicit_selector() {
     use spacedeck_core::run::RunId;
-    use spacedeck_core::schedule::ResumeError;
-    use spacedeck_core::schedule::{SubmitOptions, prepare_submission, select_coordinated_run};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{ResumeError, SubmitOptions};
 
     let mut fixture_owner = ResumeCapFixture::new("coordinated-selector", 2);
     fixture_owner.fixture_mut().host.local = true;
@@ -2416,7 +2410,7 @@ async fn coordinated_resume_requires_a_unique_run_or_an_explicit_selector() {
     let client = JobClient::new(&transport);
     let hosts = vec![fixture.host.clone()];
     let resolve = |_: &str| Ok(hosts.clone());
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let authority =
         explicit_run_authority(&client, &fixture.host, "coordinated-selector-test").await;
     let manifest_text = r#"
@@ -2436,15 +2430,17 @@ command = ["true"]
         .store_manifest(&fixture.host, "coordinated-selector", manifest_text)
         .await
         .unwrap();
-    let legacy = select_coordinated_run(&client, &authority, &hosts, "coordinated-selector", None)
-        .await
-        .unwrap_err();
+    let legacy =
+        schedule::select_coordinated_run(&client, &authority, &hosts, "coordinated-selector", None)
+            .await
+            .unwrap_err();
     assert!(
         matches!(&legacy, ResumeError::LegacyPlacementRefused { .. }),
         "expected refusal of a legacy manifest without coordinated run sidecars, got {legacy:?}"
     );
 
-    let prepared = prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
+    let prepared =
+        schedule::prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
     let options = SubmitOptions {
         drain_to_completion: true,
         ..SubmitOptions::default()
@@ -2459,7 +2455,7 @@ command = ["true"]
     );
 
     let ambiguous =
-        select_coordinated_run(&client, &authority, &hosts, "coordinated-selector", None)
+        schedule::select_coordinated_run(&client, &authority, &hosts, "coordinated-selector", None)
             .await
             .unwrap_err();
     assert!(matches!(
@@ -2468,7 +2464,7 @@ command = ["true"]
             if run_ids.len() == 2 && run_ids.contains(&first_run_id) && run_ids.contains(&second_run_id)
     ));
 
-    let selected = select_coordinated_run(
+    let selected = schedule::select_coordinated_run(
         &client,
         &authority,
         &hosts,
@@ -2481,7 +2477,7 @@ command = ["true"]
     assert_eq!(selected.snapshot, manifest_text.as_bytes());
 
     let unknown = RunId::parse("f".repeat(64)).unwrap();
-    let error = select_coordinated_run(
+    let error = schedule::select_coordinated_run(
         &client,
         &authority,
         &hosts,
@@ -2501,20 +2497,12 @@ command = ["true"]
     );
 }
 
-async fn await_resume_cap_settled(
-    client: &JobClient<'_>,
-    host: &Host,
-    id: &spacedeck_core::job::JobId,
-) -> JobStatus {
+async fn await_resume_cap_settled(client: &JobClient<'_>, host: &Host, id: &JobId) -> JobStatus {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last = None;
     while Instant::now() < deadline {
         let report = client
-            .poll_scoped(
-                host,
-                std::slice::from_ref(id),
-                spacedeck_core::launch::PollScope::All,
-            )
+            .poll_scoped(host, slice::from_ref(id), launch::PollScope::All)
             .await
             .unwrap();
         if let Some(observation) = report.jobs.iter().find(|job| &job.id == id) {
@@ -2527,7 +2515,7 @@ async fn await_resume_cap_settled(
                 return observation.status.clone();
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     panic!("job did not reach proven terminal cleanup: {last:?}");
 }
@@ -2538,10 +2526,8 @@ async fn await_resume_cap_settled(
 )]
 #[tokio::test]
 async fn resume_counts_existing_active_points_toward_max_parallel() {
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, find_coordinated_resumption, prepare_submission,
-        resume_coordinated_manifest, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let mut fixture_owner = ResumeCapFixture::new("resume-cap", 4);
     fixture_owner.fixture_mut().host.local = true;
@@ -2573,16 +2559,17 @@ tag = "s{{seed}}"
     );
     let hosts = vec![fixture.host.clone()];
     let resolve = |_: &str| Ok(hosts.clone());
-    let limits = spacedeck_core::inventory::Limits::default();
-    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let limits = Limits::default();
+    let prepared =
+        schedule::prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
     let authority = explicit_run_authority(&client, &fixture.host, "resume-cap-test").await;
-    let submitted = submit_prepared_with_run_authority(
+    let submitted = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &SubmitOptions::default(),
         &authority,
         &hosts,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -2601,7 +2588,7 @@ tag = "s{{seed}}"
 
     let started_deadline = Instant::now() + Duration::from_secs(10);
     while !first_started.exists() && Instant::now() < started_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         first_started.exists(),
@@ -2615,7 +2602,7 @@ tag = "s{{seed}}"
 
     let occupancy = client.occupancy(&fixture.host).await.unwrap();
     assert_eq!(occupancy.free(), 3, "fixture must leave spare host slots");
-    let resumption = find_coordinated_resumption(
+    let resumption = schedule::find_coordinated_resumption(
         &client,
         &authority,
         &hosts,
@@ -2641,7 +2628,7 @@ tag = "s{{seed}}"
     );
     assert_eq!(resumption.inner.max_parallel, 1);
 
-    let first_resume = resume_coordinated_manifest(
+    let first_resume = schedule::resume_coordinated_manifest(
         &client,
         &resumption,
         &SubmitOptions {
@@ -2650,7 +2637,7 @@ tag = "s{{seed}}"
         },
         &authority,
         &hosts,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -2680,7 +2667,7 @@ tag = "s{{seed}}"
     let placed_nothing_while_held = report_has_no_placements && !pending_started_while_held;
 
     if placed_nothing_while_held {
-        let after_terminal = find_coordinated_resumption(
+        let after_terminal = schedule::find_coordinated_resumption(
             &client,
             &authority,
             &hosts,
@@ -2705,12 +2692,9 @@ tag = "s{{seed}}"
             .iter()
             .find(|permit| permit.job_id == first_id.to_string())
             .expect("terminal existing point lost its run permit before fresh resume evidence");
-        assert_eq!(
-            held_permit.state,
-            spacedeck_core::run::RunPermitState::Submitted
-        );
+        assert_eq!(held_permit.state, run::RunPermitState::Submitted);
         transport.reset_quiescent_polls();
-        let progress = resume_coordinated_manifest(
+        let progress = schedule::resume_coordinated_manifest(
             &client,
             &after_terminal,
             &SubmitOptions {
@@ -2720,7 +2704,7 @@ tag = "s{{seed}}"
             },
             &authority,
             &hosts,
-            &spacedeck_core::schedule::SilentObserver,
+            &schedule::SilentObserver,
         )
         .await
         .unwrap();
@@ -2738,10 +2722,7 @@ tag = "s{{seed}}"
             .iter()
             .find(|permit| permit.job_id == first_id.to_string())
             .expect("terminal existing point permit tombstone disappeared");
-        assert_eq!(
-            released_permit.state,
-            spacedeck_core::run::RunPermitState::Released
-        );
+        assert_eq!(released_permit.state, run::RunPermitState::Released);
         let progress = progress.report;
         assert_eq!(progress.succeeded(), 1, "pending point failed to progress");
         assert!(
@@ -2772,16 +2753,16 @@ tag = "s{{seed}}"
 /// has already observed terminal state.
 struct TerminalResumePollTrace {
     inner: spacedeck_core::HostTransport,
-    target: std::sync::Mutex<Option<String>>,
-    quiescent_polls: std::sync::atomic::AtomicUsize,
+    target: Mutex<Option<String>>,
+    quiescent_polls: AtomicUsize,
 }
 
 impl TerminalResumePollTrace {
     fn new() -> Self {
         Self {
             inner: explicit_local_host_transport(),
-            target: std::sync::Mutex::new(None),
-            quiescent_polls: std::sync::atomic::AtomicUsize::new(0),
+            target: Mutex::new(None),
+            quiescent_polls: AtomicUsize::new(0),
         }
     }
 
@@ -2790,33 +2771,25 @@ impl TerminalResumePollTrace {
     }
 
     fn reset_quiescent_polls(&self) {
-        self.quiescent_polls
-            .store(0, std::sync::atomic::Ordering::Release);
+        self.quiescent_polls.store(0, atomic::Ordering::Release);
     }
 
     fn quiescent_polls(&self) -> usize {
-        self.quiescent_polls
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.quiescent_polls.load(atomic::Ordering::Acquire)
     }
 }
 
-impl spacedeck_core::transport::Transport for TerminalResumePollTrace {
-    fn approval_identity(
-        &self,
-        host: &Host,
-    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
-        spacedeck_core::transport::Transport::approval_identity(&self.inner, host)
+impl Transport for TerminalResumePollTrace {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        Transport::approval_identity(&self.inner, host)
     }
 
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a spacedeck_core::render::WireCommand,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
-    > {
-        spacedeck_core::transport::Transport::wire_command_for(&self.inner, host, wire)
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+        Transport::wire_command_for(&self.inner, host, wire)
     }
 
     fn exec<'a>(
@@ -2824,17 +2797,14 @@ impl spacedeck_core::transport::Transport for TerminalResumePollTrace {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             let is_poll = command
                 .split_whitespace()
                 .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
                 .any(|encoded| {
                     use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD
+                    general_purpose::STANDARD
                         .decode(encoded)
                         .ok()
                         .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -2846,7 +2816,7 @@ impl spacedeck_core::transport::Transport for TerminalResumePollTrace {
             let outcome = self.inner.exec(host, command, stdin).await?;
             if is_poll
                 && let Some(target) = self.target.lock().unwrap().as_deref()
-                && spacedeck_core::job::PollReport::parse_complete(&outcome.stdout)
+                && PollReport::parse_complete(&outcome.stdout)
                     .ok()
                     .is_some_and(|report| {
                         report.jobs.iter().any(|observation| {
@@ -2858,8 +2828,7 @@ impl spacedeck_core::transport::Transport for TerminalResumePollTrace {
                         })
                     })
             {
-                self.quiescent_polls
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.quiescent_polls.fetch_add(1, atomic::Ordering::AcqRel);
             }
             Ok(outcome)
         })
@@ -2868,29 +2837,23 @@ impl spacedeck_core::transport::Transport for TerminalResumePollTrace {
 
 struct ResumeCapPollTrace {
     inner: spacedeck_core::HostTransport,
-    alpha_unavailable: std::sync::atomic::AtomicBool,
-    gated_alpha_polls: std::sync::atomic::AtomicUsize,
-    alpha_poll: tokio::sync::mpsc::UnboundedSender<spacedeck_core::transport::ExecOutcome>,
-    continue_poll: std::sync::Arc<tokio::sync::Semaphore>,
+    alpha_unavailable: AtomicBool,
+    gated_alpha_polls: AtomicUsize,
+    alpha_poll: UnboundedSender<ExecOutcome>,
+    continue_poll: Arc<Semaphore>,
 }
 
-impl spacedeck_core::transport::Transport for ResumeCapPollTrace {
-    fn approval_identity(
-        &self,
-        host: &Host,
-    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
-        spacedeck_core::transport::Transport::approval_identity(&self.inner, host)
+impl Transport for ResumeCapPollTrace {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        Transport::approval_identity(&self.inner, host)
     }
 
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a spacedeck_core::render::WireCommand,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
-    > {
-        spacedeck_core::transport::Transport::wire_command_for(&self.inner, host, wire)
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+        Transport::wire_command_for(&self.inner, host, wire)
     }
 
     fn exec<'a>(
@@ -2898,10 +2861,7 @@ impl spacedeck_core::transport::Transport for ResumeCapPollTrace {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             let is_alpha_poll = host.name == "alpha"
                 && command
@@ -2909,7 +2869,7 @@ impl spacedeck_core::transport::Transport for ResumeCapPollTrace {
                     .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
                     .any(|encoded| {
                         use base64::Engine as _;
-                        base64::engine::general_purpose::STANDARD
+                        general_purpose::STANDARD
                             .decode(encoded)
                             .ok()
                             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -2918,12 +2878,8 @@ impl spacedeck_core::transport::Transport for ResumeCapPollTrace {
                                     && script.contains("SD_SUPERVISOR_RESULT")
                             })
                     });
-            if is_alpha_poll
-                && self
-                    .alpha_unavailable
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Err(spacedeck_core::transport::TransportError::Unreachable {
+            if is_alpha_poll && self.alpha_unavailable.load(atomic::Ordering::Acquire) {
+                return Err(TransportError::Unreachable {
                     host: "alpha".to_owned(),
                     message: "simulated excluded-host outage".to_owned(),
                 });
@@ -2933,8 +2889,8 @@ impl spacedeck_core::transport::Transport for ResumeCapPollTrace {
                 && self
                     .gated_alpha_polls
                     .fetch_update(
-                        std::sync::atomic::Ordering::AcqRel,
-                        std::sync::atomic::Ordering::Acquire,
+                        atomic::Ordering::AcqRel,
+                        atomic::Ordering::Acquire,
                         |remaining| remaining.checked_sub(1),
                     )
                     .is_ok()
@@ -2954,17 +2910,17 @@ impl spacedeck_core::transport::Transport for ResumeCapPollTrace {
 
 #[derive(Default)]
 struct ResumeCapObserver {
-    placed: std::sync::Mutex<Vec<spacedeck_core::schedule::JobOutcome>>,
+    placed: Mutex<Vec<JobOutcome>>,
 }
 
 impl ResumeCapObserver {
-    fn placed(&self) -> Vec<spacedeck_core::schedule::JobOutcome> {
+    fn placed(&self) -> Vec<JobOutcome> {
         self.placed.lock().unwrap().clone()
     }
 }
 
-impl spacedeck_core::schedule::DrainObserver for ResumeCapObserver {
-    fn placed(&self, outcome: &spacedeck_core::schedule::JobOutcome) {
+impl DrainObserver for ResumeCapObserver {
+    fn placed(&self, outcome: &JobOutcome) {
         self.placed.lock().unwrap().push(outcome.clone());
     }
 }
@@ -2975,10 +2931,8 @@ impl spacedeck_core::schedule::DrainObserver for ResumeCapObserver {
 )]
 #[tokio::test]
 async fn narrowed_resume_counts_an_active_point_on_a_readable_excluded_host() {
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, find_coordinated_resumption, prepare_submission,
-        resume_coordinated_manifest, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let mut alpha_owner = ResumeCapFixture::new("resume-cap-narrow-alpha", 4);
     let mut beta_owner = ResumeCapFixture::new("resume-cap-narrow-beta", 4);
@@ -3020,26 +2974,27 @@ tag = "s{{seed}}"
         "beta" => Ok(vec![beta.host.clone()]),
         other => Err(format!("unexpected host expression {other:?}")),
     };
-    let limits = spacedeck_core::inventory::Limits::default();
-    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
-    let (alpha_poll_tx, mut alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
-    let continue_poll = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let limits = Limits::default();
+    let prepared =
+        schedule::prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let (alpha_poll_tx, mut alpha_poll_rx) = mpsc::unbounded_channel();
+    let continue_poll = Arc::new(Semaphore::new(0));
     let transport = ResumeCapPollTrace {
         inner: explicit_local_host_transport(),
-        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
-        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_unavailable: AtomicBool::new(false),
+        gated_alpha_polls: AtomicUsize::new(0),
         alpha_poll: alpha_poll_tx,
-        continue_poll: continue_poll.clone(),
+        continue_poll: Arc::clone(&continue_poll),
     };
     let client = JobClient::new(&transport);
     let authority = explicit_run_authority(&client, &alpha.host, "resume-cap-narrow-test").await;
-    let submitted = submit_prepared_with_run_authority(
+    let submitted = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &SubmitOptions::default(),
         &authority,
         &hosts,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -3057,7 +3012,7 @@ tag = "s{{seed}}"
 
     let started_deadline = Instant::now() + Duration::from_secs(10);
     while !first_started.exists() && Instant::now() < started_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         first_started.exists(),
@@ -3071,7 +3026,7 @@ tag = "s{{seed}}"
     assert_eq!(client.occupancy(&alpha.host).await.unwrap().free(), 3);
     assert_eq!(client.occupancy(&beta.host).await.unwrap().free(), 4);
 
-    let resumption = find_coordinated_resumption(
+    let resumption = schedule::find_coordinated_resumption(
         &client,
         &authority,
         &hosts,
@@ -3107,8 +3062,8 @@ tag = "s{{seed}}"
     };
     transport
         .gated_alpha_polls
-        .store(2, std::sync::atomic::Ordering::Release);
-    let resume = resume_coordinated_manifest(
+        .store(2, atomic::Ordering::Release);
+    let resume = schedule::resume_coordinated_manifest(
         &client,
         &resumption,
         &options,
@@ -3123,12 +3078,12 @@ tag = "s{{seed}}"
             completed_early = Some(result.map(|report| report.report));
             None
         }
-        signal = tokio::time::timeout(Duration::from_secs(30), alpha_poll_rx.recv()) =>
+        signal = time::timeout(Duration::from_secs(30), alpha_poll_rx.recv()) =>
             signal.ok().flatten(),
     };
     let poll_observation_is_active = first_alpha_poll
         .as_ref()
-        .and_then(|outcome| spacedeck_core::job::PollReport::parse_complete(&outcome.stdout).ok())
+        .and_then(|outcome| PollReport::parse_complete(&outcome.stdout).ok())
         .and_then(|report| {
             report
                 .jobs
@@ -3154,13 +3109,13 @@ tag = "s{{seed}}"
             completed_early = Some(result.map(|report| report.report));
                 None
             }
-            signal = tokio::time::timeout(Duration::from_secs(30), alpha_poll_rx.recv()) =>
+            signal = time::timeout(Duration::from_secs(30), alpha_poll_rx.recv()) =>
                 signal.ok().flatten(),
         };
     }
     let poll_observation_still_active = second_alpha_poll
         .as_ref()
-        .and_then(|outcome| spacedeck_core::job::PollReport::parse_complete(&outcome.stdout).ok())
+        .and_then(|outcome| PollReport::parse_complete(&outcome.stdout).ok())
         .and_then(|report| {
             report
                 .jobs
@@ -3182,16 +3137,16 @@ tag = "s{{seed}}"
     let resumed_result = if let Some(result) = completed_early {
         result
     } else {
-        let Ok(result) = tokio::time::timeout(Duration::from_secs(30), &mut resume).await else {
+        let Ok(result) = time::timeout(Duration::from_secs(30), &mut resume).await else {
             let first_now = client
                 .poll_scoped(
                     &alpha.host,
-                    std::slice::from_ref(&first_id),
-                    spacedeck_core::launch::PollScope::All,
+                    slice::from_ref(&first_id),
+                    launch::PollScope::All,
                 )
                 .await
                 .map(|report| report.jobs);
-            let later = tokio::time::timeout(Duration::from_secs(60), &mut resume)
+            let later = time::timeout(Duration::from_secs(60), &mut resume)
                 .await
                 .map(|result| result.map(|report| report.report));
             panic!(
@@ -3281,21 +3236,20 @@ tag = "s{{seed}}"
 struct UnreadExcludedRun {
     transport: ResumeCapPollTrace,
     hosts: Vec<Host>,
-    authority: spacedeck_core::token::TokenAuthority,
-    run_id: spacedeck_core::run::RunId,
-    first_id: spacedeck_core::job::JobId,
-    alpha_poll_rx: tokio::sync::mpsc::UnboundedReceiver<spacedeck_core::transport::ExecOutcome>,
+    authority: TokenAuthority,
+    run_id: RunId,
+    first_id: JobId,
+    alpha_poll_rx: UnboundedReceiver<ExecOutcome>,
 }
 
 async fn start_unread_excluded_run(
     alpha: &Fixture,
     beta: &Fixture,
-    release_path: &std::path::Path,
-    first_started: &std::path::Path,
+    release_path: &Path,
+    first_started: &Path,
 ) -> UnreadExcludedRun {
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let manifest_text = format!(
         r#"
@@ -3321,25 +3275,26 @@ tag = "s{{seed}}"
         "beta" => Ok(vec![beta.host.clone()]),
         other => Err(format!("unexpected host expression {other:?}")),
     };
-    let limits = spacedeck_core::inventory::Limits::default();
-    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
-    let (alpha_poll_tx, alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
+    let limits = Limits::default();
+    let prepared =
+        schedule::prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let (alpha_poll_tx, alpha_poll_rx) = mpsc::unbounded_channel();
     let transport = ResumeCapPollTrace {
         inner: explicit_local_host_transport(),
-        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
-        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_unavailable: AtomicBool::new(false),
+        gated_alpha_polls: AtomicUsize::new(0),
         alpha_poll: alpha_poll_tx,
-        continue_poll: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        continue_poll: Arc::new(Semaphore::new(0)),
     };
     let client = JobClient::new(&transport);
     let authority = explicit_run_authority(&client, &beta.host, "resume-cap-unread-test").await;
-    let submitted = submit_prepared_with_run_authority(
+    let submitted = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &SubmitOptions::default(),
         &authority,
         &hosts,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -3362,7 +3317,7 @@ tag = "s{{seed}}"
 
     let started_deadline = Instant::now() + Duration::from_secs(10);
     while !first_started.exists() && Instant::now() < started_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         first_started.exists(),
@@ -3381,15 +3336,14 @@ tag = "s{{seed}}"
 async fn assert_unread_discovery_refuses(
     transport: &ResumeCapPollTrace,
     client: &JobClient<'_>,
-    authority: &spacedeck_core::token::TokenAuthority,
+    authority: &TokenAuthority,
     hosts: &[Host],
-    run_id: &spacedeck_core::run::RunId,
-    pending_started: &std::path::Path,
-    alpha_poll_rx: &mut tokio::sync::mpsc::UnboundedReceiver<
-        spacedeck_core::transport::ExecOutcome,
-    >,
+    run_id: &RunId,
+    pending_started: &Path,
+    alpha_poll_rx: &mut UnboundedReceiver<ExecOutcome>,
 ) {
-    use spacedeck_core::schedule::{ResumeError, find_coordinated_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let resolve = |expression: &str| match expression {
         "alpha,beta" => Ok(hosts.to_vec()),
@@ -3400,11 +3354,11 @@ async fn assert_unread_discovery_refuses(
             .collect()),
         other => Err(format!("unexpected host expression {other:?}")),
     };
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     transport
         .alpha_unavailable
-        .store(true, std::sync::atomic::Ordering::Release);
-    let discovery = find_coordinated_resumption(
+        .store(true, atomic::Ordering::Release);
+    let discovery = schedule::find_coordinated_resumption(
         client,
         authority,
         hosts,
@@ -3435,7 +3389,7 @@ async fn assert_unread_discovery_refuses(
         "unread excluded permit was discarded"
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), alpha_poll_rx.recv())
+        time::timeout(Duration::from_millis(20), alpha_poll_rx.recv())
             .await
             .is_err()
     );
@@ -3496,13 +3450,13 @@ async fn a_narrowed_coordinated_resume_keeps_a_permit_for_an_unread_excluded_hos
 
     transport
         .alpha_unavailable
-        .store(false, std::sync::atomic::Ordering::Release);
+        .store(false, atomic::Ordering::Release);
     let underlying = JobClient::new(&transport.inner);
     let observed = underlying
         .poll_scoped(
             &alpha.host,
-            std::slice::from_ref(&first_id),
-            spacedeck_core::launch::PollScope::All,
+            slice::from_ref(&first_id),
+            launch::PollScope::All,
         )
         .await
         .unwrap();
@@ -3533,28 +3487,22 @@ async fn a_narrowed_coordinated_resume_keeps_a_permit_for_an_unread_excluded_hos
 
 struct ResumeCapPartialOutageTransport {
     inner: spacedeck_core::HostTransport,
-    beta_unavailable: std::sync::atomic::AtomicBool,
-    alpha_poll_answers: std::sync::atomic::AtomicUsize,
-    beta_poll_failures: std::sync::atomic::AtomicUsize,
+    beta_unavailable: AtomicBool,
+    alpha_poll_answers: AtomicUsize,
+    beta_poll_failures: AtomicUsize,
 }
 
-impl spacedeck_core::transport::Transport for ResumeCapPartialOutageTransport {
-    fn approval_identity(
-        &self,
-        host: &Host,
-    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
-        spacedeck_core::transport::Transport::approval_identity(&self.inner, host)
+impl Transport for ResumeCapPartialOutageTransport {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        Transport::approval_identity(&self.inner, host)
     }
 
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a spacedeck_core::render::WireCommand,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
-    > {
-        spacedeck_core::transport::Transport::wire_command_for(&self.inner, host, wire)
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+        Transport::wire_command_for(&self.inner, host, wire)
     }
 
     fn exec<'a>(
@@ -3562,17 +3510,14 @@ impl spacedeck_core::transport::Transport for ResumeCapPartialOutageTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             let is_poll = command
                 .split_whitespace()
                 .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
                 .any(|encoded| {
                     use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD
+                    general_purpose::STANDARD
                         .decode(encoded)
                         .ok()
                         .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -3583,13 +3528,11 @@ impl spacedeck_core::transport::Transport for ResumeCapPartialOutageTransport {
                 });
             if is_poll
                 && host.name == "beta"
-                && self
-                    .beta_unavailable
-                    .load(std::sync::atomic::Ordering::Acquire)
+                && self.beta_unavailable.load(atomic::Ordering::Acquire)
             {
                 self.beta_poll_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                return Err(spacedeck_core::transport::TransportError::Unreachable {
+                    .fetch_add(1, atomic::Ordering::AcqRel);
+                return Err(TransportError::Unreachable {
                     host: host.name.clone(),
                     message: "simulated outage after resume discovery".to_owned(),
                 });
@@ -3597,7 +3540,7 @@ impl spacedeck_core::transport::Transport for ResumeCapPartialOutageTransport {
             let result = self.inner.exec(host, command, stdin).await;
             if is_poll && host.name == "alpha" && result.is_ok() {
                 self.alpha_poll_answers
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    .fetch_add(1, atomic::Ordering::AcqRel);
             }
             result
         })
@@ -3613,10 +3556,8 @@ impl spacedeck_core::transport::Transport for ResumeCapPartialOutageTransport {
 #[tokio::test]
 async fn resume_keeps_earlier_capacity_when_one_prior_host_goes_unreachable() {
     use spacedeck_core::run::RunPermitState;
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, find_coordinated_resumption, prepare_submission,
-        resume_coordinated_manifest, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let mut alpha_owner = ResumeCapFixture::new("resume-cap-outage-alpha", 4);
     let mut beta_owner = ResumeCapFixture::new("resume-cap-outage-beta", 1);
@@ -3666,23 +3607,24 @@ tag = "s{{seed}}"
         "alpha,beta" => Ok(hosts.clone()),
         other => Err(format!("unexpected host expression {other:?}")),
     };
-    let limits = spacedeck_core::inventory::Limits::default();
-    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let limits = Limits::default();
+    let prepared =
+        schedule::prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
     let transport = ResumeCapPartialOutageTransport {
         inner: explicit_local_host_transport(),
-        beta_unavailable: std::sync::atomic::AtomicBool::new(false),
-        alpha_poll_answers: std::sync::atomic::AtomicUsize::new(0),
-        beta_poll_failures: std::sync::atomic::AtomicUsize::new(0),
+        beta_unavailable: AtomicBool::new(false),
+        alpha_poll_answers: AtomicUsize::new(0),
+        beta_poll_failures: AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
     let authority = explicit_run_authority(&client, &alpha.host, "resume-cap-outage-test").await;
-    let submitted = submit_prepared_with_run_authority(
+    let submitted = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &SubmitOptions::default(),
         &authority,
         &hosts,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -3706,10 +3648,10 @@ tag = "s{{seed}}"
 
     let started_deadline = Instant::now() + Duration::from_secs(10);
     while (!alpha_started.exists() || !beta_started.exists()) && Instant::now() < started_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     let both_reached_barriers = alpha_started.exists() && beta_started.exists();
-    let resumption = find_coordinated_resumption(
+    let resumption = schedule::find_coordinated_resumption(
         &client,
         &authority,
         &hosts,
@@ -3723,7 +3665,7 @@ tag = "s{{seed}}"
     )
     .await
     .unwrap();
-    let discovery_hosts: std::collections::BTreeSet<_> = resumption
+    let discovery_hosts: BTreeSet<_> = resumption
         .inner
         .existing
         .iter()
@@ -3742,20 +3684,20 @@ tag = "s{{seed}}"
     // resume's required fresh discovery must refuse without placing the queue.
     transport
         .alpha_poll_answers
-        .store(0, std::sync::atomic::Ordering::Release);
+        .store(0, atomic::Ordering::Release);
     transport
         .beta_poll_failures
-        .store(0, std::sync::atomic::Ordering::Release);
+        .store(0, atomic::Ordering::Release);
     transport
         .beta_unavailable
-        .store(true, std::sync::atomic::Ordering::Release);
+        .store(true, atomic::Ordering::Release);
     let observer = ResumeCapObserver::default();
     let options = SubmitOptions {
         drain_to_completion: true,
         run_id: Some(run_id.clone()),
         ..SubmitOptions::default()
     };
-    let resume = resume_coordinated_manifest(
+    let resume = schedule::resume_coordinated_manifest(
         &client,
         &resumption,
         &options,
@@ -3766,7 +3708,7 @@ tag = "s{{seed}}"
     tokio::pin!(resume);
     // This is a fail-safe bound, not a sleep. Fresh strict discovery should
     // return the typed unread-host refusal before the drain starts.
-    let first_result = tokio::time::timeout(Duration::from_secs(30), &mut resume).await;
+    let first_result = time::timeout(Duration::from_secs(30), &mut resume).await;
     let exceeded_return_bound = first_result.is_err();
     let mut resumed_result = first_result.ok();
     if exceeded_return_bound {
@@ -3774,11 +3716,11 @@ tag = "s{{seed}}"
         // future a bounded opportunity to observe the released workload.
         transport
             .beta_unavailable
-            .store(false, std::sync::atomic::Ordering::Release);
+            .store(false, atomic::Ordering::Release);
         release_alpha.release().unwrap();
         release_beta.release().unwrap();
         release_pending.release().unwrap();
-        resumed_result = tokio::time::timeout(Duration::from_secs(30), &mut resume)
+        resumed_result = time::timeout(Duration::from_secs(30), &mut resume)
             .await
             .ok();
     }
@@ -3787,11 +3729,7 @@ tag = "s{{seed}}"
     let mut active_observations = Vec::new();
     for (host, id) in &earlier {
         let report = underlying
-            .poll_scoped(
-                host,
-                std::slice::from_ref(id),
-                spacedeck_core::launch::PollScope::All,
-            )
+            .poll_scoped(host, slice::from_ref(id), launch::PollScope::All)
             .await
             .unwrap();
         active_observations.push(report.jobs.iter().any(|observation| {
@@ -3806,12 +3744,8 @@ tag = "s{{seed}}"
         active_observations.len() == 2 && active_observations.iter().all(|active| *active);
     let pending_never_started = !pending_started.exists();
     let placements_before_release = observer.placed();
-    let alpha_answers = transport
-        .alpha_poll_answers
-        .load(std::sync::atomic::Ordering::Acquire);
-    let beta_failures = transport
-        .beta_poll_failures
-        .load(std::sync::atomic::Ordering::Acquire);
+    let alpha_answers = transport.alpha_poll_answers.load(atomic::Ordering::Acquire);
+    let beta_failures = transport.beta_poll_failures.load(atomic::Ordering::Acquire);
     let stored_after_refusal = client
         .read_run_with_authority(Some(&authority), &hosts, "resume-cap-outage", &run_id)
         .await
@@ -3826,12 +3760,12 @@ tag = "s{{seed}}"
 
     transport
         .beta_unavailable
-        .store(false, std::sync::atomic::Ordering::Release);
+        .store(false, atomic::Ordering::Release);
     release_alpha.release().unwrap();
     release_beta.release().unwrap();
     release_pending.release().unwrap();
     // This bound derives from the shell's fail-safe and job helper.
-    let settled_earlier = tokio::time::timeout(Duration::from_secs(30), async {
+    let settled_earlier = time::timeout(Duration::from_secs(30), async {
         for (host, id) in &earlier {
             if await_resume_cap_settled(&underlying, host, id).await != JobStatus::Exited(0) {
                 return false;
@@ -3855,7 +3789,7 @@ tag = "s{{seed}}"
     }
     let resume_refused_for_beta = matches!(
         resumed_result.as_ref(),
-        Some(Err(spacedeck_core::schedule::CoordinatedResumeError::Identity { detail, .. }))
+        Some(Err(CoordinatedResumeError::Identity { detail, .. }))
             if detail.contains("beta") && detail.contains("could not be read")
     );
     let no_cancel_or_place = placements_before_release.is_empty() && placed.is_empty();
@@ -3946,37 +3880,34 @@ fn named_pair(prefix: &str) -> (Fixture, Fixture) {
 /// Fails the second rank's target-side launch after rank zero has acknowledged.
 struct FailSecondGangLaunch {
     inner: LocalTransport,
-    beta_launch_failures: std::sync::atomic::AtomicUsize,
-    first_acknowledged_job: std::sync::Mutex<Option<String>>,
+    beta_launch_failures: AtomicUsize,
+    first_acknowledged_job: Mutex<Option<String>>,
 }
 
 impl FailSecondGangLaunch {
     fn new() -> Self {
         Self {
             inner: LocalTransport::new(),
-            beta_launch_failures: std::sync::atomic::AtomicUsize::new(0),
-            first_acknowledged_job: std::sync::Mutex::new(None),
+            beta_launch_failures: AtomicUsize::new(0),
+            first_acknowledged_job: Mutex::new(None),
         }
     }
 }
 
-impl spacedeck_core::transport::Transport for FailSecondGangLaunch {
+impl Transport for FailSecondGangLaunch {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             let is_launch = command
                 .split_whitespace()
                 .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
                 .any(|encoded| {
                     use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD
+                    general_purpose::STANDARD
                         .decode(encoded)
                         .ok()
                         .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -3987,17 +3918,15 @@ impl spacedeck_core::transport::Transport for FailSecondGangLaunch {
 
             if is_launch && host.name == "beta" {
                 self.beta_launch_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                return Ok(spacedeck_core::transport::ExecOutcome {
+                    .fetch_add(1, atomic::Ordering::AcqRel);
+                return Ok(ExecOutcome {
                     exit: Some(23),
                     stderr: "simulated rank 1 launch failure".to_owned(),
-                    ..spacedeck_core::transport::ExecOutcome::default()
+                    ..ExecOutcome::default()
                 });
             }
 
-            let outcome =
-                spacedeck_core::transport::Transport::exec(&self.inner, host, command, stdin)
-                    .await?;
+            let outcome = Transport::exec(&self.inner, host, command, stdin).await?;
             if is_launch && host.name == "alpha" {
                 let acknowledged = outcome
                     .stdout
@@ -4011,15 +3940,14 @@ impl spacedeck_core::transport::Transport for FailSecondGangLaunch {
     }
 }
 
-type PartialGangLaunchResult =
-    Result<Vec<(u32, String, spacedeck_core::job::JobId)>, JobClientError>;
+type PartialGangLaunchResult = Result<Vec<LaunchedGangRank>, JobClientError>;
 
 fn partial_gang_fixture() -> (
     ResumeCapFixture,
     ResumeCapFixture,
     Vec<Host>,
-    spacedeck_core::gang::GangPlan,
-    spacedeck_core::gang::Admission,
+    GangPlan,
+    Admission,
 ) {
     use spacedeck_core::gang::GangPlan;
 
@@ -4066,7 +3994,7 @@ async fn cleanup_partial_gang_fixture(
     client: &JobClient<'_>,
     hosts: &[Host],
     result: &PartialGangLaunchResult,
-    acknowledged: Option<&spacedeck_core::job::JobId>,
+    acknowledged: Option<&JobId>,
     alpha_owner: ResumeCapFixture,
     beta_owner: ResumeCapFixture,
 ) {
@@ -4075,12 +4003,12 @@ async fn cleanup_partial_gang_fixture(
     let mut started = Vec::new();
     match result {
         Ok(ranks) => {
-            for (_, host_name, id) in ranks {
+            for rank in ranks {
                 let host = hosts
                     .iter()
-                    .find(|host| host.name == *host_name)
+                    .find(|host| host.name == rank.host)
                     .expect("launched rank has a fixture host");
-                started.push((host.clone(), id.clone()));
+                started.push((host.clone(), rank.job_id.clone()));
             }
         }
         Err(_) => {
@@ -4132,14 +4060,14 @@ async fn cleanup_partial_gang_fixture(
 fn assert_partial_gang_failure(
     transport: &FailSecondGangLaunch,
     result: PartialGangLaunchResult,
-    acknowledged: &spacedeck_core::job::JobId,
+    acknowledged: &JobId,
     acknowledged_was_nonterminal: bool,
 ) {
     let acknowledged_text = acknowledged.to_string();
     assert_eq!(
         transport
             .beta_launch_failures
-            .load(std::sync::atomic::Ordering::Acquire),
+            .load(atomic::Ordering::Acquire),
         1,
         "the fake transport did not fail exactly rank one"
     );
@@ -4159,7 +4087,7 @@ fn assert_partial_gang_failure(
     assert_eq!(ranks[0].rank, 0);
     assert_eq!(ranks[0].host, "alpha");
     assert_eq!(&ranks[0].job_id, acknowledged);
-    assert_eq!(ranks[0].origin, spacedeck_core::jobs::SubmitOrigin::Created);
+    assert_eq!(ranks[0].origin, SubmitOrigin::Created);
     assert!(matches!(
         *source,
         JobClientError::LaunchIndeterminate {
@@ -4215,7 +4143,7 @@ async fn partial_gang_launch_error_preserves_earlier_acknowledgement_when_ignore
         .lock()
         .unwrap()
         .clone()
-        .and_then(|text| spacedeck_core::job::JobId::parse(&text).ok());
+        .and_then(|text| JobId::parse(&text).ok());
     let alpha = hosts.iter().find(|host| host.name == "alpha").unwrap();
     let acknowledged_was_nonterminal = if let Some(id) = acknowledged.as_ref() {
         client
@@ -4258,18 +4186,14 @@ tag = "s{seed}"
 "#;
 
 /// Places matrix point `seed` of [`RESUME_MANIFEST`] on `host` and waits for it.
-async fn place_point(
-    client: &JobClient<'_>,
-    host: &Host,
-    seed: &str,
-) -> spacedeck_core::job::JobId {
+async fn place_point(client: &JobClient<'_>, host: &Host, seed: &str) -> JobId {
     let id = client
         .submit(
             host,
             &SubmitRequest {
                 command: RenderedCommand::Argv(vec!["true".to_owned()]),
                 manifest_id: Some("resume-gap".to_owned()),
-                axes: std::iter::once(("seed".to_owned(), seed.to_owned())).collect(),
+                axes: iter::once(("seed".to_owned(), seed.to_owned())).collect(),
                 log_cap_bytes: 0,
                 ..SubmitRequest::default()
             },
@@ -4288,7 +4212,8 @@ async fn place_point(
 /// launched it again beside itself.
 #[tokio::test]
 async fn a_resume_refuses_while_a_host_holding_a_launched_point_is_unreachable() {
-    use spacedeck_core::schedule::{ResumeError, find_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let (alpha, beta) = named_pair("resume-unreachable");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -4305,12 +4230,12 @@ async fn a_resume_refuses_while_a_host_holding_a_launched_point_is_unreachable()
     let transport = LocalTransport::new().with_unreachable("beta");
     let client = JobClient::new(&transport);
     let pool = hosts.clone();
-    let result = find_resumption(
+    let result = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(pool.clone()),
         4,
         None,
@@ -4323,11 +4248,7 @@ async fn a_resume_refuses_while_a_host_holding_a_launched_point_is_unreachable()
 }
 
 /// Places a job that stays running, labelled with `manifest`, on `host`.
-async fn place_running(
-    client: &JobClient<'_>,
-    host: &Host,
-    manifest: &str,
-) -> spacedeck_core::job::JobId {
+async fn place_running(client: &JobClient<'_>, host: &Host, manifest: &str) -> JobId {
     client
         .submit(
             host,
@@ -4346,7 +4267,8 @@ async fn place_running(
 /// named rather than read as "nothing to cancel".
 #[tokio::test]
 async fn a_manifest_cancel_whose_only_host_is_unreachable_names_that_host() {
-    use spacedeck_core::jobs::{CancelSelector, resolve_cancel};
+    use spacedeck_core::jobs;
+    use spacedeck_core::jobs::CancelSelector;
 
     let (alpha, beta) = named_pair("cancel-only-host");
     let reachable = LocalTransport::new();
@@ -4356,18 +4278,18 @@ async fn a_manifest_cancel_whose_only_host_is_unreachable_names_that_host() {
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
     let transport = LocalTransport::new().with_unreachable("alpha");
     let client = JobClient::new(&transport);
-    let resolution = resolve_cancel(
+    let resolution = jobs::resolve_cancel(
         &client,
         &hosts,
         &CancelSelector::Manifest("sweep".to_owned()),
-        spacedeck_core::ops::ReadBounds::new(4, std::time::Duration::ZERO),
+        ReadBounds::new(4, std_time::Duration::ZERO),
     )
     .await;
     assert!(resolution.targets.is_empty(), "{resolution:?}");
     assert!(resolution.is_incomplete());
     assert_eq!(resolution.unreachable_hosts(), vec!["alpha".to_owned()]);
     assert!(matches!(
-        resolution.unreachable[0].1,
+        resolution.unreachable[0].error,
         JobClientError::Transport(_)
     ));
 
@@ -4377,7 +4299,8 @@ async fn a_manifest_cancel_whose_only_host_is_unreachable_names_that_host() {
 /// One host of two is down: what answered is targeted, and the other is named.
 #[tokio::test]
 async fn a_cancel_over_two_hosts_targets_what_answered_and_names_the_rest() {
-    use spacedeck_core::jobs::{CancelSelector, resolve_cancel};
+    use spacedeck_core::jobs;
+    use spacedeck_core::jobs::CancelSelector;
 
     let (alpha, beta) = named_pair("cancel-two-hosts");
     let reachable = LocalTransport::new();
@@ -4389,17 +4312,17 @@ async fn a_cancel_over_two_hosts_targets_what_answered_and_names_the_rest() {
     let hosts = vec![beta.host.clone(), alpha.host.clone()];
     let transport = LocalTransport::new().with_unreachable("beta");
     let client = JobClient::new(&transport);
-    let resolution = resolve_cancel(
+    let resolution = jobs::resolve_cancel(
         &client,
         &hosts,
         &CancelSelector::Manifest("sweep".to_owned()),
-        spacedeck_core::ops::ReadBounds::new(4, std::time::Duration::ZERO),
+        ReadBounds::new(4, std_time::Duration::ZERO),
     )
     .await;
     let targets: Vec<(String, _)> = resolution
         .targets
         .iter()
-        .map(|(host, id)| (host.name.clone(), id.clone()))
+        .map(|target| (target.host.name.clone(), target.job_id.clone()))
         .collect();
     assert_eq!(targets, vec![("alpha".to_owned(), on_alpha.clone())]);
     assert_eq!(resolution.unreachable_hosts(), vec!["beta".to_owned()]);
@@ -4412,7 +4335,8 @@ async fn a_cancel_over_two_hosts_targets_what_answered_and_names_the_rest() {
 /// nowhere, with a host down, names the host that might have it.
 #[tokio::test]
 async fn a_job_id_cancel_is_found_past_an_unreachable_host_or_names_it() {
-    use spacedeck_core::jobs::{CancelSelector, resolve_cancel};
+    use spacedeck_core::jobs;
+    use spacedeck_core::jobs::CancelSelector;
 
     let (alpha, beta) = named_pair("cancel-job-id");
     let reachable = LocalTransport::new();
@@ -4423,24 +4347,24 @@ async fn a_job_id_cancel_is_found_past_an_unreachable_host_or_names_it() {
     let transport = LocalTransport::new().with_unreachable("beta");
     let client = JobClient::new(&transport);
 
-    let found = resolve_cancel(
+    let found = jobs::resolve_cancel(
         &client,
         &hosts,
         &CancelSelector::Job(id.clone()),
-        spacedeck_core::ops::ReadBounds::new(4, std::time::Duration::ZERO),
+        ReadBounds::new(4, std_time::Duration::ZERO),
     )
     .await;
     assert_eq!(found.targets.len(), 1, "{found:?}");
-    assert_eq!(found.targets[0].0.name, "alpha");
-    assert_eq!(found.targets[0].1, id);
+    assert_eq!(found.targets[0].host.name, "alpha");
+    assert_eq!(found.targets[0].job_id, id);
     assert!(!found.is_incomplete(), "{found:?}");
 
-    let elsewhere = spacedeck_core::job::JobId::mint();
-    let missing = resolve_cancel(
+    let elsewhere = JobId::mint();
+    let missing = jobs::resolve_cancel(
         &client,
         &hosts,
         &CancelSelector::Job(elsewhere),
-        spacedeck_core::ops::ReadBounds::new(4, std::time::Duration::ZERO),
+        ReadBounds::new(4, std_time::Duration::ZERO),
     )
     .await;
     assert!(missing.targets.is_empty(), "{missing:?}");
@@ -4452,7 +4376,8 @@ async fn a_job_id_cancel_is_found_past_an_unreachable_host_or_names_it() {
 #[tokio::test]
 async fn a_resume_whose_manifest_is_only_on_an_unreachable_host_is_unreachable() {
     use spacedeck_core::contract::ErrorCode;
-    use spacedeck_core::schedule::{ResumeError, find_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let (alpha, beta) = named_pair("resume-manifest-away");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -4468,12 +4393,12 @@ async fn a_resume_whose_manifest_is_only_on_an_unreachable_host_is_unreachable()
     let transport = LocalTransport::new().with_unreachable("beta");
     let client = JobClient::new(&transport);
     let pool = hosts.clone();
-    let error = find_resumption(
+    let error = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(pool.clone()),
         4,
         None,
@@ -4498,16 +4423,13 @@ struct PruneOnMetaRead {
     marker: String,
 }
 
-impl spacedeck_core::transport::Transport for PruneOnMetaRead {
+impl Transport for PruneOnMetaRead {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         // The wire carries the script base64-encoded in an environment
         // assignment, so the script is decoded to see what is being read.
         let reads_meta = command
@@ -4515,7 +4437,7 @@ impl spacedeck_core::transport::Transport for PruneOnMetaRead {
             .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
             .any(|encoded| {
                 use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD
+                general_purpose::STANDARD
                     .decode(encoded)
                     .ok()
                     .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -4527,7 +4449,7 @@ impl spacedeck_core::transport::Transport for PruneOnMetaRead {
                     })
             });
         if reads_meta {
-            let _ = std::fs::remove_dir_all(&self.job_dir);
+            let _ = fs::remove_dir_all(&self.job_dir);
         }
         self.inner.exec(host, command, stdin)
     }
@@ -4537,7 +4459,7 @@ impl spacedeck_core::transport::Transport for PruneOnMetaRead {
 /// metadata read is definitively gone, and does not block a resume.
 #[tokio::test]
 async fn a_job_pruned_mid_read_does_not_block_resume() {
-    use spacedeck_core::schedule::find_resumption;
+    use spacedeck_core::schedule;
 
     let (alpha, beta) = named_pair("resume-pruned");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -4548,7 +4470,7 @@ async fn a_job_pruned_mid_read_does_not_block_resume() {
         .unwrap();
     let kept = place_point(&live, &alpha.host, "0").await;
     let pruned = place_point(&live, &beta.host, "1").await;
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let pool = hosts.clone();
 
     // Gone between the poll and the read: skipped, and its point is left.
@@ -4558,7 +4480,7 @@ async fn a_job_pruned_mid_read_does_not_block_resume() {
         marker: pruned.to_string(),
     };
     let client = JobClient::new(&transport);
-    let found = find_resumption(
+    let found = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
@@ -4584,11 +4506,11 @@ async fn a_job_pruned_mid_read_does_not_block_resume() {
 /// Makes a launched job's directory look like a launch interrupted before its
 /// metadata was published: no `meta.json`, and so no `manifest` file either,
 /// which the recipe writes after it.
-fn strip_to_half_launched(fixture: &Fixture, id: &spacedeck_core::job::JobId) -> Vec<u8> {
+fn strip_to_half_launched(fixture: &Fixture, id: &JobId) -> Vec<u8> {
     let dir = fixture.job_dir(id);
-    let record = std::fs::read(dir.join("meta.json")).unwrap();
-    std::fs::remove_file(dir.join("meta.json")).unwrap();
-    std::fs::remove_file(dir.join("manifest")).unwrap();
+    let record = fs::read(dir.join("meta.json")).unwrap();
+    fs::remove_file(dir.join("meta.json")).unwrap();
+    fs::remove_file(dir.join("manifest")).unwrap();
     record
 }
 
@@ -4599,7 +4521,8 @@ fn strip_to_half_launched(fixture: &Fixture, id: &spacedeck_core::job::JobId) ->
 #[tokio::test]
 async fn a_half_launched_record_of_unknown_manifest_is_unreadable_not_unreachable() {
     use spacedeck_core::contract::ErrorCode;
-    use spacedeck_core::schedule::{ResumeError, find_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let (alpha, beta) = named_pair("resume-half-launched");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -4613,12 +4536,12 @@ async fn a_half_launched_record_of_unknown_manifest_is_unreadable_not_unreachabl
     let record = strip_to_half_launched(&beta, &running);
 
     let pool = hosts.clone();
-    let error = find_resumption(
+    let error = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(pool.clone()),
         4,
         None,
@@ -4655,11 +4578,11 @@ async fn a_half_launched_record_of_unknown_manifest_is_unreadable_not_unreachabl
     assert!(!message.contains("could not be read: "), "{message}");
 
     let dir = beta.job_dir(&running);
-    std::fs::write(dir.join("meta.json"), record).unwrap();
+    fs::write(dir.join("meta.json"), record).unwrap();
     client.cancel(&beta.host, &running, 3).await.unwrap();
 }
 
-fn records_path(fixture: &Fixture, id: &spacedeck_core::job::JobId) -> String {
+fn records_path(fixture: &Fixture, id: &JobId) -> String {
     fixture.job_dir(id).to_string_lossy().into_owned()
 }
 
@@ -4669,7 +4592,7 @@ fn records_path(fixture: &Fixture, id: &spacedeck_core::job::JobId) -> String {
 /// manifest's job, counted it as remaining and placed it a second time.
 #[tokio::test]
 async fn a_manifest_name_the_poll_line_normalizes_still_finds_its_launched_points() {
-    use spacedeck_core::schedule::find_resumption;
+    use spacedeck_core::schedule;
 
     for (prefix, name) in [
         ("resume-name-space", "resume-gap "),
@@ -4693,7 +4616,7 @@ async fn a_manifest_name_the_poll_line_normalizes_still_finds_its_launched_point
                 &SubmitRequest {
                     command: RenderedCommand::Argv(vec!["sleep".to_owned(), "30".to_owned()]),
                     manifest_id: Some(name.to_owned()),
-                    axes: std::iter::once(("seed".to_owned(), "0".to_owned())).collect(),
+                    axes: iter::once(("seed".to_owned(), "0".to_owned())).collect(),
                     log_cap_bytes: 0,
                     ..SubmitRequest::default()
                 },
@@ -4710,17 +4633,17 @@ async fn a_manifest_name_the_poll_line_normalizes_still_finds_its_launched_point
         let ids: Vec<_> = read
             .jobs
             .iter()
-            .map(|(_, meta, _)| meta.job_id.clone())
+            .map(|job| job.meta.job_id.clone())
             .collect();
         assert_eq!(ids, vec![running.clone()], "{name:?}");
 
         let pool = hosts.clone();
-        let found = find_resumption(
+        let found = schedule::find_resumption(
             &client,
             &hosts,
             name,
             None,
-            &spacedeck_core::inventory::Limits::default(),
+            &Limits::default(),
             &|_| Ok(pool.clone()),
             4,
             None,
@@ -4751,7 +4674,7 @@ fn toml_string(value: &str) -> String {
 /// not block the resume, and it is not counted as a placed point.
 #[tokio::test]
 async fn a_terminal_record_without_metadata_does_not_block_resume() {
-    use spacedeck_core::schedule::find_resumption;
+    use spacedeck_core::schedule;
 
     let (alpha, beta) = named_pair("resume-failed-launch");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -4763,15 +4686,15 @@ async fn a_terminal_record_without_metadata_does_not_block_resume() {
         .unwrap();
     let failed = place_point(&client, &beta.host, "1").await;
     strip_to_half_launched(&beta, &failed);
-    std::fs::write(beta.job_dir(&failed).join("status"), "lost\n").unwrap();
+    fs::write(beta.job_dir(&failed).join("status"), "lost\n").unwrap();
 
     let pool = hosts.clone();
-    let found = find_resumption(
+    let found = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(pool.clone()),
         4,
         None,
@@ -4788,7 +4711,8 @@ async fn a_terminal_record_without_metadata_does_not_block_resume() {
 /// index, is a record resume cannot account for, and it refuses.
 #[tokio::test]
 async fn a_non_lost_terminal_record_without_metadata_still_blocks_resume() {
-    use spacedeck_core::schedule::{ResumeError, find_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let (alpha, beta) = named_pair("resume-terminal-unknown");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -4801,16 +4725,16 @@ async fn a_non_lost_terminal_record_without_metadata_still_blocks_resume() {
     let running = place_running(&client, &beta.host, "resume-gap").await;
     let record = strip_to_half_launched(&beta, &running);
     let dir = beta.job_dir(&running);
-    let status = std::fs::read(dir.join("status")).unwrap();
-    std::fs::write(dir.join("status"), "exited:0\n").unwrap();
+    let status = fs::read(dir.join("status")).unwrap();
+    fs::write(dir.join("status"), "exited:0\n").unwrap();
 
     let pool = hosts.clone();
-    let error = find_resumption(
+    let error = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(pool.clone()),
         4,
         None,
@@ -4822,8 +4746,8 @@ async fn a_non_lost_terminal_record_without_metadata_still_blocks_resume() {
         "{error:?}"
     );
 
-    std::fs::write(dir.join("status"), status).unwrap();
-    std::fs::write(dir.join("meta.json"), record).unwrap();
+    fs::write(dir.join("status"), status).unwrap();
+    fs::write(dir.join("meta.json"), record).unwrap();
     client.cancel(&beta.host, &running, 3).await.unwrap();
 }
 
@@ -4833,7 +4757,7 @@ async fn a_non_lost_terminal_record_without_metadata_still_blocks_resume() {
 /// finished there, so nothing is left to place and nothing needs that `on`.
 #[tokio::test]
 async fn a_finished_job_whose_own_host_set_no_longer_resolves_does_not_fail_resume() {
-    use spacedeck_core::schedule::find_resumption;
+    use spacedeck_core::schedule;
 
     let (alpha, beta) = named_pair("resume-gone-on");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -4849,12 +4773,12 @@ async fn a_finished_job_whose_own_host_set_no_longer_resolves_does_not_fail_resu
     let placed = place_point(&client, &beta.host, "0").await;
 
     let pool = hosts.clone();
-    let found = find_resumption(
+    let found = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &|expression: &str| {
             if expression.contains("gamma") {
                 Err(format!("unknown host {expression:?}"))
@@ -4879,7 +4803,7 @@ async fn a_finished_job_whose_own_host_set_no_longer_resolves_does_not_fail_resu
 /// a second time.
 #[tokio::test]
 async fn a_resume_reads_retained_jobs_on_every_placement_host_not_only_the_search_hosts() {
-    use spacedeck_core::schedule::find_resumption;
+    use spacedeck_core::schedule;
 
     let (alpha, beta) = named_pair("resume-authority");
     let reachable = LocalTransport::new();
@@ -4893,12 +4817,12 @@ async fn a_resume_reads_retained_jobs_on_every_placement_host_not_only_the_searc
     // Searched on the authority alone; placed among both.
     let search = vec![alpha.host.clone()];
     let pool = vec![alpha.host.clone(), beta.host.clone()];
-    let found = find_resumption(
+    let found = schedule::find_resumption(
         &client,
         &search,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(pool.clone()),
         4,
         None,
@@ -4946,18 +4870,14 @@ fn names_resolver(pool: Vec<Host>) -> impl Fn(&str) -> Result<Vec<Host>, String>
 }
 
 /// Places a matrix point of [`RESUME_MANIFEST`] that stays running.
-async fn place_running_point(
-    client: &JobClient<'_>,
-    host: &Host,
-    seed: &str,
-) -> spacedeck_core::job::JobId {
+async fn place_running_point(client: &JobClient<'_>, host: &Host, seed: &str) -> JobId {
     client
         .submit(
             host,
             &SubmitRequest {
                 command: RenderedCommand::Argv(vec!["sleep".to_owned(), "30".to_owned()]),
                 manifest_id: Some("resume-gap".to_owned()),
-                axes: std::iter::once(("seed".to_owned(), seed.to_owned())).collect(),
+                axes: iter::once(("seed".to_owned(), seed.to_owned())).collect(),
                 log_cap_bytes: 0,
                 ..SubmitRequest::default()
             },
@@ -4977,7 +4897,7 @@ fn host_names(hosts: &[Host]) -> Vec<String> {
 /// explicitly is a narrowing now, and an intersection cannot widen either.
 #[tokio::test]
 async fn a_resume_never_places_outside_the_stored_on_however_wide_the_search() {
-    use spacedeck_core::schedule::find_resumption;
+    use spacedeck_core::schedule;
 
     let (alpha, beta, gamma) = named_trio("resume-no-widen");
     let everything = vec![alpha.host.clone(), beta.host.clone(), gamma.host.clone()];
@@ -4990,12 +4910,12 @@ async fn a_resume_never_places_outside_the_stored_on_however_wide_the_search() {
     let resolve = names_resolver(everything.clone());
 
     for narrowing in [None, Some("@all")] {
-        let found = find_resumption(
+        let found = schedule::find_resumption(
             &client,
             &everything,
             "resume-gap",
             None,
-            &spacedeck_core::inventory::Limits::default(),
+            &Limits::default(),
             &resolve,
             4,
             narrowing,
@@ -5021,7 +4941,8 @@ async fn a_resume_never_places_outside_the_stored_on_however_wide_the_search() {
 #[tokio::test]
 async fn a_resume_narrowed_outside_the_stored_on_is_refused() {
     use spacedeck_core::contract::ErrorCode;
-    use spacedeck_core::schedule::{ResumeError, find_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let (alpha, beta, gamma) = named_trio("resume-narrow-outside");
     let everything = vec![alpha.host.clone(), beta.host.clone(), gamma.host.clone()];
@@ -5032,12 +4953,12 @@ async fn a_resume_narrowed_outside_the_stored_on_is_refused() {
         .await
         .unwrap();
 
-    let error = find_resumption(
+    let error = schedule::find_resumption(
         &client,
         &everything,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &names_resolver(everything.clone()),
         4,
         Some("gamma"),
@@ -5080,7 +5001,8 @@ tag = "s{seed}"
 /// naming the job's set rather than placing a point on alpha.
 #[tokio::test]
 async fn a_narrowing_intersects_a_job_s_own_on_and_refuses_when_only_that_set_empties() {
-    use spacedeck_core::schedule::{ResumeError, find_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let (alpha, beta, gamma) = named_trio("resume-narrow-own-on");
     let everything = vec![alpha.host.clone(), beta.host.clone(), gamma.host.clone()];
@@ -5090,10 +5012,10 @@ async fn a_narrowing_intersects_a_job_s_own_on_and_refuses_when_only_that_set_em
         .store_manifest(&alpha.host, "resume-gap", RESUME_MANIFEST_OWN_ON)
         .await
         .unwrap();
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let resolve = names_resolver(everything.clone());
 
-    let found = find_resumption(
+    let found = schedule::find_resumption(
         &client,
         &everything,
         "resume-gap",
@@ -5108,13 +5030,13 @@ async fn a_narrowing_intersects_a_job_s_own_on_and_refuses_when_only_that_set_em
     assert_eq!(found.remaining.len(), 2);
     assert_eq!(
         found.host_sets.get("beta,gamma"),
-        Some(&std::iter::once("beta".to_owned()).collect()),
+        Some(&iter::once("beta".to_owned()).collect()),
         "{:?}",
         found.host_sets
     );
     assert!(!host_names(&found.hosts).contains(&"gamma".to_owned()));
 
-    let error = find_resumption(
+    let error = schedule::find_resumption(
         &client,
         &everything,
         "resume-gap",
@@ -5142,7 +5064,7 @@ async fn a_narrowing_intersects_a_job_s_own_on_and_refuses_when_only_that_set_em
 /// narrowed host, so beta's running point was relaunched on alpha.
 #[tokio::test]
 async fn a_narrowed_resume_still_counts_a_point_running_on_an_excluded_host() {
-    use spacedeck_core::schedule::find_resumption;
+    use spacedeck_core::schedule;
 
     let (alpha, beta, _gamma) = named_trio("resume-narrow-counts");
     let pool = vec![alpha.host.clone(), beta.host.clone()];
@@ -5156,12 +5078,12 @@ async fn a_narrowed_resume_still_counts_a_point_running_on_an_excluded_host() {
 
     // The CLI searches where `--on` says.
     let search = vec![alpha.host.clone()];
-    let found = find_resumption(
+    let found = schedule::find_resumption(
         &client,
         &search,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &names_resolver(pool),
         4,
         Some("alpha"),
@@ -5187,7 +5109,8 @@ async fn a_narrowed_resume_still_counts_a_point_running_on_an_excluded_host() {
 /// or inside one, it still refuses as `unreachable`.
 #[tokio::test]
 async fn a_narrowing_proceeds_past_an_excluded_dead_host_and_names_it() {
-    use spacedeck_core::schedule::{ResumeError, find_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let (alpha, beta, _gamma) = named_trio("resume-narrow-dead");
     let pool = vec![alpha.host.clone(), beta.host.clone()];
@@ -5205,10 +5128,10 @@ async fn a_narrowing_proceeds_past_an_excluded_dead_host_and_names_it() {
     // remains unanswered. Finding a copy on one host must still let an
     // explicit narrowing exclude beta and name it in `unread_excluded`.
     let search = vec![alpha.host.clone(), beta.host.clone()];
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let resolve = names_resolver(pool);
 
-    let found = find_resumption(
+    let found = schedule::find_resumption(
         &client,
         &search,
         "resume-gap",
@@ -5225,7 +5148,7 @@ async fn a_narrowing_proceeds_past_an_excluded_dead_host_and_names_it() {
     assert_eq!(found.remaining.len(), 2);
 
     for narrowing in [None, Some("alpha,beta")] {
-        let error = find_resumption(
+        let error = schedule::find_resumption(
             &client,
             &search,
             "resume-gap",
@@ -5250,7 +5173,8 @@ async fn a_narrowing_proceeds_past_an_excluded_dead_host_and_names_it() {
 /// current boot still does.
 #[tokio::test]
 async fn a_launch_interrupted_by_a_reboot_does_not_block_resume() {
-    use spacedeck_core::schedule::{ResumeError, find_resumption};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::ResumeError;
 
     let (alpha, beta) = named_pair("resume-stale-boot");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -5263,20 +5187,20 @@ async fn a_launch_interrupted_by_a_reboot_does_not_block_resume() {
     let running = place_running(&client, &beta.host, "resume-gap").await;
     let record = strip_to_half_launched(&beta, &running);
     let dir = beta.job_dir(&running);
-    let status = std::fs::read(dir.join("status")).unwrap();
+    let status = fs::read(dir.join("status")).unwrap();
     // Wait for the supervisor's start key, so the rewrite below is not raced.
     let deadline = Instant::now() + Duration::from_secs(10);
     while !dir.join("start_key").exists() {
         assert!(Instant::now() < deadline, "no start_key was written");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
-    let start_key = std::fs::read(dir.join("start_key")).unwrap();
-    std::fs::write(dir.join("status"), "launching\n").unwrap();
-    let limits = spacedeck_core::inventory::Limits::default();
+    let start_key = fs::read(dir.join("start_key")).unwrap();
+    fs::write(dir.join("status"), "launching\n").unwrap();
+    let limits = Limits::default();
     let pool = hosts.clone();
 
     // Same boot: a launch that may still be in progress, refused.
-    let error = find_resumption(
+    let error = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
@@ -5295,8 +5219,8 @@ async fn a_launch_interrupted_by_a_reboot_does_not_block_resume() {
 
     // Another boot, but its process group is still alive: live evidence
     // outweighs the boot rule, so it is still refused.
-    std::fs::write(dir.join("start_key"), "stale-boot-id 1234\n").unwrap();
-    let live = find_resumption(
+    fs::write(dir.join("start_key"), "stale-boot-id 1234\n").unwrap();
+    let live = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
@@ -5307,10 +5231,10 @@ async fn a_launch_interrupted_by_a_reboot_does_not_block_resume() {
         None,
     )
     .await;
-    std::fs::write(dir.join("start_key"), &start_key).unwrap();
-    std::fs::write(dir.join("status"), &status).unwrap();
-    std::fs::write(dir.join("meta.json"), &record).unwrap();
-    std::fs::write(dir.join("manifest"), "resume-gap\n").unwrap();
+    fs::write(dir.join("start_key"), &start_key).unwrap();
+    fs::write(dir.join("status"), &status).unwrap();
+    fs::write(dir.join("meta.json"), &record).unwrap();
+    fs::write(dir.join("manifest"), "resume-gap\n").unwrap();
     client.cancel(&beta.host, &running, 3).await.unwrap();
     let error = live.unwrap_err();
     assert!(
@@ -5320,9 +5244,9 @@ async fn a_launch_interrupted_by_a_reboot_does_not_block_resume() {
 
     // Another boot and nothing left of its group: it cannot be running, skipped.
     strip_to_half_launched(&beta, &running);
-    std::fs::write(dir.join("status"), "launching\n").unwrap();
-    std::fs::write(dir.join("start_key"), "stale-boot-id 1234\n").unwrap();
-    let found = find_resumption(
+    fs::write(dir.join("status"), "launching\n").unwrap();
+    fs::write(dir.join("start_key"), "stale-boot-id 1234\n").unwrap();
+    let found = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
@@ -5343,7 +5267,7 @@ async fn a_launch_interrupted_by_a_reboot_does_not_block_resume() {
 /// every resume on the host refuse as `unreachable`.
 #[tokio::test]
 async fn a_broken_record_of_another_manifest_does_not_block_resume() {
-    use spacedeck_core::schedule::find_resumption;
+    use spacedeck_core::schedule;
 
     let (alpha, beta) = named_pair("resume-other-broken");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -5369,15 +5293,15 @@ async fn a_broken_record_of_another_manifest_does_not_block_resume() {
         await_terminal(&client, &beta.host, &other).await,
         JobStatus::Exited(0)
     );
-    std::fs::write(beta.job_dir(&other).join("meta.json"), "{ not json").unwrap();
+    fs::write(beta.job_dir(&other).join("meta.json"), "{ not json").unwrap();
 
     let pool = hosts.clone();
-    let found = find_resumption(
+    let found = schedule::find_resumption(
         &client,
         &hosts,
         "resume-gap",
         None,
-        &spacedeck_core::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(pool.clone()),
         4,
         None,
@@ -5394,9 +5318,8 @@ async fn a_broken_record_of_another_manifest_does_not_block_resume() {
 /// error, retried, and the watch is still attached when it is detached.
 #[tokio::test]
 async fn a_gang_watch_over_an_unreachable_fleet_retries_instead_of_calling_the_gang_empty() {
-    use spacedeck_core::ops::{
-        GangWatchMember, GangWatchSnapshot, WatchLifecycle, WatchPolicy, run_gang_watch,
-    };
+    use spacedeck_core::ops;
+    use spacedeck_core::ops::{GangWatchMember, GangWatchSnapshot, WatchLifecycle, WatchPolicy};
 
     let (alpha, _beta) = named_pair("gang-watch-unreachable");
     let transport = LocalTransport::new().with_unreachable("alpha");
@@ -5406,18 +5329,18 @@ async fn a_gang_watch_over_an_unreachable_fleet_retries_instead_of_calling_the_g
         run_id: None,
         found_on: "alpha".to_owned(),
         members: vec![GangWatchMember {
-            job_id: spacedeck_core::job::JobId::mint().to_string(),
+            job_id: JobId::mint().to_string(),
             host: "alpha".to_owned(),
             rank: Some(0),
         }],
         policy: WatchPolicy::Kill,
         grace_secs: 1,
     };
-    let (detach, mut cancel) = tokio::sync::watch::channel(false);
+    let (detach, mut cancel) = watch::channel(false);
     let mut kinds = Vec::new();
-    let result = tokio::time::timeout(
+    let result = time::timeout(
         Duration::from_secs(30),
-        run_gang_watch(
+        ops::run_gang_watch(
             &client,
             vec![alpha.host.clone()],
             snapshot,
@@ -5458,13 +5381,13 @@ struct EpilogueWindow {
     inner: spacedeck_core::HostTransport,
     hold_slot: bool,
     linger: bool,
-    held: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
-    in_window: std::sync::atomic::AtomicBool,
-    rewritten: std::sync::atomic::AtomicUsize,
-    windows: std::sync::atomic::AtomicUsize,
+    held: Mutex<BTreeMap<String, usize>>,
+    in_window: AtomicBool,
+    rewritten: AtomicUsize,
+    windows: AtomicUsize,
     /// Every job line a poll returned, as `state:liveness` before rewriting,
     /// so a failed assertion can say what the target actually reported.
-    polled: std::sync::Mutex<Vec<String>>,
+    polled: Mutex<Vec<String>>,
 }
 
 impl EpilogueWindow {
@@ -5475,11 +5398,11 @@ impl EpilogueWindow {
             inner: explicit_local_host_transport(),
             hold_slot,
             linger: false,
-            held: std::sync::Mutex::default(),
-            in_window: std::sync::atomic::AtomicBool::new(false),
-            rewritten: std::sync::atomic::AtomicUsize::new(0),
-            windows: std::sync::atomic::AtomicUsize::new(0),
-            polled: std::sync::Mutex::default(),
+            held: Mutex::default(),
+            in_window: AtomicBool::new(false),
+            rewritten: AtomicUsize::new(0),
+            windows: AtomicUsize::new(0),
+            polled: Mutex::default(),
         }
     }
 
@@ -5499,8 +5422,7 @@ impl EpilogueWindow {
                 && fields[2].starts_with("exited")
                 && fields[4] == "no,yes"
             {
-                self.windows
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.windows.fetch_add(1, atomic::Ordering::AcqRel);
             }
             if fields.len() > 4
                 && fields[0] == "job"
@@ -5510,20 +5432,15 @@ impl EpilogueWindow {
                 let seen = held.entry(fields[1].to_owned()).or_default();
                 if self.linger {
                     fields[4] = "yes,no";
-                    self.rewritten
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    self.rewritten.fetch_add(1, atomic::Ordering::AcqRel);
                 } else if *seen < Self::POLLS_PER_JOB {
                     *seen += 1;
                     fields[4] = "no,yes";
-                    self.rewritten
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    self.windows
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    self.in_window
-                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.rewritten.fetch_add(1, atomic::Ordering::AcqRel);
+                    self.windows.fetch_add(1, atomic::Ordering::AcqRel);
+                    self.in_window.store(true, atomic::Ordering::Release);
                 } else {
-                    self.in_window
-                        .store(false, std::sync::atomic::Ordering::Release);
+                    self.in_window.store(false, atomic::Ordering::Release);
                 }
             }
             out.push_str(&fields.join("\t"));
@@ -5538,30 +5455,24 @@ fn decoded_script(command: &str) -> Option<String> {
         .split_whitespace()
         .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
         .find_map(|encoded| {
-            base64::engine::general_purpose::STANDARD
+            general_purpose::STANDARD
                 .decode(encoded)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
         })
 }
 
-impl spacedeck_core::transport::Transport for EpilogueWindow {
-    fn approval_identity(
-        &self,
-        host: &Host,
-    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
-        spacedeck_core::transport::Transport::approval_identity(&self.inner, host)
+impl Transport for EpilogueWindow {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        Transport::approval_identity(&self.inner, host)
     }
 
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a spacedeck_core::render::WireCommand,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
-    > {
-        spacedeck_core::transport::Transport::wire_command_for(&self.inner, host, wire)
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+        Transport::wire_command_for(&self.inner, host, wire)
     }
 
     fn exec<'a>(
@@ -5569,10 +5480,7 @@ impl spacedeck_core::transport::Transport for EpilogueWindow {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             let script = decoded_script(command).unwrap_or_default();
             let is_poll =
@@ -5583,7 +5491,7 @@ impl spacedeck_core::transport::Transport for EpilogueWindow {
                 outcome.stdout = self.hold_terminal_lines(&outcome.stdout);
             } else if is_occupancy
                 && self.hold_slot
-                && self.in_window.load(std::sync::atomic::Ordering::Acquire)
+                && self.in_window.load(atomic::Ordering::Acquire)
                 && !outcome.stdout.lines().any(|line| line.trim() == "slot=0")
             {
                 outcome.stdout.push_str("slot=0\n");
@@ -5595,9 +5503,8 @@ impl spacedeck_core::transport::Transport for EpilogueWindow {
 
 #[tokio::test]
 async fn a_coordinated_drain_waits_for_a_finished_member_to_quiesce_before_the_next() {
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let mut fixture_owner = ResumeCapFixture::new("coordinated-quiesce", 2);
     fixture_owner.fixture_mut().host.local = true;
@@ -5606,7 +5513,7 @@ async fn a_coordinated_drain_waits_for_a_finished_member_to_quiesce_before_the_n
     let client = JobClient::new(&transport);
     let hosts = vec![fixture.host.clone()];
     let resolve = |_: &str| Ok(hosts.clone());
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let authority =
         explicit_run_authority(&client, &fixture.host, "coordinated-quiesce-test").await;
     // The target reports the first point's exit code while its supervisor is
@@ -5625,18 +5532,19 @@ seed = ["first", "second"]
 [job]
 command = ["true"]
 "#;
-    let prepared = prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
+    let prepared =
+        schedule::prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
     let options = SubmitOptions {
         drain_to_completion: true,
         ..SubmitOptions::default()
     };
-    let submitted = submit_prepared_with_run_authority(
+    let submitted = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &options,
         &authority,
         &hosts,
-        &spacedeck_core::schedule::SilentObserver,
+        &schedule::SilentObserver,
     )
     .await
     .unwrap();
@@ -5644,7 +5552,7 @@ command = ["true"]
         panic!("expected a coordinated matrix submission");
     };
     assert!(
-        transport.windows.load(std::sync::atomic::Ordering::Acquire) > 0,
+        transport.windows.load(atomic::Ordering::Acquire) > 0,
         "the drain never observed a member inside its epilogue window; polls: {:?}",
         transport.polled.lock().unwrap()
     );
@@ -5669,7 +5577,8 @@ command = ["true"]
 
 #[tokio::test]
 async fn a_drain_waits_for_a_finished_job_to_release_its_slot_before_the_next() {
-    use spacedeck_core::schedule::{DrainOptions, SilentObserver, drain};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{DrainOptions, SilentObserver};
 
     let mut fixture_owner = ResumeCapFixture::new("slot-quiesce", 1);
     fixture_owner.fixture_mut().host.local = true;
@@ -5702,7 +5611,7 @@ command = ["true"]
         ..DrainOptions::default()
     };
     let hosts = vec![fixture.host.clone()];
-    let report = drain(
+    let report = schedule::drain(
         &client,
         &hosts,
         &manifest,
@@ -5713,7 +5622,7 @@ command = ["true"]
     .await
     .unwrap();
     assert!(
-        transport.windows.load(std::sync::atomic::Ordering::Acquire) > 0,
+        transport.windows.load(atomic::Ordering::Acquire) > 0,
         "the drain never observed a job inside its epilogue window; polls: {:?}",
         transport.polled.lock().unwrap()
     );
@@ -5737,9 +5646,8 @@ command = ["true"]
 
 #[tokio::test]
 async fn a_member_whose_group_outlives_its_supervisor_ends_the_drain_with_a_reason() {
-    use spacedeck_core::schedule::{
-        SubmitOptions, SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SubmitOptions, SubmittedSubmission};
 
     let mut fixture_owner = ResumeCapFixture::new("coordinated-linger", 2);
     fixture_owner.fixture_mut().host.local = true;
@@ -5751,7 +5659,7 @@ async fn a_member_whose_group_outlives_its_supervisor_ends_the_drain_with_a_reas
     let client = JobClient::new(&transport);
     let hosts = vec![fixture.host.clone()];
     let resolve = |_: &str| Ok(hosts.clone());
-    let limits = spacedeck_core::inventory::Limits::default();
+    let limits = Limits::default();
     let authority = explicit_run_authority(&client, &fixture.host, "coordinated-linger-test").await;
     // The first point's group reads alive after its supervisor left, so its
     // run permit can never be released and fills the cap. That is a static
@@ -5768,20 +5676,21 @@ seed = ["first", "second"]
 [job]
 command = ["true"]
 "#;
-    let prepared = prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
+    let prepared =
+        schedule::prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
     let options = SubmitOptions {
         drain_to_completion: true,
         ..SubmitOptions::default()
     };
-    let submitted = tokio::time::timeout(
+    let submitted = time::timeout(
         Duration::from_secs(60),
-        submit_prepared_with_run_authority(
+        schedule::submit_prepared_with_run_authority(
             &client,
             &prepared,
             &options,
             &authority,
             &hosts,
-            &spacedeck_core::schedule::SilentObserver,
+            &schedule::SilentObserver,
         ),
     )
     .await
@@ -5791,10 +5700,7 @@ command = ["true"]
         panic!("expected a coordinated matrix submission");
     };
     assert!(
-        transport
-            .rewritten
-            .load(std::sync::atomic::Ordering::Acquire)
-            > 0,
+        transport.rewritten.load(atomic::Ordering::Acquire) > 0,
         "the drain never observed the lingering group"
     );
     assert_eq!(report.report.succeeded(), 1, "{:?}", report.report);
@@ -5826,25 +5732,21 @@ command = ["true"]
 /// writes the new pin only in the compare-and-swap that releases the run;
 /// conflicts and lost replies require a fresh read before retrying.
 struct MovedAuthorityRoute {
-    inner: std::sync::Arc<dyn spacedeck_core::transport::Transport>,
+    inner: Arc<dyn Transport>,
     authority: String,
-    moved: std::sync::atomic::AtomicBool,
-    conflicts: std::sync::atomic::AtomicUsize,
-    lost_answers: std::sync::atomic::AtomicUsize,
-    cas_attempts: std::sync::atomic::AtomicUsize,
+    moved: AtomicBool,
+    conflicts: AtomicUsize,
+    lost_answers: AtomicUsize,
+    cas_attempts: AtomicUsize,
 }
 
-impl spacedeck_core::transport::Transport for MovedAuthorityRoute {
-    fn approval_identity(
-        &self,
-        host: &Host,
-    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
-        let mut identity =
-            spacedeck_core::transport::Transport::approval_identity(self.inner.as_ref(), host)?;
+impl Transport for MovedAuthorityRoute {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        let mut identity = Transport::approval_identity(self.inner.as_ref(), host)?;
         if host.name == self.authority
             && let Some(object) = identity.as_object_mut()
         {
-            let route = if self.moved.load(std::sync::atomic::Ordering::SeqCst) {
+            let route = if self.moved.load(atomic::Ordering::SeqCst) {
                 "203.0.113.8"
             } else {
                 "edge"
@@ -5859,12 +5761,9 @@ impl spacedeck_core::transport::Transport for MovedAuthorityRoute {
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a spacedeck_core::render::WireCommand,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
-    > {
-        spacedeck_core::transport::Transport::wire_command_for(self.inner.as_ref(), host, wire)
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+        Transport::wire_command_for(self.inner.as_ref(), host, wire)
     }
 
     fn exec<'a>(
@@ -5872,17 +5771,14 @@ impl spacedeck_core::transport::Transport for MovedAuthorityRoute {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<
-        'a,
-        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         use std::sync::atomic::Ordering;
 
         let is_cas = stdin.is_some_and(|bytes| bytes.starts_with(b"SPACDECK_RUN_RECORD_V1 "));
         if is_cas {
             self.cas_attempts.fetch_add(1, Ordering::AcqRel);
         }
-        let take = |counter: &std::sync::atomic::AtomicUsize| {
+        let take = |counter: &AtomicUsize| {
             is_cas
                 && counter
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
@@ -5898,10 +5794,10 @@ impl spacedeck_core::transport::Transport for MovedAuthorityRoute {
         .to_string();
         if take(&self.conflicts) {
             return Box::pin(async move {
-                Ok(spacedeck_core::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: conflict,
-                    ..spacedeck_core::transport::ExecOutcome::default()
+                    ..ExecOutcome::default()
                 })
             });
         }
@@ -5919,11 +5815,11 @@ impl spacedeck_core::transport::Transport for MovedAuthorityRoute {
 
 async fn read_stored_run(
     client: &JobClient<'_>,
-    authority: &spacedeck_core::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     manifest_id: &str,
-    run_id: &spacedeck_core::run::RunId,
-) -> Result<spacedeck_core::run::RunRecord, JobClientError> {
+    run_id: &RunId,
+) -> Result<RunRecord, JobClientError> {
     client
         .read_run_with_authority(Some(authority), inventory, manifest_id, run_id)
         .await
@@ -5967,19 +5863,19 @@ async fn coordinated_prune_re_pins_a_moved_authority_route_in_the_write_that_rel
     beta.host.local = true;
     let env_root = alpha.root.join("isolated-environment");
     create_prune_environment(&env_root);
-    let route = std::sync::Arc::new(MovedAuthorityRoute {
-        inner: std::sync::Arc::new(explicit_local_host_transport()),
+    let route = Arc::new(MovedAuthorityRoute {
+        inner: Arc::new(explicit_local_host_transport()),
         authority: beta.host.name.clone(),
-        moved: std::sync::atomic::AtomicBool::new(false),
-        conflicts: std::sync::atomic::AtomicUsize::new(0),
-        lost_answers: std::sync::atomic::AtomicUsize::new(0),
-        cas_attempts: std::sync::atomic::AtomicUsize::new(0),
+        moved: AtomicBool::new(false),
+        conflicts: AtomicUsize::new(0),
+        lost_answers: AtomicUsize::new(0),
+        cas_attempts: AtomicUsize::new(0),
     });
     let transport = IsolatedPruneLocal {
-        inner: route.clone(),
+        inner: Arc::<MovedAuthorityRoute>::clone(&route),
         root: env_root,
         authority_locator: beta.host.name.clone(),
-        authority_contacts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        authority_contacts: Arc::new(AtomicUsize::new(0)),
     };
     let client = JobClient::new(&transport);
     let hosts = vec![alpha.host.clone(), beta.host.clone()];

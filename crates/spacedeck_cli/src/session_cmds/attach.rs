@@ -4,10 +4,15 @@ use clap::Args;
 use spacedeck::contract::ExitCode;
 use spacedeck::inventory::Host;
 use spacedeck::jobs::JobClient;
-use spacedeck::session::{self, Session};
+use spacedeck::session;
+use spacedeck::session::Session;
 
-use super::shared::{exec_replacing, exec_replacing_local, not_in_host_set};
+use super::shared;
+use super::shared::not_in_host_set;
 use crate::error::CliError;
+use spacedeck::contract::ErrorCode;
+use spacedeck::{contract, schedule, transport};
+use std::{env, slice};
 
 /// Arguments for `attach`.
 #[derive(Debug, Args)]
@@ -54,16 +59,14 @@ pub async fn attach(
         .ok_or_else(|| not_in_host_set(host_name))?;
     // An attach is an interactive login: refused outside the host's window,
     // before the session read, while `peek` still observes.
-    if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(host)) {
-        return Err(
-            CliError::classified(refusal, spacedeck::contract::ErrorCode::NoEligibleHost)
-                .with_host(host_name),
-        );
+    if let Some(refusal) = schedule::window_refusal_now(slice::from_ref(host)) {
+        return Err(CliError::classified(refusal, ErrorCode::NoEligibleHost)
+            .with_host(host_name.to_owned()));
     }
 
     // Bounded as `sessions` bounds each host: a wedged multiplexer is a typed
     // timeout rather than an attach that never prints its command.
-    let sessions = spacedeck::transport::within(
+    let sessions = transport::within(
         host_name,
         config.defaults.telemetry_timeout,
         client.sessions(host),
@@ -84,9 +87,8 @@ pub async fn attach(
                 name: name.to_owned(),
                 host: host_name.to_owned(),
             }),
-            None => {
-                CliError::not_found(format!("no live session on {host_name}")).with_host(host_name)
-            }
+            None => CliError::not_found(format!("no live session on {host_name}"))
+                .with_host(host_name.to_owned()),
         });
     };
 
@@ -98,7 +100,7 @@ pub async fn attach(
     } else {
         let ssh = transport.ssh();
         let resolved = ssh.resolve(host);
-        let local = std::env::var("USER").unwrap_or_default();
+        let local = env::var("USER").unwrap_or_default();
         let user = (resolved.user != local).then(|| resolved.user.clone());
         session::attach_command(target.backend, &host.addr, &target.name, user.as_deref())?
     };
@@ -106,7 +108,7 @@ pub async fn attach(
         println!(
             "{}",
             serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "ok": true,
                 "command": "attach",
                 "host": host_name,
@@ -128,12 +130,12 @@ pub async fn attach(
         // outright. Anything less — a child, a pipe — is how an attach ends up
         // with a mangled TTY on exit.
         let error = if host.local {
-            match exec_replacing_local(&transport, host, &line) {
+            match shared::exec_replacing_local(&transport, host, &line) {
                 Ok(error) => error,
                 Err(error) => return Err(CliError::from(error)),
             }
         } else {
-            exec_replacing(&line)
+            shared::exec_replacing(&line)
         };
         return Err(CliError::total_failure(format!(
             "could not run {}: {error}",

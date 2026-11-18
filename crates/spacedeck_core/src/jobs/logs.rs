@@ -7,13 +7,18 @@ use tokio::sync::mpsc;
 
 use crate::inventory::Host;
 use crate::job::{JobId, JobStatus, LogSlice, StateRoot};
-use crate::launch::log_script;
+use crate::launch;
 use crate::transport::Chunk;
 
 use super::{
     JobClient, JobClientError, LOG_FOLLOW_CHUNK_BYTES, LogFollowEnd, LogFollowRecord,
     LogFollowReport,
 };
+use crate::contract::Stream;
+use crate::job::JobError;
+use crate::render;
+use base64::engine::general_purpose;
+use std::{mem, str};
 
 /// Capacity of the channel between a transport and the log-follow parser.
 ///
@@ -89,7 +94,7 @@ impl LogFollowDecoder {
         let size = log_follow_number(fields[2], "log size")?;
         let start = log_follow_number(fields[3], "frame offset")?;
         let status = JobStatus::parse(fields[4])?;
-        let raw = base64::engine::general_purpose::STANDARD
+        let raw = general_purpose::STANDARD
             .decode(fields[5])
             .map_err(|_| malformed_log_follow("slice data is not valid base64"))?;
         if raw.len() > self.max_bytes {
@@ -156,9 +161,9 @@ impl LogFollowDecoder {
             )));
         }
 
-        let mut combined = std::mem::take(&mut self.pending);
+        let mut combined = mem::take(&mut self.pending);
         combined.extend_from_slice(&raw);
-        let complete = match std::str::from_utf8(&combined) {
+        let complete = match str::from_utf8(&combined) {
             Err(error) if error.error_len().is_none() => error.valid_up_to(),
             Ok(_) | Err(_) => combined.len(),
         };
@@ -199,7 +204,7 @@ fn log_follow_number(value: &str, field: &str) -> Result<u64, JobClientError> {
 }
 
 fn malformed_log_follow(reason: impl Into<String>) -> JobClientError {
-    JobClientError::Job(crate::job::JobError::MalformedPoll {
+    JobClientError::Job(JobError::MalformedPoll {
         reason: reason.into(),
     })
 }
@@ -221,7 +226,7 @@ async fn dispatch_log_follow_chunk(
     records: &mpsc::Sender<LogFollowRecord>,
     terminal: &mut Option<JobStatus>,
 ) -> Result<bool, JobClientError> {
-    if chunk.stream != crate::contract::Stream::Stdout {
+    if chunk.stream != Stream::Stdout {
         // The follow command reserves stdout for its framed protocol. Any
         // diagnostic on stderr is transport metadata, not log data.
         return Ok(true);
@@ -263,7 +268,7 @@ pub(super) fn log_follow_script(
     max_bytes: u64,
 ) -> String {
     let file = if stderr { "stderr.log" } else { "stdout.log" };
-    let directory = crate::render::sh_quote(&state_root.job_dir(id));
+    let directory = render::sh_quote(&state_root.job_dir(id));
     let mut script = String::new();
     let _ = writeln!(script, "SD_D={directory}");
     let _ = writeln!(script, "SD_F=\"$SD_D/{file}\"");
@@ -396,7 +401,7 @@ impl JobClient<'_> {
                 host,
                 &context,
                 "log read",
-                &log_script(&context.state_root, id, stderr, offset, max_bytes),
+                &launch::log_script(&context.state_root, id, stderr, offset, max_bytes),
                 None,
             )
             .await?;

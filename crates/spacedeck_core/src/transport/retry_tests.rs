@@ -1,4 +1,6 @@
-use super::{TransportError, within};
+use super::TransportError;
+use std::future;
+use std::time::Duration;
 
 #[test]
 fn only_an_unestablished_connection_is_retried() {
@@ -71,10 +73,10 @@ fn only_an_unestablished_connection_is_retried() {
 /// command timeout above it stays refused: that command may be running.
 #[tokio::test]
 async fn a_read_deadline_is_retryable_where_a_command_timeout_is_not() {
-    let error = within(
+    let error = super::within(
         "wedged",
-        std::time::Duration::from_millis(20),
-        std::future::pending::<Result<(), TransportError>>(),
+        Duration::from_millis(20),
+        future::pending::<Result<(), TransportError>>(),
     )
     .await
     .unwrap_err();
@@ -84,7 +86,7 @@ async fn a_read_deadline_is_retryable_where_a_command_timeout_is_not() {
 
     // Zero is no bound, and an operation's own failure passes through
     // with its own verdict.
-    let passed = within("h", std::time::Duration::ZERO, async {
+    let passed = super::within("h", Duration::ZERO, async {
         Err::<(), _>(TransportError::TimedOut {
             host: "h".to_owned(),
             timeout_ms: 5,

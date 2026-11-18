@@ -14,9 +14,15 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use tokio::sync::mpsc;
 
 use crate::contract::{HostResult, HostStatus, Stream, StreamEvent, Summary};
-use crate::inventory::Host;
+use crate::inventory::{Defaults, Host};
 use crate::render::{RenderError, Script, WireCommand};
-use crate::transport::{OUTPUT_CEILING_BYTES, Transport, TransportError};
+use crate::transport::{Chunk, ExecOutcome, OUTPUT_CEILING_BYTES, Transport, TransportError};
+use crate::{contract, render, transport};
+use futures::future;
+use sha2::Sha256;
+use std::{mem, slice};
+use tokio::time;
+use ulid::Ulid;
 
 /// Knobs for one fan-out.
 #[derive(Debug, Clone)]
@@ -64,7 +70,7 @@ impl RunOptions {
     /// the command timeout. Naming both here makes the choice visible instead
     /// of leaving it to whichever line was copied.
     #[must_use]
-    pub fn for_commands(defaults: &crate::inventory::Defaults) -> Self {
+    pub fn for_commands(defaults: &Defaults) -> Self {
         Self {
             max_concurrent: defaults.max_concurrent,
             timeout: defaults.command_timeout,
@@ -75,7 +81,7 @@ impl RunOptions {
     /// The options for a fan-out that is waiting for a host to come up, rather
     /// than waiting for it to finish something.
     #[must_use]
-    pub fn for_contact(defaults: &crate::inventory::Defaults) -> Self {
+    pub fn for_contact(defaults: &Defaults) -> Self {
         Self {
             max_concurrent: defaults.max_concurrent,
             timeout: defaults.connect_timeout,
@@ -94,7 +100,7 @@ impl RunOptions {
 /// base32, which is inside what [`crate::render::supervision_path`] accepts.
 #[must_use]
 pub fn mint_supervision_token() -> String {
-    ulid::Ulid::generate().to_string()
+    Ulid::generate().to_string()
 }
 
 impl Default for RunOptions {
@@ -230,7 +236,7 @@ impl EventSink {
 pub const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(3);
 
 /// Default aggregate output budget for one fan-out response.
-pub const DEFAULT_AGGREGATE_OUTPUT_BYTES: usize = crate::contract::AGGREGATE_OUTPUT_CEILING_BYTES;
+pub const DEFAULT_AGGREGATE_OUTPUT_BYTES: usize = contract::AGGREGATE_OUTPUT_CEILING_BYTES;
 
 const HOST_OUTPUT_CEILING_BYTES: usize = OUTPUT_CEILING_BYTES.saturating_mul(2);
 
@@ -351,7 +357,7 @@ fn host_supervision_token(token: &str, host: &Host) -> String {
     use sha2::Digest as _;
     use std::fmt::Write as _;
 
-    let mut digest = sha2::Sha256::new();
+    let mut digest = Sha256::new();
     digest.update(b"spacedeck-run-alias-v1\0");
     digest.update(token.as_bytes());
     digest.update([0]);
@@ -376,7 +382,7 @@ fn supervised_for_host(script: &Script, options: &RunOptions, host: &Host) -> Sc
 /// tells its own wrapper's refusal from a payload's output.
 fn row_supervision_token(options: &RunOptions, host: &Host) -> Option<String> {
     match &options.supervision {
-        Some(token) if crate::render::supervision_path(token).is_some() => {
+        Some(token) if render::supervision_path(token).is_some() => {
             Some(host_supervision_token(token, host))
         }
         // Hashing must not turn a malformed caller token into an accepted request.
@@ -420,16 +426,16 @@ async fn cancel_supervised_within(
     grace: Duration,
     kill_timeout: Duration,
 ) -> Vec<String> {
-    if crate::render::supervision_path(token).is_none() {
+    if render::supervision_path(token).is_none() {
         return Vec::new();
     }
     let grace_secs = u32::try_from(grace.as_secs()).unwrap_or(u32::MAX).max(1);
     let fallback = WireCommand::default();
-    let killed = futures::future::join_all(hosts.iter().map(|host| {
+    let killed = future::join_all(hosts.iter().map(|host| {
         let fallback = &fallback;
         async move {
             let token = host_supervision_token(token, host);
-            let script = Script::from_body(crate::render::kill_script(&token, grace_secs)?);
+            let script = Script::from_body(render::kill_script(&token, grace_secs)?);
             // One deadline over the capability lookup and the kill together,
             // as `run_one_for_host` shares one between probe and command. On
             // first contact the lookup is a probe exec with no bound of its
@@ -443,7 +449,7 @@ async fn cancel_supervised_within(
                 let command = wire.render_script(&script).ok()?;
                 transport.exec(host, &command, None).await.ok()
             };
-            match tokio::time::timeout(kill_timeout.saturating_add(grace), attempt).await {
+            match time::timeout(kill_timeout.saturating_add(grace), attempt).await {
                 Ok(Some(out)) if out.stdout.contains("killed=yes") => Some(host.name.clone()),
                 _ => None,
             }
@@ -669,7 +675,7 @@ pub async fn run_streamed_with_stats(
         results.iter().filter(|result| result.is_some()).count(),
         hosts.len()
     );
-    let results = results.into_iter().flatten().collect::<Vec<_>>();
+    let results: Vec<_> = results.into_iter().flatten().collect();
     let mut stats = event_sink.stats();
     stats.output_truncated = output_truncated;
     event_sink.send_terminal(StreamEvent::summary_with_details(
@@ -691,11 +697,7 @@ pub async fn run_streamed_with_stats(
 /// still said something, and dropping it would lose the answer of every program
 /// that prints a bare prompt or a progress bar.
 #[cfg(test)]
-async fn pump_lines(
-    sink: mpsc::Receiver<crate::transport::Chunk>,
-    host: &str,
-    events: mpsc::Sender<StreamEvent>,
-) {
+async fn pump_lines(sink: mpsc::Receiver<Chunk>, host: &str, events: mpsc::Sender<StreamEvent>) {
     pump_lines_with_sink(sink, host, EventSink::new(events)).await;
 }
 
@@ -715,11 +717,7 @@ impl LineRemainder {
 
 /// Turns chunks into line events without allowing a single unterminated line
 /// to grow without bound.
-async fn pump_lines_with_sink(
-    mut sink: mpsc::Receiver<crate::transport::Chunk>,
-    host: &str,
-    events: EventSink,
-) {
+async fn pump_lines_with_sink(mut sink: mpsc::Receiver<Chunk>, host: &str, events: EventSink) {
     let mut rest = [LineRemainder::new(), LineRemainder::new()];
     let index = |stream: Stream| usize::from(stream == Stream::Stderr);
 
@@ -736,7 +734,7 @@ async fn pump_lines_with_sink(
     let [stdout, stderr] = &mut rest;
     for (stream, buffer) in [(Stream::Stdout, stdout), (Stream::Stderr, stderr)] {
         if !buffer.text.is_empty() {
-            let text = std::mem::take(&mut buffer.text);
+            let text = mem::take(&mut buffer.text);
             events.send(StreamEvent::line_fragment(
                 host,
                 stream,
@@ -760,7 +758,7 @@ fn consume_chunk(
 ) {
     let mut pending = text;
     while !pending.is_empty() {
-        if buffer.text.len() >= crate::transport::LINE_REMAINDER_CEILING_BYTES {
+        if buffer.text.len() >= transport::LINE_REMAINDER_CEILING_BYTES {
             if pending.starts_with('\n') {
                 // The line ended exactly at the ceiling. Keep the newline long
                 // enough to establish that the retained prefix was complete.
@@ -773,8 +771,8 @@ fn consume_chunk(
             continue;
         }
 
-        let room = crate::transport::LINE_REMAINDER_CEILING_BYTES - buffer.text.len();
-        let count = crate::contract::utf8_prefix_len(pending, room);
+        let room = transport::LINE_REMAINDER_CEILING_BYTES - buffer.text.len();
+        let count = contract::utf8_prefix_len(pending, room);
         if count == 0 {
             // `room` can be smaller than the next scalar value. Flush the
             // bounded prefix and retry the same scalar on the next iteration.
@@ -803,10 +801,7 @@ fn consume_chunk(
 }
 
 fn emit_fragment(buffer: &mut LineRemainder, stream: Stream, host: &str, events: &EventSink) {
-    let count = crate::contract::utf8_prefix_len(
-        &buffer.text,
-        crate::transport::LINE_REMAINDER_CEILING_BYTES,
-    );
+    let count = contract::utf8_prefix_len(&buffer.text, transport::LINE_REMAINDER_CEILING_BYTES);
     if count == 0 {
         return;
     }
@@ -867,7 +862,7 @@ async fn run_one_for_host(
     script: &Script,
     wire: &WireCommand,
     options: &RunOptions,
-    chunks: Option<mpsc::Sender<crate::transport::Chunk>>,
+    chunks: Option<mpsc::Sender<Chunk>>,
     stdin: Option<&[u8]>,
     output_limit: usize,
 ) -> HostRun {
@@ -884,7 +879,7 @@ async fn run_one_for_host(
     let looked_up = if options.timeout.is_zero() {
         lookup.await
     } else {
-        tokio::time::timeout(options.timeout, lookup)
+        time::timeout(options.timeout, lookup)
             .await
             .unwrap_or_else(|_| Err(probe_timed_out()))
     };
@@ -968,7 +963,7 @@ async fn run_one(
     command: &str,
     options: &RunOptions,
     first_limit: Duration,
-    chunks: Option<mpsc::Sender<crate::transport::Chunk>>,
+    chunks: Option<mpsc::Sender<Chunk>>,
     stdin: Option<&[u8]>,
     started: Instant,
     output_limit: usize,
@@ -1026,7 +1021,7 @@ async fn run_one(
                     // number with nothing said reads as a command that stopped.
                     let marker = format!(
                         "{}{} bytes and was truncated",
-                        crate::contract::OUTPUT_TRUNCATION_MARKER,
+                        contract::OUTPUT_TRUNCATION_MARKER,
                         output_limit / 2
                     );
                     // The marker is part of the retained output, so reserve
@@ -1046,7 +1041,7 @@ async fn run_one(
                             .saturating_add(1)
                             .saturating_add(usize::from(!result.stderr.is_empty()));
                         let allowed = output_limit.saturating_sub(reserve);
-                        crate::contract::truncate_utf8(&mut result.stderr, allowed);
+                        contract::truncate_utf8(&mut result.stderr, allowed);
                         if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
                             result.stderr.push('\n');
                         }
@@ -1060,9 +1055,9 @@ async fn run_one(
                     // explanatory marker. The scheduler still records the
                     // typed truncation in its stream summary, while this
                     // bounded result keeps its declared host allowance.
-                    crate::contract::truncate_utf8(&mut result.stdout, output_limit);
+                    contract::truncate_utf8(&mut result.stdout, output_limit);
                     let remaining = output_limit.saturating_sub(result.stdout.len());
-                    crate::contract::truncate_utf8(&mut result.stderr, remaining);
+                    contract::truncate_utf8(&mut result.stderr, remaining);
                 }
                 if out.exit.is_none() {
                     // No status usually means the process was signalled. Say so
@@ -1106,7 +1101,7 @@ async fn run_one(
             Err(err) => {
                 if err.is_retryable() && attempt < options.retries {
                     attempt += 1;
-                    tokio::time::sleep(backoff).await;
+                    time::sleep(backoff).await;
                     backoff = backoff.saturating_mul(2);
                     continue;
                 }
@@ -1120,7 +1115,7 @@ async fn run_one(
                 {
                     let killed = cancel_supervised(
                         transport,
-                        std::slice::from_ref(host),
+                        slice::from_ref(host),
                         token,
                         DEFAULT_KILL_GRACE,
                     )
@@ -1172,10 +1167,10 @@ async fn attempt_once(
     command: &str,
     timeout: Duration,
     limit: Duration,
-    chunks: Option<&mpsc::Sender<crate::transport::Chunk>>,
+    chunks: Option<&mpsc::Sender<Chunk>>,
     stdin: Option<&[u8]>,
     output_limit: usize,
-) -> Result<crate::transport::ExecOutcome, TransportError> {
+) -> Result<ExecOutcome, TransportError> {
     let attempt = async {
         match chunks {
             Some(sink) => {
@@ -1193,7 +1188,7 @@ async fn attempt_once(
     if limit.is_zero() {
         return attempt.await;
     }
-    match tokio::time::timeout(limit, attempt).await {
+    match time::timeout(limit, attempt).await {
         Ok(result) => result,
         Err(_) => Err(TransportError::TimedOut {
             host: host.name.clone(),
@@ -1257,13 +1252,10 @@ fn could_still_be_refusal(line: &str, prefix: &str) -> bool {
 /// row turned out to be a refusal — in which case the held text is exactly
 /// the refusal line, because recognition uses the same line and bound.
 async fn forward_chunks(
-    mut raw: mpsc::Receiver<crate::transport::Chunk>,
-    forward: mpsc::Sender<crate::transport::Chunk>,
+    mut raw: mpsc::Receiver<Chunk>,
+    forward: mpsc::Sender<Chunk>,
     token: Option<String>,
-) -> (
-    Vec<crate::transport::Chunk>,
-    mpsc::Sender<crate::transport::Chunk>,
-) {
+) -> (Vec<Chunk>, mpsc::Sender<Chunk>) {
     let Some(prefix) = token.as_deref().map(refusal_prefix) else {
         while let Some(chunk) = raw.recv().await {
             let _ = forward.send(chunk).await;
@@ -1285,9 +1277,9 @@ async fn forward_chunks(
         };
         if keep_from > 0 {
             let rest = held.split_off(keep_from);
-            let text = std::mem::replace(&mut held, rest);
+            let text = mem::replace(&mut held, rest);
             let _ = forward
-                .send(crate::transport::Chunk {
+                .send(Chunk {
                     stream: Stream::Stdout,
                     text,
                 })
@@ -1297,7 +1289,7 @@ async fn forward_chunks(
     let held = if held.is_empty() {
         Vec::new()
     } else {
-        vec![crate::transport::Chunk {
+        vec![Chunk {
             stream: Stream::Stdout,
             text: held,
         }]
@@ -1352,15 +1344,22 @@ fn elapsed_ms(started: Instant) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::contract::{ExitCode, fold_results};
-    use crate::transport::LocalTransport;
+    use crate::contract;
+    use crate::contract::ExitCode;
+    use crate::transport::{BoxFuture, Chunk, ExecOutcome, LocalTransport};
+    use std::fs::Permissions;
+    use std::sync::atomic;
+    use std::time::SystemTime;
+    use std::{fs, future, process, thread, time as std_time};
+    use tokio::sync::oneshot;
+    use tokio::{sync, time};
 
     #[test]
     fn poisoned_event_sink_reports_observer_loss_without_sending() {
         let (sender, mut receiver) = mpsc::channel(4);
         let sink = EventSink::new(sender);
         let lock = Arc::clone(&sink.send_lock);
-        let poisoned = std::thread::spawn(move || {
+        let poisoned = thread::spawn(move || {
             let _guard = lock.lock().expect("fresh event lock");
             panic!("poison event lock");
         })
@@ -1381,7 +1380,7 @@ mod tests {
     fn poisoned_output_budget_grants_no_capacity_and_lease_cleanup_is_safe() {
         let budget = Arc::new(OutputBudget::new(32));
         let lock_budget = Arc::clone(&budget);
-        let poisoned = std::thread::spawn(move || {
+        let poisoned = thread::spawn(move || {
             let _guard = lock_budget.state.lock().expect("fresh budget lock");
             panic!("poison output budget");
         })
@@ -1402,7 +1401,7 @@ mod tests {
         let lease = budget.reserve(0);
         assert_eq!(lease.reserved, 32);
         let lock_budget = Arc::clone(&budget);
-        let poisoned = std::thread::spawn(move || {
+        let poisoned = thread::spawn(move || {
             let _guard = lock_budget.state.lock().expect("fresh budget lock");
             panic!("poison output budget");
         })
@@ -1445,7 +1444,7 @@ mod tests {
     /// `--stream` makes and the one the old implementation could not keep,
     /// because it split a finished command's collected output.
     struct Trickle {
-        release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        release: sync::Mutex<Option<oneshot::Receiver<()>>>,
     }
 
     impl Transport for Trickle {
@@ -1454,10 +1453,9 @@ mod tests {
             _host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-        {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async {
-                Ok(crate::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: "first\nsecond\n".to_owned(),
                     stderr: String::new(),
@@ -1471,12 +1469,11 @@ mod tests {
             _host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-            chunks: mpsc::Sender<crate::transport::Chunk>,
-        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-        {
+            chunks: mpsc::Sender<Chunk>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
                 let _ = chunks
-                    .send(crate::transport::Chunk {
+                    .send(Chunk {
                         stream: Stream::Stdout,
                         text: "first\n".to_owned(),
                     })
@@ -1485,12 +1482,12 @@ mod tests {
                     let _ = release.await;
                 }
                 let _ = chunks
-                    .send(crate::transport::Chunk {
+                    .send(Chunk {
                         stream: Stream::Stdout,
                         text: "second\n".to_owned(),
                     })
                     .await;
-                Ok(crate::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: "first\nsecond\n".to_owned(),
                     stderr: String::new(),
@@ -1502,9 +1499,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_delivers_lines_before_the_command_finishes() {
-        let (release, wait) = tokio::sync::oneshot::channel();
+        let (release, wait) = oneshot::channel();
         let transport = Trickle {
-            release: tokio::sync::Mutex::new(Some(wait)),
+            release: sync::Mutex::new(Some(wait)),
         };
         let hs = hosts(&["here"]);
         let (events, mut sink) = mpsc::channel(16);
@@ -1538,7 +1535,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let (events, mut sink) = mpsc::channel(16);
         for (stream, text) in chunks {
-            tx.send(crate::transport::Chunk {
+            tx.send(Chunk {
                 stream: *stream,
                 text: (*text).to_owned(),
             })
@@ -1625,8 +1622,8 @@ mod tests {
         // payload writes a file *after* the timeout has passed, and the
         // assertion is that the file never appears.
         let marker = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-timeout-marker-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
+            .join(format!("spacedeck-timeout-marker-{}", process::id()));
+        let _ = fs::remove_file(&marker);
 
         let t = LocalTransport::new();
         let hs = hosts(&["a"]);
@@ -1650,7 +1647,7 @@ mod tests {
 
         // Past the payload's own sleep: if the kill had not landed, the marker
         // would be here by now.
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        time::sleep(Duration::from_secs(6)).await;
         assert!(
             !marker.exists(),
             "the payload outlived the timeout that claimed to have stopped it"
@@ -1670,11 +1667,11 @@ mod tests {
             &'a self,
             _host: &'a Host,
             wire: &'a WireCommand,
-        ) -> crate::transport::BoxFuture<'a, Result<WireCommand, TransportError>> {
+        ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
             Box::pin(async move {
                 match self.probe {
-                    Some(probe) => tokio::time::sleep(probe).await,
-                    None => std::future::pending::<()>().await,
+                    Some(probe) => time::sleep(probe).await,
+                    None => future::pending::<()>().await,
                 }
                 Ok(wire.clone())
             })
@@ -1685,11 +1682,10 @@ mod tests {
             _host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-        {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
-                tokio::time::sleep(self.command).await;
-                Ok(crate::transport::ExecOutcome {
+                time::sleep(self.command).await;
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: "ran".to_owned(),
                     stderr: String::new(),
@@ -1705,7 +1701,7 @@ mod tests {
             supervision: None,
             ..RunOptions::default()
         };
-        let results = tokio::time::timeout(
+        let results = time::timeout(
             Duration::from_secs(5),
             run(
                 transport,
@@ -1772,7 +1768,7 @@ mod tests {
             probe: None,
             command: Duration::ZERO,
         };
-        let killed = tokio::time::timeout(
+        let killed = time::timeout(
             Duration::from_secs(5),
             cancel_supervised_within(
                 &transport,
@@ -1868,7 +1864,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut done = std::collections::BTreeMap::new();
+        let mut done = BTreeMap::new();
         while let Some(event) = rx.recv().await {
             if let StreamEvent::HostDone {
                 host,
@@ -1888,7 +1884,7 @@ mod tests {
 
     /// A transport that fails with a fixed error after the command was
     /// started, and counts how many times it was asked.
-    struct PostSpawnFailing(std::sync::atomic::AtomicUsize);
+    struct PostSpawnFailing(atomic::AtomicUsize);
 
     impl Transport for PostSpawnFailing {
         fn exec<'a>(
@@ -1896,9 +1892,8 @@ mod tests {
             host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-        {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            self.0.fetch_add(1, atomic::Ordering::SeqCst);
             Box::pin(async move {
                 Err(TransportError::PostSpawnFailed {
                     host: host.name.clone(),
@@ -1912,7 +1907,7 @@ mod tests {
     /// and `--retries` never replays it — the command may still be running.
     #[tokio::test]
     async fn a_post_spawn_failure_is_failed_and_never_retried() {
-        let t = PostSpawnFailing(std::sync::atomic::AtomicUsize::new(0));
+        let t = PostSpawnFailing(atomic::AtomicUsize::new(0));
         let hs = hosts(&["a"]);
         let results = run(
             &t,
@@ -1937,7 +1932,7 @@ mod tests {
             "{results:?}"
         );
         assert_eq!(
-            t.0.load(std::sync::atomic::Ordering::SeqCst),
+            t.0.load(atomic::Ordering::SeqCst),
             1,
             "a post-spawn failure must not be retried"
         );
@@ -1953,8 +1948,7 @@ mod tests {
             host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-        {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
                 Err(TransportError::ExecFailed {
                     host: host.name.clone(),
@@ -1984,7 +1978,7 @@ mod tests {
         assert!(json[0].get("retryable").is_none(), "{json}");
         assert_eq!(json[1]["retryable"], true, "{json}");
 
-        let t = PostSpawnFailing(std::sync::atomic::AtomicUsize::new(0));
+        let t = PostSpawnFailing(atomic::AtomicUsize::new(0));
         let results = run(&t, &hosts(&["a"]), &script, &wire, &options)
             .await
             .unwrap();
@@ -2011,7 +2005,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let folds = fold_results(&results);
+        let folds = contract::fold_results(&results);
         assert_eq!(folds.len(), 1, "{results:?}");
         assert_eq!(folds[0].label(), "queue[1-3]");
     }
@@ -2025,16 +2019,16 @@ mod tests {
 
         let tmp = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-exec-refusal-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            process::id(),
+            SystemTime::now()
+                .duration_since(std_time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir(&tmp).unwrap();
+        fs::create_dir(&tmp).unwrap();
         // Other-writable without the sticky bit: no directory under it can be
         // kept private, so the launch refuses.
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&tmp, Permissions::from_mode(0o777)).unwrap();
         let ran = tmp.join("ran");
         let transport = LocalTransport::new().with_tmpdir(&tmp);
         let script = Script::new(["touch", ran.to_str().unwrap()]);
@@ -2048,8 +2042,8 @@ mod tests {
         .await
         .unwrap();
         let ran_exists = ran.exists();
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = fs::set_permissions(&tmp, Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&tmp);
 
         assert!(!ran_exists, "the payload ran");
         let row = &results[0];
@@ -2095,7 +2089,7 @@ mod tests {
     }
 
     impl Canned {
-        fn outcome(&self) -> crate::transport::ExecOutcome {
+        fn outcome(&self) -> ExecOutcome {
             let join = |wanted: Stream| {
                 self.chunks
                     .iter()
@@ -2103,7 +2097,7 @@ mod tests {
                     .map(|(_, text)| *text)
                     .collect::<String>()
             };
-            crate::transport::ExecOutcome {
+            ExecOutcome {
                 exit: self.exit,
                 stdout: join(Stream::Stdout),
                 stderr: join(Stream::Stderr),
@@ -2118,8 +2112,7 @@ mod tests {
             _host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-        {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async { Ok(self.outcome()) })
         }
 
@@ -2128,13 +2121,12 @@ mod tests {
             _host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-            chunks: mpsc::Sender<crate::transport::Chunk>,
-        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-        {
+            chunks: mpsc::Sender<Chunk>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
                 for (stream, text) in &self.chunks {
                     let _ = chunks
-                        .send(crate::transport::Chunk {
+                        .send(Chunk {
                             stream: *stream,
                             text: (*text).to_owned(),
                         })
@@ -2516,10 +2508,9 @@ mod tests {
             _host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
-        {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async {
-                Ok(crate::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: "x".repeat(16),
                     stderr: String::new(),

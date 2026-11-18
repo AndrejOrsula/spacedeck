@@ -18,15 +18,47 @@
 #[cfg(feature = "system")]
 use std::collections::HashMap;
 #[cfg(feature = "system")]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 #[cfg(feature = "system")]
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+#[cfg(feature = "system")]
+use std::time::Duration;
+#[cfg(feature = "system")]
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "system")]
+use crate::capability;
+use crate::capability::JobSupport;
 use crate::inventory::Host;
 #[cfg(feature = "system")]
+use crate::recovery;
+use crate::recovery::CapacityPolicy;
+#[cfg(feature = "system")]
+use crate::recovery::GpuRecovery;
+#[cfg(feature = "system")]
+use crate::ring;
+#[cfg(feature = "system")]
+use crate::ring::Ring;
+#[cfg(feature = "system")]
+use crate::ring::SweepSummary;
+#[cfg(feature = "system")]
 use crate::transport::Transport;
+#[cfg(feature = "system")]
+use futures::stream::FuturesUnordered;
+use std::fmt::{Display, Formatter};
+use std::{fmt, time};
+#[cfg(feature = "system")]
+use tokio::sync;
+#[cfg(feature = "system")]
+use tokio::sync::OwnedMutexGuard;
+#[cfg(feature = "system")]
+use tokio::sync::Semaphore;
+#[cfg(feature = "system")]
+use tokio::task;
+#[cfg(feature = "system")]
+use tokio::time as tokio_time;
 
 /// The telemetry probe, as POSIX `sh`.
 ///
@@ -145,7 +177,7 @@ pub fn gpu_tool_is_readable(tool: &str) -> bool {
 /// through a `ProxyJump` bastion with the default connect and handshake bounds
 /// (50 s) fit, and a default configuration with a jump host is not warned
 /// about by `config check`; a wedged probe is still reported within a minute.
-pub const DEFAULT_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+pub const DEFAULT_PROBE_DEADLINE: time::Duration = time::Duration::from_secs(60);
 
 /// Maximum number of synchronous filesystem operations admitted to the
 /// blocking pool by default.
@@ -163,7 +195,7 @@ pub const DEFAULT_BLOCKING_READS: usize = 32;
 #[cfg(feature = "system")]
 #[derive(Debug, Clone)]
 pub struct BlockingAdmission {
-    permits: Arc<tokio::sync::Semaphore>,
+    permits: Arc<Semaphore>,
 }
 
 #[cfg(feature = "system")]
@@ -173,7 +205,7 @@ impl BlockingAdmission {
     #[must_use]
     pub fn new(limit: usize) -> Self {
         Self {
-            permits: Arc::new(tokio::sync::Semaphore::new(limit.max(1))),
+            permits: Arc::new(Semaphore::new(limit.max(1))),
         }
     }
 
@@ -195,7 +227,7 @@ impl BlockingAdmission {
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
             .map_err(|_| "blocking read admission is full".to_owned())?;
-        tokio::task::spawn_blocking(move || {
+        task::spawn_blocking(move || {
             let _permit = permit;
             operation()
         })
@@ -450,8 +482,8 @@ impl SessionIdle {
     }
 }
 
-impl std::fmt::Display for SessionIdle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for SessionIdle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Active => f.write_str("."),
             Self::Minutes(minutes) => write!(f, "{:02}:{:02}", minutes / 60, minutes % 60),
@@ -559,14 +591,14 @@ pub struct HostSample {
     /// every sample so a card that changes health cannot leave a stale
     /// capacity answer behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capacity_policy: Option<Box<crate::recovery::CapacityPolicy>>,
+    pub capacity_policy: Option<Box<CapacityPolicy>>,
     /// Measured detached-job support, when the capability probe answered.
     ///
     /// This is intentionally separate from configured slots. A host can have
     /// capacity and still be unable to carry the supervised job recipe, while
     /// a probe that failed tells us neither supported nor unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_support: Option<crate::capability::JobSupport>,
+    pub job_support: Option<JobSupport>,
     /// Why the capability probe could not answer, when it failed or timed out.
     ///
     /// Probe uncertainty does not rewrite telemetry reachability, its error,
@@ -770,7 +802,7 @@ pub struct Sampler {
     /// Where fresh samples are kept after they have been served, when a ring
     /// was attached. A cached answer is not recorded again: the ring is a
     /// record of probes, not of reads.
-    ring: Option<crate::ring::Ring>,
+    ring: Option<Ring>,
     /// One turnstile per host, so N viewers asking about the same host at the
     /// same moment cost one probe rather than N.
     ///
@@ -781,7 +813,7 @@ pub struct Sampler {
     /// (The architecture says one probe stream, and this is what makes the
     /// sentence true). The waiter re-reads the cache after its turn, so it
     /// takes the first probe's answer instead of taking its own.
-    in_flight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    in_flight: Mutex<HashMap<String, Arc<sync::Mutex<()>>>>,
     /// Shared admission for synchronous ring writes. Owners that also read
     /// local state can provide the same gate to keep one process-wide budget.
     blocking: BlockingAdmission,
@@ -834,7 +866,7 @@ impl Sampler {
     /// and a full disk under the state directory is not a reason to call the
     /// host unreachable.
     #[must_use]
-    pub fn with_ring(mut self, ring: Option<crate::ring::Ring>) -> Self {
+    pub fn with_ring(mut self, ring: Option<Ring>) -> Self {
         self.ring = ring;
         self
     }
@@ -848,7 +880,7 @@ impl Sampler {
 
     /// The attached ring, for readers that want the history behind a sample.
     #[must_use]
-    pub fn ring(&self) -> Option<&crate::ring::Ring> {
+    pub fn ring(&self) -> Option<&Ring> {
         self.ring.as_ref()
     }
 
@@ -863,7 +895,7 @@ impl Sampler {
         &self,
         host: &Host,
     ) -> (
-        Option<tokio::sync::OwnedMutexGuard<()>>,
+        Option<OwnedMutexGuard<()>>,
         Option<HostSample>,
         Option<Arc<CacheGeneration>>,
     ) {
@@ -893,7 +925,7 @@ impl Sampler {
         &self,
         host: &Host,
         sample: &HostSample,
-        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        guard: Option<OwnedMutexGuard<()>>,
         generation: Option<&Arc<CacheGeneration>>,
     ) {
         if guard.is_none() {
@@ -912,7 +944,7 @@ impl Sampler {
 
     pub(crate) async fn record_summary(&self, samples: &[HostSample]) {
         if let Some(ring) = self.ring.clone() {
-            let summary = crate::ring::SweepSummary::of(samples, crate::ring::now_unix_ms());
+            let summary = SweepSummary::of(samples, ring::now_unix_ms());
             let _ = self
                 .blocking
                 .run(move || ring.write_summary(&summary))
@@ -961,7 +993,7 @@ impl Sampler {
         use tokio::sync::Semaphore;
 
         let permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
-        let command = crate::capability::bootstrap_wire_command(&sample_script(self.deadline));
+        let command = capability::bootstrap_wire_command(&sample_script(self.deadline));
 
         let tasks = hosts.iter().enumerate().map(|(index, host)| {
             let permits = Arc::clone(&permits);
@@ -1017,24 +1049,22 @@ impl Sampler {
                         recovery_host.gpus = u32::try_from(sample.gpus.len()).unwrap_or(u32::MAX);
                         recovery_host
                     };
-                    let recovery = crate::recovery::probe(transport, &recovery_host);
+                    let recovery = recovery::probe(transport, &recovery_host);
                     if self.deadline.is_zero() {
                         recovery.await
                     } else {
-                        match tokio::time::timeout(self.deadline, recovery).await {
+                        match tokio_time::timeout(self.deadline, recovery).await {
                             Ok(recovery) => recovery,
-                            Err(_) => crate::recovery::GpuRecovery::unknown(format!(
+                            Err(_) => GpuRecovery::unknown(format!(
                                 "GPU recovery probe did not answer within {}",
                                 display_duration(self.deadline)
                             )),
                         }
                     }
                 } else {
-                    crate::recovery::GpuRecovery::unsupported()
+                    GpuRecovery::unsupported()
                 };
-                sample.capacity_policy = Some(Box::new(crate::recovery::CapacityPolicy::for_host(
-                    host, recovery,
-                )));
+                sample.capacity_policy = Some(Box::new(CapacityPolicy::for_host(host, recovery)));
 
                 if fresh_telemetry {
                     // Off the async worker: the append may compact, and
@@ -1051,7 +1081,7 @@ impl Sampler {
         // it yields each future as it finishes instead of after the last one.
         // The index rides along so the vector can be put back into the order
         // the caller gave, which `join_all` used to provide for free.
-        let mut running: futures::stream::FuturesUnordered<_> = tasks.collect();
+        let mut running: FuturesUnordered<_> = tasks.collect();
         let mut done: Vec<Option<HostSample>> = (0..hosts.len()).map(|_| None).collect();
         while let Some((index, sample)) = running.next().await {
             each(&sample);
@@ -1074,7 +1104,7 @@ impl Sampler {
         let answered = if self.deadline.is_zero() {
             Some(probe.await)
         } else {
-            tokio::time::timeout(self.deadline, probe).await.ok()
+            tokio_time::timeout(self.deadline, probe).await.ok()
         };
         match answered {
             // Stored for the TTL and kept in the ring like any other
@@ -1108,7 +1138,7 @@ impl Sampler {
     ///
     /// Keyed by name and never removed: the key set is the inventory, which is
     /// bounded by the file the operator wrote.
-    fn turnstile(&self, host: &str) -> Result<Arc<tokio::sync::Mutex<()>>, &'static str> {
+    fn turnstile(&self, host: &str) -> Result<Arc<sync::Mutex<()>>, &'static str> {
         let mut in_flight = self
             .in_flight
             .lock()
@@ -1207,7 +1237,7 @@ pub(crate) fn display_duration(deadline: Duration) -> String {
 /// fraction. A zero deadline sets no bound on either side, and the script's
 /// output is the same in every case.
 #[must_use]
-pub fn sample_script(deadline: std::time::Duration) -> String {
+pub fn sample_script(deadline: time::Duration) -> String {
     let secs = if deadline.is_zero() {
         0
     } else {
@@ -1223,8 +1253,53 @@ mod tests {
     use base64::Engine as _;
 
     use super::*;
+    use crate::capability::JobSupport;
+    use crate::ring;
+    use crate::ring::Point;
+    #[cfg(unix)]
+    use crate::test_exec;
+    #[cfg(feature = "system")]
+    use crate::transport::ExecOutcome;
     #[cfg(feature = "system")]
     use crate::transport::LocalTransport;
+    #[cfg(feature = "system")]
+    use crate::transport::TransportError;
+    #[cfg(feature = "system")]
+    use base64::engine::general_purpose;
+    #[cfg(feature = "system")]
+    use futures::future;
+    #[cfg(feature = "system")]
+    use futures::future::BoxFuture;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::process;
+    #[cfg(unix)]
+    use std::process::Command;
+    #[cfg(feature = "system")]
+    use std::slice;
+    #[cfg(feature = "system")]
+    use std::sync;
+    #[cfg(feature = "system")]
+    use std::sync::atomic;
+    #[cfg(feature = "system")]
+    use std::sync::atomic::AtomicUsize;
+    #[cfg(feature = "system")]
+    use std::time as std_time;
+    #[cfg(feature = "system")]
+    use tokio::sync::Barrier;
+    #[cfg(feature = "system")]
+    use tokio::sync::Notify;
+    #[cfg(feature = "system")]
+    use tokio::sync::Semaphore;
+    #[cfg(feature = "system")]
+    use tokio::sync::mpsc;
+    #[cfg(feature = "system")]
+    use tokio::sync::mpsc::UnboundedSender;
+    #[cfg(feature = "system")]
+    use tokio::task;
+    #[cfg(feature = "system")]
+    use tokio::time;
 
     #[cfg(feature = "system")]
     mod poison_tests;
@@ -1503,17 +1578,14 @@ gpu_procs=0
             "gpu=0, NVIDIA A100, 81920, 1024, [N/A], 40, GPU-a\ngpu_procs=0\n",
         );
         assert!(mig.gpus[0].utilization_unknown);
-        assert!(crate::ring::idle_gpus(&[crate::ring::Point::of(&mig, 1)], 5).is_empty());
+        assert!(ring::idle_gpus(&[Point::of(&mig, 1)], 5).is_empty());
 
         let known = HostSample::parse(
             &host("edge", 1, 1),
             "gpu=0, RTX 4090, 24564, 12, 0, 30, GPU-b\ngpu_procs=0\n",
         );
         assert!(!known.gpus[0].utilization_unknown);
-        assert_eq!(
-            crate::ring::idle_gpus(&[crate::ring::Point::of(&known, 1)], 5).len(),
-            1
-        );
+        assert_eq!(ring::idle_gpus(&[Point::of(&known, 1)], 5).len(), 1);
         // The flag is additive: a sample serialised without it reads as known.
         let mut json = serde_json::to_value(&known.gpus[0]).unwrap();
         assert!(json.get("utilization_unknown").is_none());
@@ -1539,15 +1611,15 @@ gpu_procs=0
     #[test]
     fn the_sweep_reports_a_gpu_inventory_that_failed() {
         let base = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-gpu-inventory-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+            .join(format!("spacedeck-gpu-inventory-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
         let bin = base.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        crate::test_exec::install_executable(
+        fs::create_dir_all(&bin).unwrap();
+        test_exec::install_executable(
             bin.join("nvidia-smi"),
             "#!/bin/sh\ncase \"$1\" in --query-gpu=*) exit 9 ;; esac\nexit 0\n",
         );
-        let out = std::process::Command::new("sh")
+        let out = Command::new("sh")
             .arg("-c")
             .arg(format!("gpu_deadline=0{SAMPLE_SCRIPT}"))
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
@@ -1560,7 +1632,7 @@ gpu_procs=0
             "{stdout}"
         );
         assert!(!HostSample::parse(&host("edge", 1, 1), &stdout).looks_free());
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1574,7 +1646,7 @@ gpu_procs=0
     #[test]
     fn measured_job_support_is_additive_and_old_samples_decode_as_unknown() {
         let mut sample = HostSample::parse(&host("edge", 4, 0), "uptime=42\n");
-        sample.job_support = Some(crate::capability::JobSupport::Unsupported);
+        sample.job_support = Some(JobSupport::Unsupported);
         let encoded = serde_json::to_value(&sample).unwrap();
         assert_eq!(encoded["job_support"], "unsupported");
 
@@ -1676,25 +1748,21 @@ gpu_procs=0
     #[cfg(feature = "system")]
     #[derive(Debug, Default)]
     struct CountingTransport {
-        probes: std::sync::atomic::AtomicUsize,
+        probes: AtomicUsize,
     }
 
     #[cfg(feature = "system")]
-    impl crate::transport::Transport for CountingTransport {
+    impl Transport for CountingTransport {
         fn exec<'a>(
             &'a self,
             _host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> futures::future::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
-                self.probes
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                Ok(crate::transport::ExecOutcome {
+                self.probes.fetch_add(1, atomic::Ordering::SeqCst);
+                time::sleep(Duration::from_millis(60)).await;
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: "uptime_s=1\n".to_owned(),
                     stderr: String::new(),
@@ -1709,34 +1777,28 @@ gpu_procs=0
     #[cfg(feature = "system")]
     #[derive(Debug)]
     struct HeldTransport {
-        started: tokio::sync::mpsc::UnboundedSender<usize>,
-        release: tokio::sync::Semaphore,
-        probes: std::sync::atomic::AtomicUsize,
+        started: UnboundedSender<usize>,
+        release: Semaphore,
+        probes: AtomicUsize,
     }
 
     #[cfg(feature = "system")]
-    impl crate::transport::Transport for HeldTransport {
+    impl Transport for HeldTransport {
         fn exec<'a>(
             &'a self,
             _host: &'a Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> futures::future::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
-                let call = self
-                    .probes
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    + 1;
+                let call = self.probes.fetch_add(1, atomic::Ordering::SeqCst) + 1;
                 self.started.send(call).expect("test receiver remains open");
                 self.release
                     .acquire()
                     .await
                     .expect("test semaphore remains open")
                     .forget();
-                Ok(crate::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: format!("uptime={call}\n"),
                     stderr: String::new(),
@@ -1752,20 +1814,17 @@ gpu_procs=0
     #[cfg(feature = "system")]
     #[derive(Debug, Default)]
     struct StallingTransport {
-        probes: std::sync::atomic::AtomicUsize,
+        probes: AtomicUsize,
     }
 
     #[cfg(feature = "system")]
-    impl crate::transport::Transport for StallingTransport {
+    impl Transport for StallingTransport {
         fn exec<'a>(
             &'a self,
             host: &'a Host,
             command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> futures::future::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             Box::pin(async move {
                 // Recovery is bootstrap-encoded too; decode just enough of
                 // the wire command to keep this counter about ordinary
@@ -1773,21 +1832,16 @@ gpu_procs=0
                 let ordinary = command
                     .split_whitespace()
                     .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
-                    .and_then(|encoded| {
-                        base64::engine::general_purpose::STANDARD
-                            .decode(encoded)
-                            .ok()
-                    })
+                    .and_then(|encoded| general_purpose::STANDARD.decode(encoded).ok())
                     .and_then(|bytes| String::from_utf8(bytes).ok())
                     .is_some_and(|script| script.starts_with("gpu_deadline="));
                 if ordinary {
-                    self.probes
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.probes.fetch_add(1, atomic::Ordering::SeqCst);
                 }
                 if host.name == "stalled" {
-                    futures::future::pending::<()>().await;
+                    future::pending::<()>().await;
                 }
-                Ok(crate::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout: "uptime=1\n".to_owned(),
                     stderr: String::new(),
@@ -1806,8 +1860,8 @@ gpu_procs=0
             Sampler::new(Duration::from_secs(60)).with_deadline(Duration::from_millis(200));
         let transport = StallingTransport::default();
         let hosts = [host("stalled", 1, 1), host("healthy", 1, 0)];
-        let started = std::time::Instant::now();
-        let taken = tokio::time::timeout(
+        let started = std_time::Instant::now();
+        let taken = time::timeout(
             Duration::from_secs(5),
             sampler.sample(&transport, &hosts, 4),
         )
@@ -1838,8 +1892,8 @@ gpu_procs=0
             Sampler::new(Duration::from_secs(60)).with_deadline(Duration::from_millis(200));
         let transport = StallingTransport::default();
         let hosts = [host("stalled", 1, 1), host("healthy", 1, 0)];
-        let started = std::time::Instant::now();
-        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+        let started = std_time::Instant::now();
+        let (first, second) = time::timeout(Duration::from_secs(5), async {
             tokio::join!(
                 sampler.sample(&transport, &hosts, 4),
                 sampler.sample(&transport, &hosts, 4)
@@ -1857,13 +1911,13 @@ gpu_procs=0
             assert!(taken[1].reachable);
         }
         assert_eq!(
-            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
+            transport.probes.load(atomic::Ordering::SeqCst),
             2,
             "the timed-out verdict is cached like any other unreachable sample"
         );
         // A later caller inside the TTL reuses the ordinary timeout verdict;
         // recovery is deliberately refreshed and may consume its own bound.
-        let again = tokio::time::timeout(
+        let again = time::timeout(
             Duration::from_secs(1),
             sampler.sample(&transport, &hosts, 4),
         )
@@ -1878,7 +1932,7 @@ gpu_procs=0
         let sampler = Sampler::new(Duration::ZERO).with_deadline(Duration::ZERO);
         let transport = StallingTransport::default();
         let hosts = [host("stalled", 1, 1)];
-        let outcome = tokio::time::timeout(
+        let outcome = time::timeout(
             Duration::from_millis(300),
             sampler.sample(&transport, &hosts, 4),
         )
@@ -1907,7 +1961,7 @@ gpu_procs=0
         assert_eq!(first.len(), 2);
         assert_eq!(second.len(), 2);
         assert_eq!(
-            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
+            transport.probes.load(atomic::Ordering::SeqCst),
             2,
             "two hosts, two probes, however many faces asked"
         );
@@ -1917,11 +1971,11 @@ gpu_procs=0
     #[tokio::test]
     async fn invalidation_during_an_ordinary_probe_fences_its_cache_fill() {
         let sampler = Arc::new(Sampler::new(Duration::from_secs(60)));
-        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let transport = Arc::new(HeldTransport {
             started: started_tx,
-            release: tokio::sync::Semaphore::new(0),
-            probes: std::sync::atomic::AtomicUsize::new(0),
+            release: Semaphore::new(0),
+            probes: AtomicUsize::new(0),
         });
         let target = host("alpha", 1, 0);
         let old_sample = {
@@ -1931,7 +1985,7 @@ gpu_procs=0
             tokio::spawn(async move { sampler.sample(&*transport, &[target], 1).await })
         };
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            time::timeout(Duration::from_secs(2), started_rx.recv())
                 .await
                 .expect("initial ordinary probe starts"),
             Some(1)
@@ -1940,7 +1994,7 @@ gpu_procs=0
 
         // Poll both post-invalidation callers together while the earlier probe
         // still owns the host turnstile.
-        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let barrier = Arc::new(Barrier::new(3));
         let next_samples = {
             let sampler = Arc::clone(&sampler);
             let transport = Arc::clone(&transport);
@@ -1970,13 +2024,13 @@ gpu_procs=0
                 (first, second)
             })
         };
-        let (first_next, second_next) = tokio::time::timeout(Duration::from_secs(2), next_samples)
+        let (first_next, second_next) = time::timeout(Duration::from_secs(2), next_samples)
             .await
             .expect("post-invalidation callers start")
             .expect("caller task completes");
         transport.release.add_permits(1);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), old_sample)
+            time::timeout(Duration::from_secs(2), old_sample)
                 .await
                 .expect("old probe finishes")
                 .expect("old caller completes")[0]
@@ -1984,36 +2038,30 @@ gpu_procs=0
             Some(1)
         );
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            time::timeout(Duration::from_secs(2), started_rx.recv())
                 .await
                 .expect("post-invalidation caller starts a fresh probe"),
             Some(2)
         );
         transport.release.add_permits(1);
-        let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        let (first, second) = time::timeout(Duration::from_secs(2), async {
             tokio::join!(first_next, second_next)
         })
         .await
         .expect("post-invalidation callers finish");
         let first = first.expect("first caller completes");
         let second = second.expect("second caller completes");
-        assert_eq!(
-            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(transport.probes.load(atomic::Ordering::SeqCst), 2);
         assert_eq!(first[0].uptime_s, Some(2));
         assert_eq!(second[0].uptime_s, Some(2));
-        let cached = tokio::time::timeout(
+        let cached = time::timeout(
             Duration::from_secs(2),
-            sampler.sample(&*transport, std::slice::from_ref(&target), 1),
+            sampler.sample(&*transport, slice::from_ref(&target), 1),
         )
         .await
         .expect("in-TTL sample read completes");
         assert_eq!(cached[0].uptime_s, Some(2));
-        assert_eq!(
-            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(transport.probes.load(atomic::Ordering::SeqCst), 2);
     }
 
     #[cfg(feature = "system")]
@@ -2023,17 +2071,17 @@ gpu_procs=0
         let transport = CountingTransport::default();
         let mut target = host("alpha", 1, 0);
         let first = sampler
-            .sample(&transport, std::slice::from_ref(&target), 1)
+            .sample(&transport, slice::from_ref(&target), 1)
             .await;
         assert_eq!(first[0].slots, 1);
         target.addr = "replacement.example".to_owned();
         target.slots = 3;
         let second = sampler
-            .sample(&transport, std::slice::from_ref(&target), 1)
+            .sample(&transport, slice::from_ref(&target), 1)
             .await;
         assert_eq!(second[0].slots, 3);
         assert_eq!(
-            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
+            transport.probes.load(atomic::Ordering::SeqCst),
             2,
             "a reused inventory alias must query its new destination"
         );
@@ -2043,9 +2091,9 @@ gpu_procs=0
     #[tokio::test]
     async fn blocking_admission_rejects_full_work_and_holds_permit_after_cancel() {
         let admission = BlockingAdmission::new(1);
-        let started = Arc::new(tokio::sync::Notify::new());
-        let finished = Arc::new(tokio::sync::Notify::new());
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let started = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        let (release_tx, release_rx) = sync::mpsc::channel();
 
         let first = tokio::spawn({
             let admission = admission.clone();
@@ -2062,7 +2110,7 @@ gpu_procs=0
             }
         });
 
-        tokio::time::timeout(Duration::from_secs(1), started.notified())
+        time::timeout(Duration::from_secs(1), started.notified())
             .await
             .expect("blocking operation started");
         assert_eq!(admission.available(), 0);
@@ -2072,7 +2120,7 @@ gpu_procs=0
         );
 
         first.abort();
-        tokio::task::yield_now().await;
+        task::yield_now().await;
         assert_eq!(
             admission.available(),
             0,
@@ -2080,12 +2128,12 @@ gpu_procs=0
         );
 
         release_tx.send(()).expect("test release receiver");
-        tokio::time::timeout(Duration::from_secs(1), finished.notified())
+        time::timeout(Duration::from_secs(1), finished.notified())
             .await
             .expect("blocking operation finished");
         // The operation notifies before its enclosing blocking closure drops
         // the permit. Wait for that release rather than racing its destructor.
-        let permit = tokio::time::timeout(Duration::from_secs(1), admission.permits.acquire())
+        let permit = time::timeout(Duration::from_secs(1), admission.permits.acquire())
             .await
             .expect("blocking closure released its permit")
             .expect("admission remains open");
@@ -2155,7 +2203,7 @@ gpu_procs=0
         let hosts = [host("local", 1, 0)];
         let transport = LocalTransport::new();
         let _ = sampler.sample(&transport, &hosts, 4).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         let again = sampler.sample(&transport, &hosts, 4).await;
         assert_eq!(again[0].age_ms, 0);
     }
@@ -2165,6 +2213,14 @@ gpu_procs=0
 #[allow(clippy::unwrap_used)]
 mod session_policy_tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_exec;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::process;
+    #[cfg(unix)]
+    use std::process::Command;
 
     #[test]
     fn sessions_parse_idle_forms_errors_and_legacy_samples() {
@@ -2229,12 +2285,12 @@ mod session_policy_tests {
         // The idle age is the field before the PID in either form.
         // Synthetic rows preserve both forms and the parser cases.
         // reported the login time as a ten-hour idle.
-        let base = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-who-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base =
+            spacedeck_test_support::scratch_root().join(format!("spacedeck-who-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
         let bin = base.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        crate::test_exec::install_executable(
+        fs::create_dir_all(&bin).unwrap();
+        test_exec::install_executable(
             bin.join("who"),
             "#!/bin/sh\ncat <<'EOF'\n\
 sample-a pts/4 Apr  7 08:14  old      31415 (tmux(31415).%0)\n\
@@ -2243,7 +2299,7 @@ sample-c pts/2 Feb  9 19:26  00:17    16180\n\
 sample-d pts/3\n\
 EOF\n",
         );
-        let out = std::process::Command::new("sh")
+        let out = Command::new("sh")
             .arg("-c")
             .arg(format!("gpu_deadline=0{SAMPLE_SCRIPT}"))
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
@@ -2290,6 +2346,6 @@ EOF\n",
             "{stdout}"
         );
         assert!(sample.probe_user.is_some(), "{stdout}");
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&base);
     }
 }

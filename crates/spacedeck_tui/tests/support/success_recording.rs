@@ -115,7 +115,7 @@ pub struct Detail {
     /// Adapter detail facts.
     pub extra: Vec<(String, String)>,
     /// Lifecycle events returned by the detail answer.
-    pub events: Vec<spacedeck::job::LifecycleEvent>,
+    pub events: Vec<job::LifecycleEvent>,
     /// Unreadable event count.
     pub events_skipped: u64,
 }
@@ -226,20 +226,20 @@ pub fn assert_stable_match(actual_json: &str) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn canonicalize_stable_projection(mut projection: StableProjection) -> StableProjection {
-    let payload_started = projection
+    let payload_started: Vec<_> = projection
         .detail
         .events
         .iter()
         .enumerate()
         .filter_map(|(index, event)| (event.event == "payload_started").then_some(index))
-        .collect::<Vec<_>>();
-    let controller_ready = projection
+        .collect();
+    let controller_ready: Vec<_> = projection
         .detail
         .events
         .iter()
         .enumerate()
         .filter_map(|(index, event)| (event.event == "controller_ready").then_some(index))
-        .collect::<Vec<_>>();
+        .collect();
     if payload_started.len() == 1 && controller_ready.len() == 1 {
         let payload_started = payload_started[0];
         let controller_ready = controller_ready[0];
@@ -326,7 +326,7 @@ pub fn apps() -> RecordingApps {
 
     let mut jobs = fixed_app(View::Jobs);
     jobs.jobs_all = true;
-    jobs.absorb_jobs_listing(spacedeck_tui::ops::Listing {
+    jobs.absorb_jobs_listing(Listing {
         rows: vec![job.clone()],
         unreachable: usize::try_from(projected.jobs.unreachable).expect("unreachable fits usize"),
     });
@@ -385,7 +385,7 @@ fn fixed_app(view: View) -> App {
     app.view = view;
     app.now_ms = Some(FIXED_NOW_MS);
     app.theme = Theme::Mono;
-    app.face = spacedeck_tui::app::Face::Browser;
+    app.face = Face::Browser;
     app
 }
 
@@ -415,12 +415,16 @@ use ratatui::backend::TestBackend;
 use ratzilla::ratatui::Terminal;
 #[cfg(target_arch = "wasm32")]
 use ratzilla::ratatui::backend::TestBackend;
+use spacedeck::job;
+use spacedeck_tui::app::Face;
+use spacedeck_tui::ops::Listing;
+use spacedeck_tui::view;
 
 fn render(app: &App) -> String {
     let backend = TestBackend::new(110, 20);
     let mut terminal = Terminal::new(backend).expect("create fixed TestBackend");
     terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
+        .draw(|frame| view::draw(frame, app))
         .expect("draw fixed TestBackend");
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
@@ -574,12 +578,12 @@ fn parse_job_row(value: &Value, index: usize) -> Result<JobRowFact, String> {
 
 fn parse_detail(value: &Value) -> Result<Detail, String> {
     let object = object(value, "detail")?;
-    let argv = array(required(object, "argv")?, "detail.argv")?
+    let argv: Vec<_> = array(required(object, "argv")?, "detail.argv")?
         .iter()
         .enumerate()
         .map(|(index, value)| string(value, &format!("detail.argv[{index}]")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let extra = array(required(object, "extra")?, "detail.extra")?
+        .collect::<Result<_, _>>()?;
+    let extra: Vec<_> = array(required(object, "extra")?, "detail.extra")?
         .iter()
         .enumerate()
         .map(|(index, value)| {
@@ -592,8 +596,8 @@ fn parse_detail(value: &Value) -> Result<Detail, String> {
                 string(&pair[1], &format!("detail.extra[{index}][1]"))?,
             ))
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    let events: Vec<spacedeck::job::LifecycleEvent> =
+        .collect::<Result<_, String>>()?;
+    let events: Vec<job::LifecycleEvent> =
         serde_json::from_value(required(object, "events")?.clone())
             .map_err(|error| format!("detail.events is invalid: {error}"))?;
     Ok(Detail {
@@ -690,11 +694,10 @@ fn u64_value(value: &Value, name: &str) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_recording, recording};
 
     #[test]
     fn fixture_parses() {
-        let fixture = recording();
+        let fixture = super::recording();
         assert_eq!(fixture.detail.exit, Some(0));
         assert_eq!(
             fixture.detail.result_line.as_deref(),
@@ -705,7 +708,7 @@ mod tests {
 
     #[test]
     fn fixture_without_liveness_fields_keeps_old_response_compatibility() {
-        let fixture = recording();
+        let fixture = super::recording();
         assert!(
             fixture
                 .jobs
@@ -720,25 +723,25 @@ mod tests {
     fn failed_status_cannot_be_normalized_to_success() {
         let failed =
             include_str!("../fixtures/local_success.json").replace("\"exited:0\"", "\"failed:1\"");
-        let error = parse_recording(&failed).expect_err("failed recording was accepted");
+        let error = super::parse_recording(&failed).expect_err("failed recording was accepted");
         assert!(error.contains("exited:0"), "{error}");
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod comparator_tests {
-    use super::{canonicalize_stable_projection, recording};
     use spacedeck::job::LifecycleEvent;
 
     fn baseline_events() -> Vec<LifecycleEvent> {
-        recording().detail.events
+        super::recording().detail.events
     }
 
     fn matches_fixture(events: Vec<LifecycleEvent>) -> bool {
-        let mut actual = recording();
+        let mut actual = super::recording();
         actual.detail.events = events;
-        let expected = canonicalize_stable_projection(recording().stable_projection());
-        let actual = canonicalize_stable_projection(actual.stable_projection());
+        let expected =
+            super::canonicalize_stable_projection(super::recording().stable_projection());
+        let actual = super::canonicalize_stable_projection(actual.stable_projection());
         actual == expected
     }
 

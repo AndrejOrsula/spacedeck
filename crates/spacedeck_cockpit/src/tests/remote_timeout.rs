@@ -3,9 +3,9 @@
 use futures::channel::oneshot;
 use std::cell::RefCell;
 use std::rc::Rc;
+use wasm_bindgen::JsValue;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
-use wasm_bindgen::{JsValue, closure::Closure};
-use wasm_bindgen_futures::spawn_local;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 #[wasm_bindgen(inline_js = r#"
@@ -109,10 +109,11 @@ impl Drop for FetchOverride {
 async fn assert_http_ops_timeout(mode: &str) {
     use std::time::Duration;
 
-    use spacedeck_tui::{FleetOps as _, HttpOps, ops::OpsErrorKind};
+    use spacedeck_tui::ops::OpsErrorKind;
+    use spacedeck_tui::{FleetOps as _, HttpOps};
 
     let override_state = FetchOverride::install(mode);
-    let ops = HttpOps::new("http://timeout.test", "test-token")
+    let ops = HttpOps::try_new("http://timeout.test", "test-token")
         .expect("valid base URL")
         .with_request_timeout(Duration::from_millis(100))
         .expect("short per-request timeout");
@@ -127,7 +128,7 @@ async fn assert_http_ops_timeout(mode: &str) {
         }
     });
     let timer = set_test_deadline(callback.as_ref(), 1_000);
-    spawn_local(async move {
+    wasm_bindgen_futures::spawn_local(async move {
         let error = ops.fleet().await.expect_err("pending fetch must time out");
         let result = if error.kind != OpsErrorKind::Transport || error.retryable {
             Err(format!(
@@ -165,14 +166,14 @@ fn request_timeout_stays_within_browser_timer_range() {
 
     let max = i32::MAX as u64;
     assert!(
-        HttpOps::new("http://timeout.test", "test-token")
+        HttpOps::try_new("http://timeout.test", "test-token")
             .expect("valid base URL")
             .with_request_timeout(Duration::from_millis(max))
             .is_ok(),
         "the largest browser timer timeout is supported"
     );
     assert!(
-        HttpOps::new("http://timeout.test", "test-token")
+        HttpOps::try_new("http://timeout.test", "test-token")
             .expect("valid base URL")
             .with_request_timeout(Duration::from_millis(max + 1))
             .is_err()

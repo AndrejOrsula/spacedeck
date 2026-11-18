@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::inventory::Host;
 use crate::job::StateRoot;
 use crate::jobs::JobClient;
-use crate::render::sh_quote;
+use crate::render;
 use crate::token::{LegacyClaim, LegacyScan, MAX_AUTHORITY_COMPONENT_BYTES};
 
 /// Version of the read-only legacy scan response.
@@ -322,7 +322,7 @@ fn legacy_scan_script(state_root: &StateRoot) -> String {
     let mut script = String::new();
     let root = format!("{}/tokens", state_root.path());
     let _ = writeln!(script, "set -u");
-    let _ = writeln!(script, "SD_ROOT={}", sh_quote(&root));
+    let _ = writeln!(script, "SD_ROOT={}", render::sh_quote(&root));
     let _ = writeln!(script, "SD_LIMIT={MAX_LEGACY_SCAN_ENTRIES}");
     let _ = writeln!(script, "SD_MAX_COMPONENT={MAX_AUTHORITY_COMPONENT_BYTES}");
     let _ = writeln!(script, "export SD_LIMIT SD_MAX_COMPONENT");
@@ -848,12 +848,12 @@ fn fragment(value: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
-    use super::{MAX_LEGACY_SCAN_ENTRIES, legacy_scan_script};
+    use super::MAX_LEGACY_SCAN_ENTRIES;
     use crate::job::StateRoot;
 
     #[test]
     fn scan_script_only_reads_with_lazy_bounded_enumeration() {
-        let script = legacy_scan_script(&StateRoot::under("/tmp/state", "machine"));
+        let script = super::legacy_scan_script(&StateRoot::under("/tmp/state", "machine"));
         assert!(script.contains("python3"));
         assert!(script.contains("os.scandir"));
         assert!(script.contains("self.step()"));

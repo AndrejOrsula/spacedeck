@@ -18,7 +18,102 @@
 
 use std::collections::VecDeque;
 
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "system")]
+use crate::contract;
+#[cfg(feature = "system")]
+use crate::exec::ExecError;
+#[cfg(feature = "system")]
+use crate::fanout;
+#[cfg(feature = "system")]
+use crate::gang::GangError;
+#[cfg(feature = "system")]
+use crate::gang::GangPlan;
+use crate::gang::OnWorkerExit;
+#[cfg(feature = "system")]
+use crate::inventory::LocalIdentity;
+#[cfg(feature = "system")]
+use crate::job;
+#[cfg(feature = "system")]
+use crate::job::JobId;
+#[cfg(feature = "system")]
+use crate::job::JobMeta;
+#[cfg(feature = "system")]
+use crate::job::JobObservation;
+#[cfg(feature = "system")]
+use crate::job::JobStatus;
+#[cfg(feature = "system")]
+use crate::job::PollReport;
+#[cfg(feature = "system")]
+use crate::jobs::CancelOutcome;
+#[cfg(feature = "system")]
+use crate::jobs::FoundManifest;
+#[cfg(feature = "system")]
+use crate::jobs::JobClient;
+#[cfg(feature = "system")]
+use crate::jobs::JobClientError;
+#[cfg(feature = "system")]
+use crate::jobs::Occupancy;
+#[cfg(feature = "system")]
+use crate::jobs::run::CoordinatedRun;
+use crate::launch;
+#[cfg(feature = "system")]
+use crate::launch::PollScope;
+#[cfg(feature = "system")]
+use crate::listing::UnreachableHost;
+#[cfg(feature = "system")]
+use crate::manifest::Manifest;
+#[cfg(feature = "system")]
+use crate::manifest::ManifestError;
+#[cfg(feature = "system")]
+use crate::manifest::ManifestKind;
+use crate::run::RunId;
+#[cfg(feature = "system")]
+use crate::run::RunPermit;
+#[cfg(feature = "system")]
+use crate::run::RunRecord;
+#[cfg(feature = "system")]
+use crate::session;
+#[cfg(feature = "system")]
+use crate::session::Backend;
+#[cfg(feature = "system")]
+use crate::session::Session;
+use crate::session::SessionError;
+#[cfg(feature = "system")]
+use crate::telemetry::HostSample;
+#[cfg(feature = "system")]
+use crate::telemetry::Sampler;
+#[cfg(feature = "system")]
+use crate::token;
+#[cfg(feature = "system")]
+use crate::token::SubmissionMember;
+#[cfg(feature = "system")]
+use crate::token::TokenAuthority;
+#[cfg(feature = "system")]
+use crate::transport;
+#[cfg(feature = "system")]
+use crate::transport::TransportError;
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer, Serialize, de};
+#[cfg(feature = "system")]
+use std::collections::BTreeMap;
+#[cfg(feature = "system")]
+use std::collections::BTreeSet;
+#[cfg(feature = "system")]
+use std::collections::btree_map;
+use std::fmt::{Debug, Display, Formatter};
+#[cfg(feature = "system")]
+use std::slice;
+#[cfg(feature = "system")]
+use std::str;
+#[cfg(feature = "system")]
+use std::time::Duration;
+#[cfg(feature = "system")]
+use std::time::Instant;
+use std::{error, fmt};
+#[cfg(feature = "system")]
+use tokio::sync::watch;
+#[cfg(feature = "system")]
+use tokio::time;
 
 /// The lease granted to an attached interactive operation.
 pub const WATCH_LEASE_SECS: u64 = 30;
@@ -36,7 +131,7 @@ pub const WATCH_EVENT_CAP: usize = 64;
 pub const WATCH_EVENT_BYTES_CAP: usize = 64 * 1024;
 /// Maximum time one read phase of a gang watch may delay worker policy.
 #[cfg(feature = "system")]
-const GANG_WATCH_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+const GANG_WATCH_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 /// An opaque caller-owned identity for one interactive operation.
 ///
@@ -51,22 +146,22 @@ pub struct WatchControlId(String);
 impl<'de> Deserialize<'de> for WatchControlId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         struct ControlIdVisitor;
 
-        impl serde::de::Visitor<'_> for ControlIdVisitor {
+        impl Visitor<'_> for ControlIdVisitor {
             type Value = WatchControlId;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
                 formatter.write_str("an opaque watch control identity string")
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
-                E: serde::de::Error,
+                E: de::Error,
             {
-                WatchControlId::new(value.to_owned()).map_err(|_| {
+                WatchControlId::try_new(value.to_owned()).map_err(|_| {
                     E::custom(
                         "invalid watch control identity: use 16-128 ASCII letters, digits, '.', '_' or '-'",
                     )
@@ -75,7 +170,7 @@ impl<'de> Deserialize<'de> for WatchControlId {
 
             fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
             where
-                E: serde::de::Error,
+                E: de::Error,
             {
                 self.visit_str(&value)
             }
@@ -86,7 +181,7 @@ impl<'de> Deserialize<'de> for WatchControlId {
         deserializer
             .deserialize_string(ControlIdVisitor)
             .map_err(|_| {
-                serde::de::Error::custom(
+                de::Error::custom(
                     "invalid watch control identity: require an opaque 16-128 byte ASCII string",
                 )
             })
@@ -109,7 +204,7 @@ impl WatchControlId {
     ///
     /// Returns [`WatchModelError::InvalidControlId`] when the value is outside
     /// the bounded ASCII identity format.
-    pub fn new(value: impl Into<String>) -> Result<Self, WatchModelError> {
+    pub fn try_new(value: impl Into<String>) -> Result<Self, WatchModelError> {
         let value = value.into();
         if value.len() < Self::MIN_BYTES || value.len() > Self::MAX_BYTES {
             return Err(WatchModelError::InvalidControlId {
@@ -145,17 +240,17 @@ impl WatchControlId {
         // JobId::mint is backed by ULID randomness and has the required
         // 26-character Crockford alphabet. Strip its public prefix so a
         // control credential cannot be mistaken for a job id in diagnostics.
-        let value = crate::job::JobId::mint();
+        let value = JobId::mint();
         let raw = value
             .as_str()
-            .strip_prefix(crate::job::JOB_ID_PREFIX)
+            .strip_prefix(job::JOB_ID_PREFIX)
             .unwrap_or(value.as_str());
         Self(raw.to_owned())
     }
 }
 
-impl std::fmt::Debug for WatchControlId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for WatchControlId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str("WatchControlId([redacted])")
     }
 }
@@ -185,8 +280,8 @@ pub enum WatchKind {
     Gang,
 }
 
-impl std::fmt::Display for WatchKind {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for WatchKind {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Sync => "sync",
             Self::Gang => "gang",
@@ -207,8 +302,8 @@ pub enum WatchPolicy {
     Ignore,
 }
 
-impl std::fmt::Display for WatchPolicy {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for WatchPolicy {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Kill => "kill",
             Self::Notify => "notify",
@@ -217,12 +312,12 @@ impl std::fmt::Display for WatchPolicy {
     }
 }
 
-impl From<crate::gang::OnWorkerExit> for WatchPolicy {
-    fn from(policy: crate::gang::OnWorkerExit) -> Self {
+impl From<OnWorkerExit> for WatchPolicy {
+    fn from(policy: OnWorkerExit) -> Self {
         match policy {
-            crate::gang::OnWorkerExit::Kill => Self::Kill,
-            crate::gang::OnWorkerExit::Notify => Self::Notify,
-            crate::gang::OnWorkerExit::Ignore => Self::Ignore,
+            OnWorkerExit::Kill => Self::Kill,
+            OnWorkerExit::Notify => Self::Notify,
+            OnWorkerExit::Ignore => Self::Ignore,
         }
     }
 }
@@ -252,7 +347,7 @@ pub struct GangWatchSpec {
     /// path to require one unambiguous catalog run; without an authority, the
     /// legacy path considers only v1 jobs with no run identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
     /// Host-set expression used to find the stored manifest and members.
     #[serde(default = "default_watch_host_set")]
     pub on: String,
@@ -273,7 +368,7 @@ fn default_watch_interval_secs() -> u64 {
 }
 
 fn default_watch_grace_secs() -> u32 {
-    crate::launch::DEFAULT_KILL_GRACE_SECS
+    launch::DEFAULT_KILL_GRACE_SECS
 }
 
 /// The operation-specific part of a watch start request.
@@ -327,7 +422,7 @@ pub struct GangWatchSnapshot {
     pub manifest_id: String,
     /// Coordinated run identity. Absent only for the legacy name-wide watch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
     /// Host that supplied the stored manifest.
     pub found_on: String,
     /// Concrete members observed before approval.
@@ -469,8 +564,8 @@ pub struct WatchControlRequest {
     pub control_id: WatchControlId,
 }
 
-impl std::fmt::Debug for WatchControlRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for WatchControlRequest {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WatchControlRequest")
             .field("operation_id", &self.operation_id)
@@ -601,6 +696,15 @@ pub struct WatchSurvivorCancellation {
     pub outcome: String,
 }
 
+/// A snapshot of retained watch events and the count of discarded events.
+#[derive(Debug, Clone)]
+pub struct WatchEventSnapshot {
+    /// Retained events in chronological order.
+    pub events: Vec<WatchEvent>,
+    /// Total number of events dropped due to the ring bounds.
+    pub dropped_events: u64,
+}
+
 /// Bounded event history used by native and server owners.
 #[derive(Debug, Clone, Default)]
 pub struct WatchEventLog {
@@ -701,8 +805,11 @@ impl WatchEventLog {
 
     /// A snapshot of retained events and the number discarded.
     #[must_use]
-    pub fn snapshot(&self) -> (Vec<WatchEvent>, u64) {
-        (self.events.iter().cloned().collect(), self.dropped_events)
+    pub fn snapshot(&self) -> WatchEventSnapshot {
+        WatchEventSnapshot {
+            events: self.events.iter().cloned().collect(),
+            dropped_events: self.dropped_events,
+        }
     }
 
     /// Whether no event is retained.
@@ -841,13 +948,13 @@ impl FleetError {
     }
 }
 
-impl std::fmt::Display for FleetError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for FleetError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for FleetError {}
+impl error::Error for FleetError {}
 
 impl From<FleetError> for String {
     /// So a caller that only prints the sentence needs no change: the cockpit
@@ -871,12 +978,12 @@ impl From<&str> for FleetError {
     }
 }
 
-impl From<crate::session::SessionError> for FleetError {
+impl From<SessionError> for FleetError {
     /// Keeps a session cause's public class, host and transport retryability.
     ///
     /// A malformed pane is an answered failure, so it remains `Other` at this
     /// coarse fleet seam rather than becoming an unanswered transport error.
-    fn from(error: crate::session::SessionError) -> Self {
+    fn from(error: SessionError) -> Self {
         use crate::session::SessionError as E;
 
         match error {
@@ -899,11 +1006,11 @@ impl From<crate::session::SessionError> for FleetError {
 }
 
 #[cfg(feature = "system")]
-impl From<crate::jobs::JobClientError> for FleetError {
+impl From<JobClientError> for FleetError {
     /// A job operation carries typed session and transport failures. Preserve
     /// both rather than flattening either one into an unhosted sentence.
-    fn from(error: crate::jobs::JobClientError) -> Self {
-        if let crate::jobs::JobClientError::PartialGangLaunch { source, .. } = &error {
+    fn from(error: JobClientError) -> Self {
+        if let JobClientError::PartialGangLaunch { source, .. } = &error {
             let failure_host = source.host().map(str::to_owned);
             let mut fleet = Self::from((**source).clone());
             fleet.host = failure_host;
@@ -913,7 +1020,7 @@ impl From<crate::jobs::JobClientError> for FleetError {
         }
 
         match error {
-            crate::jobs::JobClientError::AcknowledgedRunProgress {
+            JobClientError::AcknowledgedRunProgress {
                 run_id,
                 member_id,
                 job_id,
@@ -930,37 +1037,35 @@ impl From<crate::jobs::JobClientError> for FleetError {
                 fleet.message = message;
                 fleet
             }
-            crate::jobs::JobClientError::Transport(inner) => inner.into(),
-            crate::jobs::JobClientError::Session(inner) => inner.into(),
-            crate::jobs::JobClientError::RemoteFailed { ref host, .. } => {
+            JobClientError::Transport(inner) => inner.into(),
+            JobClientError::Session(inner) => inner.into(),
+            JobClientError::RemoteFailed { ref host, .. } => {
                 Self::new(FleetErrorKind::Other, error.to_string()).on_host(host.clone())
             }
-            crate::jobs::JobClientError::JobsDegraded { .. } => Self::refused(error.to_string()),
+            JobClientError::JobsDegraded { .. } => Self::refused(error.to_string()),
             other => Self::new(FleetErrorKind::Other, other.to_string()),
         }
     }
 }
 
 #[cfg(feature = "system")]
-impl From<crate::exec::ExecError> for FleetError {
+impl From<ExecError> for FleetError {
     /// A run that never started, and why: an expression that named nothing is
     /// not the same failure as one the blast-radius cap refused.
-    fn from(error: crate::exec::ExecError) -> Self {
+    fn from(error: ExecError) -> Self {
         match error {
-            crate::exec::ExecError::NoHosts => Self::not_found(error.to_string()),
-            crate::exec::ExecError::TooManyHosts { .. } => Self::refused(error.to_string()),
-            crate::exec::ExecError::Render(_) => {
-                Self::new(FleetErrorKind::Other, error.to_string())
-            }
+            ExecError::NoHosts => Self::not_found(error.to_string()),
+            ExecError::TooManyHosts { .. } => Self::refused(error.to_string()),
+            ExecError::Render(_) => Self::new(FleetErrorKind::Other, error.to_string()),
         }
     }
 }
 
 #[cfg(feature = "system")]
-impl From<crate::transport::TransportError> for FleetError {
+impl From<TransportError> for FleetError {
     /// The conversion this type exists for: the host and the retry decision
     /// come from the core's own judgement rather than from a face's guess.
-    fn from(error: crate::transport::TransportError) -> Self {
+    fn from(error: TransportError) -> Self {
         Self {
             host: Some(error.host().to_owned()),
             kind: FleetErrorKind::Transport,
@@ -986,7 +1091,7 @@ pub struct SessionSighting {
     /// The host it lives on, by inventory name.
     pub host: String,
     /// The session itself, as the multiplexer reported it.
-    pub session: crate::session::Session,
+    pub session: Session,
 }
 
 /// What one sweep of the fleet's sessions found.
@@ -1004,7 +1109,7 @@ pub struct SessionSweep {
     pub unreachable: usize,
     /// Which hosts those are, each with why, in the row a jobs listing
     /// names its own in.
-    pub unreachable_hosts: Vec<crate::listing::UnreachableHost>,
+    pub unreachable_hosts: Vec<UnreachableHost>,
     /// How many of the sightings are exited sessions.
     pub exited: usize,
 }
@@ -1031,20 +1136,20 @@ pub struct SessionSweep {
 /// read-only, so abandoning it leaves nothing half-done.
 #[cfg(feature = "system")]
 pub async fn sessions(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
     concurrency: usize,
-    deadline: std::time::Duration,
+    deadline: Duration,
 ) -> SessionSweep {
     let mut pending = Vec::with_capacity(hosts.len());
     for host in hosts {
-        pending.push(crate::transport::within(
+        pending.push(transport::within(
             &host.name,
             deadline,
             client.sessions(host),
         ));
     }
-    let answers = crate::fanout::buffered(pending, concurrency).await;
+    let answers = fanout::buffered(pending, concurrency).await;
     let mut sweep = SessionSweep::default();
     for (host, found) in hosts.iter().zip(answers) {
         let found = match found {
@@ -1053,9 +1158,7 @@ pub async fn sessions(
                 sweep.unreachable += 1;
                 sweep
                     .unreachable_hosts
-                    .push(crate::listing::UnreachableHost::unanswered(
-                        &host.name, &error,
-                    ));
+                    .push(UnreachableHost::unanswered(&host.name, &error));
                 continue;
             }
         };
@@ -1095,18 +1198,18 @@ pub async fn sessions(
 /// when it could not be asked.
 #[cfg(feature = "system")]
 pub async fn locate_session(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     host: &crate::Host,
     session: &str,
-    hint: Option<crate::session::Backend>,
-) -> Result<crate::session::Backend, FleetError> {
-    crate::session::check_name(session)?;
+    hint: Option<Backend>,
+) -> Result<Backend, FleetError> {
+    session::check_name(session)?;
     let found = client.sessions(host).await?;
-    let mut backends = found
+    let mut backends: Vec<_> = found
         .iter()
         .filter(|s| s.name == session && hint.is_none_or(|want| s.backend == want))
         .map(|s| s.backend)
-        .collect::<Vec<_>>();
+        .collect();
     backends.sort_by_key(|backend| backend.as_str());
     backends.dedup();
     if backends.len() > 1 {
@@ -1129,7 +1232,7 @@ pub async fn locate_session(
     }
     backends.first().copied().ok_or_else(|| {
         FleetError::not_found(
-            crate::session::SessionError::NoSuchSession {
+            SessionError::NoSuchSession {
                 name: session.to_owned(),
                 host: host.name.clone(),
             }
@@ -1151,7 +1254,7 @@ pub struct Peek {
     /// The session's name.
     pub session: String,
     /// The multiplexer it turned out to be.
-    pub backend: crate::session::Backend,
+    pub backend: Backend,
     /// The focused pane's visible text.
     pub text: String,
 }
@@ -1178,14 +1281,14 @@ pub struct Peek {
 /// both steps are idempotent reads.
 #[cfg(feature = "system")]
 pub async fn peek_session(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     host: &crate::Host,
     session: &str,
-    hint: Option<crate::session::Backend>,
+    hint: Option<Backend>,
     lines: u32,
-    deadline: std::time::Duration,
+    deadline: Duration,
 ) -> Result<Peek, FleetError> {
-    let (backend, pane) = crate::transport::within(&host.name, deadline, async {
+    let (backend, pane) = transport::within(&host.name, deadline, async {
         let backend = locate_session(client, host, session, hint).await?;
         let pane = client.peek(host, backend, session, lines).await?;
         Ok::<_, FleetError>((backend, pane))
@@ -1221,10 +1324,10 @@ pub struct Pong {
 /// A transport failure, or a host that answered with one.
 #[cfg(feature = "system")]
 pub async fn ping(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn transport::Transport,
     host: &crate::Host,
 ) -> Result<Pong, FleetError> {
-    ping_with_timeout(transport, host, std::time::Duration::ZERO).await
+    ping_with_timeout(transport, host, Duration::ZERO).await
 }
 
 /// [`ping`], giving up after `timeout`.
@@ -1242,9 +1345,9 @@ pub async fn ping(
 /// As [`ping`], plus the bound elapsing.
 #[cfg(feature = "system")]
 pub async fn ping_with_timeout(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn transport::Transport,
     host: &crate::Host,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Result<Pong, FleetError> {
     probe(transport, host, timeout)
         .await
@@ -1269,11 +1372,11 @@ struct PingFailure {
 /// [`ping_with_timeout`], keeping whether the probe ran.
 #[cfg(feature = "system")]
 async fn probe(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn transport::Transport,
     host: &crate::Host,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Result<Pong, PingFailure> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     // A literal shell builtin needs no platform probe or job supervisor. Keep
     // the transport error intact so an unreachable host remains retryable.
     let probe = transport.exec(host, "true", None);
@@ -1284,7 +1387,7 @@ async fn probe(
             .map_err(FleetError::from)
             .map_err(transport_failure)?
     } else {
-        match tokio::time::timeout(timeout, probe).await {
+        match time::timeout(timeout, probe).await {
             Ok(outcome) => outcome
                 .map_err(FleetError::from)
                 .map_err(transport_failure)?,
@@ -1368,7 +1471,7 @@ impl PingReport {
     fn from_outcome(
         host: &crate::Host,
         outcome: Result<Pong, PingFailure>,
-        elapsed: std::time::Duration,
+        elapsed: Duration,
     ) -> Self {
         match outcome {
             Ok(pong) => Self {
@@ -1400,11 +1503,11 @@ impl PingReport {
 /// means the same thing whichever asked.
 #[cfg(feature = "system")]
 pub async fn ping_report(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn transport::Transport,
     host: &crate::Host,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> PingReport {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let outcome = probe(transport, host, timeout).await;
     PingReport::from_outcome(host, outcome, started.elapsed())
 }
@@ -1423,16 +1526,16 @@ pub async fn ping_report(
 /// that host never spoke. `Duration::ZERO` means no bound.
 #[cfg(feature = "system")]
 pub async fn ping_all(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn transport::Transport,
     hosts: &[crate::Host],
     max_concurrent: usize,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Vec<PingReport> {
     let mut pending = Vec::with_capacity(hosts.len());
     for host in hosts {
         pending.push(ping_report(transport, host, timeout));
     }
-    crate::fanout::buffered(pending, max_concurrent).await
+    fanout::buffered(pending, max_concurrent).await
 }
 
 /// A telemetry sample enriched with the host's measured detached-job support.
@@ -1450,12 +1553,12 @@ pub async fn ping_all(
 /// documented unbounded behavior.
 #[cfg(feature = "system")]
 pub async fn fleet_samples(
-    client: &crate::jobs::JobClient<'_>,
-    sampler: &crate::telemetry::Sampler,
+    client: &JobClient<'_>,
+    sampler: &Sampler,
     hosts: &[crate::Host],
     concurrency: usize,
-    deadline: std::time::Duration,
-) -> Vec<crate::telemetry::HostSample> {
+    deadline: Duration,
+) -> Vec<HostSample> {
     let mut telemetry_samples = sampler.sample(client.transport(), hosts, concurrency).await;
     let mut pending = Vec::with_capacity(hosts.len());
     for host in hosts {
@@ -1464,7 +1567,7 @@ pub async fn fleet_samples(
             let result = if deadline.is_zero() {
                 capabilities.await.map_err(|error| error.to_string())
             } else {
-                match tokio::time::timeout(deadline, capabilities).await {
+                match time::timeout(deadline, capabilities).await {
                     Ok(result) => result.map_err(|error| error.to_string()),
                     Err(_) => Err(format!(
                         "capability probe timed out after {}",
@@ -1475,7 +1578,7 @@ pub async fn fleet_samples(
             result.map(|capabilities| capabilities.job_support())
         });
     }
-    let supports = crate::fanout::buffered(pending, concurrency).await;
+    let supports = fanout::buffered(pending, concurrency).await;
 
     for (sample, support) in telemetry_samples.iter_mut().zip(supports) {
         match support {
@@ -1493,7 +1596,7 @@ pub async fn fleet_samples(
 }
 
 #[cfg(feature = "system")]
-fn display_duration(duration: std::time::Duration) -> String {
+fn display_duration(duration: Duration) -> String {
     let millis = duration.as_millis();
     if millis.is_multiple_of(1000) {
         format!("{}s", millis / 1000)
@@ -1509,7 +1612,7 @@ pub struct HostCapacity {
     /// The host, by inventory name.
     pub host: String,
     /// Its lease occupancy, or why it could not be asked.
-    pub occupancy: Result<crate::jobs::Occupancy, FleetError>,
+    pub occupancy: Result<Occupancy, FleetError>,
 }
 
 #[cfg(feature = "system")]
@@ -1521,9 +1624,7 @@ impl HostCapacity {
     /// is the answer that sends a job to a machine that is switched off.
     #[must_use]
     pub fn free(&self) -> u32 {
-        self.occupancy
-            .as_ref()
-            .map_or(0, crate::jobs::Occupancy::free)
+        self.occupancy.as_ref().map_or(0, Occupancy::free)
     }
 }
 
@@ -1538,7 +1639,7 @@ impl HostCapacity {
 /// whatever sweep it filters.
 #[cfg(feature = "system")]
 pub async fn capacity(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
     concurrency: usize,
 ) -> Vec<HostCapacity> {
@@ -1546,7 +1647,7 @@ pub async fn capacity(
     for host in hosts {
         pending.push(client.occupancy(host));
     }
-    let seen = crate::fanout::buffered(pending, concurrency).await;
+    let seen = fanout::buffered(pending, concurrency).await;
     hosts
         .iter()
         .zip(seen)
@@ -1569,7 +1670,7 @@ pub struct JobLocation<'h> {
     /// The host holding its paper trail.
     pub host: &'h crate::Host,
     /// Its status as that host reconciles it against its own boot id.
-    pub status: crate::job::JobStatus,
+    pub status: JobStatus,
     /// Why process liveness could not be proven for this observation, when
     /// the target supplied a complete uncertain poll.
     pub liveness_error: Option<String>,
@@ -1646,7 +1747,7 @@ impl JobLookupEvidence {
             "cannot confirm whether job {job:?} exists: {} of {} host poll(s) failed; {detail}",
             self.failed, self.queried
         );
-        let _ = crate::contract::truncate_utf8(&mut message, MAX_JOB_LOOKUP_FAILURE_MESSAGE_BYTES);
+        let _ = contract::truncate_utf8(&mut message, MAX_JOB_LOOKUP_FAILURE_MESSAGE_BYTES);
         let error = FleetError::transport(message, retryable);
         if let Some(failure) = self.failures.first() {
             error.on_host(failure.host.clone())
@@ -1656,7 +1757,7 @@ impl JobLookupEvidence {
     }
 
     /// Records one host failure while retaining bounded diagnostic evidence.
-    fn record_failure(&mut self, host: &crate::Host, error: crate::jobs::JobClientError) {
+    fn record_failure(&mut self, host: &crate::Host, error: JobClientError) {
         self.failed = self.failed.saturating_add(1);
         if self.failures.len() >= MAX_JOB_LOOKUP_FAILURES {
             self.omitted_failures = self.omitted_failures.saturating_add(1);
@@ -1664,7 +1765,7 @@ impl JobLookupEvidence {
         }
 
         let (kind, retryable, mut message) = match error {
-            crate::jobs::JobClientError::Transport(error) => (
+            JobClientError::Transport(error) => (
                 FleetErrorKind::Transport,
                 error.is_retryable(),
                 error.to_string(),
@@ -1675,8 +1776,7 @@ impl JobLookupEvidence {
             // an unrelated local failure.
             error => (FleetErrorKind::Transport, false, error.to_string()),
         };
-        let truncated =
-            crate::contract::truncate_utf8(&mut message, MAX_JOB_LOOKUP_FAILURE_MESSAGE_BYTES);
+        let truncated = contract::truncate_utf8(&mut message, MAX_JOB_LOOKUP_FAILURE_MESSAGE_BYTES);
         self.failures.push(JobLookupFailure {
             host: host.name.clone(),
             kind,
@@ -1723,14 +1823,14 @@ pub struct ReadBounds {
     /// Hosts asked at once; at least one.
     pub concurrency: usize,
     /// How long one host's read may take before it is abandoned.
-    pub deadline: std::time::Duration,
+    pub deadline: Duration,
 }
 
 #[cfg(feature = "system")]
 impl ReadBounds {
     /// Bounds from explicit values; a zero `concurrency` is raised to one.
     #[must_use]
-    pub fn new(concurrency: usize, deadline: std::time::Duration) -> Self {
+    pub fn new(concurrency: usize, deadline: Duration) -> Self {
         Self {
             concurrency: concurrency.max(1),
             deadline,
@@ -1761,9 +1861,9 @@ impl ReadBounds {
 /// rendered as a confirmed absence.
 #[cfg(feature = "system")]
 pub async fn locate_job<'h>(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &'h [crate::Host],
-    id: &crate::job::JobId,
+    id: &JobId,
     bounds: ReadBounds,
 ) -> Option<JobLocation<'h>> {
     match lookup_job(client, hosts, id, bounds).await {
@@ -1786,20 +1886,20 @@ pub async fn locate_job<'h>(
 /// remain visible in the returned evidence.
 #[cfg(feature = "system")]
 pub async fn lookup_job<'h>(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &'h [crate::Host],
-    id: &crate::job::JobId,
+    id: &JobId,
     bounds: ReadBounds,
 ) -> JobLookup<'h> {
     let mut pending = Vec::with_capacity(hosts.len());
     for host in hosts {
-        pending.push(crate::transport::within(
+        pending.push(transport::within(
             &host.name,
             bounds.deadline,
-            client.poll(host, std::slice::from_ref(id)),
+            client.poll(host, slice::from_ref(id)),
         ));
     }
-    let polled = crate::fanout::buffered(pending, bounds.concurrency).await;
+    let polled = fanout::buffered(pending, bounds.concurrency).await;
     let mut evidence = JobLookupEvidence {
         queried: hosts.len(),
         ..JobLookupEvidence::default()
@@ -1852,17 +1952,17 @@ pub enum GangWatchError {
         /// Requested manifest identity.
         gang_id: String,
         /// Available canonical run IDs.
-        run_ids: Vec<crate::run::RunId>,
+        run_ids: Vec<RunId>,
     },
     /// The stored manifest could not be decoded.
     #[error("cannot read gang manifest: {0}")]
-    Manifest(#[from] crate::manifest::ManifestError),
+    Manifest(#[from] ManifestError),
     /// The stored manifest is not a valid gang plan.
     #[error("cannot build gang watch plan: {0}")]
-    Gang(#[from] crate::gang::GangError),
+    Gang(#[from] GangError),
     /// A target query failed before it returned a member list.
     #[error("gang watch polling failed: {0}")]
-    Polling(#[from] crate::jobs::JobClientError),
+    Polling(#[from] JobClientError),
     /// A manifest was found but no retained member record was visible.
     #[error("gang {gang_id:?} has no retained member records")]
     EmptyMembership {
@@ -1907,7 +2007,7 @@ enum GangPoll {
     /// A fresh target membership observation.
     Members {
         /// The members read from hosts that answered.
-        jobs: Vec<(String, crate::job::JobId, crate::job::JobStatus)>,
+        jobs: Vec<(String, JobId, JobStatus)>,
         /// What could not be read — hosts that did not answer and records
         /// that did not parse — in words, empty when the read was complete.
         unread: Vec<String>,
@@ -1940,20 +2040,16 @@ fn gang_policy_deferred(
 
 #[cfg(feature = "system")]
 fn insert_poll_observation(
-    observations: &mut std::collections::BTreeMap<crate::job::JobId, crate::job::JobObservation>,
-    observation: crate::job::JobObservation,
+    observations: &mut BTreeMap<JobId, JobObservation>,
+    observation: JobObservation,
 ) -> Result<(), &'static str> {
     match observations.entry(observation.id.clone()) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
+        btree_map::Entry::Vacant(entry) => {
             entry.insert(observation);
             Ok(())
         }
-        std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &observation => {
-            Ok(())
-        }
-        std::collections::btree_map::Entry::Occupied(_) => {
-            Err("poll observation conflicts with prior row")
-        }
+        btree_map::Entry::Occupied(entry) if entry.get() == &observation => Ok(()),
+        btree_map::Entry::Occupied(_) => Err("poll observation conflicts with prior row"),
     }
 }
 
@@ -1993,7 +2089,7 @@ fn publish_worker_exit<F>(
     emit: &mut F,
     member: &GangWatchMember,
     host: &str,
-    status: &crate::job::JobStatus,
+    status: &JobStatus,
 ) -> Result<(), GangWatchError>
 where
     F: FnMut(WatchEvent) -> Result<(), String>,
@@ -2029,7 +2125,10 @@ where
             snapshot.manifest_id
         ),
     )?;
-    let (events, dropped_events) = history.snapshot();
+    let WatchEventSnapshot {
+        events,
+        dropped_events,
+    } = history.snapshot();
     Ok(GangWatchResult {
         lifecycle: WatchLifecycle::Detached,
         summary: "gang supervision detached; ranks remain running".to_owned(),
@@ -2040,21 +2139,21 @@ where
 
 #[cfg(feature = "system")]
 async fn poll_gang_members(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
     snapshot: &GangWatchSnapshot,
-    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Result<GangPoll, GangWatchError> {
     // Counted, not lenient. A timed-out name sweep is retained as
     // unread, then approved IDs are polled independently so a responsive host
     // can still provide the exit evidence needed for partial policy action.
     let poll = async {
-        if let Ok(read) = tokio::time::timeout(
+        if let Ok(read) = time::timeout(
             GANG_WATCH_READ_DEADLINE,
             client.jobs_of_manifest_counted(
                 hosts,
                 &snapshot.manifest_id,
-                crate::fanout::DEFAULT_PROBE_CONCURRENCY,
+                fanout::DEFAULT_PROBE_CONCURRENCY,
             ),
         )
         .await
@@ -2064,8 +2163,11 @@ async fn poll_gang_members(
             let unread: Vec<String> = read
                 .unreachable
                 .iter()
-                .map(|(host, error)| {
-                    format!("membership poll host {host} did not answer ({error})")
+                .map(|entry| {
+                    format!(
+                        "membership poll host {} did not answer ({})",
+                        entry.host, entry.error
+                    )
                 })
                 .chain(read.unreadable.iter().map(|record| {
                     format!(
@@ -2074,7 +2176,7 @@ async fn poll_gang_members(
                     )
                 }))
                 .collect();
-            let expected: std::collections::BTreeSet<_> = snapshot
+            let expected: BTreeSet<_> = snapshot
                 .members
                 .iter()
                 .map(|member| (member.host.clone(), member.job_id.clone()))
@@ -2083,16 +2185,21 @@ async fn poll_gang_members(
             unread.extend(
                 read.liveness_errors
                     .iter()
-                    .filter(|((host, id), _)| expected.contains(&(host.clone(), id.to_string())))
-                    .map(|((host, id), error)| {
-                        format!("job {id} on {host} has uncertain liveness ({error})")
+                    .filter(|(key, _)| {
+                        expected.contains(&(key.host.clone(), key.job_id.to_string()))
+                    })
+                    .map(|(key, error)| {
+                        format!(
+                            "job {} on {} has uncertain liveness ({error})",
+                            key.job_id, key.host
+                        )
                     }),
             );
             let jobs = read
                 .jobs
                 .into_iter()
-                .filter(|(_, meta, _)| is_legacy_gang_member(meta))
-                .map(|(host, meta, status)| (host, meta.job_id, status))
+                .filter(|job| is_legacy_gang_member(&job.meta))
+                .map(|job| (job.host, job.meta.job_id, job.status))
                 .collect();
             GangPoll::Members {
                 jobs,
@@ -2136,14 +2243,14 @@ async fn poll_gang_members(
 
 #[cfg(feature = "system")]
 async fn poll_approved_gang_members(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
     snapshot: &GangWatchSnapshot,
 ) -> GangPoll {
-    let by_host: std::collections::BTreeMap<_, Vec<_>> = {
-        let mut grouped = std::collections::BTreeMap::new();
+    let by_host: BTreeMap<_, Vec<_>> = {
+        let mut grouped = BTreeMap::new();
         for member in &snapshot.members {
-            match crate::job::JobId::parse(&member.job_id) {
+            match JobId::parse(&member.job_id) {
                 Ok(id) => grouped
                     .entry(member.host.clone())
                     .or_insert_with(Vec::new)
@@ -2171,14 +2278,14 @@ async fn poll_approved_gang_members(
     let reads: Vec<_> = polls
         .iter()
         .map(|(host, _, ids)| {
-            crate::transport::within(
+            transport::within(
                 &host.name,
                 GANG_WATCH_READ_DEADLINE,
-                client.poll_scoped(host, ids, crate::launch::PollScope::Active),
+                client.poll_scoped(host, ids, PollScope::Active),
             )
         })
         .collect();
-    let reports = crate::fanout::buffered(reads, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+    let reports = fanout::buffered(reads, fanout::DEFAULT_PROBE_CONCURRENCY).await;
     let mut jobs = Vec::new();
     let mut unread = Vec::new();
     for ((host, members, _), report) in polls.into_iter().zip(reports) {
@@ -2204,9 +2311,9 @@ async fn poll_approved_gang_members(
 #[cfg(feature = "system")]
 fn read_approved_host_report(
     host: &crate::Host,
-    members: &[(GangWatchMember, crate::job::JobId)],
-    report: &crate::job::PollReport,
-    jobs: &mut Vec<(String, crate::job::JobId, crate::job::JobStatus)>,
+    members: &[(GangWatchMember, JobId)],
+    report: &PollReport,
+    jobs: &mut Vec<(String, JobId, JobStatus)>,
     unread: &mut Vec<String>,
 ) {
     for (member, id) in members {
@@ -2238,19 +2345,14 @@ fn read_approved_host_report(
 }
 
 #[cfg(feature = "system")]
-type CoordinatedHostTargets = Vec<(
-    crate::Host,
-    Vec<(GangWatchMember, crate::job::JobId)>,
-    Vec<crate::job::JobId>,
-)>;
+type CoordinatedHostTargets = Vec<(crate::Host, Vec<(GangWatchMember, JobId)>, Vec<JobId>)>;
 
 #[cfg(feature = "system")]
 fn group_coordinated_watch_targets(
     hosts: &[crate::Host],
     snapshot: &GangWatchSnapshot,
 ) -> Result<(CoordinatedHostTargets, Vec<String>), GangWatchError> {
-    let mut grouped =
-        std::collections::BTreeMap::<String, Vec<(GangWatchMember, crate::job::JobId)>>::new();
+    let mut grouped = BTreeMap::<String, Vec<(GangWatchMember, JobId)>>::new();
     let mut unread = Vec::new();
     for (member, job_id) in coordinated_member_targets(snapshot)? {
         if !hosts.iter().any(|host| host.name == member.host) {
@@ -2269,7 +2371,7 @@ fn group_coordinated_watch_targets(
     let mut host_targets = Vec::with_capacity(grouped.len());
     for host in hosts {
         if let Some(members) = grouped.remove(&host.name) {
-            let ids: Vec<crate::job::JobId> = members.iter().map(|(_, id)| id.clone()).collect();
+            let ids: Vec<JobId> = members.iter().map(|(_, id)| id.clone()).collect();
             host_targets.push((host.clone(), members, ids));
         }
     }
@@ -2284,13 +2386,13 @@ fn group_coordinated_watch_targets(
 #[cfg(feature = "system")]
 fn reconcile_coordinated_host_poll(
     snapshot: &GangWatchSnapshot,
-    run_id: &crate::run::RunId,
+    run_id: &RunId,
     host: &crate::Host,
-    members: &[(GangWatchMember, crate::job::JobId)],
-    report: crate::job::PollReport,
+    members: &[(GangWatchMember, JobId)],
+    report: PollReport,
     unread: &mut Vec<String>,
-) -> Result<Vec<(String, crate::job::JobId, crate::job::JobStatus)>, GangWatchError> {
-    let mut observations = std::collections::BTreeMap::new();
+) -> Result<Vec<(String, JobId, JobStatus)>, GangWatchError> {
+    let mut observations = BTreeMap::new();
     for observation in report.jobs {
         if !members
             .iter()
@@ -2353,10 +2455,10 @@ fn reconcile_coordinated_host_poll(
 
 #[cfg(feature = "system")]
 async fn read_coordinated_gang_members(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
     snapshot: &GangWatchSnapshot,
-    run_id: &crate::run::RunId,
+    run_id: &RunId,
 ) -> Result<GangPoll, GangWatchError> {
     let (host_targets, mut unread) = group_coordinated_watch_targets(hosts, snapshot)?;
     let mut membership_poll_incomplete = !unread.is_empty();
@@ -2364,14 +2466,14 @@ async fn read_coordinated_gang_members(
     let polls: Vec<_> = host_targets
         .iter()
         .map(|(host, _, ids)| {
-            crate::transport::within(
+            transport::within(
                 &host.name,
                 GANG_WATCH_READ_DEADLINE,
-                client.poll_scoped(host, ids, crate::launch::PollScope::Active),
+                client.poll_scoped(host, ids, PollScope::Active),
             )
         })
         .collect();
-    let reports = crate::fanout::buffered(polls, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+    let reports = fanout::buffered(polls, fanout::DEFAULT_PROBE_CONCURRENCY).await;
     let mut jobs = Vec::with_capacity(snapshot.members.len());
     for ((host, members, _ids), report) in host_targets.iter().zip(reports) {
         match report {
@@ -2406,10 +2508,10 @@ async fn read_coordinated_gang_members(
 
 #[cfg(feature = "system")]
 async fn poll_coordinated_gang_members(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
     snapshot: &GangWatchSnapshot,
-    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Result<GangPoll, GangWatchError> {
     let Some(run_id) = snapshot.run_id.as_ref() else {
         return Err(uncertain_membership(
@@ -2433,7 +2535,7 @@ async fn poll_coordinated_gang_members(
 #[cfg(feature = "system")]
 fn coordinated_member_targets(
     snapshot: &GangWatchSnapshot,
-) -> Result<Vec<(GangWatchMember, crate::job::JobId)>, GangWatchError> {
+) -> Result<Vec<(GangWatchMember, JobId)>, GangWatchError> {
     if snapshot.run_id.is_none() {
         return Err(uncertain_membership(
             &snapshot.manifest_id,
@@ -2444,7 +2546,7 @@ fn coordinated_member_targets(
         .members
         .iter()
         .map(|member| {
-            crate::job::JobId::parse(&member.job_id)
+            JobId::parse(&member.job_id)
                 .map(|job_id| (member.clone(), job_id))
                 .map_err(|error| {
                     uncertain_membership(
@@ -2459,12 +2561,12 @@ fn coordinated_member_targets(
 #[cfg(feature = "system")]
 fn validate_coordinated_member_meta(
     manifest_id: &str,
-    run_id: &crate::run::RunId,
+    run_id: &RunId,
     member: &GangWatchMember,
-    meta: &crate::job::JobMeta,
+    meta: &JobMeta,
 ) -> Result<(), GangWatchError> {
     let rank = metadata_rank(meta).map_err(|reason| uncertain_membership(manifest_id, reason))?;
-    if meta.schema != crate::job::JOB_META_V2_SCHEMA
+    if meta.schema != job::JOB_META_V2_SCHEMA
         || meta.run_id.as_ref() != Some(run_id)
         || meta.job_id.to_string() != member.job_id
         || meta.manifest_id.as_deref() != Some(manifest_id)
@@ -2485,9 +2587,9 @@ fn validate_coordinated_member_meta(
 
 #[cfg(feature = "system")]
 fn run_watch_local_identity(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     host: &crate::Host,
-) -> Result<Option<crate::inventory::LocalIdentity>, GangWatchError> {
+) -> Result<Option<LocalIdentity>, GangWatchError> {
     let approval = client
         .transport()
         .approval_identity(host)
@@ -2520,7 +2622,7 @@ fn run_watch_local_identity(
         .ok_or_else(|| {
             uncertain_membership(&host.name, "local transport identity has no hostname")
         })?;
-    Ok(Some(crate::inventory::LocalIdentity {
+    Ok(Some(LocalIdentity {
         uid,
         hostname: hostname.to_owned(),
     }))
@@ -2529,13 +2631,8 @@ fn run_watch_local_identity(
 #[cfg(feature = "system")]
 fn observed_snapshot_members(
     snapshot: &GangWatchSnapshot,
-    by_id: &std::collections::BTreeMap<String, (String, crate::job::JobId, crate::job::JobStatus)>,
-) -> Vec<(
-    GangWatchMember,
-    String,
-    crate::job::JobId,
-    crate::job::JobStatus,
-)> {
+    by_id: &BTreeMap<String, (String, JobId, JobStatus)>,
+) -> Vec<(GangWatchMember, String, JobId, JobStatus)> {
     snapshot
         .members
         .iter()
@@ -2548,12 +2645,9 @@ fn observed_snapshot_members(
 }
 
 #[cfg(feature = "system")]
-async fn wait_for_gang_poll(
-    interval: std::time::Duration,
-    cancel: &mut tokio::sync::watch::Receiver<bool>,
-) -> bool {
+async fn wait_for_gang_poll(interval: Duration, cancel: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
-        () = tokio::time::sleep(interval) => false,
+        () = time::sleep(interval) => false,
         changed = cancel.changed() => changed.is_err() || *cancel.borrow(),
     }
 }
@@ -2561,12 +2655,7 @@ async fn wait_for_gang_poll(
 #[cfg(feature = "system")]
 fn finished_gang_result<F>(
     snapshot: &GangWatchSnapshot,
-    dead: &[(
-        GangWatchMember,
-        String,
-        crate::job::JobId,
-        crate::job::JobStatus,
-    )],
+    dead: &[(GangWatchMember, String, JobId, JobStatus)],
     history: &mut WatchEventLog,
     emit: &mut F,
 ) -> Result<GangWatchResult, GangWatchError>
@@ -2588,7 +2677,10 @@ where
         )
     };
     publish_gang_event(history, emit, "summary", summary.clone())?;
-    let (events, dropped_events) = history.snapshot();
+    let WatchEventSnapshot {
+        events,
+        dropped_events,
+    } = history.snapshot();
     Ok(GangWatchResult {
         lifecycle,
         summary,
@@ -2599,14 +2691,9 @@ where
 
 #[cfg(feature = "system")]
 async fn cancel_surviving_gang_members<F>(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
-    alive: Vec<(
-        GangWatchMember,
-        String,
-        crate::job::JobId,
-        crate::job::JobStatus,
-    )>,
+    alive: Vec<(GangWatchMember, String, JobId, JobStatus)>,
     grace_secs: u32,
     history: &mut WatchEventLog,
     emit: &mut F,
@@ -2629,7 +2716,7 @@ where
         .iter()
         .map(|(_, host_name, _, _)| hosts.iter().find(|host| host.name == host_name.as_str()))
         .collect();
-    let runs = crate::fanout::host_runs(
+    let runs = fanout::host_runs(
         alive
             .iter()
             .map(|(_, host_name, job_id, _)| (host_name.as_str(), job_id.as_str())),
@@ -2649,9 +2736,8 @@ where
             answers
         });
     }
-    let answers = crate::fanout::in_given_order(
-        crate::fanout::buffered(asks, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await,
-    );
+    let answers =
+        fanout::in_given_order(fanout::buffered(asks, fanout::DEFAULT_PROBE_CONCURRENCY).await);
     for ((member, host_name, _job_id, _status), answer) in alive.iter().zip(answers) {
         let Some(answer) = answer else {
             publish_gang_event(
@@ -2668,15 +2754,13 @@ where
         match answer {
             Ok(outcome) => {
                 let kind = match outcome {
-                    crate::jobs::CancelOutcome::Terminated | crate::jobs::CancelOutcome::Killed => {
-                        "survivor_cancelled"
-                    }
-                    crate::jobs::CancelOutcome::AlreadyGone => "survivor_already_gone",
-                    crate::jobs::CancelOutcome::Unkillable => "survivor_uncancelled",
-                    crate::jobs::CancelOutcome::StaleBoot
-                    | crate::jobs::CancelOutcome::NoProcessGroup
-                    | crate::jobs::CancelOutcome::NoSuchJob
-                    | crate::jobs::CancelOutcome::Indeterminate => "cancellation_indeterminate",
+                    CancelOutcome::Terminated | CancelOutcome::Killed => "survivor_cancelled",
+                    CancelOutcome::AlreadyGone => "survivor_already_gone",
+                    CancelOutcome::Unkillable => "survivor_uncancelled",
+                    CancelOutcome::StaleBoot
+                    | CancelOutcome::NoProcessGroup
+                    | CancelOutcome::NoSuchJob
+                    | CancelOutcome::Indeterminate => "cancellation_indeterminate",
                 };
                 let event = history.push_with_survivor_cancellation(
                     kind,
@@ -2714,9 +2798,9 @@ fn uncertain_membership(gang_id: &str, reason: impl Into<String>) -> GangWatchEr
 /// its deadline — is an unavailable host, retryable and reported as
 /// such; only what an answering host said can make the membership uncertain.
 #[cfg(feature = "system")]
-fn gang_read_error(gang_id: &str, error: crate::jobs::JobClientError) -> GangWatchError {
+fn gang_read_error(gang_id: &str, error: JobClientError) -> GangWatchError {
     match error {
-        error @ crate::jobs::JobClientError::Transport(_) => GangWatchError::Polling(error),
+        error @ JobClientError::Transport(_) => GangWatchError::Polling(error),
         error => uncertain_membership(gang_id, error.to_string()),
     }
 }
@@ -2733,15 +2817,12 @@ fn ensure_legacy_gang_watch(spec: &GangWatchSpec) -> Result<(), GangWatchError> 
 }
 
 #[cfg(feature = "system")]
-fn is_legacy_gang_member(meta: &crate::job::JobMeta) -> bool {
-    meta.schema == crate::contract::SCHEMA && meta.run_id.is_none() && meta.is_supported_version()
+fn is_legacy_gang_member(meta: &JobMeta) -> bool {
+    meta.schema == contract::SCHEMA && meta.run_id.is_none() && meta.is_supported_version()
 }
 
 #[cfg(feature = "system")]
-fn select_unambiguous_gang_run(
-    gang_id: &str,
-    run_ids: &[crate::run::RunId],
-) -> Result<crate::run::RunId, GangWatchError> {
+fn select_unambiguous_gang_run(gang_id: &str, run_ids: &[RunId]) -> Result<RunId, GangWatchError> {
     match run_ids {
         [] => Err(GangWatchError::NoCoordinatedRun {
             gang_id: gang_id.to_owned(),
@@ -2755,7 +2836,7 @@ fn select_unambiguous_gang_run(
 }
 
 #[cfg(feature = "system")]
-fn metadata_rank(meta: &crate::job::JobMeta) -> Result<u32, String> {
+fn metadata_rank(meta: &JobMeta) -> Result<u32, String> {
     let top_level = meta.rank;
     let axis = match meta.axes.get("rank") {
         Some(value) => Some(value.parse::<u32>().map_err(|_| {
@@ -2780,7 +2861,7 @@ fn metadata_rank(meta: &crate::job::JobMeta) -> Result<u32, String> {
 }
 
 #[cfg(feature = "system")]
-fn metadata_world_size(meta: &crate::job::JobMeta) -> Result<u32, String> {
+fn metadata_world_size(meta: &JobMeta) -> Result<u32, String> {
     let value = meta.axes.get("world_size").ok_or_else(|| {
         format!(
             "job {} has no stored admitted world_size; legacy gang metadata is unsupported",
@@ -2803,10 +2884,7 @@ fn metadata_world_size(meta: &crate::job::JobMeta) -> Result<u32, String> {
 const MISSING_RANK_SAMPLE_LIMIT: usize = 8;
 
 #[cfg(feature = "system")]
-fn missing_rank_sample(
-    world_size: u32,
-    by_rank: &std::collections::BTreeMap<u32, GangWatchMember>,
-) -> Vec<u32> {
+fn missing_rank_sample(world_size: u32, by_rank: &BTreeMap<u32, GangWatchMember>) -> Vec<u32> {
     let mut missing = Vec::with_capacity(MISSING_RANK_SAMPLE_LIMIT);
     let mut candidate = 0_u32;
     for rank in by_rank.keys().copied() {
@@ -2832,8 +2910,8 @@ fn missing_rank_sample(
 #[allow(clippy::too_many_lines)]
 fn collect_gang_resume_members(
     gang_id: &str,
-    plan: &crate::gang::GangPlan,
-    records: Vec<(String, crate::job::JobMeta, crate::job::JobStatus)>,
+    plan: &GangPlan,
+    records: Vec<(String, JobMeta, JobStatus)>,
 ) -> Result<GangResumeMembers, GangWatchError> {
     if records.is_empty() {
         return Err(GangWatchError::EmptyMembership {
@@ -2842,8 +2920,8 @@ fn collect_gang_resume_members(
     }
 
     let mut world_size = None;
-    let mut by_rank = std::collections::BTreeMap::new();
-    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut by_rank = BTreeMap::new();
+    let mut seen_ids = BTreeSet::new();
     for (host, meta, _status) in records {
         if meta
             .gang_id
@@ -2956,8 +3034,8 @@ fn collect_gang_resume_members(
 #[cfg(feature = "system")]
 pub fn validate_gang_resume_members(
     gang_id: &str,
-    plan: &crate::gang::GangPlan,
-    records: Vec<(String, crate::job::JobMeta, crate::job::JobStatus)>,
+    plan: &GangPlan,
+    records: Vec<(String, JobMeta, JobStatus)>,
 ) -> Result<GangResumeMembers, GangWatchError> {
     collect_gang_resume_members(gang_id, plan, records)
 }
@@ -2976,8 +3054,8 @@ pub fn validate_gang_resume_members(
 #[cfg(feature = "system")]
 pub fn validate_gang_snapshot_members(
     gang_id: &str,
-    plan: &crate::gang::GangPlan,
-    records: Vec<(String, crate::job::JobMeta, crate::job::JobStatus)>,
+    plan: &GangPlan,
+    records: Vec<(String, JobMeta, JobStatus)>,
 ) -> Result<Vec<GangWatchMember>, GangWatchError> {
     let validated = collect_gang_resume_members(gang_id, plan, records)?;
     if !validated.missing_ranks.is_empty() {
@@ -3011,7 +3089,7 @@ pub fn validate_gang_snapshot_members(
 /// or unavailable.
 #[cfg(feature = "system")]
 pub async fn snapshot_gang_watch(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: &[crate::Host],
     spec: &GangWatchSpec,
     bounds: ReadBounds,
@@ -3021,7 +3099,10 @@ pub async fn snapshot_gang_watch(
     ensure_legacy_gang_watch(spec)?;
     // The manifest and member list are read before approval so the caller can
     // bind exactly these facts into its confirmation token.
-    let Some((found_on, text)) = client
+    let Some(FoundManifest {
+        host: found_on,
+        text,
+    }) = client
         .find_manifest_strict(hosts, &spec.gang_id, bounds.deadline)
         .await
         .map_err(|error| gang_read_error(&spec.gang_id, error))?
@@ -3030,8 +3111,8 @@ pub async fn snapshot_gang_watch(
             gang_id: spec.gang_id.clone(),
         });
     };
-    let manifest = crate::manifest::Manifest::from_toml(&text)?;
-    let plan = crate::gang::GangPlan::from_manifest(&manifest)?;
+    let manifest = Manifest::from_toml(&text)?;
+    let plan = GangPlan::from_manifest(&manifest)?;
     // Poll every requested host strictly. The ordinary manifest listing is
     // allowed to skip an unavailable host, but approval must preserve that
     // uncertainty: a missing rank cannot be interpreted as a smaller gang.
@@ -3042,9 +3123,10 @@ pub async fn snapshot_gang_watch(
     // A legacy name read must never fold coordinated job-v2 members into its
     // membership. Those records require their authority snapshot and exact
     // run selector, even when their manifest name matches this legacy copy.
-    let records = records
+    let records: Vec<_> = records
         .into_iter()
-        .filter(|(_, meta, _)| is_legacy_gang_member(meta))
+        .filter(|job| is_legacy_gang_member(&job.meta))
+        .map(|job| (job.host, job.meta, job.status))
         .collect();
     let members = validate_gang_snapshot_members(&spec.gang_id, &plan, records)?;
     Ok(GangWatchSnapshot {
@@ -3065,34 +3147,31 @@ pub async fn snapshot_gang_watch(
 /// ambiguous.
 #[cfg(feature = "system")]
 async fn select_gang_watch_run(
-    client: &crate::jobs::JobClient<'_>,
-    authority: &crate::token::TokenAuthority,
+    client: &JobClient<'_>,
+    authority: &TokenAuthority,
     inventory: &[crate::Host],
     spec: &GangWatchSpec,
-    deadline: std::time::Duration,
-) -> Result<crate::run::RunId, GangWatchError> {
+    deadline: Duration,
+) -> Result<RunId, GangWatchError> {
     if let Some(run_id) = &spec.run_id {
         return Ok(run_id.clone());
     }
     let catalog = client.list_runs_with_authority(Some(authority), inventory, &spec.gang_id);
-    let runs = crate::transport::within(&authority.locator, deadline, catalog)
+    let runs = transport::within(&authority.locator, deadline, catalog)
         .await
         .map_err(GangWatchError::Polling)?;
-    let run_ids = runs
-        .iter()
-        .map(|run| run.run_id.clone())
-        .collect::<Vec<_>>();
+    let run_ids: Vec<_> = runs.iter().map(|run| run.run_id.clone()).collect();
     select_unambiguous_gang_run(&spec.gang_id, &run_ids)
 }
 
 #[cfg(feature = "system")]
 fn validate_gang_watch_run_snapshot(
     spec: &GangWatchSpec,
-    run_id: &crate::run::RunId,
-    record: &crate::run::RunRecord,
+    run_id: &RunId,
+    record: &RunRecord,
     snapshot: &[u8],
-) -> Result<crate::gang::GangPlan, GangWatchError> {
-    if record.kind != crate::manifest::ManifestKind::Gang
+) -> Result<GangPlan, GangWatchError> {
+    if record.kind != ManifestKind::Gang
         || record.manifest_id != spec.gang_id
         || &record.run_id != run_id
     {
@@ -3101,22 +3180,20 @@ fn validate_gang_watch_run_snapshot(
             "selected authority record is not this gang run",
         ));
     }
-    let text = std::str::from_utf8(snapshot).map_err(|error| {
+    let text = str::from_utf8(snapshot).map_err(|error| {
         uncertain_membership(
             &spec.gang_id,
             format!("immutable run snapshot is not UTF-8 TOML: {error}"),
         )
     })?;
-    let manifest = crate::manifest::Manifest::from_toml(text)?;
-    if manifest.manifest.name != spec.gang_id
-        || manifest.manifest.kind != crate::manifest::ManifestKind::Gang
-    {
+    let manifest = Manifest::from_toml(text)?;
+    if manifest.manifest.name != spec.gang_id || manifest.manifest.kind != ManifestKind::Gang {
         return Err(uncertain_membership(
             &spec.gang_id,
             "immutable run snapshot does not describe the selected gang",
         ));
     }
-    let plan = crate::gang::GangPlan::from_manifest(&manifest)?;
+    let plan = GangPlan::from_manifest(&manifest)?;
     if record.members.len() != plan.ranks.len() {
         return Err(uncertain_membership(
             &spec.gang_id,
@@ -3150,14 +3227,14 @@ fn validate_gang_watch_run_snapshot(
 
 #[cfg(feature = "system")]
 async fn read_one_gang_watch_member(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     selected_hosts: &[crate::Host],
     spec: &GangWatchSpec,
-    record: &crate::run::RunRecord,
-    member: &crate::token::SubmissionMember,
-    permit: &crate::run::RunPermit,
-    deadline: std::time::Duration,
-) -> Result<(String, crate::job::JobMeta, crate::job::JobStatus), GangWatchError> {
+    record: &RunRecord,
+    member: &SubmissionMember,
+    permit: &RunPermit,
+    deadline: Duration,
+) -> Result<(String, JobMeta, JobStatus), GangWatchError> {
     // The caller validated the record against the selected run, so its own
     // run identity is the one every member must carry.
     let run_id = &record.run_id;
@@ -3168,8 +3245,7 @@ async fn read_one_gang_watch_member(
             format!("run member {:?} has no pinned permit", member.id),
         ));
     }
-    let expected_job_id =
-        crate::token::stable_job_id(run_id.as_str(), &member.id, record.created_at_ms);
+    let expected_job_id = token::stable_job_id(run_id.as_str(), &member.id, record.created_at_ms);
     if permit.job_id != expected_job_id.to_string() {
         return Err(uncertain_membership(
             &spec.gang_id,
@@ -3213,7 +3289,7 @@ async fn read_one_gang_watch_member(
     // Each member read runs under the read deadline: a pinned host
     // that stalls after the handshake is an unavailable host, as an
     // unreachable one is, instead of holding the watch start open.
-    let context = crate::transport::within(&host.name, deadline, client.context(host))
+    let context = transport::within(&host.name, deadline, client.context(host))
         .await
         .map_err(|error| gang_read_error(&spec.gang_id, error))?;
     if context.capabilities.machine_id.as_deref() != Some(candidate.machine_id.as_str())
@@ -3228,10 +3304,10 @@ async fn read_one_gang_watch_member(
             ),
         ));
     }
-    let job_id = crate::job::JobId::parse(&permit.job_id).map_err(|error| {
+    let job_id = JobId::parse(&permit.job_id).map_err(|error| {
         uncertain_membership(&spec.gang_id, format!("invalid permit job ID: {error}"))
     })?;
-    let meta = crate::transport::within(&host.name, deadline, client.meta(host, &job_id))
+    let meta = transport::within(&host.name, deadline, client.meta(host, &job_id))
         .await
         .map_err(|error| gang_read_error(&spec.gang_id, error))?;
     validate_coordinated_member_meta(
@@ -3244,7 +3320,7 @@ async fn read_one_gang_watch_member(
         },
         &meta,
     )?;
-    let status = crate::transport::within(&host.name, deadline, client.status(host, &job_id))
+    let status = transport::within(&host.name, deadline, client.status(host, &job_id))
         .await
         .map_err(|error| gang_read_error(&spec.gang_id, error))?;
     Ok((host.name.clone(), meta, status))
@@ -3252,12 +3328,12 @@ async fn read_one_gang_watch_member(
 
 #[cfg(feature = "system")]
 async fn read_gang_watch_members(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     selected_hosts: &[crate::Host],
     spec: &GangWatchSpec,
-    record: &crate::run::RunRecord,
-    deadline: std::time::Duration,
-) -> Result<Vec<(String, crate::job::JobMeta, crate::job::JobStatus)>, GangWatchError> {
+    record: &RunRecord,
+    deadline: Duration,
+) -> Result<Vec<(String, JobMeta, JobStatus)>, GangWatchError> {
     let mut records = Vec::with_capacity(record.permits.len());
     for permit in &record.permits {
         let member = record
@@ -3307,8 +3383,8 @@ async fn read_gang_watch_members(
 /// fallback. Only [`GangWatchError::NoCoordinatedRun`] permits that fallback.
 #[cfg(feature = "system")]
 pub async fn snapshot_gang_watch_with_authority(
-    client: &crate::jobs::JobClient<'_>,
-    authority: &crate::token::TokenAuthority,
+    client: &JobClient<'_>,
+    authority: &TokenAuthority,
     inventory: &[crate::Host],
     selected_hosts: &[crate::Host],
     spec: &GangWatchSpec,
@@ -3316,10 +3392,10 @@ pub async fn snapshot_gang_watch_with_authority(
 ) -> Result<GangWatchSnapshot, GangWatchError> {
     let run_id = select_gang_watch_run(client, authority, inventory, spec, bounds.deadline).await?;
     let read = client.read_run_with_authority(Some(authority), inventory, &spec.gang_id, &run_id);
-    let selected = crate::transport::within(&authority.locator, bounds.deadline, read)
+    let selected = transport::within(&authority.locator, bounds.deadline, read)
         .await
         .map_err(GangWatchError::Polling)?;
-    let crate::jobs::run::CoordinatedRun { record, snapshot } = selected;
+    let CoordinatedRun { record, snapshot } = selected;
     let plan = validate_gang_watch_run_snapshot(spec, &run_id, &record, &snapshot)?;
     let records =
         read_gang_watch_members(client, selected_hosts, spec, &record, bounds.deadline).await?;
@@ -3347,178 +3423,348 @@ pub async fn snapshot_gang_watch_with_authority(
 /// detached controller is reported as a successful [`WatchLifecycle::Detached`]
 /// result because the gang ranks remain running.
 #[cfg(feature = "system")]
-#[allow(clippy::too_many_lines)]
 pub async fn run_gang_watch<F>(
-    client: &crate::jobs::JobClient<'_>,
+    client: &JobClient<'_>,
     hosts: Vec<crate::Host>,
     snapshot: GangWatchSnapshot,
-    interval: std::time::Duration,
-    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    interval: Duration,
+    cancel: &mut watch::Receiver<bool>,
     mut emit: F,
 ) -> Result<GangWatchResult, GangWatchError>
 where
     F: FnMut(WatchEvent) -> Result<(), String>,
 {
     let mut history = WatchEventLog::default();
-    let mut reported = std::collections::BTreeSet::new();
-    let interval = interval.max(std::time::Duration::from_secs(1));
+    let mut reported = BTreeSet::new();
+    let interval = interval.max(Duration::from_secs(1));
+    publish_gang_watch_attached(&snapshot, &mut history, &mut emit)?;
+    let mut context = GangWatchContext {
+        client,
+        hosts: &hosts,
+        snapshot: &snapshot,
+        interval,
+        cancel,
+        history: &mut history,
+        reported: &mut reported,
+        emit: &mut emit,
+    };
+
+    loop {
+        if *context.cancel.borrow() {
+            return detached_gang_result(context.snapshot, context.history, context.emit);
+        }
+        let poll = poll_snapshot_gang_members(
+            context.client,
+            context.hosts,
+            context.snapshot,
+            context.cancel,
+        )
+        .await?;
+        if let Some(result) = process_gang_watch_poll(&mut context, poll).await? {
+            return Ok(result);
+        }
+    }
+}
+
+/// Holds mutable state shared by gang watch helpers.
+#[cfg(feature = "system")]
+struct GangWatchContext<'a, 'client, F> {
+    client: &'a JobClient<'client>,
+    hosts: &'a [crate::Host],
+    snapshot: &'a GangWatchSnapshot,
+    interval: Duration,
+    cancel: &'a mut watch::Receiver<bool>,
+    history: &'a mut WatchEventLog,
+    reported: &'a mut BTreeSet<String>,
+    emit: &'a mut F,
+}
+
+#[cfg(feature = "system")]
+/// Publishes the initial gang watch event.
+fn publish_gang_watch_attached<F>(
+    snapshot: &GangWatchSnapshot,
+    history: &mut WatchEventLog,
+    emit: &mut F,
+) -> Result<(), GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
     publish_gang_event(
-        &mut history,
-        &mut emit,
+        history,
+        emit,
         "attached",
         format!(
             "watching gang {} with {} member(s)",
             snapshot.manifest_id,
             snapshot.members.len()
         ),
-    )?;
+    )
+}
 
-    loop {
-        if *cancel.borrow() {
-            return detached_gang_result(&snapshot, &mut history, &mut emit);
+#[cfg(feature = "system")]
+/// Polls the selected membership path for a snapshot.
+async fn poll_snapshot_gang_members(
+    client: &JobClient<'_>,
+    hosts: &[crate::Host],
+    snapshot: &GangWatchSnapshot,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<GangPoll, GangWatchError> {
+    if snapshot.run_id.is_some() {
+        poll_coordinated_gang_members(client, hosts, snapshot, cancel).await
+    } else {
+        poll_gang_members(client, hosts, snapshot, cancel).await
+    }
+}
+
+#[cfg(feature = "system")]
+/// Applies one membership poll and returns when supervision is complete.
+async fn process_gang_watch_poll<F>(
+    context: &mut GangWatchContext<'_, '_, F>,
+    poll: GangPoll,
+) -> Result<Option<GangWatchResult>, GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
+    match poll {
+        GangPoll::Detached => {
+            detached_gang_result(context.snapshot, context.history, context.emit).map(Some)
         }
-
-        let polled = if snapshot.run_id.is_some() {
-            poll_coordinated_gang_members(client, &hosts, &snapshot, cancel).await?
-        } else {
-            poll_gang_members(client, &hosts, &snapshot, cancel).await?
-        };
-        let members = match polled {
-            GangPoll::Members {
+        GangPoll::Retry => Ok(None),
+        GangPoll::Members {
+            jobs,
+            unread,
+            membership_poll_incomplete,
+            blocking_evidence,
+        } => {
+            process_gang_watch_members(
+                context,
                 jobs,
                 unread,
                 membership_poll_incomplete,
                 blocking_evidence,
-            } => (jobs, unread, membership_poll_incomplete, blocking_evidence),
-            GangPoll::Detached => {
-                return detached_gang_result(&snapshot, &mut history, &mut emit);
-            }
-            GangPoll::Retry => continue,
-        };
-        let (members, unread, membership_poll_incomplete, blocking_evidence) = members;
-        // Empty only means the gang is gone when everything was read. An
-        // unread member remains missing and defers policy until an exit is
-        // observed; after an exit the design permits partial action on known ranks.
-        if members.is_empty() && unread.is_empty() {
-            return Err(GangWatchError::EmptyMembership {
-                gang_id: snapshot.manifest_id.clone(),
-            });
-        }
-
-        let mut by_id = std::collections::BTreeMap::new();
-        for (host, job_id, status) in members {
-            by_id.insert(job_id.to_string(), (host, job_id, status));
-        }
-        let missing = snapshot
-            .members
-            .iter()
-            .filter(|member| !by_id.contains_key(&member.job_id))
-            .count();
-        let observed = observed_snapshot_members(&snapshot, &by_id);
-        let dead: Vec<_> = observed
-            .iter()
-            .filter(|&(_, _, _, status)| status.is_terminal())
-            .cloned()
-            .collect();
-        let alive: Vec<_> = observed
-            .into_iter()
-            .filter(|(_, _, _, status)| !status.is_terminal())
-            .collect();
-
-        if gang_policy_deferred(
-            missing,
-            &unread,
-            membership_poll_incomplete,
-            blocking_evidence,
-            !dead.is_empty(),
-        ) {
-            publish_gang_event(
-                &mut history,
-                &mut emit,
-                "polling_error",
-                if unread.is_empty() {
-                    format!("{missing} approved gang member(s) were not visible; policy deferred")
-                } else {
-                    format!(
-                        "{missing} approved gang member(s) were not visible ({}); policy deferred",
-                        unread.join("; ")
-                    )
-                },
-            )?;
-            if wait_for_gang_poll(interval, cancel).await {
-                return detached_gang_result(&snapshot, &mut history, &mut emit);
-            }
-            continue;
-        }
-
-        for (member, host, _job_id, status) in &dead {
-            if reported.insert(member.job_id.clone()) {
-                publish_worker_exit(&mut history, &mut emit, member, host, status)?;
-            }
-        }
-
-        if dead.is_empty() {
-            if wait_for_gang_poll(interval, cancel).await {
-                return detached_gang_result(&snapshot, &mut history, &mut emit);
-            }
-            continue;
-        }
-
-        if alive.is_empty() {
-            return finished_gang_result(&snapshot, &dead, &mut history, &mut emit);
-        }
-
-        if snapshot.policy == WatchPolicy::Kill {
-            let alive_count = alive.len();
-            cancel_surviving_gang_members(
-                client,
-                &hosts,
-                alive,
-                snapshot.grace_secs,
-                &mut history,
-                &mut emit,
             )
-            .await?;
-            let summary = if unread.is_empty() {
-                format!(
-                    "gang {} failed; {} survivor(s) cancellation requested",
-                    snapshot.manifest_id, alive_count
-                )
-            } else {
-                format!(
-                    "gang {} failed; {} observed survivor(s) cancellation requested; membership poll incomplete: {}",
-                    snapshot.manifest_id,
-                    alive_count,
-                    unread.join("; ")
-                )
-            };
-            publish_gang_event(&mut history, &mut emit, "summary", summary.clone())?;
-            let (events, dropped_events) = history.snapshot();
-            return Ok(GangWatchResult {
-                lifecycle: WatchLifecycle::Failed,
-                summary,
-                events,
-                dropped_events,
-            });
-        }
-
-        // Notify and ignore intentionally keep watching until the last rank
-        // ends. Their distinction is in the event text and in the captured
-        // policy; neither may silently turn a worker failure into a success.
-        publish_gang_event(
-            &mut history,
-            &mut emit,
-            "policy",
-            format!(
-                "worker exit observed; {} survivor(s) remain under {:?}",
-                alive.len(),
-                snapshot.policy
-            ),
-        )?;
-        if wait_for_gang_poll(interval, cancel).await {
-            return detached_gang_result(&snapshot, &mut history, &mut emit);
+            .await
         }
     }
+}
+
+#[cfg(feature = "system")]
+/// Applies policy to the observed membership and advances the watch.
+async fn process_gang_watch_members<F>(
+    context: &mut GangWatchContext<'_, '_, F>,
+    jobs: Vec<(String, JobId, JobStatus)>,
+    unread: Vec<String>,
+    membership_poll_incomplete: bool,
+    blocking_evidence: bool,
+) -> Result<Option<GangWatchResult>, GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
+    ensure_gang_watch_members_observed(context.snapshot, &jobs, &unread)?;
+    let by_id: BTreeMap<_, _> = jobs
+        .into_iter()
+        .map(|(host, job_id, status)| (job_id.to_string(), (host, job_id, status)))
+        .collect();
+    let missing = context
+        .snapshot
+        .members
+        .iter()
+        .filter(|member| !by_id.contains_key(&member.job_id))
+        .count();
+    let observed = observed_snapshot_members(context.snapshot, &by_id);
+    let (dead, alive): (Vec<_>, Vec<_>) = observed
+        .into_iter()
+        .partition(|(_, _, _, status)| status.is_terminal());
+
+    if gang_policy_deferred(
+        missing,
+        &unread,
+        membership_poll_incomplete,
+        blocking_evidence,
+        !dead.is_empty(),
+    ) {
+        publish_gang_policy_deferred(missing, &unread, context.history, context.emit)?;
+        return wait_gang_watch_next(
+            context.snapshot,
+            context.interval,
+            context.cancel,
+            context.history,
+            context.emit,
+        )
+        .await;
+    }
+    publish_new_gang_worker_exits(&dead, context.reported, context.history, context.emit)?;
+    if dead.is_empty() {
+        return wait_gang_watch_next(
+            context.snapshot,
+            context.interval,
+            context.cancel,
+            context.history,
+            context.emit,
+        )
+        .await;
+    }
+    if alive.is_empty() {
+        return finished_gang_result(context.snapshot, &dead, context.history, context.emit)
+            .map(Some);
+    }
+    if context.snapshot.policy == WatchPolicy::Kill {
+        return cancel_gang_watch_survivors(context, alive, &unread)
+            .await
+            .map(Some);
+    }
+    publish_gang_watch_policy(context.snapshot, alive.len(), context.history, context.emit)?;
+    wait_gang_watch_next(
+        context.snapshot,
+        context.interval,
+        context.cancel,
+        context.history,
+        context.emit,
+    )
+    .await
+}
+
+#[cfg(feature = "system")]
+/// Rejects an empty, fully readable gang membership poll.
+fn ensure_gang_watch_members_observed(
+    snapshot: &GangWatchSnapshot,
+    jobs: &[(String, JobId, JobStatus)],
+    unread: &[String],
+) -> Result<(), GangWatchError> {
+    if jobs.is_empty() && unread.is_empty() {
+        return Err(GangWatchError::EmptyMembership {
+            gang_id: snapshot.manifest_id.clone(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "system")]
+/// Publishes why incomplete membership prevents a policy action.
+fn publish_gang_policy_deferred<F>(
+    missing: usize,
+    unread: &[String],
+    history: &mut WatchEventLog,
+    emit: &mut F,
+) -> Result<(), GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
+    let text = if unread.is_empty() {
+        format!("{missing} approved gang member(s) were not visible; policy deferred")
+    } else {
+        format!(
+            "{missing} approved gang member(s) were not visible ({}); policy deferred",
+            unread.join("; ")
+        )
+    };
+    publish_gang_event(history, emit, "polling_error", text)
+}
+
+#[cfg(feature = "system")]
+/// Publishes each newly observed terminal worker once.
+fn publish_new_gang_worker_exits<F>(
+    dead: &[(GangWatchMember, String, JobId, JobStatus)],
+    reported: &mut BTreeSet<String>,
+    history: &mut WatchEventLog,
+    emit: &mut F,
+) -> Result<(), GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
+    for (member, host, _job_id, status) in dead {
+        if reported.insert(member.job_id.clone()) {
+            publish_worker_exit(history, emit, member, host, status)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "system")]
+/// Waits for the next poll or returns the detached lifecycle.
+async fn wait_gang_watch_next<F>(
+    snapshot: &GangWatchSnapshot,
+    interval: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    history: &mut WatchEventLog,
+    emit: &mut F,
+) -> Result<Option<GangWatchResult>, GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
+    if wait_for_gang_poll(interval, cancel).await {
+        detached_gang_result(snapshot, history, emit).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "system")]
+/// Publishes the notify or ignore policy event.
+fn publish_gang_watch_policy<F>(
+    snapshot: &GangWatchSnapshot,
+    alive: usize,
+    history: &mut WatchEventLog,
+    emit: &mut F,
+) -> Result<(), GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
+    publish_gang_event(
+        history,
+        emit,
+        "policy",
+        format!(
+            "worker exit observed; {alive} survivor(s) remain under {:?}",
+            snapshot.policy
+        ),
+    )
+}
+
+#[cfg(feature = "system")]
+/// Cancels known survivors and builds the failed watch result.
+async fn cancel_gang_watch_survivors<F>(
+    context: &mut GangWatchContext<'_, '_, F>,
+    alive: Vec<(GangWatchMember, String, JobId, JobStatus)>,
+    unread: &[String],
+) -> Result<GangWatchResult, GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
+    let alive_count = alive.len();
+    cancel_surviving_gang_members(
+        context.client,
+        context.hosts,
+        alive,
+        context.snapshot.grace_secs,
+        context.history,
+        context.emit,
+    )
+    .await?;
+    let summary = if unread.is_empty() {
+        format!(
+            "gang {} failed; {} survivor(s) cancellation requested",
+            context.snapshot.manifest_id, alive_count
+        )
+    } else {
+        format!(
+            "gang {} failed; {} observed survivor(s) cancellation requested; membership poll incomplete: {}",
+            context.snapshot.manifest_id,
+            alive_count,
+            unread.join("; ")
+        )
+    };
+    publish_gang_event(context.history, context.emit, "summary", summary.clone())?;
+    let WatchEventSnapshot {
+        events,
+        dropped_events,
+    } = context.history.snapshot();
+    Ok(GangWatchResult {
+        lifecycle: WatchLifecycle::Failed,
+        summary,
+        events,
+        dropped_events,
+    })
 }
 
 #[cfg(test)]

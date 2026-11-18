@@ -20,17 +20,36 @@
 //! view's sense, and the overlay says which.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Debug, Write as _};
+use std::fmt;
+use std::fmt::{Debug, Formatter, Write as _};
 use std::time::Duration;
 
 use crate::ops::{
-    CancelRequest, CancelUnreachable, CapacityRow, ConfigHostRow, HistoryRow, JobDetail,
-    JobListing, JobRow, Listing, LogChunk, PlanRow, ResumeRequest, RunRow, SessionRow, SetRow,
-    SubmitRequest, SyncRequest, SyncRow, WakeRequest, WatchControlId, WatchEvent, WatchKind,
-    WatchLifecycle, WatchStartRequest,
+    CancelRequest, CancelUnreachable, CapacityRow, CheckRow, ConfigHostRow, HistoryRow, JobDetail,
+    JobListing, JobRow, LedgerRow, Listing, LiveRun, LogChunk, PlanRow, ResumeRequest, RunRow,
+    SessionListing, SessionRow, SetRow, SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Trends,
+    WakeRequest, WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
 };
+use spacedeck::contract::{HostResult, StreamEvent, Summary};
+use spacedeck::diff::UnifiedDiff;
+use spacedeck::env::SecretEnvironment;
+use spacedeck::inventory::Theme;
+use spacedeck::job::JobId;
+use spacedeck::manifest::JobPreview;
 use spacedeck::recovery::{CapacityPolicy, RecoveryState};
+use spacedeck::session::Backend;
 use spacedeck::telemetry::{GpuMemoryStatus, GpuSample, HostSample};
+use spacedeck::{contract, diff, hostset, job, manifest};
+use std::cmp::Reverse;
+use std::collections::hash_map::DefaultHasher;
+use std::mem;
+use std::ops::Deref;
+use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::TryRecvError;
 
 /// Renders one GPU memory reading for both the table and host detail pane.
 ///
@@ -319,7 +338,7 @@ pub enum Effect {
         /// Which session.
         session: String,
         /// Which multiplexer the selected session row named.
-        backend: spacedeck::session::Backend,
+        backend: Backend,
     },
     /// Plan or run a sync profile.
     Sync {
@@ -402,8 +421,8 @@ pub enum Effect {
 struct RedactedEnvironment<'a>(&'a [String]);
 
 impl Debug for RedactedEnvironment<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let entries = self
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let entries: Vec<_> = self
             .0
             .iter()
             .map(|entry| {
@@ -411,7 +430,7 @@ impl Debug for RedactedEnvironment<'_> {
                     .split_once('=')
                     .map_or_else(|| entry.clone(), |(name, _)| format!("{name}=[redacted]"))
             })
-            .collect::<Vec<_>>();
+            .collect();
         formatter.debug_list().entries(entries).finish()
     }
 }
@@ -421,7 +440,7 @@ impl Debug for RedactedEnvironment<'_> {
 struct RedactedEnvironmentText<'a>(&'a str);
 
 impl Debug for RedactedEnvironmentText<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let text = if self.0.trim().is_empty() {
             String::new()
         } else if self.0.split_whitespace().any(|entry| entry.contains('=')) {
@@ -435,7 +454,7 @@ impl Debug for RedactedEnvironmentText<'_> {
 
 impl Debug for Effect {
     #[allow(clippy::too_many_lines)]
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::None => formatter.write_str("None"),
             Self::Quit => formatter.write_str("Quit"),
@@ -728,7 +747,7 @@ pub fn parse_browser_environment(input: &str) -> Result<Vec<String>, &'static st
         assignments.push((name, value));
     }
 
-    if spacedeck::env::SecretEnvironment::new(assignments.clone()).is_err() {
+    if SecretEnvironment::new(assignments.clone()).is_err() {
         return Err(BROWSER_ENV_INVALID);
     }
     Ok(assignments
@@ -818,7 +837,7 @@ pub struct Input {
 }
 
 impl Debug for Input {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("Input");
         debug.field("kind", &self.kind);
         if matches!(
@@ -859,6 +878,32 @@ pub enum Overlay {
     },
     /// The submit modal: a manifest picker, a token, and a plan.
     Submit,
+}
+
+/// Snapshot of the interactive run form's inputs and active field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFormIdentity {
+    /// Target host-set expression.
+    pub hosts: String,
+    /// Command text.
+    pub command: String,
+    /// Optional working directory.
+    pub cwd: String,
+    /// Environment specification text.
+    pub env: String,
+    /// Currently focused run-form field.
+    pub field: RunField,
+}
+
+/// Snapshot of the submit modal's selected manifest and mutable options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitFormIdentity {
+    /// Selected manifest cursor index.
+    pub manifest_cursor: usize,
+    /// Token entered in the submit modal.
+    pub token: String,
+    /// Whether the submit flow asks the backend to drain to completion.
+    pub drain: bool,
 }
 
 /// The selection a request was started against.
@@ -908,10 +953,10 @@ pub struct SelectionIdentity {
     /// Whether the jobs view includes finished rows.
     pub jobs_all: bool,
     /// The complete run form, when the run view is active.
-    pub run_form: Option<(String, String, String, String, RunField)>,
+    pub run_form: Option<RunFormIdentity>,
     /// The submit modal's selected manifest and mutable options, when the jobs
     /// view is active.
-    pub submit_form: Option<(usize, String, bool)>,
+    pub submit_form: Option<SubmitFormIdentity>,
     /// Whether the submit modal uses inline text rather than a file.
     pub submit_text_mode: bool,
     /// Inline manifest text currently being edited.
@@ -925,24 +970,31 @@ pub struct SelectionIdentity {
     pub overlay: OverlayKind,
 }
 
-struct RedactedRunForm<'a>(&'a (String, String, String, String, RunField));
+/// Debug wrapper that redacts sensitive fields of a [`RunFormIdentity`].
+struct RedactedRunForm<'a>(&'a RunFormIdentity);
 
 impl Debug for RedactedRunForm<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (hosts, command, cwd, environment, field) = self.0;
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let RunFormIdentity {
+            hosts,
+            command,
+            cwd,
+            env,
+            field,
+        } = self.0;
         formatter
             .debug_tuple("RunForm")
             .field(hosts)
             .field(command)
             .field(&if cwd.is_empty() { "" } else { "[redacted]" })
-            .field(&RedactedEnvironmentText(environment))
+            .field(&RedactedEnvironmentText(env))
             .field(field)
             .finish()
     }
 }
 
 impl Debug for SelectionIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let submit_form_present = self.submit_form.is_some();
         let input_kind = self.input.as_ref().and_then(|input| match &input.kind {
             InputKind::SubmitToken | InputKind::SubmitText => None,
@@ -981,9 +1033,9 @@ impl Debug for SelectionIdentity {
 
 impl SelectionIdentity {
     fn clear_private_run(&mut self) {
-        if let Some((_, _, cwd, env, _)) = self.run_form.as_mut() {
-            cwd.clear();
-            env.clear();
+        if let Some(run_form) = self.run_form.as_mut() {
+            run_form.cwd.clear();
+            run_form.env.clear();
         }
         if self.input.as_ref().is_some_and(|input| {
             matches!(&input.kind, InputKind::Run(RunField::Cwd | RunField::Env))
@@ -994,8 +1046,8 @@ impl SelectionIdentity {
 
     fn clear_private(&mut self) {
         self.clear_private_run();
-        if let Some((_, token, _)) = self.submit_form.as_mut() {
-            token.clear();
+        if let Some(submit_form) = self.submit_form.as_mut() {
+            submit_form.token.clear();
         }
         self.submit_text.clear();
         if self.input.as_ref().is_some_and(|input| {
@@ -1049,6 +1101,24 @@ pub enum RequestKind {
     Detail,
     /// Profile listing.
     Profiles,
+}
+
+/// Whether a tracked request can change state on the fleet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestAccess {
+    /// A read-only query or plan preview.
+    ReadOnly,
+    /// A request that may mutate state on the fleet.
+    Mutating,
+}
+
+/// Outcome of a finished request with respect to mutation fencing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestCompletion {
+    /// A mutating request completed on the fleet, advancing the mutation generation.
+    MutationCompleted,
+    /// A read-only request, or a mutation that did not complete.
+    Unchanged,
 }
 
 /// The identity captured when an operation starts.
@@ -1126,7 +1196,7 @@ impl RequestState {
         &mut self,
         selection: SelectionIdentity,
         kind: RequestKind,
-        mutating: bool,
+        access: RequestAccess,
     ) -> RequestTicket {
         self.observe(selection.clone());
         self.next_id = self.next_id.saturating_add(1);
@@ -1136,7 +1206,7 @@ impl RequestState {
             selection,
             selection_generation: self.selection_generation,
             mutation_generation: self.mutation_generation,
-            mutating,
+            mutating: access == RequestAccess::Mutating,
         };
         self.active.insert(kind, ticket.clone());
         ticket
@@ -1154,7 +1224,7 @@ impl RequestState {
     }
 
     /// Finishes a request. Returns false when a newer request already owns it.
-    pub fn finish(&mut self, ticket: &RequestTicket, mutation_completed: bool) -> bool {
+    pub fn finish(&mut self, ticket: &RequestTicket, completion: RequestCompletion) -> bool {
         let owned = self
             .active
             .get(&ticket.kind)
@@ -1163,7 +1233,7 @@ impl RequestState {
             return false;
         }
         self.active.remove(&ticket.kind);
-        if mutation_completed && ticket.mutating {
+        if completion == RequestCompletion::MutationCompleted && ticket.mutating {
             self.mutation_generation = self.mutation_generation.saturating_add(1);
         }
         true
@@ -1279,17 +1349,13 @@ pub fn plan_text(summary: &str, hosts: &[String]) -> String {
 
 /// Renders a plan with its optional safe command matrix.
 #[must_use]
-pub fn plan_text_with_jobs(
-    summary: &str,
-    hosts: &[String],
-    jobs: &[spacedeck::manifest::JobPreview],
-) -> String {
+pub fn plan_text_with_jobs(summary: &str, hosts: &[String], jobs: &[JobPreview]) -> String {
     let mut text = plan_text(summary, hosts);
     // Server summaries already carry these lines for the wire contract. The
     // structured field lets an older or native adapter supply them when its
     // summary does not; never render the same command matrix twice.
     let mut commands = String::new();
-    spacedeck::manifest::append_command_previews(&mut commands, jobs);
+    manifest::append_command_previews(&mut commands, jobs);
     if !commands.is_empty() && !summary.contains(commands.trim_end()) {
         text.push_str("\n\n");
         text.push_str(&commands);
@@ -1303,7 +1369,7 @@ pub fn plan_text_with_jobs(
 /// the whole-run path of `tui --remote` and the browser, which used to write
 /// three different sentences for the same outcome.
 #[must_use]
-pub fn run_closing_line(summary: &spacedeck::contract::Summary, distinct: usize) -> String {
+pub fn run_closing_line(summary: &Summary, distinct: usize) -> String {
     let cancelled = if summary.cancelled == 0 {
         String::new()
     } else {
@@ -1328,9 +1394,7 @@ fn label_hosts(label: &str) -> Vec<String> {
             }
             character == ',' && depth == 0
         })
-        .flat_map(|part| {
-            spacedeck::hostset::expand_rangeset(part).unwrap_or_else(|_| vec![part.to_owned()])
-        })
+        .flat_map(|part| hostset::expand_rangeset(part).unwrap_or_else(|_| vec![part.to_owned()]))
         .collect()
 }
 
@@ -1344,14 +1408,14 @@ fn label_hosts(label: &str) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostOutcome {
     /// The outcome class the stream reported.
-    pub status: spacedeck::contract::HostStatus,
+    pub status: contract::HostStatus,
     /// The reason, when the source sent one.
     pub error: Option<String>,
 }
 
 /// The word a run row shows for a host outcome class.
 #[must_use]
-pub fn status_word(status: spacedeck::contract::HostStatus) -> &'static str {
+pub fn status_word(status: contract::HostStatus) -> &'static str {
     use spacedeck::contract::HostStatus;
     match status {
         HostStatus::Ok => "ok",
@@ -1390,8 +1454,51 @@ pub const COMMAND_VERBS: [(&str, &str); 16] = [
     ("help", "this list"),
 ];
 
+/// Whether the submit modal requests a plan preview or executes an approved submit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmitMode {
+    /// Ask the backend for a plan preview.
+    Plan,
+    /// Execute the submission.
+    Execute,
+}
+
 /// Parsed arguments for the command-line run escape hatch.
-type ParsedRun = (String, Vec<String>, Option<String>, Vec<String>);
+struct ParsedRun {
+    /// Target host-set expression.
+    host_set: String,
+    /// Command and arguments to execute.
+    command: Vec<String>,
+    /// Optional working directory override.
+    cwd: Option<String>,
+    /// Environment variable overrides.
+    env: Vec<String>,
+}
+
+/// Raw run arguments split at `--` before applying host-set shorthand.
+struct RunArguments {
+    /// An explicit `--on` host set, if present.
+    host_set: Option<String>,
+    /// Whether the host set came from the explicit option.
+    explicit_on: bool,
+    /// Optional working directory override.
+    cwd: Option<String>,
+    /// Environment variable overrides.
+    env: Vec<String>,
+    /// Positional words before `--`.
+    positional: Vec<String>,
+    /// Command words after `--`.
+    command: Vec<String>,
+}
+
+/// Events removed from the live stream in one UI drain.
+#[derive(Default)]
+struct DrainedLiveEvents {
+    /// Events read before the channel emptied or closed.
+    batch: Vec<StreamEvent>,
+    /// Whether the receiver disconnected during this drain.
+    closed: bool,
+}
 
 /// Bytes of a followed log the cockpit keeps in memory.
 ///
@@ -1431,10 +1538,10 @@ pub struct LogBuffer {
     /// them. Behind a lock because drawing holds only `&App`; it is never
     /// contended. A healthy lock reuses cached hits and scans only appended
     /// text; a poisoned lock bypasses the cache and scans the current buffer.
-    search: std::sync::Mutex<SearchCache>,
+    search: Mutex<SearchCache>,
     /// Lines handed out, by index or by a search scan: the work a draw does.
     #[cfg(test)]
-    touched: std::sync::atomic::AtomicUsize,
+    touched: AtomicUsize,
 }
 
 /// The source lines matching one search term, as of some prefix of the text.
@@ -1542,8 +1649,7 @@ impl LogBuffer {
             None => return None,
         };
         #[cfg(test)]
-        self.touched
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.touched.fetch_add(1, atomic::Ordering::Relaxed);
         Some(line)
     }
 
@@ -1573,7 +1679,7 @@ impl LogBuffer {
             };
         }
         if cache.scanned != self.text.len() {
-            if std::mem::take(&mut cache.tail_hit) {
+            if mem::take(&mut cache.tail_hit) {
                 cache.hits.pop();
             }
             for index in cache.complete..self.line_count() {
@@ -1597,11 +1703,11 @@ impl LogBuffer {
     /// Lines handed out so far, by index or by a search scan.
     #[cfg(test)]
     pub(crate) fn touched(&self) -> usize {
-        self.touched.load(std::sync::atomic::Ordering::Relaxed)
+        self.touched.load(atomic::Ordering::Relaxed)
     }
 }
 
-impl std::ops::Deref for LogBuffer {
+impl Deref for LogBuffer {
     type Target = str;
 
     fn deref(&self) -> &str {
@@ -1639,7 +1745,7 @@ impl PartialEq<&str> for LogBuffer {
 }
 
 impl Debug for LogBuffer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         Debug::fmt(&self.text, f)
     }
 }
@@ -1693,7 +1799,7 @@ pub struct App {
     pub hosts: Vec<HostSample>,
     /// The trend behind each host, from the telemetry ring: activity per
     /// point, oldest first, `None` where the host was down.
-    pub trends: crate::ops::Trends,
+    pub trends: Trends,
     /// Free capacity and the fresh policy per host, once `f` has asked for it.
     pub free_slots: BTreeMap<String, CapacityRow>,
     /// Whether the fleet table shows the free-slots column.
@@ -1764,9 +1870,9 @@ pub struct App {
     /// The last fan-out's folded answers.
     pub run_results: Vec<RunRow>,
     /// A run in progress, arriving line by line.
-    pub live: Option<crate::ops::LiveRun>,
+    pub live: Option<LiveRun>,
     /// Each host's answer so far, while a live run is in progress.
-    pub live_partial: BTreeMap<String, spacedeck::contract::HostResult>,
+    pub live_partial: BTreeMap<String, HostResult>,
     /// Hosts of the live run that have sent their `host_done`.
     pub live_done: BTreeSet<String>,
     /// How many hosts the live run was started on, when the executor knows.
@@ -1774,10 +1880,10 @@ pub struct App {
     /// Rows marked for the side-by-side diff.
     pub diff_marks: Vec<usize>,
     /// The diff view's last computed diff, keyed by its two rows.
-    pub(crate) diff_cache: std::sync::Mutex<Option<DiffCache>>,
+    pub(crate) diff_cache: Mutex<Option<DiffCache>>,
     /// How many times the diff was computed; used by tests to verify caching.
     #[cfg(test)]
-    pub(crate) diff_evaluations: std::sync::atomic::AtomicUsize,
+    pub(crate) diff_evaluations: AtomicUsize,
     /// Selected row in the results table.
     pub result_cursor: usize,
     /// Previous commands, newest first, read from the audit log.
@@ -1806,9 +1912,9 @@ pub struct App {
     /// Pending plan tokens.
     pub config_plans: Vec<PlanRow>,
     /// What this machine says about itself, under the Config view's tables.
-    pub checks: Vec<crate::ops::CheckRow>,
+    pub checks: Vec<CheckRow>,
     /// The ledger's totals, once `L` has asked for them.
-    pub ledger: Vec<crate::ops::LedgerRow>,
+    pub ledger: Vec<LedgerRow>,
     /// `~/.ssh/config` aliases not yet in the inventory.
     pub candidates: Vec<String>,
     /// Which pane of the Config view is showing.
@@ -1871,7 +1977,7 @@ pub struct App {
     /// word, an unreachable host says "unreachable", an exited session says
     /// "exited". `mono` therefore loses decoration and no information, which is
     /// what makes it usable on e-ink and over a phone's ssh client.
-    pub theme: spacedeck::inventory::Theme,
+    pub theme: Theme,
     /// Above how many hosts a mutating action asks first.
     pub autoconfirm_max_hosts: usize,
     /// Set for exactly one effect, by a confirmation that was approved.
@@ -1883,7 +1989,7 @@ pub struct App {
     /// once. This is consumed by the effect it was set for and nothing else.
     pub confirmed: bool,
     /// The session and backend `enter` last peeked at, so `w` can re-peek it.
-    pub last_peek: Option<(String, String, spacedeck::session::Backend)>,
+    pub last_peek: Option<(String, String, Backend)>,
     /// Request fences shared by native and browser executors.
     pub request_state: RequestState,
     /// Unix milliseconds at which the next scheduled refresh is due.
@@ -1994,7 +2100,7 @@ pub struct App {
     pub expected_hosts: Vec<String>,
     /// The last completed transfer per sync profile, for its state column
     /// and `d`.
-    pub sync_results: BTreeMap<String, crate::ops::SyncAnswer>,
+    pub sync_results: BTreeMap<String, SyncAnswer>,
     /// Whether an open session peek is re-read on the refresh interval.
     ///
     /// Its own flag, not `follow`: pausing a peek used to pause the log
@@ -2003,7 +2109,7 @@ pub struct App {
 }
 
 impl Debug for App {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let counts = (
             self.hosts.len(),
             self.jobs.len(),
@@ -2255,68 +2361,93 @@ impl App {
             },
             ..SelectionIdentity::default()
         };
-        match self.view {
-            View::Fleet => {
-                identity.host = self.selected_host().map(|host| host.host.clone());
-                identity.host_cursor = self.host_cursor;
-            }
-            View::Jobs => {
-                identity.job = self.selected_job().map(|job| job.id.clone());
-                identity.job_cursor = self.job_cursor;
-                identity.jobs_all = self.jobs_all;
-                identity.submit_form = matches!(self.overlay, Overlay::Submit).then(|| {
-                    (
-                        self.manifest_cursor,
-                        self.submit_token.clone(),
-                        self.submit_drain,
-                    )
-                });
-                identity.submit_text_mode = self.submit_text_mode;
-                identity.submit_text.clone_from(&self.submit_text);
-            }
-            View::Logs => {
-                identity.log_job.clone_from(&self.log_job);
-                identity.log_stderr = self.log_stderr;
-            }
-            View::Run => {
-                identity.result_cursor = self.result_cursor;
-                identity.run_form = Some((
-                    self.run_hosts.clone(),
-                    self.run_command.clone(),
-                    self.run_cwd.clone(),
-                    self.run_env.clone(),
-                    self.run_field,
-                ));
-            }
-            View::Sync => {
-                identity.profile = self.selected_profile().map(|profile| profile.name.clone());
-                identity.profile_cursor = self.profile_cursor;
-                identity.sync_on.clone_from(&self.sync_on);
-                identity.watch_operation.clone_from(&self.watch_operation);
-            }
-            View::Sessions => {
-                identity.session = self
-                    .selected_session()
-                    .map(|session| (session.host.clone(), session.name.clone()));
-                identity.session_cursor = self.session_cursor;
-            }
-            View::Config => {
-                identity.plan = self
-                    .config_plans
-                    .get(self.config_cursor)
-                    .map(|plan| plan.token.clone());
-                identity.config_cursor = self.config_cursor;
-                identity.config_pane = self.config_pane;
-            }
-        }
+        self.add_view_selection_identity(&mut identity);
         identity
     }
 
+    /// Adds only the row identity owned by the currently visible view.
+    fn add_view_selection_identity(&self, identity: &mut SelectionIdentity) {
+        match self.view {
+            View::Fleet => self.add_fleet_selection_identity(identity),
+            View::Jobs => self.add_jobs_selection_identity(identity),
+            View::Logs => self.add_logs_selection_identity(identity),
+            View::Run => self.add_run_selection_identity(identity),
+            View::Sync => self.add_sync_selection_identity(identity),
+            View::Sessions => self.add_sessions_selection_identity(identity),
+            View::Config => self.add_config_selection_identity(identity),
+        }
+    }
+
+    /// Adds the currently selected fleet host and cursor.
+    fn add_fleet_selection_identity(&self, identity: &mut SelectionIdentity) {
+        identity.host = self.selected_host().map(|host| host.host.clone());
+        identity.host_cursor = self.host_cursor;
+    }
+
+    /// Adds the selected job and submit form state.
+    fn add_jobs_selection_identity(&self, identity: &mut SelectionIdentity) {
+        identity.job = self.selected_job().map(|job| job.id.clone());
+        identity.job_cursor = self.job_cursor;
+        identity.jobs_all = self.jobs_all;
+        identity.submit_form =
+            matches!(self.overlay, Overlay::Submit).then(|| SubmitFormIdentity {
+                manifest_cursor: self.manifest_cursor,
+                token: self.submit_token.clone(),
+                drain: self.submit_drain,
+            });
+        identity.submit_text_mode = self.submit_text_mode;
+        identity.submit_text.clone_from(&self.submit_text);
+    }
+
+    /// Adds the selected job log and stderr mode.
+    fn add_logs_selection_identity(&self, identity: &mut SelectionIdentity) {
+        identity.log_job.clone_from(&self.log_job);
+        identity.log_stderr = self.log_stderr;
+    }
+
+    /// Adds the run form and result cursor.
+    fn add_run_selection_identity(&self, identity: &mut SelectionIdentity) {
+        identity.result_cursor = self.result_cursor;
+        identity.run_form = Some(RunFormIdentity {
+            hosts: self.run_hosts.clone(),
+            command: self.run_command.clone(),
+            cwd: self.run_cwd.clone(),
+            env: self.run_env.clone(),
+            field: self.run_field,
+        });
+    }
+
+    /// Adds the selected sync profile and watch options.
+    fn add_sync_selection_identity(&self, identity: &mut SelectionIdentity) {
+        identity.profile = self.selected_profile().map(|profile| profile.name.clone());
+        identity.profile_cursor = self.profile_cursor;
+        identity.sync_on.clone_from(&self.sync_on);
+        identity.watch_operation.clone_from(&self.watch_operation);
+    }
+
+    /// Adds the selected terminal session and cursor.
+    fn add_sessions_selection_identity(&self, identity: &mut SelectionIdentity) {
+        identity.session = self
+            .selected_session()
+            .map(|session| (session.host.clone(), session.name.clone()));
+        identity.session_cursor = self.session_cursor;
+    }
+
+    /// Adds the selected configuration plan and pane.
+    fn add_config_selection_identity(&self, identity: &mut SelectionIdentity) {
+        identity.plan = self
+            .config_plans
+            .get(self.config_cursor)
+            .map(|plan| plan.token.clone());
+        identity.config_cursor = self.config_cursor;
+        identity.config_pane = self.config_pane;
+    }
+
     /// Starts a request and synchronises the compatibility busy marker.
-    pub fn begin_request(&mut self, kind: RequestKind, mutating: bool) -> RequestTicket {
+    pub fn begin_request(&mut self, kind: RequestKind, access: RequestAccess) -> RequestTicket {
         let ticket = self
             .request_state
-            .begin(self.selection_identity(), kind, mutating);
+            .begin(self.selection_identity(), kind, access);
         self.busy = true;
         ticket
     }
@@ -2337,9 +2468,13 @@ impl App {
     }
 
     /// Completes a request and invalidates older reads after a mutation.
-    pub fn finish_request(&mut self, ticket: &RequestTicket, mutation_completed: bool) -> bool {
+    pub fn finish_request(
+        &mut self,
+        ticket: &RequestTicket,
+        completion: RequestCompletion,
+    ) -> bool {
         self.observe_selection();
-        let accepted = self.request_state.finish(ticket, mutation_completed);
+        let accepted = self.request_state.finish(ticket, completion);
         self.busy = self.request_state.busy() || self.live.is_some();
         accepted
     }
@@ -2570,7 +2705,7 @@ impl App {
                 let load = |h: &HostSample| h.load.map_or(0.0, |l| l[0]);
                 load(b).total_cmp(&load(a))
             }),
-            3 => rows.sort_by_key(|h| std::cmp::Reverse(h.gpus.len())),
+            3 => rows.sort_by_key(|h| Reverse(h.gpus.len())),
             _ => rows.sort_by(|a, b| a.host.cmp(&b.host)),
         }
         rows
@@ -2623,7 +2758,7 @@ impl App {
         self.failure = None;
         // Only an immediately repeated `q` confirms a quit; anything else
         // pressed in between takes the warning back.
-        let quit_armed = std::mem::take(&mut self.quit_armed);
+        let quit_armed = mem::take(&mut self.quit_armed);
         if quit_armed && key != Key::Char('q') {
             // The warning is taken back, so its sentence goes too.
             self.status.clear();
@@ -3447,7 +3582,7 @@ impl App {
                     Key::Char('u') => self.help_scroll = self.help_scroll.saturating_sub(8),
                     _ => {
                         self.help_scroll = 0;
-                        self.overlay = if std::mem::take(&mut self.help_returns_to_submit) {
+                        self.overlay = if mem::take(&mut self.help_returns_to_submit) {
                             Overlay::Submit
                         } else {
                             Overlay::None
@@ -3461,12 +3596,23 @@ impl App {
     }
 
     fn submit_key(&mut self, key: Key) -> Effect {
+        self.submit_key_overlay(key)
+            .or_else(|| self.submit_key_navigation(key))
+            .or_else(|| self.submit_key_form(key))
+            .or_else(|| self.submit_key_options(key))
+            .or_else(|| self.submit_key_edit_manifest(key))
+            .or_else(|| self.submit_key_execute(key))
+            .unwrap_or(Effect::None)
+    }
+
+    /// Handles help and dismissal keys in the submit modal.
+    fn submit_key_overlay(&mut self, key: Key) -> Option<Effect> {
         match key {
             Key::Char('?') => {
                 self.help_scroll = 0;
                 self.help_returns_to_submit = true;
                 self.overlay = Overlay::Help;
-                Effect::None
+                Some(Effect::None)
             }
             Key::Esc | Key::Char('q') => {
                 // Closing the picker also abandons the canonical request and
@@ -3475,31 +3621,56 @@ impl App {
                 // operator no longer has on screen.
                 let revoke = self.take_submit_plan_revoke();
                 self.clear_confirmation();
-                revoke
+                Some(revoke)
             }
+            _ => None,
+        }
+    }
+
+    /// Moves the selected manifest in the submit modal.
+    fn submit_key_navigation(&mut self, key: Key) -> Option<Effect> {
+        match key {
             Key::Down | Key::Char('j') => {
                 let len = self.manifests.len();
                 if len > 0 {
                     let cursor = (self.manifest_cursor + 1).min(len - 1);
                     if cursor != self.manifest_cursor {
                         self.manifest_cursor = cursor;
-                        return self.invalidate_submit_plan();
+                        return Some(self.invalidate_submit_plan());
                     }
                 }
-                Effect::None
+                Some(Effect::None)
             }
             Key::Up | Key::Char('k') => {
                 let cursor = self.manifest_cursor.saturating_sub(1);
                 if cursor != self.manifest_cursor {
                     self.manifest_cursor = cursor;
-                    return self.invalidate_submit_plan();
+                    return Some(self.invalidate_submit_plan());
                 }
-                Effect::None
+                Some(Effect::None)
             }
+            _ => None,
+        }
+    }
+
+    /// Opens the submit token or inline manifest field.
+    fn submit_key_form(&mut self, key: Key) -> Option<Effect> {
+        match key {
             Key::Char('t') => {
                 self.open_field(InputKind::SubmitToken);
-                Effect::None
+                Some(Effect::None)
             }
+            Key::Char('i') if self.submit_text_mode => {
+                self.open_field(InputKind::SubmitText);
+                Some(Effect::None)
+            }
+            _ => None,
+        }
+    }
+
+    /// Toggles inline manifest and drain options.
+    fn submit_key_options(&mut self, key: Key) -> Option<Effect> {
+        match key {
             Key::Char('m') => {
                 self.submit_text_mode = !self.submit_text_mode;
                 self.submit_token.clear();
@@ -3510,11 +3681,7 @@ impl App {
                     "file manifest mode; choose a configured file"
                 }
                 .clone_into(&mut self.status);
-                revoke
-            }
-            Key::Char('i') if self.submit_text_mode => {
-                self.open_field(InputKind::SubmitText);
-                Effect::None
+                Some(revoke)
             }
             Key::Char('d') => {
                 self.submit_drain = !self.submit_drain;
@@ -3525,19 +3692,33 @@ impl App {
                     "submit drain disabled"
                 }
                 .clone_into(&mut self.status);
-                revoke
+                Some(revoke)
             }
-            Key::Char('e') => match self.manifests.get(self.manifest_cursor) {
-                Some(path) => Effect::Exec {
-                    what: ExecTarget::EditManifest { path: path.clone() },
-                    how: Placement::InPlace,
-                },
-                None => Effect::None,
+            _ => None,
+        }
+    }
+
+    /// Opens the selected manifest in the configured editor.
+    fn submit_key_edit_manifest(&mut self, key: Key) -> Option<Effect> {
+        if key != Key::Char('e') {
+            return None;
+        }
+        Some(match self.manifests.get(self.manifest_cursor) {
+            Some(path) => Effect::Exec {
+                what: ExecTarget::EditManifest { path: path.clone() },
+                how: Placement::InPlace,
             },
-            Key::Char('p') => self.submit_effect(true),
+            None => Effect::None,
+        })
+    }
+
+    /// Plans or requests submission after Enter.
+    fn submit_key_execute(&mut self, key: Key) -> Option<Effect> {
+        match key {
+            Key::Char('p') => Some(self.submit_effect(SubmitMode::Plan)),
             Key::Enter => {
-                let effect = self.submit_effect(false);
-                match effect {
+                let effect = self.submit_effect(SubmitMode::Execute);
+                Some(match effect {
                     Effect::None => Effect::None,
                     other => Effect::Confirm {
                         plan: format!(
@@ -3554,13 +3735,14 @@ impl App {
                         ),
                         then: Box::new(other),
                     },
-                }
+                })
             }
-            _ => Effect::None,
+            _ => None,
         }
     }
 
-    fn submit_effect(&mut self, plan: bool) -> Effect {
+    /// Builds the `Effect::Submit` or reports missing manifest state for the submit modal.
+    fn submit_effect(&mut self, mode: SubmitMode) -> Effect {
         let manifest = if self.submit_text_mode {
             if self.submit_text.trim().is_empty() {
                 "inline manifest is empty — i to edit it".clone_into(&mut self.status);
@@ -3581,7 +3763,7 @@ impl App {
             manifest,
             token: self.submit_token.clone(),
             on: None,
-            plan,
+            plan: matches!(mode, SubmitMode::Plan),
         }
     }
 
@@ -3618,7 +3800,7 @@ impl App {
     fn default_token(&self, manifest: &str) -> String {
         if self.submit_text_mode {
             use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let mut hasher = DefaultHasher::new();
             manifest.hash(&mut hasher);
             return format!("inline-{:016x}-{}", hasher.finish(), self.session_nonce);
         }
@@ -3773,21 +3955,20 @@ impl App {
             .map(|set| set.name.as_str())
             .filter(|name| name.starts_with(token))
             .collect();
-        if candidates.is_empty() {
-            return false;
-        }
-        if candidates.len() == 1 && candidates[0] != token {
-            if let Some(input) = self.input.as_mut() {
-                input.buffer = format!("{}{}", &buffer[..start], candidates[0]);
+        match candidates.as_slice() {
+            [only] if *only != token => {
+                if let Some(input) = self.input.as_mut() {
+                    input.buffer = format!("{}{}", &buffer[..start], only);
+                }
+                self.status = format!("completed host set {only}");
+                true
             }
-            self.status = format!("completed host set {}", candidates[0]);
-            return true;
+            [] | [_] => false,
+            many => {
+                self.status = format!("matches: {}", many.join(" "));
+                true
+            }
         }
-        if candidates.len() > 1 {
-            self.status = format!("matches: {}", candidates.join(" "));
-            return true;
-        }
-        false
     }
 
     /// Applies a filter or a log search while it is being typed.
@@ -4017,19 +4198,26 @@ impl App {
     /// typed. A host set may be the first positional word, matching the CLI's
     /// `run @work -- uptime` shorthand.
     fn parse_run(argv: &[String]) -> Result<ParsedRun, String> {
-        let mut host_set = None;
-        let mut explicit_on = false;
-        let mut cwd = None;
-        let mut env = Vec::new();
-        let mut positional = Vec::new();
-        let mut command = Vec::new();
+        Self::resolve_run_arguments(Self::collect_run_arguments(argv)?)
+    }
+
+    /// Reads run options and keeps words on each side of `--` separate.
+    fn collect_run_arguments(argv: &[String]) -> Result<RunArguments, String> {
+        let mut arguments = RunArguments {
+            host_set: None,
+            explicit_on: false,
+            cwd: None,
+            env: Vec::new(),
+            positional: Vec::new(),
+            command: Vec::new(),
+        };
         let mut command_mode = false;
         let mut index = 1;
 
         while index < argv.len() {
             let argument = &argv[index];
             if command_mode {
-                command.push(argument.clone());
+                arguments.command.push(argument.clone());
                 index += 1;
                 continue;
             }
@@ -4038,63 +4226,79 @@ impl App {
                 index += 1;
                 continue;
             }
-            let value = |name: &str, index: &mut usize| {
-                argv.get(index.saturating_add(1))
-                    .cloned()
-                    .ok_or_else(|| format!("{name} needs a value"))
-            };
-            match argument.as_str() {
-                "--on" => {
-                    host_set = Some(value("--on", &mut index)?);
-                    explicit_on = true;
-                    index += 2;
-                }
-                "--cwd" => {
-                    cwd = Some(value("--cwd", &mut index)?);
-                    index += 2;
-                }
-                "--env" => {
-                    env.push(value("--env", &mut index)?);
-                    index += 2;
-                }
-                flag if flag.starts_with('-') => {
-                    return Err(format!("run option {flag} is unavailable in the cockpit"));
-                }
-                _ => {
-                    positional.push(argument.clone());
-                    index += 1;
-                }
-            }
+            Self::record_run_argument(&mut arguments, argv, argument, &mut index)?;
         }
 
-        if command.is_empty() {
-            if explicit_on {
-                command = positional;
+        Ok(arguments)
+    }
+
+    /// Records one pre-separator option or positional run argument.
+    fn record_run_argument(
+        arguments: &mut RunArguments,
+        argv: &[String],
+        argument: &str,
+        index: &mut usize,
+    ) -> Result<(), String> {
+        let value = |name: &str, index: &mut usize| {
+            argv.get(index.saturating_add(1))
+                .cloned()
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match argument {
+            "--on" => {
+                arguments.host_set = Some(value("--on", index)?);
+                arguments.explicit_on = true;
+                *index += 2;
+            }
+            "--cwd" => {
+                arguments.cwd = Some(value("--cwd", index)?);
+                *index += 2;
+            }
+            "--env" => {
+                arguments.env.push(value("--env", index)?);
+                *index += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("run option {flag} is unavailable in the cockpit"));
+            }
+            _ => {
+                arguments.positional.push(argument.to_owned());
+                *index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the CLI's positional host-set shorthand and validates a command.
+    fn resolve_run_arguments(mut arguments: RunArguments) -> Result<ParsedRun, String> {
+        if arguments.command.is_empty() {
+            if arguments.explicit_on {
+                arguments.command = arguments.positional;
             } else {
-                let Some((set, rest)) = positional.split_first() else {
+                let Some((set, rest)) = arguments.positional.split_first() else {
                     return Err("run needs a command after `--`".to_owned());
                 };
-                host_set = Some(set.clone());
-                command = rest.to_vec();
+                arguments.host_set = Some(set.clone());
+                arguments.command = rest.to_vec();
             }
-        } else if !positional.is_empty() {
+        } else if !arguments.positional.is_empty() {
             // Positional words before `--` are the CLI shorthand's host set;
             // accepting more than one would silently change command argv.
-            if explicit_on || positional.len() > 1 {
+            if arguments.explicit_on || arguments.positional.len() > 1 {
                 return Err("run has positional words before `--`".to_owned());
             }
-            host_set = Some(positional[0].clone());
+            arguments.host_set = Some(arguments.positional[0].clone());
         }
 
-        if command.is_empty() {
+        if arguments.command.is_empty() {
             return Err("run needs a command after `--`".to_owned());
         }
-        Ok((
-            host_set.unwrap_or_else(|| "@all".to_owned()),
-            command,
-            cwd,
-            env,
-        ))
+        Ok(ParsedRun {
+            host_set: arguments.host_set.unwrap_or_else(|| "@all".to_owned()),
+            command: arguments.command,
+            cwd: arguments.cwd,
+            env: arguments.env,
+        })
     }
 
     /// Runs a line typed on the `:` command line.
@@ -4169,9 +4373,21 @@ impl App {
     /// # Errors
     ///
     /// The sentence to put on the status line.
-    #[allow(clippy::too_many_lines)]
     pub fn parse_command(argv: &[String]) -> Result<Effect, String> {
         let verb = argv.first().map(String::as_str).unwrap_or_default();
+        Self::validate_command_arguments(argv, verb)?;
+        Self::parse_command_verb(argv, verb)
+    }
+
+    /// Refuses unsupported flags and extra positionals before dispatch.
+    fn validate_command_arguments(argv: &[String], verb: &str) -> Result<(), String> {
+        Self::validate_command_flags(argv, verb)?;
+        Self::validate_no_argument_command(argv, verb)?;
+        Self::validate_positional_arity(argv, verb)
+    }
+
+    /// Rejects flags that this cockpit command line does not implement.
+    fn validate_command_flags(argv: &[String], verb: &str) -> Result<(), String> {
         // A flag the cockpit does not act on is refused by name. `jobs --all`
         // and `status --json` used to be accepted and silently mean the plain
         // verb, which is a command line agreeing to something it then ignores.
@@ -4194,6 +4410,11 @@ impl App {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Rejects arguments for commands that accept no arguments.
+    fn validate_no_argument_command(argv: &[String], verb: &str) -> Result<(), String> {
         if matches!(
             verb,
             "status" | "gpus" | "jobs" | "sessions" | "history" | "config" | "plans"
@@ -4203,6 +4424,11 @@ impl App {
                 "{verb} takes no arguments; unexpected {extra}; :help lists what is"
             ));
         }
+        Ok(())
+    }
+
+    /// Rejects positionals beyond each command's documented arity.
+    fn validate_positional_arity(argv: &[String], verb: &str) -> Result<(), String> {
         // Each positional verb takes exactly the words `:help` documents.
         // `:cancel <id> typo` used to confirm a cancel of `<id>` and drop the
         // typo, which is the same silent acceptance the no-argument verbs
@@ -4219,107 +4445,158 @@ impl App {
                 "{verb} takes {arity}; unexpected {extra}; :help lists what is"
             ));
         }
-        let job_id = |text: String| {
-            // A word that cannot be a job id is refused before a host
-            // is asked, and before a confirmation offers to cancel it.
-            spacedeck::job::JobId::parse(&text)
-                .map(|_| text)
-                .map_err(|error| error.to_string())
-        };
+        Ok(())
+    }
+
+    /// Dispatches a validated command to its verb-specific parser.
+    fn parse_command_verb(argv: &[String], verb: &str) -> Result<Effect, String> {
         match verb {
-            "run" => {
-                let (host_set, command, cwd, env) = Self::parse_run(argv)?;
-                Ok(Effect::Run {
-                    host_set,
-                    command,
-                    cwd,
-                    env,
-                })
+            "run" => Self::parse_run_command(argv),
+            "status" | "gpus" | "jobs" | "sessions" | "history" | "config" | "plans" => {
+                Ok(Self::parse_simple_command(verb))
             }
-            "status" | "gpus" => Ok(Effect::RefreshFleet),
-            // `ping` alone re-reads the fleet, as `status` does; with a host
-            // it asks that one.
-            "ping" => {
-                Ok(Self::positional(argv)
-                    .map_or(Effect::RefreshFleet, |host| Effect::Ping { host }))
-            }
-            "jobs" => Ok(Effect::RefreshJobs),
-            "job" => Self::positional(argv).map_or_else(
-                || Err("job needs an id".to_owned()),
-                |job| Ok(Effect::JobDetail { job: job_id(job)? }),
-            ),
-            "cancel" => Self::positional(argv).map_or_else(
-                || Err("cancel needs a job id".to_owned()),
-                |job| {
-                    let job = job_id(job)?;
-                    Ok(Effect::Confirm {
-                        plan: format!("cancel {job}"),
-                        then: Box::new(Effect::Cancel { job }),
-                    })
-                },
-            ),
-            "sessions" => Ok(Effect::RefreshSessions),
-            "history" => Ok(Effect::History),
-            "sync" => Self::positional(argv).map_or_else(
-                || Err("sync needs a profile".to_owned()),
-                |profile| {
-                    Ok(Effect::Sync {
-                        profile,
-                        on: Self::on_option(argv)?,
-                        // Always a plan first, whatever was typed: `:` is a
-                        // faster way to reach a verb, not a way around the rail
-                        // in front of it.
-                        plan: true,
-                    })
-                },
-            ),
-            "resume" => {
-                let on = Self::on_option(argv)?;
-                let run_id = Self::run_id_option(argv)?;
-                Self::positional(argv).map_or_else(
-                    || Err("resume needs a manifest id".to_owned()),
-                    |manifest| {
-                        Ok(Effect::Resume {
-                            manifest,
-                            run_id,
-                            on,
-                        })
-                    },
-                )
-            }
-            "shell" => Self::positional(argv).map_or_else(
-                || Err("shell needs a host".to_owned()),
-                |host| {
-                    Ok(Effect::Exec {
-                        what: ExecTarget::Shell { host },
-                        how: Placement::Suspend,
-                    })
-                },
-            ),
-            "submit" => Self::positional(argv).map_or_else(
-                || Err("submit needs a manifest file".to_owned()),
-                |manifest| {
-                    Ok(Effect::Submit {
-                        manifest,
-                        token: String::new(),
-                        on: Self::on_option(argv)?,
-                        plan: true,
-                    })
-                },
-            ),
-            // Both land on the Config view's read, which is where the
-            // inventory, the sets and the pending tokens all come from.
-            "config" | "plans" => Ok(Effect::Plans),
+            "ping" => Ok(Self::parse_ping_command(argv)),
+            "job" | "cancel" => Self::parse_job_command(verb, argv),
+            "sync" | "resume" | "submit" => Self::parse_planned_command(verb, argv),
+            "shell" => Self::parse_shell_command(argv),
             "" => Ok(Effect::None),
-            other => Err(format!(
-                "{other} is not a verb the cockpit can run (it runs {}); :help explains each",
-                COMMAND_VERBS
-                    .iter()
-                    .map(|(verb, _)| *verb)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )),
+            other => Err(Self::unknown_command_message(other)),
         }
+    }
+
+    /// Parses the run verb into its transport-neutral effect.
+    fn parse_run_command(argv: &[String]) -> Result<Effect, String> {
+        let ParsedRun {
+            host_set,
+            command,
+            cwd,
+            env,
+        } = Self::parse_run(argv)?;
+        Ok(Effect::Run {
+            host_set,
+            command,
+            cwd,
+            env,
+        })
+    }
+
+    /// Parses verbs whose effects need no positional argument.
+    fn parse_simple_command(verb: &str) -> Effect {
+        match verb {
+            "status" | "gpus" => Effect::RefreshFleet,
+            "jobs" => Effect::RefreshJobs,
+            "sessions" => Effect::RefreshSessions,
+            "history" => Effect::History,
+            "config" | "plans" => Effect::Plans,
+            _ => Effect::None,
+        }
+    }
+
+    /// Parses a ping with an optional host.
+    fn parse_ping_command(argv: &[String]) -> Effect {
+        Self::positional(argv).map_or(Effect::RefreshFleet, |host| Effect::Ping { host })
+    }
+
+    /// Parses a job lookup or a confirmation-gated cancellation.
+    fn parse_job_command(verb: &str, argv: &[String]) -> Result<Effect, String> {
+        let Some(job) = Self::positional(argv) else {
+            return Err(if verb == "job" {
+                "job needs an id".to_owned()
+            } else {
+                "cancel needs a job id".to_owned()
+            });
+        };
+        let job = Self::parse_job_id(job)?;
+        if verb == "job" {
+            return Ok(Effect::JobDetail { job });
+        }
+        Ok(Effect::Confirm {
+            plan: format!("cancel {job}"),
+            then: Box::new(Effect::Cancel { job }),
+        })
+    }
+
+    /// Parses a job identifier before it can reach the backend.
+    fn parse_job_id(text: String) -> Result<String, String> {
+        // A word that cannot be a job id is refused before a host
+        // is asked, and before a confirmation offers to cancel it.
+        JobId::parse(&text)
+            .map(|_| text)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Parses sync, resume and submit while preserving their plan-first rail.
+    fn parse_planned_command(verb: &str, argv: &[String]) -> Result<Effect, String> {
+        match verb {
+            "sync" => Self::parse_sync_command(argv),
+            "resume" => Self::parse_resume_command(argv),
+            "submit" => Self::parse_submit_command(argv),
+            _ => Ok(Effect::None),
+        }
+    }
+
+    /// Parses a sync profile and its host narrowing.
+    fn parse_sync_command(argv: &[String]) -> Result<Effect, String> {
+        let Some(profile) = Self::positional(argv) else {
+            return Err("sync needs a profile".to_owned());
+        };
+        Ok(Effect::Sync {
+            profile,
+            on: Self::on_option(argv)?,
+            // Always a plan first, whatever was typed: `:` is a faster way to
+            // reach a verb, not a way around the rail in front of it.
+            plan: true,
+        })
+    }
+
+    /// Parses a manifest resume and optional coordinated-run identity.
+    fn parse_resume_command(argv: &[String]) -> Result<Effect, String> {
+        let on = Self::on_option(argv)?;
+        let run_id = Self::run_id_option(argv)?;
+        let Some(manifest) = Self::positional(argv) else {
+            return Err("resume needs a manifest id".to_owned());
+        };
+        Ok(Effect::Resume {
+            manifest,
+            run_id,
+            on,
+        })
+    }
+
+    /// Parses a manifest submission as a plan-only request.
+    fn parse_submit_command(argv: &[String]) -> Result<Effect, String> {
+        let Some(manifest) = Self::positional(argv) else {
+            return Err("submit needs a manifest file".to_owned());
+        };
+        Ok(Effect::Submit {
+            manifest,
+            token: String::new(),
+            on: Self::on_option(argv)?,
+            plan: true,
+        })
+    }
+
+    /// Parses a shell target, leaving placement to the command-line adapter.
+    fn parse_shell_command(argv: &[String]) -> Result<Effect, String> {
+        let Some(host) = Self::positional(argv) else {
+            return Err("shell needs a host".to_owned());
+        };
+        Ok(Effect::Exec {
+            what: ExecTarget::Shell { host },
+            how: Placement::Suspend,
+        })
+    }
+
+    /// Builds the refusal text for an unsupported command verb.
+    fn unknown_command_message(verb: &str) -> String {
+        format!(
+            "{verb} is not a verb the cockpit can run (it runs {}); :help explains each",
+            COMMAND_VERBS
+                .iter()
+                .map(|(verb, _)| *verb)
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
     }
 
     /// The natural identifier of the selected row, for `y`.
@@ -4448,7 +4725,7 @@ impl App {
             },
             View::Sessions => match self.selected_session() {
                 Some(session) => {
-                    if let Some(backend) = spacedeck::session::Backend::parse(&session.backend) {
+                    if let Some(backend) = Backend::parse(&session.backend) {
                         Effect::Peek {
                             host: session.host.clone(),
                             session: session.name.clone(),
@@ -4825,8 +5102,8 @@ impl App {
     }
 
     /// Starts folding a live run's events as they arrive.
-    pub fn begin_live_run(&mut self, events: crate::ops::LiveRun) {
-        self.live_ticket = Some(self.begin_request(RequestKind::Action, true));
+    pub fn begin_live_run(&mut self, events: LiveRun) {
+        self.live_ticket = Some(self.begin_request(RequestKind::Action, RequestAccess::Mutating));
         self.live = Some(events);
         self.live_partial.clear();
         self.live_done.clear();
@@ -4848,44 +5125,62 @@ impl App {
     /// at the end of the drain rather than per event, saving repeated
     /// cloning and refolding of all accumulated host output.
     pub fn drain_live(&mut self) {
-        let Some(events) = &self.live else {
+        if self.live.is_none() {
             return;
-        };
-        let mut done = false;
-        let mut closed = false;
-        let mut batch = Vec::new();
-        loop {
-            match events.try_recv() {
-                Ok(event) => batch.push(event),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    closed = true;
-                    break;
-                }
-            }
         }
-        for event in &batch {
+        let drained = self.drain_live_events();
+        let mut done = false;
+        for event in &drained.batch {
             if self.record_stream_event(event) {
                 done = true;
                 break;
             }
         }
-        if !done && !batch.is_empty() {
+        if !done && !drained.batch.is_empty() {
             self.refold_live();
             self.update_live_running_status();
         }
-        if done || closed {
-            self.live = None;
-            if let Some(ticket) = self.live_ticket.take() {
-                // A closing summary means the mutation completed. A dropped
-                // stream leaves the outcome unknown, so no completed mutation
-                // generation is claimed; the status below tells the operator
-                // that the remote side may still have work in flight.
-                self.finish_request(&ticket, done);
+        if done || drained.closed {
+            self.finish_live_stream(done, drained.closed);
+        }
+    }
+
+    /// Reads currently queued events without waiting for a producer.
+    fn drain_live_events(&self) -> DrainedLiveEvents {
+        let Some(events) = &self.live else {
+            return DrainedLiveEvents::default();
+        };
+        let mut drained = DrainedLiveEvents::default();
+        loop {
+            match events.try_recv() {
+                Ok(event) => drained.batch.push(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    drained.closed = true;
+                    break;
+                }
             }
-            if closed && !done {
-                self.fail("run stream disconnected before its summary");
-            }
+        }
+        drained
+    }
+
+    /// Closes a completed or disconnected stream and settles its request ticket.
+    fn finish_live_stream(&mut self, done: bool, closed: bool) {
+        self.live = None;
+        if let Some(ticket) = self.live_ticket.take() {
+            // A closing summary means the mutation completed. A dropped
+            // stream leaves the outcome unknown, so no completed mutation
+            // generation is claimed; the status below tells the operator
+            // that the remote side may still have work in flight.
+            let completion = if done {
+                RequestCompletion::MutationCompleted
+            } else {
+                RequestCompletion::Unchanged
+            };
+            self.finish_request(&ticket, completion);
+        }
+        if closed && !done {
+            self.fail("run stream disconnected before its summary");
         }
     }
 
@@ -4893,13 +5188,13 @@ impl App {
     pub fn abandon_live_run(&mut self) {
         self.live = None;
         if let Some(ticket) = self.live_ticket.take() {
-            self.finish_request(&ticket, false);
+            self.finish_request(&ticket, RequestCompletion::Unchanged);
         }
     }
 
     /// Records one event into the live run accumulators without refolding
     /// or status formatting. Returns `true` if this was the closing summary.
-    fn record_stream_event(&mut self, event: &spacedeck::contract::StreamEvent) -> bool {
+    fn record_stream_event(&mut self, event: &StreamEvent) -> bool {
         use spacedeck::contract::{HostResult, HostStatus, Stream, StreamEvent};
         match event {
             StreamEvent::Line {
@@ -5004,7 +5299,7 @@ impl App {
     /// The fold is the same one the finished view uses, applied to what each
     /// host has said so far: hosts that agree so far share a row, and a host
     /// still running keeps `exit` empty, which the table shows as `-`.
-    pub fn absorb_stream_event(&mut self, event: &spacedeck::contract::StreamEvent) -> bool {
+    pub fn absorb_stream_event(&mut self, event: &StreamEvent) -> bool {
         let done = self.record_stream_event(event);
         if !done {
             self.refold_live();
@@ -5019,8 +5314,7 @@ impl App {
         // and exit only, so a host still running, a host never reached and a
         // host reached with a different reason would otherwise share a row —
         // all three have no exit and no output.
-        let mut groups: Vec<(Option<HostOutcome>, Vec<spacedeck::contract::HostResult>)> =
-            Vec::new();
+        let mut groups: Vec<(Option<HostOutcome>, Vec<HostResult>)> = Vec::new();
         for result in self.live_partial.values() {
             let outcome = self.run_outcomes.get(&result.host).cloned();
             match groups.iter_mut().find(|(key, _)| *key == outcome) {
@@ -5030,11 +5324,11 @@ impl App {
         }
         self.run_results = groups
             .iter()
-            .flat_map(|(_, members)| spacedeck::contract::fold_results(members))
+            .flat_map(|(_, members)| contract::fold_results(members))
             .map(|fold| RunRow {
                 hosts: fold.label(),
                 exit: fold.exit,
-                output: fold.output.clone(),
+                output: fold.output,
             })
             .collect();
         self.result_cursor = self
@@ -5050,11 +5344,7 @@ impl App {
     /// status line says how many hosts did not run rather than only how many
     /// answers folded. `outcomes` is what
     /// [`crate::ops::FleetOps::take_run_outcomes`] handed over for this run.
-    pub fn absorb_run_rows(
-        &mut self,
-        rows: Vec<RunRow>,
-        outcomes: &[spacedeck::contract::HostResult],
-    ) {
+    pub fn absorb_run_rows(&mut self, rows: Vec<RunRow>, outcomes: &[HostResult]) {
         use spacedeck::contract::HostStatus;
         self.run_outcomes = outcomes
             .iter()
@@ -5070,7 +5360,7 @@ impl App {
             .collect();
         // The counts the live summary carries, rebuilt from the rows and the
         // hosts that did not run, so both paths close with one sentence.
-        let mut summary = spacedeck::contract::Summary::default();
+        let mut summary = Summary::default();
         for row in &rows {
             for host in label_hosts(&row.hosts) {
                 summary.total += 1;
@@ -5105,8 +5395,8 @@ impl App {
         with: impl FnOnce(&str, usize) -> R,
     ) -> R {
         let Ok(mut slot) = self.diff_cache.lock() else {
-            let (text, hunks) =
-                spacedeck::diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
+            let UnifiedDiff { text, hunks } =
+                diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
             return with(&text, hunks);
         };
         let cache = match slot.take() {
@@ -5121,9 +5411,9 @@ impl App {
             _ => {
                 #[cfg(test)]
                 self.diff_evaluations
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (text, hunks) =
-                    spacedeck::diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
+                    .fetch_add(1, atomic::Ordering::Relaxed);
+                let UnifiedDiff { text, hunks } =
+                    diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
                 DiffCache {
                     from_hosts: from.hosts.clone(),
                     to_hosts: to.hosts.clone(),
@@ -5143,8 +5433,7 @@ impl App {
     #[cfg(test)]
     #[must_use]
     pub fn diff_evaluations(&self) -> usize {
-        self.diff_evaluations
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.diff_evaluations.load(atomic::Ordering::Relaxed)
     }
 
     /// The failure every host of a run row shares, if they share one.
@@ -5274,7 +5563,7 @@ impl App {
     /// when the data source named them. Rows and names belong to the same
     /// observation; a failed refresh uses [`Self::load_failed`] and keeps
     /// both.
-    pub fn absorb_sessions_with_diagnostics(&mut self, result: crate::ops::SessionListing) {
+    pub fn absorb_sessions_with_diagnostics(&mut self, result: SessionListing) {
         self.sessions_unreachable = result.listing.unreachable;
         self.sessions_unreachable_hosts = result.unreachable_hosts;
         self.absorb_sessions(result.listing.rows);
@@ -5282,7 +5571,7 @@ impl App {
 
     /// Records a completed sync transfer: its state column, `d`, and a
     /// status line that is a failure when any host failed.
-    pub fn absorb_sync_result(&mut self, answer: crate::ops::SyncAnswer) {
+    pub fn absorb_sync_result(&mut self, answer: SyncAnswer) {
         let summary = &answer.summary;
         let state = if summary.failed == 0 {
             format!("last run ok {}/{}", summary.ok, summary.total)
@@ -5459,7 +5748,7 @@ fn lifecycle_rows(detail: &JobDetail) -> Vec<String> {
     }
     rows.push(header);
     for event in detail.events.iter().skip(hidden) {
-        if event.schema == spacedeck::job::LIFECYCLE_EVENT_SCHEMA {
+        if event.schema == job::LIFECYCLE_EVENT_SCHEMA {
             rows.push(format!("  {}", event.event));
         } else {
             rows.push(format!("  {} ({})", event.event, event.schema));
@@ -5546,7 +5835,7 @@ impl RevokeRetries {
     /// Every token with a retry outstanding, forgotten: for a last attempt on
     /// the way out, when no later retry can run.
     pub fn take_all(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.attempts).into_keys().collect()
+        mem::take(&mut self.attempts).into_keys().collect()
     }
 }
 

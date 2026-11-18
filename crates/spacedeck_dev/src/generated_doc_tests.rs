@@ -1,9 +1,9 @@
-use super::{
-    GeneratedDoc, Mode, Outcome, first_difference, guard_no_pragma, repo_root, run_one_at, splice,
-};
+use super::{GeneratedDoc, Mode, Outcome};
 use crate::error::{Error, Result};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{fs, process};
 
 /// A page whose region holds `body`, verbatim between the pragmas.
 #[derive(Debug)]
@@ -28,11 +28,11 @@ fn fixture_root() -> PathBuf {
         let number = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-dev-generated-doc-{}-{number}",
-            std::process::id()
+            process::id()
         ));
-        match std::fs::create_dir(&root) {
+        match fs::create_dir(&root) {
             Ok(()) => return root,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => panic!("cannot create test fixture root {root:?}: {error}"),
         }
     }
@@ -47,22 +47,22 @@ impl Fixture {
     fn with_page(contents: &str) -> Self {
         let root = fixture_root();
         let page = root.join("docs/reference/fake.md");
-        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
-        std::fs::write(&page, contents).unwrap();
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
+        fs::write(&page, contents).unwrap();
         Self { root, page }
     }
 
     fn without_page() -> Self {
         let root = fixture_root();
         let page = root.join("docs/reference/fake.md");
-        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
         Self { root, page }
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -82,7 +82,7 @@ Prose below.
 
 #[test]
 fn splice_replaces_the_region_and_leaves_every_other_byte_alone() {
-    let out = splice(&Fake("new body"), PAGE, "new body").unwrap();
+    let out = super::splice(&Fake("new body"), PAGE, "new body").unwrap();
     assert!(out.contains("Prose above."));
     assert!(out.contains("Prose below."));
     assert!(out.contains("new body"));
@@ -95,10 +95,10 @@ fn write_preserves_crlf_framing_bytes_outside_the_generated_region() {
     let suffix = "<!-- End auto-generated fake -->\r\n\r\nProse below: λ.\r\n";
     let fixture = Fixture::with_page(&format!("{prefix}\r\nold body\r\n\r\n{suffix}"));
     assert_eq!(
-        run_one_at(&Fake("new body"), Mode::Write, &fixture.root).unwrap(),
+        super::run_one_at(&Fake("new body"), Mode::Write, &fixture.root).unwrap(),
         Outcome::Updated
     );
-    let bytes = std::fs::read(&fixture.page).unwrap();
+    let bytes = fs::read(&fixture.page).unwrap();
     assert!(
         bytes.starts_with(prefix.as_bytes()),
         "write changed prose prefix bytes"
@@ -108,25 +108,25 @@ fn write_preserves_crlf_framing_bytes_outside_the_generated_region() {
         "write changed prose suffix bytes"
     );
     assert_eq!(
-        run_one_at(&Fake("new body"), Mode::Check, &fixture.root).unwrap(),
+        super::run_one_at(&Fake("new body"), Mode::Check, &fixture.root).unwrap(),
         Outcome::Unchanged
     );
     assert_eq!(
-        run_one_at(&Fake("new body"), Mode::Write, &fixture.root).unwrap(),
+        super::run_one_at(&Fake("new body"), Mode::Write, &fixture.root).unwrap(),
         Outcome::Unchanged
     );
 }
 
 #[test]
 fn splicing_twice_produces_the_same_bytes() {
-    let once = splice(&Fake("body"), PAGE, "body").unwrap();
-    let twice = splice(&Fake("body"), &once, "body").unwrap();
+    let once = super::splice(&Fake("body"), PAGE, "body").unwrap();
+    let twice = super::splice(&Fake("body"), &once, "body").unwrap();
     assert_eq!(once, twice, "the splice must be idempotent");
 }
 
 #[test]
 fn a_heading_first_in_the_region_still_renders_as_a_heading() {
-    let out = splice(&Fake("## Heading"), PAGE, "## Heading").unwrap();
+    let out = super::splice(&Fake("## Heading"), PAGE, "## Heading").unwrap();
     assert!(
         out.contains("<!-- Begin auto-generated fake -->\n\n## Heading"),
         "a heading must not sit on the line straight after the pragma: {out}"
@@ -135,7 +135,7 @@ fn a_heading_first_in_the_region_still_renders_as_a_heading() {
 
 #[test]
 fn splice_refuses_a_page_without_pragmas() {
-    let error = splice(&Fake("body"), "# Title\n\nNothing here.\n", "body").unwrap_err();
+    let error = super::splice(&Fake("body"), "# Title\n\nNothing here.\n", "body").unwrap_err();
     assert!(
         matches!(error, Error::Pragma { .. }),
         "expected a pragma error, got {error:?}"
@@ -145,7 +145,7 @@ fn splice_refuses_a_page_without_pragmas() {
 #[test]
 fn splice_refuses_a_doubled_pragma() {
     let doubled = format!("{PAGE}\n<!-- Begin auto-generated fake -->\n");
-    let error = splice(&Fake("body"), &doubled, "body").unwrap_err();
+    let error = super::splice(&Fake("body"), &doubled, "body").unwrap_err();
     assert!(
         matches!(error, Error::Pragma { .. }),
         "expected a pragma error, got {error:?}"
@@ -156,7 +156,7 @@ fn splice_refuses_a_doubled_pragma() {
 fn splice_refuses_a_pragma_sharing_its_line_with_prose() {
     let inline = "# Title\n\ntext <!-- Begin auto-generated fake --> more\n\
                       <!-- End auto-generated fake -->\n";
-    let error = splice(&Fake("body"), inline, "body").unwrap_err();
+    let error = super::splice(&Fake("body"), inline, "body").unwrap_err();
     match error {
         Error::Pragma { detail, .. } => assert!(detail.contains("shares its line")),
         other => panic!("expected a pragma error, got {other:?}"),
@@ -167,7 +167,7 @@ fn splice_refuses_a_pragma_sharing_its_line_with_prose() {
 fn splice_refuses_pragmas_in_the_wrong_order() {
     let reversed = "<!-- End auto-generated fake -->\n\n\
                         <!-- Begin auto-generated fake -->\n";
-    let error = splice(&Fake("body"), reversed, "body").unwrap_err();
+    let error = super::splice(&Fake("body"), reversed, "body").unwrap_err();
     match error {
         Error::Pragma { detail, .. } => assert!(detail.contains("before the `Begin`")),
         other => panic!("expected a pragma error, got {other:?}"),
@@ -177,7 +177,7 @@ fn splice_refuses_pragmas_in_the_wrong_order() {
 #[test]
 fn a_generator_that_emits_its_own_pragma_is_refused() {
     let hostile = Fake("body\n<!-- End auto-generated fake -->\nsmuggled");
-    let error = guard_no_pragma(&hostile, hostile.0).unwrap_err();
+    let error = super::guard_no_pragma(&hostile, hostile.0).unwrap_err();
     assert!(
         matches!(error, Error::Pragma { .. }),
         "expected a pragma error, got {error:?}"
@@ -187,17 +187,17 @@ fn a_generator_that_emits_its_own_pragma_is_refused() {
 #[test]
 fn dry_run_validates_the_page_without_writing_it() {
     let fixture = Fixture::with_page(PAGE);
-    let before = std::fs::read_to_string(&fixture.page).unwrap();
-    let outcome = run_one_at(&Fake("new body"), Mode::DryRun, &fixture.root).unwrap();
+    let before = fs::read_to_string(&fixture.page).unwrap();
+    let outcome = super::run_one_at(&Fake("new body"), Mode::DryRun, &fixture.root).unwrap();
     assert_eq!(outcome, Outcome::Printed);
-    assert_eq!(std::fs::read_to_string(&fixture.page).unwrap(), before);
+    assert_eq!(fs::read_to_string(&fixture.page).unwrap(), before);
 }
 
 #[test]
 fn every_mode_refuses_a_missing_page() {
     let fixture = Fixture::without_page();
     for mode in [Mode::DryRun, Mode::Check, Mode::Write] {
-        let error = run_one_at(&Fake("body"), mode, &fixture.root).unwrap_err();
+        let error = super::run_one_at(&Fake("body"), mode, &fixture.root).unwrap_err();
         match error {
             Error::Io { path, .. } => assert_eq!(path, "docs/reference/fake.md"),
             other => panic!("expected page I/O error in {mode:?}, got {other:?}"),
@@ -234,7 +234,7 @@ fn every_mode_refuses_missing_duplicate_reversed_and_malformed_pragmas() {
     for (name, page) in pages {
         let fixture = Fixture::with_page(page);
         for mode in [Mode::DryRun, Mode::Check, Mode::Write] {
-            let error = run_one_at(&Fake("body"), mode, &fixture.root).unwrap_err();
+            let error = super::run_one_at(&Fake("body"), mode, &fixture.root).unwrap_err();
             assert!(
                 matches!(error, Error::Pragma { .. }),
                 "{name} page should fail in {mode:?}, got {error:?}"
@@ -245,7 +245,7 @@ fn every_mode_refuses_missing_duplicate_reversed_and_malformed_pragmas() {
 
 #[test]
 fn the_reported_difference_names_the_first_differing_line() {
-    let report = first_difference("a\nb\nc\n", "a\nB\nc\n");
+    let report = super::first_difference("a\nb\nc\n", "a\nB\nc\n");
     assert!(report.contains("line 2"), "{report}");
     assert!(report.contains("on disk:   b"), "{report}");
     assert!(report.contains("generated: B"), "{report}");
@@ -254,7 +254,7 @@ fn the_reported_difference_names_the_first_differing_line() {
 #[test]
 fn the_repository_root_is_the_directory_holding_the_workspace_manifest() {
     assert!(
-        repo_root().join("Cargo.toml").is_file(),
+        super::repo_root().join("Cargo.toml").is_file(),
         "repo_root() must point at the workspace, not at this crate"
     );
 }

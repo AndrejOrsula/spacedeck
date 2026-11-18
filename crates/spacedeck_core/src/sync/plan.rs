@@ -5,6 +5,24 @@ use crate::inventory::Host;
 
 use super::error::SyncError;
 use super::profile::{Direction, SyncProfile};
+#[cfg(feature = "system")]
+use crate::paths;
+#[cfg(feature = "system")]
+use crate::schedule;
+#[cfg(feature = "system")]
+use crate::ssh::SshConfigFile;
+use crate::{hostset, workflow};
+#[cfg(feature = "system")]
+use std::env;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::io::ErrorKind;
+#[cfg(feature = "system")]
+use std::path;
+#[cfg(feature = "system")]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 /// A remote endpoint, split into the host set and the path on those hosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +252,7 @@ impl SyncProfile {
         if self.mkpath && is_named_user_tilde(&endpoint.path) {
             return Err(SyncError::MkpathNamedUserTilde {
                 name: name.to_owned(),
-                path: endpoint.path.clone(),
+                path: endpoint.path,
             });
         }
         // `@h::module` splits into `@h` and `:module`, and the remote spec
@@ -250,7 +268,7 @@ impl SyncProfile {
         if endpoint.path.starts_with(':') {
             return Err(SyncError::UnsafeRemotePath {
                 name: name.to_owned(),
-                path: endpoint.path.clone(),
+                path: endpoint.path,
                 character: ':',
             });
         }
@@ -376,7 +394,7 @@ impl SyncProfile {
     ) -> Result<Transfer, SyncError> {
         #[cfg(feature = "system")]
         if self.direction == Direction::Push
-            && let Some(reason) = crate::schedule::window_reason(host, jiff::Timestamp::now())
+            && let Some(reason) = schedule::window_reason(host, jiff::Timestamp::now())
         {
             return Err(SyncError::HostWindowClosed {
                 name: name.to_owned(),
@@ -436,11 +454,13 @@ impl SyncProfile {
     ) -> Result<Transfer, SyncError> {
         let mut argv = self.rsync_argv(dry_run, compress);
         if self.mkpath && self.direction == Direction::Push && !is_dry_run(&argv) {
-            let rsync_path = crate::workflow::rsync_path_for_directory_command(&endpoint.path)
-                .map_err(|error| SyncError::MkpathInvalidDestination {
-                    name: name.to_owned(),
-                    path: endpoint.path.clone(),
-                    reason: error.to_string(),
+            let rsync_path =
+                workflow::rsync_path_for_directory_command(&endpoint.path).map_err(|error| {
+                    SyncError::MkpathInvalidDestination {
+                        name: name.to_owned(),
+                        path: endpoint.path.clone(),
+                        reason: error.to_string(),
+                    }
                 })?;
             // Keep the generated guard after profile options. The conflicting
             // option is refused above, and placing the effective value last
@@ -493,11 +513,11 @@ impl SyncProfile {
     ) -> Result<Transfer, SyncError> {
         let (sources, destination) = match self.direction {
             Direction::Push => {
-                let sources = self
+                let sources: Vec<_> = self
                     .sources
                     .iter()
                     .map(|source| local_path(name, source))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Result<_, _>>()?;
                 let destination = local_path(name, &endpoint.path)?;
                 (sources, destination)
             }
@@ -858,7 +878,7 @@ fn local_path(name: &str, raw: &str) -> Result<String, SyncError> {
         });
     }
     let expanded = expanded_local(name, raw)?;
-    let path = std::path::Path::new(&expanded);
+    let path = Path::new(&expanded);
     if !path.is_absolute() {
         if expanded.contains(':') {
             return Err(SyncError::LocalPathInvalid {
@@ -874,12 +894,8 @@ fn local_path(name: &str, raw: &str) -> Result<String, SyncError> {
 }
 
 #[cfg(feature = "system")]
-fn resolve_local_relative_path(
-    name: &str,
-    raw: &str,
-    path: &std::path::Path,
-) -> Result<String, SyncError> {
-    let current = std::env::current_dir().map_err(|error| SyncError::LocalPathResolution {
+fn resolve_local_relative_path(name: &str, raw: &str, path: &Path) -> Result<String, SyncError> {
+    let current = env::current_dir().map_err(|error| SyncError::LocalPathResolution {
         name: name.to_owned(),
         path: raw.to_owned(),
         reason: error.to_string(),
@@ -896,11 +912,7 @@ fn resolve_local_relative_path(
 }
 
 #[cfg(not(feature = "system"))]
-fn resolve_local_relative_path(
-    name: &str,
-    raw: &str,
-    _path: &std::path::Path,
-) -> Result<String, SyncError> {
+fn resolve_local_relative_path(name: &str, raw: &str, _path: &Path) -> Result<String, SyncError> {
     Err(SyncError::LocalPathResolution {
         name: name.to_owned(),
         path: raw.to_owned(),
@@ -942,20 +954,17 @@ pub(super) fn validate_local_transfer(
 }
 
 #[cfg(feature = "system")]
-fn canonicalize_local_path(name: &str, path: &str) -> Result<std::path::PathBuf, SyncError> {
-    let mut probe = std::path::PathBuf::from(path);
+fn canonicalize_local_path(name: &str, path: &str) -> Result<PathBuf, SyncError> {
+    let mut probe = PathBuf::from(path);
     let mut missing = Vec::new();
     loop {
-        match std::fs::symlink_metadata(&probe) {
+        match fs::symlink_metadata(&probe) {
             Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 let Some(component) = probe.components().next_back() else {
                     break;
                 };
-                if matches!(
-                    component,
-                    std::path::Component::Prefix(_) | std::path::Component::RootDir
-                ) {
+                if matches!(component, Component::Prefix(_) | Component::RootDir) {
                     break;
                 }
                 missing.push(component.as_os_str().to_owned());
@@ -986,7 +995,7 @@ fn canonicalize_local_path(name: &str, path: &str) -> Result<std::path::PathBuf,
 }
 
 #[cfg(not(feature = "system"))]
-fn canonicalize_local_path(name: &str, path: &str) -> Result<std::path::PathBuf, SyncError> {
+fn canonicalize_local_path(name: &str, path: &str) -> Result<PathBuf, SyncError> {
     Err(SyncError::LocalPathResolution {
         name: name.to_owned(),
         path: path.to_owned(),
@@ -995,29 +1004,29 @@ fn canonicalize_local_path(name: &str, path: &str) -> Result<std::path::PathBuf,
 }
 
 #[cfg(feature = "system")]
-fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
-    let mut normalized = std::path::PathBuf::new();
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
-            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            std::path::Component::RootDir => normalized.push(component.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
                 let _ = normalized.pop();
             }
-            std::path::Component::Normal(part) => normalized.push(part),
+            Component::Normal(part) => normalized.push(part),
         }
     }
     normalized
 }
 
 #[cfg(feature = "system")]
-pub(super) fn local_destination_parent(path: &str) -> std::path::PathBuf {
-    let trimmed = path.trim_end_matches(std::path::MAIN_SEPARATOR);
+pub(super) fn local_destination_parent(path: &str) -> PathBuf {
+    let trimmed = path.trim_end_matches(path::MAIN_SEPARATOR);
     let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
-    std::path::Path::new(trimmed)
+    Path::new(trimmed)
         .parent()
-        .unwrap_or_else(|| std::path::Path::new("/"))
+        .unwrap_or_else(|| Path::new("/"))
         .to_path_buf()
 }
 
@@ -1038,7 +1047,7 @@ fn expanded_local(name: &str, raw: &str) -> Result<String, SyncError> {
 
 #[cfg(feature = "system")]
 fn expand_home(path: &str) -> String {
-    crate::paths::expand_tilde(path)
+    paths::expand_tilde(path)
 }
 
 /// A build without `system` reads no environment, so it has no home to
@@ -1075,7 +1084,7 @@ pub fn lookup<'a>(
 ) -> Result<&'a SyncProfile, SyncError> {
     profiles.get(name).ok_or_else(|| SyncError::NoSuchProfile {
         name: name.to_owned(),
-        hint: crate::hostset::did_you_mean(name, profiles.keys().map(String::as_str))
+        hint: hostset::did_you_mean(name, profiles.keys().map(String::as_str))
             .map(|known| format!(" (did you mean {known}?)"))
             .unwrap_or_default(),
         known: profiles
@@ -1100,8 +1109,8 @@ pub fn lookup<'a>(
 #[must_use]
 pub fn alias_resolution_hint(
     alias: &str,
-    ssh_config: &crate::ssh::SshConfigFile,
-    config_path: &std::path::Path,
+    ssh_config: &SshConfigFile,
+    config_path: &Path,
 ) -> Option<String> {
     let resolved = ssh_config.resolve(alias, "");
     if resolved.hostname == alias {

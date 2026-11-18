@@ -1,13 +1,11 @@
 //! Host-runnable tests of the cockpit's pure parsing and pacing functions.
 
-use crate::execute::wake_request;
-use crate::frame::{
-    EINK_REPAINT_MS, EinkThrottle, FramePacing, FrameSchedule, IDLE_REPAINT_MS, cells_in, paint,
-    should_draw,
-};
-use crate::page::{api_base, decode_query_component, query_value, without_token};
+use crate::frame::{EINK_REPAINT_MS, EinkThrottle, FramePacing, FrameSchedule, IDLE_REPAINT_MS};
 use crate::plans::PendingPlans;
 use crate::requests::SelectionSnapshot;
+use crate::{execute, frame, page};
+use ratzilla::ratatui::Terminal;
+use spacedeck_tui::ops::{Plan, WakeRequest};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -45,29 +43,29 @@ fn the_eink_loop_sleeps_until_its_next_paint() {
 #[test]
 fn a_still_cockpit_is_drawn_twice_a_second_and_a_change_at_once() {
     // The first frame after load has never been drawn.
-    assert!(should_draw(false, false, 0.0, None));
+    assert!(frame::should_draw(false, false, 0.0, None));
     // Sixty animation frames a second with nothing changed: none draw
     // until the clock labels (job ages, countdowns) are half a second old.
     for frame in 1..30 {
         let now = f64::from(frame) * 1000.0 / 60.0;
-        assert!(!should_draw(false, false, now, Some(0.0)), "{now}");
+        assert!(!frame::should_draw(false, false, now, Some(0.0)), "{now}");
     }
-    assert!(should_draw(false, false, IDLE_REPAINT_MS, Some(0.0)));
+    assert!(frame::should_draw(false, false, IDLE_REPAINT_MS, Some(0.0)));
     // A key press or an applied answer draws on the very next frame.
-    assert!(should_draw(true, false, 16.0, Some(0.0)));
+    assert!(frame::should_draw(true, false, 16.0, Some(0.0)));
     // As does a refit: the backend has rebuilt a blank grid.
-    assert!(should_draw(false, true, 16.0, Some(0.0)));
+    assert!(frame::should_draw(false, true, 16.0, Some(0.0)));
 }
 
 #[test]
 fn a_frame_nothing_changed_leaves_the_terminal_undrawn() {
     use ratzilla::ratatui::backend::TestBackend;
     use ratzilla::ratatui::widgets::Paragraph;
-    let mut terminal = ratzilla::ratatui::Terminal::new(TestBackend::new(12, 1)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(12, 1)).unwrap();
     let mut pacing = FramePacing::default();
     let rendered = Cell::new(0_u32);
     let mut frame = |now: f64, forced: bool, dirty: bool, label: &'static str| {
-        paint(&mut terminal, &mut pacing, now, forced, dirty, |frame| {
+        frame::paint(&mut terminal, &mut pacing, now, forced, dirty, |frame| {
             rendered.set(rendered.get() + 1);
             frame.render_widget(Paragraph::new(label), frame.area());
         })
@@ -88,7 +86,7 @@ fn a_frame_nothing_changed_leaves_the_terminal_undrawn() {
 
 #[test]
 fn a_confirmation_shows_a_person_the_plan_and_not_the_agent_instruction() {
-    let plan = spacedeck_tui::ops::Plan {
+    let plan = Plan {
         action: "wake".to_owned(),
         summary: "wake 1 host(s): refused".to_owned(),
         hosts: vec!["refused".to_owned()],
@@ -115,25 +113,25 @@ fn a_first_wake_asks_the_server_for_a_plan_and_never_sends_a_packet() {
     let app = spacedeck_tui::App::new(Vec::new());
     let selection = SelectionSnapshot::from_app(&app);
     let pending = Rc::new(RefCell::new(PendingPlans::default()));
-    let request = wake_request(&pending, "blackhole".to_owned(), &selection).unwrap();
+    let request = execute::wake_request(&pending, "blackhole".to_owned(), &selection).unwrap();
     assert!(request.plan_only, "{request:?}");
     assert_eq!(request.plan_token, None);
     assert_eq!(request.host, "blackhole");
 
     // The `y` on the server's plan spends its token and is not a plan.
-    let mut planned = spacedeck_tui::ops::WakeRequest::new("blackhole");
+    let mut planned = WakeRequest::new("blackhole");
     planned.plan_token = Some("plan-token".to_owned());
     pending.borrow_mut().wake = Some(super::PendingPlan::Wake {
         request: planned,
         selection: selection.clone(),
         expires_at: u64::MAX,
     });
-    let confirmed = wake_request(&pending, "blackhole".to_owned(), &selection).unwrap();
+    let confirmed = execute::wake_request(&pending, "blackhole".to_owned(), &selection).unwrap();
     assert!(!confirmed.plan_only, "{confirmed:?}");
     assert_eq!(confirmed.plan_token.as_deref(), Some("plan-token"));
     // Spent: the next `W` asks for a fresh plan again.
     assert!(
-        wake_request(&pending, "blackhole".to_owned(), &selection)
+        execute::wake_request(&pending, "blackhole".to_owned(), &selection)
             .unwrap()
             .plan_only
     );
@@ -143,31 +141,37 @@ fn a_first_wake_asks_the_server_for_a_plan_and_never_sends_a_packet() {
 fn the_api_is_found_in_the_page_s_directory() {
     // A reverse proxy that mounts the cockpit under a path used to see
     // every API call go to the origin's root.
-    assert_eq!(api_base("http://h", "/deck/"), "http://h/deck");
-    assert_eq!(api_base("http://h", "/deck/index.html"), "http://h/deck");
-    assert_eq!(api_base("http://h", "/a/b/"), "http://h/a/b");
-    assert_eq!(api_base("http://h", "/"), "http://h");
-    assert_eq!(api_base("http://h", "/index.html"), "http://h");
+    assert_eq!(page::api_base("http://h", "/deck/"), "http://h/deck");
+    assert_eq!(
+        page::api_base("http://h", "/deck/index.html"),
+        "http://h/deck"
+    );
+    assert_eq!(page::api_base("http://h", "/a/b/"), "http://h/a/b");
+    assert_eq!(page::api_base("http://h", "/"), "http://h");
+    assert_eq!(page::api_base("http://h", "/index.html"), "http://h");
     // No trailing slash: the browser resolves `./cockpit.js` against the
     // parent, so the API is looked for there too.
-    assert_eq!(api_base("http://h", "/deck"), "http://h");
-    assert_eq!(api_base("http://h", ""), "http://h");
+    assert_eq!(page::api_base("http://h", "/deck"), "http://h");
+    assert_eq!(page::api_base("http://h", ""), "http://h");
 }
 
 #[test]
 fn the_viewport_is_the_whole_cells_that_fit_the_grid_box() {
-    let area = cells_in((736.0, 612.0), (9.0, 18.0));
+    let area = frame::cells_in((736.0, 612.0), (9.0, 18.0));
     assert_eq!((area.width, area.height), (81, 34));
-    let empty = cells_in((0.0, 0.0), (9.0, 18.0));
+    let empty = frame::cells_in((0.0, 0.0), (9.0, 18.0));
     assert_eq!((empty.width, empty.height), (0, 0));
 }
 
 #[test]
 fn a_query_string_is_read_by_key_and_not_by_prefix() {
-    assert_eq!(query_value("?token=abc", "token"), Some("abc"));
-    assert_eq!(query_value("?theme=eink&token=abc", "theme"), Some("eink"));
-    assert_eq!(query_value("?tokenish=abc", "token"), None);
-    assert_eq!(query_value("?next=/?token=abc", "token"), None);
+    assert_eq!(page::query_value("?token=abc", "token"), Some("abc"));
+    assert_eq!(
+        page::query_value("?theme=eink&token=abc", "theme"),
+        Some("eink")
+    );
+    assert_eq!(page::query_value("?tokenish=abc", "token"), None);
+    assert_eq!(page::query_value("?next=/?token=abc", "token"), None);
 }
 
 #[test]
@@ -176,22 +180,22 @@ fn taking_the_token_out_of_the_address_bar_leaves_the_rest_of_it() {
     // both parameters, and the token convenience used to drop the whole
     // query — so the theme was read from an address bar that no longer
     // had it, and the device the mode exists for did not get it.
-    assert_eq!(without_token("?token=abc&theme=eink"), "?theme=eink");
-    assert_eq!(without_token("?theme=eink&token=abc"), "?theme=eink");
-    assert_eq!(without_token("?token=abc"), "");
-    assert_eq!(without_token(""), "");
+    assert_eq!(page::without_token("?token=abc&theme=eink"), "?theme=eink");
+    assert_eq!(page::without_token("?theme=eink&token=abc"), "?theme=eink");
+    assert_eq!(page::without_token("?token=abc"), "");
+    assert_eq!(page::without_token(""), "");
     // Not ours: a parameter whose name merely starts with the word, and a
     // bare `token` with no value, which is not a token.
-    assert_eq!(without_token("?tokenish=abc"), "?tokenish=abc");
-    assert_eq!(without_token("?token"), "?token");
+    assert_eq!(page::without_token("?tokenish=abc"), "?tokenish=abc");
+    assert_eq!(page::without_token("?token"), "?token");
 }
 
 #[test]
 fn token_percent_decoding_preserves_opaque_values_and_bad_escapes() {
-    assert_eq!(decode_query_component("two%20words"), "two words");
-    assert_eq!(decode_query_component("a%2Bb%25c"), "a+b%c");
-    assert_eq!(decode_query_component("literal+plus"), "literal+plus");
-    assert_eq!(decode_query_component("bad%2"), "bad%2");
-    assert_eq!(decode_query_component("bad%GG"), "bad%GG");
-    assert_eq!(decode_query_component("utf8%C3%A9"), "utf8é");
+    assert_eq!(page::decode_query_component("two%20words"), "two words");
+    assert_eq!(page::decode_query_component("a%2Bb%25c"), "a+b%c");
+    assert_eq!(page::decode_query_component("literal+plus"), "literal+plus");
+    assert_eq!(page::decode_query_component("bad%2"), "bad%2");
+    assert_eq!(page::decode_query_component("bad%GG"), "bad%GG");
+    assert_eq!(page::decode_query_component("utf8%C3%A9"), "utf8é");
 }

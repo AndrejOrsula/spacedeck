@@ -23,10 +23,10 @@ pub fn path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     }
     // Empty reads as unset, as for the XDG variables: a literal empty
     // path would resolve against whatever directory the command ran in.
-    if let Some(p) = std::env::var_os("SPACEDECK_CONFIG").filter(|p| !p.is_empty()) {
+    if let Some(p) = env::var_os("SPACEDECK_CONFIG").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(p));
     }
-    let base = spacedeck::paths::config_home().ok_or_else(|| {
+    let base = paths::config_home().ok_or_else(|| {
         "neither --config, $SPACEDECK_CONFIG, an absolute $XDG_CONFIG_HOME nor an absolute $HOME \
          is set"
             .to_owned()
@@ -40,6 +40,9 @@ pub fn path(explicit: Option<&Path>) -> Result<PathBuf, String> {
 // `config init` itself calls `propose_from_config` with the loaded file.
 #[cfg(test)]
 pub use spacedeck::propose::propose_inventory;
+use spacedeck::ssh::SshConfigFile;
+use spacedeck::{inventory, paths};
+use std::{env, fs};
 
 /// Loads an SSH configuration for listing its hosts, `Include` followed
 /// relative to the including file as `ssh` follows it.
@@ -55,9 +58,9 @@ pub use spacedeck::propose::propose_inventory;
 ///
 /// `None` when the root file cannot be read at all.
 #[must_use]
-pub fn load_ssh_config(path: &Path) -> Option<spacedeck::ssh::SshConfigFile> {
-    std::fs::metadata(path).ok()?;
-    spacedeck::ssh::SshConfigFile::load_lenient(path).ok()
+pub fn load_ssh_config(path: &Path) -> Option<SshConfigFile> {
+    fs::metadata(path).ok()?;
+    SshConfigFile::load_lenient(path).ok()
 }
 
 /// Parses a duration written as `15s`, `250ms`, `2m`, `1h` or `0`.
@@ -66,7 +69,7 @@ pub fn load_ssh_config(path: &Path) -> Option<spacedeck::ssh::SshConfigFile> {
 /// cannot come to disagree about what `2m` is.
 #[must_use]
 pub fn parse_duration(raw: &str) -> Option<Duration> {
-    spacedeck::inventory::parse_duration(raw)
+    inventory::parse_duration(raw)
 }
 
 #[cfg(test)]

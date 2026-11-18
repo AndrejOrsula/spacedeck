@@ -23,8 +23,11 @@
 //! `docs/automation.md`.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{GeneratedDoc, repo_root};
+use crate::generated_doc;
+use crate::generated_doc::GeneratedDoc;
 use std::fmt::Write as _;
+use std::fs;
+use syn::visit;
 use syn::visit::Visit;
 
 /// This generator's name, for fail-closed error messages.
@@ -90,7 +93,7 @@ impl GeneratedDoc for HttpReference {
     }
 
     fn render(&self) -> Result<String> {
-        let text = std::fs::read_to_string(repo_root().join(ROUTER))
+        let text = fs::read_to_string(generated_doc::repo_root().join(ROUTER))
             .map_err(|io| Error::io(ROUTER, io))?;
         let parsed = syn::parse_file(&text).map_err(|error| {
             Error::unclassifiable(GENERATOR, format!("{ROUTER} does not parse: {error}"))
@@ -325,7 +328,7 @@ impl Visit<'_> for RouteCollector {
                 });
             }
         }
-        syn::visit::visit_expr_method_call(self, call);
+        visit::visit_expr_method_call(self, call);
     }
 }
 

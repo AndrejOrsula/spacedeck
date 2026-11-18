@@ -16,35 +16,52 @@ mod log_bounds_fixture;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use spacedeck::HostTransport;
-use spacedeck::Inventory;
+use log_bounds_fixture::StoredLogJob;
 use spacedeck::audit::{AuditLog, Face};
-use spacedeck::plan::{self, Gated, PlanStore, RunApproval};
+use spacedeck::contract::ErrorCode;
+use spacedeck::exec::RunOptions;
+use spacedeck::job::{JobId, JobStatus, StateRoot};
+use spacedeck::listing::JobRecord;
+use spacedeck::plan::{Gated, PlanStore, RunApproval};
+use spacedeck::render::WireCommand;
+use spacedeck::run::RunId;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::token::TokenAuthority;
-use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck_server::Spacedeck;
-use spacedeck_server::http::router;
+use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
+use spacedeck::usage::UsageCounter;
+use spacedeck::{HostTransport, Inventory, contract, jobs, plan, transport};
+#[cfg(feature = "mcp-http")]
+use spacedeck_server::http::McpOrigin;
 use spacedeck_server::state::Gate;
+use spacedeck_server::{Spacedeck, http};
+use std::fs::{DirBuilder, Permissions};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
+use std::{env, fs, future, process, time as std_time};
+use tokio::net::TcpListener;
+use tokio::time;
+use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "correct-horse-battery-staple";
 static FIXTURE_SERIAL: AtomicU64 = AtomicU64::new(0);
 
-fn private_fixture_dir(name: &str) -> std::path::PathBuf {
+fn private_fixture_dir(name: &str) -> PathBuf {
     let mut temp_root = spacedeck_test_support::scratch_root();
     if !temp_root.is_absolute() {
-        temp_root = std::env::current_dir().unwrap().join(temp_root);
+        temp_root = env::current_dir().unwrap().join(temp_root);
     }
     loop {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
         let path = temp_root.join(format!(
             "spacedeck-http-fixture-{}-{name}-{serial}",
-            std::process::id()
+            process::id()
         ));
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
@@ -52,7 +69,7 @@ fn private_fixture_dir(name: &str) -> std::path::PathBuf {
         }
         match builder.create(&path) {
             Ok(()) => return path,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => panic!(
                 "create private fixture directory {}: {error}",
                 path.display()
@@ -61,9 +78,9 @@ fn private_fixture_dir(name: &str) -> std::path::PathBuf {
     }
 }
 
-fn private_fixture_subdir(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
+fn private_fixture_subdir(parent: &Path, name: &str) -> PathBuf {
     let path = parent.join(name);
-    let mut builder = std::fs::DirBuilder::new();
+    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
@@ -115,8 +132,9 @@ fn deck_with_authority(name: &str) -> Spacedeck {
         state_root.display().to_string()
     );
     let (mut config, inventory) = Inventory::from_toml(&text).unwrap();
-    config.token_authority =
-        Some(TokenAuthority::new("authority", local_machine_id(), format!("http-{name}")).unwrap());
+    config.token_authority = Some(
+        TokenAuthority::try_new("authority", local_machine_id(), format!("http-{name}")).unwrap(),
+    );
     let transport = HostTransport::from_ssh(SshTransport::new(
         SshConfigFile::default(),
         "spacedeck-fixture".to_owned(),
@@ -136,14 +154,14 @@ fn deck_with_authority(name: &str) -> Spacedeck {
 /// test can write a job directory where the real state root will look.
 fn local_machine_id() -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();
             }
         }
     }
-    let output = std::process::Command::new("uname")
+    let output = Command::new("uname")
         .arg("-n")
         .output()
         .expect("uname target identity");
@@ -158,27 +176,27 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     const OTHER: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3G";
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-journal-{}-{name}-{}",
-        std::process::id(),
+        process::id(),
         FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let target = dir.join("target");
-    std::fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&target).unwrap();
     restrict_tree(&dir, &target);
     let text = format!(
         "[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
         target.display().to_string()
     );
     let (config, inventory) = Inventory::from_toml(&text).unwrap();
-    let id = spacedeck::job::JobId::parse(JOB).unwrap();
-    let root = spacedeck::job::StateRoot::under(target.to_str().unwrap(), &local_machine_id());
-    let job_dir = std::path::PathBuf::from(root.job_dir(&id));
-    std::fs::create_dir_all(&job_dir).unwrap();
+    let id = JobId::parse(JOB).unwrap();
+    let root = StateRoot::under(target.to_str().unwrap(), &local_machine_id());
+    let job_dir = PathBuf::from(root.job_dir(&id));
+    fs::create_dir_all(&job_dir).unwrap();
     restrict_tree(&dir, &job_dir);
-    std::fs::write(
+    fs::write(
         job_dir.join("meta.json"),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "job_id": JOB,
             "host": "target",
             "owner": "me",
@@ -188,12 +206,12 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
         .to_string(),
     )
     .unwrap();
-    std::fs::write(job_dir.join("status"), "exited:3\n").unwrap();
-    std::fs::write(job_dir.join("result_line"), "result: 0.5\n").unwrap();
+    fs::write(job_dir.join("status"), "exited:3\n").unwrap();
+    fs::write(job_dir.join("result_line"), "result: 0.5\n").unwrap();
     let line = |event: &str, job: &str| {
         format!(r#"{{"schema":"spacedeck/lifecycle-v1","event":"{event}","job_id":"{job}"}}"#)
     };
-    std::fs::write(
+    fs::write(
         job_dir.join("events.jsonl"),
         [
             line("supervisor_started", JOB),
@@ -210,7 +228,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
-        Arc::new(spacedeck::transport::LocalTransport::new()),
+        Arc::new(LocalTransport::new()),
         PlanStore::at(dir.join("plans")),
         None,
         None,
@@ -231,9 +249,9 @@ work = ["h[1-6]"]
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-expired-{}-{name}-{serial}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
     let transport = CountingTransport {
         calls: Arc::clone(&calls),
@@ -260,9 +278,9 @@ tags = ["gpu"]
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-free-{}-{name}-{serial}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
     let transport = CountingTransport {
         calls: Arc::clone(&calls),
@@ -282,12 +300,12 @@ tags = ["gpu"]
 fn expire_plan(deck: &Spacedeck, token: &str) {
     let path = deck.plans().path().join(format!("{token}.json"));
     let mut stored: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("the preview stored a plan")).unwrap();
+        serde_json::from_slice(&fs::read(&path).expect("the preview stored a plan")).unwrap();
     stored["expires_at"] = serde_json::json!(0);
-    std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
 }
 
-fn deck_with_dir(name: &str) -> (Spacedeck, std::path::PathBuf) {
+fn deck_with_dir(name: &str) -> (Spacedeck, PathBuf) {
     // Six hosts, so the default autoconfirm limit of two is exceeded and the
     // plan gate is exercised.
     let text = r#"
@@ -300,11 +318,9 @@ work = ["h[1-6]"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-http-{}-{name}-{serial}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-http-{}-{name}-{serial}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     // An audit log inside the fixture's own directory, never the operator's.
     // These tests used to reach `AuditLog::discover()` through the constructor
     // and append four records per run to `~/.local/state/spacedeck/audit.jsonl`
@@ -323,7 +339,7 @@ work = ["h[1-6]"]
 }
 
 async fn call(deck: Spacedeck, request: Request<Body>) -> (StatusCode, serde_json::Value) {
-    let response = router(deck, TOKEN.to_owned())
+    let response = http::router(deck, TOKEN.to_owned())
         .oneshot(request)
         .await
         .unwrap();
@@ -341,15 +357,11 @@ async fn call_two_token(
     deck: Spacedeck,
     request: Request<Body>,
 ) -> (StatusCode, serde_json::Value) {
-    let response = spacedeck_server::http::router_with_tokens(
-        deck,
-        TOKEN.to_owned(),
-        Some(READONLY.to_owned()),
-        None,
-    )
-    .oneshot(request)
-    .await
-    .unwrap();
+    let response =
+        http::router_with_tokens(deck, TOKEN.to_owned(), Some(READONLY.to_owned()), None)
+            .oneshot(request)
+            .await
+            .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
@@ -536,7 +548,7 @@ async fn a_route_records_itself_under_the_server_face() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    let records: Vec<serde_json::Value> = std::fs::read_to_string(&dir)
+    let records: Vec<serde_json::Value> = fs::read_to_string(&dir)
         .unwrap_or_default()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -548,7 +560,7 @@ async fn a_route_records_itself_under_the_server_face() {
 
 /// A six-host counting fleet with an audit trail of its own, so a record
 /// made through one route can be replayed through another.
-fn recording_counting_deck(name: &str) -> (Spacedeck, std::path::PathBuf, Arc<AtomicUsize>) {
+fn recording_counting_deck(name: &str) -> (Spacedeck, PathBuf, Arc<AtomicUsize>) {
     let (config, inventory) = Inventory::from_toml(
         "[hosts.\"h[1-6]\"]\naddr = \"h[1-6].example\"\n\n[groups]\nwork = [\"h[1-6]\"]\n",
     )
@@ -562,7 +574,7 @@ fn recording_counting_deck(name: &str) -> (Spacedeck, std::path::PathBuf, Arc<At
         Arc::new(CountingTransport {
             calls: Arc::clone(&calls),
         }),
-        PlanStore::at(dir.clone()),
+        PlanStore::at(dir),
         Some(AuditLog::at(audit.clone())),
         None,
         None,
@@ -578,7 +590,7 @@ fn recording_counting_deck(name: &str) -> (Spacedeck, std::path::PathBuf, Arc<At
 async fn a_recorded_run_replays_over_http_behind_the_plan_gate() {
     let (deck, audit, calls) = recording_counting_deck("replay");
     let records = || -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&audit)
+        fs::read_to_string(&audit)
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -758,7 +770,7 @@ async fn a_router_built_with_no_token_answers_nothing() {
         ),
         ("/api/v1/plans", get("/api/v1/plans", Some(""))),
     ] {
-        let response = router(deck("empty-token"), String::new())
+        let response = http::router(deck("empty-token"), String::new())
             .oneshot(request)
             .await
             .unwrap();
@@ -812,7 +824,7 @@ async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
         ))
         .unwrap()
         .expect("three hosts is past the autoconfirm limit, so this mints a plan");
-    let token = plan.plan_token.clone();
+    let token = plan.plan_token;
 
     // The same token, a different command.
     let substituted = serde_json::json!({"command": ["echo", "SUBSTITUTED"]});
@@ -821,7 +833,7 @@ async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
     assert_eq!(refused.kind, spacedeck_server::FaceErrorKind::Refused);
     // Coded, so an agent can tell "your token was wrong" from "the fleet is
     // wrong" without reading the sentence.
-    assert_eq!(refused.code, spacedeck::contract::ErrorCode::PlanRefused);
+    assert_eq!(refused.code, ErrorCode::PlanRefused);
 
     // And it is spent: offering it for the *right* call afterwards fails too.
     // Keeping it would let a caller try variations until one is accepted,
@@ -850,7 +862,7 @@ async fn a_plan_token_confirms_the_call_it_was_minted_for() {
         ))
         .unwrap()
         .expect("mints a plan");
-    let token = plan.plan_token.clone();
+    let token = plan.plan_token;
 
     // `None` means "proceed": the plan matched, so the call executes.
     assert!(
@@ -880,16 +892,16 @@ async fn the_jobs_endpoint_sends_the_fields_its_own_client_reads() {
     // The rows, asserted against the builder the handler uses rather than
     // against a live fleet: every key `HttpOps` reads is in a populated row.
     let source = include_str!("../src/http.rs");
-    assert!(source.contains(".map(spacedeck::listing::JobRecord::to_json)"));
-    let row = spacedeck::listing::JobRecord {
+    assert!(source.contains(".map(JobRecord::to_json)"));
+    let row = JobRecord {
         host: "edge".to_owned(),
-        job_id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").expect("fixture id"),
-        run_id: Some(spacedeck::run::RunId::parse("c".repeat(64)).expect("fixture run id")),
+        job_id: JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").expect("fixture id"),
+        run_id: Some(RunId::parse("c".repeat(64)).expect("fixture run id")),
         run_id_error: Some("run_id_mismatch".to_owned()),
         tag: Some("train".to_owned()),
         manifest_id: Some("sweep".to_owned()),
         gang_id: Some("g1".to_owned()),
-        status: spacedeck::job::JobStatus::Running,
+        status: JobStatus::Running,
         liveness_error: Some("process_group_liveness_unknown".to_owned()),
     }
     .to_json();
@@ -945,7 +957,7 @@ async fn a_sessions_listing_no_host_answered_names_its_hosts() {
 /// `locked`, which refuses the credentials: a fleet that answers in part, with
 /// each failure's sentence known in advance.
 struct PartlyReachable {
-    local: spacedeck::transport::LocalTransport,
+    local: LocalTransport,
 }
 
 impl Transport for PartlyReachable {
@@ -966,7 +978,7 @@ impl Transport for PartlyReachable {
             },
             _ => return self.local.exec(host, command, stdin),
         };
-        Box::pin(std::future::ready(Err(refused)))
+        Box::pin(future::ready(Err(refused)))
     }
 }
 
@@ -986,7 +998,7 @@ fn partly_reachable_deck(name: &str) -> Spacedeck {
         config,
         inventory,
         Arc::new(PartlyReachable {
-            local: spacedeck::transport::LocalTransport::new(),
+            local: LocalTransport::new(),
         }),
         PlanStore::at(dir.join("plans")),
         Some(AuditLog::at(dir.join("audit.jsonl"))),
@@ -1076,8 +1088,8 @@ work = ["h[1-6]"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-http-sync-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-http-sync-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let deck = Spacedeck::new(
         config,
         inventory,
@@ -1127,9 +1139,9 @@ to = "@work:/tmp/spacedeck-watch-route"
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-watch-route-{}-{serial}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
     let deck = Spacedeck::new_with_transport(
         config,
@@ -1258,7 +1270,7 @@ async fn a_submit_plan_exposes_safe_matrix_and_shell_command_previews() {
     );
     let (mut config, inventory) = Inventory::from_toml(&text).unwrap();
     config.token_authority =
-        Some(TokenAuthority::new("h1", local_machine_id(), "http-submit-previews").unwrap());
+        Some(TokenAuthority::try_new("h1", local_machine_id(), "http-submit-previews").unwrap());
     let transport = HostTransport::from_ssh(SshTransport::new(
         SshConfigFile::default(),
         "spacedeck-fixture".to_owned(),
@@ -1398,8 +1410,8 @@ async fn an_http_local_sync_and_copy_plans_use_bare_paths_without_ssh() {
     let make_deck = || {
         let (config, inventory) = Inventory::from_toml(&text).unwrap();
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-http-local-sync-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+            .join(format!("spacedeck-http-local-sync-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         Spacedeck::new(
             config,
             inventory,
@@ -1547,10 +1559,10 @@ async fn an_http_run_plan_confirms_through_the_cli_approval_shape() {
     let hosts = deck.hosts("@work").expect("the fixture host set resolves");
     let names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
     let script = spacedeck::Script::new(["true"]);
-    let options = spacedeck::exec::RunOptions::for_commands(&deck.config().defaults);
+    let options = RunOptions::for_commands(&deck.config().defaults);
     let identities = hosts
         .iter()
-        .map(|host| spacedeck::transport::Transport::approval_identity(deck.transport(), host))
+        .map(|host| transport::Transport::approval_identity(deck.transport(), host))
         .collect::<Result<Vec<_>, _>>()
         .expect("the fixture transport resolves identities");
     let request = spacedeck::plan::Gate {
@@ -1611,7 +1623,7 @@ async fn the_audit_trail_a_test_writes_is_the_fixture_s_and_not_the_operator_s()
         "a test must never be able to write to {}",
         path.display()
     );
-    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    let before = fs::read_to_string(&path).unwrap_or_default();
 
     let request = Request::builder()
         .uri("/api/v1/run")
@@ -1625,7 +1637,7 @@ async fn the_audit_trail_a_test_writes_is_the_fixture_s_and_not_the_operator_s()
     let (status, _) = call(deck, request).await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
-    let after = std::fs::read_to_string(&path).unwrap_or_default();
+    let after = fs::read_to_string(&path).unwrap_or_default();
     assert!(
         after.len() > before.len(),
         "the plan-gate record went somewhere, and it should be here"
@@ -1677,7 +1689,7 @@ async fn a_plan_record_and_a_completed_record_identify_the_same_call() {
         ))
         .unwrap()
         .expect("three hosts is past the autoconfirm limit");
-    let token = plan.plan_token.clone();
+    let token = plan.plan_token;
     assert!(
         deck.gate(&gate_of("run", Some(&token), "run", &hosts, payload))
             .unwrap()
@@ -1685,7 +1697,7 @@ async fn a_plan_record_and_a_completed_record_identify_the_same_call() {
         "the token confirms the call it was minted for"
     );
 
-    let text = std::fs::read_to_string(&path).expect("two records were written");
+    let text = fs::read_to_string(&path).expect("two records were written");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "one plan, one confirmation: {text}");
     assert_eq!(
@@ -1838,7 +1850,7 @@ async fn the_mcp_mount_admits_its_own_origin_and_a_client_that_sends_none() {
     .enumerate()
     {
         let (status, body) = mcp_status(
-            router(deck(&format!("mcp-origin-ok-{n}")), TOKEN.to_owned()),
+            http::router(deck(&format!("mcp-origin-ok-{n}")), TOKEN.to_owned()),
             mcp_initialize(host, true, origins),
         )
         .await;
@@ -1866,7 +1878,7 @@ async fn the_mcp_mount_refuses_another_sites_origin_whatever_the_token() {
     .enumerate()
     {
         let (status, body) = mcp_status(
-            router(deck(&format!("mcp-origin-no-{n}")), TOKEN.to_owned()),
+            http::router(deck(&format!("mcp-origin-no-{n}")), TOKEN.to_owned()),
             mcp_initialize("localhost:7878", token, origins),
         )
         .await;
@@ -1884,16 +1896,9 @@ async fn the_mcp_mount_refuses_another_sites_origin_whatever_the_token() {
 async fn a_declared_origin_is_admitted_behind_a_proxy_that_rewrites_host() {
     // The proxy hands this listener `Host: 127.0.0.1:7878`, and the
     // browser's origin is the proxy's public name.
-    let declared = || {
-        vec![
-            "https://edge.example"
-                .parse::<spacedeck_server::http::McpOrigin>()
-                .unwrap(),
-        ]
-    };
-    let served = |name: &str| {
-        spacedeck_server::http::router_with_mcp_origins(deck(name), TOKEN.to_owned(), declared())
-    };
+    let declared = || vec!["https://edge.example".parse::<McpOrigin>().unwrap()];
+    let served =
+        |name: &str| http::router_with_mcp_origins(deck(name), TOKEN.to_owned(), declared());
     let (status, body) = mcp_status(
         served("mcp-origin-declared"),
         mcp_initialize("127.0.0.1:7878", true, &["https://Edge.Example"]),
@@ -1957,7 +1962,7 @@ async fn the_mcp_mount_needs_the_token_too() {
         .header("Accept", "application/json, text/event-stream")
         .body(Body::from(body))
         .unwrap();
-    let response = router(deck("mcp-auth"), TOKEN.to_owned())
+    let response = http::router(deck("mcp-auth"), TOKEN.to_owned())
         .oneshot(authenticated)
         .await
         .unwrap();
@@ -1982,7 +1987,7 @@ async fn the_cockpit_shell_is_public_and_the_api_is_not() {
         ("/icon.svg", "image/svg+xml"),
         ("/sw.js", "text/javascript"),
     ] {
-        let response = router(deck("shell"), TOKEN.to_owned())
+        let response = http::router(deck("shell"), TOKEN.to_owned())
             .oneshot(get(path, None))
             .await
             .unwrap();
@@ -2014,7 +2019,7 @@ async fn the_cockpit_shell_is_public_and_the_api_is_not() {
 /// which device it is on.
 #[tokio::test]
 async fn the_shell_gives_a_phone_a_keyboard_and_a_keypad() {
-    let response = router(deck("touch"), TOKEN.to_owned())
+    let response = http::router(deck("touch"), TOKEN.to_owned())
         .oneshot(get("/", None))
         .await
         .unwrap();
@@ -2058,7 +2063,7 @@ async fn the_shell_carries_the_eink_theme_the_design_promises() {
     let (status, _) = call(deck("eink"), get("/health", None)).await;
     assert_eq!(status, StatusCode::OK);
 
-    let response = router(deck("eink-page"), TOKEN.to_owned())
+    let response = http::router(deck("eink-page"), TOKEN.to_owned())
         .oneshot(get("/", None))
         .await
         .unwrap();
@@ -2079,7 +2084,7 @@ async fn the_shell_carries_the_eink_theme_the_design_promises() {
 async fn the_service_worker_never_caches_fleet_state() {
     // A cockpit showing yesterday's host list from disk is worse than one that
     // says it is offline: the whole point of the screen is that it is current.
-    let response = router(deck("sw"), TOKEN.to_owned())
+    let response = http::router(deck("sw"), TOKEN.to_owned())
         .oneshot(get("/sw.js", None))
         .await
         .unwrap();
@@ -2121,11 +2126,11 @@ async fn the_service_worker_never_caches_fleet_state() {
 
 #[tokio::test]
 async fn the_bundle_is_served_only_when_one_was_built() {
-    use spacedeck_server::http::router_with_cockpit;
+    use spacedeck_server::http;
 
     // Without a bundle directory the routes are simply absent, and the shell's
     // own text is what tells a visitor why.
-    let response = router(deck("no-bundle"), TOKEN.to_owned())
+    let response = http::router(deck("no-bundle"), TOKEN.to_owned())
         .oneshot(get("/cockpit.js", None))
         .await
         .unwrap();
@@ -2133,19 +2138,19 @@ async fn the_bundle_is_served_only_when_one_was_built() {
 
     // With one, they are there and public — a bundle is code, not fleet data,
     // and a page that cannot load its own script has nothing to ask a token for.
-    let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-bundle-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("cockpit.js"), "export default async () => {};").unwrap();
-    std::fs::write(dir.join("cockpit_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    let dir =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-bundle-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("cockpit.js"), "export default async () => {};").unwrap();
+    fs::write(dir.join("cockpit_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
 
-    let response = router_with_cockpit(deck("bundle"), TOKEN.to_owned(), Some(dir.clone()))
+    let response = http::router_with_cockpit(deck("bundle"), TOKEN.to_owned(), Some(dir.clone()))
         .oneshot(get("/cockpit.js", None))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2182,7 +2187,7 @@ async fn the_served_page_still_carries_the_touch_input_a_phone_needs() {
     // spent months saying they did not exist. Nothing covered them: the only
     // thing that would have caught their deletion is a person holding a phone.
     // This is the cheapest test that fails instead.
-    let response = spacedeck_server::http::router(deck("shell-page"), TOKEN.to_owned())
+    let response = http::router(deck("shell-page"), TOKEN.to_owned())
         .oneshot(get("/", None))
         .await
         .unwrap();
@@ -2365,7 +2370,7 @@ async fn the_trail_says_which_token_acted() {
     let (status, body) = call_two_token(deck, request).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
-    let text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    let text = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
     let record: serde_json::Value =
         serde_json::from_str(text.lines().next_back().unwrap()).unwrap();
     assert_eq!(record["token"], "full", "{record}");
@@ -2396,10 +2401,7 @@ impl Transport for UnreachableTransport {
 
 /// A deck over the six-host fleet with the given transport and its own
 /// scratch directory, with a usage counter and an audit log inside it.
-fn deck_counting_usage(
-    name: &str,
-    transport: Arc<dyn Transport>,
-) -> (Spacedeck, std::path::PathBuf) {
+fn deck_counting_usage(name: &str, transport: Arc<dyn Transport>) -> (Spacedeck, PathBuf) {
     let text = r#"
 [hosts."h[1-6]"]
 addr = "h[1-6].example"
@@ -2412,16 +2414,16 @@ work = ["h[1-6]"]
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-usage-{}-{name}-{serial}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
         transport,
         PlanStore::at(dir.join("plans")),
         Some(AuditLog::at(dir.join("audit.jsonl"))),
-        Some(spacedeck::usage::UsageCounter::at(dir.join("usage.tsv"))),
+        Some(UsageCounter::at(dir.join("usage.tsv"))),
         None,
     );
     (deck, dir)
@@ -2460,8 +2462,8 @@ impl Transport for LocalAuthorityCountingTransport {
     fn wire_command_for<'a>(
         &'a self,
         host: &'a spacedeck::Host,
-        wire: &'a spacedeck::render::WireCommand,
-    ) -> BoxFuture<'a, Result<spacedeck::render::WireCommand, TransportError>> {
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
         if host.local {
             self.local.wire_command_for(host, wire)
         } else {
@@ -2472,10 +2474,7 @@ impl Transport for LocalAuthorityCountingTransport {
 
 /// The six fake operational hosts keep their counting behavior; the separate
 /// authority host is genuinely local and has a private state root.
-fn deck_counting_usage_with_authority(
-    name: &str,
-    calls: Arc<AtomicUsize>,
-) -> (Spacedeck, std::path::PathBuf) {
+fn deck_counting_usage_with_authority(name: &str, calls: Arc<AtomicUsize>) -> (Spacedeck, PathBuf) {
     let dir = private_fixture_dir(&format!("usage-authority-{name}"));
     let state_root = private_fixture_subdir(&dir, "authority-state");
     let text = format!(
@@ -2484,7 +2483,7 @@ fn deck_counting_usage_with_authority(
     );
     let (mut config, inventory) = Inventory::from_toml(&text).unwrap();
     config.token_authority = Some(
-        TokenAuthority::new(
+        TokenAuthority::try_new(
             "authority",
             local_machine_id(),
             format!("http-usage-{name}"),
@@ -2505,15 +2504,15 @@ fn deck_counting_usage_with_authority(
         Arc::new(transport),
         PlanStore::at(dir.join("plans")),
         Some(AuditLog::at(dir.join("audit.jsonl"))),
-        Some(spacedeck::usage::UsageCounter::at(dir.join("usage.tsv"))),
+        Some(UsageCounter::at(dir.join("usage.tsv"))),
         None,
     );
     (deck, dir)
 }
 
 /// The usage file's lines as `(face, verb)` pairs, in file order.
-fn usage_lines(dir: &std::path::Path) -> Vec<(String, String)> {
-    std::fs::read_to_string(dir.join("usage.tsv"))
+fn usage_lines(dir: &Path) -> Vec<(String, String)> {
+    fs::read_to_string(dir.join("usage.tsv"))
         .unwrap_or_default()
         .lines()
         .map(|line| {
@@ -2579,10 +2578,10 @@ async fn each_http_call_counts_exactly_once_under_the_server_face() {
 
     // The event stream is an upgrade, so it is driven over a real socket: the
     // token as the first frame, one frame read, then dropped.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router(deck, TOKEN.to_owned())).await;
+        let _ = axum::serve(listener, http::router(deck, TOKEN.to_owned())).await;
     });
     {
         use futures::{SinkExt as _, StreamExt as _};
@@ -2590,11 +2589,8 @@ async fn each_http_call_counts_exactly_once_under_the_server_face() {
             tokio_tungstenite::connect_async(format!("ws://{bound}/api/v1/events"))
                 .await
                 .unwrap();
-        socket
-            .send(tokio_tungstenite::tungstenite::Message::Text(TOKEN.into()))
-            .await
-            .unwrap();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+        socket.send(Message::Text(TOKEN.into())).await.unwrap();
+        let first = time::timeout(Duration::from_secs(10), socket.next())
             .await
             .expect("a frame within ten seconds")
             .expect("a frame")
@@ -2662,7 +2658,7 @@ async fn a_ping_is_a_fresh_round_trip_that_says_whether_to_retry() {
         assert!(body["error"].is_string(), "{body}");
         // The failure body is the same `Ping` answer as the success body,
         // schema and all, rather than a hand-built object that could drift.
-        assert_eq!(body["schema"], spacedeck::contract::SCHEMA, "{body}");
+        assert_eq!(body["schema"], contract::SCHEMA, "{body}");
         // A failure is timed too, so a slow refusal reads as one.
         assert!(body["elapsed_ms"].is_number(), "{body}");
         assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{body}");
@@ -2693,9 +2689,9 @@ pair = ["h1", "h2"]
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-http-sync-narrow-{}-{serial}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
     let deck = Spacedeck::new_with_transport(
         config,
@@ -2791,7 +2787,7 @@ async fn a_job_detail_carries_its_lifecycle_journal_and_counts_what_it_could_not
     job_diagnostics_fixture::assert_tail(&body);
 }
 
-async fn assert_http_log_sizes(fixture: &log_bounds_fixture::StoredLogJob, ceiling: u64) {
+async fn assert_http_log_sizes(fixture: &StoredLogJob, ceiling: u64) {
     let expected_ceiling = usize::try_from(ceiling).expect("core log ceiling fits usize");
     let cases = [
         ("default", None, 64 * 1024),
@@ -2854,7 +2850,7 @@ async fn assert_http_log_sizes(fixture: &log_bounds_fixture::StoredLogJob, ceili
     }
 }
 
-async fn assert_http_log_continuations(fixture: &log_bounds_fixture::StoredLogJob, ceiling: u64) {
+async fn assert_http_log_continuations(fixture: &StoredLogJob, ceiling: u64) {
     let (status, first) = call(
         fixture.deck.clone(),
         get(
@@ -2932,7 +2928,7 @@ async fn job_logs_clamps_requested_bytes() {
     let fixture = log_bounds_fixture::stored_log_job("http");
     assert!(fixture.stdout_bytes > 1024 * 1024);
     assert!(fixture.stderr_bytes > 1024 * 1024);
-    let ceiling = spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES;
+    let ceiling = jobs::LOG_FOLLOW_CHUNK_BYTES;
     assert_http_log_sizes(&fixture, ceiling).await;
     assert_http_log_continuations(&fixture, ceiling).await;
     fixture.cleanup();
@@ -3009,7 +3005,7 @@ async fn every_refusal_under_the_api_is_json_with_a_code() {
         ),
     ];
     for (what, request, status, code) in cases {
-        let response = router(deck("refusal-json"), TOKEN.to_owned())
+        let response = http::router(deck("refusal-json"), TOKEN.to_owned())
             .oneshot(request)
             .await
             .unwrap();
@@ -3071,7 +3067,7 @@ async fn the_listener_refusals_carry_codes_and_the_shell_is_untouched() {
     assert!(!dir.exists(), "refusal created plan-store state");
 
     // Outside `/api/v1` nothing changes: the shell's 404 is not the API's.
-    let response = router(deck("refusal-shell"), TOKEN.to_owned())
+    let response = http::router(deck("refusal-shell"), TOKEN.to_owned())
         .oneshot(get("/nope", None))
         .await
         .unwrap();
@@ -3241,7 +3237,7 @@ async fn every_get_route_refuses_an_unknown_query_key() {
         assert_eq!(body["code"], "invalid_arguments", "{path}: {body}");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{path} asked a host");
     }
-    let response = router(deck("get-bogus-shell"), TOKEN.to_owned())
+    let response = http::router(deck("get-bogus-shell"), TOKEN.to_owned())
         .oneshot(get("/?bogus=1", None))
         .await
         .unwrap();
@@ -3317,17 +3313,17 @@ async fn a_wrong_method_is_405_before_its_query_is_read() {
 /// Restricts every directory from `leaf` up to `root` to 0700, so the fixture
 /// does not depend on the process umask: target state refuses group-writable
 /// path components.
-fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
+fn restrict_tree(root: &Path, leaf: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     for dir in leaf.ancestors().take_while(|dir| dir.starts_with(root)) {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
     }
 }
 
 /// Seconds into the current UTC day, and today's weekday with Monday zero.
 fn utc_now() -> (u64, usize) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let secs = SystemTime::now()
+        .duration_since(std_time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     // 1970-01-01 was a Thursday.
@@ -3353,7 +3349,7 @@ fn utc_window(from: i64, to: i64) -> serde_json::Value {
 /// free, so the name decides, and `p3` is reserved today. With
 /// `reserve_p1`, `p1` is reserved as well and the same pick chooses `p2`.
 /// Two decks over one directory share its plan store and audit log.
-fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
+fn pick_deck(dir: &Path, reserve_p1: bool) -> Spacedeck {
     use std::fmt::Write as _;
 
     // A reservation names the days the host is open to a broad set, so two
@@ -3368,7 +3364,7 @@ fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
     let mut text = String::new();
     for name in ["p1", "p2", "p3"] {
         let root = dir.join(format!("{name}-state"));
-        std::fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         write!(
             text,
             "[hosts.{name}]\naddr = \"{name}.example\"\nslots = 1\nstate_root = {:?}\n",
@@ -3384,7 +3380,7 @@ fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
     Spacedeck::new_with_transport(
         config,
         inventory,
-        Arc::new(spacedeck::transport::LocalTransport::new()),
+        Arc::new(LocalTransport::new()),
         PlanStore::at(dir.join("plans")),
         Some(AuditLog::at(dir.join("audit.jsonl"))),
         None,
@@ -3393,8 +3389,8 @@ fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
 }
 
 /// The audit records under `dir`, oldest first.
-fn audit_records(dir: &std::path::Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(dir.join("audit.jsonl"))
+fn audit_records(dir: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(dir.join("audit.jsonl"))
         .unwrap_or_default()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -3502,7 +3498,7 @@ async fn an_http_picked_run_names_its_choice_and_binds_policy_and_host_to_its_pl
             .all(|record| record["picked"] == true),
         "{trail:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A pick's malformed keys, and a policy key without `pick`, are refused as
@@ -3605,8 +3601,8 @@ async fn an_http_pick_refuses_bad_keys_and_a_closed_window_without_contacting_a_
         audit_records(&dir)
     );
     assert!(
-        std::fs::read_dir(dir.join("plans")).map_or(true, |mut entries| entries.next().is_none()),
+        fs::read_dir(dir.join("plans")).map_or(true, |mut entries| entries.next().is_none()),
         "a refused pick left a plan"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }

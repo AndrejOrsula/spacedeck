@@ -10,6 +10,8 @@ use super::{
     MAX_RUN_RECORD_BYTES, RunAuthorityPin, RunBackend, RunId, RunPermit, RunPermitState, RunRecord,
     RunReleaseEvidence, RunReserveResult,
 };
+use crate::job::JobId;
+use crate::token;
 
 fn job_id(ordinal: u32) -> String {
     format!("sd-01J{ordinal:023}")
@@ -17,7 +19,7 @@ fn job_id(ordinal: u32) -> String {
 
 fn observation(run: &RunRecord, job_id: &str, status: JobStatus) -> JobObservation {
     JobObservation {
-        id: crate::job::JobId::parse(job_id).unwrap(),
+        id: JobId::parse(job_id).unwrap(),
         status,
         pgid: None,
         group_alive: false,
@@ -35,8 +37,10 @@ fn observation(run: &RunRecord, job_id: &str, status: JobStatus) -> JobObservati
 
 fn record(cap: usize) -> RunRecord {
     let candidates = vec![
-        SubmissionCandidateHost::new("host-a", "a.example:22", "machine-a", "/state/a").unwrap(),
-        SubmissionCandidateHost::new("host-b", "b.example:22", "machine-b", "/state/b").unwrap(),
+        SubmissionCandidateHost::try_new("host-a", "a.example:22", "machine-a", "/state/a")
+            .unwrap(),
+        SubmissionCandidateHost::try_new("host-b", "b.example:22", "machine-b", "/state/b")
+            .unwrap(),
     ];
     let authority = RunAuthorityPin {
         namespace: "fleet".to_owned(),
@@ -57,7 +61,7 @@ fn record(cap: usize) -> RunRecord {
         log_cap_bytes: 4096,
         env_passthrough: Vec::new(),
     };
-    RunRecord::new(
+    RunRecord::try_new(
         RunId::parse("b".repeat(64)).unwrap(),
         "sweep",
         ManifestKind::Matrix,
@@ -269,12 +273,12 @@ fn run_sidecar_encoding_and_decoding_enforce_byte_ceilings() {
 
     let mut large = record(2);
     large.candidates.clear();
-    let address = "a".repeat(crate::token::MAX_AUTHORITY_COMPONENT_BYTES * 4);
-    let machine = "m".repeat(crate::token::MAX_AUTHORITY_COMPONENT_BYTES);
+    let address = "a".repeat(token::MAX_AUTHORITY_COMPONENT_BYTES * 4);
+    let machine = "m".repeat(token::MAX_AUTHORITY_COMPONENT_BYTES);
     let root = format!("/{}", "s".repeat(1000));
     for index in 0..MAX_SUBMISSION_HOSTS {
         large.candidates.push(
-            SubmissionCandidateHost::new(
+            SubmissionCandidateHost::try_new(
                 format!("host-{index}"),
                 address.clone(),
                 machine.clone(),

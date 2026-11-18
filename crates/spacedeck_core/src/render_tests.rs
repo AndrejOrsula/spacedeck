@@ -4,13 +4,20 @@ use base64::Engine;
 
 use super::{
     DECODE_AND_RUN, RenderError, SCRIPT_CEILING, SCRIPT_ENV_VAR, SUPERVISION_DIRECTORY_PROOF,
-    Script, WireCommand, append_process_group_pair_probe, body_refusal, controller_script,
-    kill_script, sh_display, sh_quote, supervision_ack_path, supervision_broker_path,
-    supervision_control_path, supervision_controller_path, supervision_done_path,
-    supervision_events_path, supervision_exit_path, supervision_fallback_collector,
-    supervision_path, supervision_ready_path, supervision_state_path, supervision_wrapper,
-    supervision_wrapper_with_controller,
+    Script, WireCommand, sh_quote,
 };
+use crate::launch::Launch;
+use crate::manifest::{RenderedCommand, RenderedJob};
+use crate::{job, test_exec};
+use base64::engine::general_purpose;
+use std::ffi::OsStr;
+use std::fs::{OpenOptions, Permissions};
+use std::ops::Deref;
+use std::os::unix;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+use std::{env, fs, process, thread, time};
 
 /// A `{:?}` in a log or a panic message must not carry what the design keeps
 /// off every argv: secret values, the launch's stdin, a job's environment.
@@ -22,13 +29,13 @@ fn debug_forms_name_secrets_without_their_values() {
         argv: vec!["true".to_owned()],
         ..Script::default()
     };
-    let launch = crate::launch::Launch {
+    let launch = Launch {
         script: "true".to_owned(),
         stdin: SECRET.as_bytes().to_vec(),
     };
-    let job = crate::manifest::RenderedJob {
+    let job = RenderedJob {
         cwd: None,
-        command: crate::manifest::RenderedCommand::Argv(vec!["true".to_owned()]),
+        command: RenderedCommand::Argv(vec!["true".to_owned()]),
         env: [("TOKEN".to_owned(), SECRET.to_owned())].into(),
         tag: None,
     };
@@ -102,7 +109,7 @@ fn a_supervised_payload_keeps_its_own_exit_status_and_its_own_output() {
     // opt-in per command, and then the primary verb would still lie by
     // default.
     let tmp = private_tmp("status");
-    let token = format!("test{}", std::process::id());
+    let token = format!("test{}", process::id());
     let script =
         Script::new(["sh", "-c", "printf out; printf err >&2; exit 7"]).supervised(token.clone());
     let source = script.render().unwrap();
@@ -126,8 +133,8 @@ fn a_supervised_payload_keeps_its_own_exit_status_and_its_own_output() {
 #[test]
 fn a_supervised_body_keeps_set_e_and_reports_the_body_failure() {
     let tmp = private_tmp("body");
-    let token = format!("body{}", std::process::id());
-    let script = Script::from_body("printf before\nfalse\necho after").supervised(token.clone());
+    let token = format!("body{}", process::id());
+    let script = Script::from_body("printf before\nfalse\necho after").supervised(token);
     let source = script.render().unwrap();
     let out = Command::new("sh")
         .arg("-c")
@@ -143,9 +150,9 @@ fn a_supervised_body_keeps_set_e_and_reports_the_body_failure() {
 fn a_supervised_payload_records_events_at_their_named_path() {
     let token = format!(
         "journal{}{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     );
@@ -169,10 +176,7 @@ fn a_supervised_payload_records_events_at_their_named_path() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains(&format!(
-            "\"schema\":\"{}\"",
-            crate::job::LIFECYCLE_EVENT_SCHEMA
-        )),
+        stdout.contains(&format!("\"schema\":\"{}\"", job::LIFECYCLE_EVENT_SCHEMA)),
         "{stdout}"
     );
     assert!(
@@ -200,13 +204,13 @@ fn the_controller_uses_ps_for_group_identity_without_proc() {
     }
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-controller-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     let control = root.join("control");
     let ready = root.join("ready");
     let controller = root.join("controller");
@@ -215,8 +219,8 @@ fn the_controller_uses_ps_for_group_identity_without_proc() {
     let state = root.join("state");
     let events = root.join("events");
     let marker = root.join("child-finished");
-    let quote = |path: &std::path::Path| sh_quote(path.to_str().unwrap());
-    let body = controller_script()
+    let quote = |path: &Path| sh_quote(path.to_str().unwrap());
+    let body = super::controller_script()
         .replace(
             "SD_GROUP=$(sed 's/.*) //' \"/proc/$$/stat\" 2>/dev/null | cut -d' ' -f3)",
             "SD_GROUP=''",
@@ -243,12 +247,12 @@ fn the_controller_uses_ps_for_group_identity_without_proc() {
             "fallback-job",
             "0",
         ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let status = command.status().unwrap();
     assert!(status.success(), "{status:?}");
     assert!(marker.exists(), "controller left its process group early");
-    std::fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -257,7 +261,7 @@ fn the_kill_script_stops_a_supervised_payload_and_says_so() {
     // the client, then kill it the way a cancel does — through the token,
     // over a second connection, with nothing but the file to go on.
     let tmp = private_tmp("kill");
-    let token = format!("kill{}", std::process::id());
+    let token = format!("kill{}", process::id());
     let script = Script::new(["sh", "-c", "trap ':' TERM; sleep 30"]).supervised(token.clone());
     let source = script.render().unwrap();
     let mut child = Command::new("sh")
@@ -270,16 +274,16 @@ fn the_kill_script_stops_a_supervised_payload_and_says_so() {
     // Wait for the payload to record its group. It is a file write inside
     // a shell start-up, so it is quick, but not instant.
     let resolved = marker(&tmp, &token, "pg");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !resolved.exists() {
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the supervised payload never recorded its process group"
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
 
-    let kill = kill_script(&token, 1).unwrap();
+    let kill = super::kill_script(&token, 1).unwrap();
     let killed = Command::new("sh")
         .arg("-c")
         .arg(&kill)
@@ -311,19 +315,19 @@ fn a_controller_failure_before_kill_stays_indeterminate() {
         eprintln!("skipping: setsid is not installed");
         return;
     }
-    let token = format!("failure{}", std::process::id());
+    let token = format!("failure{}", process::id());
     let root = private_tmp("failure");
 
     // Stop the controller after it publishes kill_sent, before its KILL
     // syscall. The broker must not turn the resulting natural drain into a
     // false `killed` state.
-    let injected = controller_script().replacen(
+    let injected = super::controller_script().replacen(
         "kill -KILL 0 2>/dev/null || :",
         "exit 125\n        kill -KILL 0 2>/dev/null || :",
         1,
     );
-    assert_ne!(injected, controller_script());
-    let wrapper = supervision_wrapper_with_controller(
+    assert_ne!(injected, super::controller_script());
+    let wrapper = super::supervision_wrapper_with_controller(
         &token,
         "trap 'sleep 2; exit 0' TERM\nsleep 30",
         &injected,
@@ -338,39 +342,38 @@ fn a_controller_failure_before_kill_stays_indeterminate() {
         .unwrap();
 
     let path = |suffix: &str| marker(&root, &token, suffix);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while !path("ready").exists() {
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the injected controller never became ready"
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     let control = path("control");
     let temporary = marker(&root, &token, "control.tmp");
-    std::fs::write(
+    fs::write(
         &temporary,
         format!("SPACDECK_CONTROL_V2\nnonce={token}\nrequest=1\nop=cancel\ngrace=0\n"),
     )
     .unwrap();
-    std::fs::rename(&temporary, &control).unwrap();
+    fs::rename(&temporary, &control).unwrap();
 
-    while std::fs::read_to_string(path("state")).map_or(true, |state| state != "controller_lost\n")
-    {
+    while fs::read_to_string(path("state")).map_or(true, |state| state != "controller_lost\n") {
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the broker confirmed or failed to classify the injected controller loss"
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(125), "{status:?}");
     assert_eq!(
-        std::fs::read_to_string(path("state")).unwrap(),
+        fs::read_to_string(path("state")).unwrap(),
         "controller_lost\n"
     );
     assert!(
-        !std::fs::read_to_string(path("events"))
+        !fs::read_to_string(path("events"))
             .unwrap_or_default()
             .contains("\"event\":\"killed\"")
     );
@@ -382,17 +385,17 @@ fn a_process_group_marker_counts_only_once_its_line_is_complete() {
     let path = tmp.join("run.pg");
     assert_eq!(recorded_group(&path), None);
     for partial in ["", "4242", "\n"] {
-        std::fs::write(&path, partial).unwrap();
+        fs::write(&path, partial).unwrap();
         assert_eq!(recorded_group(&path), None, "{partial:?}");
     }
-    std::fs::write(&path, "4242\n").unwrap();
+    fs::write(&path, "4242\n").unwrap();
     assert_eq!(recorded_group(&path), Some(4242));
 }
 
 #[test]
 fn cancellation_still_reaches_a_descendant_after_the_leader_exits() {
     let tmp = private_tmp("leaderless");
-    let token = format!("leaderless{}", std::process::id());
+    let token = format!("leaderless{}", process::id());
     let script = Script::new(["sh", "-c", "sleep 30 & exit 0"]).supervised(token.clone());
     let source = script.render().unwrap();
     let mut child = Command::new("sh")
@@ -403,7 +406,7 @@ fn cancellation_still_reaches_a_descendant_after_the_leader_exits() {
         .unwrap();
 
     let resolved = marker(&tmp, &token, "pg");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let pgid = loop {
         // The payload's shell creates the marker before `printf` fills it,
         // so an existing file may still be empty.
@@ -411,21 +414,21 @@ fn cancellation_still_reaches_a_descendant_after_the_leader_exits() {
             break pgid;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the supervised payload never recorded its process group"
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     };
     let done = marker(&tmp, &token, "done");
     while !done.exists() {
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the foreground leader never finished"
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
 
-    let kill = kill_script(&token, 1).unwrap();
+    let kill = super::kill_script(&token, 1).unwrap();
     let killed = Command::new("sh")
         .arg("-c")
         .arg(&kill)
@@ -448,7 +451,7 @@ fn cancellation_still_reaches_a_descendant_after_the_leader_exits() {
 
 #[test]
 fn the_broker_accepts_its_killed_publication_as_terminal() {
-    let source = supervision_wrapper("broker-killed-test", "true").unwrap();
+    let source = super::supervision_wrapper("broker-killed-test", "true").unwrap();
     let snapshot = source
         .find("__sd_state_value=killed")
         .expect("the broker advances its local state snapshot");
@@ -460,10 +463,10 @@ fn the_broker_accepts_its_killed_publication_as_terminal() {
 
 #[test]
 fn a_token_that_could_end_a_quote_is_refused() {
-    assert!(supervision_path("../../etc/passwd").is_none());
-    assert!(supervision_path("a\"; rm -rf /; #").is_none());
-    assert!(supervision_path("").is_none());
-    assert!(supervision_path("abc-123_XYZ").is_some());
+    assert!(super::supervision_path("../../etc/passwd").is_none());
+    assert!(super::supervision_path("a\"; rm -rf /; #").is_none());
+    assert!(super::supervision_path("").is_none());
+    assert!(super::supervision_path("abc-123_XYZ").is_some());
 }
 
 #[test]
@@ -471,16 +474,16 @@ fn the_public_marker_paths_expand_into_the_account_directory() {
     let tmp = private_tmp("expand");
     let token = "expand-token";
     for (path, suffix) in [
-        (supervision_path(token), "pg"),
-        (supervision_control_path(token), "control"),
-        (supervision_controller_path(token), "controller"),
-        (supervision_ready_path(token), "ready"),
-        (supervision_ack_path(token), "ack"),
-        (supervision_done_path(token), "done"),
-        (supervision_state_path(token), "state"),
-        (supervision_exit_path(token), "exit"),
-        (supervision_events_path(token), "events"),
-        (supervision_broker_path(token), "broker"),
+        (super::supervision_path(token), "pg"),
+        (super::supervision_control_path(token), "control"),
+        (super::supervision_controller_path(token), "controller"),
+        (super::supervision_ready_path(token), "ready"),
+        (super::supervision_ack_path(token), "ack"),
+        (super::supervision_done_path(token), "done"),
+        (super::supervision_state_path(token), "state"),
+        (super::supervision_exit_path(token), "exit"),
+        (super::supervision_events_path(token), "events"),
+        (super::supervision_broker_path(token), "broker"),
     ] {
         let out = Command::new("sh")
             .arg("-c")
@@ -502,18 +505,18 @@ fn the_public_marker_paths_expand_into_the_account_directory() {
 /// shape the per-account directory without racing another test. Removal
 /// lives in `Drop` rather than at the end of each test, so a failing
 /// assertion does not leave a `spacedeck-render-*` directory behind.
-struct PrivateTmp(std::path::PathBuf);
+struct PrivateTmp(PathBuf);
 
-impl std::ops::Deref for PrivateTmp {
-    type Target = std::path::Path;
+impl Deref for PrivateTmp {
+    type Target = Path;
 
-    fn deref(&self) -> &std::path::Path {
+    fn deref(&self) -> &Path {
         &self.0
     }
 }
 
-impl AsRef<std::ffi::OsStr> for PrivateTmp {
-    fn as_ref(&self) -> &std::ffi::OsStr {
+impl AsRef<OsStr> for PrivateTmp {
+    fn as_ref(&self) -> &OsStr {
         self.0.as_os_str()
     }
 }
@@ -524,26 +527,26 @@ impl Drop for PrivateTmp {
 
         // A test may have made the directory unusual on purpose; give it
         // back an ordinary mode so removal is not refused.
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::set_permissions(&self.0, Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
 fn private_tmp(label: &str) -> PrivateTmp {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-render-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     // Explicitly private: under the common `umask 002` the directory would
     // be group-writable, which the launch rightly refuses as a parent.
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
     }
     PrivateTmp(root)
 }
@@ -555,24 +558,24 @@ fn effective_uid() -> String {
 }
 
 /// The per-account supervision directory under a test's `TMPDIR`.
-fn account_dir(tmp: &std::path::Path) -> std::path::PathBuf {
+fn account_dir(tmp: &Path) -> PathBuf {
     tmp.join(format!("spacedeck-{}", effective_uid()))
 }
 
 /// The process group a supervised run's `pg` marker records, once its
 /// whole line is written; `None` while the file is missing or partial.
-fn recorded_group(path: &std::path::Path) -> Option<u32> {
-    let text = std::fs::read_to_string(path).ok()?;
+fn recorded_group(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
     text.strip_suffix('\n')?.parse().ok()
 }
 
 /// Where one supervised-run marker lives under a test's `TMPDIR`.
-fn marker(tmp: &std::path::Path, token: &str, suffix: &str) -> std::path::PathBuf {
+fn marker(tmp: &Path, token: &str, suffix: &str) -> PathBuf {
     account_dir(tmp).join(format!("spacedeck-run-{token}.{suffix}"))
 }
 
-fn entries(dir: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
         .map(|read| {
             read.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
                 .collect()
@@ -583,7 +586,7 @@ fn entries(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// The `mktemp` siblings of the canonical account directory under `tmp`.
-fn fallback_dirs(tmp: &std::path::Path) -> Vec<String> {
+fn fallback_dirs(tmp: &Path) -> Vec<String> {
     let prefix = format!("spacedeck-{}.", effective_uid());
     entries(tmp)
         .into_iter()
@@ -606,7 +609,7 @@ const FALLBACK_MARKERS: [&str; 12] = [
     "outer",
 ];
 
-fn fallback_dir(tmp: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+fn fallback_dir(tmp: &Path, suffix: &str) -> PathBuf {
     tmp.join(format!("spacedeck-{}.{}", effective_uid(), suffix))
 }
 
@@ -625,17 +628,12 @@ fn process_alive(pid: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn write_terminal_fallback(
-    tmp: &std::path::Path,
-    suffix: &str,
-    token: &str,
-    state: &str,
-) -> std::path::PathBuf {
+fn write_terminal_fallback(tmp: &Path, suffix: &str, token: &str, state: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = fallback_dir(tmp, suffix);
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
     for marker_suffix in FALLBACK_MARKERS {
         let value = match marker_suffix {
             "pg" | "broker" | "controller" | "outer" => format!("{}\n", dead_pid()),
@@ -644,7 +642,7 @@ fn write_terminal_fallback(
             "exit" => "0\n".to_owned(),
             _ => String::new(),
         };
-        std::fs::write(
+        fs::write(
             dir.join(format!("spacedeck-run-{token}.{marker_suffix}")),
             value,
         )
@@ -653,10 +651,10 @@ fn write_terminal_fallback(
     dir
 }
 
-fn run_fallback_collector(tmp: &std::path::Path) -> std::process::Output {
+fn run_fallback_collector(tmp: &Path) -> Output {
     let source = format!(
         "set -e\n{SUPERVISION_DIRECTORY_PROOF}{}__sd_collect_fallbacks\n",
-        supervision_fallback_collector()
+        super::supervision_fallback_collector()
     );
     Command::new("sh")
         .arg("-c")
@@ -703,7 +701,7 @@ fn supervised_markers_live_in_a_private_per_account_directory() {
     );
 
     let dir = account_dir(&tmp);
-    let metadata = std::fs::symlink_metadata(&dir).unwrap();
+    let metadata = fs::symlink_metadata(&dir).unwrap();
     assert!(metadata.is_dir(), "{metadata:?}");
     assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
     // The run cleaned up its own markers and left the reusable directory.
@@ -721,7 +719,7 @@ fn supervised_markers_live_in_a_private_per_account_directory() {
 
 /// Runs a supervised script that would create `ran` under `tmp` and print
 /// the directory its markers live in, returning its output.
-fn run_supervised_marker_payload(tmp: &std::path::Path, token: &str) -> std::process::Output {
+fn run_supervised_marker_payload(tmp: &Path, token: &str) -> Output {
     let ran = sh_quote(tmp.join("ran").to_str().unwrap());
     let script = Script::from_body(format!(
         ": > {ran}\ndirname \"$(ls -d \"$TMPDIR\"/spacedeck-$(id -u)*/spacedeck-run-{token}.pg)\""
@@ -735,12 +733,7 @@ fn run_supervised_marker_payload(tmp: &std::path::Path, token: &str) -> std::pro
         .unwrap()
 }
 
-fn assert_supervision_refused(
-    tmp: &std::path::Path,
-    out: &std::process::Output,
-    token: &str,
-    reason: &str,
-) {
+fn assert_supervision_refused(tmp: &Path, out: &Output, token: &str, reason: &str) {
     assert_eq!(out.status.code(), Some(125), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -752,7 +745,7 @@ fn assert_supervision_refused(
 
 /// Asserts that a supervised run went ahead in a fresh `mktemp` sibling of
 /// an unusable canonical directory, and that the sibling is gone again.
-fn assert_supervised_in_a_fallback_directory(tmp: &std::path::Path, out: &std::process::Output) {
+fn assert_supervised_in_a_fallback_directory(tmp: &Path, out: &Output) {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(tmp.join("ran").exists(), "the payload never ran");
     let used = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -772,14 +765,14 @@ fn a_symlinked_account_directory_is_bypassed_not_written_into() {
     // writes into it and supervises from a private `mktemp` sibling.
     let tmp = private_tmp("symlinked");
     let elsewhere = tmp.join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, account_dir(&tmp)).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    unix::fs::symlink(&elsewhere, account_dir(&tmp)).unwrap();
 
     let out = run_supervised_marker_payload(&tmp, "symlinked-token");
     assert_supervised_in_a_fallback_directory(&tmp, &out);
     assert!(entries(&elsewhere).is_empty(), "{:?}", entries(&elsewhere));
     assert!(
-        std::fs::symlink_metadata(account_dir(&tmp))
+        fs::symlink_metadata(account_dir(&tmp))
             .unwrap()
             .file_type()
             .is_symlink()
@@ -795,13 +788,13 @@ fn a_group_or_other_writable_account_directory_is_bypassed_not_repaired() {
     for mode in [0o720, 0o702, 0o777] {
         let tmp = private_tmp("loose");
         let dir = account_dir(&tmp);
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(mode)).unwrap();
 
         let out = run_supervised_marker_payload(&tmp, "loose-token");
         assert_supervised_in_a_fallback_directory(&tmp, &out);
         assert!(entries(&dir).is_empty(), "{mode:o}: {:?}", entries(&dir));
-        let kept = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let kept = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(kept, mode, "the launch changed the directory mode");
     }
 }
@@ -813,7 +806,7 @@ fn a_world_writable_parent_without_the_sticky_bit_refuses_supervision() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = private_tmp("unsafe-parent");
-    std::fs::set_permissions(&*tmp, std::fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(&*tmp, Permissions::from_mode(0o777)).unwrap();
     let out = run_supervised_marker_payload(&tmp, "unsafe-parent-token");
     assert_supervision_refused(
         &tmp,
@@ -830,7 +823,7 @@ fn a_world_writable_parent_without_the_sticky_bit_refuses_supervision() {
     );
 
     // The sticky bit is what makes the shared `/tmp` usable at all.
-    std::fs::set_permissions(&*tmp, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    fs::set_permissions(&*tmp, Permissions::from_mode(0o1777)).unwrap();
     let out = run_supervised_marker_payload(&tmp, "sticky-parent-token");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
@@ -849,7 +842,7 @@ fn a_group_writable_parent_without_the_sticky_bit_is_accepted() {
 
     for mode in [0o707, 0o777] {
         let tmp = private_tmp(&format!("group-parent-{mode:o}"));
-        std::fs::set_permissions(&*tmp, std::fs::Permissions::from_mode(mode)).unwrap();
+        fs::set_permissions(&*tmp, Permissions::from_mode(mode)).unwrap();
         let out = run_supervised_marker_payload(&tmp, "group-parent-token");
         assert_supervision_refused(
             &tmp,
@@ -869,7 +862,7 @@ fn a_group_writable_parent_without_the_sticky_bit_is_accepted() {
     // Sticky, group-writable only, or private: accepted.
     for mode in [0o1777, 0o1775, 0o770, 0o775, 0o700] {
         let tmp = private_tmp(&format!("safe-parent-{mode:o}"));
-        std::fs::set_permissions(&*tmp, std::fs::Permissions::from_mode(mode)).unwrap();
+        fs::set_permissions(&*tmp, Permissions::from_mode(mode)).unwrap();
         let out = run_supervised_marker_payload(&tmp, "safe-parent-token");
         assert_eq!(out.status.code(), Some(0), "mode {mode:o}: {out:?}");
         assert_eq!(
@@ -887,9 +880,9 @@ fn a_pre_existing_marker_refuses_with_a_reason() {
     let tmp = private_tmp("marker-exists");
     let token = "marker-exists-token";
     let dir = account_dir(&tmp);
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(marker(&tmp, token, "events"), "").unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    fs::write(marker(&tmp, token, "events"), "").unwrap();
 
     let out = run_supervised_marker_payload(&tmp, token);
     assert_supervision_refused(&tmp, &out, token, "marker_exists");
@@ -902,7 +895,7 @@ fn a_host_without_setsid_refuses_with_a_reason_before_any_directory() {
 
     let tmp = private_tmp("no-setsid");
     let bin = tmp.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     // Only what runs before the `setsid` check; `sh` is started by path.
     for tool in ["id", "ls"] {
         let found = Command::new("sh")
@@ -910,9 +903,9 @@ fn a_host_without_setsid_refuses_with_a_reason_before_any_directory() {
             .output()
             .unwrap();
         let found = String::from_utf8(found.stdout).unwrap();
-        std::os::unix::fs::symlink(found.trim(), bin.join(tool)).unwrap();
+        unix::fs::symlink(found.trim(), bin.join(tool)).unwrap();
     }
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&bin, Permissions::from_mode(0o755)).unwrap();
     let ran = sh_quote(tmp.join("ran").to_str().unwrap());
     let script = Script::from_body(format!(": > {ran}")).supervised("no-setsid-token");
     let out = Command::new("/bin/sh")
@@ -936,14 +929,10 @@ fn a_host_without_setsid_refuses_with_a_reason_before_any_directory() {
 fn a_host_without_a_usable_id_refuses_supervision() {
     let tmp = private_tmp("no-id");
     let bin = tmp.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     let id = bin.join("id");
-    crate::test_exec::install_executable(&id, "#!/bin/sh\nexit 1\n");
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    test_exec::install_executable(&id, "#!/bin/sh\nexit 1\n");
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
     let ran = sh_quote(tmp.join("ran").to_str().unwrap());
     let script = Script::from_body(format!(": > {ran}")).supervised("no-id-token");
     let out = Command::new("sh")
@@ -968,7 +957,7 @@ fn a_symlinked_control_file_is_blocked_and_the_run_completes() {
     let tmp = private_tmp("control-link");
     let token = "control-link-token";
     let target = tmp.join("target");
-    std::fs::write(
+    fs::write(
         &target,
         format!("SPACDECK_CONTROL_V2\nnonce={token}\nrequest=1\nop=cancel\ngrace=0\n"),
     )
@@ -1004,20 +993,20 @@ fn a_symlinked_control_file_is_blocked_and_the_run_completes() {
 /// siblings — one a symlink, one mode 0777 — each holding a ready marker.
 ///
 /// Returns the directories a cancel frame must never be written into.
-fn plant_hostile_candidates(tmp: &std::path::Path, token: &str) -> Vec<std::path::PathBuf> {
+fn plant_hostile_candidates(tmp: &Path, token: &str) -> Vec<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let ready = format!("spacedeck-run-{token}.ready");
     let linked = tmp.join("elsewhere");
-    std::fs::create_dir(&linked).unwrap();
-    std::fs::write(linked.join(&ready), "ready\n").unwrap();
-    std::os::unix::fs::symlink(&linked, account_dir(tmp)).unwrap();
+    fs::create_dir(&linked).unwrap();
+    fs::write(linked.join(&ready), "ready\n").unwrap();
+    unix::fs::symlink(&linked, account_dir(tmp)).unwrap();
     let evil_link = tmp.join(format!("spacedeck-{}.evil", effective_uid()));
-    std::os::unix::fs::symlink(&linked, &evil_link).unwrap();
+    unix::fs::symlink(&linked, &evil_link).unwrap();
     let loose = tmp.join(format!("spacedeck-{}.loose", effective_uid()));
-    std::fs::create_dir(&loose).unwrap();
-    std::fs::write(loose.join(&ready), "ready\n").unwrap();
-    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+    fs::create_dir(&loose).unwrap();
+    fs::write(loose.join(&ready), "ready\n").unwrap();
+    fs::set_permissions(&loose, Permissions::from_mode(0o777)).unwrap();
     vec![linked, loose]
 }
 
@@ -1027,7 +1016,7 @@ fn the_kill_script_never_writes_into_a_directory_that_fails_the_proof() {
     let token = "kill-link-token";
     let planted = plant_hostile_candidates(&tmp, token);
 
-    let kill = kill_script(token, 1).unwrap();
+    let kill = super::kill_script(token, 1).unwrap();
     let out = Command::new("sh")
         .arg("-c")
         .arg(&kill)
@@ -1054,19 +1043,19 @@ fn the_kill_script_never_writes_into_a_directory_that_fails_the_proof() {
 #[test]
 fn the_kill_script_cancels_a_run_that_used_the_fallback_directory() {
     let tmp = private_tmp("kill-fallback");
-    let token = format!("killfallback{}", std::process::id());
+    let token = format!("killfallback{}", process::id());
     let planted = plant_hostile_candidates(&tmp, &token);
     let script = Script::new(["sh", "-c", "trap ':' TERM; sleep 30"]).supervised(token.clone());
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(script.render().unwrap())
         .env("TMPDIR", &tmp)
-        .stdout(std::process::Stdio::null())
+        .stdout(Stdio::null())
         .spawn()
         .unwrap();
 
     let prefix = format!("spacedeck-{}.", effective_uid());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let fallback = loop {
         let found = entries(&tmp).into_iter().find(|name| {
             name.starts_with(&prefix)
@@ -1080,14 +1069,14 @@ fn the_kill_script_cancels_a_run_that_used_the_fallback_directory() {
             break tmp.join(name);
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the supervised payload never became ready in a fallback directory: {:?}",
             entries(&tmp)
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     };
 
-    let kill = kill_script(&token, 1).unwrap();
+    let kill = super::kill_script(&token, 1).unwrap();
     let killed = Command::new("sh")
         .arg("-c")
         .arg(&kill)
@@ -1116,10 +1105,10 @@ fn the_kill_script_cancels_a_run_that_used_the_fallback_directory() {
 fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
     let tmp = private_tmp("fallback-later-contact");
     let elsewhere = tmp.join("canonical-target");
-    std::fs::create_dir(&elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, account_dir(&tmp)).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    unix::fs::symlink(&elsewhere, account_dir(&tmp)).unwrap();
 
-    let token = format!("orphan{}", std::process::id());
+    let token = format!("orphan{}", process::id());
     let source = Script::new(["sh", "-c", "sleep 1"]) // broker remains after this shell dies
         .supervised(token.clone())
         .render()
@@ -1128,13 +1117,13 @@ fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
         .arg("-c")
         .arg(source)
         .env("TMPDIR", &tmp)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
 
     let prefix = format!("spacedeck-{}.", effective_uid());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let fallback = loop {
         let found = entries(&tmp).into_iter().find(|name| {
             name.starts_with(&prefix)
@@ -1148,11 +1137,11 @@ fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
             break tmp.join(name);
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the supervised payload never became ready in a fallback directory: {:?}",
             entries(&tmp)
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     };
 
     // This is the launch shell itself. Its broker and payload sessions are
@@ -1164,16 +1153,16 @@ fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
     while !fallback
         .join(format!("spacedeck-run-{token}.exit"))
         .exists()
-        || std::fs::read_to_string(&broker_path)
+        || fs::read_to_string(&broker_path)
             .ok()
             .is_some_and(|pid| process_alive(pid.trim()))
     {
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the detached broker did not publish finite terminal evidence: {:?}",
             entries(&fallback)
         );
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(25));
     }
     assert!(
         fallback.exists(),
@@ -1181,7 +1170,7 @@ fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
     );
 
     let later = Script::new(["true"])
-        .supervised(format!("later{}", std::process::id()))
+        .supervised(format!("later{}", process::id()))
         .render()
         .unwrap();
     let contacted = Command::new("sh")
@@ -1201,7 +1190,7 @@ fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
         entries(&fallback)
     );
     assert!(
-        std::fs::symlink_metadata(account_dir(&tmp))
+        fs::symlink_metadata(account_dir(&tmp))
             .unwrap()
             .file_type()
             .is_symlink()
@@ -1213,10 +1202,10 @@ fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
 fn fallback_collection_retains_a_concurrent_live_sibling() {
     let tmp = private_tmp("fallback-live");
     let elsewhere = tmp.join("canonical-target");
-    std::fs::create_dir(&elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, account_dir(&tmp)).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    unix::fs::symlink(&elsewhere, account_dir(&tmp)).unwrap();
 
-    let token = format!("live{}", std::process::id());
+    let token = format!("live{}", process::id());
     let source = Script::new(["sh", "-c", "sleep 30"])
         .supervised(token.clone())
         .render()
@@ -1225,12 +1214,12 @@ fn fallback_collection_retains_a_concurrent_live_sibling() {
         .arg("-c")
         .arg(source)
         .env("TMPDIR", &tmp)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let prefix = format!("spacedeck-{}.", effective_uid());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let fallback = loop {
         let found = entries(&tmp).into_iter().find(|name| {
             name.starts_with(&prefix)
@@ -1243,8 +1232,8 @@ fn fallback_collection_retains_a_concurrent_live_sibling() {
         if let Some(name) = found {
             break tmp.join(name);
         }
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
     };
 
     let collected = run_fallback_collector(&tmp);
@@ -1253,7 +1242,7 @@ fn fallback_collection_retains_a_concurrent_live_sibling() {
 
     let kill = Command::new("sh")
         .arg("-c")
-        .arg(kill_script(&token, 1).unwrap())
+        .arg(super::kill_script(&token, 1).unwrap())
         .env("TMPDIR", &tmp)
         .output()
         .unwrap();
@@ -1276,11 +1265,11 @@ fn fallback_collection_retains_malformed_symlink_loose_and_foreign_candidates() 
     // Fallbacks produced before the outer-PID marker was introduced have
     // no positive proof that their original wrapper is gone.
     let legacy = write_terminal_fallback(&tmp, "00000000", "legacy", "drained");
-    std::fs::remove_file(legacy.join("spacedeck-run-legacy.outer")).unwrap();
+    fs::remove_file(legacy.join("spacedeck-run-legacy.outer")).unwrap();
 
     let trailing = write_terminal_fallback(&tmp, "99999999", "trailing", "drained");
     let broker = trailing.join("spacedeck-run-trailing.broker");
-    std::fs::OpenOptions::new()
+    OpenOptions::new()
         .append(true)
         .open(broker)
         .unwrap()
@@ -1288,12 +1277,12 @@ fn fallback_collection_retains_malformed_symlink_loose_and_foreign_candidates() 
         .unwrap();
 
     let full_buffer = write_terminal_fallback(&tmp, "88888888", "full-buffer", "drained");
-    std::fs::write(
+    fs::write(
         full_buffer.join("spacedeck-run-full-buffer.broker"),
         format!("{}\n", "7".repeat(34)),
     )
     .unwrap();
-    std::fs::write(
+    fs::write(
         full_buffer.join("spacedeck-run-full-buffer.exit"),
         format!("{}\n", "8".repeat(34)),
     )
@@ -1301,16 +1290,16 @@ fn fallback_collection_retains_malformed_symlink_loose_and_foreign_candidates() 
 
     let symlinked = write_terminal_fallback(&tmp, "22222222", "symlinked", "drained");
     let state_target = tmp.join("state-target");
-    std::fs::write(&state_target, "drained\n").unwrap();
-    std::fs::remove_file(symlinked.join("spacedeck-run-symlinked.state")).unwrap();
-    std::os::unix::fs::symlink(
+    fs::write(&state_target, "drained\n").unwrap();
+    fs::remove_file(symlinked.join("spacedeck-run-symlinked.state")).unwrap();
+    unix::fs::symlink(
         &state_target,
         symlinked.join("spacedeck-run-symlinked.state"),
     )
     .unwrap();
 
     let loose = write_terminal_fallback(&tmp, "33333333", "loose", "drained");
-    std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(&loose, Permissions::from_mode(0o777)).unwrap();
 
     let foreign = write_terminal_fallback(&tmp, "44444444", "foreign", "drained");
     let nobody = Command::new("id")
@@ -1342,13 +1331,13 @@ fn fallback_collection_retains_malformed_symlink_loose_and_foreign_candidates() 
 
 /// Runs the pair probe over `(first_id, first_ok, second_id, second_ok)`
 /// and returns `first second`; an invalid side keeps `kept`.
-fn pair_probe(args: [&str; 4], path: Option<&std::path::Path>) -> String {
+fn pair_probe(args: [&str; 4], path: Option<&Path>) -> String {
     let mut source = String::from(
         "A=kept; A_ID=$1; A_OK=$2; B=kept; B_ID=$3; B_OK=$4\n\
              case \"$A_ID\" in self) A_ID=$(ps -o pgid= -p $$ | tr -d ' ') ;; gone) true & A_ID=$!; wait ;; esac\n\
              case \"$B_ID\" in self) B_ID=$(ps -o pgid= -p $$ | tr -d ' ') ;; gone) true & B_ID=$!; wait ;; esac\n",
     );
-    append_process_group_pair_probe(
+    super::append_process_group_pair_probe(
         &mut source,
         ("A", "A_ID", "A_OK"),
         ("B", "B_ID", "B_OK"),
@@ -1360,11 +1349,7 @@ fn pair_probe(args: [&str; 4], path: Option<&std::path::Path>) -> String {
     if let Some(bin) = path {
         command.env(
             "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
+            format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default()),
         );
     }
     let out = command.output().unwrap();
@@ -1392,7 +1377,7 @@ fn the_pair_probe_answers_each_valid_group_and_only_those() {
 
     let tmp = private_tmp("pair-probe-answers");
     let bin = tmp.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     let python = bin.join("python3");
     for (answer, expected) in [
         ("exit 127", "unknown unknown"),
@@ -1402,7 +1387,7 @@ fn the_pair_probe_answers_each_valid_group_and_only_those() {
         ("echo alive,dead", "alive unknown"),
         ("echo -,absent", "unknown absent"),
     ] {
-        crate::test_exec::install_executable(&python, format!("#!/bin/sh\n{answer}\n"));
+        test_exec::install_executable(&python, format!("#!/bin/sh\n{answer}\n"));
         assert_eq!(
             pair_probe(["1", "yes", "2", "yes"], Some(&bin)),
             expected,
@@ -1410,7 +1395,7 @@ fn the_pair_probe_answers_each_valid_group_and_only_those() {
         );
     }
     // A stub answering for a side that was not asked about changes nothing.
-    crate::test_exec::install_executable(&python, "#!/bin/sh\necho alive,alive\n");
+    test_exec::install_executable(&python, "#!/bin/sh\necho alive,alive\n");
     assert_eq!(pair_probe(["1", "yes", "", "no"], Some(&bin)), "alive kept");
 }
 
@@ -1419,17 +1404,13 @@ fn fallback_collection_retains_when_python_is_unavailable() {
     let tmp = private_tmp("fallback-no-python");
     let fallback = write_terminal_fallback(&tmp, "55555555", "no-python", "drained");
     let bin = tmp.join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).unwrap();
     let python = bin.join("python3");
-    crate::test_exec::install_executable(&python, "#!/bin/sh\nexit 127\n");
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    test_exec::install_executable(&python, "#!/bin/sh\nexit 127\n");
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
     let source = format!(
         "set -e\n{SUPERVISION_DIRECTORY_PROOF}{}__sd_collect_fallbacks\n",
-        supervision_fallback_collector()
+        super::supervision_fallback_collector()
     );
     let collected = Command::new("sh")
         .arg("-c")
@@ -1465,9 +1446,7 @@ fn a_stdin_environment_value_arrives_and_is_in_no_command_line() {
         .split(' ')
         .next()
         .unwrap();
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .unwrap();
+    let decoded = general_purpose::STANDARD.decode(encoded).unwrap();
     let source = String::from_utf8(decoded).unwrap();
     assert!(
         !source.contains("hunter2"),
@@ -1478,8 +1457,8 @@ fn a_stdin_environment_value_arrives_and_is_in_no_command_line() {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(&source)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(&payload).unwrap();
@@ -1503,8 +1482,8 @@ fn a_stdin_environment_value_preserves_trailing_newlines() {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(&source)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(&payload).unwrap();
@@ -1566,9 +1545,9 @@ fn a_payload_whose_environment_block_ends_early_does_not_run() {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(&source)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     // The first line of the block and then EOF: no terminator.
@@ -1650,7 +1629,7 @@ fn a_plan_line_can_be_pasted_into_a_shell_and_mean_the_same_thing() {
         "/media/Backup Disk/logs".to_owned(),
     ];
     assert_eq!(
-        sh_display(&argv),
+        super::sh_display(&argv),
         "rsync -a '--include=*/' 'host:~/logs' '/media/Backup Disk/logs'"
     );
 }
@@ -1808,9 +1787,7 @@ fn environment_values_are_recoverable_from_the_remote_command_line() {
         .split_once(' ')
         .unwrap()
         .0;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(payload)
-        .unwrap();
+    let decoded = general_purpose::STANDARD.decode(payload).unwrap();
     let decoded = String::from_utf8(decoded).unwrap();
     assert!(
         decoded.contains("hunter2"),
@@ -1894,9 +1871,9 @@ fn the_naive_unencoded_form_is_the_thing_that_actually_breaks() {
 }
 #[test]
 fn a_body_runs_after_the_prologue_under_set_e_and_its_failure_is_the_exit_status() {
-    let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-body-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-body-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
     let script =
         Script::from_body("printf '%s %s\n' \"$PWD\" \"$GREETING\"\nfalse\necho not reached")
             .with_cwd(dir.to_str().unwrap())
@@ -1919,16 +1896,16 @@ fn a_body_runs_after_the_prologue_under_set_e_and_its_failure_is_the_exit_status
         format!("{} hi there", dir.display()),
         "{stdout}"
     );
-    std::fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn an_empty_body_and_one_past_the_ceiling_are_refused_by_name() {
-    assert!(body_refusal("uptime\n").is_none());
-    let empty = body_refusal("  \n\t").unwrap();
+    assert!(super::body_refusal("uptime\n").is_none());
+    let empty = super::body_refusal("  \n\t").unwrap();
     assert!(empty.contains("nothing to run"), "{empty}");
     let long = "x".repeat(SCRIPT_CEILING + 1);
-    let refused = body_refusal(&long).unwrap();
+    let refused = super::body_refusal(&long).unwrap();
     assert!(
         refused.contains(&(SCRIPT_CEILING + 1).to_string()),
         "{refused}"

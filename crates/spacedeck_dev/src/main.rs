@@ -21,6 +21,7 @@ mod release_layout;
 
 use clap::{Parser, Subcommand};
 use generated_doc::Mode;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// The developer tool's command line.
@@ -39,7 +40,7 @@ enum Task {
     BuildCockpit {
         /// Where to write it. Defaults to `cockpit` inside the cargo target directory.
         #[arg(long, value_name = "DIR")]
-        out: Option<std::path::PathBuf>,
+        out: Option<PathBuf>,
     },
     /// Write, check or print every generated reference page.
     GenerateAll {

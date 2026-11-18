@@ -192,7 +192,7 @@ mod tests {
 
         let groups =
             validate_alias_roots([(&first, &first_caps), (&second, &second_caps)]).unwrap();
-        let group = groups.get("machine-a").unwrap();
+        let group = &groups["machine-a"];
         assert_eq!(group.state_root, StateRoot::new("/home/user", "machine-a"));
         assert_eq!(group.hosts, ["alias-a", "alias-b"]);
     }

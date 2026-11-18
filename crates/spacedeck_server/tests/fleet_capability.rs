@@ -10,13 +10,18 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
-use spacedeck::Inventory;
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, ServiceExt as _};
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck_server::Spacedeck;
-use spacedeck_server::http::router;
+use spacedeck::{Inventory, capability};
+use spacedeck_server::{Spacedeck, http};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::{fs, process};
+use tokio::task::JoinHandle;
+use tokio::{io, time};
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "fleet-capability-test-token";
@@ -73,7 +78,7 @@ impl Transport for FleetTransport {
         let script = decode_wire_script(command).expect("bootstrap-encoded probe");
         let kind = if script.starts_with("gpu_deadline") {
             ProbeKind::Telemetry
-        } else if script == spacedeck::capability::PROBE_SCRIPT {
+        } else if script == capability::PROBE_SCRIPT {
             ProbeKind::Capability
         } else {
             assert!(
@@ -173,7 +178,7 @@ fn telemetry_output(host: &str) -> String {
     format!("uptime=42\nload=0.1 0.2 0.3\nmem_total=100\nmem_avail=80\n{gpus}")
 }
 
-struct FixtureRoot(std::path::PathBuf);
+struct FixtureRoot(PathBuf);
 
 impl FixtureRoot {
     fn new(label: &str) -> Self {
@@ -183,14 +188,14 @@ impl FixtureRoot {
         let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
         Self(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-fleet-capability-{}-{label}-{suffix}",
-            std::process::id()
+            process::id()
         )))
     }
 }
 
 impl Drop for FixtureRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -210,8 +215,8 @@ fn deck(transport: FleetTransport) -> (Spacedeck, FixtureRoot) {
 }
 
 async fn http_fleet(deck: Spacedeck) -> serde_json::Value {
-    tokio::time::timeout(Duration::from_secs(5), async move {
-        let response = router(deck, TOKEN.to_owned())
+    time::timeout(Duration::from_secs(5), async move {
+        let response = http::router(deck, TOKEN.to_owned())
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/fleet?hosts=@all")
@@ -237,20 +242,20 @@ async fn http_fleet(deck: Spacedeck) -> serde_json::Value {
 }
 
 struct McpFixture {
-    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>>,
-    server: Option<tokio::task::JoinHandle<()>>,
+    client: Option<RunningService<RoleClient, ClientConfig>>,
+    server: Option<JoinHandle<()>>,
 }
 
 impl McpFixture {
     async fn shutdown(mut self) {
         if let Some(client) = self.client.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), client.cancel()).await;
+            let _ = time::timeout(Duration::from_secs(5), client.cancel()).await;
         }
         let Some(mut server) = self.server.take() else {
             return;
         };
         server.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
+        let _ = time::timeout(Duration::from_secs(5), &mut server).await;
     }
 }
 
@@ -263,8 +268,8 @@ impl Drop for McpFixture {
 }
 
 async fn mcp_client(deck: Spacedeck) -> McpFixture {
-    let (client_side, server_side) = tokio::io::duplex(1 << 16);
-    let (server_read, server_write) = tokio::io::split(server_side);
+    let (client_side, server_side) = io::duplex(1 << 16);
+    let (server_read, server_write) = io::split(server_side);
     let server = tokio::spawn(async move {
         let Ok(running) = deck.serve((server_read, server_write)).await else {
             return;
@@ -275,8 +280,8 @@ async fn mcp_client(deck: Spacedeck) -> McpFixture {
         ClientCapabilities::default(),
         Implementation::new("fleet-capability-test", "0.0.1"),
     );
-    let (client_read, client_write) = tokio::io::split(client_side);
-    let client = match tokio::time::timeout(
+    let (client_read, client_write) = io::split(client_side);
+    let client = match time::timeout(
         Duration::from_secs(5),
         info.serve((client_read, client_write)),
     )
@@ -285,12 +290,12 @@ async fn mcp_client(deck: Spacedeck) -> McpFixture {
         Ok(Ok(client)) => client,
         Ok(Err(error)) => {
             server.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+            let _ = time::timeout(Duration::from_secs(5), server).await;
             panic!("MCP client handshake: {error}");
         }
         Err(_) => {
             server.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+            let _ = time::timeout(Duration::from_secs(5), server).await;
             panic!("MCP client handshake timed out");
         }
     };
@@ -301,7 +306,7 @@ async fn mcp_client(deck: Spacedeck) -> McpFixture {
 }
 
 async fn mcp_fleet(fixture: &McpFixture) -> serde_json::Value {
-    let answer = tokio::time::timeout(
+    let answer = time::timeout(
         Duration::from_secs(5),
         fixture
             .client
@@ -323,7 +328,7 @@ async fn mcp_fleet(fixture: &McpFixture) -> serde_json::Value {
 }
 
 async fn mcp_fleet_schema(fixture: &McpFixture) -> serde_json::Value {
-    let listed = tokio::time::timeout(
+    let listed = time::timeout(
         Duration::from_secs(5),
         fixture
             .client
@@ -403,7 +408,7 @@ fn memory_property(value: &serde_json::Value) -> Option<(&serde_json::Value, boo
 fn memory_enum_values(
     schema: &serde_json::Value,
     root: &serde_json::Value,
-    values: &mut std::collections::BTreeSet<String>,
+    values: &mut BTreeSet<String>,
 ) {
     let Some(map) = schema.as_object() else {
         return;
@@ -465,11 +470,11 @@ fn assert_gpu_memory_rows(rows: &BTreeMap<String, serde_json::Value>, schema: &s
 
     let (memory_schema, optional) = memory_property(schema).expect("GPU memory property");
     assert!(optional, "GPU memory marker must remain optional: {schema}");
-    let mut values = std::collections::BTreeSet::new();
+    let mut values = BTreeSet::new();
     memory_enum_values(memory_schema, schema, &mut values);
     assert_eq!(
         values,
-        std::collections::BTreeSet::from([
+        BTreeSet::from([
             "supported".to_owned(),
             "unsupported".to_owned(),
             "unknown".to_owned(),

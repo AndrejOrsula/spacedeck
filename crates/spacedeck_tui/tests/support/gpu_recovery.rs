@@ -16,6 +16,8 @@ use ratatui::backend::TestBackend;
 use ratzilla::ratatui::Terminal;
 #[cfg(target_arch = "wasm32")]
 use ratzilla::ratatui::backend::TestBackend;
+use spacedeck_tui::app::Face;
+use spacedeck_tui::view;
 
 fn card(id: &str, state: RecoveryState, reason: &str) -> RecoveryCard {
     RecoveryCard {
@@ -104,7 +106,7 @@ pub fn fixture() -> App {
     let mut app = App::new(Vec::new());
     app.view = View::Fleet;
     app.theme = Theme::Mono;
-    app.face = spacedeck_tui::app::Face::Browser;
+    app.face = Face::Browser;
     app.now_ms = Some(1_700_000_000_000);
     app.show_free = true;
     app.absorb_fleet(hosts);
@@ -224,9 +226,7 @@ pub fn host_detail() -> App {
 /// Exact `TestBackend` reference, including trailing spaces.
 pub fn native_rows(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
-        .unwrap();
+    terminal.draw(|frame| view::draw(frame, app)).unwrap();
     let buffer = terminal.backend().buffer();
     (0..height)
         .map(|y| {

@@ -3,11 +3,12 @@
 use std::fmt::Write as _;
 
 use super::super::{JobClient, JobClientError};
-use super::{AUTHORITY_DURABILITY_HELPER, AUTHORITY_DURABILITY_MARKER};
-use super::{authority_operation_error, validate_authority_token_identity};
+use super::{AUTHORITY_DURABILITY_HELPER, AUTHORITY_DURABILITY_MARKER, authority_operation_error};
 use crate::inventory::Host;
 use crate::job::StateRoot;
 use crate::token::{SubmissionRecord, TokenAuthority, TokenIdentity, TokenOwner};
+use crate::{render, token};
+use std::collections::BTreeMap;
 
 impl JobClient<'_> {
     /// Publishes the complete immutable submission record below an authority
@@ -141,7 +142,7 @@ impl JobClient<'_> {
         expected: Option<&SubmissionRecord>,
         record: &SubmissionRecord,
     ) -> Result<(), JobClientError> {
-        validate_authority_token_identity(authority, identity)?;
+        super::validate_authority_token_identity(authority, identity)?;
         let bytes = record
             .encode()
             .map_err(|error| JobClientError::SubmissionRecordProtocol {
@@ -160,7 +161,7 @@ impl JobClient<'_> {
         }
         let stdin = submission_record_stdin_payload(&bytes);
         let expected_digest = match expected {
-            Some(expected) => Some(crate::token::submission_record_digest(
+            Some(expected) => Some(token::submission_record_digest(
                 &expected
                     .encode()
                     .map_err(|error| JobClientError::SubmissionRecordProtocol {
@@ -246,7 +247,7 @@ impl JobClient<'_> {
         identity: &TokenIdentity,
         owner: &TokenOwner,
     ) -> Result<Option<SubmissionRecord>, JobClientError> {
-        validate_authority_token_identity(authority, identity)?;
+        super::validate_authority_token_identity(authority, identity)?;
         let (host, context) = self
             .authority_context(authority, inventory)
             .await
@@ -290,37 +291,37 @@ fn submission_record_owner_checks(
 ) {
     let token_dir = state_root.token_dir(&identity.digest);
     let owner_file = format!("{token_dir}/owner");
-    let _ = writeln!(s, "SD_T={}", crate::render::sh_quote(&token_dir));
-    let _ = writeln!(s, "SD_OWNER_FILE={}", crate::render::sh_quote(&owner_file));
+    let _ = writeln!(s, "SD_T={}", render::sh_quote(&token_dir));
+    let _ = writeln!(s, "SD_OWNER_FILE={}", render::sh_quote(&owner_file));
     let _ = writeln!(
         s,
         "SD_EXPECTED_OWNER={}",
-        crate::render::sh_quote(&format!("owner={}", owner.owner))
+        render::sh_quote(&format!("owner={}", owner.owner))
     );
     let _ = writeln!(
         s,
         "SD_EXPECTED_PROTOCOL={}",
-        crate::render::sh_quote(&format!("protocol={}", identity.protocol))
+        render::sh_quote(&format!("protocol={}", identity.protocol))
     );
     let _ = writeln!(
         s,
         "SD_EXPECTED_DIGEST_VERSION={}",
-        crate::render::sh_quote(&format!("digest_version={}", identity.digest_version))
+        render::sh_quote(&format!("digest_version={}", identity.digest_version))
     );
     let _ = writeln!(
         s,
         "SD_EXPECTED_NAMESPACE={}",
-        crate::render::sh_quote(&format!("namespace={}", identity.namespace))
+        render::sh_quote(&format!("namespace={}", identity.namespace))
     );
     let _ = writeln!(
         s,
         "SD_EXPECTED_DIGEST={}",
-        crate::render::sh_quote(&format!("digest={}", identity.digest))
+        render::sh_quote(&format!("digest={}", identity.digest))
     );
     let _ = writeln!(
         s,
         "SD_EXPECTED_DURABILITY={}",
-        crate::render::sh_quote(&format!("durability={AUTHORITY_DURABILITY_MARKER}"))
+        render::sh_quote(&format!("durability={AUTHORITY_DURABILITY_MARKER}"))
     );
     let _ = writeln!(
         s,
@@ -400,12 +401,12 @@ fn submission_record_store_script(
     let _ = writeln!(s, "umask 077");
     submission_record_owner_checks(&mut s, state_root, identity, owner);
     let record_file = "$SD_T/submission.json";
-    let helper = crate::render::sh_quote(AUTHORITY_DURABILITY_HELPER);
+    let helper = render::sh_quote(AUTHORITY_DURABILITY_HELPER);
     let expected_digest = expected_digest.unwrap_or("absent");
     let _ = writeln!(
         s,
         "SD_EXPECTED_DIGEST={}",
-        crate::render::sh_quote(expected_digest)
+        render::sh_quote(expected_digest)
     );
     let _ = writeln!(s, "SD_FILE={record_file}");
     let _ = writeln!(s, "SD_TMP=''");
@@ -464,7 +465,7 @@ fn submission_record_store_script(
     let _ = writeln!(
         s,
         "[ \"$SD_LEN\" -le {} ] 2>/dev/null || sd_fail frame_length",
-        crate::token::MAX_SUBMISSION_RECORD_BYTES
+        token::MAX_SUBMISSION_RECORD_BYTES
     );
     let _ = writeln!(s, "SD_TMP=\"$SD_T/.submission.json.tmp.$$\"");
     let _ = writeln!(
@@ -513,7 +514,7 @@ fn submission_record_store_script(
     let _ = writeln!(
         s,
         "  [ \"$SD_CURRENT_SIZE\" -le {} ] 2>/dev/null || sd_fail current_size",
-        crate::token::MAX_SUBMISSION_RECORD_BYTES
+        token::MAX_SUBMISSION_RECORD_BYTES
     );
     let _ = writeln!(s, "fi");
     let _ = writeln!(s, "if [ \"$SD_EXPECTED_DIGEST\" = absent ]; then");
@@ -573,10 +574,10 @@ fn submission_record_read_script(
     let _ = writeln!(
         s,
         "SD_T={}; if [ ! -e \"$SD_T\" ]; then printf 'result=absent\\n'; exit 0; fi",
-        crate::render::sh_quote(&token_dir)
+        render::sh_quote(&token_dir)
     );
     submission_record_owner_checks(&mut s, state_root, identity, owner);
-    let _ = writeln!(s, "SD_FILE={}", crate::render::sh_quote(&record_file));
+    let _ = writeln!(s, "SD_FILE={}", render::sh_quote(&record_file));
     let _ = writeln!(
         s,
         "[ -L \"$SD_FILE\" ] && sd_unavailable record_symlink || :"
@@ -597,7 +598,7 @@ fn parse_submission_record_store_response(
     host: &Host,
     expected: &str,
 ) -> Result<(), JobClientError> {
-    let mut fields = std::collections::BTreeMap::<&str, &str>::new();
+    let mut fields = BTreeMap::<&str, &str>::new();
     for line in stdout.lines() {
         let Some((key, value)) = line.split_once('=') else {
             return Err(JobClientError::SubmissionRecordProtocol {

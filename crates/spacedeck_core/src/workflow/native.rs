@@ -3,15 +3,21 @@ use serde_json::{Value, json};
 
 use super::{Acquire, Context, Response, SCHEMA, WorkflowError};
 use crate::inventory::Host;
-use crate::render::{WireCommand, sh_quote};
+use crate::render::WireCommand;
 use crate::transport::Transport;
+use crate::{render, sync};
+use base64::engine::general_purpose;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::time::Duration;
+use tokio::time;
 
 const TARGET: &str = include_str!("../workflow_target.py");
 const CONTROL_BYTES: usize = 64 * 1024;
 const RESPONSE_BYTES: usize = 1024 * 1024;
-const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
 
-fn value<T: serde::Serialize>(input: &T) -> Result<Value, WorkflowError> {
+fn value<T: Serialize>(input: &T) -> Result<Value, WorkflowError> {
     serde_json::to_value(input).map_err(|error| WorkflowError::Invalid(error.to_string()))
 }
 
@@ -49,8 +55,8 @@ async fn request(
             "control request is too large".into(),
         ));
     }
-    let script = format!("exec python3 -c {} control", sh_quote(TARGET));
-    if script.len() > crate::render::SCRIPT_CEILING {
+    let script = format!("exec python3 -c {} control", render::sh_quote(TARGET));
+    if script.len() > render::SCRIPT_CEILING {
         return Err(WorkflowError::Invalid(
             "target helper exceeds wire budget".into(),
         ));
@@ -59,12 +65,12 @@ async fn request(
         .wire_command_for(host, &WireCommand::default())
         .await?;
     let command = wire.render(&script);
-    if command.len() > crate::render::WIRE_ARG_CEILING {
+    if command.len() > render::WIRE_ARG_CEILING {
         return Err(WorkflowError::Invalid(
             "target command exceeds wire budget".into(),
         ));
     }
-    let result = tokio::time::timeout(
+    let result = time::timeout(
         CONTROL_TIMEOUT,
         transport.exec(host, &command, Some(&input)),
     )
@@ -136,7 +142,7 @@ fn validate_response(host: &Host, stdout: &str) -> Result<Response, WorkflowErro
                 "invalid lease attribution or bounds".into(),
             ));
         }
-        let mut stages = std::collections::BTreeSet::new();
+        let mut stages = BTreeSet::new();
         for stage in &lease.stages {
             super::identifier(&stage.stage_id, "stage_id")
                 .map_err(|error| WorkflowError::Protocol(error.to_string()))?;
@@ -292,7 +298,7 @@ fn guard_context(
     fields["external_work"] = json!(external_work);
     let bytes =
         serde_json::to_vec(&fields).map_err(|error| WorkflowError::Invalid(error.to_string()))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    Ok(general_purpose::STANDARD.encode(bytes))
 }
 
 /// Wraps argv in the same target ownership guard used by transfer servers.
@@ -363,7 +369,7 @@ pub fn guarded_argv_for_directory(
             "workflow directory guard requires rsync argv".into(),
         ));
     }
-    if crate::sync::is_dry_run(rsync_argv) {
+    if sync::is_dry_run(rsync_argv) {
         return guarded_argv(context, stage_id, rsync_argv);
     }
     let directory_command = super::local_rsync_parent_prepare(destination)?;
@@ -415,14 +421,14 @@ fn render_rsync_path(
     let encoded = guard_context(context, stage_id, false)?;
     let script = format!(
         "exec python3 -c {} guard {} -- {payload}",
-        sh_quote(TARGET),
-        sh_quote(&encoded)
+        render::sh_quote(TARGET),
+        render::sh_quote(&encoded)
     );
     let result = format!(
         "{} spacedeck-workflow",
         WireCommand::default().render(&script)
     );
-    if result.len() > crate::render::WIRE_ARG_CEILING {
+    if result.len() > render::WIRE_ARG_CEILING {
         return Err(WorkflowError::Invalid(
             "rsync guard exceeds wire budget".into(),
         ));

@@ -37,7 +37,12 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::inventory::{Host, Limits};
-use crate::manifest::{JobPreview, JobSpec, Manifest};
+use crate::manifest::{JobPreview, JobSpec, Manifest, ManifestError, ManifestKind};
+use crate::{manifest, sync};
+use std::cmp::Reverse;
+use std::fmt::{Display, Formatter};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{cmp, fmt};
 
 /// Maximum number of search states explored by the default admission API.
 ///
@@ -108,8 +113,8 @@ pub enum Role {
     Worker,
 }
 
-impl std::fmt::Display for Role {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Role {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Coordinator => "coordinator",
             Self::Worker => "worker",
@@ -490,7 +495,7 @@ fn endpoint(addr: &str, port: u16) -> String {
 }
 
 fn endpoint_u32(addr: &str, port: u32) -> String {
-    format!("{}:{port}", crate::sync::bracket_ipv6(addr))
+    format!("{}:{port}", sync::bracket_ipv6(addr))
 }
 
 /// Extracts the host address from an endpoint produced by [`endpoint`].
@@ -556,19 +561,19 @@ fn valid_peer_address(value: &str) -> bool {
         value
     };
     if let Some((ip, zone)) = address.split_once('%') {
-        return ip.parse::<std::net::Ipv6Addr>().is_ok()
+        return ip.parse::<Ipv6Addr>().is_ok()
             && !zone.is_empty()
             && zone
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
     }
-    if address.parse::<std::net::Ipv6Addr>().is_ok() {
+    if address.parse::<Ipv6Addr>().is_ok() {
         return true;
     }
     if bracketed {
         return false;
     }
-    if address.parse::<std::net::Ipv4Addr>().is_ok() {
+    if address.parse::<Ipv4Addr>().is_ok() {
         return true;
     }
     let name = address.strip_suffix('.').unwrap_or(address);
@@ -604,7 +609,7 @@ impl GangPlan {
     /// Any [`GangError`].
     pub fn from_manifest(manifest: &Manifest) -> Result<Self, GangError> {
         let name = manifest.manifest.name.clone();
-        if manifest.manifest.kind != crate::manifest::ManifestKind::Gang {
+        if manifest.manifest.kind != ManifestKind::Gang {
             return Err(GangError::NotAGang { name });
         }
         let workers = manifest.manifest.workers.unwrap_or(0);
@@ -649,7 +654,7 @@ impl GangPlan {
         }
         // Narrower blocks win, so `[rank.0]` beats `[rank."0.."]` however the
         // file ordered them.
-        overrides.sort_by_key(|(matcher, _)| std::cmp::Reverse(matcher.width()));
+        overrides.sort_by_key(|(matcher, _)| Reverse(matcher.width()));
 
         let ranks = (0..workers)
             .map(|rank| {
@@ -701,24 +706,24 @@ impl GangPlan {
     ///
     /// Returns [`crate::manifest::ManifestError`] when a merged rank has no
     /// command or contains an invalid template.
-    pub fn command_previews(&self) -> Result<Vec<JobPreview>, crate::manifest::ManifestError> {
+    pub fn command_previews(&self) -> Result<Vec<JobPreview>, ManifestError> {
         self.ranks
             .iter()
             .enumerate()
             .map(|(index, rank)| {
                 let mut vars = BTreeMap::new();
-                for name in crate::manifest::BUILTIN_VARS {
+                for name in manifest::BUILTIN_VARS {
                     if *name != "tag" {
                         vars.insert((*name).to_owned(), format!("{{{name}}}"));
                     }
                 }
-                for name in crate::manifest::GANG_VARS {
+                for name in manifest::GANG_VARS {
                     vars.insert((*name).to_owned(), format!("{{{name}}}"));
                 }
                 vars.insert("rank".to_owned(), rank.rank.to_string());
                 vars.insert("role".to_owned(), rank.role.to_string());
 
-                let command = crate::manifest::render_command_preview(&rank.job, &self.name, vars)?;
+                let command = manifest::render_command_preview(&rank.job, &self.name, vars)?;
                 Ok(JobPreview {
                     index,
                     axes: BTreeMap::new(),
@@ -726,9 +731,7 @@ impl GangPlan {
                     require: rank.require.clone(),
                     rank: Some(rank.rank),
                     command,
-                    brace_escapes: crate::manifest::command_uses_brace_escapes(
-                        rank.job.command.as_ref(),
-                    ),
+                    brace_escapes: manifest::command_uses_brace_escapes(rank.job.command.as_ref()),
                 })
             })
             .collect()
@@ -1328,7 +1331,7 @@ impl PlacementScore {
         self.objective
             .cmp(&other.objective)
             .then_with(|| other.assignment.cmp(&self.assignment))
-            == std::cmp::Ordering::Greater
+            == cmp::Ordering::Greater
     }
 }
 

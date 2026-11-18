@@ -1,9 +1,22 @@
 //! Tests for the `jobs` listing.
 
-use crate::job_cmds::test_support::{FOLLOW_JOB_ID, test_host};
+use super::ForeignScan;
+use crate::job_cmds::test_support;
+use crate::job_cmds::test_support::FOLLOW_JOB_ID;
 use clap::Parser as _;
 use spacedeck::Host;
+use spacedeck::job::{JobId, JobStatus};
 use spacedeck::jobs::JobClient;
+use spacedeck::launch::ForeignJob;
+use spacedeck::listing::{JobRecord, Retention, UnreachableHost};
+use spacedeck::run::RunId;
+use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use std::collections::HashMap;
+use std::future;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Mutex, atomic};
+use std::time::Duration;
+use tokio::time;
 
 #[test]
 fn jobs_default_to_configured_retention() {
@@ -12,10 +25,7 @@ fn jobs_default_to_configured_retention() {
         panic!("expected jobs command");
     };
     assert!(!args.no_prune);
-    assert_eq!(
-        super::listing_retention(&args, 14),
-        spacedeck::listing::Retention::Days(14)
-    );
+    assert_eq!(super::listing_retention(&args, 14), Retention::Days(14));
 }
 
 #[test]
@@ -25,10 +35,7 @@ fn jobs_no_prune_selects_the_skip_retention_seam() {
         panic!("expected jobs command");
     };
     assert!(args.no_prune);
-    assert_eq!(
-        super::listing_retention(&args, 14),
-        spacedeck::listing::Retention::Skip
-    );
+    assert_eq!(super::listing_retention(&args, 14), Retention::Skip);
 }
 
 #[test]
@@ -40,22 +47,22 @@ fn an_age_cell_says_unknown_rather_than_guessing() {
 
 #[test]
 fn job_listing_json_omits_old_optional_diagnostics_and_carries_unknown_liveness() {
-    let id = spacedeck::job::JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
-    let healthy = spacedeck::listing::JobRecord {
+    let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
+    let healthy = JobRecord {
         host: "edge".to_owned(),
-        job_id: id.clone(),
+        job_id: id,
         tag: None,
         manifest_id: None,
         run_id: None,
         run_id_error: None,
         gang_id: None,
-        status: spacedeck::job::JobStatus::Running,
+        status: JobStatus::Running,
         liveness_error: None,
     };
     let body = healthy.to_json();
     assert!(body.get("liveness_error").is_none(), "{body}");
 
-    let uncertain = spacedeck::listing::JobRecord {
+    let uncertain = JobRecord {
         liveness_error: Some("process_group_liveness_unknown".to_owned()),
         ..healthy
     };
@@ -63,8 +70,8 @@ fn job_listing_json_omits_old_optional_diagnostics_and_carries_unknown_liveness(
     assert_eq!(body["liveness_error"], "process_group_liveness_unknown");
     assert_eq!(body["status"], "running");
 
-    let coordinated = spacedeck::listing::JobRecord {
-        run_id: Some(spacedeck::run::RunId::parse("c".repeat(64)).expect("fixture run id")),
+    let coordinated = JobRecord {
+        run_id: Some(RunId::parse("c".repeat(64)).expect("fixture run id")),
         run_id_error: Some("run_id_mismatch".to_owned()),
         ..uncertain
     };
@@ -76,20 +83,17 @@ fn job_listing_json_omits_old_optional_diagnostics_and_carries_unknown_liveness(
 /// Answers every host's capability probe, then answers `fine`'s foreign
 /// read with one job and never answers `wedged`'s.
 struct WedgedForeignTransport {
-    calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    wedged_reads: std::sync::atomic::AtomicUsize,
+    calls: Mutex<HashMap<String, usize>>,
+    wedged_reads: AtomicUsize,
 }
 
-impl spacedeck::transport::Transport for WedgedForeignTransport {
+impl Transport for WedgedForeignTransport {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let first = {
             let mut calls = self.calls.lock().expect("wedged foreign transport lock");
             let count = calls.entry(host.name.clone()).or_default();
@@ -102,14 +106,13 @@ impl spacedeck::transport::Transport for WedgedForeignTransport {
                 host.name
             )
         } else if host.name == "wedged" {
-            self.wedged_reads
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return Box::pin(std::future::pending());
+            self.wedged_reads.fetch_add(1, atomic::Ordering::SeqCst);
+            return Box::pin(future::pending());
         } else {
             "foreign\talice\tsd-alice\trunning\ndenied\t1\n".to_owned()
         };
         Box::pin(async move {
-            Ok(spacedeck::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout,
                 stderr: String::new(),
@@ -126,35 +129,27 @@ async fn an_all_users_listing_bounds_a_wedged_hosts_foreign_read() {
     // command. The timed-out host is named as a failed read is, and the
     // answering host's foreign rows are kept.
     let transport = WedgedForeignTransport {
-        calls: std::sync::Mutex::new(std::collections::HashMap::new()),
-        wedged_reads: std::sync::atomic::AtomicUsize::new(0),
+        calls: Mutex::new(HashMap::new()),
+        wedged_reads: AtomicUsize::new(0),
     };
     let client = JobClient::new(&transport);
-    let hosts = [test_host("fine"), test_host("wedged")];
+    let hosts = [
+        test_support::test_host("fine"),
+        test_support::test_host("wedged"),
+    ];
 
-    let super::ForeignScan {
+    let ForeignScan {
         rows: foreign,
         denied,
         unread,
-    } = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        super::foreign_rows(
-            &client,
-            &hosts,
-            true,
-            2,
-            std::time::Duration::from_millis(200),
-        ),
+    } = time::timeout(
+        Duration::from_secs(10),
+        super::foreign_rows(&client, &hosts, true, 2, Duration::from_millis(200)),
     )
     .await
     .expect("the per-host deadline must end the foreign read");
 
-    assert_eq!(
-        transport
-            .wedged_reads
-            .load(std::sync::atomic::Ordering::SeqCst),
-        1
-    );
+    assert_eq!(transport.wedged_reads.load(atomic::Ordering::SeqCst), 1);
     assert_eq!(denied, 1);
     assert_eq!(foreign.len(), 1, "{foreign:?}");
     assert_eq!(foreign[0].0, "fine");
@@ -164,27 +159,23 @@ async fn an_all_users_listing_bounds_a_wedged_hosts_foreign_read() {
     assert_eq!(unread[0].0, "wedged");
 }
 
-fn listed_job(
-    host: &str,
-    tag: Option<&str>,
-    liveness_error: Option<&str>,
-) -> spacedeck::listing::JobRecord {
-    spacedeck::listing::JobRecord {
+fn listed_job(host: &str, tag: Option<&str>, liveness_error: Option<&str>) -> JobRecord {
+    JobRecord {
         host: host.to_owned(),
-        job_id: spacedeck::job::JobId::parse(FOLLOW_JOB_ID).expect("fixture id"),
+        job_id: JobId::parse(FOLLOW_JOB_ID).expect("fixture id"),
         tag: tag.map(str::to_owned),
         manifest_id: None,
         run_id: None,
         run_id_error: None,
         gang_id: None,
-        status: spacedeck::job::JobStatus::Running,
+        status: JobStatus::Running,
         liveness_error: liveness_error.map(str::to_owned),
     }
 }
 
 /// An hour after the fixture job was submitted.
 fn an_hour_on() -> u64 {
-    spacedeck::job::JobId::parse(FOLLOW_JOB_ID)
+    JobId::parse(FOLLOW_JOB_ID)
         .expect("fixture id")
         .submitted_at_ms()
         .expect("a fixture id carries its time")
@@ -207,7 +198,7 @@ fn a_human_listing_shows_every_job_then_every_gap() {
     let foreign = [
         (
             "queue4".to_owned(),
-            spacedeck::launch::ForeignJob {
+            ForeignJob {
                 owner: "other".to_owned(),
                 job_id: FOLLOW_JOB_ID.to_owned(),
                 status: "running".to_owned(),
@@ -215,14 +206,14 @@ fn a_human_listing_shows_every_job_then_every_gap() {
         ),
         (
             "queue4".to_owned(),
-            spacedeck::launch::ForeignJob {
+            ForeignJob {
                 owner: "other".to_owned(),
                 job_id: "not-a-job-id".to_owned(),
                 status: "queued".to_owned(),
             },
         ),
     ];
-    let unreachable = [spacedeck::listing::UnreachableHost {
+    let unreachable = [UnreachableHost {
         host: "queue6".to_owned(),
         error: "could not reach queue6: connection refused".to_owned(),
         retryable: true,
@@ -249,7 +240,7 @@ fn a_human_listing_shows_every_job_then_every_gap() {
 
 #[test]
 fn an_empty_human_listing_says_what_it_did_not_look_at() {
-    let none: [spacedeck::listing::JobRecord; 0] = [];
+    let none: [JobRecord; 0] = [];
     let active = super::job_listing_lines(false, &none, &[], 0, &[], 2, 0);
     assert_eq!(
         active,
@@ -265,7 +256,7 @@ fn an_empty_human_listing_says_what_it_did_not_look_at() {
     // homes are counted in the plural.
     let foreign = [(
         "queue4".to_owned(),
-        spacedeck::launch::ForeignJob {
+        ForeignJob {
             owner: "other".to_owned(),
             job_id: "not-a-job-id".to_owned(),
             status: "running".to_owned(),
@@ -288,8 +279,8 @@ fn an_empty_human_listing_says_what_it_did_not_look_at() {
 fn a_human_listing_that_reached_no_host_claims_no_empty_fleet() {
     // Every host unreachable: the unreachable lines are the whole report.
     // One host answering is an answer, empty or not, for that host alone.
-    let none: [spacedeck::listing::JobRecord; 0] = [];
-    let down = |host: &str| spacedeck::listing::UnreachableHost {
+    let none: [JobRecord; 0] = [];
+    let down = |host: &str| UnreachableHost {
         host: host.to_owned(),
         error: format!("could not reach {host}: timed out"),
         retryable: true,

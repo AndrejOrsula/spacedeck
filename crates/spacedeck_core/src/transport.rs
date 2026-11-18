@@ -12,7 +12,21 @@ use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
+use crate::contract;
+use crate::contract::Stream;
 use crate::inventory::Host;
+use crate::render::WireCommand;
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
+use std::{env, fs, io, process, str, time as std_time};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::mpsc;
+use tokio::time;
 
 /// A boxed future, so [`Transport`] stays object-safe and the executor can hold
 /// a `dyn Transport` without knowing which implementation it has.
@@ -252,7 +266,7 @@ impl TransportError {
 /// the bound elapses first.
 pub async fn within<T, E>(
     host: &str,
-    deadline: std::time::Duration,
+    deadline: Duration,
     operation: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E>
 where
@@ -261,7 +275,7 @@ where
     if deadline.is_zero() {
         return operation.await;
     }
-    match tokio::time::timeout(deadline, operation).await {
+    match time::timeout(deadline, operation).await {
         Ok(result) => result,
         Err(_) => Err(E::from(TransportError::ReadTimedOut {
             host: host.to_owned(),
@@ -279,8 +293,8 @@ impl ExecOutcome {
     /// executor boundary as a defense against a custom transport that returns
     /// an oversized outcome.
     pub fn cap_output(&mut self, max_bytes: usize) -> bool {
-        let stdout_truncated = crate::contract::truncate_utf8(&mut self.stdout, max_bytes);
-        let stderr_truncated = crate::contract::truncate_utf8(&mut self.stderr, max_bytes);
+        let stdout_truncated = contract::truncate_utf8(&mut self.stdout, max_bytes);
+        let stderr_truncated = contract::truncate_utf8(&mut self.stderr, max_bytes);
         self.truncated |= stdout_truncated || stderr_truncated;
         stdout_truncated || stderr_truncated
     }
@@ -324,8 +338,8 @@ pub trait Transport: Send + Sync {
     fn wire_command_for<'a>(
         &'a self,
         _host: &'a Host,
-        wire: &'a crate::render::WireCommand,
-    ) -> BoxFuture<'a, Result<crate::render::WireCommand, TransportError>> {
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
         let wire = wire.clone();
         Box::pin(async move { Ok(wire) })
     }
@@ -384,7 +398,7 @@ pub trait Transport: Send + Sync {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        chunks: mpsc::Sender<Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             let mut outcome = self.exec(host, command, stdin).await?;
@@ -394,8 +408,8 @@ pub trait Transport: Send + Sync {
             // any chunks to the stream pump.
             outcome.cap_output(OUTPUT_CEILING_BYTES);
             for (stream, text) in [
-                (crate::contract::Stream::Stdout, &outcome.stdout),
-                (crate::contract::Stream::Stderr, &outcome.stderr),
+                (Stream::Stdout, &outcome.stdout),
+                (Stream::Stderr, &outcome.stderr),
             ] {
                 if !text.is_empty() {
                     send_bounded_chunks(&chunks, stream, text).await;
@@ -419,7 +433,7 @@ pub trait Transport: Send + Sync {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        chunks: mpsc::Sender<Chunk>,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
@@ -440,7 +454,7 @@ pub trait Transport: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     /// Which of the command's two output streams this came from.
-    pub stream: crate::contract::Stream,
+    pub stream: Stream,
     /// The bytes, as text.
     pub text: String,
 }
@@ -450,11 +464,7 @@ pub struct Chunk {
 /// The function is public so native transports can use the same worker
 /// contract. It never splits a Unicode scalar value; a chunk boundary may
 /// still split a logical line, which is why [`crate::exec`] owns line assembly.
-pub async fn send_bounded_chunks(
-    chunks: &tokio::sync::mpsc::Sender<Chunk>,
-    stream: crate::contract::Stream,
-    text: &str,
-) {
+pub async fn send_bounded_chunks(chunks: &mpsc::Sender<Chunk>, stream: Stream, text: &str) {
     let mut start = 0;
     while start < text.len() {
         let mut end = start
@@ -502,7 +512,7 @@ pub fn retain_bounded_bytes(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize)
     let room = max_bytes - buffer.len();
     let count = data.len().min(room);
     buffer.extend_from_slice(&data[..count]);
-    count < data.len() || (buffer.len() == max_bytes && std::str::from_utf8(buffer).is_err())
+    count < data.len() || (buffer.len() == max_bytes && str::from_utf8(buffer).is_err())
 }
 
 /// Drops an incomplete or invalid UTF-8 suffix after the source reaches EOF.
@@ -512,7 +522,7 @@ pub fn retain_bounded_bytes(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize)
 /// it with, so decoding it with `from_utf8_lossy` would manufacture a
 /// replacement character and make the retained output look complete.
 pub fn finalize_bounded_bytes(buffer: &mut Vec<u8>) -> bool {
-    match std::str::from_utf8(buffer) {
+    match str::from_utf8(buffer) {
         Ok(_) => false,
         Err(error) => {
             buffer.truncate(error.valid_up_to());
@@ -536,7 +546,7 @@ pub(crate) fn utf8_lossy_owned(bytes: Vec<u8>) -> String {
 pub(crate) async fn read_bounded<R>(
     mut reader: R,
     max_bytes: usize,
-) -> Result<(Vec<u8>, bool), std::io::Error>
+) -> Result<(Vec<u8>, bool), io::Error>
 where
     R: AsyncRead + Unpin,
 {
@@ -560,9 +570,9 @@ where
 async fn read_bounded_streaming<R>(
     mut reader: R,
     max_bytes: usize,
-    chunks: tokio::sync::mpsc::Sender<Chunk>,
-    stream: crate::contract::Stream,
-) -> Result<(Vec<u8>, bool), std::io::Error>
+    chunks: mpsc::Sender<Chunk>,
+    stream: Stream,
+) -> Result<(Vec<u8>, bool), io::Error>
 where
     R: AsyncRead + Unpin,
 {
@@ -595,11 +605,11 @@ where
 async fn emit_valid_prefix(
     output: &[u8],
     emitted: &mut usize,
-    chunks: &tokio::sync::mpsc::Sender<Chunk>,
-    stream: crate::contract::Stream,
+    chunks: &mpsc::Sender<Chunk>,
+    stream: Stream,
 ) {
     while *emitted < output.len() {
-        match std::str::from_utf8(&output[*emitted..]) {
+        match str::from_utf8(&output[*emitted..]) {
             Ok(text) => {
                 send_bounded_chunks(chunks, stream, text).await;
                 *emitted = output.len();
@@ -612,7 +622,7 @@ async fn emit_valid_prefix(
                     // will discard. Do not manufacture a replacement here.
                     break;
                 }
-                let Ok(text) = std::str::from_utf8(&output[*emitted..end]) else {
+                let Ok(text) = str::from_utf8(&output[*emitted..end]) else {
                     break;
                 };
                 send_bounded_chunks(chunks, stream, text).await;
@@ -652,20 +662,20 @@ pub struct LocalTransport {
     ///
     /// `None` uses a private directory this transport creates and removes. A
     /// chosen directory is the caller's and is never removed.
-    pub tmpdir: Option<std::path::PathBuf>,
+    pub tmpdir: Option<PathBuf>,
     /// The private directory used when [`Self::tmpdir`] is `None`.
-    scratch: std::sync::Arc<std::sync::OnceLock<Option<ScratchTmp>>>,
+    scratch: Arc<OnceLock<Option<ScratchTmp>>>,
     /// A caller-owned, sanitized process context for production local hosts.
     ///
     /// The default remains the fixture transport's inherited process context;
     /// production routing opts into this field explicitly so existing tests
     /// keep their exact environment and scratch-directory behavior.
-    process: Option<std::sync::Arc<LocalProcessContext>>,
+    process: Option<Arc<LocalProcessContext>>,
 }
 
 /// A private temporary directory removed when its last owner is dropped.
 #[derive(Debug)]
-struct ScratchTmp(std::path::PathBuf);
+struct ScratchTmp(PathBuf);
 
 impl ScratchTmp {
     /// Creates a fresh mode-0700 directory under the process's temporary
@@ -674,18 +684,18 @@ impl ScratchTmp {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nanos = SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        let path = std::env::temp_dir().join(format!(
+        let path = env::temp_dir().join(format!(
             "spacedeck-local-transport-{}-{nanos}-{}",
-            std::process::id(),
+            process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&path).ok()?;
         Some(Self(path))
     }
@@ -693,7 +703,7 @@ impl ScratchTmp {
 
 impl Drop for ScratchTmp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -707,7 +717,7 @@ impl Drop for ScratchTmp {
 #[derive(Debug, Clone)]
 pub(crate) struct LocalProcessContext {
     /// The process home and initial working directory.
-    pub(crate) home: std::path::PathBuf,
+    pub(crate) home: PathBuf,
     /// The account name presented to the child.
     pub(crate) user: String,
     /// The baseline payload path before a rendered job's host path is applied.
@@ -715,7 +725,7 @@ pub(crate) struct LocalProcessContext {
     /// The locale presented to the child.
     pub(crate) lang: String,
     /// Caller-owned temporary root. It is never removed by the transport.
-    pub(crate) tmpdir: std::path::PathBuf,
+    pub(crate) tmpdir: PathBuf,
     /// A bounded, validated terminal name for foreground attachment only.
     ///
     /// Async payload and discovery children deliberately do not receive this
@@ -751,7 +761,7 @@ impl LocalTransport {
     /// planted or loose supervision directory, say. The directory is not
     /// created or removed here.
     #[must_use]
-    pub fn with_tmpdir(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+    pub fn with_tmpdir(mut self, path: impl Into<PathBuf>) -> Self {
         self.tmpdir = Some(path.into());
         self
     }
@@ -765,7 +775,7 @@ impl LocalTransport {
     #[must_use]
     #[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
     pub(crate) fn with_process_context(mut self, context: LocalProcessContext) -> Self {
-        self.process = Some(std::sync::Arc::new(context));
+        self.process = Some(Arc::new(context));
         self
     }
 
@@ -777,7 +787,7 @@ impl LocalTransport {
     /// inherited test environment into a production command environment.
     pub(crate) fn configure_process_command(
         &self,
-        command: &mut std::process::Command,
+        command: &mut process::Command,
         host_path: Option<&str>,
     ) -> Result<(), &'static str> {
         let context = self
@@ -789,7 +799,7 @@ impl LocalTransport {
     }
 
     /// The `TMPDIR` a command runs with, when one could be arranged.
-    fn command_tmpdir(&self) -> Option<&std::path::Path> {
+    fn command_tmpdir(&self) -> Option<&Path> {
         match &self.tmpdir {
             Some(path) => Some(path),
             None => self
@@ -805,11 +815,7 @@ impl LocalProcessContext {
     /// Configures a synchronous child with the same environment as the async
     /// production local transport. `host_path` follows the payload renderer:
     /// when present it replaces the baseline PATH for that host.
-    fn configure_process_command(
-        &self,
-        command: &mut std::process::Command,
-        host_path: Option<&str>,
-    ) {
+    fn configure_process_command(&self, command: &mut process::Command, host_path: Option<&str>) {
         command
             .env_clear()
             .current_dir(&self.home)
@@ -849,7 +855,7 @@ impl Transport for LocalTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        chunks: mpsc::Sender<Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         self.exec_streaming_with_limit(host, command, stdin, chunks, OUTPUT_CEILING_BYTES)
     }
@@ -859,7 +865,7 @@ impl Transport for LocalTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        chunks: mpsc::Sender<Chunk>,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if self.process.is_some() {
@@ -870,8 +876,8 @@ impl Transport for LocalTransport {
                 .exec_local(host, command, stdin, None, max_bytes)
                 .await?;
             for (stream, text) in [
-                (crate::contract::Stream::Stdout, &outcome.stdout),
-                (crate::contract::Stream::Stderr, &outcome.stderr),
+                (Stream::Stdout, &outcome.stdout),
+                (Stream::Stderr, &outcome.stderr),
             ] {
                 if !text.is_empty() {
                     send_bounded_chunks(&chunks, stream, text).await;
@@ -908,15 +914,11 @@ impl LocalTransport {
         child
     }
 
-    fn spawn_child(
-        &self,
-        host: &Host,
-        command: &str,
-    ) -> Result<tokio::process::Child, TransportError> {
+    fn spawn_child(&self, host: &Host, command: &str) -> Result<Child, TransportError> {
         self.command(host, command)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             // Cancellation owns this direct child only. Detached jobs already
             // have their own sessions and launch-owned group control.
             .kill_on_drop(true)
@@ -932,7 +934,7 @@ impl LocalTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: Option<tokio::sync::mpsc::Sender<Chunk>>,
+        chunks: Option<mpsc::Sender<Chunk>>,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
@@ -967,13 +969,8 @@ impl LocalTransport {
             // after its retention cap or receiver closes.
             let io = tokio::try_join!(
                 write_local_stdin(input, stdin),
-                read_local_output(
-                    stdout,
-                    max_bytes,
-                    chunks.clone(),
-                    crate::contract::Stream::Stdout
-                ),
-                read_local_output(stderr, max_bytes, chunks, crate::contract::Stream::Stderr),
+                read_local_output(stdout, max_bytes, chunks.clone(), Stream::Stdout),
+                read_local_output(stderr, max_bytes, chunks, Stream::Stderr),
             );
             let ((), stdout, stderr) = match io {
                 Ok(output) => output,
@@ -1002,13 +999,10 @@ impl LocalTransport {
 }
 
 /// Delivers private framed input and closes the pipe to signal EOF.
-async fn write_local_stdin(
-    mut pipe: tokio::process::ChildStdin,
-    stdin: Option<&[u8]>,
-) -> Result<(), std::io::Error> {
+async fn write_local_stdin(mut pipe: ChildStdin, stdin: Option<&[u8]>) -> Result<(), io::Error> {
     if let Some(bytes) = stdin {
         pipe.write_all(bytes).await.map_err(|error| {
-            std::io::Error::new(
+            io::Error::new(
                 error.kind(),
                 format!("could not send the environment payload: {error}"),
             )
@@ -1020,9 +1014,9 @@ async fn write_local_stdin(
 async fn read_local_output<R: AsyncRead + Unpin>(
     reader: R,
     max_bytes: usize,
-    chunks: Option<tokio::sync::mpsc::Sender<Chunk>>,
-    stream: crate::contract::Stream,
-) -> Result<(Vec<u8>, bool), std::io::Error> {
+    chunks: Option<mpsc::Sender<Chunk>>,
+    stream: Stream,
+) -> Result<(Vec<u8>, bool), io::Error> {
     match chunks {
         Some(chunks) => read_bounded_streaming(reader, max_bytes, chunks, stream).await,
         None => read_bounded(reader, max_bytes).await,

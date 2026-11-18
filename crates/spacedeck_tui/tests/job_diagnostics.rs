@@ -1,11 +1,13 @@
 //! Native job-detail rendering proof.
 
+use std::env;
+
 #[path = "support/job_diagnostics.rs"]
 mod job_diagnostics;
 
 fn capture_rows(app: &spacedeck_tui::App, width: u16, height: u16) -> String {
     let rows = job_diagnostics::native_rows(app, width, height);
-    if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+    if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
         println!("job diagnostics {width}x{height}\n{rows}\n");
     }
     rows

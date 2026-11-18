@@ -3,6 +3,8 @@
 use crate::error::CliError;
 use clap::Args;
 use spacedeck::contract::ErrorCode;
+use spacedeck::run::RunId;
+use std::path::PathBuf;
 
 /// Arguments for `submit`.
 // Flags are bools by nature; grouping them would only move the fields down a
@@ -15,7 +17,7 @@ pub struct SubmitArgs {
     /// An agent composing a manifest had to write a file first; `-` is the
     /// shape every other tool uses for the same thing.
     #[arg(value_name = "MANIFEST")]
-    pub manifest: std::path::PathBuf,
+    pub manifest: PathBuf,
 
     /// Narrow or replace one matrix axis: `--set seed=3`, `--set algo=ppo,sac`.
     ///
@@ -388,10 +390,10 @@ fn split_set<'a>(
     }
     match words.split_first() {
         Some((on, rest)) => Ok((on.as_str(), rest)),
-        None => Err(
-            CliError::usage("a host set is required, as `--on <SET>` or the first word")
-                .with_code(ErrorCode::InvalidArguments),
-        ),
+        None => Err(CliError::usage(
+            "a host set is required, as `--on <SET>` or the first word".to_owned(),
+        )
+        .with_code(ErrorCode::InvalidArguments)),
     }
 }
 
@@ -447,10 +449,10 @@ impl ResumeArgs {
     }
 
     /// Parses the optional canonical coordinator identity before any contact.
-    pub(super) fn coordinated_run_id(&self) -> Result<Option<spacedeck::run::RunId>, CliError> {
+    pub(super) fn coordinated_run_id(&self) -> Result<Option<RunId>, CliError> {
         self.run_id
             .as_deref()
-            .map(spacedeck::run::RunId::parse)
+            .map(RunId::parse)
             .transpose()
             .map_err(|error| {
                 CliError::usage(format!("invalid --run-id: {error}"))
@@ -485,10 +487,10 @@ pub struct WatchArgs {
 }
 
 impl WatchArgs {
-    pub(super) fn coordinated_run_id(&self) -> Result<Option<spacedeck::run::RunId>, CliError> {
+    pub(super) fn coordinated_run_id(&self) -> Result<Option<RunId>, CliError> {
         self.run_id
             .as_deref()
-            .map(spacedeck::run::RunId::parse)
+            .map(RunId::parse)
             .transpose()
             .map_err(|error| {
                 CliError::usage(format!("invalid --run-id: {error}"))

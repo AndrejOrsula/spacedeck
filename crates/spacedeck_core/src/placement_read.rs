@@ -6,12 +6,18 @@ use std::time::Duration;
 
 use base64::Engine as _;
 
+use crate::contract::Stream;
 use crate::inventory::Host;
 use crate::jobs::{HostContext, Occupancy};
-use crate::launch;
 use crate::recovery::{CapacityPolicy, GpuRecovery};
 use crate::telemetry::{DiskPathSample, HostSample, Sampler};
 use crate::transport::{ExecOutcome, Transport};
+use crate::{launch, recovery, render, telemetry, transport};
+use base64::engine::general_purpose;
+use tokio::sync::mpsc;
+use tokio::time;
+use tokio::time::Instant;
+use ulid::Ulid;
 
 pub(crate) type Sections = BTreeMap<String, ExecOutcome>;
 
@@ -38,14 +44,14 @@ fn script(
         &mut script,
         "occupancy",
         &launch::occupancy_script(&context.state_root),
-        crate::transport::OUTPUT_CEILING_BYTES,
+        transport::OUTPUT_CEILING_BYTES,
     );
     if !disk_paths.is_empty() {
         section(
             &mut script,
             "disk",
             &disk_script(disk_paths),
-            crate::transport::OUTPUT_CEILING_BYTES,
+            transport::OUTPUT_CEILING_BYTES,
         );
     }
     if host.strict_gpu {
@@ -53,7 +59,7 @@ fn script(
             &mut script,
             "foreign",
             &launch::foreign_gpu_script(&context.state_root),
-            crate::transport::OUTPUT_CEILING_BYTES,
+            transport::OUTPUT_CEILING_BYTES,
         );
     }
     if host.strict_runner {
@@ -61,25 +67,25 @@ fn script(
             &mut script,
             "runner",
             launch::BUSY_RUNNER_SCRIPT,
-            crate::transport::OUTPUT_CEILING_BYTES,
+            transport::OUTPUT_CEILING_BYTES,
         );
     }
     if let Some(deadline) = sample_deadline {
         section(
             &mut script,
             "sample",
-            &crate::telemetry::sample_script(deadline),
-            crate::transport::OUTPUT_CEILING_BYTES,
+            &telemetry::sample_script(deadline),
+            transport::OUTPUT_CEILING_BYTES,
         );
     }
     let _ = writeln!(script, "printf '%s\\n' '{marker} sample_done'");
     if recover {
-        script.push_str(&crate::recovery::placement_script());
+        script.push_str(&recovery::placement_script());
     } else if sample_deadline.is_some() {
         // The sample is still in the capture file here. GPU inventory failure
         // has its own key, so it cannot masquerade as a measured card.
         script.push_str("if grep -q '^gpu=' \"$sd_frame_dir/output\"; then\n");
-        script.push_str(&crate::recovery::placement_script());
+        script.push_str(&recovery::placement_script());
         script.push_str("fi\n");
     }
     let _ = writeln!(script, "printf '%s\\n' '{marker} done'");
@@ -103,7 +109,7 @@ pub(crate) async fn read(
         (None, None, None)
     };
     let fresh = sampler.is_some() && cached.is_none();
-    let marker = format!("SD_PLACEMENT_{}", ulid::Ulid::generate());
+    let marker = format!("SD_PLACEMENT_{}", Ulid::generate());
     // The script also checks a fresh sample for newly discovered cards, so
     // CPU-only hosts do not run vendor recovery queries.
     let recover = host.gpus > 0
@@ -166,7 +172,7 @@ pub(crate) async fn read(
     {
         sections.as_ref().map_or_else(
             || GpuRecovery::unknown("placement recovery exchange did not complete"),
-            |sections| crate::recovery::parse_placement(&measured, sections),
+            |sections| recovery::parse_placement(&measured, sections),
         )
     } else if context.capabilities.gpu_tool.is_some() && context.capabilities.gpu_count.is_none() {
         GpuRecovery::unknown("GPU count capability probe did not establish a count")
@@ -249,7 +255,7 @@ fn disk_script(paths: &[String]) -> String {
 "#,
     );
     for path in paths {
-        let _ = writeln!(script, "sd_disk_path {}", crate::render::sh_quote(path));
+        let _ = writeln!(script, "sd_disk_path {}", render::sh_quote(path));
     }
     script
 }
@@ -259,7 +265,7 @@ fn disk_script(paths: &[String]) -> String {
 /// fails closed on it.
 fn parse_disk(stdout: &str, requested: &[String]) -> (Vec<DiskPathSample>, Vec<String>) {
     let decode = |text: &str| {
-        base64::engine::general_purpose::STANDARD
+        general_purpose::STANDARD
             .decode(text.trim())
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -412,9 +418,7 @@ pub(crate) fn parse(output: &str, marker: &str) -> Option<Sections> {
             "1" => true,
             _ => return None,
         };
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(parts.next()?)
-            .ok()?;
+        let bytes = general_purpose::STANDARD.decode(parts.next()?).ok()?;
         let outcome = ExecOutcome {
             exit: Some(exit),
             // Match the transport's text decoding. In particular, a vendor
@@ -442,20 +446,20 @@ pub(crate) async fn run(
     sample_deadline: Option<Duration>,
     mut ordinary: impl FnMut(&Sections),
 ) -> Option<Sections> {
-    let (send, mut receive) = tokio::sync::mpsc::channel(16);
+    let (send, mut receive) = mpsc::channel(16);
     // Five ordinary sections (occupancy, disk, foreign, runner, sample) retain
     // their existing per-exec ceiling. Five recovery sections retain OUTPUT_LIMIT.
     // Account for base64 plus framing instead of accidentally shrinking any
     // section's budget.
-    let output_limit = (ORDINARY_SECTIONS * crate::transport::OUTPUT_CEILING_BYTES
-        + 5 * crate::recovery::OUTPUT_LIMIT)
+    let output_limit = (ORDINARY_SECTIONS * transport::OUTPUT_CEILING_BYTES
+        + 5 * recovery::OUTPUT_LIMIT)
         .div_ceil(3)
         * 4
         + 4096;
     let exchange = transport.exec_streaming_with_limit(host, command, None, send, output_limit);
     tokio::pin!(exchange);
-    let initial_deadline = sample_deadline.unwrap_or(crate::recovery::PROBE_DEADLINE);
-    let deadline = tokio::time::sleep(initial_deadline);
+    let initial_deadline = sample_deadline.unwrap_or(recovery::PROBE_DEADLINE);
+    let deadline = time::sleep(initial_deadline);
     tokio::pin!(deadline);
     let mut bounded = !initial_deadline.is_zero();
     let mut remainder = String::new();
@@ -471,7 +475,7 @@ pub(crate) async fn run(
             }
             chunk = receive.recv(), if receiving => {
                 if let Some(chunk) = chunk {
-                    if chunk.stream == crate::contract::Stream::Stdout && !sample_done {
+                    if chunk.stream == Stream::Stdout && !sample_done {
                         remainder.push_str(&chunk.text);
                         if let Some(end) = remainder.find(&phase_end) {
                             let prefix = format!("{}{marker} done\n", &remainder[..end]);
@@ -481,7 +485,7 @@ pub(crate) async fn run(
                             sample_done = true;
                             remainder = String::new();
                             bounded = true;
-                            deadline.as_mut().reset(tokio::time::Instant::now() + crate::recovery::PROBE_DEADLINE);
+                            deadline.as_mut().reset(Instant::now() + recovery::PROBE_DEADLINE);
                         }
                         if remainder.len() > output_limit {
                             return None;

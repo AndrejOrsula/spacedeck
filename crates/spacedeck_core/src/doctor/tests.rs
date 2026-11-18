@@ -1,26 +1,24 @@
-use super::{
-    LocalStores, Verdict, agentless_check, host_check, local_checks_with_stores, ssh_include_checks,
-};
+use super::{LocalStores, Verdict};
 
 /// An include that cannot be followed is a named `warn`; a good one and a
 /// missing root file are silent.
 #[test]
 fn an_unreadable_ssh_include_is_a_warning_with_its_reason() {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-doctor-inc-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("good")).unwrap();
-    std::fs::write(dir.join("good/a"), "Host a\n").unwrap();
+        .join(format!("spacedeck-doctor-inc-{}", process::id()));
+    fs::create_dir_all(dir.join("good")).unwrap();
+    fs::write(dir.join("good/a"), "Host a\n").unwrap();
     let root = dir.join("config");
-    std::fs::write(&root, "Include good/*\nInclude nothere\n").unwrap();
-    let checks = ssh_include_checks(&root);
+    fs::write(&root, "Include good/*\nInclude nothere\n").unwrap();
+    let checks = super::ssh_include_checks(&root);
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0].verdict, Verdict::Warn);
     assert!(checks[0].detail.contains("nothere"), "{}", checks[0].detail);
 
-    std::fs::write(&root, "Include good/*\n").unwrap();
-    assert!(ssh_include_checks(&root).is_empty());
-    assert!(ssh_include_checks(&dir.join("absent")).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+    fs::write(&root, "Include good/*\n").unwrap();
+    assert!(super::ssh_include_checks(&root).is_empty());
+    assert!(super::ssh_include_checks(&dir.join("absent")).is_empty());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Without an agent, a default key that loads without a passphrase is a
@@ -32,28 +30,39 @@ fn no_agent_with_an_unencrypted_key_is_ok_and_names_the_key() {
     use russh::keys::ssh_key::{LineEnding, PrivateKey};
 
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-doctor-key-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+        .join(format!("spacedeck-doctor-key-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
     let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
     let path = dir.join("id_ed25519");
-    std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    fs::write(&path, key.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
     let garbage = dir.join("id_rsa");
-    std::fs::write(&garbage, "not a key").unwrap();
+    fs::write(&garbage, "not a key").unwrap();
 
-    let check = agentless_check(&[dir.join("id_missing"), garbage.clone(), path.clone()]);
+    let check = super::agentless_check(&[dir.join("id_missing"), garbage.clone(), path]);
     assert_eq!(check.verdict, Verdict::Ok, "{}", check.detail);
     assert!(check.detail.contains("id_ed25519"), "{}", check.detail);
 
-    let check = agentless_check(&[garbage, dir.join("id_missing")]);
+    let check = super::agentless_check(&[garbage, dir.join("id_missing")]);
     assert_eq!(check.verdict, Verdict::Warn, "{}", check.detail);
     assert!(
         !check.detail.contains("passphrase prompt"),
         "{}",
         check.detail
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
+use crate::audit::AuditLog;
 use crate::capability::{Capabilities, HostCapabilities, JobSupport};
+use crate::inventory::Defaults;
+use crate::ledger::Ledger;
+use crate::plan::PlanStore;
+use crate::ring::Ring;
+#[cfg(unix)]
+use rustix::process as rustix_process;
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::time::Duration;
+use std::{fs, process};
 
 fn probed(jobs: Option<JobSupport>, tools: &[(&str, bool)], warnings: &[&str]) -> HostCapabilities {
     let mut capabilities = Capabilities {
@@ -76,7 +85,7 @@ fn probed(jobs: Option<JobSupport>, tools: &[(&str, bool)], warnings: &[&str]) -
 /// only shape that reads as `ok`.
 #[test]
 fn a_healthy_host_is_the_only_one_that_passes() {
-    let check = host_check(&probed(Some(JobSupport::Supported), &[], &[]));
+    let check = super::host_check(&probed(Some(JobSupport::Supported), &[], &[]));
     assert_eq!(check.verdict, Verdict::Ok);
     assert!(check.detail.contains("Linux aarch64"), "{}", check.detail);
     assert!(check.detail.contains("jobs: ok"), "{}", check.detail);
@@ -87,7 +96,7 @@ fn a_healthy_host_is_the_only_one_that_passes() {
 /// operator has to accept knowingly (`--allow-degraded`).
 #[test]
 fn degraded_job_support_is_a_warning_and_says_so() {
-    let check = host_check(&probed(Some(JobSupport::Degraded), &[], &[]));
+    let check = super::host_check(&probed(Some(JobSupport::Degraded), &[], &[]));
     assert_eq!(check.verdict, Verdict::Warn);
     assert!(check.detail.contains("jobs: degraded"), "{}", check.detail);
 }
@@ -98,7 +107,7 @@ fn missing_machine_id_is_reported_as_unsupported_by_doctor() {
         "uname=Linux x86_64\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nproc=yes\nmachine_id=\n",
     );
     let warnings = capabilities.warnings();
-    let check = host_check(&HostCapabilities {
+    let check = super::host_check(&HostCapabilities {
         host: "nameless".to_owned(),
         jobs: Some(capabilities.job_support()),
         warnings,
@@ -124,7 +133,7 @@ fn missing_machine_id_is_reported_as_unsupported_by_doctor() {
 /// The detail is where an operator reads it.
 #[test]
 fn missing_tools_are_named_and_python3_is_named_twice() {
-    let check = host_check(&probed(
+    let check = super::host_check(&probed(
         Some(JobSupport::Supported),
         &[("rsync", false), ("python3", false), ("git", true)],
         &[],
@@ -148,7 +157,7 @@ fn missing_tools_are_named_and_python3_is_named_twice() {
     );
 
     // A probe warning is what turns the same host into a `warn`.
-    let warned = host_check(&probed(
+    let warned = super::host_check(&probed(
         Some(JobSupport::Supported),
         &[("rsync", false)],
         &["$HOME is on NFS"],
@@ -167,7 +176,7 @@ fn an_unreachable_host_carries_the_reason() {
         warnings: Vec::new(),
         error: Some("connection refused".to_owned()),
     };
-    let check = host_check(&unreachable);
+    let check = super::host_check(&unreachable);
     assert_eq!(check.verdict, Verdict::Warn);
     assert_eq!(check.detail, "connection refused");
     assert_eq!(check.name, "host nova");
@@ -180,7 +189,7 @@ fn an_unreachable_host_carries_the_reason() {
 fn an_existing_read_only_state_directory_is_not_writable() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    if rustix::process::geteuid().is_root() {
+    if rustix_process::geteuid().is_root() {
         eprintln!(
             "skipped: running as root, which writes through mode 0500, so a read-only \
                  directory cannot be observed"
@@ -188,16 +197,16 @@ fn an_existing_read_only_state_directory_is_not_writable() {
         return;
     }
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-doctor-readonly-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        .join(format!("spacedeck-doctor-readonly-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
     let stores = LocalStores {
-        plans: Some(crate::plan::PlanStore::at(&dir)),
+        plans: Some(PlanStore::at(&dir)),
         ..LocalStores::default()
     };
     let check = super::state_check_for(&stores);
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
     assert_eq!(check.verdict, Verdict::Fail, "{check:?}");
     assert!(
         check.detail.contains("cannot be created or written"),
@@ -206,24 +215,24 @@ fn an_existing_read_only_state_directory_is_not_writable() {
     // The probe leaves nothing behind in a directory it could write.
     let check = super::state_check_for(&stores);
     assert_eq!(check.verdict, Verdict::Ok, "{check:?}");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn injected_state_is_the_state_doctor_inspects() {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-doctor-stores-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-doctor-stores-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let config = crate::Config::default();
     let stores = LocalStores {
-        audit: Some(crate::audit::AuditLog::at(dir.join("audit.jsonl"))),
+        audit: Some(AuditLog::at(dir.join("audit.jsonl"))),
         usage: None,
-        ring: Some(crate::ring::Ring::at(dir.join("telemetry"), 4)),
-        ledger: Some(crate::ledger::Ledger::at(dir.join("ledger.jsonl"))),
-        plans: Some(crate::plan::PlanStore::at(dir.join("plans"))),
+        ring: Some(Ring::at(dir.join("telemetry"), 4)),
+        ledger: Some(Ledger::at(dir.join("ledger.jsonl"))),
+        plans: Some(PlanStore::at(dir.join("plans"))),
     };
-    let checks = local_checks_with_stores(Some(&config), &stores);
+    let checks = super::local_checks_with_stores(Some(&config), &stores);
     let state = checks
         .iter()
         .find(|check| check.name == "state")
@@ -256,21 +265,21 @@ fn injected_state_is_the_state_doctor_inspects() {
         plans.detail.starts_with(&dir.display().to_string()),
         "{plans:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
-fn defaults(connect: u64, handshake: u64, telemetry: u64) -> crate::inventory::Defaults {
-    crate::inventory::Defaults {
-        connect_timeout: std::time::Duration::from_secs(connect),
-        handshake_timeout: std::time::Duration::from_secs(handshake),
-        telemetry_timeout: std::time::Duration::from_secs(telemetry),
-        ..crate::inventory::Defaults::default()
+fn defaults(connect: u64, handshake: u64, telemetry: u64) -> Defaults {
+    Defaults {
+        connect_timeout: Duration::from_secs(connect),
+        handshake_timeout: Duration::from_secs(handshake),
+        telemetry_timeout: Duration::from_secs(telemetry),
+        ..Defaults::default()
     }
 }
 
 #[test]
 fn the_default_telemetry_deadline_fits_a_direct_connection() {
-    let defaults = crate::inventory::Defaults::default();
+    let defaults = Defaults::default();
     assert!(super::telemetry_deadline_check(&defaults, &[]).is_none());
     // Nor a jumped one: the default is documented as never warning, with
     // the floor at twice the dial and key exchange.

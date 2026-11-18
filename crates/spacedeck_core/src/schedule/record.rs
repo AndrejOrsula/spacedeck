@@ -5,10 +5,21 @@ use crate::inventory::Host;
 use crate::jobs::{JobClient, JobClientError};
 use crate::manifest::{Manifest, PlannedJob};
 
-use super::retry;
 use super::{
     InitialRunIdentity, PreparedSubmission, SubmissionRecordValidation, SubmitError, SubmitOptions,
+    retry,
 };
+use crate::env::CapturedEnvironment;
+use crate::gang::{Admission, Assignment, GangPlan};
+use crate::inventory::LocalIdentity;
+use crate::jobs::run;
+use crate::manifest::ManifestKind;
+use crate::run::RunRecord;
+use crate::token::{
+    SubmissionAdmission, SubmissionCandidateHost, SubmissionMember, SubmissionOptions,
+    SubmissionRecord, TokenAuthority, TokenIdentity, TokenOwner,
+};
+use crate::{launch, token};
 
 /// Computes the immutable identity bound to an idempotency token.
 ///
@@ -20,8 +31,8 @@ use super::{
 pub(super) fn effective_submission_fingerprint(
     manifest: &Manifest,
     options: &SubmitOptions,
-    kind: crate::manifest::ManifestKind,
-    effective_environment: &crate::env::CapturedEnvironment,
+    kind: ManifestKind,
+    effective_environment: &CapturedEnvironment,
 ) -> Result<String, SubmitError> {
     let manifest_fingerprint = manifest
         .effective_fingerprint()
@@ -35,7 +46,7 @@ pub(super) fn effective_submission_fingerprint(
         .max_tenants
         .map_or_else(|| "none".to_owned(), |value| value.to_string());
     let env_passthrough = effective_environment.fingerprint();
-    Ok(crate::token::fingerprint_fields(&[
+    Ok(token::fingerprint_fields(&[
         ("manifest", manifest_fingerprint.as_bytes()),
         ("kind", kind.as_bytes()),
         ("allow_degraded", allow_degraded.as_bytes()),
@@ -47,7 +58,7 @@ pub(super) fn effective_submission_fingerprint(
     ]))
 }
 
-pub(super) fn owner_display(owner: &crate::token::TokenOwner) -> Result<String, SubmitError> {
+pub(super) fn owner_display(owner: &TokenOwner) -> Result<String, SubmitError> {
     owner
         .decode_owner()
         .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))
@@ -57,11 +68,11 @@ pub(super) fn owner_display(owner: &crate::token::TokenOwner) -> Result<String, 
 /// reused by every retry of the same effective submission.
 pub(super) fn submission_identity(
     manifest_id: &str,
-    kind: crate::manifest::ManifestKind,
+    kind: ManifestKind,
     token: &str,
     fingerprint: &str,
 ) -> String {
-    crate::token::stable_submission_id(manifest_id, &kind.to_string(), token, fingerprint)
+    token::stable_submission_id(manifest_id, &kind.to_string(), token, fingerprint)
 }
 
 /// The non-secret scheduler choices retained by a durable submission record.
@@ -69,8 +80,8 @@ fn submission_record_options(
     max_parallel: usize,
     manifest: &Manifest,
     options: &SubmitOptions,
-) -> crate::token::SubmissionOptions {
-    crate::token::SubmissionOptions {
+) -> SubmissionOptions {
+    SubmissionOptions {
         allow_degraded: options.allow_degraded,
         drain_to_completion: options.drain_to_completion,
         max_parallel,
@@ -79,21 +90,19 @@ fn submission_record_options(
         log_cap_bytes: manifest
             .manifest
             .log_cap_bytes
-            .unwrap_or(crate::launch::DEFAULT_LOG_CAP_BYTES),
+            .unwrap_or(launch::DEFAULT_LOG_CAP_BYTES),
         env_passthrough: options.env_passthrough.clone(),
     }
 }
 
-fn matrix_submission_members(
-    planned: &[PlannedJob],
-) -> Result<Vec<crate::token::SubmissionMember>, SubmitError> {
+fn matrix_submission_members(planned: &[PlannedJob]) -> Result<Vec<SubmissionMember>, SubmitError> {
     planned
         .iter()
         .map(|job| {
             let ordinal = u32::try_from(job.index).map_err(|_| {
                 SubmitError::Fingerprint("matrix member index exceeds u32".to_owned())
             })?;
-            Ok(crate::token::SubmissionMember::new(
+            Ok(SubmissionMember::new(
                 format!("matrix:{}", job.index),
                 ordinal,
             ))
@@ -101,12 +110,10 @@ fn matrix_submission_members(
         .collect()
 }
 
-fn gang_submission_members(plan: &crate::gang::GangPlan) -> Vec<crate::token::SubmissionMember> {
+fn gang_submission_members(plan: &GangPlan) -> Vec<SubmissionMember> {
     plan.ranks
         .iter()
-        .map(|rank| {
-            crate::token::SubmissionMember::new(format!("gang-rank:{}", rank.rank), rank.rank)
-        })
+        .map(|rank| SubmissionMember::new(format!("gang-rank:{}", rank.rank), rank.rank))
         .collect()
 }
 
@@ -114,10 +121,10 @@ pub(super) async fn initial_run_record(
     client: &JobClient<'_>,
     prepared: &PreparedSubmission,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     identity: InitialRunIdentity<'_>,
-) -> Result<(crate::run::RunRecord, crate::token::TokenIdentity), SubmitError> {
+) -> Result<(RunRecord, TokenIdentity), SubmitError> {
     let manifest = prepared.manifest();
     let candidate_identities = capture_submission_host_identities(client, prepared.hosts()).await?;
     let pin = client
@@ -135,14 +142,14 @@ pub(super) async fn initial_run_record(
         PreparedSubmission::Matrix(matrix) => matrix_submission_members(&matrix.planned)?,
         PreparedSubmission::Gang(gang) => gang_submission_members(&gang.plan),
     };
-    let record = crate::run::RunRecord::new(
+    let record = RunRecord::try_new(
         identity.run_id,
         manifest.manifest.name.clone(),
         prepared.kind(),
         identity.fingerprint,
         identity.created_at_ms,
         submission_record_options(prepared.max_parallel(), manifest, options),
-        crate::jobs::run::run_snapshot_digest(prepared.text().as_bytes()),
+        run::run_snapshot_digest(prepared.text().as_bytes()),
         pin,
         candidate_identities,
         members,
@@ -159,12 +166,12 @@ pub(super) async fn initial_run_record(
 
 pub(super) async fn load_or_create_run_submission_record(
     client: &JobClient<'_>,
-    run: &crate::run::RunRecord,
-    identity: &crate::token::TokenIdentity,
-    authority: &crate::token::TokenAuthority,
+    run: &RunRecord,
+    identity: &TokenIdentity,
+    authority: &TokenAuthority,
     inventory: &[Host],
-) -> Result<(crate::token::SubmissionRecord, crate::token::TokenOwner), SubmitError> {
-    let owner = crate::token::TokenOwner::new_at(
+) -> Result<(SubmissionRecord, TokenOwner), SubmitError> {
+    let owner = TokenOwner::try_new_at(
         run.run_id.as_str(),
         Some(&run.fingerprint),
         Some(run.created_at_ms),
@@ -174,25 +181,20 @@ pub(super) async fn load_or_create_run_submission_record(
         .read_submission_record_with_identity(authority, inventory, identity, &owner)
         .await?
     {
-        record.validate_coordinated().map_err(|error| {
-            JobClientError::SubmissionRecordProtocol {
-                host: authority.locator.clone(),
-                message: error.to_string(),
-            }
-        })?;
-        validate_submission_record(&SubmissionRecordValidation {
-            record: &record,
-            submission_id: run.run_id.as_str(),
-            manifest_id: &run.manifest_id,
-            kind: run.kind,
-            fingerprint: &run.fingerprint,
-            options: &run.options,
-            members: &run.members,
-            owner: &owner,
-        })?;
+        validate_run_submission_record(&record, run, &owner, authority)?;
         return Ok((record, owner));
     }
-    let record = crate::token::SubmissionRecord::new_with_candidates_and_identities(
+    let record = new_run_submission_record(run, authority)?;
+    store_or_read_run_submission_record(client, run, identity, authority, inventory, owner, record)
+        .await
+}
+
+/// Builds a durable submission record from its immutable run snapshot.
+fn new_run_submission_record(
+    run: &RunRecord,
+    authority: &TokenAuthority,
+) -> Result<SubmissionRecord, SubmitError> {
+    SubmissionRecord::try_new_with_candidates_and_identities(
         run.run_id.as_str(),
         run.manifest_id.clone(),
         run.kind,
@@ -211,7 +213,44 @@ pub(super) async fn load_or_create_run_submission_record(
             host: authority.locator.clone(),
             message: error.to_string(),
         })
-    })?;
+    })
+}
+
+/// Validates that a stored record still matches its originating run.
+fn validate_run_submission_record(
+    record: &SubmissionRecord,
+    run: &RunRecord,
+    owner: &TokenOwner,
+    authority: &TokenAuthority,
+) -> Result<(), SubmitError> {
+    record
+        .validate_coordinated()
+        .map_err(|error| JobClientError::SubmissionRecordProtocol {
+            host: authority.locator.clone(),
+            message: error.to_string(),
+        })?;
+    validate_submission_record(&SubmissionRecordValidation {
+        record,
+        submission_id: run.run_id.as_str(),
+        manifest_id: &run.manifest_id,
+        kind: run.kind,
+        fingerprint: &run.fingerprint,
+        options: &run.options,
+        members: &run.members,
+        owner,
+    })
+}
+
+/// Stores a new record or validates the record that won a creation race.
+async fn store_or_read_run_submission_record(
+    client: &JobClient<'_>,
+    run: &RunRecord,
+    identity: &TokenIdentity,
+    authority: &TokenAuthority,
+    inventory: &[Host],
+    owner: TokenOwner,
+    record: SubmissionRecord,
+) -> Result<(SubmissionRecord, TokenOwner), SubmitError> {
     match client
         .store_submission_record_with_identity(authority, inventory, identity, &owner, &record)
         .await
@@ -230,22 +269,7 @@ pub(super) async fn load_or_create_run_submission_record(
                     },
                 ));
             };
-            existing.validate_coordinated().map_err(|error| {
-                JobClientError::SubmissionRecordProtocol {
-                    host: authority.locator.clone(),
-                    message: error.to_string(),
-                }
-            })?;
-            validate_submission_record(&SubmissionRecordValidation {
-                record: &existing,
-                submission_id: run.run_id.as_str(),
-                manifest_id: &run.manifest_id,
-                kind: run.kind,
-                fingerprint: &run.fingerprint,
-                options: &run.options,
-                members: &run.members,
-                owner: &owner,
-            })?;
+            validate_run_submission_record(&existing, run, &owner, authority)?;
             Ok((existing, owner))
         }
         Err(error) => Err(SubmitError::Client(error)),
@@ -254,12 +278,12 @@ pub(super) async fn load_or_create_run_submission_record(
 
 pub(super) async fn validate_existing_coordinated_submission_record(
     client: &JobClient<'_>,
-    run: &crate::run::RunRecord,
-    identity: &crate::token::TokenIdentity,
-    authority: &crate::token::TokenAuthority,
+    run: &RunRecord,
+    identity: &TokenIdentity,
+    authority: &TokenAuthority,
     inventory: &[Host],
 ) -> Result<(), SubmitError> {
-    let owner = crate::token::TokenOwner::new_at(
+    let owner = TokenOwner::try_new_at(
         run.run_id.as_str(),
         Some(&run.fingerprint),
         Some(run.created_at_ms),
@@ -303,12 +327,12 @@ pub(super) async fn validate_existing_coordinated_submission_record(
 
 pub(super) async fn store_run_submission_progress(
     client: &JobClient<'_>,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
-    identity: &crate::token::TokenIdentity,
-    owner: &crate::token::TokenOwner,
-    expected: &crate::token::SubmissionRecord,
-    next: &crate::token::SubmissionRecord,
+    identity: &TokenIdentity,
+    owner: &TokenOwner,
+    expected: &SubmissionRecord,
+    next: &SubmissionRecord,
 ) -> Result<(), SubmitError> {
     client
         .store_submission_record_cas_with_identity(
@@ -323,7 +347,7 @@ pub(super) async fn store_run_submission_progress(
 pub(super) async fn capture_submission_host_identities(
     client: &JobClient<'_>,
     hosts: &[Host],
-) -> Result<Vec<crate::token::SubmissionCandidateHost>, SubmitError> {
+) -> Result<Vec<SubmissionCandidateHost>, SubmitError> {
     let mut identities = Vec::with_capacity(hosts.len());
     for host in hosts {
         let local_identity = submission_local_identity(client, host)?;
@@ -341,7 +365,7 @@ pub(super) async fn capture_submission_host_identities(
                     host: host.name.clone(),
                 })
             })?;
-        let identity = crate::token::SubmissionCandidateHost::new(
+        let identity = SubmissionCandidateHost::try_new(
             host.name.clone(),
             host.addr.clone(),
             machine_id,
@@ -378,7 +402,7 @@ pub(super) async fn capture_submission_host_identities(
 pub(super) fn submission_local_identity(
     client: &JobClient<'_>,
     host: &Host,
-) -> Result<Option<crate::inventory::LocalIdentity>, SubmitError> {
+) -> Result<Option<LocalIdentity>, SubmitError> {
     let approval = client
         .transport()
         .approval_identity(host)
@@ -425,7 +449,7 @@ pub(super) fn submission_local_identity(
                 message: "local transport approval identity has no hostname".to_owned(),
             })
         })?;
-    Ok(Some(crate::inventory::LocalIdentity {
+    Ok(Some(LocalIdentity {
         uid,
         hostname: hostname.to_owned(),
     }))
@@ -465,13 +489,13 @@ pub(super) fn validate_submission_record(
 /// because both sides carry `None`; a local candidate must carry a value.
 #[cfg(test)]
 pub(super) fn submission_candidate_identities_match(
-    stored: &[crate::token::SubmissionCandidateHost],
-    current: &[crate::token::SubmissionCandidateHost],
+    stored: &[SubmissionCandidateHost],
+    current: &[SubmissionCandidateHost],
 ) -> bool {
     stored == current
 }
 
-fn admission_fingerprint(admission: &crate::gang::Admission) -> String {
+fn admission_fingerprint(admission: &Admission) -> String {
     use std::fmt::Write as _;
 
     let mut material = format!(
@@ -489,12 +513,12 @@ fn admission_fingerprint(admission: &crate::gang::Admission) -> String {
         material.push_str(peer);
         material.push('\0');
     }
-    crate::token::fingerprint(material.as_bytes())
+    token::fingerprint(material.as_bytes())
 }
 
 pub(super) fn token_admission_from_gang(
-    admission: &crate::gang::Admission,
-) -> Result<crate::token::SubmissionAdmission, SubmitError> {
+    admission: &Admission,
+) -> Result<SubmissionAdmission, SubmitError> {
     let mut hosts: Vec<String> = admission
         .assignments
         .iter()
@@ -502,11 +526,11 @@ pub(super) fn token_admission_from_gang(
         .collect();
     hosts.sort();
     hosts.dedup();
-    let mut members: Vec<crate::token::SubmissionMember> = admission
+    let mut members: Vec<SubmissionMember> = admission
         .assignments
         .iter()
         .map(|assignment| {
-            crate::token::SubmissionMember::on_host(
+            SubmissionMember::on_host(
                 format!("gang-rank:{}", assignment.rank),
                 assignment.rank,
                 assignment.host.clone(),
@@ -516,7 +540,7 @@ pub(super) fn token_admission_from_gang(
         .collect();
     members.sort_by_key(|member| member.ordinal);
     let mut token_admission =
-        crate::token::SubmissionAdmission::new(hosts, members, admission_fingerprint(admission))
+        SubmissionAdmission::try_new(hosts, members, admission_fingerprint(admission))
             .map_err(|error| SubmitError::Fingerprint(error.to_string()))?;
     token_admission.world_size = admission.world_size;
     token_admission.coord_addr.clone_from(&admission.coord_addr);
@@ -529,15 +553,15 @@ pub(super) fn token_admission_from_gang(
 }
 
 pub(super) fn gang_from_token_admission(
-    token_admission: &crate::token::SubmissionAdmission,
-) -> Result<crate::gang::Admission, String> {
+    token_admission: &SubmissionAdmission,
+) -> Result<Admission, String> {
     if token_admission.peers.len() != token_admission.members.len()
         || token_admission.coord_addr.is_empty()
         || token_admission.coord_port == 0
     {
         return Err("the stored gang admission has incomplete rendezvous facts".to_owned());
     }
-    let assignments = token_admission
+    let assignments: Vec<_> = token_admission
         .members
         .iter()
         .map(|member| {
@@ -551,15 +575,15 @@ pub(super) fn gang_from_token_admission(
                 .ok_or_else(|| "the stored gang admission has an invalid rank id".to_owned())?
                 .parse::<u32>()
                 .map_err(|_| "the stored gang admission has an invalid rank id".to_owned())?;
-            Ok(crate::gang::Assignment {
+            Ok(Assignment {
                 rank,
                 host,
                 local_rank: member.local_rank,
                 slots: member.slots,
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(crate::gang::Admission {
+        .collect::<Result<_, String>>()?;
+    Ok(Admission {
         world_size: token_admission.world_size,
         assignments,
         coord_addr: token_admission.coord_addr.clone(),
@@ -573,7 +597,7 @@ pub(super) fn gang_from_token_admission(
 #[cfg(test)]
 pub(super) async fn submission_candidate_hosts(
     client: &JobClient<'_>,
-    record: &crate::token::SubmissionRecord,
+    record: &SubmissionRecord,
     inventory: &[Host],
 ) -> Result<Vec<Host>, SubmitError> {
     if record.candidate_hosts.is_empty() || record.candidate_host_identities.is_empty() {
@@ -584,7 +608,7 @@ pub(super) async fn submission_candidate_hosts(
                 .to_owned(),
         });
     }
-    let hosts = record
+    let hosts: Vec<_> = record
         .candidate_hosts
         .iter()
         .map(|name| {
@@ -600,7 +624,7 @@ pub(super) async fn submission_candidate_hosts(
                     ),
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
     let current_identities = capture_submission_host_identities(client, &hosts).await?;
     if !submission_candidate_identities_match(
         &record.candidate_host_identities,

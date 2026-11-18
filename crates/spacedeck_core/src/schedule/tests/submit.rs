@@ -2,69 +2,162 @@
 
 use std::collections::BTreeMap;
 
-use super::{await_quiescent_job, host};
-use crate::inventory::Host;
+use super::host;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::contract::ErrorCode;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::env::CapturedEnvironment;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::gang::GangPlan;
+use crate::inventory::{Host, IdentityMismatch, Limits, LocalIdentity};
 use crate::job::{JobId, JobStatus};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::jobs;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::jobs::GangAcknowledgementSink;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::jobs::GangLaunchOptions;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::jobs::GangRankAcknowledgement;
 use crate::jobs::{JobClient, JobClientError, SubmitRequest};
-use crate::manifest::{Manifest, PlannedJob};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::launch::PollScope;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::local::HostTransport;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::manifest::RenderedCommand;
+use crate::manifest::{AxisValue, Manifest, ManifestKind, PlannedJob};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::render::WireCommand;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::ring;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::run::RunRecord;
+use crate::run::{RunId, RunPermit, RunPermitState, RunReserveResult};
 use crate::schedule::error::{PrepareError, SubmitError};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::schedule::model::SubmittedCoordinated;
 use crate::schedule::model::{
     JobOutcome, Prepared, PreparedSubmission, SubmitOptions, SubmittedSubmission,
 };
 use crate::schedule::observer::{DrainObserver, SilentObserver};
+use crate::schedule::placement::IdentityRefusal;
 #[cfg(all(feature = "system", target_os = "linux"))]
-use crate::transport::Transport as _;
+use crate::schedule::resume;
+use crate::schedule::{prepare, record, retry, run_admission, submit};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::ssh::SshConfigFile;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::ssh::SshTransport;
+use crate::token;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::token::AuthorityClaim;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::token::TokenAuthority;
+use crate::token::{SubmissionCandidateHost, SubmissionMember, SubmissionOptions};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::transport::BoxFuture;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::transport::ExecOutcome;
+#[cfg(feature = "system")]
+use crate::transport::LocalTransport;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::transport::Transport;
+use crate::transport::TransportError;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use base64::engine::general_purpose;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::fs;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::fs::DirBuilder;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::fs::FileTimes;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::fs::OpenOptions;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::fs::Permissions;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::future::Future;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::ops::Deref;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::path::Path;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::path::PathBuf;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::process;
+use std::slice;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::str;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::sync::Mutex;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::sync::atomic;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::sync::atomic::AtomicBool;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::sync::atomic::AtomicUsize;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::time::Duration;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::time::Instant;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::time::SystemTime;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use tokio::time;
 
 #[test]
 fn coordinated_retry_accepts_only_a_resolved_member_host() {
-    let proposed = crate::token::SubmissionMember::new("matrix:0", 0);
-    let pinned = crate::token::SubmissionMember::on_host("matrix:0", 0, "alpha");
-    assert!(crate::schedule::retry::coordinated_members_match(
-        std::slice::from_ref(&pinned),
-        std::slice::from_ref(&proposed)
+    let proposed = SubmissionMember::new("matrix:0", 0);
+    let pinned = SubmissionMember::on_host("matrix:0", 0, "alpha");
+    assert!(retry::coordinated_members_match(
+        slice::from_ref(&pinned),
+        slice::from_ref(&proposed)
     ));
 
-    let another_host = crate::token::SubmissionMember::on_host("matrix:0", 0, "beta");
-    assert!(!crate::schedule::retry::coordinated_members_match(
-        std::slice::from_ref(&another_host),
-        std::slice::from_ref(&pinned)
+    let another_host = SubmissionMember::on_host("matrix:0", 0, "beta");
+    assert!(!retry::coordinated_members_match(
+        slice::from_ref(&another_host),
+        slice::from_ref(&pinned)
     ));
-    let changed_ordinal = crate::token::SubmissionMember::new("matrix:0", 1);
-    assert!(!crate::schedule::retry::coordinated_members_match(
-        std::slice::from_ref(&pinned),
-        std::slice::from_ref(&changed_ordinal)
+    let changed_ordinal = SubmissionMember::new("matrix:0", 1);
+    assert!(!retry::coordinated_members_match(
+        slice::from_ref(&pinned),
+        slice::from_ref(&changed_ordinal)
     ));
 }
 
 #[test]
 fn run_admission_never_replays_a_stale_host_after_another_writer_wins() {
-    let permit = crate::run::RunPermit {
+    let permit = RunPermit {
         member_id: "member-1".to_owned(),
         job_id: "0123456789abcdef0123456789abcdef".to_owned(),
         host: "alpha".to_owned(),
-        state: crate::run::RunPermitState::Reserved,
+        state: RunPermitState::Reserved,
     };
-    let winning = crate::run::RunReserveResult::ExistingIdentical {
+    let winning = RunReserveResult::ExistingIdentical {
         permit: permit.clone(),
     };
 
-    assert!(crate::schedule::run_admission::run_reservation_matches_candidate(&winning, "alpha"));
-    assert!(!crate::schedule::run_admission::run_reservation_matches_candidate(&winning, "beta"));
-    assert!(
-        !crate::schedule::run_admission::run_reservation_matches_candidate(
-            &crate::run::RunReserveResult::ExistingIdentical {
-                permit: crate::run::RunPermit {
-                    state: crate::run::RunPermitState::Released,
-                    ..permit
-                },
+    assert!(run_admission::run_reservation_matches_candidate(
+        &winning, "alpha"
+    ));
+    assert!(!run_admission::run_reservation_matches_candidate(
+        &winning, "beta"
+    ));
+    assert!(!run_admission::run_reservation_matches_candidate(
+        &RunReserveResult::ExistingIdentical {
+            permit: RunPermit {
+                state: RunPermitState::Released,
+                ..permit
             },
-            "alpha"
-        )
-    );
+        },
+        "alpha"
+    ));
 }
 
-fn submission_options() -> crate::token::SubmissionOptions {
-    crate::token::SubmissionOptions {
+fn submission_options() -> SubmissionOptions {
+    SubmissionOptions {
         allow_degraded: false,
         drain_to_completion: true,
         max_parallel: 1,
@@ -78,7 +171,7 @@ fn submission_options() -> crate::token::SubmissionOptions {
 #[test]
 fn manifest_store_outcomes_are_typed_before_placement() {
     let target = host("authority", &[], 1);
-    let definite = crate::schedule::retry::manifest_store_error(
+    let definite = retry::manifest_store_error(
         &target,
         "sweep",
         JobClientError::RemoteFailed {
@@ -91,10 +184,10 @@ fn manifest_store_outcomes_are_typed_before_placement() {
     assert!(matches!(definite, SubmitError::ManifestStore { .. }));
     assert!(definite.to_string().contains("no jobs were launched"));
 
-    let timed_out = crate::schedule::retry::manifest_store_error(
+    let timed_out = retry::manifest_store_error(
         &target,
         "sweep",
-        JobClientError::Transport(crate::transport::TransportError::TimedOut {
+        JobClientError::Transport(TransportError::TimedOut {
             host: target.name.clone(),
             timeout_ms: 30_000,
         }),
@@ -105,7 +198,7 @@ fn manifest_store_outcomes_are_typed_before_placement() {
     ));
     assert!(timed_out.to_string().contains("remains in place"));
 
-    let lost_status = crate::schedule::retry::manifest_store_error(
+    let lost_status = retry::manifest_store_error(
         &target,
         "sweep",
         JobClientError::RemoteFailed {
@@ -120,7 +213,7 @@ fn manifest_store_outcomes_are_typed_before_placement() {
         SubmitError::ManifestStoreIndeterminate { .. }
     ));
 
-    let missing_ack = crate::schedule::retry::manifest_store_error(
+    let missing_ack = retry::manifest_store_error(
         &target,
         "sweep",
         JobClientError::RemoteFailed {
@@ -159,11 +252,11 @@ fn two_hosts() -> Vec<Host> {
 /// so the plan names one host and the job runs on another.
 #[test]
 fn an_override_reaches_the_manifest_before_expansion() {
-    let prepared = crate::schedule::prepare::prepare_submit(
+    let prepared = prepare::prepare_submit(
         MANIFEST,
         Some("relay01"),
         None,
-        &crate::inventory::Limits::default(),
+        &Limits::default(),
         &|expression| {
             assert_eq!(expression, "relay01", "nothing should resolve the old set");
             Ok(vec![host("relay01", &[], 4)])
@@ -186,13 +279,9 @@ fn an_override_reaches_the_manifest_before_expansion() {
 
     // Nothing overridden, nothing rewritten: the bytes that were read are
     // the bytes that are stored, comments included.
-    let untouched = crate::schedule::prepare::prepare_submit(
-        MANIFEST,
-        None,
-        None,
-        &crate::inventory::Limits::default(),
-        &|_| Ok(two_hosts()),
-    )
+    let untouched = prepare::prepare_submit(MANIFEST, None, None, &Limits::default(), &|_| {
+        Ok(two_hosts())
+    })
     .unwrap();
     assert_eq!(untouched.text, MANIFEST);
 }
@@ -201,48 +290,34 @@ fn an_override_reaches_the_manifest_before_expansion() {
 /// blast-radius limit a submitted file can widen is not a limit.
 #[test]
 fn a_manifest_cannot_raise_the_configured_parallelism_cap() {
-    let limits = crate::inventory::Limits {
+    let limits = Limits {
         max_running_per_manifest: 2,
-        ..crate::inventory::Limits::default()
+        ..Limits::default()
     };
     let text = MANIFEST.replace("[job]", "max_parallel = 64\n\n[job]");
     let prepared =
-        crate::schedule::prepare::prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts()))
-            .unwrap();
+        prepare::prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts())).unwrap();
     assert_eq!(prepared.max_parallel, 2);
 
     // And the caller's own request is capped the same way.
     let prepared =
-        crate::schedule::prepare::prepare_submit(MANIFEST, None, Some(99), &limits, &|_| {
-            Ok(two_hosts())
-        })
-        .unwrap();
+        prepare::prepare_submit(MANIFEST, None, Some(99), &limits, &|_| Ok(two_hosts())).unwrap();
     assert_eq!(prepared.max_parallel, 2);
 
     // Lowering works, which is the half that has to keep working.
     let text = MANIFEST.replace("[job]", "max_parallel = 1\n\n[job]");
     let prepared =
-        crate::schedule::prepare::prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts()))
-            .unwrap();
+        prepare::prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts())).unwrap();
     assert_eq!(prepared.max_parallel, 1);
 }
 
 #[test]
 fn a_narrowed_submit_stores_the_manifest_that_ran_and_not_the_one_it_came_from() {
-    let limits = crate::inventory::Limits::default();
-    let axes = vec![(
-        "seed".to_owned(),
-        vec![crate::manifest::AxisValue::Str("2".to_owned())],
-    )];
-    let prepared = crate::schedule::prepare::prepare_submit_with(
-        MANIFEST,
-        None,
-        &axes,
-        None,
-        &limits,
-        &|_| Ok(two_hosts()),
-    )
-    .unwrap();
+    let limits = Limits::default();
+    let axes = vec![("seed".to_owned(), vec![AxisValue::Str("2".to_owned())])];
+    let prepared =
+        prepare::prepare_submit_with(MANIFEST, None, &axes, None, &limits, &|_| Ok(two_hosts()))
+            .unwrap();
     assert_eq!(prepared.planned.len(), 1);
 
     // The stored copy is what `resume` reads from a target. If it
@@ -252,36 +327,29 @@ fn a_narrowed_submit_stores_the_manifest_that_ran_and_not_the_one_it_came_from()
     assert_eq!(stored.matrix["seed"].len(), 1);
 
     // An axis this manifest does not have is refused rather than added.
-    let bogus = vec![("seeds".to_owned(), vec![crate::manifest::AxisValue::Int(2)])];
-    let error = crate::schedule::prepare::prepare_submit_with(
-        MANIFEST,
-        None,
-        &bogus,
-        None,
-        &limits,
-        &|_| Ok(two_hosts()),
-    )
-    .unwrap_err();
+    let bogus = vec![("seeds".to_owned(), vec![AxisValue::Int(2)])];
+    let error =
+        prepare::prepare_submit_with(MANIFEST, None, &bogus, None, &limits, &|_| Ok(two_hosts()))
+            .unwrap_err();
     assert!(format!("{error}").contains("no axis \"seeds\""), "{error}");
 }
 
 #[test]
 fn retry_candidates_preserve_the_original_order_and_current_intersection() {
-    let record = crate::token::SubmissionRecord::new_with_candidates(
+    let record = token::SubmissionRecord::try_new_with_candidates(
         "a".repeat(64),
         "sweep",
-        crate::manifest::ManifestKind::Matrix,
+        ManifestKind::Matrix,
         "b".repeat(64),
         1_725_000_000_123,
         submission_options(),
         vec!["b".to_owned(), "a".to_owned()],
-        vec![crate::token::SubmissionMember::new("matrix:0", 0)],
+        vec![SubmissionMember::new("matrix:0", 0)],
     )
     .unwrap();
     let original = vec![host("b", &[], 1), host("a", &[], 1)];
     let current = vec![host("a", &[], 1), host("b", &[], 1)];
-    let retry =
-        crate::schedule::retry::retry_submission_hosts(&record, original, &current, true).unwrap();
+    let retry = retry::retry_submission_hosts(&record, original, &current, true).unwrap();
     assert_eq!(
         retry
             .iter()
@@ -292,7 +360,7 @@ fn retry_candidates_preserve_the_original_order_and_current_intersection() {
     );
 
     let disjoint = vec![host("c", &[], 1)];
-    let error = crate::schedule::retry::retry_submission_hosts(
+    let error = retry::retry_submission_hosts(
         &record,
         vec![host("b", &[], 1), host("a", &[], 1)],
         &disjoint,
@@ -309,7 +377,7 @@ fn retry_candidates_preserve_the_original_order_and_current_intersection() {
 
 #[test]
 fn submission_snapshot_backend_changes_refuse_before_retry_side_effects() {
-    let ssh = crate::token::SubmissionCandidateHost::new(
+    let ssh = SubmissionCandidateHost::try_new(
         "edge",
         "edge.example.test",
         "machine-edge",
@@ -318,45 +386,35 @@ fn submission_snapshot_backend_changes_refuse_before_retry_side_effects() {
     .unwrap();
     let local = ssh
         .clone()
-        .with_local_identity(crate::inventory::LocalIdentity {
+        .with_local_identity(LocalIdentity {
             uid: 1000,
             hostname: "edge-kernel".to_owned(),
         })
         .unwrap();
 
-    assert!(
-        crate::schedule::record::submission_candidate_identities_match(
-            std::slice::from_ref(&ssh),
-            std::slice::from_ref(&ssh)
-        )
-    );
-    assert!(
-        !crate::schedule::record::submission_candidate_identities_match(
-            std::slice::from_ref(&ssh),
-            std::slice::from_ref(&local)
-        )
-    );
-    assert!(
-        !crate::schedule::record::submission_candidate_identities_match(
-            std::slice::from_ref(&local),
-            std::slice::from_ref(&ssh)
-        )
-    );
-    assert!(
-        !crate::schedule::record::submission_candidate_identities_match(
-            &[],
-            std::slice::from_ref(&local)
-        )
-    );
+    assert!(record::submission_candidate_identities_match(
+        slice::from_ref(&ssh),
+        slice::from_ref(&ssh)
+    ));
+    assert!(!record::submission_candidate_identities_match(
+        slice::from_ref(&ssh),
+        slice::from_ref(&local)
+    ));
+    assert!(!record::submission_candidate_identities_match(
+        slice::from_ref(&local),
+        slice::from_ref(&ssh)
+    ));
+    assert!(!record::submission_candidate_identities_match(
+        &[],
+        slice::from_ref(&local)
+    ));
 
     let mut changed_endpoint = ssh.clone();
     changed_endpoint.addr = "replacement.example.test".to_owned();
-    assert!(
-        !crate::schedule::record::submission_candidate_identities_match(
-            std::slice::from_ref(&ssh),
-            std::slice::from_ref(&changed_endpoint)
-        )
-    );
+    assert!(!record::submission_candidate_identities_match(
+        slice::from_ref(&ssh),
+        slice::from_ref(&changed_endpoint)
+    ));
 }
 
 #[cfg(feature = "system")]
@@ -364,9 +422,9 @@ fn submission_snapshot_backend_changes_refuse_before_retry_side_effects() {
 fn local_snapshot_rejects_a_fixture_transport_without_approval_identity() {
     let mut host = host("local", &[], 1);
     host.local = true;
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
-    let error = crate::schedule::record::submission_local_identity(&client, &host).unwrap_err();
+    let error = record::submission_local_identity(&client, &host).unwrap_err();
     assert!(
         error
             .to_string()
@@ -377,15 +435,15 @@ fn local_snapshot_rejects_a_fixture_transport_without_approval_identity() {
 
 #[test]
 fn an_unlaunched_pinned_matrix_member_is_reported_when_narrowed_away() {
-    let mut record = crate::token::SubmissionRecord::new_with_candidates(
+    let mut record = token::SubmissionRecord::try_new_with_candidates(
         "a".repeat(64),
         "sweep",
-        crate::manifest::ManifestKind::Matrix,
+        ManifestKind::Matrix,
         "b".repeat(64),
         1_725_000_000_123,
         submission_options(),
         vec!["a".to_owned(), "b".to_owned()],
-        vec![crate::token::SubmissionMember::new("matrix:0", 0)],
+        vec![SubmissionMember::new("matrix:0", 0)],
     )
     .unwrap();
     record.mark_hook_running().unwrap();
@@ -394,7 +452,7 @@ fn an_unlaunched_pinned_matrix_member_is_reported_when_narrowed_away() {
         .mark_member_admitted("matrix:0", "a", &["a".to_owned(), "b".to_owned()])
         .unwrap();
 
-    let manifest = crate::manifest::Manifest::from_toml(
+    let manifest = Manifest::from_toml(
         r#"
 [manifest]
 name = "sweep"
@@ -420,11 +478,10 @@ command = ["true"]
         expression: "@all".to_owned(),
         max_parallel: 1,
         text: String::new(),
-        limits: crate::inventory::Limits::default(),
+        limits: Limits::default(),
     };
     let (remaining, unplaced) =
-        crate::schedule::retry::narrow_matrix_retry(&record, &prepared, prepared.planned.clone())
-            .unwrap();
+        retry::narrow_matrix_retry(&record, &prepared, prepared.planned.clone()).unwrap();
     assert!(remaining.is_empty());
     assert_eq!(unplaced.len(), 1);
     assert_eq!(unplaced[0].0, 0);
@@ -437,8 +494,7 @@ command = ["true"]
     let mut launched = record;
     launched.mark_member_launched("matrix:0").unwrap();
     let (remaining, unplaced) =
-        crate::schedule::retry::narrow_matrix_retry(&launched, &prepared, prepared.planned.clone())
-            .unwrap();
+        retry::narrow_matrix_retry(&launched, &prepared, prepared.planned.clone()).unwrap();
     assert!(remaining.is_empty());
     assert!(unplaced.is_empty());
 }
@@ -448,66 +504,63 @@ command = ["true"]
 async fn an_inventory_alias_remap_is_refused_during_retry_probe() {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-alias-remap-{}-{}",
-        std::process::id(),
-        crate::ring::now_unix_ms()
+        process::id(),
+        ring::now_unix_ms()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let mut original = host("alias", &[], 1);
     original.addr = "alias.example.test".to_owned();
     original.state_root = Some(root.to_string_lossy().into_owned());
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = crate::jobs::JobClient::new(&transport);
-    let identities =
-        crate::schedule::record::capture_submission_host_identities(&client, &[original.clone()])
-            .await
-            .unwrap();
-    let record = crate::token::SubmissionRecord::new_with_candidates_and_identities(
+    let identities = record::capture_submission_host_identities(&client, &[original.clone()])
+        .await
+        .unwrap();
+    let record = token::SubmissionRecord::try_new_with_candidates_and_identities(
         "a".repeat(64),
         "sweep",
-        crate::manifest::ManifestKind::Matrix,
+        ManifestKind::Matrix,
         "b".repeat(64),
         1_725_000_000_123,
         submission_options(),
         vec!["alias".to_owned()],
         identities,
-        vec![crate::token::SubmissionMember::new("matrix:0", 0)],
+        vec![SubmissionMember::new("matrix:0", 0)],
     )
     .unwrap();
     let mut replacement = original;
     replacement.addr = "replacement.example.test".to_owned();
-    let error =
-        crate::schedule::record::submission_candidate_hosts(&client, &record, &[replacement])
-            .await
-            .unwrap_err();
+    let error = record::submission_candidate_hosts(&client, &record, &[replacement])
+        .await
+        .unwrap_err();
     assert!(
         error.to_string().contains("different target identity"),
         "{error}"
     );
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
-fn backdate_ended(state_root: &std::path::Path, id: &JobId) {
+fn backdate_ended(state_root: &Path, id: &JobId) {
     let ended = state_root.join("jobs").join(id.as_str()).join("ended");
-    let file = std::fs::OpenOptions::new().write(true).open(ended).unwrap();
-    let old = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(2 * 24 * 60 * 60))
+    let file = OpenOptions::new().write(true).open(ended).unwrap();
+    let old = SystemTime::now()
+        .checked_sub(Duration::from_secs(2 * 24 * 60 * 60))
         .unwrap();
-    file.set_times(std::fs::FileTimes::new().set_modified(old))
-        .unwrap();
+    file.set_times(FileTimes::new().set_modified(old)).unwrap();
 }
 
 /// The real local host transport every fixture below runs on.
 #[cfg(all(feature = "system", target_os = "linux"))]
-fn fixture_host_transport() -> crate::local::HostTransport {
-    crate::local::HostTransport::from_ssh(crate::ssh::SshTransport::new(
-        crate::ssh::SshConfigFile::default(),
+fn fixture_host_transport() -> HostTransport {
+    HostTransport::from_ssh(SshTransport::new(
+        SshConfigFile::default(),
         "fixture-user".to_owned(),
     ))
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
-type ExecResult = Result<crate::transport::ExecOutcome, crate::transport::TransportError>;
+type ExecResult = Result<ExecOutcome, TransportError>;
 
 /// What a test transport changes about the real local host transport: how
 /// it answers `exec`. [`Intercepted`] forwards everything else unchanged.
@@ -515,18 +568,18 @@ type ExecResult = Result<crate::transport::ExecOutcome, crate::transport::Transp
 trait ExecHook: Send + Sync {
     fn exec<'a>(
         &'a self,
-        inner: &'a crate::local::HostTransport,
+        inner: &'a HostTransport,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, ExecResult>;
+    ) -> BoxFuture<'a, ExecResult>;
 }
 
 /// The real local host transport with one [`ExecHook`] in front of `exec`.
 /// It dereferences to its hook, so a test reads the hook's counters directly.
 #[cfg(all(feature = "system", target_os = "linux"))]
 struct Intercepted<T> {
-    inner: crate::local::HostTransport,
+    inner: HostTransport,
     hook: T,
 }
 
@@ -541,7 +594,7 @@ impl<T> Intercepted<T> {
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
-impl<T> std::ops::Deref for Intercepted<T> {
+impl<T> Deref for Intercepted<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -550,22 +603,16 @@ impl<T> std::ops::Deref for Intercepted<T> {
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
-impl<T: ExecHook> crate::transport::Transport for Intercepted<T> {
-    fn approval_identity(
-        &self,
-        host: &Host,
-    ) -> Result<serde_json::Value, crate::transport::TransportError> {
+impl<T: ExecHook> Transport for Intercepted<T> {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
         self.inner.approval_identity(host)
     }
 
     fn wire_command_for<'a>(
         &'a self,
         host: &'a Host,
-        wire: &'a crate::render::WireCommand,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::render::WireCommand, crate::transport::TransportError>,
-    > {
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
         self.inner.wire_command_for(host, wire)
     }
 
@@ -574,7 +621,7 @@ impl<T: ExecHook> crate::transport::Transport for Intercepted<T> {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, ExecResult> {
+    ) -> BoxFuture<'a, ExecResult> {
         self.hook.exec(&self.inner, host, command, stdin)
     }
 }
@@ -585,26 +632,25 @@ impl<T: ExecHook> crate::transport::Transport for Intercepted<T> {
 /// what the caller read, exactly as if another writer had won the flock.
 #[cfg(all(feature = "system", target_os = "linux"))]
 struct CountRunCas {
-    cas: std::sync::atomic::AtomicUsize,
-    conflict_once: std::sync::Mutex<Option<std::path::PathBuf>>,
+    cas: AtomicUsize,
+    conflict_once: Mutex<Option<PathBuf>>,
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 impl ExecHook for CountRunCas {
     fn exec<'a>(
         &'a self,
-        inner: &'a crate::local::HostTransport,
+        inner: &'a HostTransport,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, ExecResult> {
+    ) -> BoxFuture<'a, ExecResult> {
         if FailProgressAfterTargetAck::is_run_cas(command) {
-            self.cas.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.cas.fetch_add(1, atomic::Ordering::Relaxed);
             if let Some(path) = self.conflict_once.lock().unwrap().take() {
-                let mut competing =
-                    crate::run::RunRecord::decode(&std::fs::read(&path).unwrap()).unwrap();
+                let mut competing = RunRecord::decode(&fs::read(&path).unwrap()).unwrap();
                 competing.revision += 1;
-                std::fs::write(&path, competing.encode().unwrap()).unwrap();
+                fs::write(&path, competing.encode().unwrap()).unwrap();
             }
         }
         inner.exec(host, command, stdin)
@@ -630,11 +676,11 @@ async fn coordinated_prune_retries_a_conflicted_run_release_as_one_cas() {
 
 /// Every regular file under `root`, symlinks not followed.
 #[cfg(all(feature = "system", target_os = "linux"))]
-fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+fn walk_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).unwrap() {
+        for entry in fs::read_dir(&directory).unwrap() {
             let entry = entry.unwrap();
             let kind = entry.file_type().unwrap();
             if kind.is_dir() {
@@ -657,27 +703,26 @@ async fn assert_prune_releases_run_members_together(inject_conflict: bool) {
 
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-prune-one-cas-{}-{}",
-        std::process::id(),
+        process::id(),
         JobId::mint().as_str()
     ));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
     }
     let mut target = host("authority", &[], 3);
     target.local = true;
     target.state_root = Some(root.to_string_lossy().into_owned());
     let inventory = vec![target.clone()];
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .unwrap()
         .trim()
         .to_owned();
-    let authority =
-        crate::token::TokenAuthority::new("authority", machine_id, "prune-one-cas").unwrap();
+    let authority = TokenAuthority::try_new("authority", machine_id, "prune-one-cas").unwrap();
     let transport = Intercepted::new(CountRunCas {
-        cas: std::sync::atomic::AtomicUsize::new(0),
-        conflict_once: std::sync::Mutex::new(None),
+        cas: AtomicUsize::new(0),
+        conflict_once: Mutex::new(None),
     });
     let client = crate::jobs::JobClient::new(&transport);
     let manifest_text = r#"
@@ -691,21 +736,18 @@ command = ["true"]
 [matrix]
 seed = ["zero", "one", "two"]
 "#;
-    let prepared = crate::schedule::prepare::prepare_submit(
-        manifest_text,
-        None,
-        Some(3),
-        &crate::inventory::Limits::default(),
-        &|_| Ok(inventory.clone()),
-    )
-    .unwrap();
+    let prepared =
+        prepare::prepare_submit(manifest_text, None, Some(3), &Limits::default(), &|_| {
+            Ok(inventory.clone())
+        })
+        .unwrap();
     let options = SubmitOptions {
         token: Some("prune-one-cas-token".to_owned()),
         drain_to_completion: false,
         concurrency: 3,
         ..SubmitOptions::default()
     };
-    let submitted = crate::schedule::submit::submit_prepared_with_run_authority(
+    let submitted = submit::submit_prepared_with_run_authority(
         &client,
         &PreparedSubmission::Matrix(prepared),
         &options,
@@ -716,7 +758,7 @@ seed = ["zero", "one", "two"]
     .await
     .unwrap();
     let run_id = submitted.run_id;
-    let before = crate::schedule::resume::select_coordinated_run(
+    let before = resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -731,18 +773,17 @@ seed = ["zero", "one", "two"]
         before
             .permits
             .iter()
-            .all(|permit| permit.state == crate::run::RunPermitState::Submitted),
+            .all(|permit| permit.state == RunPermitState::Submitted),
         "every member must still hold its permit before the prune: {before:?}"
     );
-    let state_root =
-        std::path::PathBuf::from(client.context(&target).await.unwrap().state_root.path());
+    let state_root = PathBuf::from(client.context(&target).await.unwrap().state_root.path());
     let ids: Vec<JobId> = before
         .permits
         .iter()
         .map(|permit| JobId::parse(&permit.job_id).unwrap())
         .collect();
     for id in &ids {
-        await_quiescent_job(&client, &target, id).await;
+        super::await_quiescent_job(&client, &target, id).await;
         backdate_ended(&state_root, id);
     }
 
@@ -769,7 +810,7 @@ seed = ["zero", "one", "two"]
         .iter()
         .filter(|id| state_root.join("jobs").join(id.as_str()).exists())
         .collect();
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 
     assert_eq!(pruned, 3);
     assert!(remaining.is_empty(), "{remaining:?}");
@@ -782,7 +823,7 @@ seed = ["zero", "one", "two"]
         assert_eq!(permit.member_id, prior.member_id);
         assert_eq!(permit.job_id, prior.job_id);
         assert_eq!(permit.host, prior.host);
-        assert_eq!(permit.state, crate::run::RunPermitState::Released);
+        assert_eq!(permit.state, RunPermitState::Released);
     }
 }
 
@@ -797,9 +838,9 @@ enum AckProgressFault {
 struct FailProgressAfterTargetAck {
     target_name: String,
     fault: AckProgressFault,
-    acknowledged: std::sync::atomic::AtomicBool,
-    acknowledgements: std::sync::atomic::AtomicUsize,
-    injected_failures: std::sync::atomic::AtomicUsize,
+    acknowledged: AtomicBool,
+    acknowledgements: AtomicUsize,
+    injected_failures: AtomicUsize,
     /// Total injections allowed, so a later retry can observe the
     /// authority without another fault.
     injection_limit: usize,
@@ -812,9 +853,9 @@ impl FailProgressAfterTargetAck {
         Intercepted::new(Self {
             target_name,
             fault,
-            acknowledged: std::sync::atomic::AtomicBool::new(false),
-            acknowledgements: std::sync::atomic::AtomicUsize::new(0),
-            injected_failures: std::sync::atomic::AtomicUsize::new(0),
+            acknowledged: AtomicBool::new(false),
+            acknowledgements: AtomicUsize::new(0),
+            injected_failures: AtomicUsize::new(0),
             injection_limit: 1,
         })
     }
@@ -825,9 +866,7 @@ impl FailProgressAfterTargetAck {
         let encoded = command
             .split_whitespace()
             .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .ok()?;
+        let bytes = general_purpose::STANDARD.decode(encoded).ok()?;
         String::from_utf8(bytes).ok()
     }
 
@@ -838,11 +877,8 @@ impl FailProgressAfterTargetAck {
     }
 
     fn should_fail(&self, command: &str, stdin: Option<&[u8]>) -> bool {
-        if !self.acknowledged.load(std::sync::atomic::Ordering::Acquire)
-            || self
-                .injected_failures
-                .load(std::sync::atomic::Ordering::Acquire)
-                >= self.injection_limit
+        if !self.acknowledged.load(atomic::Ordering::Acquire)
+            || self.injected_failures.load(atomic::Ordering::Acquire) >= self.injection_limit
         {
             return false;
         }
@@ -859,18 +895,17 @@ impl FailProgressAfterTargetAck {
 impl ExecHook for FailProgressAfterTargetAck {
     fn exec<'a>(
         &'a self,
-        inner: &'a crate::local::HostTransport,
+        inner: &'a HostTransport,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, ExecResult> {
+    ) -> BoxFuture<'a, ExecResult> {
         Box::pin(async move {
             if host.name == self.target_name && self.should_fail(command, stdin) {
-                self.acknowledged
-                    .store(false, std::sync::atomic::Ordering::Release);
+                self.acknowledged.store(false, atomic::Ordering::Release);
                 self.injected_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(crate::transport::TransportError::ExecFailed {
+                    .fetch_add(1, atomic::Ordering::Relaxed);
+                return Err(TransportError::ExecFailed {
                     host: host.name.clone(),
                     message: "injected authority progress failure after target ack".to_owned(),
                 });
@@ -883,9 +918,8 @@ impl ExecHook for FailProgressAfterTargetAck {
                     .any(|line| line.starts_with("job_id="))
             {
                 self.acknowledgements
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.acknowledged
-                    .store(true, std::sync::atomic::Ordering::Release);
+                    .fetch_add(1, atomic::Ordering::Relaxed);
+                self.acknowledged.store(true, atomic::Ordering::Release);
             }
             Ok(outcome)
         })
@@ -904,39 +938,39 @@ enum ExpectedAckProgressSource {
 #[cfg(all(feature = "system", target_os = "linux"))]
 #[derive(Clone, Copy)]
 struct AckProgressCase {
-    kind: crate::manifest::ManifestKind,
+    kind: ManifestKind,
     fault: AckProgressFault,
     expected_source: ExpectedAckProgressSource,
     expected_member: &'static str,
     expected_observer_placements: usize,
-    expected_permit_state: crate::run::RunPermitState,
+    expected_permit_state: RunPermitState,
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 const MATRIX_SIDECAR_ACK: AckProgressCase = AckProgressCase {
-    kind: crate::manifest::ManifestKind::Matrix,
+    kind: ManifestKind::Matrix,
     fault: AckProgressFault::RunSidecarCas,
     expected_source: ExpectedAckProgressSource::RunSidecar,
     expected_member: "matrix:0",
     expected_observer_placements: 0,
-    expected_permit_state: crate::run::RunPermitState::Reserved,
+    expected_permit_state: RunPermitState::Reserved,
 };
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 const GANG_RANK_SIDECAR_ACK: AckProgressCase = AckProgressCase {
-    kind: crate::manifest::ManifestKind::Gang,
+    kind: ManifestKind::Gang,
     expected_member: "gang-rank:0",
     ..MATRIX_SIDECAR_ACK
 };
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 const GANG_TAIL_RECORD_ACK: AckProgressCase = AckProgressCase {
-    kind: crate::manifest::ManifestKind::Gang,
+    kind: ManifestKind::Gang,
     fault: AckProgressFault::SubmissionRecordCas,
     expected_source: ExpectedAckProgressSource::SubmissionRecord,
     expected_member: "gang-rank:0",
     expected_observer_placements: 1,
-    expected_permit_state: crate::run::RunPermitState::Submitted,
+    expected_permit_state: RunPermitState::Submitted,
 };
 
 /// Boxed by its callers: the fixture's future sits just past Clippy's size
@@ -967,18 +1001,18 @@ async fn assert_post_ack_progress_failure(
 
     let suffix = format!(
         "{}-{}-{}",
-        std::process::id(),
-        crate::ring::now_unix_ms(),
+        process::id(),
+        ring::now_unix_ms(),
         JobId::mint().as_str()
     );
     let manifest_id = match kind {
-        crate::manifest::ManifestKind::Matrix => format!("ack-matrix-{suffix}"),
-        crate::manifest::ManifestKind::Gang => format!("ack-gang-{suffix}"),
+        ManifestKind::Matrix => format!("ack-matrix-{suffix}"),
+        ManifestKind::Gang => format!("ack-gang-{suffix}"),
     };
     let root = spacedeck_test_support::scratch_root().join(format!("spacedeck-{manifest_id}"));
     {
         use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = DirBuilder::new();
         builder.mode(0o700);
         builder.create(&root).unwrap();
     }
@@ -987,45 +1021,39 @@ async fn assert_post_ack_progress_failure(
     target.peer_addr = Some("127.0.0.1".to_owned());
     target.state_root = Some(root.to_string_lossy().into_owned());
     let inventory = vec![target.clone()];
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .unwrap()
         .trim()
         .to_owned();
-    let authority = crate::token::TokenAuthority::new(
-        &target.name,
-        machine_id,
-        format!("ack-progress-{suffix}"),
-    )
-    .unwrap();
+    let authority =
+        TokenAuthority::try_new(&target.name, machine_id, format!("ack-progress-{suffix}"))
+            .unwrap();
     let transport = FailProgressAfterTargetAck::new(target.name.clone(), fault);
     let client = JobClient::new(&transport);
     let command = match kind {
-        crate::manifest::ManifestKind::Matrix => format!(
+        ManifestKind::Matrix => format!(
             "[manifest]\nname = {manifest_id:?}\non = {:?}\n\n[job]\ncommand = [\"true\"]\n\n[matrix]\npoint = [\"only\"]\n",
             target.name
         ),
-        crate::manifest::ManifestKind::Gang => format!(
+        ManifestKind::Gang => format!(
             "[manifest]\nname = {manifest_id:?}\nkind = \"gang\"\non = {:?}\nworkers = 1\nmin_workers = 1\n\n[job]\ncommand = [\"true\"]\nslots_per_job = 1\n",
             target.name
         ),
     };
-    let prepared = crate::schedule::prepare::prepare_submission(
-        &command,
-        None,
-        Some(1),
-        &crate::inventory::Limits::default(),
-        &|_| Ok(inventory.clone()),
-    )
-    .unwrap();
+    let prepared =
+        prepare::prepare_submission(&command, None, Some(1), &Limits::default(), &|_| {
+            Ok(inventory.clone())
+        })
+        .unwrap();
     let options = SubmitOptions {
         token: Some(format!("token-{suffix}")),
         drain_to_completion: false,
         concurrency: 1,
         ..SubmitOptions::default()
     };
-    let expected_run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
+    let expected_run_id = submit::submission_run_id(&prepared, &options).unwrap();
     let observer = Events(AtomicUsize::new(0));
-    let error = crate::schedule::submit::submit_prepared_with_run_authority(
+    let error = submit::submit_prepared_with_run_authority(
         &client, &prepared, &options, &authority, &inventory, &observer,
     )
     .await
@@ -1045,7 +1073,7 @@ async fn assert_post_ack_progress_failure(
         expected_observer_placements,
         "observer count records only callbacks already emitted before failure"
     );
-    let selected = crate::schedule::resume::select_coordinated_run(
+    let selected = resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1067,10 +1095,10 @@ async fn assert_post_ack_progress_failure(
     assert_eq!(meta.manifest_id.as_deref(), Some(manifest_id.as_str()));
     assert_eq!(meta.run_id.as_ref(), Some(&expected_run_id));
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let poll = client
-            .poll_scoped(&target, &[], crate::launch::PollScope::All)
+            .poll_scoped(&target, &[], PollScope::All)
             .await
             .unwrap();
         assert_eq!(poll.jobs.len(), 1, "fixture target must contain one job");
@@ -1086,12 +1114,12 @@ async fn assert_post_ack_progress_failure(
             break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "acknowledged target job did not become quiescent before cleanup"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
-    let SubmitError::Client(crate::jobs::JobClientError::AcknowledgedRunProgress {
+    let SubmitError::Client(jobs::JobClientError::AcknowledgedRunProgress {
         run_id,
         member_id,
         job_id: acknowledged_job_id,
@@ -1108,15 +1136,15 @@ async fn assert_post_ack_progress_failure(
     match (expected_source, *source) {
         (
             ExpectedAckProgressSource::RunSidecar,
-            crate::jobs::JobClientError::RunSidecarUnavailable { .. },
+            jobs::JobClientError::RunSidecarUnavailable { .. },
         )
         | (
             ExpectedAckProgressSource::SubmissionRecord,
-            crate::jobs::JobClientError::SubmissionRecordUnavailable { .. },
+            jobs::JobClientError::SubmissionRecordUnavailable { .. },
         ) => {}
         (_, other) => panic!("unexpected durable progress source: {other}"),
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
     assert!(
         !root.exists(),
         "owned post-ack fixture root remained after cleanup"
@@ -1150,14 +1178,10 @@ enum UnrecordedRankState {
 
 #[cfg(all(feature = "system", target_os = "linux"))]
 async fn await_live_job(client: &JobClient<'_>, target: &Host, id: &JobId) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let poll = client
-            .poll_scoped(
-                target,
-                std::slice::from_ref(id),
-                crate::launch::PollScope::All,
-            )
+            .poll_scoped(target, slice::from_ref(id), PollScope::All)
             .await
             .unwrap();
         if poll.jobs.iter().any(|observation| {
@@ -1169,10 +1193,10 @@ async fn await_live_job(client: &JobClient<'_>, target: &Host, id: &JobId) {
             return;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "job {id} did not become affirmatively live"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -1193,15 +1217,15 @@ async fn assert_unrecorded_gang_rank_retry((state, workers): (UnrecordedRankStat
 
     let suffix = format!(
         "{}-{}-{}",
-        std::process::id(),
-        crate::ring::now_unix_ms(),
+        process::id(),
+        ring::now_unix_ms(),
         JobId::mint().as_str()
     );
     let manifest_id = format!("unrecorded-gang-{suffix}");
     let root = spacedeck_test_support::scratch_root().join(format!("spacedeck-{manifest_id}"));
     {
         use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = DirBuilder::new();
         builder.mode(0o700);
         builder.create(&root).unwrap();
     }
@@ -1210,11 +1234,11 @@ async fn assert_unrecorded_gang_rank_retry((state, workers): (UnrecordedRankStat
     target.peer_addr = Some("127.0.0.1".to_owned());
     target.state_root = Some(root.to_string_lossy().into_owned());
     let inventory = vec![target.clone()];
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .unwrap()
         .trim()
         .to_owned();
-    let authority = crate::token::TokenAuthority::new(
+    let authority = TokenAuthority::try_new(
         &target.name,
         machine_id,
         format!("unrecorded-gang-{suffix}"),
@@ -1231,22 +1255,19 @@ async fn assert_unrecorded_gang_rank_retry((state, workers): (UnrecordedRankStat
         "[manifest]\nname = {manifest_id:?}\nkind = \"gang\"\non = {:?}\nworkers = {workers}\nmin_workers = {workers}\non_worker_exit = \"ignore\"\n\n[job]\ncommand = {command}\nslots_per_job = 1\n",
         target.name
     );
-    let prepared = crate::schedule::prepare::prepare_submission(
-        &text,
-        None,
-        Some(workers),
-        &crate::inventory::Limits::default(),
-        &|_| Ok(inventory.clone()),
-    )
-    .unwrap();
+    let prepared =
+        prepare::prepare_submission(&text, None, Some(workers), &Limits::default(), &|_| {
+            Ok(inventory.clone())
+        })
+        .unwrap();
     let options = SubmitOptions {
         token: Some(format!("token-{suffix}")),
         drain_to_completion: false,
         concurrency: 1,
         ..SubmitOptions::default()
     };
-    let expected_run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
-    let first = crate::schedule::submit::submit_prepared_with_run_authority(
+    let expected_run_id = submit::submission_run_id(&prepared, &options).unwrap();
+    let first = submit::submit_prepared_with_run_authority(
         &client, &prepared, &options, &authority, &inventory, &Quiet,
     )
     .await
@@ -1254,14 +1275,14 @@ async fn assert_unrecorded_gang_rank_retry((state, workers): (UnrecordedRankStat
     assert!(
         matches!(
             &first,
-            SubmitError::Client(crate::jobs::JobClientError::AcknowledgedRunProgress {
+            SubmitError::Client(jobs::JobClientError::AcknowledgedRunProgress {
                 member_id,
                 ..
             }) if member_id == "gang-rank:0"
         ),
         "rank zero's lost acknowledgement must keep its target evidence: {first}"
     );
-    let before = crate::schedule::resume::select_coordinated_run(
+    let before = resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1276,30 +1297,30 @@ async fn assert_unrecorded_gang_rank_retry((state, workers): (UnrecordedRankStat
         .iter()
         .find(|permit| permit.member_id == "gang-rank:0")
         .expect("rank zero permit must be retained");
-    assert_eq!(rank_zero.state, crate::run::RunPermitState::Reserved);
+    assert_eq!(rank_zero.state, RunPermitState::Reserved);
     let rank_zero_job = JobId::parse(&rank_zero.job_id).unwrap();
     match state {
         UnrecordedRankState::Terminal => {
-            await_quiescent_job(&client, &target, &rank_zero_job).await;
+            super::await_quiescent_job(&client, &target, &rank_zero_job).await;
         }
         UnrecordedRankState::Live => await_live_job(&client, &target, &rank_zero_job).await,
     }
 
-    let retry = crate::schedule::submit::submit_prepared_with_run_authority(
+    let retry = submit::submit_prepared_with_run_authority(
         &client, &prepared, &options, &authority, &inventory, &Quiet,
     )
     .await;
-    let mut on_target = client
-        .poll_scoped(&target, &[], crate::launch::PollScope::All)
+    let mut on_target: Vec<_> = client
+        .poll_scoped(&target, &[], PollScope::All)
         .await
         .unwrap()
         .jobs
         .into_iter()
         .map(|observation| observation.id)
-        .collect::<Vec<_>>();
+        .collect();
     on_target.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     on_target.dedup();
-    let after = crate::schedule::resume::select_coordinated_run(
+    let after = resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1312,9 +1333,9 @@ async fn assert_unrecorded_gang_rank_retry((state, workers): (UnrecordedRankStat
     // still removes the private fixture root.
     for id in &on_target {
         let _ = client.cancel(&target, id, 1).await;
-        await_quiescent_job(&client, &target, id).await;
+        super::await_quiescent_job(&client, &target, id).await;
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
     assert!(!root.exists(), "owned fixture root remained after cleanup");
 
     match state {
@@ -1338,7 +1359,7 @@ async fn assert_unrecorded_gang_rank_retry((state, workers): (UnrecordedRankStat
                     .record
                     .permits
                     .iter()
-                    .all(|permit| permit.state == crate::run::RunPermitState::Reserved),
+                    .all(|permit| permit.state == RunPermitState::Reserved),
                 "a refused retry must retain every reservation unchanged"
             );
         }
@@ -1357,7 +1378,7 @@ async fn assert_unrecorded_gang_rank_retry((state, workers): (UnrecordedRankStat
                     .record
                     .permits
                     .iter()
-                    .all(|permit| permit.state == crate::run::RunPermitState::Submitted),
+                    .all(|permit| permit.state == RunPermitState::Submitted),
                 "a continued retry must record every rank Submitted"
             );
         }
@@ -1423,45 +1444,43 @@ async fn strict_submit_prunes_only_after_recording_run_tombstone() {
 
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-strict-retention-{}-{}",
-        std::process::id(),
-        crate::ring::now_unix_ms()
+        process::id(),
+        ring::now_unix_ms()
     ));
-    std::fs::create_dir(&root).unwrap();
+    fs::create_dir(&root).unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
     }
     let mut target = host("authority", &[], 1);
     target.local = true;
     target.state_root = Some(root.to_string_lossy().into_owned());
     let inventory = vec![target.clone()];
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .unwrap()
         .trim()
         .to_owned();
-    let authority =
-        crate::token::TokenAuthority::new("authority", machine_id, "strict-retention").unwrap();
+    let authority = TokenAuthority::try_new("authority", machine_id, "strict-retention").unwrap();
     let transport = fixture_host_transport();
     let client = JobClient::new(&transport);
-    let state_root =
-        std::path::PathBuf::from(client.context(&target).await.unwrap().state_root.path());
+    let state_root = PathBuf::from(client.context(&target).await.unwrap().state_root.path());
 
     let legacy_id = client
         .submit(
             &target,
             &SubmitRequest {
-                command: crate::manifest::RenderedCommand::Argv(vec!["true".to_owned()]),
+                command: RenderedCommand::Argv(vec!["true".to_owned()]),
                 ..SubmitRequest::default()
             },
         )
         .await
         .unwrap();
-    let legacy_observation = await_quiescent_job(&client, &target, &legacy_id).await;
+    let legacy_observation = super::await_quiescent_job(&client, &target, &legacy_id).await;
     assert!(legacy_observation.run_id.is_none());
     backdate_ended(&state_root, &legacy_id);
     let legacy_dir = state_root.join("jobs").join(legacy_id.as_str());
 
-    let prepared = crate::schedule::prepare::prepare_submit(
+    let prepared = prepare::prepare_submit(
         r#"
 [manifest]
 name = "strict-retention"
@@ -1475,7 +1494,7 @@ seed = ["only"]
 "#,
         None,
         Some(1),
-        &crate::inventory::Limits::default(),
+        &Limits::default(),
         &|_| Ok(inventory.clone()),
     )
     .unwrap();
@@ -1491,7 +1510,7 @@ seed = ["only"]
         finished: AtomicUsize::new(0),
     };
     let hook_calls = AtomicUsize::new(0);
-    let initial = crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
+    let initial = submit::submit_prepared_with_run_authority_and_hook(
         &client,
         &PreparedSubmission::Matrix(prepared.clone()),
         &options,
@@ -1514,7 +1533,7 @@ seed = ["only"]
         !legacy_dir.exists(),
         "strict submit did not prune old legacy work"
     );
-    let selected = crate::schedule::resume::select_coordinated_run(
+    let selected = resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1523,11 +1542,10 @@ seed = ["only"]
     )
     .await
     .unwrap();
-    let job_id =
-        crate::token::stable_job_id(run_id.as_str(), "matrix:0", selected.record.created_at_ms);
-    let coordinated_observation = await_quiescent_job(&client, &target, &job_id).await;
+    let job_id = token::stable_job_id(run_id.as_str(), "matrix:0", selected.record.created_at_ms);
+    let coordinated_observation = super::await_quiescent_job(&client, &target, &job_id).await;
     assert_eq!(coordinated_observation.run_id.as_ref(), Some(&run_id));
-    let held = crate::schedule::resume::select_coordinated_run(
+    let held = resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1542,7 +1560,7 @@ seed = ["only"]
             .iter()
             .find(|permit| permit.member_id == "matrix:0")
             .map(|permit| permit.state),
-        Some(crate::run::RunPermitState::Submitted)
+        Some(RunPermitState::Submitted)
     );
     backdate_ended(&state_root, &job_id);
     let coordinated_dir = state_root.join("jobs").join(job_id.as_str());
@@ -1551,7 +1569,7 @@ seed = ["only"]
         "the held permit must still have attributable target evidence before retry"
     );
 
-    let retry = crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
+    let retry = submit::submit_prepared_with_run_authority_and_hook(
         &client,
         &PreparedSubmission::Matrix(prepared.clone()),
         &options,
@@ -1569,7 +1587,7 @@ seed = ["only"]
     let SubmittedSubmission::AlreadyDone { .. } = retry.outcome else {
         panic!("same-token retry did not return the durable completed state");
     };
-    let tombstone = crate::schedule::resume::select_coordinated_run(
+    let tombstone = resume::select_coordinated_run(
         &client,
         &authority,
         &inventory,
@@ -1585,13 +1603,13 @@ seed = ["only"]
             .iter()
             .find(|permit| permit.member_id == "matrix:0")
             .map(|permit| permit.state),
-        Some(crate::run::RunPermitState::Released)
+        Some(RunPermitState::Released)
     );
     assert!(!coordinated_dir.exists());
     assert_eq!(events.placed.load(Ordering::Relaxed), 1);
     assert_eq!(events.finished.load(Ordering::Relaxed), 0);
     assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
     assert!(
         !root.exists(),
         "owned strict-retention root remained after cleanup"
@@ -1602,34 +1620,24 @@ seed = ["only"]
 /// of them and would send the reader to the wrong place for the third.
 #[test]
 fn a_preparation_failure_says_which_stage_failed() {
-    let error = crate::schedule::prepare::prepare_submit(
-        "not a manifest",
-        None,
-        None,
-        &crate::inventory::Limits::default(),
-        &|_| Ok(two_hosts()),
-    )
-    .unwrap_err();
-    assert!(matches!(error, PrepareError::Parse(_)), "{error}");
-
-    let error = crate::schedule::prepare::prepare_submit(
-        MANIFEST,
-        None,
-        None,
-        &crate::inventory::Limits::default(),
-        &|_| Err("the host set matched no hosts".to_owned()),
-    )
-    .unwrap_err();
-    assert!(matches!(error, PrepareError::Hosts(_)), "{error}");
-
-    let limits = crate::inventory::Limits {
-        max_jobs_per_manifest: 2,
-        ..crate::inventory::Limits::default()
-    };
-    let error = crate::schedule::prepare::prepare_submit(MANIFEST, None, None, &limits, &|_| {
+    let error = prepare::prepare_submit("not a manifest", None, None, &Limits::default(), &|_| {
         Ok(two_hosts())
     })
     .unwrap_err();
+    assert!(matches!(error, PrepareError::Parse(_)), "{error}");
+
+    let error = prepare::prepare_submit(MANIFEST, None, None, &Limits::default(), &|_| {
+        Err("the host set matched no hosts".to_owned())
+    })
+    .unwrap_err();
+    assert!(matches!(error, PrepareError::Hosts(_)), "{error}");
+
+    let limits = Limits {
+        max_jobs_per_manifest: 2,
+        ..Limits::default()
+    };
+    let error =
+        prepare::prepare_submit(MANIFEST, None, None, &limits, &|_| Ok(two_hosts())).unwrap_err();
     assert!(matches!(error, PrepareError::Expand(_)), "{error}");
 }
 
@@ -1639,7 +1647,7 @@ async fn jobs_on(client: &JobClient<'_>, hosts: &[Host]) -> Vec<(String, JobId)>
     let mut jobs = Vec::new();
     for target in hosts {
         let poll = client
-            .poll_scoped(target, &[], crate::launch::PollScope::All)
+            .poll_scoped(target, &[], PollScope::All)
             .await
             .unwrap();
         jobs.extend(
@@ -1655,15 +1663,12 @@ async fn jobs_on(client: &JobClient<'_>, hosts: &[Host]) -> Vec<(String, JobId)>
 
 /// A private mode-0700 scratch state root for one local test host.
 #[cfg(all(feature = "system", target_os = "linux"))]
-fn private_root(label: &str) -> std::path::PathBuf {
+fn private_root(label: &str) -> PathBuf {
     use std::os::unix::fs::DirBuilderExt;
 
     let root =
         spacedeck_test_support::scratch_root().join(format!("spacedeck-{label}-{}", JobId::mint()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .unwrap();
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
     root
 }
 
@@ -1677,11 +1682,11 @@ async fn a_refusing_gang_launch_fence_submits_no_rank() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Ranks(Vec<u32>);
-    impl crate::jobs::GangAcknowledgementSink for Ranks {
+    impl GangAcknowledgementSink for Ranks {
         fn acknowledged(
             &mut self,
-            acknowledgement: crate::jobs::GangRankAcknowledgement,
-        ) -> crate::transport::BoxFuture<'_, Result<(), JobClientError>> {
+            acknowledgement: GangRankAcknowledgement,
+        ) -> BoxFuture<'_, Result<(), JobClientError>> {
             self.0.push(acknowledgement.rank);
             Box::pin(async { Ok(()) })
         }
@@ -1697,9 +1702,9 @@ async fn a_refusing_gang_launch_fence_submits_no_rank() {
          slots_per_job = 0",
     )
     .unwrap();
-    let plan = crate::gang::GangPlan::from_manifest(&manifest).unwrap();
+    let plan = GangPlan::from_manifest(&manifest).unwrap();
     let admission = plan.admit(&[(target.clone(), 0)], &|_, _| true).unwrap();
-    let transport = crate::transport::LocalTransport::new();
+    let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let fenced = AtomicUsize::new(0);
     let refusal = JobClientError::GangHostClosed {
@@ -1711,10 +1716,10 @@ async fn a_refusing_gang_launch_fence_submits_no_rank() {
         fenced.fetch_add(1, Ordering::SeqCst);
         Err(refusal.clone())
     };
-    let options = crate::jobs::GangLaunchOptions::default();
-    let environment = crate::env::CapturedEnvironment::default();
+    let options = GangLaunchOptions::default();
+    let environment = CapturedEnvironment::default();
     let request = crate::jobs::GangLaunchRequest {
-        hosts: std::slice::from_ref(&target),
+        hosts: slice::from_ref(&target),
         plan: &plan,
         admission: &admission,
         gang_id: "fenced",
@@ -1728,7 +1733,7 @@ async fn a_refusing_gang_launch_fence_submits_no_rank() {
     let refused = client
         .launch_gang_request(&request, &mut acknowledged)
         .await;
-    let after_refusal = jobs_on(&client, std::slice::from_ref(&target)).await;
+    let after_refusal = jobs_on(&client, slice::from_ref(&target)).await;
     let unfenced = crate::jobs::GangLaunchRequest {
         before_first_submit: None,
         ..request
@@ -1736,24 +1741,22 @@ async fn a_refusing_gang_launch_fence_submits_no_rank() {
     let launched = client
         .launch_gang_request(&unfenced, &mut acknowledged)
         .await;
-    let after_launch = jobs_on(&client, std::slice::from_ref(&target)).await;
+    let after_launch = jobs_on(&client, slice::from_ref(&target)).await;
     for (_, id) in &after_launch {
-        await_quiescent_job(&client, &target, id).await;
+        super::await_quiescent_job(&client, &target, id).await;
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 
     assert_eq!(refused.unwrap_err(), refusal);
     assert_eq!(fenced.load(Ordering::SeqCst), 1, "the fence runs once");
     assert_eq!(after_refusal, [], "a refusing fence must start no rank");
     let launched = launched.expect("an unfenced launch starts the gang");
-    assert_eq!(
-        launched.iter().map(|(rank, ..)| *rank).collect::<Vec<_>>(),
-        [0, 1]
-    );
+    let ranks: Vec<u32> = launched.iter().map(|rank| rank.rank).collect();
+    assert_eq!(ranks, [0, 1]);
     assert_eq!(acknowledged.0, [0, 1]);
     let mut started: Vec<(String, JobId)> = launched
         .into_iter()
-        .map(|(_, host, id, _)| (host, id))
+        .map(|rank| (rank.host, rank.job_id))
         .collect();
     started.sort_by(|left, right| (&left.0, left.1.as_str()).cmp(&(&right.0, right.1.as_str())));
     assert_eq!(after_launch, started);
@@ -1767,8 +1770,8 @@ async fn a_refusing_gang_launch_fence_submits_no_rank() {
 #[cfg(all(feature = "system", target_os = "linux"))]
 struct WindowedGangTransport {
     close_during_hostfile: Option<fn()>,
-    fail_first_run_cas: std::sync::atomic::AtomicBool,
-    acknowledgements: std::sync::atomic::AtomicUsize,
+    fail_first_run_cas: AtomicBool,
+    acknowledgements: AtomicUsize,
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -1776,15 +1779,15 @@ impl WindowedGangTransport {
     fn new(close_during_hostfile: Option<fn()>, fail_first_run_cas: bool) -> Intercepted<Self> {
         Intercepted::new(Self {
             close_during_hostfile,
-            fail_first_run_cas: std::sync::atomic::AtomicBool::new(fail_first_run_cas),
-            acknowledgements: std::sync::atomic::AtomicUsize::new(0),
+            fail_first_run_cas: AtomicBool::new(fail_first_run_cas),
+            acknowledgements: AtomicUsize::new(0),
         })
     }
 
     /// Whether `stdin` is an mpirun hostfile: one `<addr> slots=<n>` per line.
     fn is_hostfile(stdin: Option<&[u8]>) -> bool {
         stdin
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|bytes| str::from_utf8(bytes).ok())
             .is_some_and(|text| {
                 !text.trim().is_empty()
                     && text.lines().all(|line| {
@@ -1803,18 +1806,18 @@ impl WindowedGangTransport {
 impl ExecHook for WindowedGangTransport {
     fn exec<'a>(
         &'a self,
-        inner: &'a crate::local::HostTransport,
+        inner: &'a HostTransport,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, ExecResult> {
+    ) -> BoxFuture<'a, ExecResult> {
         use std::sync::atomic::Ordering;
 
         Box::pin(async move {
             if FailProgressAfterTargetAck::is_run_cas(command)
                 && self.fail_first_run_cas.swap(false, Ordering::SeqCst)
             {
-                return Err(crate::transport::TransportError::ExecFailed {
+                return Err(TransportError::ExecFailed {
                     host: host.name.clone(),
                     message: "injected run permit CAS failure before the authority".to_owned(),
                 });
@@ -1843,8 +1846,8 @@ impl ExecHook for WindowedGangTransport {
 #[cfg(all(feature = "system", target_os = "linux"))]
 struct LocalRun {
     inventory: Vec<Host>,
-    roots: Vec<std::path::PathBuf>,
-    authority: crate::token::TokenAuthority,
+    roots: Vec<PathBuf>,
+    authority: TokenAuthority,
     manifest_id: String,
 }
 
@@ -1853,8 +1856,8 @@ impl LocalRun {
     fn new(label: &str, roles: &[&str], slots: u32) -> Self {
         let suffix = format!(
             "{}-{}-{}",
-            std::process::id(),
-            crate::ring::now_unix_ms(),
+            process::id(),
+            ring::now_unix_ms(),
             JobId::mint().as_str()
         );
         let manifest_id = format!("{label}-{suffix}");
@@ -1869,13 +1872,12 @@ impl LocalRun {
             inventory.push(target);
             roots.push(root);
         }
-        let machine_id = std::fs::read_to_string("/etc/machine-id")
+        let machine_id = fs::read_to_string("/etc/machine-id")
             .unwrap()
             .trim()
             .to_owned();
         let authority =
-            crate::token::TokenAuthority::new(&inventory[0].name, machine_id, manifest_id.clone())
-                .unwrap();
+            TokenAuthority::try_new(&inventory[0].name, machine_id, manifest_id.clone()).unwrap();
         Self {
             inventory,
             roots,
@@ -1887,11 +1889,11 @@ impl LocalRun {
     /// `text` prepared with `max_parallel`; a host expression is a comma list
     /// of this inventory's names.
     fn prepare(&self, text: &str, max_parallel: usize) -> PreparedSubmission {
-        crate::schedule::prepare::prepare_submission(
+        prepare::prepare_submission(
             text,
             None,
             Some(max_parallel),
-            &crate::inventory::Limits::default(),
+            &Limits::default(),
             &|expression| {
                 Ok(self
                     .inventory
@@ -1930,15 +1932,15 @@ impl LocalRun {
         prepared: &PreparedSubmission,
         options: &SubmitOptions,
         before_launch: F,
-    ) -> Result<crate::schedule::model::SubmittedCoordinated, SubmitError>
+    ) -> Result<SubmittedCoordinated, SubmitError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<(), SubmitError>>,
+        Fut: Future<Output = Result<(), SubmitError>>,
     {
         struct Quiet;
         impl DrainObserver for Quiet {}
 
-        crate::schedule::submit::submit_prepared_with_run_authority_and_hook(
+        submit::submit_prepared_with_run_authority_and_hook(
             client,
             prepared,
             options,
@@ -1957,11 +1959,11 @@ impl LocalRun {
         prepared: &PreparedSubmission,
         options: &SubmitOptions,
     ) -> Observed {
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
         let counted = &calls;
         let result = self
             .submit(client, prepared, options, move || async move {
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                counted.fetch_add(1, atomic::Ordering::SeqCst);
                 Ok(())
             })
             .await;
@@ -1974,7 +1976,7 @@ impl LocalRun {
     }
 
     /// Every run the authority holds for this manifest ID.
-    async fn runs(&self, client: &JobClient<'_>) -> Vec<crate::run::RunId> {
+    async fn runs(&self, client: &JobClient<'_>) -> Vec<RunId> {
         client
             .list_runs_with_authority(Some(&self.authority), &self.inventory, &self.manifest_id)
             .await
@@ -1988,9 +1990,9 @@ impl LocalRun {
     async fn permits(
         &self,
         client: &JobClient<'_>,
-        run_id: &crate::run::RunId,
-    ) -> Vec<(String, String, String, crate::run::RunPermitState)> {
-        crate::schedule::resume::select_coordinated_run(
+        run_id: &RunId,
+    ) -> Vec<(String, String, String, RunPermitState)> {
+        resume::select_coordinated_run(
             client,
             &self.authority,
             &self.inventory,
@@ -2008,17 +2010,16 @@ impl LocalRun {
 
     /// Rewrites the one run sidecar as another writer would: `edit`, then
     /// one revision ahead.
-    fn edit_run(&self, edit: impl FnOnce(&mut crate::run::RunRecord)) {
+    fn edit_run(&self, edit: impl FnOnce(&mut RunRecord)) {
         let sidecars: Vec<_> = walk_files(&self.roots[0])
             .into_iter()
             .filter(|path| path.file_name().is_some_and(|name| name == "run.json"))
             .collect();
         assert_eq!(sidecars.len(), 1, "{sidecars:?}");
-        let mut record =
-            crate::run::RunRecord::decode(&std::fs::read(&sidecars[0]).unwrap()).unwrap();
+        let mut record = RunRecord::decode(&fs::read(&sidecars[0]).unwrap()).unwrap();
         edit(&mut record);
         record.revision += 1;
-        std::fs::write(&sidecars[0], record.encode().unwrap()).unwrap();
+        fs::write(&sidecars[0], record.encode().unwrap()).unwrap();
     }
 
     /// Quiesces `jobs`, removes every private root and confirms it is gone.
@@ -2030,10 +2031,10 @@ impl LocalRun {
                 .find(|target| target.name == *name)
                 .unwrap();
             let _ = client.cancel(target, id, 1).await;
-            await_quiescent_job(client, target, id).await;
+            super::await_quiescent_job(client, target, id).await;
         }
         for root in &self.roots {
-            std::fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(root).unwrap();
             assert!(!root.exists(), "owned fixture root remained after cleanup");
         }
     }
@@ -2042,8 +2043,8 @@ impl LocalRun {
 /// What one [`LocalRun::observe`] submit returned and left on its hosts.
 #[cfg(all(feature = "system", target_os = "linux"))]
 struct Observed {
-    result: Result<crate::schedule::model::SubmittedCoordinated, SubmitError>,
-    runs: Vec<crate::run::RunId>,
+    result: Result<SubmittedCoordinated, SubmitError>,
+    runs: Vec<RunId>,
     jobs: Vec<(String, JobId)>,
     hook_calls: usize,
 }
@@ -2068,11 +2069,11 @@ struct WindowedGang {
     text: String,
     prepared: PreparedSubmission,
     options: SubmitOptions,
-    run_id: crate::run::RunId,
+    run_id: RunId,
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
-impl std::ops::Deref for WindowedGang {
+impl Deref for WindowedGang {
     type Target = LocalRun;
 
     fn deref(&self) -> &LocalRun {
@@ -2096,7 +2097,7 @@ impl WindowedGang {
             wall_clock: Some(clock),
             ..local_options(Some(&format!("token-{}", run.manifest_id)))
         };
-        let run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
+        let run_id = submit::submission_run_id(&prepared, &options).unwrap();
         Self {
             run,
             text,
@@ -2106,10 +2107,7 @@ impl WindowedGang {
         }
     }
 
-    async fn submit(
-        &self,
-        client: &JobClient<'_>,
-    ) -> Result<crate::schedule::model::SubmittedCoordinated, SubmitError> {
+    async fn submit(&self, client: &JobClient<'_>) -> Result<SubmittedCoordinated, SubmitError> {
         self.run
             .submit(client, &self.prepared, &self.options, || async { Ok(()) })
             .await
@@ -2119,7 +2117,7 @@ impl WindowedGang {
     async fn permits(
         &self,
         client: &JobClient<'_>,
-    ) -> Vec<(String, String, String, crate::run::RunPermitState)> {
+    ) -> Vec<(String, String, String, RunPermitState)> {
         self.run.permits(client, &self.run_id).await
     }
 
@@ -2183,10 +2181,7 @@ async fn a_gang_host_closing_before_the_first_rank_submit_starts_no_rank() {
         ),
         "{error}"
     );
-    assert_eq!(
-        crate::contract::ErrorCode::from(&error),
-        crate::contract::ErrorCode::NoEligibleHost
-    );
+    assert_eq!(ErrorCode::from(&error), ErrorCode::NoEligibleHost);
     // The served faces name the refusing host in the error's data.
     let SubmitError::Client(refusal) = &error else {
         panic!("matched above: {error}");
@@ -2334,7 +2329,7 @@ async fn a_failed_pre_launch_hook_leaves_its_retry_uncertain() {
     let run = LocalRun::new("failed-hook", &["coordinator"], 1);
     let prepared = run.prepare(&run.matrix("[\"true\"]", None), 1);
     let options = local_options(Some(&format!("token-{}", run.manifest_id)));
-    let run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
+    let run_id = submit::submission_run_id(&prepared, &options).unwrap();
     let transport = fixture_host_transport();
     let client = JobClient::new(&transport);
     let calls = AtomicUsize::new(0);
@@ -2389,8 +2384,8 @@ enum TokenRace {
 #[cfg(all(feature = "system", target_os = "linux"))]
 struct RaceTokenClaim {
     race: Option<TokenRace>,
-    armed: std::sync::atomic::AtomicBool,
-    token_requests: std::sync::atomic::AtomicUsize,
+    armed: AtomicBool,
+    token_requests: AtomicUsize,
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -2398,8 +2393,8 @@ impl RaceTokenClaim {
     fn new(race: Option<TokenRace>) -> Intercepted<Self> {
         Intercepted::new(Self {
             race,
-            armed: std::sync::atomic::AtomicBool::new(true),
-            token_requests: std::sync::atomic::AtomicUsize::new(0),
+            armed: AtomicBool::new(true),
+            token_requests: AtomicUsize::new(0),
         })
     }
 }
@@ -2408,11 +2403,11 @@ impl RaceTokenClaim {
 impl ExecHook for RaceTokenClaim {
     fn exec<'a>(
         &'a self,
-        inner: &'a crate::local::HostTransport,
+        inner: &'a HostTransport,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, ExecResult> {
+    ) -> BoxFuture<'a, ExecResult> {
         use std::os::unix::fs::DirBuilderExt;
 
         Box::pin(async move {
@@ -2420,9 +2415,8 @@ impl ExecHook for RaceTokenClaim {
             if !claim.starts_with(b"SPACDECK_TOKEN_V3\n") {
                 return inner.exec(host, command, stdin).await;
             }
-            self.token_requests
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.token_requests.fetch_add(1, atomic::Ordering::SeqCst);
+            if self.armed.swap(false, atomic::Ordering::SeqCst) {
                 match self.race {
                     None => {}
                     Some(TokenRace::Pending) => {
@@ -2432,14 +2426,14 @@ impl ExecHook for RaceTokenClaim {
                             .find_map(|line| line.strip_prefix("SD_T="))
                             .unwrap()
                             .trim_matches('\'');
-                        std::fs::DirBuilder::new()
+                        DirBuilder::new()
                             .mode(0o700)
                             .recursive(true)
                             .create(token_dir)
                             .unwrap();
                     }
                     Some(TokenRace::Conflict) => {
-                        let competing: String = std::str::from_utf8(claim)
+                        let competing: String = str::from_utf8(claim)
                             .unwrap()
                             .lines()
                             .map(|line| {
@@ -2463,12 +2457,12 @@ impl ExecHook for RaceTokenClaim {
 
 /// One tokened matrix submit that loses `race`, and its token and run ID.
 #[cfg(all(feature = "system", target_os = "linux"))]
-async fn observe_token_race(race: TokenRace) -> (Observed, String, crate::run::RunId) {
+async fn observe_token_race(race: TokenRace) -> (Observed, String, RunId) {
     let run = LocalRun::new("token-race", &["coordinator"], 1);
     let prepared = run.prepare(&run.matrix("[\"true\"]", None), 1);
     let token = format!("token-{}", run.manifest_id);
     let options = local_options(Some(&token));
-    let run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
+    let run_id = submit::submission_run_id(&prepared, &options).unwrap();
     let transport = RaceTokenClaim::new(Some(race));
     let client = JobClient::new(&transport);
     let seen = run.observe(&client, &prepared, &options).await;
@@ -2517,12 +2511,12 @@ async fn a_legacy_submission_record_refuses_before_any_run_sidecar() {
     let prepared = run.prepare(&run.matrix("[\"true\"]", None), 1);
     let token = format!("token-{}", run.manifest_id);
     let options = local_options(Some(&token));
-    let run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
-    let fingerprint = crate::schedule::record::effective_submission_fingerprint(
+    let run_id = submit::submission_run_id(&prepared, &options).unwrap();
+    let fingerprint = record::effective_submission_fingerprint(
         prepared.manifest(),
         &options,
         prepared.kind(),
-        &crate::env::CapturedEnvironment::capture(&options.env_passthrough),
+        &CapturedEnvironment::capture(&options.env_passthrough),
     )
     .unwrap();
     let transport = RaceTokenClaim::new(None);
@@ -2537,20 +2531,20 @@ async fn a_legacy_submission_record_refuses_before_any_run_sidecar() {
         )
         .await
         .unwrap();
-    let crate::token::AuthorityClaim::Won(owner) = claim else {
+    let AuthorityClaim::Won(owner) = claim else {
         panic!("a fresh token must be won");
     };
-    let mut legacy = crate::token::SubmissionRecord::new(
+    let mut legacy = token::SubmissionRecord::try_new(
         run_id.as_str(),
         &run.manifest_id,
-        crate::manifest::ManifestKind::Matrix,
+        ManifestKind::Matrix,
         &fingerprint,
         owner.created_at_ms.unwrap(),
         submission_options(),
-        vec![crate::token::SubmissionMember::new("matrix:0", 0)],
+        vec![SubmissionMember::new("matrix:0", 0)],
     )
     .unwrap();
-    crate::token::LEGACY_SUBMISSION_RECORD_VERSION.clone_into(&mut legacy.schema);
+    token::LEGACY_SUBMISSION_RECORD_VERSION.clone_into(&mut legacy.schema);
     client
         .store_submission_record_with_identity(
             &run.authority,
@@ -2561,14 +2555,9 @@ async fn a_legacy_submission_record_refuses_before_any_run_sidecar() {
         )
         .await
         .unwrap();
-    let before = transport
-        .token_requests
-        .load(std::sync::atomic::Ordering::SeqCst);
+    let before = transport.token_requests.load(atomic::Ordering::SeqCst);
     let seen = run.observe(&client, &prepared, &options).await;
-    let during = transport
-        .token_requests
-        .load(std::sync::atomic::Ordering::SeqCst)
-        - before;
+    let during = transport.token_requests.load(atomic::Ordering::SeqCst) - before;
     let locator = run.authority.locator.clone();
     run.remove(&client, &seen.jobs).await;
 
@@ -2593,7 +2582,7 @@ async fn a_legacy_submission_record_refuses_before_any_run_sidecar() {
 struct FailCommand {
     script: String,
     applied: bool,
-    armed: std::sync::atomic::AtomicBool,
+    armed: AtomicBool,
 }
 
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -2602,7 +2591,7 @@ impl FailCommand {
         Intercepted::new(Self {
             script,
             applied,
-            armed: std::sync::atomic::AtomicBool::new(true),
+            armed: AtomicBool::new(true),
         })
     }
 }
@@ -2611,22 +2600,22 @@ impl FailCommand {
 impl ExecHook for FailCommand {
     fn exec<'a>(
         &'a self,
-        inner: &'a crate::local::HostTransport,
+        inner: &'a HostTransport,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<'a, ExecResult> {
+    ) -> BoxFuture<'a, ExecResult> {
         Box::pin(async move {
             if !FailProgressAfterTargetAck::decoded_script(command)
                 .is_some_and(|script| script.contains(&self.script))
-                || !self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+                || !self.armed.swap(false, atomic::Ordering::SeqCst)
             {
                 return inner.exec(host, command, stdin).await;
             }
             if self.applied {
                 inner.exec(host, command, stdin).await?;
             }
-            Err(crate::transport::TransportError::ExecFailed {
+            Err(TransportError::ExecFailed {
                 host: host.name.clone(),
                 message: format!("injected failure of {}", self.script),
             })
@@ -2745,7 +2734,7 @@ async fn a_caller_tenant_cap_refuses_a_gang_it_cannot_fit() {
             max_tenants: Some(max_tenants),
             ..local_options(Some(&format!("token-{}", run.manifest_id)))
         };
-        let run_id = crate::schedule::submit::submission_run_id(&prepared, &options).unwrap();
+        let run_id = submit::submission_run_id(&prepared, &options).unwrap();
         let transport = fixture_host_transport();
         let client = JobClient::new(&transport);
         let observed = run.observe(&client, &prepared, &options).await;
@@ -2777,10 +2766,10 @@ fn night_clock() -> jiff::Timestamp {
 /// What a same-token retry of a stored gang admission did.
 #[cfg(all(feature = "system", target_os = "linux"))]
 struct StoredGangRetry {
-    first: Result<crate::schedule::model::SubmittedCoordinated, SubmitError>,
-    retried: Result<crate::schedule::model::SubmittedCoordinated, SubmitError>,
+    first: Result<SubmittedCoordinated, SubmitError>,
+    retried: Result<SubmittedCoordinated, SubmitError>,
     jobs: Vec<(String, JobId)>,
-    permits: Vec<(String, String, String, crate::run::RunPermitState)>,
+    permits: Vec<(String, String, String, RunPermitState)>,
 }
 
 /// A gang `text` whose first attempt, under the first cap, stored its
@@ -2793,7 +2782,7 @@ async fn retry_stored_gang_admission(
     text: &str,
     (first_cap, retry_cap): (usize, usize),
     options: &SubmitOptions,
-    edit: impl FnOnce(&mut crate::run::RunRecord),
+    edit: impl FnOnce(&mut RunRecord),
 ) -> StoredGangRetry {
     let transport = WindowedGangTransport::new(None, true);
     let client = JobClient::new(&transport);
@@ -2806,7 +2795,7 @@ async fn retry_stored_gang_admission(
     let retried = run
         .submit(&client, &retry, options, || async { Ok(()) })
         .await;
-    let run_id = crate::schedule::submit::submission_run_id(&retry, options).unwrap();
+    let run_id = submit::submission_run_id(&retry, options).unwrap();
     let jobs = jobs_on(&client, &run.inventory).await;
     let permits = run.permits(&client, &run_id).await;
     run.remove(&client, &jobs).await;
@@ -2862,15 +2851,12 @@ async fn a_released_gang_rank_tombstone_is_never_relaunched() {
     let run = LocalRun::new("gang-released-rank", &["coordinator"], 1);
     let text = run.gang(1, 1);
     let options = local_options(Some(&format!("token-{}", run.manifest_id)));
-    let release_rank = |record: &mut crate::run::RunRecord| {
+    let release_rank = |record: &mut RunRecord| {
         let coordinator = record.authority.locator.clone();
-        let job_id = crate::token::stable_job_id(
-            record.run_id.as_str(),
-            "gang-rank:0",
-            record.created_at_ms,
-        );
+        let job_id =
+            token::stable_job_id(record.run_id.as_str(), "gang-rank:0", record.created_at_ms);
         record.members[0].host = Some(coordinator.clone());
-        record.permits.push(crate::run::RunPermit {
+        record.permits.push(RunPermit {
             member_id: "gang-rank:0".to_owned(),
             job_id: job_id.to_string(),
             host: coordinator,
@@ -2916,7 +2902,7 @@ async fn a_gang_rank_pinned_elsewhere_refuses_its_reservation() {
         run, text, options, ..
     } = WindowedGang::new("gang-pinned-elsewhere", night_clock);
     let windowed = run.inventory[1].name.clone();
-    let pin_rank_elsewhere = move |record: &mut crate::run::RunRecord| {
+    let pin_rank_elsewhere = move |record: &mut RunRecord| {
         record.members[0].host = Some(windowed);
     };
     let seen = Box::pin(retry_stored_gang_admission(
@@ -3014,8 +3000,8 @@ async fn a_failed_prune_is_reported_on_the_placed_submission() {
 /// equal or lower one passes.
 #[test]
 fn only_a_caller_cap_above_the_run_cap_is_refused() {
-    let run_id = crate::run::RunId::parse("a".repeat(64)).unwrap();
-    let refuse = |requested| crate::schedule::submit::refuse_cap_increase(&run_id, 2, requested);
+    let run_id = RunId::parse("a".repeat(64)).unwrap();
+    let refuse = |requested| submit::refuse_cap_increase(&run_id, 2, requested);
 
     assert!(
         matches!(
@@ -3035,12 +3021,12 @@ fn only_a_caller_cap_above_the_run_cap_is_refused() {
 #[test]
 fn only_an_identity_refusal_of_a_pinned_rank_host_refuses_the_gang() {
     let hosts = [host("a", &[], 1), host("b", &[], 1)];
-    let prepared = crate::schedule::prepare::prepare_submission(
+    let prepared = prepare::prepare_submission(
         "[manifest]\nname = 'pinned'\nkind = 'gang'\non = 'a,b'\nworkers = 2\n\
          [job]\ncommand = ['true']\n[rank.0]\non = 'a'\n",
         None,
         Some(2),
-        &crate::inventory::Limits::default(),
+        &Limits::default(),
         &|expression| {
             Ok(hosts
                 .iter()
@@ -3053,20 +3039,18 @@ fn only_an_identity_refusal_of_a_pinned_rank_host_refuses_the_gang() {
     let PreparedSubmission::Gang(gang) = prepared else {
         panic!("a gang manifest prepares a gang");
     };
-    let refusal = |name: &str| crate::schedule::placement::IdentityRefusal {
+    let refusal = |name: &str| IdentityRefusal {
         host: name.to_owned(),
-        mismatch: crate::inventory::IdentityMismatch {
+        mismatch: IdentityMismatch {
             field: "machine_id",
             expected: "expected".to_owned(),
             probed: "probed".to_owned(),
         },
     };
-    let refuse = |refused: &[crate::schedule::placement::IdentityRefusal]| {
-        crate::schedule::submit::refuse_pinned_host_identity(&gang, refused)
-    };
+    let refuse = |refused: &[IdentityRefusal]| submit::refuse_pinned_host_identity(&gang, refused);
 
     let pinned = refusal("a");
-    let error = refuse(std::slice::from_ref(&pinned)).unwrap_err();
+    let error = refuse(slice::from_ref(&pinned)).unwrap_err();
     assert!(
         matches!(&error, SubmitError::Client(refused) if *refused == pinned.error()),
         "{error}"

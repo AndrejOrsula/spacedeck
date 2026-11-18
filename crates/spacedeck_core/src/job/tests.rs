@@ -3,8 +3,11 @@ use std::collections::BTreeMap;
 use super::{
     JOB_META_V2_SCHEMA, JobError, JobId, JobMeta, JobObservation, JobStatus,
     LIFECYCLE_EVENT_CAP_LINES, LIFECYCLE_EVENT_SCHEMA, LifecycleEvent, LifecycleJournal, LogSlice,
-    PollReport, StartKey, StateRoot, parse_lifecycle_line, short_span,
+    PollReport, StartKey, StateRoot,
 };
+use crate::contract;
+use crate::run::RunId;
+use base64::engine::general_purpose;
 
 #[test]
 fn an_offset_at_the_top_of_the_range_does_not_wrap_the_next_one() {
@@ -14,7 +17,7 @@ fn an_offset_at_the_top_of_the_range_does_not_wrap_the_next_one() {
     // string on HTTP, a tool argument on MCP, a flag on the CLI. In a
     // release build `offset + whole` wraps, and a wrapped `next_offset`
     // sends the follower back to byte zero to replay the whole log.
-    let data = base64::engine::general_purpose::STANDARD.encode("abc");
+    let data = general_purpose::STANDARD.encode("abc");
     let stdout = format!("generation=1\nsize=3\ndata={data}\n");
     let slice = LogSlice::parse(&stdout, u64::MAX).unwrap();
     assert!(
@@ -33,7 +36,7 @@ fn an_offset_at_the_top_of_the_range_does_not_wrap_the_next_one() {
 fn a_log_slice_requires_each_versioned_wire_field() {
     use base64::Engine as _;
 
-    let encoded = base64::engine::general_purpose::STANDARD.encode("abc");
+    let encoded = general_purpose::STANDARD.encode("abc");
     for (label, stdout) in [
         ("generation", format!("size=3\ndata={encoded}\n")),
         ("size", format!("generation=1\ndata={encoded}\n")),
@@ -51,7 +54,7 @@ fn a_log_slice_requires_each_versioned_wire_field() {
 fn a_log_slice_rejects_invalid_or_duplicate_wire_fields() {
     use base64::Engine as _;
 
-    let encoded = base64::engine::general_purpose::STANDARD.encode("abc");
+    let encoded = general_purpose::STANDARD.encode("abc");
     for stdout in [
         format!("generation=bad\nsize=3\ndata={encoded}\n"),
         format!("generation=1\nsize=bad\ndata={encoded}\n"),
@@ -71,7 +74,7 @@ fn a_log_slice_rejects_invalid_or_duplicate_wire_fields() {
 fn a_log_slice_rejects_bytes_past_the_reported_size() {
     use base64::Engine as _;
 
-    let encoded = base64::engine::general_purpose::STANDARD.encode("abc");
+    let encoded = general_purpose::STANDARD.encode("abc");
     let error = LogSlice::parse(&format!("generation=1\nsize=2\ndata={encoded}\n"), 0).unwrap_err();
     assert!(error.to_string().contains("past the reported log size"));
 }
@@ -115,14 +118,14 @@ fn an_age_is_measured_from_a_moment_the_caller_supplies() {
 
 #[test]
 fn a_span_steps_up_its_unit_rather_than_growing_digits() {
-    assert_eq!(short_span(0), "0s");
-    assert_eq!(short_span(59), "59s");
-    assert_eq!(short_span(60), "1m");
-    assert_eq!(short_span(3599), "59m");
-    assert_eq!(short_span(3600), "1h");
-    assert_eq!(short_span(86_399), "23h");
-    assert_eq!(short_span(86_400), "1d");
-    assert_eq!(short_span(86_400 * 400), "400d");
+    assert_eq!(super::short_span(0), "0s");
+    assert_eq!(super::short_span(59), "59s");
+    assert_eq!(super::short_span(60), "1m");
+    assert_eq!(super::short_span(3599), "59m");
+    assert_eq!(super::short_span(3600), "1h");
+    assert_eq!(super::short_span(86_399), "23h");
+    assert_eq!(super::short_span(86_400), "1d");
+    assert_eq!(super::short_span(86_400 * 400), "400d");
 }
 
 #[test]
@@ -508,10 +511,7 @@ fn complete_poll_carries_valid_run_ids_and_diagnoses_bad_v2_identity() {
     assert!(legacy.run_id_error.is_none());
 
     let coordinated = parse(&format!("v2:{run}"));
-    assert_eq!(
-        coordinated.run_id.as_ref().map(crate::run::RunId::as_str),
-        Some(run)
-    );
+    assert_eq!(coordinated.run_id.as_ref().map(RunId::as_str), Some(run));
     assert!(coordinated.run_id_error.is_none());
 
     for identity in ["v2:", "v2:invalid", "invalid", "unexpected"] {
@@ -536,7 +536,7 @@ fn complete_poll_carries_valid_run_ids_and_diagnoses_bad_v2_identity() {
 #[test]
 fn meta_json_round_trips() {
     let meta = JobMeta {
-        schema: crate::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         run_id: None,
         job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
         manifest_id: Some("ppo-sweep".to_owned()),
@@ -569,12 +569,10 @@ fn meta_json_round_trips() {
 
 #[test]
 fn coordinated_meta_uses_v2_and_requires_a_run_id() {
-    let run_id = crate::run::RunId::parse(
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    )
-    .unwrap();
+    let run_id =
+        RunId::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
     let meta = JobMeta {
-        schema: crate::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         run_id: None,
         job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
         manifest_id: Some("ppo-sweep".to_owned()),
@@ -606,7 +604,7 @@ fn coordinated_meta_uses_v2_and_requires_a_run_id() {
     assert!(!missing_run.is_supported_version());
 
     let mut legacy_with_run = meta;
-    legacy_with_run.schema = crate::contract::SCHEMA.to_owned();
+    legacy_with_run.schema = contract::SCHEMA.to_owned();
     assert!(!legacy_with_run.is_supported_version());
 }
 
@@ -717,7 +715,7 @@ fn lifecycle_journal_window_matches_a_whole_file_scan() {
         let window = lines.len().saturating_sub(LIFECYCLE_EVENT_CAP_LINES);
         let mut journal = LifecycleJournal::default();
         for line in &lines[window..] {
-            match parse_lifecycle_line(line, id) {
+            match super::parse_lifecycle_line(line, id) {
                 Some(event) => journal.events.push(event),
                 None => journal.skipped += 1,
             }

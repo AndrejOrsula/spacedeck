@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::state::PickKeys;
 use spacedeck::env::SecretEnvironment;
 use spacedeck::manifest::{Prefer, Unattended, Window};
 
@@ -273,7 +274,7 @@ pub struct RunArgs {
 impl RunArgs {
     /// The `pick` keys, as the shared run path reads them.
     #[must_use]
-    pub fn pick_keys(&self) -> crate::state::PickKeys<'_> {
+    pub fn pick_keys(&self) -> PickKeys<'_> {
         crate::state::PickKeys {
             pick: self.pick,
             window: self.window.as_ref(),

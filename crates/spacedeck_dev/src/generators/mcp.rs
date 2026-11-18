@@ -18,6 +18,8 @@ use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
+use rmcp::model::Tool;
+use spacedeck_server::mcp;
 
 /// This generator's name, for fail-closed messages.
 const GENERATOR: &str = "mcp";
@@ -35,7 +37,7 @@ impl GeneratedDoc for McpReference {
     }
 
     fn render(&self) -> Result<String> {
-        let mut tools = spacedeck_server::mcp::tool_manifest();
+        let mut tools = mcp::tool_manifest();
         if tools.is_empty() {
             return Err(Error::unclassifiable(
                 GENERATOR,
@@ -64,7 +66,7 @@ impl GeneratedDoc for McpReference {
 /// prompt without one is a command with a blank label: fail closed on it, as
 /// this page does for a tool.
 fn render_prompts(out: &mut String) -> Result<()> {
-    let prompts = spacedeck_server::mcp::prompt_manifest();
+    let prompts = mcp::prompt_manifest();
     if prompts.is_empty() {
         return Err(Error::unclassifiable(
             GENERATOR,
@@ -116,7 +118,7 @@ fn render_prompts(out: &mut String) -> Result<()> {
 
 /// The resources, from the same function `resources/list` answers from.
 fn render_resources(out: &mut String) -> Result<()> {
-    let resources = spacedeck_server::mcp::resource_manifest();
+    let resources = mcp::resource_manifest();
     if resources.is_empty() {
         return Err(Error::unclassifiable(
             GENERATOR,
@@ -148,7 +150,7 @@ fn render_resources(out: &mut String) -> Result<()> {
     }
     out.push('\n');
 
-    let templates = spacedeck_server::mcp::template_manifest();
+    let templates = mcp::template_manifest();
     if !templates.is_empty() {
         let _ = writeln!(out, "Templates, read by filling the placeholder:\n");
         let _ = writeln!(out, "| URI template | Type | What it holds |");
@@ -213,7 +215,7 @@ proxy that rewrites `Host`. Any other origin, `null` included, gets 403 with cod
 message naming the origin. The bearer token is required in every case.\n";
 
 /// The table of contents, which is also the answer to "what can this thing do".
-fn render_index(out: &mut String, tools: &[rmcp::model::Tool]) {
+fn render_index(out: &mut String, tools: &[Tool]) {
     let _ = writeln!(out, "{REFUSALS}");
     let _ = writeln!(out, "## The tools\n");
     let _ = writeln!(out, "| Tool | Reads or writes | What it does |");
@@ -235,7 +237,7 @@ fn render_index(out: &mut String, tools: &[rmcp::model::Tool]) {
 }
 
 /// One tool: its prose, then a row per argument.
-fn render_tool(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
+fn render_tool(out: &mut String, tool: &Tool) -> Result<()> {
     let _ = writeln!(out, "### `{}`\n", tool.name);
     let doc = description(tool);
     if doc.is_empty() {
@@ -313,7 +315,7 @@ fn render_tool(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
 /// A mutating tool's answer is `anyOf` — the plan-then-confirm envelope, or the
 /// result — so its fields are listed per shape. Fails closed on a tool with no
 /// output schema, which is how this stops being true again.
-fn render_answer(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
+fn render_answer(out: &mut String, tool: &Tool) -> Result<()> {
     let Some(schema) = tool.output_schema.as_deref() else {
         return Err(Error::unclassifiable(
             GENERATOR,
@@ -418,14 +420,14 @@ fn render_answer_fields(
 ///
 /// Absent annotations mean mutating: an unannotated tool is one nobody has
 /// classified, and calling that read-only is the wrong way to be wrong.
-fn read_only(tool: &rmcp::model::Tool) -> bool {
+fn read_only(tool: &Tool) -> bool {
     tool.annotations
         .as_ref()
         .and_then(|a| a.read_only_hint)
         .unwrap_or(false)
 }
 
-fn description(tool: &rmcp::model::Tool) -> &str {
+fn description(tool: &Tool) -> &str {
     tool.description.as_deref().unwrap_or_default().trim()
 }
 
@@ -489,7 +491,10 @@ fn named_type_of(
                 .iter()
                 .filter(|choice| choice.get("type") != Some(&serde_json::json!("null")))
                 .collect();
-            (named.len() == 1).then(|| named[0])
+            let [only] = named.as_slice() else {
+                return None;
+            };
+            Some(*only)
         })
         .unwrap_or(property);
     if target.get("$ref").is_none() {

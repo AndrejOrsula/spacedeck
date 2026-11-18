@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{Error, Result};
-use crate::generated_doc::repo_root;
+use crate::generated_doc;
+use std::io::ErrorKind;
+use std::{env, fs};
 
 /// This task's name, for fail-closed messages.
 const TASK: &str = "build-cockpit";
@@ -30,7 +32,7 @@ struct CargoMetadata {
 /// worth naming, because the alternative is a "no such file" that reads like a
 /// bug in this code.
 pub fn build(out: Option<PathBuf>) -> Result<()> {
-    let root = repo_root();
+    let root = generated_doc::repo_root();
     build_at(&root, out, Path::new("cargo"), Path::new("wasm-bindgen"))
 }
 
@@ -42,7 +44,7 @@ pub fn build(out: Option<PathBuf>) -> Result<()> {
 fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path) -> Result<()> {
     let out = match out {
         Some(out) if out.is_relative() => Some(
-            std::env::current_dir()
+            env::current_dir()
                 .map_err(|io| Error::io("current working directory", io))?
                 .join(out),
         ),
@@ -83,14 +85,14 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
         ));
     }
 
-    std::fs::create_dir_all(&out).map_err(|io| Error::io(out.display().to_string(), io))?;
+    fs::create_dir_all(&out).map_err(|io| Error::io(out.display().to_string(), io))?;
     // A previous bundle's files would satisfy the output check below even if
     // this wasm-bindgen run wrote nothing, so they go first.
     for name in BUNDLE_OUTPUTS {
         let output = out.join(name);
-        match std::fs::remove_file(&output) {
+        match fs::remove_file(&output) {
             Ok(()) => {}
-            Err(io) if io.kind() == std::io::ErrorKind::NotFound => {}
+            Err(io) if io.kind() == ErrorKind::NotFound => {}
             Err(io) => return Err(Error::io(output.display().to_string(), io)),
         }
     }
@@ -115,7 +117,7 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
 
     for name in BUNDLE_OUTPUTS {
         let output = out.join(name);
-        let metadata = std::fs::metadata(&output).map_err(|_| {
+        let metadata = fs::metadata(&output).map_err(|_| {
             Error::unclassifiable(
                 TASK,
                 format!("{} was not produced by wasm-bindgen", output.display()),

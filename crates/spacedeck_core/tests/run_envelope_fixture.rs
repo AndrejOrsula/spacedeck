@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use spacedeck_core::contract::{Envelope, HostResult};
+use std::env;
 
 /// Rewrites both fixtures from the wire types instead of comparing them; the
 /// environment generator reads the literal at the `var_os` call.
@@ -45,7 +46,7 @@ fn check(name: &str, envelope: &Envelope) {
         "{}\n",
         serde_json::to_string_pretty(envelope).expect("serialize run envelope")
     );
-    if std::env::var_os("SPACEDECK_UPDATE_RUN_ENVELOPE_V1").is_some_and(|value| value == "1") {
+    if env::var_os("SPACEDECK_UPDATE_RUN_ENVELOPE_V1").is_some_and(|value| value == "1") {
         fs::write(&path, &actual).expect("rewrite run envelope fixture");
         return;
     }

@@ -1,3 +1,5 @@
+use spacedeck::telemetry::HostSample;
+
 /// The processes holding this host's GPUs, as host-detail rows.
 ///
 /// One rendering for both backends: the native one samples the host itself and
@@ -7,7 +9,7 @@
 /// A host with no GPU, or one whose cards are free, contributes nothing —
 /// which is what makes this safe to call unconditionally.
 #[must_use]
-pub fn gpu_process_rows(sample: &spacedeck::telemetry::HostSample) -> Vec<(String, String)> {
+pub fn gpu_process_rows(sample: &HostSample) -> Vec<(String, String)> {
     sample
         .processes
         .iter()

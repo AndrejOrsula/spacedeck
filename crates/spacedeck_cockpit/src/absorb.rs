@@ -3,24 +3,30 @@
 use spacedeck_tui::{App, Effect, View};
 
 use super::BROWSER_MANIFEST;
-use crate::execute::{BrowserAnswer, validate_gang_watch_snapshot};
-use crate::frame::monotonic_ms;
-use crate::plans::stale_plan_error;
+use crate::execute::BrowserAnswer;
+use crate::{execute, frame, plans};
+use spacedeck::contract::HostResult;
+use spacedeck::run::RunId;
+use spacedeck_tui::adapter::Freshness;
+use spacedeck_tui::app::Overlay;
+use spacedeck_tui::ops::{
+    GangWatchSnapshot, Gated, ManifestInput, OpsError, Plan, RunAnswer, WatchKind, WatchSpec,
+    WatchStartAnswer, WatchStatus,
+};
+use spacedeck_tui::{adapter, app};
+use std::fmt::Write;
 
 /// A server plan as a person reads it — the safe summary and resolved hosts
 /// every face confirms.
-pub(super) fn plan_text<R>(plan: &spacedeck_tui::ops::Plan<R>) -> String {
-    spacedeck_tui::app::plan_text_with_jobs(
+pub(super) fn plan_text<R>(plan: &Plan<R>) -> String {
+    app::plan_text_with_jobs(
         &plan.summary,
         &plan.hosts,
         plan.jobs.as_deref().unwrap_or(&[]),
     )
 }
 
-fn watch_profile_name(
-    app: &App,
-    snapshot: Option<&spacedeck_tui::ops::GangWatchSnapshot>,
-) -> String {
+fn watch_profile_name(app: &App, snapshot: Option<&GangWatchSnapshot>) -> String {
     snapshot.map_or_else(
         || {
             app.watch_gang_id
@@ -32,24 +38,21 @@ fn watch_profile_name(
     )
 }
 
-pub(super) fn absorb_watch_status(app: &mut App, status: spacedeck_tui::ops::WatchStatus) {
+pub(super) fn absorb_watch_status(app: &mut App, status: WatchStatus) {
     if app.watch_operation.as_deref() != Some(status.operation_id.as_str()) {
         return;
     }
     if app.watch_kind.is_some_and(|kind| kind != status.kind) {
-        app.fail(spacedeck_tui::ops::OpsError::refused(
-            "watch status changed operation kind",
-        ));
+        app.fail(OpsError::refused("watch status changed operation kind"));
         return;
     }
-    if status.kind == spacedeck_tui::ops::WatchKind::Gang {
+    if status.kind == WatchKind::Gang {
         let valid = status.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.manifest_id == app.watch_gang_id.as_deref().unwrap_or_default()
-                && snapshot.run_id.as_ref().map(spacedeck::run::RunId::as_str)
-                    == app.watch_run_id.as_deref()
+                && snapshot.run_id.as_ref().map(RunId::as_str) == app.watch_run_id.as_deref()
         });
         if !valid {
-            app.fail(spacedeck_tui::ops::OpsError::refused(
+            app.fail(OpsError::refused(
                 "gang watch status belongs to a different coordinated run",
             ));
             return;
@@ -63,7 +66,7 @@ pub(super) fn absorb_watch_status(app: &mut App, status: spacedeck_tui::ops::Wat
     let profile = watch_profile_name(app, status.snapshot.as_ref());
     app.sync_state.insert(
         profile,
-        spacedeck_tui::adapter::watch_lifecycle_text(status.lifecycle).to_owned(),
+        adapter::watch_lifecycle_text(status.lifecycle).to_owned(),
     );
     let event = app.watch_events.last().map(|event| event.text.as_str());
     let run = app
@@ -73,25 +76,21 @@ pub(super) fn absorb_watch_status(app: &mut App, status: spacedeck_tui::ops::Wat
     app.status = match event {
         Some(event) if !event.is_empty() => format!(
             "watch {}{}: {}",
-            spacedeck_tui::adapter::watch_lifecycle_text(status.lifecycle),
+            adapter::watch_lifecycle_text(status.lifecycle),
             run,
             event
         ),
         _ => format!(
             "watch {}{run}",
-            spacedeck_tui::adapter::watch_lifecycle_text(status.lifecycle)
+            adapter::watch_lifecycle_text(status.lifecycle)
         ),
     };
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn absorb_browser_answer(
-    app: &mut App,
-    fresh: &mut spacedeck_tui::adapter::Freshness,
-    answer: BrowserAnswer,
-) {
+pub(super) fn absorb_browser_answer(app: &mut App, fresh: &mut Freshness, answer: BrowserAnswer) {
     app.alarm = false;
-    let now = monotonic_ms();
+    let now = frame::monotonic_ms();
     match answer {
         BrowserAnswer::Fleet(result, trends) => match result {
             Ok(hosts) => {
@@ -112,7 +111,7 @@ pub(super) fn absorb_browser_answer(
         },
         BrowserAnswer::Jobs(result) => match result {
             Ok(listing) => {
-                app.status = spacedeck_tui::app::jobs_summary(&listing.listing);
+                app.status = app::jobs_summary(&listing.listing);
                 app.absorb_jobs_with_diagnostics(listing);
                 fresh.mark(View::Jobs, now);
             }
@@ -132,7 +131,7 @@ pub(super) fn absorb_browser_answer(
         }
         BrowserAnswer::Sessions(result) => match result {
             Ok(result) => {
-                app.status = spacedeck_tui::app::sessions_summary(&result.listing);
+                app.status = app::sessions_summary(&result.listing);
                 app.absorb_sessions_with_diagnostics(result);
                 fresh.mark(View::Sessions, now);
             }
@@ -167,7 +166,7 @@ pub(super) fn absorb_browser_answer(
             env,
         } => absorb_run(app, result, &outcomes, host_set, command, cwd, env),
         BrowserAnswer::Cancel { result } => match result {
-            Ok(spacedeck_tui::ops::Gated::Plan(plan)) => {
+            Ok(Gated::Plan(plan)) => {
                 let mut request = plan.request.clone();
                 request.plan_only = false;
                 request.plan_token = Some(plan.token.clone());
@@ -180,9 +179,9 @@ pub(super) fn absorb_browser_answer(
                     Some(plan.action),
                 );
             }
-            Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
+            Ok(Gated::Completed(answer)) => {
                 app.pending_plan = None;
-                spacedeck_tui::adapter::show_cancelled(app, &answer);
+                adapter::show_cancelled(app, &answer);
             }
             Err(error) => {
                 app.pending_plan = None;
@@ -194,7 +193,7 @@ pub(super) fn absorb_browser_answer(
             Err(error) => app.fail(error),
         },
         BrowserAnswer::Wake { result } => match result {
-            Ok(spacedeck_tui::ops::Gated::Plan(plan)) => {
+            Ok(Gated::Plan(plan)) => {
                 let mut request = plan.request.clone();
                 request.plan_only = false;
                 request.plan_token = Some(plan.token.clone());
@@ -207,9 +206,9 @@ pub(super) fn absorb_browser_answer(
                     Some(plan.action),
                 );
             }
-            Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
+            Ok(Gated::Completed(answer)) => {
                 app.pending_plan = None;
-                spacedeck_tui::adapter::show_woken(app, &answer);
+                adapter::show_woken(app, &answer);
             }
             Err(error) => {
                 app.pending_plan = None;
@@ -217,11 +216,11 @@ pub(super) fn absorb_browser_answer(
             }
         },
         BrowserAnswer::Resume { result, .. } => match result {
-            Ok(spacedeck_tui::ops::Gated::Plan(plan)) => {
+            Ok(Gated::Plan(plan)) => {
                 let mut request = plan.request.clone();
                 if request.run_id.is_none() || plan.run_id.as_deref() != request.run_id.as_deref() {
                     app.pending_plan = None;
-                    app.fail(spacedeck_tui::ops::OpsError::refused(
+                    app.fail(OpsError::refused(
                         "resume preview did not resolve a coordinated run id; request a fresh preview",
                     ));
                     return;
@@ -242,9 +241,9 @@ pub(super) fn absorb_browser_answer(
                     Some(plan.action),
                 );
             }
-            Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
+            Ok(Gated::Completed(answer)) => {
                 app.pending_plan = None;
-                app.status = spacedeck_tui::adapter::resume_status(&answer);
+                app.status = adapter::resume_status(&answer);
             }
             Err(error) => {
                 app.pending_plan = None;
@@ -252,12 +251,12 @@ pub(super) fn absorb_browser_answer(
             }
         },
         BrowserAnswer::Submit { request, result } => match result {
-            Ok(spacedeck_tui::ops::Gated::Plan(plan)) => {
+            Ok(Gated::Plan(plan)) => {
                 if plan.request.run_id.is_none()
                     || plan.run_id.as_deref() != plan.request.run_id.as_deref()
                 {
                     app.pending_plan = None;
-                    app.fail(spacedeck_tui::ops::OpsError::refused(
+                    app.fail(OpsError::refused(
                         "submit preview did not resolve a coordinated run id; request a fresh preview",
                     ));
                     return;
@@ -266,13 +265,13 @@ pub(super) fn absorb_browser_answer(
                 // TOML when that is what was sent, the page-field label
                 // otherwise.
                 let manifest = match (&request.manifest, app.submit_text_mode) {
-                    (spacedeck_tui::ops::ManifestInput::Text(text), true) => text.clone(),
+                    (ManifestInput::Text(text), true) => text.clone(),
                     _ => BROWSER_MANIFEST.to_owned(),
                 };
                 let then = Effect::Submit {
                     manifest,
                     token: request.idempotency_token.clone(),
-                    on: request.on.clone(),
+                    on: request.on,
                     plan: false,
                 };
                 let preview = plan_text(&plan);
@@ -287,7 +286,7 @@ pub(super) fn absorb_browser_answer(
                     Some(token.clone()),
                     Some(expires_at),
                 );
-                if matches!(app.overlay, spacedeck_tui::app::Overlay::Submit) {
+                if matches!(app.overlay, Overlay::Submit) {
                     "plan ready; press enter to approve the submission".clone_into(&mut app.status);
                 } else {
                     app.show_confirmation(
@@ -299,10 +298,10 @@ pub(super) fn absorb_browser_answer(
                     );
                 }
             }
-            Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
+            Ok(Gated::Completed(answer)) => {
                 app.pending_plan = None;
-                app.status = spacedeck_tui::adapter::submit_status(&answer);
-                app.overlay = spacedeck_tui::app::Overlay::None;
+                app.status = adapter::submit_status(&answer);
+                app.overlay = Overlay::None;
             }
             Err(error) => {
                 app.pending_plan = None;
@@ -370,7 +369,7 @@ pub(super) fn absorb_browser_answer(
             Err(error) => app.fail(error),
         },
         BrowserAnswer::Sync { request, result } => match result {
-            Ok(spacedeck_tui::ops::Gated::Plan(plan)) => {
+            Ok(Gated::Plan(plan)) => {
                 let then = Effect::Sync {
                     profile: request.profile,
                     on: request.on,
@@ -388,7 +387,7 @@ pub(super) fn absorb_browser_answer(
                     Some(plan.action),
                 );
             }
-            Ok(spacedeck_tui::ops::Gated::Completed(answer)) => {
+            Ok(Gated::Completed(answer)) => {
                 app.pending_plan = None;
                 app.absorb_sync_result(answer);
             }
@@ -398,7 +397,7 @@ pub(super) fn absorb_browser_answer(
             }
         },
         BrowserAnswer::WatchStart { request, result } => match result {
-            Ok(spacedeck_tui::ops::WatchStartAnswer::Planned {
+            Ok(WatchStartAnswer::Planned {
                 plan_token,
                 expires_at,
                 summary,
@@ -406,16 +405,16 @@ pub(super) fn absorb_browser_answer(
             }) => {
                 if request.spec.kind() != planned.spec.kind() {
                     app.pending_plan = None;
-                    app.fail(stale_plan_error("watch"));
+                    app.fail(plans::stale_plan_error("watch"));
                     return;
                 }
                 let then = match &planned.spec {
-                    spacedeck_tui::ops::WatchSpec::Sync(spec) => Effect::WatchStart {
+                    WatchSpec::Sync(spec) => Effect::WatchStart {
                         profile: spec.profile.clone(),
                         on: spec.on.clone(),
                         plan: false,
                     },
-                    spacedeck_tui::ops::WatchSpec::Gang(spec) => Effect::WatchGangStart {
+                    WatchSpec::Gang(spec) => Effect::WatchGangStart {
                         gang_id: spec.gang_id.clone(),
                         run_id: spec
                             .run_id
@@ -425,25 +424,26 @@ pub(super) fn absorb_browser_answer(
                         plan: false,
                     },
                 };
-                if let spacedeck_tui::ops::WatchSpec::Gang(spec) = &planned.spec {
+                if let WatchSpec::Gang(spec) = &planned.spec {
                     let Some(snapshot) = planned.snapshot.as_ref() else {
                         app.pending_plan = None;
-                        app.fail(spacedeck_tui::ops::OpsError::refused(
+                        app.fail(OpsError::refused(
                             "gang watch plan omitted its run snapshot",
                         ));
                         return;
                     };
-                    if let Err(error) = validate_gang_watch_snapshot(spec, snapshot, None) {
+                    if let Err(error) = execute::validate_gang_watch_snapshot(spec, snapshot, None)
+                    {
                         app.pending_plan = None;
                         app.fail(error);
                         return;
                     }
-                    if let spacedeck_tui::ops::WatchSpec::Gang(requested) = &request.spec
+                    if let WatchSpec::Gang(requested) = &request.spec
                         && requested.run_id.is_some()
                         && requested.run_id != spec.run_id
                     {
                         app.pending_plan = None;
-                        app.fail(stale_plan_error("watch"));
+                        app.fail(plans::stale_plan_error("watch"));
                         return;
                     }
                 }
@@ -452,11 +452,11 @@ pub(super) fn absorb_browser_answer(
                 canonical.plan_token = Some(plan_token.clone());
                 app.watch_control_id = Some(canonical.control_id.clone());
                 let run = match &canonical.spec {
-                    spacedeck_tui::ops::WatchSpec::Gang(spec) => spec
+                    WatchSpec::Gang(spec) => spec
                         .run_id
                         .as_ref()
                         .map_or_else(String::new, |run_id| format!("\nrun {}", run_id.as_str())),
-                    spacedeck_tui::ops::WatchSpec::Sync(_) => String::new(),
+                    WatchSpec::Sync(_) => String::new(),
                 };
                 app.set_pending_plan(spacedeck_tui::PendingPlan::Watch(canonical));
                 app.show_confirmation(
@@ -467,12 +467,12 @@ pub(super) fn absorb_browser_answer(
                     Some("watch".to_owned()),
                 );
             }
-            Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)) => {
+            Ok(WatchStartAnswer::Started(started)) => {
                 let valid = started.kind == request.spec.kind()
                     && match &request.spec {
-                        spacedeck_tui::ops::WatchSpec::Gang(spec) => {
+                        WatchSpec::Gang(spec) => {
                             started.snapshot.as_ref().is_some_and(|snapshot| {
-                                validate_gang_watch_snapshot(
+                                execute::validate_gang_watch_snapshot(
                                     spec,
                                     snapshot,
                                     request.snapshot.as_ref(),
@@ -480,11 +480,11 @@ pub(super) fn absorb_browser_answer(
                                 .is_ok()
                             })
                         }
-                        spacedeck_tui::ops::WatchSpec::Sync(_) => started.snapshot.is_none(),
+                        WatchSpec::Sync(_) => started.snapshot.is_none(),
                     };
                 if !valid {
                     app.pending_plan = None;
-                    app.fail(stale_plan_error("watch"));
+                    app.fail(plans::stale_plan_error("watch"));
                     return;
                 }
                 app.watch_operation = Some(started.operation_id);
@@ -507,14 +507,11 @@ pub(super) fn absorb_browser_answer(
                 let profile = watch_profile_name(app, started.snapshot.as_ref());
                 app.sync_state.insert(
                     profile,
-                    spacedeck_tui::adapter::watch_lifecycle_text(started.lifecycle).to_owned(),
+                    adapter::watch_lifecycle_text(started.lifecycle).to_owned(),
                 );
                 app.status = started.summary;
                 if let Some(run_id) = &app.watch_run_id {
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut app.status,
-                        format_args!(" · run {run_id}"),
-                    );
+                    let _ = Write::write_fmt(&mut app.status, format_args!(" · run {run_id}"));
                 }
             }
             Err(error) => {
@@ -534,7 +531,7 @@ pub(super) fn absorb_browser_answer(
                 app.watch_lifecycle = Some(answer.lifecycle);
                 app.status = format!(
                     "watch heartbeat: {}{} ({}s lease)",
-                    spacedeck_tui::adapter::watch_lifecycle_text(answer.lifecycle),
+                    adapter::watch_lifecycle_text(answer.lifecycle),
                     app.watch_run_id
                         .as_deref()
                         .map_or_else(String::new, |run_id| format!(" · run {run_id}")),
@@ -562,7 +559,7 @@ pub(super) fn absorb_browser_answer(
                 app.watch_summary = Some(stopped.summary.clone());
                 app.sync_state.insert(
                     profile,
-                    spacedeck_tui::adapter::watch_lifecycle_text(stopped.lifecycle).to_owned(),
+                    adapter::watch_lifecycle_text(stopped.lifecycle).to_owned(),
                 );
                 app.status = stopped.summary;
             }
@@ -598,16 +595,16 @@ pub(super) fn absorb_browser_answer(
 /// either the results or the plan.
 fn absorb_run(
     app: &mut App,
-    answer: Result<spacedeck_tui::ops::RunAnswer, spacedeck_tui::ops::OpsError>,
-    outcomes: &[spacedeck::contract::HostResult],
+    answer: Result<RunAnswer, OpsError>,
+    outcomes: &[HostResult],
     host_set: String,
     command: Vec<String>,
     cwd: Option<String>,
     env: Vec<String>,
 ) {
     match answer {
-        Ok(spacedeck_tui::ops::RunAnswer::Rows(results)) => app.absorb_run_rows(results, outcomes),
-        Ok(spacedeck_tui::ops::RunAnswer::NeedsConfirmation {
+        Ok(RunAnswer::Rows(results)) => app.absorb_run_rows(results, outcomes),
+        Ok(RunAnswer::NeedsConfirmation {
             token,
             expires_at,
             summary,

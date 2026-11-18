@@ -3,6 +3,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use crate::args::{Command, RunArgs};
+use std::iter;
+use std::path::Path;
 
 const AGENT_SCRIPT_EXAMPLE: &str = "$ spacedeck run --script - --on @queues";
 
@@ -29,7 +31,7 @@ fn documented_stdin_script_example_has_script_intent_in_typed_args() {
 
     let args = run_args(["run", "--script", "-", "--on", "@queues"]);
     assert_eq!(args.on.as_deref(), Some("@queues"));
-    assert_eq!(args.script.as_deref(), Some(std::path::Path::new("-")));
+    assert_eq!(args.script.as_deref(), Some(Path::new("-")));
     assert!(args.argv.is_empty());
 
     let (host_set, payload) = args.target().expect("script intent");
@@ -42,7 +44,7 @@ fn documented_stdin_script_example_has_script_intent_in_typed_args() {
 #[test]
 fn a_script_flag_after_the_set_is_spacedecks_flag() {
     let args = run_args(["run", "@queues", "--script", "-"]);
-    assert_eq!(args.script.as_deref(), Some(std::path::Path::new("-")));
+    assert_eq!(args.script.as_deref(), Some(Path::new("-")));
     let (host_set, payload) = args.target().expect("typed target");
     assert_eq!(host_set, "@queues");
     assert!(payload.is_empty());
@@ -91,7 +93,7 @@ fn every_documented_run_example_keeps_spacedeck_flags_out_of_the_command() {
             if words.len() < 3 || words.iter().any(|w| w.contains('<') || w.contains('…')) {
                 continue;
             }
-            let argument_vector = std::iter::once("spacedeck").chain(words.iter().copied());
+            let argument_vector = iter::once("spacedeck").chain(words.iter().copied());
             let Ok(cli) = super::parse_from(argument_vector) else {
                 continue;
             };

@@ -8,12 +8,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use spacedeck_core::Host;
-use spacedeck_core::render::sh_quote;
-use spacedeck_core::telemetry::Sampler;
+use spacedeck_core::telemetry::{GpuMemoryStatus, HostSample, Sampler};
 use spacedeck_core::transport::{
     BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,
 };
+use spacedeck_core::{Host, capability, render, telemetry};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+use tokio::time;
+use ulid::Ulid;
 
 struct DecoderFixture {
     directory: PathBuf,
@@ -23,11 +28,9 @@ struct DecoderFixture {
 
 impl DecoderFixture {
     fn new() -> Self {
-        let directory = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-telemetry-wire-{}",
-            ulid::Ulid::generate()
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-telemetry-wire-{}", Ulid::generate()));
+        fs::create_dir(&directory).unwrap();
         let fixture = Self {
             directory,
             local: LocalTransport::new(),
@@ -48,7 +51,7 @@ impl DecoderFixture {
 
 impl Drop for DecoderFixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
+        let _ = fs::remove_dir_all(&self.directory);
     }
 }
 
@@ -63,7 +66,7 @@ impl Transport for DecoderFixture {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let command = format!(
                 "PATH={}:\"$PATH\" {command}",
-                sh_quote(&self.directory.to_string_lossy())
+                render::sh_quote(&self.directory.to_string_lossy())
             );
             self.local.exec(host, &command, stdin).await
         })
@@ -130,11 +133,11 @@ async fn a_wedged_gpu_tool_is_ended_on_the_target_by_its_deadline() {
     let fixture = DecoderFixture::new();
     let stub = fixture.directory.join("nvidia-smi");
     install_executable(&stub, "#!/bin/sh\nexec sleep 1000\n");
-    let script = spacedeck_core::telemetry::sample_script(Duration::from_millis(900));
+    let script = telemetry::sample_script(Duration::from_millis(900));
     assert!(script.starts_with("gpu_deadline=1\n"), "{script}");
-    let command = spacedeck_core::capability::bootstrap_wire_command(&script);
-    let started = std::time::Instant::now();
-    let out = tokio::time::timeout(
+    let command = capability::bootstrap_wire_command(&script);
+    let started = Instant::now();
+    let out = time::timeout(
         Duration::from_secs(20),
         fixture.exec(&host(), &command, None),
     )
@@ -147,7 +150,7 @@ async fn a_wedged_gpu_tool_is_ended_on_the_target_by_its_deadline() {
         started.elapsed()
     );
     assert_eq!(out.exit, Some(0), "{}", out.stderr);
-    let sample = spacedeck_core::telemetry::HostSample::parse(&host(), &out.stdout);
+    let sample = HostSample::parse(&host(), &out.stdout);
     assert!(sample.reachable);
     assert!(sample.gpus.is_empty());
     assert!(sample.uptime_s.is_some() || sample.load.is_some());
@@ -155,7 +158,7 @@ async fn a_wedged_gpu_tool_is_ended_on_the_target_by_its_deadline() {
 
 #[test]
 fn a_zero_deadline_leaves_the_gpu_tool_unbounded_on_the_target() {
-    let script = spacedeck_core::telemetry::sample_script(Duration::ZERO);
+    let script = telemetry::sample_script(Duration::ZERO);
     assert!(script.starts_with("gpu_deadline=0\n"), "{script}");
 }
 
@@ -170,10 +173,10 @@ const ONE_GPU_TOOL: &str = "#!/bin/sh\ncase \"$*\" in *--query-gpu=*) \
     echo '0, NVIDIA GB10, 24564, 512, 3, 41, GPU-aaaa';; esac\n";
 
 /// Runs the bounded probe script through the fixture and parses its answer.
-async fn probe_with_deadline(fixture: &DecoderFixture) -> spacedeck_core::telemetry::HostSample {
-    let script = spacedeck_core::telemetry::sample_script(Duration::from_secs(30));
-    let command = spacedeck_core::capability::bootstrap_wire_command(&script);
-    let out = tokio::time::timeout(
+async fn probe_with_deadline(fixture: &DecoderFixture) -> HostSample {
+    let script = telemetry::sample_script(Duration::from_secs(30));
+    let command = capability::bootstrap_wire_command(&script);
+    let out = time::timeout(
         Duration::from_secs(20),
         fixture.exec(&host(), &command, None),
     )
@@ -181,7 +184,7 @@ async fn probe_with_deadline(fixture: &DecoderFixture) -> spacedeck_core::teleme
     .expect("the probe must finish")
     .unwrap();
     assert_eq!(out.exit, Some(0), "{}", out.stderr);
-    spacedeck_core::telemetry::HostSample::parse(&host(), &out.stdout)
+    HostSample::parse(&host(), &out.stdout)
 }
 
 #[tokio::test]
@@ -199,10 +202,7 @@ async fn a_timeout_that_rejects_the_numeric_syntax_leaves_the_gpu_tool_unwrapped
     assert!(sample.reachable);
     assert_eq!(sample.gpus.len(), 1, "{sample:?}");
     assert_eq!(sample.gpus[0].name, "NVIDIA GB10");
-    assert_eq!(
-        sample.gpus[0].memory_status(),
-        spacedeck_core::telemetry::GpuMemoryStatus::Supported
-    );
+    assert_eq!(sample.gpus[0].memory_status(), GpuMemoryStatus::Supported);
 }
 
 #[tokio::test]
@@ -214,13 +214,13 @@ async fn the_gpu_tool_gets_a_kill_grace_when_timeout_supports_one() {
         "timeout",
         &format!(
             "#!/bin/sh\necho \"$*\" >> {}\n[ \"$1\" = '-k' ] && shift 2\nshift\nexec \"$@\"\n",
-            sh_quote(&log.to_string_lossy())
+            render::sh_quote(&log.to_string_lossy())
         ),
     );
     install(&fixture, "nvidia-smi", ONE_GPU_TOOL);
     let sample = probe_with_deadline(&fixture).await;
     assert_eq!(sample.gpus.len(), 1, "{sample:?}");
-    let argv = std::fs::read_to_string(&log).unwrap();
+    let argv = fs::read_to_string(&log).unwrap();
     let tool_lines: Vec<&str> = argv.lines().filter(|l| l.contains("nvidia-smi")).collect();
     assert_eq!(tool_lines.len(), 2, "{argv}");
     for line in tool_lines {
@@ -238,13 +238,13 @@ async fn the_gpu_tool_runs_under_plain_timeout_when_kill_grace_is_unsupported() 
         "timeout",
         &format!(
             "#!/bin/sh\n[ \"$1\" = '-k' ] && exit 125\necho \"$*\" >> {}\nshift\nexec \"$@\"\n",
-            sh_quote(&log.to_string_lossy())
+            render::sh_quote(&log.to_string_lossy())
         ),
     );
     install(&fixture, "nvidia-smi", ONE_GPU_TOOL);
     let sample = probe_with_deadline(&fixture).await;
     assert_eq!(sample.gpus.len(), 1, "{sample:?}");
-    let argv = std::fs::read_to_string(&log).unwrap();
+    let argv = fs::read_to_string(&log).unwrap();
     let tool_lines: Vec<&str> = argv.lines().filter(|l| l.contains("nvidia-smi")).collect();
     assert_eq!(tool_lines.len(), 2, "{argv}");
     for line in tool_lines {
@@ -279,14 +279,14 @@ async fn a_failed_gpu_process_query_does_not_make_the_host_look_free() {
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+fn install_executable(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
     let path = path.as_ref();
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -298,6 +298,6 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

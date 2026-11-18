@@ -1,7 +1,8 @@
 //! The `generate-all` task: every generator, one run, one report.
 
 use crate::error::Result;
-use crate::generated_doc::{GeneratedDoc, Mode, Outcome, run_one};
+use crate::generated_doc;
+use crate::generated_doc::{GeneratedDoc, Mode, Outcome};
 use crate::generators::cli::CliReference;
 use crate::generators::configuration::ConfigurationReference;
 use crate::generators::environment::EnvironmentReference;
@@ -39,7 +40,7 @@ pub fn generate_all(mode: Mode) -> Result<()> {
     let mut first_error = None;
 
     for doc in generators() {
-        match run_one(doc.as_ref(), mode) {
+        match generated_doc::run_one(doc.as_ref(), mode) {
             Ok(outcome) => report(doc.as_ref(), outcome),
             Err(error) => {
                 eprintln!("{}: FAILED\n{error}", doc.path());

@@ -7,18 +7,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use spacedeck_core::contract::{
-    Envelope, Fold, HostResult, Stream, StreamEvent, bound_results, fold_results_with_budget,
-};
-use spacedeck_core::diff::{diff_folds_with_budget, unified_with_budget};
-use spacedeck_core::exec::{RunOptions, cancel_supervised, run, run_streamed_with_stats};
+use spacedeck_core::contract::{Envelope, Fold, HostResult, HostStatus, Stream, StreamEvent};
+use spacedeck_core::exec::RunOptions;
 use spacedeck_core::inventory::Host;
 use spacedeck_core::render::{Script, WireCommand};
 use spacedeck_core::transport::{
     BoxFuture, Chunk, ExecOutcome, LINE_REMAINDER_CEILING_BYTES, OUTPUT_CEILING_BYTES,
-    STREAM_CHUNK_CEILING_BYTES, Transport, TransportError, finalize_bounded_bytes,
-    retain_bounded_bytes, send_bounded_chunks,
+    STREAM_CHUNK_CEILING_BYTES, Transport, TransportError,
 };
+use spacedeck_core::{contract, diff, exec, transport};
+use std::str;
+use tokio::sync::mpsc;
+use tokio::time;
 
 fn host(name: &str) -> Host {
     Host {
@@ -135,7 +135,7 @@ async fn direct_run_and_cancel_resolve_the_host_decoder_before_rendering() {
         ..RunOptions::default()
     };
     let script = Script::new(["true"]).with_secret_env("TOKEN", "private");
-    let results = run(
+    let results = exec::run(
         &transport,
         &[host("bsd")],
         &script,
@@ -144,9 +144,9 @@ async fn direct_run_and_cancel_resolve_the_host_decoder_before_rendering() {
     )
     .await
     .expect("the selected decoder must render");
-    assert_eq!(results[0].status, spacedeck_core::contract::HostStatus::Ok);
+    assert_eq!(results[0].status, HostStatus::Ok);
 
-    let killed = cancel_supervised(
+    let killed = exec::cancel_supervised(
         &transport,
         &[host("bsd")],
         "stream-test-token",
@@ -162,16 +162,16 @@ async fn an_unterminated_line_over_eight_mib_is_fragmented_and_marked() {
     let output = "λ".repeat(OUTPUT_CEILING_BYTES / 'λ'.len_utf8() + 8);
     assert!(output.len() > OUTPUT_CEILING_BYTES);
     let transport = FixedOutput { output };
-    let (events, mut received) = tokio::sync::mpsc::channel(512);
+    let (events, mut received) = mpsc::channel(512);
     let options = RunOptions {
         max_concurrent: 1,
         supervision: None,
         ..RunOptions::default()
     };
 
-    let (results, stats) = tokio::time::timeout(
+    let (results, stats) = time::timeout(
         Duration::from_secs(5),
-        run_streamed_with_stats(
+        exec::run_streamed_with_stats(
             &transport,
             &[host("one")],
             &Script::new(["true"]),
@@ -226,14 +226,14 @@ async fn chunks_keep_unicode_scalars_whole_at_the_transport_ceiling() {
         "a".repeat(STREAM_CHUNK_CEILING_BYTES - 1),
         "é".repeat(STREAM_CHUNK_CEILING_BYTES / 2),
     );
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
-    send_bounded_chunks(&sender, Stream::Stdout, &text).await;
+    let (sender, mut receiver) = mpsc::channel(8);
+    transport::send_bounded_chunks(&sender, Stream::Stdout, &text).await;
     drop(sender);
 
     let mut rebuilt = String::new();
     while let Some(chunk) = receiver.recv().await {
         assert!(chunk.text.len() <= STREAM_CHUNK_CEILING_BYTES);
-        assert!(std::str::from_utf8(chunk.text.as_bytes()).is_ok());
+        assert!(str::from_utf8(chunk.text.as_bytes()).is_ok());
         rebuilt.push_str(&chunk.text);
     }
     assert_eq!(rebuilt, text);
@@ -242,20 +242,32 @@ async fn chunks_keep_unicode_scalars_whole_at_the_transport_ceiling() {
 #[test]
 fn fragmented_utf8_is_retained_until_it_can_be_decoded() {
     let mut buffer = Vec::new();
-    assert!(!retain_bounded_bytes(&mut buffer, &[b'a', 0xe2], 8));
-    assert!(!retain_bounded_bytes(&mut buffer, &[0x82, 0xac], 8));
-    assert_eq!(std::str::from_utf8(&buffer), Ok("a€"));
+    assert!(!transport::retain_bounded_bytes(
+        &mut buffer,
+        &[b'a', 0xe2],
+        8
+    ));
+    assert!(!transport::retain_bounded_bytes(
+        &mut buffer,
+        &[0x82, 0xac],
+        8
+    ));
+    assert_eq!(str::from_utf8(&buffer), Ok("a€"));
 
     let mut capped = Vec::new();
-    assert!(retain_bounded_bytes(&mut capped, "ééé".as_bytes(), 5));
+    assert!(transport::retain_bounded_bytes(
+        &mut capped,
+        "ééé".as_bytes(),
+        5
+    ));
     assert_eq!(capped.len(), 5, "the raw cap stays occupied until EOF");
-    assert!(retain_bounded_bytes(&mut capped, b"later", 5));
-    assert!(finalize_bounded_bytes(&mut capped));
-    assert_eq!(std::str::from_utf8(&capped), Ok("éé"));
+    assert!(transport::retain_bounded_bytes(&mut capped, b"later", 5));
+    assert!(transport::finalize_bounded_bytes(&mut capped));
+    assert_eq!(str::from_utf8(&capped), Ok("éé"));
 
     let mut incomplete = vec![b'a', 0xe2, 0x82];
-    assert!(finalize_bounded_bytes(&mut incomplete));
-    assert_eq!(std::str::from_utf8(&incomplete), Ok("a"));
+    assert!(transport::finalize_bounded_bytes(&mut incomplete));
+    assert_eq!(str::from_utf8(&incomplete), Ok("a"));
 }
 
 struct Flood {
@@ -285,7 +297,7 @@ impl Transport for Flood {
         _host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        chunks: mpsc::Sender<Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
@@ -317,16 +329,16 @@ async fn a_dropped_observer_does_not_block_or_invoke_explicit_cancel() {
     let transport = Flood {
         calls: Arc::clone(&calls),
     };
-    let (events, received) = tokio::sync::mpsc::channel(1);
+    let (events, received) = mpsc::channel(1);
     drop(received);
     let options = RunOptions {
         supervision: None,
         ..RunOptions::default()
     };
 
-    let (_, stats) = tokio::time::timeout(
+    let (_, stats) = time::timeout(
         Duration::from_secs(2),
-        run_streamed_with_stats(
+        exec::run_streamed_with_stats(
             &transport,
             &[host("one")],
             &Script::new(["true"]),
@@ -349,15 +361,15 @@ async fn a_full_observer_queue_still_receives_the_terminal_summary() {
     let transport = Flood {
         calls: Arc::new(AtomicUsize::new(0)),
     };
-    let (events, mut received) = tokio::sync::mpsc::channel(1);
+    let (events, mut received) = mpsc::channel(1);
     let options = RunOptions {
         supervision: None,
         ..RunOptions::default()
     };
 
-    let (_, stats) = tokio::time::timeout(
+    let (_, stats) = time::timeout(
         Duration::from_secs(2),
-        run_streamed_with_stats(
+        exec::run_streamed_with_stats(
             &transport,
             &[host("one")],
             &Script::new(["true"]),
@@ -416,7 +428,7 @@ async fn explicit_cancel_remains_a_separate_transport_action() {
     let transport = KillReply {
         calls: Arc::clone(&calls),
     };
-    let killed = cancel_supervised(
+    let killed = exec::cancel_supervised(
         &transport,
         &[host("one")],
         "stream-test-token",
@@ -437,7 +449,7 @@ async fn aggregate_output_stays_bounded_across_hosts() {
         supervision: None,
         ..RunOptions::default()
     };
-    let results = run(
+    let results = exec::run(
         &transport,
         &hosts(8),
         &Script::new(["true"]),
@@ -473,7 +485,7 @@ async fn tiny_budget_preserves_truncation_when_status_is_missing() {
         supervision: None,
         ..RunOptions::default()
     };
-    let results = run(
+    let results = exec::run(
         &OversizedNoStatus,
         &[host("one")],
         &Script::new(["true"]),
@@ -534,7 +546,7 @@ impl Transport for ConcurrentLargeOutput {
             let bytes = max_bytes.saturating_mul(2);
             let now_accounted = accounted.fetch_add(bytes, Ordering::AcqRel) + bytes;
             peak_accounted.fetch_max(now_accounted, Ordering::AcqRel);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
             active.fetch_sub(1, Ordering::AcqRel);
             Ok(ExecOutcome {
                 exit: Some(0),
@@ -561,7 +573,7 @@ async fn large_output_admission_keeps_active_and_completed_bytes_bounded() {
         supervision: None,
         ..RunOptions::default()
     };
-    let results = run(
+    let results = exec::run(
         &transport,
         &hosts(6),
         &Script::new(["true"]),
@@ -587,7 +599,7 @@ fn folds_and_diffs_report_budget_metadata_without_merging_distinct_answers() {
         HostResult::ok("a", 0, "same-prefix-B".to_owned(), 1),
         HostResult::ok("m", 0, "other-answer".to_owned(), 1),
     ];
-    let folds = fold_results_with_budget(&results, 5);
+    let folds = contract::fold_results_with_budget(&results, 5);
     assert_eq!(folds.len(), 3);
     assert_eq!(folds[0].hosts, vec!["z"]);
     assert!(folds.iter().map(|fold| fold.retained_bytes).sum::<usize>() <= 5);
@@ -609,7 +621,8 @@ fn folds_and_diffs_report_budget_metadata_without_merging_distinct_answers() {
         truncated: false,
         retained_bytes: 1024 * 1024 + 700,
     };
-    let report = diff_folds_with_budget(&[base, drift], 128).expect("two folds make a report");
+    let report =
+        diff::diff_folds_with_budget(&[base, drift], 128).expect("two folds make a report");
     assert!(report.truncated);
     assert!(report.retained_bytes <= 128);
     assert!(
@@ -621,7 +634,7 @@ fn folds_and_diffs_report_budget_metadata_without_merging_distinct_answers() {
             <= 128
     );
 
-    let bounded = unified_with_budget(
+    let bounded = diff::unified_with_budget(
         &"x".repeat(1024 * 1024),
         &"y".repeat(1024 * 1024),
         "base",
@@ -636,7 +649,7 @@ fn folds_and_diffs_report_budget_metadata_without_merging_distinct_answers() {
 #[test]
 fn direct_result_bounds_report_actual_utf8_bytes() {
     let mut results = vec![HostResult::ok("one", 0, "éé".to_owned(), 1)];
-    let bound = bound_results(&mut results, 3);
+    let bound = contract::bound_results(&mut results, 3);
     assert!(bound.truncated);
     assert_eq!(bound.retained_bytes, results[0].stdout.len());
     assert_eq!(results[0].stdout, "é");

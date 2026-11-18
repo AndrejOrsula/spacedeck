@@ -7,6 +7,9 @@ use super::{
     FleetOps, Gated, JobListing, JobRow, Listing, LogChunk, OpsError, OpsFuture, Plan, RunAnswer,
     RunRow, SyncRow, WakeAnswer, WakeRequest,
 };
+use spacedeck::contract::HostResult;
+use std::mem;
+use std::sync::{Arc, Mutex};
 
 /// A [`FleetOps`] that answers from canned data.
 ///
@@ -16,7 +19,7 @@ use super::{
 #[derive(Debug, Default, Clone)]
 pub struct CannedOps {
     /// Every verb `note` was given, so a test can read what was counted.
-    pub noted: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub noted: Arc<Mutex<Vec<String>>>,
     /// What `fleet` returns.
     pub hosts: Vec<HostSample>,
     /// What `jobs` returns.
@@ -31,10 +34,10 @@ pub struct CannedOps {
     pub run: Vec<RunRow>,
     /// What `take_run_outcomes` hands over once after a run, as `HttpOps`
     /// does for the hosts that did not run.
-    pub run_outcomes: std::sync::Arc<std::sync::Mutex<Vec<spacedeck::contract::HostResult>>>,
+    pub run_outcomes: Arc<Mutex<Vec<HostResult>>>,
     /// Every wake request received, so a test can read whether the first one
     /// was a plan request.
-    pub wakes: std::sync::Arc<std::sync::Mutex<Vec<WakeRequest>>>,
+    pub wakes: Arc<Mutex<Vec<WakeRequest>>>,
     /// Whether `wake` answers with a plan; otherwise it refuses as a source
     /// that takes the defaults does.
     pub plans_wakes: bool,
@@ -133,10 +136,10 @@ impl FleetOps for CannedOps {
         })
     }
 
-    fn take_run_outcomes(&self) -> Vec<spacedeck::contract::HostResult> {
+    fn take_run_outcomes(&self) -> Vec<HostResult> {
         self.run_outcomes
             .lock()
-            .map(|mut outcomes| std::mem::take(&mut *outcomes))
+            .map(|mut outcomes| mem::take(&mut *outcomes))
             .unwrap_or_default()
     }
 

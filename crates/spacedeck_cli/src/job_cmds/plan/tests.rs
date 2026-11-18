@@ -3,10 +3,12 @@
 use super::super::test_support::test_host;
 use std::collections::BTreeMap;
 
-use spacedeck::Host;
+use jiff::Timestamp;
+use spacedeck::gang::GangPlan;
+use spacedeck::inventory::{IdentityMismatch, Reservation, Weekday};
 use spacedeck::manifest::Manifest;
-use spacedeck::schedule;
 use spacedeck::telemetry::{HostSample, SessionIdle, SessionSample};
+use spacedeck::{Host, manifest, schedule};
 
 #[test]
 fn command_preview_json_resolves_axes_and_shell_form_without_private_fields() {
@@ -25,8 +27,7 @@ command = "run --algo {algo} --id {job_id} --host {host}"
     )
     .expect("matrix manifest");
     let planned = manifest.expand(8).expect("matrix expansion");
-    let previews =
-        spacedeck::manifest::preview_matrix(&manifest, &planned).expect("command preview");
+    let previews = manifest::preview_matrix(&manifest, &planned).expect("command preview");
     let body = super::preview_json(&previews[0]);
 
     assert_eq!(body["axes"]["algo"], "ppo");
@@ -70,7 +71,7 @@ command = ["train", "{rank}", "{role}", "{host}", "{job_id}", "{coord}", "{{.ID}
 "#,
     )
     .expect("gang manifest");
-    let plan = spacedeck::gang::GangPlan::from_manifest(&manifest).expect("gang plan");
+    let plan = GangPlan::from_manifest(&manifest).expect("gang plan");
     let previews = plan.command_previews().expect("gang previews");
     let body = super::preview_json(&previews[1]);
 
@@ -164,7 +165,7 @@ command = ["true"]
     let planned = manifest.expand(8).expect("matrix expansion");
     let refused = [schedule::IdentityRefusal {
         host: "queue7".to_owned(),
-        mismatch: spacedeck::inventory::IdentityMismatch {
+        mismatch: IdentityMismatch {
             field: "machine_id",
             expected: "aaaa".to_owned(),
             probed: "bbbb".to_owned(),
@@ -228,7 +229,7 @@ slots_per_job = 1
         &BTreeMap::new(),
         "2026-10-18T12:00Z".parse().unwrap(),
     );
-    let now: jiff::Timestamp = "2026-10-18T12:00Z".parse().unwrap();
+    let now: Timestamp = "2026-10-18T12:00Z".parse().unwrap();
 
     let body = super::policy_plan_json(&manifest, Some(&evidence), now);
     assert_eq!(body["window"]["is_open"], false);
@@ -330,7 +331,7 @@ slots_per_job = 1
         &BTreeMap::new(),
         "2026-10-18T12:00Z".parse().unwrap(),
     );
-    let now: jiff::Timestamp = "2026-10-18T12:00Z".parse().unwrap();
+    let now: Timestamp = "2026-10-18T12:00Z".parse().unwrap();
 
     let body = super::policy_plan_json(&manifest, Some(&evidence), now);
     let ranking = &body["ranked_candidates"][0];
@@ -374,12 +375,9 @@ fn a_reserved_host_ranks_only_on_its_days_or_by_name() {
     for host in &mut hosts {
         host.tags = vec!["aarch64".to_owned()];
         if host.name == "queue2" {
-            host.reserve = Some(spacedeck::inventory::Reservation {
+            host.reserve = Some(Reservation {
                 tz: "Europe/Paris".to_owned(),
-                days: vec![
-                    spacedeck::inventory::Weekday::Sat,
-                    spacedeck::inventory::Weekday::Sun,
-                ],
+                days: vec![Weekday::Sat, Weekday::Sun],
             });
         }
     }
@@ -392,7 +390,7 @@ fn a_reserved_host_ranks_only_on_its_days_or_by_name() {
         ))
         .expect("policy manifest");
         let planned = manifest.expand(8).expect("matrix expansion");
-        let now: jiff::Timestamp = now.parse().unwrap();
+        let now: Timestamp = now.parse().unwrap();
         let evidence = super::policy_evidence(
             &room,
             &[],

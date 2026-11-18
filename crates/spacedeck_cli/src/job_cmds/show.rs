@@ -2,10 +2,14 @@
 
 use super::JobArgs;
 use crate::error::CliError;
-use spacedeck::Host;
 use spacedeck::contract::ExitCode;
-use spacedeck::job::{JobId, JobStatus};
+use spacedeck::job::{JobId, JobMeta, JobStatus, LifecycleJournal};
+use spacedeck::job_diagnostics::TelemetryContext;
 use spacedeck::jobs::{JobClient, JobClientError};
+use spacedeck::launch::JobOutcomeRecord;
+use spacedeck::ops::ReadBounds;
+use spacedeck::ring::Ring;
+use spacedeck::{Host, contract, job, job_diagnostics, ring, transport};
 
 /// `spacedeck job <id>`.
 ///
@@ -16,8 +20,8 @@ pub async fn show(
     cli: &crate::Cli,
     args: &JobArgs,
     hosts: &[Host],
-    bounds: spacedeck::ops::ReadBounds,
-    ring: Option<spacedeck::ring::Ring>,
+    bounds: ReadBounds,
+    ring: Option<Ring>,
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
@@ -53,7 +57,7 @@ pub async fn show(
         let outcome = client.outcome(host, &id).await.unwrap_or_default();
         Ok::<_, JobClientError>((meta, outcome))
     };
-    let (meta, outcome) = spacedeck::transport::within(&host.name, bounds.deadline, reads).await?;
+    let (meta, outcome) = transport::within(&host.name, bounds.deadline, reads).await?;
     // Historical context is a local read of the answering face's selected
     // ring. Keep it behind the same bounded blocking admission as sampler
     // writes; a diagnostic read must never occupy an async runtime worker or
@@ -101,9 +105,9 @@ struct JobDetailView<'a> {
     host: &'a str,
     status: &'a JobStatus,
     liveness_error: Option<&'a str>,
-    outcome: &'a spacedeck::launch::JobOutcomeRecord,
-    meta: Option<&'a spacedeck::job::JobMeta>,
-    telemetry_context: Option<&'a spacedeck::job_diagnostics::TelemetryContext>,
+    outcome: &'a JobOutcomeRecord,
+    meta: Option<&'a JobMeta>,
+    telemetry_context: Option<&'a TelemetryContext>,
 }
 
 impl JobDetailView<'_> {
@@ -115,7 +119,7 @@ impl JobDetailView<'_> {
     /// one reader serves both faces.
     fn json(&self) -> serde_json::Value {
         let mut body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "job",
             "job_id": self.id,
@@ -207,18 +211,18 @@ impl JobDetailView<'_> {
 
 /// Reads the CLI's selected ring without probing a target for fresh data.
 async fn read_telemetry_context(
-    ring: Option<spacedeck::ring::Ring>,
+    ring: Option<Ring>,
     host: &str,
     started_at: Option<&str>,
     ended_at: Option<&str>,
-) -> spacedeck::job_diagnostics::TelemetryContext {
+) -> TelemetryContext {
     let host = host.to_owned();
     let started_at = started_at.map(str::to_owned);
     let ended_at = ended_at.map(str::to_owned);
-    let now_ms = spacedeck::ring::now_unix_ms();
+    let now_ms = ring::now_unix_ms();
     crate::blocking_reads()
         .run(move || {
-            spacedeck::job_diagnostics::from_ring(
+            job_diagnostics::from_ring(
                 ring.as_ref(),
                 &host,
                 started_at.as_deref(),
@@ -228,9 +232,7 @@ async fn read_telemetry_context(
             )
         })
         .await
-        .unwrap_or_else(|error| {
-            spacedeck::job_diagnostics::TelemetryContext::unavailable("cli", error)
-        })
+        .unwrap_or_else(|error| TelemetryContext::unavailable("cli", error))
 }
 
 /// The `events` section of a job detail: a header saying how much
@@ -239,7 +241,7 @@ async fn read_telemetry_context(
 /// Nothing when the target wrote nothing, so a job from before the journal
 /// existed looks as it always did. A schema the writer spelled differently
 /// from the one this build knows is shown beside the event rather than hidden.
-fn lifecycle_lines(journal: &spacedeck::job::LifecycleJournal) -> Vec<String> {
+fn lifecycle_lines(journal: &LifecycleJournal) -> Vec<String> {
     use std::fmt::Write as _;
 
     if journal.events.is_empty() && journal.skipped == 0 {
@@ -256,7 +258,7 @@ fn lifecycle_lines(journal: &spacedeck::job::LifecycleJournal) -> Vec<String> {
     }
     lines.push(header);
     for event in journal.events.iter().skip(hidden) {
-        if event.schema == spacedeck::job::LIFECYCLE_EVENT_SCHEMA {
+        if event.schema == job::LIFECYCLE_EVENT_SCHEMA {
             lines.push(format!("  {}", event.event));
         } else {
             lines.push(format!("  {} ({})", event.event, event.schema));

@@ -10,9 +10,21 @@ use serde::{Deserialize, Serialize};
 use crate::inventory::Host;
 
 #[cfg(feature = "system")]
-use crate::transport::{ExecOutcome, Transport};
+use crate::capability;
+#[cfg(feature = "system")]
+use crate::placement_read::Sections;
+#[cfg(feature = "system")]
+use crate::render;
+#[cfg(feature = "system")]
+use crate::transport::ExecOutcome;
+#[cfg(feature = "system")]
+use crate::transport::Transport;
+#[cfg(feature = "system")]
+use std::iter;
 #[cfg(feature = "system")]
 use std::time::Duration;
+#[cfg(feature = "system")]
+use tokio::time;
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// The confidence and health classification of a recovery observation.
@@ -208,7 +220,7 @@ printf '%s\n' ready
 /// fixed ten-second deadline around the complete read and caps every returned
 /// stream.  No command in this path changes hardware.
 pub async fn probe(transport: &dyn Transport, host: &Host) -> GpuRecovery {
-    match tokio::time::timeout(PROBE_DEADLINE, probe_inner(transport, host)).await {
+    match time::timeout(PROBE_DEADLINE, probe_inner(transport, host)).await {
         Ok(result) => result,
         Err(_) => GpuRecovery::unknown("GPU recovery probe timed out"),
     }
@@ -216,7 +228,7 @@ pub async fn probe(transport: &dyn Transport, host: &Host) -> GpuRecovery {
 
 #[cfg(feature = "system")]
 async fn probe_inner(transport: &dyn Transport, host: &Host) -> GpuRecovery {
-    let readiness_command = crate::capability::bootstrap_wire_command(READINESS_COMMAND);
+    let readiness_command = capability::bootstrap_wire_command(READINESS_COMMAND);
     let readiness = match run(transport, host, &readiness_command).await {
         Ok(outcome) if !outcome.truncated && outcome.exit == Some(0) => outcome,
         Ok(_) => return GpuRecovery::unknown("GPU recovery probe readiness failed"),
@@ -262,10 +274,10 @@ async fn probe_inner(transport: &dyn Transport, host: &Host) -> GpuRecovery {
 
 #[cfg(feature = "system")]
 fn parse_csv_observation(host: &Host, fields: Vec<String>, values: &ExecOutcome) -> GpuRecovery {
-    let csv_fields = std::iter::once("index".to_owned())
-        .chain(std::iter::once("uuid".to_owned()))
+    let csv_fields: Vec<_> = iter::once("index".to_owned())
+        .chain(iter::once("uuid".to_owned()))
         .chain(fields)
-        .collect::<Vec<_>>();
+        .collect();
     if values.exit != Some(0) {
         let (failed_cards, _) = parse_csv_recovery(&csv_fields, &values.stdout, host.gpus);
         if failed_cards
@@ -346,7 +358,7 @@ async fn run_target(
     let target_script = format!(
         "timeout -k {COMMAND_KILL_GRACE_SECONDS} {COMMAND_DEADLINE_SECONDS} nvidia-smi {arguments} 2>/dev/null"
     );
-    let command = crate::capability::bootstrap_wire_command(&target_script);
+    let command = capability::bootstrap_wire_command(&target_script);
     run(transport, host, &command).await.ok()
 }
 
@@ -390,19 +402,19 @@ fn select_recovery_fields(help: &str) -> Option<Vec<String>> {
 /// before interpreting any CSV.
 #[cfg(feature = "system")]
 pub(crate) fn placement_script() -> String {
-    use crate::placement_read::section;
+    use crate::placement_read;
     let mut script = format!(
         "sd_recovery_limit={OUTPUT_LIMIT}\nsd_recovery_grace={COMMAND_KILL_GRACE_SECONDS}\nsd_recovery_deadline={COMMAND_DEADLINE_SECONDS}\nsd_recovery_allowed={}\nsd_recovery() {{\n",
-        crate::render::sh_quote(&RECOVERY_FIELDS.join(",")),
+        render::sh_quote(&RECOVERY_FIELDS.join(",")),
     );
-    section(&mut script, "readiness", READINESS_COMMAND, OUTPUT_LIMIT);
+    placement_read::section(&mut script, "readiness", READINESS_COMMAND, OUTPUT_LIMIT);
     script.push_str(
         r#"
   [ "$sd_frame_exit" = 0 ] && [ "$sd_frame_truncated" = 0 ] || return
   [ "$(cat "$sd_frame_dir/output")" = ready ] || return
 "#,
     );
-    section(
+    placement_read::section(
         &mut script,
         "help",
         "timeout -k \"$sd_recovery_grace\" \"$sd_recovery_deadline\" nvidia-smi --help-query-gpu",
@@ -427,7 +439,7 @@ pub(crate) fn placement_script() -> String {
     }' "$sd_frame_dir/output")
 "#,
     );
-    section(
+    placement_read::section(
         &mut script,
         "fields",
         "printf '%s\\n' \"$sd_recovery_fields\"",
@@ -448,10 +460,7 @@ sd_recovery
 }
 
 #[cfg(feature = "system")]
-pub(crate) fn parse_placement(
-    host: &Host,
-    sections: &crate::placement_read::Sections,
-) -> GpuRecovery {
+pub(crate) fn parse_placement(host: &Host, sections: &Sections) -> GpuRecovery {
     let Some(readiness) = sections.get("readiness") else {
         return GpuRecovery::unknown("GPU recovery probe readiness failed");
     };

@@ -4,7 +4,8 @@
 //! truth must not emit a guess: a plausible-looking reference page is worse than
 //! a red build, because nobody re-reads a page that looks fine.
 
-use std::fmt;
+use std::fmt::Display;
+use std::{io, result};
 
 /// A generator failure.
 #[derive(Debug, thiserror::Error)]
@@ -17,7 +18,7 @@ pub enum Error {
         /// The path the tool was working on, relative to the repository root.
         path: String,
         /// The underlying failure.
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// A page's auto-generated pragmas are missing, doubled, reversed, or share
@@ -62,7 +63,7 @@ pub enum Error {
 
 impl Error {
     /// An I/O failure against `path`.
-    pub fn io(path: impl fmt::Display, source: std::io::Error) -> Self {
+    pub fn io(path: impl Display, source: io::Error) -> Self {
         Self::Io {
             path: path.to_string(),
             source,
@@ -70,7 +71,7 @@ impl Error {
     }
 
     /// A generator that cannot determine the truth.
-    pub fn unclassifiable(generator: impl fmt::Display, detail: impl fmt::Display) -> Self {
+    pub fn unclassifiable(generator: impl Display, detail: impl Display) -> Self {
         Self::Unclassifiable {
             generator: generator.to_string(),
             detail: detail.to_string(),
@@ -79,4 +80,4 @@ impl Error {
 }
 
 /// This tool's result alias.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = result::Result<T, Error>;

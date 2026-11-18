@@ -14,6 +14,31 @@
 //! to sleep both need `sudo` on the target and are therefore the operator's,
 //! as documented `run` lines and not verbs.
 
+#[cfg(feature = "system")]
+use crate::capability;
+#[cfg(feature = "system")]
+use crate::contract::HostResult;
+use crate::contract::Summary;
+#[cfg(feature = "system")]
+use crate::exec;
+#[cfg(feature = "system")]
+use crate::exec::RunOptions;
+use crate::render::Script;
+#[cfg(feature = "system")]
+use crate::render::WireCommand;
+#[cfg(feature = "system")]
+use crate::schedule;
+#[cfg(feature = "system")]
+use crate::transport::Transport;
+#[cfg(feature = "system")]
+use std::io;
+#[cfg(feature = "system")]
+use std::net::Ipv4Addr;
+#[cfg(feature = "system")]
+use std::net::UdpSocket;
+#[cfg(feature = "system")]
+use tokio::time;
+
 /// The port the magic packet is sent to, by convention.
 pub const PORT: u16 = 9;
 
@@ -73,8 +98,8 @@ pub fn packet_hex(packet: &[u8]) -> String {
 /// `python3` because it is the unprivileged UDP sender the probe records; the
 /// packet travels as hex in one argv element, which the wire quotes.
 #[must_use]
-pub fn relay_script(packet: &[u8]) -> crate::render::Script {
-    crate::render::Script::new([
+pub fn relay_script(packet: &[u8]) -> Script {
+    Script::new([
         "python3",
         "-c",
         "import socket, sys\n\
@@ -92,10 +117,10 @@ pub fn relay_script(packet: &[u8]) -> crate::render::Script {
 ///
 /// The socket could not be opened, set to broadcast, or written.
 #[cfg(feature = "system")]
-pub fn send_broadcast(packet: &[u8]) -> std::io::Result<()> {
-    let socket = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
+pub fn send_broadcast(packet: &[u8]) -> io::Result<()> {
+    let socket = UdpSocket::bind(("0.0.0.0", 0))?;
     socket.set_broadcast(true)?;
-    socket.send_to(packet, (std::net::Ipv4Addr::BROADCAST, PORT))?;
+    socket.send_to(packet, (Ipv4Addr::BROADCAST, PORT))?;
     Ok(())
 }
 
@@ -171,7 +196,7 @@ pub type Packet = (String, Vec<u8>);
 /// host with an invalid MAC.
 pub fn packets_for(hosts: &[crate::Host]) -> Result<Vec<Packet>, WakeError> {
     #[cfg(feature = "system")]
-    if let Some(refusal) = crate::schedule::window_refusal_now(hosts) {
+    if let Some(refusal) = schedule::window_refusal_now(hosts) {
         return Err(WakeError::WindowClosed(refusal));
     }
     let local: Vec<&str> = hosts
@@ -232,13 +257,13 @@ pub fn send_locally(packets: &[Packet]) -> Vec<(String, Option<String>)> {
 /// the wake's outcome: a face scores them as it would any fan-out rather than
 /// reporting success for packets that never left this machine.
 #[must_use]
-pub fn local_summary(sent: &[(String, Option<String>)]) -> crate::contract::Summary {
+pub fn local_summary(sent: &[(String, Option<String>)]) -> Summary {
     let failed = sent.iter().filter(|(_, error)| error.is_some()).count();
-    crate::contract::Summary {
+    Summary {
         total: sent.len(),
         ok: sent.len() - failed,
         failed,
-        ..crate::contract::Summary::default()
+        ..Summary::default()
     }
 }
 
@@ -271,19 +296,19 @@ pub struct CheckedRelays<'a> {
 /// has no sender.
 #[cfg(feature = "system")]
 pub async fn check_relays<'a>(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn Transport,
     peers: &'a [crate::Host],
-    options: &crate::exec::RunOptions,
+    options: &RunOptions,
 ) -> Result<CheckedRelays<'a>, WakeError> {
-    if let Some(refusal) = crate::schedule::window_refusal_now(peers) {
+    if let Some(refusal) = schedule::window_refusal_now(peers) {
         return Err(WakeError::WindowClosed(refusal));
     }
     for peer in peers {
-        let probe = crate::capability::probe(transport, peer);
+        let probe = capability::probe(transport, peer);
         let probed = if options.timeout.is_zero() {
             probe.await.map_err(|e| e.to_string())
         } else {
-            match tokio::time::timeout(options.timeout, probe).await {
+            match time::timeout(options.timeout, probe).await {
                 Ok(probed) => probed.map_err(|e| e.to_string()),
                 Err(_) => Err(format!(
                     "the capability probe did not finish within the {} ms run timeout",
@@ -313,18 +338,18 @@ impl CheckedRelays<'_> {
     /// A failure of the run itself; per-relay failures are in the results.
     pub async fn send(
         &self,
-        transport: &dyn crate::transport::Transport,
+        transport: &dyn Transport,
         packets: &[Packet],
-        options: &crate::exec::RunOptions,
-    ) -> Result<Vec<crate::contract::HostResult>, WakeError> {
+        options: &RunOptions,
+    ) -> Result<Vec<HostResult>, WakeError> {
         let mut relayed = Vec::new();
         for (_, packet) in packets {
             let script = relay_script(packet);
-            let results = crate::exec::run(
+            let results = exec::run(
                 transport,
                 self.peers,
                 &script,
-                &crate::render::WireCommand::default(),
+                &WireCommand::default(),
                 options,
             )
             .await
@@ -339,6 +364,26 @@ impl CheckedRelays<'_> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    #[cfg(feature = "system")]
+    use crate::exec::RunOptions;
+    #[cfg(feature = "system")]
+    use crate::manifest::Window;
+    #[cfg(feature = "system")]
+    use crate::transport::BoxFuture;
+    #[cfg(feature = "system")]
+    use crate::transport::ExecOutcome;
+    #[cfg(feature = "system")]
+    use crate::transport::Transport;
+    #[cfg(feature = "system")]
+    use crate::transport::TransportError;
+    #[cfg(feature = "system")]
+    use std::future;
+    #[cfg(feature = "system")]
+    use std::slice;
+    #[cfg(feature = "system")]
+    use std::time::Duration;
+    #[cfg(feature = "system")]
+    use tokio::time;
 
     fn host(name: &str, local: bool, mac: Option<&str>) -> crate::Host {
         crate::Host {
@@ -390,17 +435,14 @@ mod tests {
     struct HangingRelay;
 
     #[cfg(feature = "system")]
-    impl crate::transport::Transport for HangingRelay {
+    impl Transport for HangingRelay {
         fn exec<'a>(
             &'a self,
             _host: &'a crate::Host,
             _command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> crate::transport::BoxFuture<
-            'a,
-            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-        > {
-            Box::pin(std::future::pending())
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            Box::pin(future::pending())
         }
     }
 
@@ -411,12 +453,12 @@ mod tests {
     #[tokio::test]
     async fn a_relay_hung_in_its_probe_is_unreachable_within_the_run_timeout() {
         let relays = [host("relay", false, None)];
-        let options = crate::exec::RunOptions {
-            timeout: std::time::Duration::from_millis(50),
-            ..crate::exec::RunOptions::default()
+        let options = RunOptions {
+            timeout: Duration::from_millis(50),
+            ..RunOptions::default()
         };
-        let checked = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        let checked = time::timeout(
+            Duration::from_secs(10),
             check_relays(&HangingRelay, &relays, &options),
         )
         .await
@@ -473,21 +515,21 @@ mod tests {
     #[tokio::test]
     async fn a_host_outside_its_window_is_neither_woken_nor_a_relay() {
         let mut closed = host("closed", false, Some("02:aa:bb:12:34:56"));
-        closed.window = Some(crate::manifest::Window::closed_now());
+        closed.window = Some(Window::closed_now());
         let open = host("open", false, Some("02:aa:bb:12:34:57"));
         let error = packets_for(&[open.clone(), closed.clone()]).unwrap_err();
         assert!(
             matches!(&error, WakeError::WindowClosed(text) if text.contains("closed: host window closed — UTC")),
             "{error}"
         );
-        assert_eq!(packets_for(std::slice::from_ref(&open)).unwrap().len(), 1);
+        assert_eq!(packets_for(slice::from_ref(&open)).unwrap().len(), 1);
         // The hanging relay would never answer a probe; the refusal comes first.
-        let checked = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        let checked = time::timeout(
+            Duration::from_secs(10),
             check_relays(
                 &HangingRelay,
-                std::slice::from_ref(&closed),
-                &crate::exec::RunOptions::default(),
+                slice::from_ref(&closed),
+                &RunOptions::default(),
             ),
         )
         .await

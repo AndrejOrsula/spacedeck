@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use spacedeck_tui::adapter::Freshness;
 use spacedeck_tui::app::RevokeRetries;
-use spacedeck_tui::{App, Effect, FleetOps, HttpOps, Key, View};
+use spacedeck_tui::{App, Effect, FleetOps, HttpOps, Key, RequestAccess, RequestCompletion, View};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
@@ -15,20 +15,37 @@ use super::{
     TOKEN_REFUSED_SAVED, TOKEN_REFUSED_SAVED_KEPT, TOKEN_REFUSED_UNSAVED, WATCH_CLEANUP_PENDING,
     WATCH_CLEANUP_TIMEOUT_MS, WATCH_CONTROL_ATTRIBUTE,
 };
-use crate::absorb::absorb_browser_answer;
-use crate::execute::{BrowserAnswer, EffectContext, browser_timeout, execute_effect};
-use crate::frame::wall_clock_ms;
-use crate::plans::{
-    PendingPlan, PendingPlans, answer_mutation_completed, answer_plan_token,
-    approved_plan_needs_revoke, completed_run_fields, held_plan_tokens, pending_has_token,
-    plan_tokens_to_revoke, remember_cancel_plan, remember_resume_plan, remember_run_plan,
-    remember_submit_plan, remember_sync_plan, remember_wake_plan, remember_watch_plan,
-    run_private_completed,
-};
+use crate::execute::{BrowserAnswer, EffectContext};
+use crate::plans::{PendingPlan, PendingPlans, pending_has_token};
 use crate::requests::{
-    RequestBook, RequestSlot, RequestTicket, SelectionSnapshot, effect_contains_private_input,
-    request_kind, shared_request_kind,
+    RequestBook, RequestKindInfo, RequestSlot, RequestTicket, SelectionSnapshot,
 };
+use crate::{absorb, execute, frame, plans, requests};
+#[cfg(all(target_arch = "wasm32", test))]
+use futures::channel::oneshot;
+use futures::future::{AbortHandle, Abortable};
+use spacedeck_tui::app;
+use spacedeck_tui::app::Overlay;
+use spacedeck_tui::ops::{WatchControlRequest, WatchLifecycle, WatchStartAnswer};
+use std::future;
+use std::time::Duration;
+use web_sys::HtmlElement;
+
+/// The revocation request currently in flight through the request book.
+struct InFlightRevoke {
+    /// The request book ticket ID for the in-flight revocation.
+    ticket_id: u64,
+    /// The plan token being revoked.
+    token: String,
+}
+
+/// The outcome of a finished in-flight revocation.
+struct RevocationResult {
+    /// The plan token whose revocation finished.
+    token: String,
+    /// `None` on success, or whether a failure is retryable.
+    retryable_failure: Option<bool>,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum RefreshMode {
@@ -48,7 +65,7 @@ pub(super) struct EffectExecutor {
     revoke_queue_dropped: Rc<Cell<bool>>,
     /// The token of the revocation in flight, so a repeat neither queues
     /// behind it nor is lost when a source swap or logout cancels it.
-    in_flight_revoke: Rc<RefCell<Option<(u64, String)>>>,
+    in_flight_revoke: Rc<RefCell<Option<InFlightRevoke>>>,
     /// Revocations that failed retryably and wait on a browser timer.
     pub(super) revoke_retries: Rc<RefCell<RevokeRetries>>,
     epoch: Rc<Cell<u64>>,
@@ -76,8 +93,11 @@ pub(super) struct EffectExecutor {
     /// reports.
     fresh: Rc<RefCell<Freshness>>,
     #[cfg(all(test, target_arch = "wasm32"))]
-    test_completion: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
+    test_completion: Rc<RefCell<Option<oneshot::Sender<()>>>>,
 }
+
+/// A watch to stop after the token is forgotten, with the source that can stop it.
+type WatchCleanup = (WatchControlRequest, Rc<dyn FleetOps>);
 
 impl EffectExecutor {
     pub(super) fn new(app: Rc<RefCell<App>>, ops: Rc<RefCell<Option<Rc<dyn FleetOps>>>>) -> Self {
@@ -187,7 +207,7 @@ impl EffectExecutor {
         if token.is_empty() {
             return None;
         }
-        HttpOps::new(&self.base.borrow(), &token).ok()
+        HttpOps::try_new(&self.base.borrow(), &token).ok()
     }
 
     /// `r` on Sync after the profile read failed.
@@ -201,7 +221,7 @@ impl EffectExecutor {
             let failed_sync = key == Key::Char('r')
                 && app.view == View::Sync
                 && app.input.is_none()
-                && matches!(app.overlay, spacedeck_tui::app::Overlay::None)
+                && matches!(app.overlay, Overlay::None)
                 && app.watch_operation.is_none()
                 && app.load_errors.contains_key(&View::Sync);
             if !failed_sync {
@@ -239,14 +259,12 @@ impl EffectExecutor {
         let had_field = self.app.borrow().input.is_some();
         let scroll = matches!(key, Key::Up | Key::Down | Key::Char('j' | 'k' | 'u' | 'd'));
         let discard_plan = match &overlay {
-            spacedeck_tui::app::Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
+            Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
             // A submit plan remains valid only while the modal is untouched.
             // Enter moves it to the ordinary confirmation overlay; every other
             // key edits or dismisses the modal and must discard its token.
             // Leaving a field without typing edits nothing.
-            spacedeck_tui::app::Overlay::Submit => {
-                !(key == Key::Enter || (had_field && key == Key::Esc))
-            }
+            Overlay::Submit => !(key == Key::Enter || (had_field && key == Key::Esc)),
             _ => false,
         };
         let effect = self.app.borrow_mut().on_key(key);
@@ -263,10 +281,8 @@ impl EffectExecutor {
         // terminal does. Discarding on `j` meant a long plan could not be read
         // and then approved: the `y` after it re-planned or found no plan.
         let dismisses_private = match overlay {
-            spacedeck_tui::app::Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
-            spacedeck_tui::app::Overlay::Submit => {
-                !had_field && matches!(key, Key::Esc | Key::Char('q'))
-            }
+            Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
+            Overlay::Submit => !had_field && matches!(key, Key::Esc | Key::Char('q')),
             _ => false,
         };
         // The shared app revokes the submit plan its own key handling drops.
@@ -311,7 +327,7 @@ impl EffectExecutor {
             .in_flight_revoke
             .borrow()
             .as_ref()
-            .is_some_and(|(_, active)| *active == token)
+            .is_some_and(|active| active.token == token)
         {
             return;
         }
@@ -346,7 +362,7 @@ impl EffectExecutor {
         let runtime = self.clone();
         let wait_ms = i32::try_from(delay.as_millis()).unwrap_or(i32::MAX);
         wasm_bindgen_futures::spawn_local(async move {
-            let _ = browser_timeout(std::future::pending::<()>(), wait_ms).await;
+            let _ = execute::browser_timeout(future::pending::<()>(), wait_ms).await;
             // Logout takes every waiting retry for its own last attempt.
             if runtime.revoke_retries.borrow().waiting(&token) {
                 runtime.mark_dirty();
@@ -406,9 +422,9 @@ impl EffectExecutor {
     /// every completed mutation, while another plan may still be on screen
     /// awaiting its `y`, and revoking that one would fail its approval.
     pub(super) fn clear_private_state(&self) {
-        let before = held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
+        let before = plans::held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
         self.wipe_private_state();
-        let after = held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
+        let after = plans::held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
         self.revoke_tokens(
             before
                 .into_iter()
@@ -435,10 +451,10 @@ impl EffectExecutor {
             app.submit_plan_expires_at = None;
             if matches!(
                 &app.overlay,
-                spacedeck_tui::app::Overlay::Confirm { then, .. }
-                    if effect_contains_private_input(then)
+                Overlay::Confirm { then, .. }
+                    if requests::effect_contains_private_input(then)
             ) {
-                app.overlay = spacedeck_tui::app::Overlay::None;
+                app.overlay = Overlay::None;
                 app.confirmation = None;
                 app.confirmation_scroll = 0;
             }
@@ -469,7 +485,7 @@ impl EffectExecutor {
     /// point at which they can be revoked: every held and queued plan goes
     /// through the still-authenticated source.
     fn revoke_held_plans(&self, mut in_flight_approved: Vec<String>) {
-        let mut tokens = held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
+        let mut tokens = plans::held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
         tokens.append(&mut in_flight_approved);
         tokens.extend(self.queued_revokes.borrow_mut().drain(..));
         tokens.extend(self.revoke_retries.borrow_mut().take_all());
@@ -478,7 +494,7 @@ impl EffectExecutor {
             self.in_flight_revoke
                 .borrow_mut()
                 .take()
-                .map(|(_, token)| token),
+                .map(|revoke| revoke.token),
         );
         // The source goes with the logout, so these are sent once.
         self.revoke_tokens(tokens, false);
@@ -505,7 +521,8 @@ impl EffectExecutor {
         wasm_bindgen_futures::spawn_local(async move {
             for token in tokens.drain(..) {
                 let answer =
-                    browser_timeout(ops.revoke_plan(&token), WATCH_CLEANUP_TIMEOUT_MS).await;
+                    execute::browser_timeout(ops.revoke_plan(&token), WATCH_CLEANUP_TIMEOUT_MS)
+                        .await;
                 if retry && runtime.epoch.get() == epoch {
                     // A timeout says nothing about the token; it may be retried.
                     let failure = match answer {
@@ -524,7 +541,7 @@ impl EffectExecutor {
 
     /// Clears an old completed Run without touching a newer form edit.
     fn clear_stale_run_private(&self, ticket: &RequestTicket, answer: &BrowserAnswer) {
-        let Some((cwd, env)) = completed_run_fields(answer) else {
+        let Some(fields) = plans::completed_run_fields(answer) else {
             return;
         };
         let same_private_generation = {
@@ -542,7 +559,7 @@ impl EffectExecutor {
                 current_input.as_ref(),
             );
         }
-        app.clear_private_run_replay_if_matches(cwd, env);
+        app.clear_private_run_replay_if_matches(fields.cwd, fields.env);
     }
 
     pub(super) fn dispatch(&self, effect: Effect) {
@@ -553,10 +570,10 @@ impl EffectExecutor {
                 app.quit = false;
                 // Kept until the next key, like a refusal: the refresh that
                 // lands a moment later would otherwise replace it unread.
-                app.fail(spacedeck_tui::app::BROWSER_QUIT);
+                app.fail(app::BROWSER_QUIT);
             }
             Effect::Confirm { plan, then } => {
-                self.app.borrow_mut().overlay = spacedeck_tui::app::Overlay::Confirm { plan, then };
+                self.app.borrow_mut().overlay = Overlay::Confirm { plan, then };
             }
             Effect::Yank(text) => self.yank(&text),
             Effect::Exec { what, .. } => self.unavailable_exec(what),
@@ -569,8 +586,25 @@ impl EffectExecutor {
         self.apply_storage_warning();
     }
 
+    /// Handles an effect the request book could not begin: a revoke is
+    /// queued, a mutation reports the refusal, and a read is deferred.
+    fn refuse_request(&self, effect: Effect, access: RequestAccess) {
+        self.app.borrow_mut().busy = self.book.borrow().busy();
+        if let Effect::RevokePlan { token } = effect {
+            self.queue_revoke(token);
+        } else if matches!(access, RequestAccess::Mutating) {
+            "request already pending or browser work is full"
+                .clone_into(&mut self.app.borrow_mut().status);
+        } else {
+            // A read may be retried by the completion path. Retain the
+            // full effect, including its host/job/session argument, rather
+            // than a bare slot that cannot reconstruct the request.
+            self.book.borrow_mut().defer(effect);
+        }
+    }
+
     fn dispatch_request(&self, effect: Effect) {
-        let (slot, mutation) = request_kind(&effect);
+        let RequestKindInfo { slot, access } = requests::request_kind(&effect);
         let Some(ops) = self.ops.borrow().as_ref().cloned() else {
             NO_TOKEN_STATUS.clone_into(&mut self.app.borrow_mut().status);
             return;
@@ -578,27 +612,16 @@ impl EffectExecutor {
         let Some(mut ticket) = self
             .book
             .borrow_mut()
-            .begin(&self.app.borrow(), slot, mutation)
+            .begin(&self.app.borrow(), slot, access)
         else {
-            self.app.borrow_mut().busy = self.book.borrow().busy();
-            if let Effect::RevokePlan { token } = effect {
-                self.queue_revoke(token);
-            } else if mutation {
-                "request already pending or browser work is full"
-                    .clone_into(&mut self.app.borrow_mut().status);
-            } else {
-                // A read may be retried by the completion path. Retain the
-                // full effect, including its host/job/session argument, rather
-                // than a bare slot that cannot reconstruct the request.
-                self.book.borrow_mut().defer(effect);
-            }
+            self.refuse_request(effect, access);
             return;
         };
         ticket.approved_plan_token = self.approved_plan_token(&effect);
         let shared = self
             .app
             .borrow_mut()
-            .begin_request(shared_request_kind(slot), mutation);
+            .begin_request(requests::shared_request_kind(slot), access);
         ticket.watch_start = matches!(
             effect,
             Effect::WatchStart { .. } | Effect::WatchGangStart { .. }
@@ -610,11 +633,13 @@ impl EffectExecutor {
             .attach_shared(&ticket, shared.clone())
         {
             self.book.borrow_mut().finish(&ticket);
-            self.app.borrow_mut().finish_request(&shared, false);
+            self.app
+                .borrow_mut()
+                .finish_request(&shared, RequestCompletion::Unchanged);
             return;
         }
         ticket.shared = Some(shared);
-        let (abort_handle, abort_registration) = futures::future::AbortHandle::new_pair();
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
         if !self
             .book
             .borrow_mut()
@@ -622,13 +647,19 @@ impl EffectExecutor {
         {
             abort_handle.abort();
             if let Some(shared) = &ticket.shared {
-                let _ = self.app.borrow_mut().finish_request(shared, false);
+                let _ = self
+                    .app
+                    .borrow_mut()
+                    .finish_request(shared, RequestCompletion::Unchanged);
             }
             self.book.borrow_mut().finish(&ticket);
             return;
         }
         if let Effect::RevokePlan { token } = &effect {
-            *self.in_flight_revoke.borrow_mut() = Some((ticket.id, token.clone()));
+            *self.in_flight_revoke.borrow_mut() = Some(InFlightRevoke {
+                ticket_id: ticket.id,
+                token: token.clone(),
+            });
         }
         let ops_for_answer = Rc::clone(&ops);
         let effect_for_answer = effect.clone();
@@ -650,8 +681,8 @@ impl EffectExecutor {
             if runtime.epoch.get() != epoch {
                 return;
             }
-            let answer = futures::future::Abortable::new(
-                execute_effect(ops_for_answer, effect_for_answer, context),
+            let answer = Abortable::new(
+                execute::execute_effect(ops_for_answer, effect_for_answer, context),
                 abort_registration,
             )
             .await;
@@ -662,15 +693,14 @@ impl EffectExecutor {
                 runtime.finish(&ticket, answer);
             } else if let BrowserAnswer::WatchStart {
                 request,
-                result: Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)),
+                result: Ok(WatchStartAnswer::Started(started)),
             } = answer
             {
                 // Logout already cleared the app. Only this bounded task owns
                 // the old source/identity; no stale answer may restore them.
-                if let Ok(control) = spacedeck_tui::ops::WatchControlRequest::new(
-                    started.operation_id,
-                    request.control_id,
-                ) {
+                if let Ok(control) =
+                    WatchControlRequest::new(started.operation_id, request.control_id)
+                {
                     runtime.cleanup_watch(ops, control, WATCH_CLEANUP_TIMEOUT_MS);
                 }
             }
@@ -678,28 +708,30 @@ impl EffectExecutor {
     }
 
     pub(super) fn load_profiles(&self, http: HttpOps) {
-        let Some(mut ticket) =
-            self.book
-                .borrow_mut()
-                .begin(&self.app.borrow(), RequestSlot::Profiles, false)
-        else {
+        let Some(mut ticket) = self.book.borrow_mut().begin(
+            &self.app.borrow(),
+            RequestSlot::Profiles,
+            RequestAccess::ReadOnly,
+        ) else {
             return;
         };
-        let shared = self
-            .app
-            .borrow_mut()
-            .begin_request(shared_request_kind(RequestSlot::Profiles), false);
+        let shared = self.app.borrow_mut().begin_request(
+            requests::shared_request_kind(RequestSlot::Profiles),
+            RequestAccess::ReadOnly,
+        );
         if !self
             .book
             .borrow_mut()
             .attach_shared(&ticket, shared.clone())
         {
             self.book.borrow_mut().finish(&ticket);
-            self.app.borrow_mut().finish_request(&shared, false);
+            self.app
+                .borrow_mut()
+                .finish_request(&shared, RequestCompletion::Unchanged);
             return;
         }
         ticket.shared = Some(shared);
-        let (abort_handle, abort_registration) = futures::future::AbortHandle::new_pair();
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
         if !self
             .book
             .borrow_mut()
@@ -707,7 +739,10 @@ impl EffectExecutor {
         {
             abort_handle.abort();
             if let Some(shared) = &ticket.shared {
-                let _ = self.app.borrow_mut().finish_request(shared, false);
+                let _ = self
+                    .app
+                    .borrow_mut()
+                    .finish_request(shared, RequestCompletion::Unchanged);
             }
             self.book.borrow_mut().finish(&ticket);
             return;
@@ -715,7 +750,7 @@ impl EffectExecutor {
         let epoch = self.epoch.get();
         let runtime = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let answer = futures::future::Abortable::new(
+            let answer = Abortable::new(
                 async { BrowserAnswer::Profiles(http.fetch_sync_profiles().await) },
                 abort_registration,
             )
@@ -761,7 +796,7 @@ impl EffectExecutor {
         let Some(button) = document.get_element_by_id("forget-token") else {
             return;
         };
-        let Ok(button) = button.dyn_into::<web_sys::HtmlElement>() else {
+        let Ok(button) = button.dyn_into::<HtmlElement>() else {
             return;
         };
         let runtime = self.clone();
@@ -786,7 +821,7 @@ impl EffectExecutor {
         let fallback = unsaved
             .as_ref()
             .filter(|refused| !saved.is_empty() && **refused != saved)
-            .and_then(|_| HttpOps::new(&self.base.borrow(), &saved).ok());
+            .and_then(|_| HttpOps::try_new(&self.base.borrow(), &saved).ok());
         let message = match (&unsaved, &fallback) {
             (Some(_), Some(_)) => TOKEN_REFUSED_SAVED_KEPT,
             (Some(_), None) => TOKEN_REFUSED_UNSAVED,
@@ -794,7 +829,7 @@ impl EffectExecutor {
         };
         let profiles = fallback
             .as_ref()
-            .and_then(|_| HttpOps::new(&self.base.borrow(), &saved).ok());
+            .and_then(|_| HttpOps::try_new(&self.base.borrow(), &saved).ok());
         let has_fallback = fallback.is_some();
         self.replace_source(fallback.map(|ops| Rc::new(ops) as Rc<dyn FleetOps>));
         {
@@ -822,10 +857,10 @@ impl EffectExecutor {
     pub(super) fn replace_source(&self, ops: Option<Rc<dyn FleetOps>>) {
         self.epoch.set(self.epoch.get().saturating_add(1));
         let (cancelled, abort_handles) = self.book.borrow_mut().forget();
-        let approved = cancelled
+        let approved: Vec<_> = cancelled
             .iter()
             .filter_map(|ticket| ticket.approved_plan_token.clone())
-            .collect::<Vec<_>>();
+            .collect();
         for handle in abort_handles {
             handle.abort();
         }
@@ -833,7 +868,7 @@ impl EffectExecutor {
             let mut app = self.app.borrow_mut();
             for ticket in cancelled {
                 if let Some(shared) = ticket.shared {
-                    let _ = app.finish_request(&shared, false);
+                    let _ = app.finish_request(&shared, RequestCompletion::Unchanged);
                 }
             }
             app.busy = false;
@@ -843,11 +878,11 @@ impl EffectExecutor {
         // A revocation the swap cancelled may never have reached the server;
         // it goes first under the new source, ahead of those queued behind it.
         let cancelled_revoke = self.in_flight_revoke.borrow_mut().take();
-        if let Some((_, token)) = cancelled_revoke {
+        if let Some(revoke) = cancelled_revoke {
             let mut queue = self.queued_revokes.borrow_mut();
             if queue.len() < MAX_QUEUED_REVOKES {
-                if !queue.contains(&token) {
-                    queue.push_front(token);
+                if !queue.contains(&revoke.token) {
+                    queue.push_front(revoke.token);
                 }
             } else {
                 // It is the oldest revocation and may already have reached
@@ -864,14 +899,41 @@ impl EffectExecutor {
 
     pub(super) fn forget_token(&self) {
         self.mark_dirty();
+        let (watch, watch_pending) = self.forget_watch_state();
+        let storage_error = Self::remove_stored_token();
+        self.clear_storage_warning();
+        self.epoch.set(self.epoch.get().saturating_add(1));
+        let (cancelled, in_flight_approved) = self.cancel_forgotten_requests();
+        self.clear_private_inputs();
+        Self::remove_watch_control_attribute();
+        let (cancelled_count, cancelled_mutation) = Self::cancelled_request_summary(&cancelled);
+        self.finish_cancelled_requests(cancelled);
+        // The private wipe above revoked the Run and Submit plans it dropped;
+        // every other plan is dropped here, with the source that could revoke it.
+        self.revoke_held_plans(in_flight_approved);
+        *self.pending.borrow_mut() = PendingPlans::default();
+        self.unsaved_token.borrow_mut().take();
+        self.saved_token.borrow_mut().clear();
+        self.ops.borrow_mut().take();
+        let message = Self::forgotten_token_message(
+            storage_error,
+            cancelled_count,
+            cancelled_mutation,
+            watch.is_some() || watch_pending,
+        );
+        self.reset_forgotten_app(message);
+        if let Some((request, ops)) = watch {
+            self.cleanup_watch(ops, request, WATCH_CLEANUP_TIMEOUT_MS);
+        }
+    }
+
+    fn forget_watch_state(&self) -> (Option<WatchCleanup>, bool) {
         let watch = {
             let app = self.app.borrow();
             app.watch_operation
                 .clone()
                 .zip(app.watch_control_id.clone())
-                .and_then(|(operation, control)| {
-                    spacedeck_tui::ops::WatchControlRequest::new(operation, control).ok()
-                })
+                .and_then(|(operation, control)| WatchControlRequest::new(operation, control).ok())
                 .zip(self.ops.borrow().as_ref().cloned())
         };
         let watch_pending = self
@@ -880,67 +942,66 @@ impl EffectExecutor {
             .active
             .values()
             .any(|ticket| ticket.watch_start);
-        let storage_error =
-            match web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
-                None => Some("browser storage is unavailable"),
-                Some(storage) if storage.remove_item(TOKEN_KEY).is_err() => {
-                    Some("browser storage refused the change")
-                }
-                Some(_) => None,
-            };
-        self.clear_storage_warning();
-        self.epoch.set(self.epoch.get().saturating_add(1));
+        (watch, watch_pending)
+    }
+
+    fn remove_stored_token() -> Option<&'static str> {
+        match web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
+            None => Some("browser storage is unavailable"),
+            Some(storage) if storage.remove_item(TOKEN_KEY).is_err() => {
+                Some("browser storage refused the change")
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn cancel_forgotten_requests(&self) -> (Vec<RequestTicket>, Vec<String>) {
         let (cancelled, abort_handles) = self.book.borrow_mut().forget();
-        let in_flight_approved = cancelled
+        let approved = cancelled
             .iter()
             .filter_map(|ticket| ticket.approved_plan_token.clone())
-            .collect::<Vec<_>>();
+            .collect();
         for handle in abort_handles {
             handle.abort();
         }
-        self.clear_private_inputs();
+        (cancelled, approved)
+    }
+
+    fn remove_watch_control_attribute() {
         if let Some(root) = web_sys::window()
             .and_then(|window| window.document())
             .and_then(|document| document.document_element())
         {
             let _ = root.remove_attribute(WATCH_CONTROL_ATTRIBUTE);
         }
-        let cancelled_count = cancelled
+    }
+
+    fn cancelled_request_summary(cancelled: &[RequestTicket]) -> (usize, bool) {
+        let count = cancelled
             .iter()
             .filter(|ticket| !ticket.watch_start)
             .count();
-        let cancelled_mutation = cancelled
+        let mutation = cancelled
             .iter()
             .any(|ticket| ticket.mutation && !ticket.watch_start);
-        {
-            let mut app = self.app.borrow_mut();
-            for ticket in cancelled {
-                if let Some(shared) = ticket.shared {
-                    let _ = app.finish_request(&shared, false);
-                }
+        (count, mutation)
+    }
+
+    fn finish_cancelled_requests(&self, cancelled: Vec<RequestTicket>) {
+        let mut app = self.app.borrow_mut();
+        for ticket in cancelled {
+            if let Some(shared) = ticket.shared {
+                let _ = app.finish_request(&shared, RequestCompletion::Unchanged);
             }
         }
-        // The private wipe above revoked the Run and Submit plans it dropped;
-        // every other plan is dropped here, with the source that could revoke it.
-        self.revoke_held_plans(in_flight_approved);
-        *self.pending.borrow_mut() = PendingPlans::default();
-        self.unsaved_token.borrow_mut().take();
-        self.saved_token.borrow_mut().clear();
-        self.ops.borrow_mut().take();
-        let mut app = self.app.borrow_mut();
-        app.overlay = spacedeck_tui::app::Overlay::None;
-        app.confirmation = None;
-        app.pending_plan = None;
-        app.submit_plan_lines.clear();
-        app.submit_plan_token = None;
-        app.submit_plan_expires_at = None;
-        // Selection can move away from the watched profile before logout.
-        app.sync_state.clear();
-        app.clear_watch_state();
-        // Startup aliases the shell's private watch bytes for idempotency.
-        // Reconnect reloads the page and obtains a fresh nonce.
-        app.session_nonce.clear();
-        app.busy = false;
+    }
+
+    fn forgotten_token_message(
+        storage_error: Option<&str>,
+        cancelled_count: usize,
+        cancelled_mutation: bool,
+        watch_cleanup_pending: bool,
+    ) -> String {
         let mut message = if let Some(error) = storage_error {
             format!(
                 "token forgotten for this page; {error}; clear the saved token in browser settings"
@@ -958,26 +1019,40 @@ impl EffectExecutor {
                 );
             }
         }
-        if watch.is_some() || watch_pending {
+        if watch_cleanup_pending {
             message.push_str(WATCH_CLEANUP_PENDING);
         }
+        message
+    }
+
+    fn reset_forgotten_app(&self, message: String) {
+        let mut app = self.app.borrow_mut();
+        app.overlay = Overlay::None;
+        app.confirmation = None;
+        app.pending_plan = None;
+        app.submit_plan_lines.clear();
+        app.submit_plan_token = None;
+        app.submit_plan_expires_at = None;
+        // Selection can move away from the watched profile before logout.
+        app.sync_state.clear();
+        app.clear_watch_state();
+        // Startup aliases the shell's private watch bytes for idempotency.
+        // Reconnect reloads the page and obtains a fresh nonce.
+        app.session_nonce.clear();
+        app.busy = false;
         app.fail(message);
-        drop(app);
-        if let Some((request, ops)) = watch {
-            self.cleanup_watch(ops, request, WATCH_CLEANUP_TIMEOUT_MS);
-        }
     }
 
     pub(super) fn cleanup_watch(
         &self,
         ops: Rc<dyn FleetOps>,
-        request: spacedeck_tui::ops::WatchControlRequest,
+        request: WatchControlRequest,
         timeout_ms: i32,
     ) {
         let runtime = self.clone();
         let epoch = self.epoch.get();
         wasm_bindgen_futures::spawn_local(async move {
-            let result = browser_timeout(ops.watch_stop(&request), timeout_ms).await;
+            let result = execute::browser_timeout(ops.watch_stop(&request), timeout_ms).await;
             if runtime.epoch.get() != epoch || runtime.ops.borrow().is_some() {
                 return;
             }
@@ -1049,20 +1124,20 @@ impl EffectExecutor {
     }
 
     pub(super) fn schedule_refresh_clock(&self) {
-        self.schedule_refresh_clock_at(wall_clock_ms());
+        self.schedule_refresh_clock_at(frame::wall_clock_ms());
     }
 
     fn schedule_refresh_clock_at(&self, now: Option<u64>) {
         if let Some(now) = now {
             self.app.borrow_mut().schedule_refresh(
                 now,
-                std::time::Duration::from_millis(u64::try_from(REFRESH_INTERVAL_MS).unwrap_or(0)),
+                Duration::from_millis(u64::try_from(REFRESH_INTERVAL_MS).unwrap_or(0)),
             );
         }
     }
 
     fn visibility_changed(&self, hidden: bool) {
-        self.visibility_changed_at(hidden, wall_clock_ms());
+        self.visibility_changed_at(hidden, frame::wall_clock_ms());
     }
 
     pub(super) fn visibility_changed_at(&self, hidden: bool, now: Option<u64>) {
@@ -1078,7 +1153,7 @@ impl EffectExecutor {
     }
 
     pub(super) fn refresh_due(&self, mode: RefreshMode) {
-        self.refresh_due_at(mode, wall_clock_ms());
+        self.refresh_due_at(mode, frame::wall_clock_ms());
     }
 
     pub(super) fn refresh_due_at(&self, mode: RefreshMode, now: Option<u64>) {
@@ -1099,9 +1174,7 @@ impl EffectExecutor {
                     }
                     self.app.borrow_mut().schedule_refresh(
                         now,
-                        std::time::Duration::from_millis(
-                            u64::try_from(REFRESH_INTERVAL_MS).unwrap_or(0),
-                        ),
+                        Duration::from_millis(u64::try_from(REFRESH_INTERVAL_MS).unwrap_or(0)),
                     );
                 }
             }
@@ -1146,13 +1219,11 @@ impl EffectExecutor {
         // the detail already on screen.
         if matches!(
             app.overlay,
-            spacedeck_tui::app::Overlay::Confirm { .. }
-                | spacedeck_tui::app::Overlay::Submit
-                | spacedeck_tui::app::Overlay::Help
+            Overlay::Confirm { .. } | Overlay::Submit | Overlay::Help
         ) {
             return None;
         }
-        if matches!(app.overlay, spacedeck_tui::app::Overlay::Detail { .. }) {
+        if matches!(app.overlay, Overlay::Detail { .. }) {
             // `repeek`, not `follow`: pausing a peek must not pause a log
             // follow on another tab, and the reverse (TUI parity).
             return if app.view == View::Sessions && app.repeek {
@@ -1171,16 +1242,13 @@ impl EffectExecutor {
             View::Fleet => Some(Effect::RefreshFleet),
             View::Jobs => Some(Effect::RefreshJobs),
             View::Logs if app.follow && app.log_job.is_some() => Some(Effect::FetchLogs),
-            View::Sessions if matches!(app.overlay, spacedeck_tui::app::Overlay::None) => {
-                Some(Effect::RefreshSessions)
-            }
+            View::Sessions if matches!(app.overlay, Overlay::None) => Some(Effect::RefreshSessions),
             View::Sync
                 if app.watch_operation.is_some()
                     && app.watch_lifecycle.is_some_and(|lifecycle| {
                         matches!(
                             lifecycle,
-                            spacedeck_tui::ops::WatchLifecycle::Starting
-                                | spacedeck_tui::ops::WatchLifecycle::Running
+                            WatchLifecycle::Starting | WatchLifecycle::Running
                         )
                     }) =>
             {
@@ -1200,9 +1268,7 @@ impl EffectExecutor {
             return None;
         }
         if app.watch_operation.is_some()
-            && app
-                .watch_lifecycle
-                .is_some_and(spacedeck_tui::ops::WatchLifecycle::attached)
+            && app.watch_lifecycle.is_some_and(WatchLifecycle::attached)
         {
             Some(Effect::WatchHeartbeat)
         } else {
@@ -1218,70 +1284,116 @@ impl EffectExecutor {
         // Before any fence: an answer for a row the operator has since left is
         // still the server accepting the token.
         self.settle_unsaved_token(&answer);
-        let prior_tokens = held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
-        let returned_plan = answer_plan_token(&answer);
-        let mutation_completed = ticket.mutation && answer_mutation_completed(&answer);
-        // Ask the shared App fence before finishing its ticket. `finish_request`
-        // only reports ownership, so calling it without this check would let a
-        // stale browser answer through while still looking as if both faces
-        // used the same selection contract.
-        let accepted_shared = if matches!(ticket.slot, RequestSlot::Profiles) {
-            true
-        } else {
-            ticket.shared.as_ref().is_some_and(|shared| {
-                let mut app = self.app.borrow_mut();
-                app.observe_selection();
-                app.accepts_request(shared)
-            })
+        let prior_tokens = plans::held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
+        let returned_plan = plans::answer_plan_token(&answer);
+        let mutation_completed = ticket.mutation && plans::answer_mutation_completed(&answer);
+        let accepted_shared = self.accepts_shared_ticket(ticket);
+        let Some((accepted_private, busy)) = self.finish_request_ticket(ticket, mutation_completed)
+        else {
+            return;
         };
-        let (accepted_private, busy) = {
-            let mut book = self.book.borrow_mut();
-            if !book.finish(ticket) {
-                drop(book);
-                self.apply_storage_warning();
-                return;
-            }
-            if mutation_completed {
-                book.complete_mutation(ticket);
-            }
-            let accepted = book.is_current(&self.app.borrow(), ticket);
-            (accepted, book.busy())
-        };
-        if let Some(shared) = &ticket.shared {
-            let _ = self
-                .app
-                .borrow_mut()
-                .finish_request(shared, mutation_completed);
-        }
         // A completed mutation keeps its own result even if the operator moved
         // to another view while it was running. Every plan, failure and read
         // still needs both fences to match the state on screen.
         let fences_match = accepted_private && accepted_shared;
         let accepted = fences_match || (ticket.mutation && mutation_completed);
-        let approved_needs_revoke = approved_plan_needs_revoke(&answer) || !accepted;
-        let private_run_completed = run_private_completed(&answer);
+        let approved_needs_revoke = plans::approved_plan_needs_revoke(&answer) || !accepted;
+        let private_run_completed = plans::run_private_completed(&answer);
         self.app.borrow_mut().busy = busy;
         if private_run_completed && !fences_match {
             self.clear_stale_run_private(ticket, &answer);
         }
-        let refused = if accepted {
-            self.remember_plan(&answer, &ticket.selection);
-            absorb_browser_answer(
-                &mut self.app.borrow_mut(),
-                &mut self.fresh.borrow_mut(),
-                answer,
-            );
-            self.app.borrow().failure.as_deref() == Some(HttpOps::TOKEN_REFUSED)
-        } else {
-            false
+        let refused = self.absorb_answer(ticket, answer, accepted);
+        self.process_finished_revocation(ticket, revocation);
+        self.revoke_answer_plans(ticket, prior_tokens, approved_needs_revoke, returned_plan);
+        self.clear_finished_private_inputs(mutation_completed, private_run_completed, fences_match);
+        if refused {
+            self.token_refused();
+            return;
+        }
+        self.finish_answer_followup(ticket, accepted, mutation_completed);
+    }
+
+    fn accepts_shared_ticket(&self, ticket: &RequestTicket) -> bool {
+        // Ask the shared App fence before finishing its ticket. `finish_request`
+        // only reports ownership, so calling it without this check would let a
+        // stale browser answer through while still looking as if both faces
+        // used the same selection contract.
+        if matches!(ticket.slot, RequestSlot::Profiles) {
+            return true;
+        }
+        ticket.shared.as_ref().is_some_and(|shared| {
+            let mut app = self.app.borrow_mut();
+            app.observe_selection();
+            app.accepts_request(shared)
+        })
+    }
+
+    fn finish_request_ticket(
+        &self,
+        ticket: &RequestTicket,
+        mutation_completed: bool,
+    ) -> Option<(bool, bool)> {
+        let result = {
+            let mut book = self.book.borrow_mut();
+            if book.finish(ticket) {
+                if mutation_completed {
+                    book.complete_mutation(ticket);
+                }
+                Some((book.is_current(&self.app.borrow(), ticket), book.busy()))
+            } else {
+                None
+            }
         };
-        if let Some((token, failure)) = revocation {
-            self.record_revocation(token, failure);
+        let Some(result) = result else {
+            self.apply_storage_warning();
+            return None;
+        };
+        if let Some(shared) = &ticket.shared {
+            let completion = if mutation_completed {
+                RequestCompletion::MutationCompleted
+            } else {
+                RequestCompletion::Unchanged
+            };
+            let _ = self.app.borrow_mut().finish_request(shared, completion);
+        }
+        Some(result)
+    }
+
+    fn absorb_answer(&self, ticket: &RequestTicket, answer: BrowserAnswer, accepted: bool) -> bool {
+        if !accepted {
+            return false;
+        }
+        self.remember_plan(&answer, &ticket.selection);
+        absorb::absorb_browser_answer(
+            &mut self.app.borrow_mut(),
+            &mut self.fresh.borrow_mut(),
+            answer,
+        );
+        self.app.borrow().failure.as_deref() == Some(HttpOps::TOKEN_REFUSED)
+    }
+
+    fn process_finished_revocation(
+        &self,
+        ticket: &RequestTicket,
+        revocation: Option<RevocationResult>,
+    ) {
+        if let Some(revocation) = revocation {
+            self.record_revocation(revocation.token, revocation.retryable_failure);
         }
         if ticket.slot == RequestSlot::RevokePlan && self.revoke_queue_dropped.replace(false) {
             REVOKE_QUEUE_DROPPED.clone_into(&mut self.app.borrow_mut().status);
         }
-        let to_revoke = plan_tokens_to_revoke(
+    }
+
+    fn revoke_answer_plans(
+        &self,
+        ticket: &RequestTicket,
+        prior_tokens: Vec<String>,
+        approved_needs_revoke: bool,
+        returned_plan: Option<String>,
+    ) {
+        let to_revoke = plans::plan_tokens_to_revoke(
             prior_tokens,
             ticket.approved_plan_token.clone(),
             approved_needs_revoke,
@@ -1292,16 +1404,28 @@ impl EffectExecutor {
                 self.dispatch(Effect::RevokePlan { token });
             }
         }
+    }
+
+    fn clear_finished_private_inputs(
+        &self,
+        mutation_completed: bool,
+        private_run_completed: bool,
+        fences_match: bool,
+    ) {
         if mutation_completed && !private_run_completed {
             self.clear_private_inputs();
         }
         if private_run_completed && fences_match {
             self.clear_private_inputs();
         }
-        if refused {
-            self.token_refused();
-            return;
-        }
+    }
+
+    fn finish_answer_followup(
+        &self,
+        ticket: &RequestTicket,
+        accepted: bool,
+        mutation_completed: bool,
+    ) {
         self.apply_storage_warning();
         // Absorb first. A plan response can install a confirmation overlay;
         // draining a queued refresh before that step would start it underneath
@@ -1336,7 +1460,7 @@ impl EffectExecutor {
         &self,
         ticket: &RequestTicket,
         answer: &BrowserAnswer,
-    ) -> Option<(String, Option<bool>)> {
+    ) -> Option<RevocationResult> {
         let BrowserAnswer::RevokePlan { result, .. } = answer else {
             return None;
         };
@@ -1344,11 +1468,17 @@ impl EffectExecutor {
             return None;
         }
         let mut in_flight = self.in_flight_revoke.borrow_mut();
-        if in_flight.as_ref().is_none_or(|(id, _)| *id != ticket.id) {
+        if in_flight
+            .as_ref()
+            .is_none_or(|revoke| revoke.ticket_id != ticket.id)
+        {
             return None;
         }
-        let failure = result.as_ref().err().map(|error| error.retryable);
-        in_flight.take().map(|(_, token)| (token, failure))
+        let retryable_failure = result.as_ref().err().map(|error| error.retryable);
+        in_flight.take().map(|revoke| RevocationResult {
+            token: revoke.token,
+            retryable_failure,
+        })
     }
 
     fn plan_token_is_held(&self, token: &str) -> bool {
@@ -1369,15 +1499,13 @@ impl EffectExecutor {
             && app.input.is_none()
             && !matches!(
                 app.overlay,
-                spacedeck_tui::app::Overlay::Confirm { .. }
-                    | spacedeck_tui::app::Overlay::Submit
-                    | spacedeck_tui::app::Overlay::Help
+                Overlay::Confirm { .. } | Overlay::Submit | Overlay::Help
             )
     }
 
     #[cfg(all(test, target_arch = "wasm32"))]
-    pub(super) fn watch_test_completion(&self) -> futures::channel::oneshot::Receiver<()> {
-        let (sender, receiver) = futures::channel::oneshot::channel();
+    pub(super) fn watch_test_completion(&self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
         *self.test_completion.borrow_mut() = Some(sender);
         receiver
     }
@@ -1385,15 +1513,25 @@ impl EffectExecutor {
     fn remember_plan(&self, answer: &BrowserAnswer, selection: &SelectionSnapshot) {
         let mut pending = self.pending.borrow_mut();
         match answer {
-            BrowserAnswer::Run { .. } => remember_run_plan(&mut pending, answer, selection),
-            BrowserAnswer::Sync { .. } => remember_sync_plan(&mut pending, answer, selection),
-            BrowserAnswer::Submit { .. } => remember_submit_plan(&mut pending, answer, selection),
-            BrowserAnswer::Resume { .. } => remember_resume_plan(&mut pending, answer, selection),
-            BrowserAnswer::WatchStart { .. } => {
-                remember_watch_plan(&mut pending, answer, selection);
+            BrowserAnswer::Run { .. } => plans::remember_run_plan(&mut pending, answer, selection),
+            BrowserAnswer::Sync { .. } => {
+                plans::remember_sync_plan(&mut pending, answer, selection);
             }
-            BrowserAnswer::Cancel { .. } => remember_cancel_plan(&mut pending, answer, selection),
-            BrowserAnswer::Wake { .. } => remember_wake_plan(&mut pending, answer, selection),
+            BrowserAnswer::Submit { .. } => {
+                plans::remember_submit_plan(&mut pending, answer, selection);
+            }
+            BrowserAnswer::Resume { .. } => {
+                plans::remember_resume_plan(&mut pending, answer, selection);
+            }
+            BrowserAnswer::WatchStart { .. } => {
+                plans::remember_watch_plan(&mut pending, answer, selection);
+            }
+            BrowserAnswer::Cancel { .. } => {
+                plans::remember_cancel_plan(&mut pending, answer, selection);
+            }
+            BrowserAnswer::Wake { .. } => {
+                plans::remember_wake_plan(&mut pending, answer, selection);
+            }
             _ => {}
         }
     }

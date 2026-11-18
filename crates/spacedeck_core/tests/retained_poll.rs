@@ -23,6 +23,9 @@ use spacedeck_core::job::{JobId, JobMeta, JobStatus, PollReport, StateRoot};
 use spacedeck_core::launch::{LaunchSpec, PollScope, launch, poll_script};
 use spacedeck_core::manifest::RenderedCommand;
 use spacedeck_core::render::WireCommand;
+use spacedeck_core::{contract, launch as spacedeck_core_launch};
+use std::os::unix::fs::PermissionsExt;
+use std::{env, fs, process, slice, thread};
 
 const ROWS: usize = 1_000;
 const SAMPLES: usize = 5;
@@ -58,7 +61,7 @@ struct Scratch(PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -68,7 +71,7 @@ fn job_id(index: usize) -> JobId {
 
 fn meta(id: &JobId) -> JobMeta {
     JobMeta {
-        schema: spacedeck_core::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         run_id: None,
         job_id: id.clone(),
         manifest_id: None,
@@ -82,7 +85,7 @@ fn meta(id: &JobId) -> JobMeta {
         owner: "test".to_owned(),
         submitted_at: "2026-10-19T10:00:00Z".to_owned(),
         slots: Vec::new(),
-        log_cap_bytes: spacedeck_core::launch::DEFAULT_LOG_CAP_BYTES,
+        log_cap_bytes: spacedeck_core_launch::DEFAULT_LOG_CAP_BYTES,
         axes: BTreeMap::new(),
     }
 }
@@ -126,7 +129,7 @@ fn summary(mut samples: Vec<Duration>) -> (u128, u128) {
 }
 
 fn loadavg() -> String {
-    std::fs::read_to_string("/proc/loadavg")
+    fs::read_to_string("/proc/loadavg")
         .unwrap_or_default()
         .split_whitespace()
         .take(3)
@@ -149,7 +152,7 @@ fn finished_job(root: &StateRoot) -> PathBuf {
     let dir = PathBuf::from(root.job_dir(&id));
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        let report = poll(root, PollScope::Active, std::slice::from_ref(&id), None);
+        let report = poll(root, PollScope::Active, slice::from_ref(&id), None);
         let done = report
             .jobs
             .iter()
@@ -158,7 +161,7 @@ fn finished_job(root: &StateRoot) -> PathBuf {
         if done && dir.join("ended").exists() && !Path::new(&root.active_entry(&id)).exists() {
             return dir;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
     panic!("the template job did not finish");
 }
@@ -167,11 +170,11 @@ fn finished_job(root: &StateRoot) -> PathBuf {
 fn counting_path(scratch: &Path) -> (String, PathBuf) {
     let bin = scratch.join("bin");
     let counts = scratch.join("counts");
-    std::fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&bin).unwrap();
     for tool in TOOLS {
         let real = run_wire(&format!("command -v {tool}"), b"", None);
         let shim = bin.join(tool);
-        std::fs::write(
+        fs::write(
             &shim,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' {tool} >> '{}'\nexec '{}' \"$@\"\n",
@@ -180,15 +183,11 @@ fn counting_path(scratch: &Path) -> (String, PathBuf) {
             ),
         )
         .unwrap();
-        let mut permissions = std::fs::metadata(&shim).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
-        std::fs::set_permissions(&shim, permissions).unwrap();
+        let mut permissions = fs::metadata(&shim).unwrap().permissions();
+        PermissionsExt::set_mode(&mut permissions, 0o700);
+        fs::set_permissions(&shim, permissions).unwrap();
     }
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
     (path, counts)
 }
 
@@ -197,10 +196,10 @@ fn counting_path(scratch: &Path) -> (String, PathBuf) {
 fn a_poll_of_1000_retained_jobs() {
     let scratch = Scratch(
         spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-retained-poll-{}", std::process::id())),
+            .join(format!("spacedeck-retained-poll-{}", process::id())),
     );
-    let _ = std::fs::remove_dir_all(&scratch.0);
-    std::fs::create_dir_all(&scratch.0).unwrap();
+    let _ = fs::remove_dir_all(&scratch.0);
+    fs::create_dir_all(&scratch.0).unwrap();
     let root = StateRoot::new(scratch.0.join("home").to_str().unwrap(), "test-machine");
     let template = finished_job(&root);
     for index in 1..ROWS {
@@ -242,18 +241,15 @@ fn a_poll_of_1000_retained_jobs() {
     }
     let (path, counts) = counting_path(&scratch.0);
     poll(&root, PollScope::All, &[], Some(&path));
-    let mut starts = TOOLS
-        .map(|tool| (tool, 0_usize))
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
-    for line in std::fs::read_to_string(&counts).unwrap().lines() {
+    let mut starts: BTreeMap<_, _> = TOOLS.map(|tool| (tool, 0_usize)).into_iter().collect();
+    for line in fs::read_to_string(&counts).unwrap().lines() {
         *starts.get_mut(line).unwrap() += 1;
     }
     let load_after = loadavg();
 
     let (poll_median, poll_max) = summary(poll_times);
     let (reader_median, reader_max) = summary(reader_times);
-    let total = starts.values().sum::<usize>();
+    let total: usize = starts.values().sum();
     assert!(total > 0, "no tool start went through the counting shims");
     println!(
         "rows={ROWS} samples={SAMPLES} poll_all_ms(median={poll_median} max={poll_max}) \
@@ -262,6 +258,6 @@ fn a_poll_of_1000_retained_jobs() {
          cpus={} loadavg_before=[{load_before}] loadavg_after=[{load_after}]",
         total / ROWS,
         (total % ROWS) * 1_000 / ROWS,
-        std::thread::available_parallelism().map_or(0, usize::from),
+        thread::available_parallelism().map_or(0, usize::from),
     );
 }

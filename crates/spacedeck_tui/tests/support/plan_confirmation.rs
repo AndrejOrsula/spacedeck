@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use spacedeck::manifest::{JobPreview, RenderedCommand};
-use spacedeck_tui::app::{Effect, Face, Key, PendingPlan, plan_text_with_jobs};
+use spacedeck_tui::app::{Effect, Face, Key, PendingPlan};
 use spacedeck_tui::ops::SubmitRequest;
-use spacedeck_tui::{App, View};
+use spacedeck_tui::{App, View, app};
 
 #[cfg(not(target_arch = "wasm32"))]
 use ratatui::Terminal;
@@ -17,6 +17,7 @@ use ratatui::backend::TestBackend;
 use ratzilla::ratatui::Terminal;
 #[cfg(target_arch = "wasm32")]
 use ratzilla::ratatui::backend::TestBackend;
+use spacedeck_tui::view;
 
 const PRIVATE_VALUE: &str = "PRIVATE_ENV_VALUE";
 const HOSTS: usize = 8;
@@ -25,7 +26,7 @@ fn fixture() -> (App, SubmitRequest, Vec<String>) {
     let hosts: Vec<String> = (1..=HOSTS)
         .map(|index| format!("worker{index:02}"))
         .collect();
-    let jobs = hosts
+    let jobs: Vec<_> = hosts
         .iter()
         .enumerate()
         .map(|(index, _)| {
@@ -51,7 +52,7 @@ fn fixture() -> (App, SubmitRequest, Vec<String>) {
                 brace_escapes: false,
             }
         })
-        .collect::<Vec<_>>();
+        .collect();
     // A label containing `command:` must not suppress structured previews.
     let summary =
         "submit manifest \"command:plan-fixture\": 8 job(s), placed among 8 candidate host(s)"
@@ -62,7 +63,7 @@ fn fixture() -> (App, SubmitRequest, Vec<String>) {
     app.face = Face::Browser;
     app.set_pending_plan(PendingPlan::Submit(request.clone()));
     app.show_confirmation(
-        plan_text_with_jobs(&summary, &hosts, &jobs),
+        app::plan_text_with_jobs(&summary, &hosts, &jobs),
         Effect::Submit {
             manifest: "name = \"fixture\"".to_owned(),
             token: request.idempotency_token.clone(),
@@ -79,9 +80,7 @@ fn fixture() -> (App, SubmitRequest, Vec<String>) {
 /// Native reference rows, preserving spaces and the fixed viewport.
 pub fn native_rows(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal
-        .draw(|frame| spacedeck_tui::view::draw(frame, app))
-        .unwrap();
+    terminal.draw(|frame| view::draw(frame, app)).unwrap();
     let buffer = terminal.backend().buffer();
     (0..height)
         .map(|y| {

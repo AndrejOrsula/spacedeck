@@ -12,7 +12,10 @@ use clap::Args;
 use spacedeck::contract::ExitCode;
 use spacedeck::doctor::{Check, Verdict};
 
+use crate::config_file;
 use crate::error::CliError;
+use spacedeck::contract::ErrorCode;
+use spacedeck::{contract, doctor};
 
 /// Arguments for `doctor`.
 #[derive(Debug, Args)]
@@ -36,7 +39,7 @@ pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode,
     let loaded = crate::load(cli);
     let config = loaded.as_ref().ok().map(|(config, _)| config);
     let mut checks = vec![config_check(cli, &loaded)];
-    checks.extend(spacedeck::doctor::local_checks(config));
+    checks.extend(doctor::local_checks(config));
     if args.no_probe {
         checks.push(Check::ok(
             "hosts",
@@ -50,16 +53,14 @@ pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode,
             .cloned()
             .collect();
         let transport = crate::transport(config, false);
-        checks.extend(
-            spacedeck::doctor::host_checks(&transport, &hosts, config.defaults.max_concurrent)
-                .await,
-        );
+        checks
+            .extend(doctor::host_checks(&transport, &hosts, config.defaults.max_concurrent).await);
     }
 
-    let worst = spacedeck::doctor::worst(&checks);
+    let worst = doctor::worst(&checks);
     if cli.json {
         let body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": worst == Verdict::Ok,
             "command": "doctor",
             "checks": checks,
@@ -89,7 +90,7 @@ pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode,
 /// different sentence for a command line with `--config` than for a server
 /// that was handed one.
 fn config_check(cli: &crate::Cli, loaded: &Loaded) -> Check {
-    let path = crate::config_file::path(cli.config.as_deref()).map_or_else(
+    let path = config_file::path(cli.config.as_deref()).map_or_else(
         |_| "(no home directory)".to_owned(),
         |p| p.display().to_string(),
     );
@@ -110,7 +111,7 @@ fn config_check(cli: &crate::Cli, loaded: &Loaded) -> Check {
         // started and failed everywhere — while every other check on the
         // screen still answered. A file that exists and does not parse stays
         // `fail`: nothing that needs the inventory can work with it.
-        Err(error) if error.code == Some(spacedeck::contract::ErrorCode::NotFound) => {
+        Err(error) if error.code == Some(ErrorCode::NotFound) => {
             let config_flag = cli
                 .config
                 .as_ref()

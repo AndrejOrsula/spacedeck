@@ -8,14 +8,15 @@
 //! empty or relative value counts as unset, and the documented `$HOME`
 //! fallback applies, under the same rule.
 
+use std::env;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `$HOME`, when it is an absolute path; `None` when unset, empty or
 /// relative, so `~` never resolves against the working directory.
 #[must_use]
 pub fn home() -> Option<PathBuf> {
-    absolute(std::env::var_os("HOME"))
+    absolute(env::var_os("HOME"))
 }
 
 /// `path` with a leading `~` or `~/` replaced by [`home`].
@@ -30,7 +31,7 @@ pub fn expand_tilde(path: &str) -> String {
     expand_tilde_in(home().as_deref(), path)
 }
 
-fn expand_tilde_in(home: Option<&std::path::Path>, path: &str) -> String {
+fn expand_tilde_in(home: Option<&Path>, path: &str) -> String {
     let Some(home) = home else {
         return path.to_owned();
     };
@@ -48,8 +49,8 @@ fn expand_tilde_in(home: Option<&std::path::Path>, path: &str) -> String {
 #[must_use]
 pub fn config_home() -> Option<PathBuf> {
     resolve(
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
+        env::var_os("XDG_CONFIG_HOME"),
+        env::var_os("HOME"),
         ".config",
     )
 }
@@ -58,8 +59,8 @@ pub fn config_home() -> Option<PathBuf> {
 #[must_use]
 pub fn state_home() -> Option<PathBuf> {
     resolve(
-        std::env::var_os("XDG_STATE_HOME"),
-        std::env::var_os("HOME"),
+        env::var_os("XDG_STATE_HOME"),
+        env::var_os("HOME"),
         ".local/state",
     )
 }

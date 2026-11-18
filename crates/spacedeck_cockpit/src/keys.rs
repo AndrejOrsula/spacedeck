@@ -9,6 +9,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::executor::EffectExecutor;
+use web_sys::{Element, KeyboardEvent};
 
 /// Keeps the browser's own reading of a key from undoing the cockpit's.
 ///
@@ -30,12 +31,12 @@ pub(super) fn install_key_guard() -> Result<(), wasm_bindgen::JsValue> {
         return Ok(());
     };
     let callback = Closure::wrap(Box::new(move |event: web_sys::Event| {
-        let Some(key) = event.dyn_ref::<web_sys::KeyboardEvent>() else {
+        let Some(key) = event.dyn_ref::<KeyboardEvent>() else {
             return;
         };
         let in_panel = event
             .target()
-            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|target| target.dyn_into::<Element>().ok())
             .and_then(|element| element.closest("#browser-controls").ok().flatten())
             .is_some();
         if in_panel {
@@ -70,7 +71,7 @@ pub(super) fn install_document_key_listener(
         if key_handled.replace(false) {
             return;
         }
-        let Ok(event) = event.dyn_into::<web_sys::KeyboardEvent>() else {
+        let Ok(event) = event.dyn_into::<KeyboardEvent>() else {
             return;
         };
         let event: KeyEvent = event.into();

@@ -10,112 +10,95 @@ use wasm_bindgen::closure::Closure;
 
 use super::{WATCH_CLEANUP_TIMEOUT_MS, WATCH_START_TIMEOUT_MS};
 use crate::page::browser_watch_control_id;
-use crate::plans::{
-    PendingPlans, take_cancel_plan, take_resume_plan, take_run_plan, take_submit_plan,
-    take_sync_plan, take_wake_plan, take_watch_plan,
-};
+use crate::plans;
+use crate::plans::PendingPlans;
 use crate::requests::{SelectionFlags, SelectionSnapshot};
+use futures::channel::oneshot;
+use futures::future;
+use futures::future::Either;
+use spacedeck::contract::HostResult;
+use spacedeck::env::SecretEnvironment;
+use spacedeck::launch;
+use spacedeck::run::RunId;
+use spacedeck::session::Backend;
+use spacedeck::telemetry::HostSample;
+use spacedeck_tui::ops::{
+    CancelAnswer, CancelRequest, CapacityRow, CheckRow, Counted, GangWatchSnapshot, GangWatchSpec,
+    Gated, HistoryRow, JobDetail, JobListing, LedgerRow, LogChunk, ManifestInput, OpsError,
+    PlanRow, ResumeAnswer, ResumeRequest, RunAnswer, SessionListing, SubmitAnswer, SubmitRequest,
+    SyncAnswer, SyncRequest, SyncRow, SyncWatchSpec, Trends, WakeAnswer, WakeRequest,
+    WatchControlRequest, WatchHeartbeat, WatchSpec, WatchStartAnswer, WatchStartRequest,
+    WatchStatus, WatchStopped,
+};
+use std::future::Future;
 
 /// Every answer produced by the browser executor. The request identity is held
 /// outside this enum, so no result can accidentally be applied to a new row.
 pub(super) enum BrowserAnswer {
-    Fleet(
-        Result<Vec<spacedeck::telemetry::HostSample>, spacedeck_tui::ops::OpsError>,
-        spacedeck_tui::ops::Trends,
-    ),
-    Jobs(Result<spacedeck_tui::ops::JobListing, spacedeck_tui::ops::OpsError>),
+    Fleet(Result<Vec<HostSample>, OpsError>, Trends),
+    Jobs(Result<JobListing, OpsError>),
     Logs {
         job: String,
-        result: Result<spacedeck_tui::ops::LogChunk, spacedeck_tui::ops::OpsError>,
+        result: Result<LogChunk, OpsError>,
     },
-    Sessions(Result<spacedeck_tui::ops::SessionListing, spacedeck_tui::ops::OpsError>),
+    Sessions(Result<SessionListing, OpsError>),
     Peek {
         host: String,
         session: String,
-        backend: spacedeck::session::Backend,
-        result: Result<String, spacedeck_tui::ops::OpsError>,
+        backend: Backend,
+        result: Result<String, OpsError>,
     },
     Run {
-        result: Result<spacedeck_tui::ops::RunAnswer, spacedeck_tui::ops::OpsError>,
+        result: Result<RunAnswer, OpsError>,
         /// The hosts that did not run, taken from the source with the answer.
-        outcomes: Vec<spacedeck::contract::HostResult>,
+        outcomes: Vec<HostResult>,
         host_set: String,
         command: Vec<String>,
         cwd: Option<String>,
         env: Vec<String>,
     },
     Cancel {
-        result: Result<spacedeck_tui::ops::CancelAnswer, spacedeck_tui::ops::OpsError>,
+        result: Result<CancelAnswer, OpsError>,
     },
-    Ping(Result<String, spacedeck_tui::ops::OpsError>),
-    FreeSlots(
-        Result<BTreeMap<String, spacedeck_tui::ops::CapacityRow>, spacedeck_tui::ops::OpsError>,
-    ),
-    IdleGpus(Result<BTreeMap<String, usize>, spacedeck_tui::ops::OpsError>),
+    Ping(Result<String, OpsError>),
+    FreeSlots(Result<BTreeMap<String, CapacityRow>, OpsError>),
+    IdleGpus(Result<BTreeMap<String, usize>, OpsError>),
     Wake {
-        result: Result<spacedeck_tui::ops::WakeAnswer, spacedeck_tui::ops::OpsError>,
+        result: Result<WakeAnswer, OpsError>,
     },
-    Ledger(
-        Result<
-            spacedeck_tui::ops::Counted<spacedeck_tui::ops::LedgerRow>,
-            spacedeck_tui::ops::OpsError,
-        >,
-    ),
-    Checks(Result<Vec<spacedeck_tui::ops::CheckRow>, spacedeck_tui::ops::OpsError>),
+    Ledger(Result<Counted<LedgerRow>, OpsError>),
+    Checks(Result<Vec<CheckRow>, OpsError>),
     HostDetail {
         host: String,
-        result: Result<Vec<(String, String)>, spacedeck_tui::ops::OpsError>,
+        result: Result<Vec<(String, String)>, OpsError>,
     },
-    JobDetail(Result<spacedeck_tui::ops::JobDetail, spacedeck_tui::ops::OpsError>),
-    History(
-        Result<
-            spacedeck_tui::ops::Counted<spacedeck_tui::ops::HistoryRow>,
-            spacedeck_tui::ops::OpsError,
-        >,
-    ),
+    JobDetail(Result<JobDetail, OpsError>),
+    History(Result<Counted<HistoryRow>, OpsError>),
     Sync {
-        request: spacedeck_tui::ops::SyncRequest,
-        result: Result<
-            spacedeck_tui::ops::Gated<
-                spacedeck_tui::ops::SyncAnswer,
-                spacedeck_tui::ops::SyncRequest,
-            >,
-            spacedeck_tui::ops::OpsError,
-        >,
+        request: SyncRequest,
+        result: Result<Gated<SyncAnswer, SyncRequest>, OpsError>,
     },
     WatchStart {
-        request: spacedeck_tui::ops::WatchStartRequest,
-        result: Result<spacedeck_tui::ops::WatchStartAnswer, spacedeck_tui::ops::OpsError>,
+        request: WatchStartRequest,
+        result: Result<WatchStartAnswer, OpsError>,
     },
-    WatchStartUnavailable(spacedeck_tui::ops::OpsError),
-    WatchHeartbeat(Result<spacedeck_tui::ops::WatchHeartbeat, spacedeck_tui::ops::OpsError>),
-    WatchStatus(Result<spacedeck_tui::ops::WatchStatus, spacedeck_tui::ops::OpsError>),
-    WatchStop(Result<spacedeck_tui::ops::WatchStopped, spacedeck_tui::ops::OpsError>),
+    WatchStartUnavailable(OpsError),
+    WatchHeartbeat(Result<WatchHeartbeat, OpsError>),
+    WatchStatus(Result<WatchStatus, OpsError>),
+    WatchStop(Result<WatchStopped, OpsError>),
     Submit {
-        request: spacedeck_tui::ops::SubmitRequest,
-        result: Result<
-            spacedeck_tui::ops::Gated<
-                spacedeck_tui::ops::SubmitAnswer,
-                spacedeck_tui::ops::SubmitRequest,
-            >,
-            spacedeck_tui::ops::OpsError,
-        >,
+        request: SubmitRequest,
+        result: Result<Gated<SubmitAnswer, SubmitRequest>, OpsError>,
     },
     Resume {
-        result: Result<
-            spacedeck_tui::ops::Gated<
-                spacedeck_tui::ops::ResumeAnswer,
-                spacedeck_tui::ops::ResumeRequest,
-            >,
-            spacedeck_tui::ops::OpsError,
-        >,
+        result: Result<Gated<ResumeAnswer, ResumeRequest>, OpsError>,
     },
-    Plans(Result<Vec<spacedeck_tui::ops::PlanRow>, spacedeck_tui::ops::OpsError>),
+    Plans(Result<Vec<PlanRow>, OpsError>),
     RevokePlan {
-        result: Result<String, spacedeck_tui::ops::OpsError>,
-        plans: Result<Vec<spacedeck_tui::ops::PlanRow>, spacedeck_tui::ops::OpsError>,
+        result: Result<String, OpsError>,
+        plans: Result<Vec<PlanRow>, OpsError>,
     },
-    Profiles(Result<Vec<spacedeck_tui::ops::SyncRow>, spacedeck_tui::ops::OpsError>),
+    Profiles(Result<Vec<SyncRow>, OpsError>),
 }
 
 /// Cancels its browser timer on every exit, including when the operation wins.
@@ -131,12 +114,9 @@ impl Drop for BrowserTimer {
     }
 }
 
-pub(super) async fn browser_timeout<F: std::future::Future>(
-    future: F,
-    timeout_ms: i32,
-) -> Option<F::Output> {
+pub(super) async fn browser_timeout<F: Future>(future: F, timeout_ms: i32) -> Option<F::Output> {
     let window = web_sys::window()?;
-    let (send, receive) = futures::channel::oneshot::channel();
+    let (send, receive) = oneshot::channel();
     let callback = Closure::once(move || {
         let _ = send.send(());
     });
@@ -152,9 +132,9 @@ pub(super) async fn browser_timeout<F: std::future::Future>(
         _callback: callback,
     };
     futures::pin_mut!(future, receive);
-    match futures::future::select(future, receive).await {
-        futures::future::Either::Left((answer, _)) => Some(answer),
-        futures::future::Either::Right(_) => None,
+    match future::select(future, receive).await {
+        Either::Left((answer, _)) => Some(answer),
+        Either::Right(_) => None,
     }
 }
 
@@ -261,9 +241,9 @@ pub(super) async fn execute_effect(
         | Effect::Confirm { .. }
         | Effect::Yank(_)
         | Effect::ProposeHost { .. }
-        | Effect::WriteHost { .. } => BrowserAnswer::History(Err(
-            spacedeck_tui::ops::OpsError::unsupported("browser effect"),
-        )),
+        | Effect::WriteHost { .. } => {
+            BrowserAnswer::History(Err(OpsError::unsupported("browser effect")))
+        }
     }
 }
 
@@ -275,23 +255,23 @@ async fn execute_watch_gang_start(
     on: String,
     plan: bool,
 ) -> BrowserAnswer {
-    let run_id = match run_id.map(spacedeck::run::RunId::parse).transpose() {
+    let run_id = match run_id.map(RunId::parse).transpose() {
         Ok(run_id) => run_id,
         Err(error) => {
-            return BrowserAnswer::WatchStartUnavailable(spacedeck_tui::ops::OpsError::refused(
-                format!("invalid coordinated run selector: {error}"),
-            ));
+            return BrowserAnswer::WatchStartUnavailable(OpsError::refused(format!(
+                "invalid coordinated run selector: {error}"
+            )));
         }
     };
     execute_watch_start_spec(
         ops,
         context,
-        spacedeck_tui::ops::WatchSpec::Gang(spacedeck_tui::ops::GangWatchSpec {
+        WatchSpec::Gang(GangWatchSpec {
             gang_id,
             run_id,
             on,
             interval_secs: 2,
-            grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+            grace_secs: launch::DEFAULT_KILL_GRACE_SECS,
         }),
         plan,
     )
@@ -302,9 +282,7 @@ async fn execute_logs(ops: Rc<dyn FleetOps>, context: &EffectContext) -> Browser
     let Some(job) = context.log_job.clone() else {
         return BrowserAnswer::Logs {
             job: String::new(),
-            result: Err(spacedeck_tui::ops::OpsError::unsupported(
-                "no selected log job",
-            )),
+            result: Err(OpsError::unsupported("no selected log job")),
         };
     };
     let result = ops.logs(&job, context.log_offset, context.log_stderr).await;
@@ -348,7 +326,7 @@ async fn execute_confirm_run(
     env: Vec<String>,
     plan_token: String,
 ) -> BrowserAnswer {
-    if let Err(error) = take_run_plan(
+    if let Err(error) = plans::take_run_plan(
         &context.pending,
         &host_set,
         &command,
@@ -396,22 +374,18 @@ async fn execute_confirm_run(
 
 /// Decodes the canonical private entries produced by the browser Run form.
 /// Values never enter an error string or a public plan projection.
-pub(super) fn browser_environment(
-    entries: &[String],
-) -> Result<spacedeck::env::SecretEnvironment, spacedeck_tui::ops::OpsError> {
-    let assignments = entries
+pub(super) fn browser_environment(entries: &[String]) -> Result<SecretEnvironment, OpsError> {
+    let assignments: Vec<_> = entries
         .iter()
         .map(|entry| {
             entry
                 .split_once('=')
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .ok_or_else(|| {
-                    spacedeck_tui::ops::OpsError::refused(spacedeck_tui::BROWSER_ENV_INVALID)
-                })
+                .ok_or_else(|| OpsError::refused(spacedeck_tui::BROWSER_ENV_INVALID))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    spacedeck::env::SecretEnvironment::new(assignments)
-        .map_err(|_| spacedeck_tui::ops::OpsError::refused(spacedeck_tui::BROWSER_ENV_INVALID))
+        .collect::<Result<_, _>>()?;
+    SecretEnvironment::new(assignments)
+        .map_err(|_| OpsError::refused(spacedeck_tui::BROWSER_ENV_INVALID))
 }
 
 async fn execute_cancel(
@@ -419,8 +393,8 @@ async fn execute_cancel(
     context: &EffectContext,
     job: String,
 ) -> BrowserAnswer {
-    let mut request = spacedeck_tui::ops::CancelRequest::new(job);
-    match take_cancel_plan(&context.pending, &request, &context.selection) {
+    let mut request = CancelRequest::new(job);
+    match plans::take_cancel_plan(&context.pending, &request, &context.selection) {
         Ok(Some(token)) => request.plan_token = Some(token),
         Ok(None) => {}
         Err(error) => return BrowserAnswer::Cancel { result: Err(error) },
@@ -447,9 +421,9 @@ pub(super) fn wake_request(
     pending: &RefCell<PendingPlans>,
     host: String,
     selection: &SelectionSnapshot,
-) -> Result<spacedeck_tui::ops::WakeRequest, spacedeck_tui::ops::OpsError> {
-    let mut request = spacedeck_tui::ops::WakeRequest::new(host);
-    match take_wake_plan(pending, &request, selection)? {
+) -> Result<WakeRequest, OpsError> {
+    let mut request = WakeRequest::new(host);
+    match plans::take_wake_plan(pending, &request, selection)? {
         Some(token) => request.plan_token = Some(token),
         // No approved plan: this is the plan request. `W` asks the server
         // first, as the terminal cockpit does, so the confirmation is the
@@ -467,14 +441,14 @@ async fn execute_sync(
     on: Option<String>,
     plan: bool,
 ) -> BrowserAnswer {
-    let mut request = spacedeck_tui::ops::SyncRequest {
+    let mut request = SyncRequest {
         profile,
         on,
         plan_only: plan,
         plan_token: None,
     };
     if !plan {
-        match take_sync_plan(&context.pending, &request, &context.selection) {
+        match plans::take_sync_plan(&context.pending, &request, &context.selection) {
             Ok(Some(token)) => request.plan_token = Some(token),
             Ok(None) => request.plan_only = true,
             Err(error) => {
@@ -499,7 +473,7 @@ async fn execute_watch_start(
     execute_watch_start_spec(
         ops,
         context,
-        spacedeck_tui::ops::WatchSpec::Sync(spacedeck_tui::ops::SyncWatchSpec { profile, on }),
+        WatchSpec::Sync(SyncWatchSpec { profile, on }),
         plan,
     )
     .await
@@ -508,7 +482,7 @@ async fn execute_watch_start(
 async fn execute_watch_start_spec(
     ops: Rc<dyn FleetOps>,
     context: &EffectContext,
-    spec: spacedeck_tui::ops::WatchSpec,
+    spec: WatchSpec,
     plan: bool,
 ) -> BrowserAnswer {
     let Some(control_id) = context
@@ -517,11 +491,11 @@ async fn execute_watch_start_spec(
         .clone()
         .or_else(|| browser_watch_control_id().ok())
     else {
-        return BrowserAnswer::WatchStartUnavailable(spacedeck_tui::ops::OpsError::unsupported(
+        return BrowserAnswer::WatchStartUnavailable(OpsError::unsupported(
             "browser watch identity is unavailable",
         ));
     };
-    let mut request = spacedeck_tui::ops::WatchStartRequest {
+    let mut request = WatchStartRequest {
         control_id,
         spec,
         plan_only: plan,
@@ -531,7 +505,7 @@ async fn execute_watch_start_spec(
     if plan {
         context.pending.borrow_mut().watch = None;
     } else {
-        match take_watch_plan(&context.pending, &request, &context.selection) {
+        match plans::take_watch_plan(&context.pending, &request, &context.selection) {
             Ok(Some(planned)) => request = planned,
             Ok(None) => request.plan_only = true,
             Err(error) => {
@@ -545,41 +519,32 @@ async fn execute_watch_start_spec(
     let mut result = browser_timeout(ops.watch_start(&request), WATCH_START_TIMEOUT_MS)
         .await
         .unwrap_or_else(|| {
-            Err(spacedeck_tui::ops::OpsError::refused(
+            Err(OpsError::refused(
                 "watch start unconfirmed; any admitted watch will expire without heartbeats",
             ))
         });
     let invalid_started_watch = match (&result, &request.spec) {
-        (Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)), spec)
-            if started.kind != spec.kind() =>
-        {
-            true
+        (Ok(WatchStartAnswer::Started(started)), spec) if started.kind != spec.kind() => true,
+        (Ok(WatchStartAnswer::Started(started)), WatchSpec::Gang(spec)) => {
+            started.snapshot.as_ref().is_none_or(|snapshot| {
+                validate_gang_watch_snapshot(spec, snapshot, request.snapshot.as_ref()).is_err()
+            })
         }
-        (
-            Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)),
-            spacedeck_tui::ops::WatchSpec::Gang(spec),
-        ) => started.snapshot.as_ref().is_none_or(|snapshot| {
-            validate_gang_watch_snapshot(spec, snapshot, request.snapshot.as_ref()).is_err()
-        }),
         // A sync watch has no run snapshot; one in its reply is malformed.
-        (
-            Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)),
-            spacedeck_tui::ops::WatchSpec::Sync(_),
-        ) => started.snapshot.is_some(),
+        (Ok(WatchStartAnswer::Started(started)), WatchSpec::Sync(_)) => started.snapshot.is_some(),
         _ => false,
     };
     if invalid_started_watch {
-        if let Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)) = &result {
+        if let Ok(WatchStartAnswer::Started(started)) = &result {
             // A mismatched admission may already own a server watch. Stop it
             // with the request's private control identity before refusing.
-            if let Ok(control) = spacedeck_tui::ops::WatchControlRequest::new(
-                started.operation_id.clone(),
-                request.control_id.clone(),
-            ) {
+            if let Ok(control) =
+                WatchControlRequest::new(started.operation_id.clone(), request.control_id.clone())
+            {
                 let _ = browser_timeout(ops.watch_stop(&control), WATCH_CLEANUP_TIMEOUT_MS).await;
             }
         }
-        result = Err(spacedeck_tui::ops::OpsError::refused(
+        result = Err(OpsError::refused(
             "watch start returned an unexpected operation or run snapshot; request a fresh plan",
         ));
     }
@@ -587,22 +552,22 @@ async fn execute_watch_start_spec(
 }
 
 pub(super) fn validate_gang_watch_snapshot(
-    spec: &spacedeck_tui::ops::GangWatchSpec,
-    snapshot: &spacedeck_tui::ops::GangWatchSnapshot,
-    expected: Option<&spacedeck_tui::ops::GangWatchSnapshot>,
-) -> Result<(), spacedeck_tui::ops::OpsError> {
+    spec: &GangWatchSpec,
+    snapshot: &GangWatchSnapshot,
+    expected: Option<&GangWatchSnapshot>,
+) -> Result<(), OpsError> {
     if snapshot.manifest_id != spec.gang_id {
-        return Err(spacedeck_tui::ops::OpsError::refused(
+        return Err(OpsError::refused(
             "gang watch snapshot manifest changed; request a fresh plan",
         ));
     }
     if snapshot.run_id != spec.run_id {
-        return Err(spacedeck_tui::ops::OpsError::refused(
+        return Err(OpsError::refused(
             "gang watch snapshot did not match the selected coordinated run; request a fresh plan",
         ));
     }
     if expected.is_some_and(|expected| expected != snapshot) {
-        return Err(spacedeck_tui::ops::OpsError::refused(
+        return Err(OpsError::refused(
             "gang watch snapshot changed after approval; request a fresh plan",
         ));
     }
@@ -616,10 +581,7 @@ enum WatchControlAction {
     Stop,
 }
 
-fn watch_control_error(
-    action: WatchControlAction,
-    error: spacedeck_tui::ops::OpsError,
-) -> BrowserAnswer {
+fn watch_control_error(action: WatchControlAction, error: OpsError) -> BrowserAnswer {
     match action {
         WatchControlAction::Heartbeat => BrowserAnswer::WatchHeartbeat(Err(error)),
         WatchControlAction::Status => BrowserAnswer::WatchStatus(Err(error)),
@@ -633,26 +595,18 @@ async fn execute_watch_control(
     action: WatchControlAction,
 ) -> BrowserAnswer {
     let Some(operation_id) = context.selection.watch_operation.clone() else {
-        return watch_control_error(
-            action,
-            spacedeck_tui::ops::OpsError::unsupported("no backend watch is active"),
-        );
+        return watch_control_error(action, OpsError::unsupported("no backend watch is active"));
     };
     let Some(control_id) = context.selection.watch_control_id.clone() else {
         return watch_control_error(
             action,
-            spacedeck_tui::ops::OpsError::unsupported(
-                "backend watch control identity is unavailable",
-            ),
+            OpsError::unsupported("backend watch control identity is unavailable"),
         );
     };
-    let request = match spacedeck_tui::ops::WatchControlRequest::new(operation_id, control_id) {
+    let request = match WatchControlRequest::new(operation_id, control_id) {
         Ok(request) => request,
         Err(error) => {
-            return watch_control_error(
-                action,
-                spacedeck_tui::ops::OpsError::refused(error.to_string()),
-            );
+            return watch_control_error(action, OpsError::refused(error.to_string()));
         }
     };
     match action {
@@ -685,8 +639,8 @@ async fn execute_submit(
     let manifest = match browser_manifest(&manifest, inline) {
         Ok(manifest) => manifest,
         Err(error) => {
-            let request = spacedeck_tui::ops::SubmitRequest {
-                manifest: spacedeck_tui::ops::ManifestInput::Text(String::new()),
+            let request = SubmitRequest {
+                manifest: ManifestInput::Text(String::new()),
                 idempotency_token: token,
                 on,
                 drain: context.submit_drain,
@@ -701,8 +655,8 @@ async fn execute_submit(
             };
         }
     };
-    let mut request = spacedeck_tui::ops::SubmitRequest {
-        manifest: spacedeck_tui::ops::ManifestInput::Text(manifest),
+    let mut request = SubmitRequest {
+        manifest: ManifestInput::Text(manifest),
         idempotency_token: token,
         on,
         drain: context.submit_drain,
@@ -712,7 +666,7 @@ async fn execute_submit(
         content_identity: None,
     };
     if !plan {
-        match take_submit_plan(&context.pending, &mut request, &context.selection) {
+        match plans::take_submit_plan(&context.pending, &mut request, &context.selection) {
             Ok(Some(token)) => request.plan_token = Some(token),
             Ok(None) => request.plan_only = true,
             Err(error) => {
@@ -734,10 +688,10 @@ async fn execute_resume(
     run_id: Option<String>,
     on: Option<String>,
 ) -> BrowserAnswer {
-    let mut request = spacedeck_tui::ops::ResumeRequest::new(manifest);
+    let mut request = ResumeRequest::new(manifest);
     request.run_id = run_id;
     request.on = on;
-    match take_resume_plan(&context.pending, &request, &context.selection) {
+    match plans::take_resume_plan(&context.pending, &request, &context.selection) {
         Ok(Some(token)) => request.plan_token = Some(token),
         Ok(None) => request.plan_only = true,
         Err(error) => {
@@ -756,13 +710,10 @@ async fn execute_resume(
 /// (filled by typing or from a local file) is admissible — the effect's string
 /// is then a picker label, and a browser must never treat one as a path.
 #[cfg(target_arch = "wasm32")]
-pub(super) fn browser_manifest(
-    manifest: &str,
-    inline: bool,
-) -> Result<String, spacedeck_tui::ops::OpsError> {
+pub(super) fn browser_manifest(manifest: &str, inline: bool) -> Result<String, OpsError> {
     if inline {
         return if manifest.trim().is_empty() {
-            Err(spacedeck_tui::ops::OpsError::refused(
+            Err(OpsError::refused(
                 "the inline manifest is empty: i to edit it",
             ))
         } else {
@@ -780,7 +731,7 @@ pub(super) fn browser_manifest(
         // selected path. A browser must never reinterpret that string as a
         // server filesystem path; only text explicitly present in this page's
         // control is admissible.
-        Err(spacedeck_tui::ops::OpsError::refused(
+        Err(OpsError::refused(
             "enter manifest TOML in the browser manifest field or choose a file",
         ))
     } else {
@@ -789,14 +740,11 @@ pub(super) fn browser_manifest(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn browser_manifest(
-    manifest: &str,
-    inline: bool,
-) -> Result<String, spacedeck_tui::ops::OpsError> {
+pub(super) fn browser_manifest(manifest: &str, inline: bool) -> Result<String, OpsError> {
     if inline && !manifest.trim().is_empty() {
         return Ok(manifest.to_owned());
     }
-    Err(spacedeck_tui::ops::OpsError::refused(
+    Err(OpsError::refused(
         "enter manifest TOML in the browser manifest field or choose a file",
     ))
 }

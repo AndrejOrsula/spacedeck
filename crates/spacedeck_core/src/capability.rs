@@ -30,7 +30,13 @@ use serde::{Deserialize, Serialize};
 use crate::inventory::Host;
 use crate::render::WireCommand;
 #[cfg(feature = "system")]
-use crate::transport::{Transport, TransportError};
+use crate::transport::Transport;
+#[cfg(feature = "system")]
+use crate::transport::TransportError;
+use crate::{render, telemetry};
+use base64::engine::general_purpose;
+#[cfg(feature = "system")]
+use futures::future;
 
 /// The probe, as POSIX `sh`.
 ///
@@ -99,10 +105,10 @@ echo "home=$HOME"
 /// reinterpret the script.
 #[must_use]
 pub fn bootstrap_wire_command(script: &str) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    let encoded = general_purpose::STANDARD.encode(script.as_bytes());
     format!(
         "env {}={} sh -c '{}'",
-        crate::render::SCRIPT_ENV_VAR,
+        render::SCRIPT_ENV_VAR,
         encoded,
         BOOTSTRAP_DECODE_AND_RUN
     )
@@ -428,7 +434,7 @@ impl Capabilities {
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(tool) = &self.gpu_tool
-            && !crate::telemetry::gpu_tool_is_readable(tool)
+            && !telemetry::gpu_tool_is_readable(tool)
         {
             // Silence here would be a lie by omission: the host would show
             // an empty GPU column, indistinguishable from a machine that
@@ -676,7 +682,7 @@ pub async fn probe_all(
             }
         }
     });
-    futures::future::join_all(tasks).await
+    future::join_all(tasks).await
 }
 
 #[cfg(test)]

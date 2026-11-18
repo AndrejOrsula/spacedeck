@@ -1,13 +1,21 @@
 //! `spacedeck watch`: supervising a gang until it settles.
 
-use super::classify::{classify_gang_watch, classify_resume, classify_submit};
-use super::drain::{Interrupt, attach_run_id};
-use super::transfer::run_sync_hooks;
-use super::{GangWatchEvent, GangWatchSummary, WatchArgs};
+use super::classify::classify_submit;
+use super::drain::Interrupt;
+use super::{GangWatchEvent, GangWatchSummary, WatchArgs, classify, drain, transfer};
 use crate::error::CliError;
-use spacedeck::Host;
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::jobs::JobClient;
+use spacedeck::manifest::ManifestKind;
+use spacedeck::ops::{
+    GangWatchSnapshot, GangWatchSpec, ReadBounds, WatchLifecycle, WatchPolicy, WatchWorkerExit,
+};
+use spacedeck::run::RunId;
+use spacedeck::schedule::{ResumeError, SubmitError};
+use spacedeck::token::TokenAuthority;
+use spacedeck::{Host, contract, gang, launch, ops, schedule, transport};
+use std::time::Duration;
+use tokio::sync::watch;
 
 /// The `summary` that closes a `watch`.
 ///
@@ -54,7 +62,7 @@ fn gang_summary_body(
     detail: Option<&str>,
 ) -> serde_json::Value {
     let event = GangWatchEvent::Summary {
-        schema: spacedeck::contract::SCHEMA.to_owned(),
+        schema: contract::SCHEMA.to_owned(),
         ok,
         gang_id: gang_id.to_owned(),
         outcome: outcome.to_owned(),
@@ -66,7 +74,7 @@ fn gang_summary_body(
         detail: detail.map(str::to_owned),
     };
     let mut body = serde_json::json!(event);
-    attach_run_id(&mut body, run_id);
+    drain::attach_run_id(&mut body, run_id);
     body
 }
 
@@ -104,7 +112,7 @@ pub(super) fn close_failed_supervision(
 /// A worker event alone does not prove that cancellation happened; core emits
 /// the policy and cancellation outcomes separately. A fully finished gang still
 /// retains any nonzero worker result in its final summary.
-fn death_event(policy: spacedeck::gang::OnWorkerExit, survivors: usize) -> &'static str {
+fn death_event(policy: gang::OnWorkerExit, survivors: usize) -> &'static str {
     use spacedeck::gang::OnWorkerExit;
 
     match policy {
@@ -119,13 +127,13 @@ fn death_event(policy: spacedeck::gang::OnWorkerExit, survivors: usize) -> &'sta
 fn report_worker_exit(
     cli: &crate::Cli,
     gang_id: &str,
-    worker: spacedeck::ops::WatchWorkerExit,
-    policy: spacedeck::ops::WatchPolicy,
+    worker: WatchWorkerExit,
+    policy: WatchPolicy,
     run_id: Option<&str>,
 ) {
     if cli.json {
         let event = GangWatchEvent::WorkerExited {
-            schema: spacedeck::contract::SCHEMA.to_owned(),
+            schema: contract::SCHEMA.to_owned(),
             gang_id: gang_id.to_owned(),
             job_id: worker.job_id,
             host: worker.host,
@@ -134,13 +142,13 @@ fn report_worker_exit(
             policy: format!("{policy:?}"),
         };
         let mut body = serde_json::json!(event);
-        attach_run_id(&mut body, run_id);
+        drain::attach_run_id(&mut body, run_id);
         println!("{body}");
     } else {
         let policy = match policy {
-            spacedeck::ops::WatchPolicy::Kill => spacedeck::gang::OnWorkerExit::Kill,
-            spacedeck::ops::WatchPolicy::Notify => spacedeck::gang::OnWorkerExit::Notify,
-            spacedeck::ops::WatchPolicy::Ignore => spacedeck::gang::OnWorkerExit::Ignore,
+            WatchPolicy::Kill => gang::OnWorkerExit::Kill,
+            WatchPolicy::Notify => gang::OnWorkerExit::Notify,
+            WatchPolicy::Ignore => gang::OnWorkerExit::Ignore,
         };
         println!(
             "{}: rank {} on {} is {}",
@@ -173,18 +181,19 @@ pub async fn watch(
     inventory: &[Host],
 ) -> Result<ExitCode, CliError> {
     let requested_run_id = args.coordinated_run_id()?;
-    let authority = config.token_authority.as_ref().ok_or_else(|| {
-        classify_submit(&spacedeck::schedule::SubmitError::RunCoordinationRequired)
-    })?;
+    let authority = config
+        .token_authority
+        .as_ref()
+        .ok_or_else(|| classify_submit(&SubmitError::RunCoordinationRequired))?;
     let transport = crate::transport_for(cli)?;
     let client = JobClient::with_authority(&transport, authority.clone());
     // Selection and snapshot are reads before supervision starts, each under
     // the configured deadline.
-    let bounds = spacedeck::ops::ReadBounds::of(config);
-    let selected = match spacedeck::transport::within(
+    let bounds = ReadBounds::of(config);
+    let selected = match transport::within(
         &authority.locator,
         bounds.deadline,
-        spacedeck::schedule::select_coordinated_run(
+        schedule::select_coordinated_run(
             &client,
             authority,
             inventory,
@@ -195,14 +204,12 @@ pub async fn watch(
     .await
     {
         Ok(selected) => selected,
-        Err(spacedeck::schedule::ResumeError::LegacyPlacementRefused { .. })
-            if requested_run_id.is_none() =>
-        {
+        Err(ResumeError::LegacyPlacementRefused { .. }) if requested_run_id.is_none() => {
             return watch_legacy_gang(cli, args, selected_hosts, &client, bounds).await;
         }
-        Err(error) => return Err(classify_resume(error, &args.on)),
+        Err(error) => return Err(classify::classify_resume(error, &args.on)),
     };
-    if selected.record.kind != spacedeck::manifest::ManifestKind::Gang {
+    if selected.record.kind != ManifestKind::Gang {
         return Err(CliError::classified(
             format!("manifest {:?} is not a gang run", args.gang_id),
             ErrorCode::InvalidManifest,
@@ -235,18 +242,18 @@ async fn watch_legacy_gang(
     args: &WatchArgs,
     selected_hosts: &[Host],
     client: &JobClient<'_>,
-    bounds: spacedeck::ops::ReadBounds,
+    bounds: ReadBounds,
 ) -> Result<ExitCode, CliError> {
-    let spec = spacedeck::ops::GangWatchSpec {
+    let spec = GangWatchSpec {
         gang_id: args.gang_id.clone(),
         run_id: None,
         on: args.on.clone(),
         interval_secs: args.interval.max(1),
-        grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+        grace_secs: launch::DEFAULT_KILL_GRACE_SECS,
     };
-    let snapshot = spacedeck::ops::snapshot_gang_watch(client, selected_hosts, &spec, bounds)
+    let snapshot = ops::snapshot_gang_watch(client, selected_hosts, &spec, bounds)
         .await
-        .map_err(classify_gang_watch)?;
+        .map_err(classify::classify_gang_watch)?;
     watch_snapshot(
         cli,
         args,
@@ -291,7 +298,9 @@ pub(super) async fn gang_sync_after(
         note_skipped_sync_after(hooks, end.outcome);
         return;
     }
-    if let Err(error) = run_sync_hooks(cli, config, hosts_for, hooks, "sync_after", false).await {
+    if let Err(error) =
+        transfer::run_sync_hooks(cli, config, hosts_for, hooks, "sync_after", false).await
+    {
         eprintln!("spacedeck: sync_after: {error}");
     }
 }
@@ -309,7 +318,7 @@ pub(super) fn note_skipped_sync_after(hooks: &[String], outcome: &str) {
 
 /// Maps a watch's lifecycle, or its polling failure as `None`, to its end.
 fn watch_end(
-    lifecycle: Option<spacedeck::ops::WatchLifecycle>,
+    lifecycle: Option<WatchLifecycle>,
     uncertain_cancellation: bool,
     requested_cancellation: bool,
 ) -> WatchEnd {
@@ -343,21 +352,21 @@ pub(super) async fn watch_selected(
     cli: &crate::Cli,
     args: &WatchArgs,
     client: &JobClient<'_>,
-    authority: &spacedeck::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     selected_hosts: &[Host],
-    run_id: &spacedeck::run::RunId,
-    bounds: spacedeck::ops::ReadBounds,
+    run_id: &RunId,
+    bounds: ReadBounds,
     interrupt: &mut Interrupt,
 ) -> Result<WatchEnd, CliError> {
-    let spec = spacedeck::ops::GangWatchSpec {
+    let spec = GangWatchSpec {
         gang_id: args.gang_id.clone(),
         run_id: Some(run_id.clone()),
         on: args.on.clone(),
         interval_secs: args.interval.max(1),
-        grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+        grace_secs: launch::DEFAULT_KILL_GRACE_SECS,
     };
-    let snapshot = spacedeck::ops::snapshot_gang_watch_with_authority(
+    let snapshot = ops::snapshot_gang_watch_with_authority(
         client,
         authority,
         inventory,
@@ -366,7 +375,7 @@ pub(super) async fn watch_selected(
         bounds,
     )
     .await
-    .map_err(classify_gang_watch)?;
+    .map_err(classify::classify_gang_watch)?;
     watch_snapshot(cli, args, selected_hosts, client, snapshot, interrupt).await
 }
 
@@ -376,24 +385,24 @@ async fn watch_snapshot(
     args: &WatchArgs,
     hosts: &[Host],
     client: &JobClient<'_>,
-    snapshot: spacedeck::ops::GangWatchSnapshot,
+    snapshot: GangWatchSnapshot,
     interrupt: &mut Interrupt,
 ) -> Result<WatchEnd, CliError> {
     // Keep output identity independent of the snapshot moved into the watch
     // future. The closure needs this stable borrow for its full polling life.
     let selected_run_id = snapshot.run_id.clone();
-    let run_id = selected_run_id.as_ref().map(spacedeck::run::RunId::as_str);
+    let run_id = selected_run_id.as_ref().map(RunId::as_str);
     let total = snapshot.members.len();
     let policy = snapshot.policy;
-    let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+    let (cancel, mut cancelled) = watch::channel(false);
     let mut requested_cancellation = false;
     let mut uncertain_cancellation = false;
     let result = {
-        let operation = spacedeck::ops::run_gang_watch(
+        let operation = ops::run_gang_watch(
             client,
             hosts.to_vec(),
             snapshot,
-            std::time::Duration::from_secs(args.interval.max(1)),
+            Duration::from_secs(args.interval.max(1)),
             &mut cancelled,
             |event| {
                 if let Some(worker) = event.worker_exit {
@@ -422,7 +431,7 @@ async fn watch_snapshot(
     let mut detail = None;
     let lifecycle = match result {
         Ok(result) => {
-            if result.lifecycle != spacedeck::ops::WatchLifecycle::Completed {
+            if result.lifecycle != WatchLifecycle::Completed {
                 detail = Some(result.summary);
             }
             Some(result.lifecycle)
@@ -431,7 +440,7 @@ async fn watch_snapshot(
             // The sentence keeps its "gang watch polling failed" context;
             // the class is the inner failure's.
             let sentence = error.to_string();
-            let mut error = classify_gang_watch(error);
+            let mut error = classify::classify_gang_watch(error);
             error.message = sentence;
             eprintln!("spacedeck: {}", error.message);
             failure = Some(error);

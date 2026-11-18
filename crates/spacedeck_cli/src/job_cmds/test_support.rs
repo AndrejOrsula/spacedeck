@@ -1,6 +1,7 @@
 //! Fixtures shared by the job verbs' tests.
 
 use spacedeck::Host;
+use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 
 pub(super) fn test_host(name: &str) -> Host {
     Host {
@@ -29,18 +30,15 @@ pub(super) const FOLLOW_JOB_ID: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
 /// is the capability probe, so nothing gets as far as a script.
 pub(super) struct RefusingTransport;
 
-impl spacedeck::transport::Transport for RefusingTransport {
+impl Transport for RefusingTransport {
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
-            Err(spacedeck::transport::TransportError::Unreachable {
+            Err(TransportError::Unreachable {
                 host: host.name.clone(),
                 message: "connection refused".to_owned(),
             })

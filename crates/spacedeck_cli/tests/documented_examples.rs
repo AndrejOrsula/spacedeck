@@ -17,12 +17,18 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use clap::error::ErrorKind;
+use std::path::{Path, PathBuf};
+#[cfg(all(target_os = "linux", unix))]
+use std::process;
+use std::{fs, iter, mem};
+
 /// The pages whose examples are promises to a reader.
 const PAGES: [&str; 2] = ["docs/automation.md", "README.md"];
 
-fn repo_root() -> std::path::PathBuf {
+fn repo_root() -> PathBuf {
     // `CARGO_MANIFEST_DIR` is `<root>/crates/spacedeck_cli`.
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .expect("the crate lives two levels below the repository root")
@@ -50,7 +56,7 @@ fn split(line: &str) -> Vec<String> {
             started = true;
         } else if ch.is_whitespace() {
             if started || !current.is_empty() {
-                out.push(std::mem::take(&mut current));
+                out.push(mem::take(&mut current));
                 started = false;
             }
         } else {
@@ -142,8 +148,7 @@ fn documented_lines() -> Vec<(String, String)> {
     let root = repo_root();
     let mut out = Vec::new();
     for page in PAGES {
-        let text =
-            std::fs::read_to_string(root.join(page)).unwrap_or_else(|e| panic!("{page}: {e}"));
+        let text = fs::read_to_string(root.join(page)).unwrap_or_else(|e| panic!("{page}: {e}"));
         for raw in text.lines() {
             let line = raw.trim();
             let Some(rest) = line.strip_prefix("$ spacedeck") else {
@@ -223,7 +228,7 @@ fn every_documented_command_line_parses() {
             Err(error)
                 if matches!(
                     error.kind(),
-                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
                 ) => {}
             Err(error) => broken.push(format!(
                 "{page}: `spacedeck {command}` — {}",
@@ -242,7 +247,7 @@ fn every_documented_command_line_parses() {
 #[test]
 fn documented_examples_are_judged_by_the_lifting_parser() {
     let parse = |words: &[&str]| {
-        spacedeck_cli::parse_from(std::iter::once("spacedeck").chain(words.iter().copied()))
+        spacedeck_cli::parse_from(iter::once("spacedeck").chain(words.iter().copied()))
             .expect("parses")
     };
     // `--script` after the set belongs to spacedeck, not the remote command.
@@ -293,7 +298,12 @@ mod runtime_examples {
 
     use std::os::unix::fs::PermissionsExt as _;
 
+    use spacedeck_cli::schema;
     use spacedeck_cli::schema::{HumanStreamRole, Schema, Verb};
+    use std::fs::{File, FileType, OpenOptions, Permissions};
+    use std::process::ExitStatus;
+    use std::time::SystemTime;
+    use std::{env, fs, process, time};
 
     const COMMAND_TIMEOUT: Duration = Duration::from_secs(45);
     const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -332,8 +342,8 @@ mod runtime_examples {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
-            let _ = std::fs::remove_file(&self.stdout_path);
-            let _ = std::fs::remove_file(&self.stderr_path);
+            let _ = fs::remove_file(&self.stdout_path);
+            let _ = fs::remove_file(&self.stderr_path);
         }
     }
 
@@ -341,7 +351,7 @@ mod runtime_examples {
         fn new() -> Self {
             let root = spacedeck_test_support::scratch_root().join(format!(
                 "spacedeck-z3b-examples-{}-{}",
-                std::process::id(),
+                process::id(),
                 unique_suffix()
             ));
             let bin = root.join("bin");
@@ -359,8 +369,8 @@ mod runtime_examples {
             let init_ssh = root.join("init-ssh-config");
             let workflow_request = root.join("workflow-request.json");
             let workflow_lease = root.join("workflow-lease.json");
-            std::fs::create_dir_all(&root).expect("private runtime fixture root");
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            fs::create_dir_all(&root).expect("private runtime fixture root");
+            fs::set_permissions(&root, Permissions::from_mode(0o700))
                 .expect("private runtime fixture root permissions");
             for path in [
                 &home,
@@ -377,14 +387,14 @@ mod runtime_examples {
                 &root.join("data"),
                 &root.join("tmp"),
             ] {
-                std::fs::create_dir_all(path).expect("private runtime fixture directory");
+                fs::create_dir_all(path).expect("private runtime fixture directory");
                 // The coordinated-run sidecar refuses a group-writable state
                 // component, so the fixture must not inherit a umask like 002.
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                fs::set_permissions(path, Permissions::from_mode(0o700))
                     .expect("private runtime fixture directory permissions");
             }
             let source = source_dir.join("payload.txt");
-            std::fs::write(&source, "z3b local payload\n").expect("runtime source");
+            fs::write(&source, "z3b local payload\n").expect("runtime source");
             for (name, script) in [
                 ("ssh", "#!/bin/sh\nexit 97\n"),
                 ("tmux", "#!/bin/sh\nexit 0\n"),
@@ -396,9 +406,9 @@ mod runtime_examples {
                 let guard = bin.join(name);
                 super::install_executable(&guard, script);
             }
-            std::fs::write(&init_ssh, "Host z3b-ssh-example\n    HostName 127.0.0.1\n")
+            fs::write(&init_ssh, "Host z3b-ssh-example\n    HostName 127.0.0.1\n")
                 .expect("private ssh config");
-            let machine_id = std::fs::read_to_string("/etc/machine-id")
+            let machine_id = fs::read_to_string("/etc/machine-id")
                 .expect("local runtime fixture machine id")
                 .trim()
                 .to_owned();
@@ -416,13 +426,13 @@ mod runtime_examples {
                 "{config_text}[token_authority]\nlocator = \"target\"\nmachine_id = {}\nnamespace = \"z3b\"\n",
                 quote(Path::new(&machine_id))
             );
-            std::fs::write(&config, config_text).expect("private runtime config");
-            std::fs::write(
+            fs::write(&config, config_text).expect("private runtime config");
+            fs::write(
                 &manifest,
                 "[manifest]\nname = \"runtime-example\"\non = \"target\"\n\n[job]\ncommand = [\"sh\", \"-c\", \"printf runtime-job\\\\n\"]\n",
             )
             .expect("runtime manifest");
-            std::fs::write(
+            fs::write(
                 &cancel_manifest,
                 "[manifest]\nname = \"runtime-cancel\"\non = \"target\"\n\n[job]\ncommand = [\"sleep\", \"5\"]\n",
             )
@@ -468,7 +478,7 @@ mod runtime_examples {
         }
 
         fn spawn(&self, args: &[String]) -> Spawned {
-            let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+            let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
             let feature_bin = Path::new("/tmp/spacedeck-features-btnzcb8y/bin");
             let path = if feature_bin.is_dir() {
                 format!(
@@ -483,12 +493,12 @@ mod runtime_examples {
             let output_id = unique_suffix();
             let stdout_path = self.root.join(format!("child-{output_id}.stdout"));
             let stderr_path = self.root.join(format!("child-{output_id}.stderr"));
-            let stdout = std::fs::OpenOptions::new()
+            let stdout = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&stdout_path)
                 .expect("create bounded child stdout file");
-            let stderr = std::fs::OpenOptions::new()
+            let stderr = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&stderr_path)
@@ -503,7 +513,7 @@ mod runtime_examples {
                 .env("HOME", &self.home)
                 .env(
                     "USER",
-                    std::env::var("USER").unwrap_or_else(|_| "fixture".to_owned()),
+                    env::var("USER").unwrap_or_else(|_| "fixture".to_owned()),
                 )
                 .env("LANG", "C")
                 .env("PATH", path)
@@ -538,7 +548,7 @@ mod runtime_examples {
 
         fn active_jobs(&self) -> Vec<String> {
             fn visit(path: &Path, jobs: &mut Vec<String>) {
-                let Ok(entries) = std::fs::read_dir(path) else {
+                let Ok(entries) = fs::read_dir(path) else {
                     return;
                 };
                 for entry in entries.flatten() {
@@ -548,12 +558,12 @@ mod runtime_examples {
                     };
                     if file_type.is_dir() {
                         if entry.file_name() == "active" {
-                            if let Ok(active) = std::fs::read_dir(&entry_path) {
+                            if let Ok(active) = fs::read_dir(&entry_path) {
                                 jobs.extend(active.flatten().filter_map(|entry| {
                                     entry
                                         .file_type()
                                         .ok()
-                                        .filter(std::fs::FileType::is_file)
+                                        .filter(FileType::is_file)
                                         .map(|_| entry.file_name().to_string_lossy().into_owned())
                                 }));
                             }
@@ -621,37 +631,37 @@ mod runtime_examples {
             // Cancel those private jobs before removing their marker root;
             // every cleanup command and poll has its own finite deadline.
             let clean = self.cleanup_active_jobs();
-            if std::thread::panicking() || !clean {
+            if thread::panicking() || !clean {
                 eprintln!(
                     "retained failed documented-example fixture: {}",
                     self.root.display()
                 );
             } else {
-                let _ = std::fs::remove_dir_all(&self.root);
+                let _ = fs::remove_dir_all(&self.root);
             }
         }
     }
 
     fn unique_suffix() -> u128 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .expect("clock before epoch")
             .as_nanos()
     }
 
     fn read_child_file(path: &Path) -> Vec<u8> {
-        let file = std::fs::File::open(path).expect("read child output file");
+        let file = File::open(path).expect("read child output file");
         let mut bounded = file.take((MAX_CHILD_OUTPUT + 1) as u64);
         let mut bytes = Vec::new();
         bounded.read_to_end(&mut bytes).expect("read child output");
         bytes
     }
 
-    fn finish_child(status: std::process::ExitStatus, spawned: Spawned, _label: &str) -> Output {
+    fn finish_child(status: ExitStatus, spawned: Spawned, _label: &str) -> Output {
         let stdout = read_child_file(&spawned.stdout_path);
         let stderr = read_child_file(&spawned.stderr_path);
-        let _ = std::fs::remove_file(&spawned.stdout_path);
-        let _ = std::fs::remove_file(&spawned.stderr_path);
+        let _ = fs::remove_file(&spawned.stdout_path);
+        let _ = fs::remove_file(&spawned.stderr_path);
         drop(spawned);
         Output {
             status,
@@ -669,12 +679,12 @@ mod runtime_examples {
     fn output_exceeded(spawned: &Spawned) -> bool {
         [&spawned.stdout_path, &spawned.stderr_path]
             .into_iter()
-            .filter_map(|path| std::fs::metadata(path).ok())
+            .filter_map(|path| fs::metadata(path).ok())
             .any(|metadata| metadata.len() > MAX_CHILD_OUTPUT as u64)
     }
 
     fn checked_child_output(
-        status: std::process::ExitStatus,
+        status: ExitStatus,
         spawned: Spawned,
         label: &str,
     ) -> Result<Output, WaitFailure> {
@@ -802,9 +812,11 @@ mod runtime_examples {
         assert!(!output.status.success(), "{name} unexpectedly succeeded");
         if machine {
             let values = json_lines(&output.stdout);
-            assert_eq!(values.len(), 1, "{name} refusal must be one JSON answer");
-            assert_eq!(values[0]["ok"], false, "{name}: {values:?}");
-            assert_eq!(values[0]["command"], name, "{name}: {values:?}");
+            let [value] = values.as_slice() else {
+                panic!("{name} refusal must be one JSON answer: {values:?}");
+            };
+            assert_eq!(value["ok"], false, "{name}: {values:?}");
+            assert_eq!(value["command"], name, "{name}: {values:?}");
             assert!(
                 output.stderr.is_empty(),
                 "{name} leaked diagnostics: {stderr:?}"
@@ -882,7 +894,7 @@ mod runtime_examples {
             .as_str()
             .expect("workflow query boot id");
         let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        std::fs::write(
+        fs::write(
             &fixture.workflow_request,
             serde_json::json!({
                 "machine_id": machine_id,
@@ -898,7 +910,7 @@ mod runtime_examples {
             .to_string(),
         )
         .expect("workflow request");
-        std::fs::write(
+        fs::write(
             &fixture.workflow_lease,
             serde_json::json!({
                 "host": "target",
@@ -978,7 +990,7 @@ mod runtime_examples {
     #[test]
     fn documented_examples_execute_with_declared_streams_on_private_local_fixture() {
         let fixture = Fixture::new();
-        let schema = spacedeck_cli::schema::current();
+        let schema = schema::current();
         let mut seen = BTreeSet::new();
 
         let mark = |seen: &mut BTreeSet<String>, name: &str| {
@@ -1083,7 +1095,7 @@ mod runtime_examples {
         mark(&mut seen, "tail");
         let tail_args = vec![
             "tail".to_owned(),
-            finished_job.clone(),
+            finished_job,
             "--on".to_owned(),
             "target".to_owned(),
         ];
@@ -1144,7 +1156,7 @@ mod runtime_examples {
         let fetch_output = fixture.command(&fetch_args);
         assert_stream(&schema, "fetch", &fetch_args, &fetch_output, true);
         assert_eq!(
-            std::fs::read_to_string(fixture.pulled.join("payload.txt")).expect("fetched payload"),
+            fs::read_to_string(fixture.pulled.join("payload.txt")).expect("fetched payload"),
             "z3b local payload\n"
         );
 
@@ -1516,14 +1528,14 @@ mod runtime_examples {
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
 /// the real tool instead.
-fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+fn install_executable(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
     let path = path.as_ref();
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = process::Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -1535,6 +1547,6 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

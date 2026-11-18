@@ -1,21 +1,18 @@
-use super::{
-    Catalog, Entry, Origin, Scope, discover_read_sites, is_env_read, load_catalog, read_sites_in,
-    reconcile,
-};
+use super::{Catalog, Entry, Origin, Scope};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
 fn the_catalog_and_the_code_agree() {
     // This is the generator's whole contract, and it is cheaper to see it
     // fail here than in CI's `--mode check`.
-    let catalog = load_catalog().unwrap();
-    let sites = discover_read_sites().unwrap();
-    reconcile(&catalog, &sites).expect("the environment catalog has drifted from the code");
+    let catalog = super::load_catalog().unwrap();
+    let sites = super::discover_read_sites().unwrap();
+    super::reconcile(&catalog, &sites).expect("the environment catalog has drifted from the code");
 }
 
 #[test]
 fn the_scan_finds_the_configuration_variable() {
-    let sites = discover_read_sites().unwrap();
+    let sites = super::discover_read_sites().unwrap();
     assert!(
         sites.contains_key("SPACEDECK_CONFIG"),
         "the walk missed a variable the CLI demonstrably reads: {:?}",
@@ -30,7 +27,7 @@ fn a_variable_read_but_uncatalogued_stops_the_run() {
     };
     let mut sites = BTreeMap::new();
     sites.insert("SPACEDECK_NEW".to_owned(), BTreeSet::new());
-    let error = reconcile(&catalog, &sites).unwrap_err();
+    let error = super::reconcile(&catalog, &sites).unwrap_err();
     assert!(
         error.to_string().contains("SPACEDECK_NEW"),
         "the message must name the variable: {error}"
@@ -49,7 +46,7 @@ fn a_catalogued_variable_nothing_reads_stops_the_run() {
             declared_by: None,
         },
     );
-    let error = reconcile(&Catalog { vars }, &BTreeMap::new()).unwrap_err();
+    let error = super::reconcile(&Catalog { vars }, &BTreeMap::new()).unwrap_err();
     assert!(
         error.to_string().contains("no `env::var` call reads it"),
         "{error}"
@@ -65,18 +62,18 @@ fn the_walk_recognises_every_spelling_of_the_call() {
         "env::var_os",
     ] {
         let path: syn::Path = syn::parse_str(spelling).unwrap();
-        assert!(is_env_read(&path), "{spelling} was not recognised");
+        assert!(super::is_env_read(&path), "{spelling} was not recognised");
     }
     for other in ["std::fs::read", "var", "some::var"] {
         let path: syn::Path = syn::parse_str(other).unwrap();
-        assert!(!is_env_read(&path), "{other} was wrongly recognised");
+        assert!(!super::is_env_read(&path), "{other} was wrongly recognised");
     }
 }
 
 #[test]
 fn a_non_literal_variable_name_is_refused_rather_than_skipped() {
     let source = "fn f(k: &str) { let _ = std::env::var(k); }";
-    let error = read_sites_in(source, "fake.rs").unwrap_err();
+    let error = super::read_sites_in(source, "fake.rs").unwrap_err();
     assert!(
         error.to_string().contains("a variable expression"),
         "a computed variable name must be reported, not quietly dropped: {error}"
@@ -101,7 +98,7 @@ fn dynamic_marker_scopes_free_impl_trait_functions_and_closures() {
             fn trait_read(k: &str) { let _ = std::env::var(k); }
         }
         ";
-    assert!(read_sites_in(source, "fake.rs").is_ok());
+    assert!(super::read_sites_in(source, "fake.rs").is_ok());
 }
 
 #[test]
@@ -112,7 +109,7 @@ fn module_and_parent_function_markers_do_not_exempt_sibling_or_nested_functions(
         "/// env-catalog: names come from configuration\nfn marked(k: &str) { let _ = std::env::var(k); }\nfn sibling(k: &str) { let _ = std::env::var(k); }",
     ] {
         assert!(
-            read_sites_in(source, "fake.rs").is_err(),
+            super::read_sites_in(source, "fake.rs").is_err(),
             "unmarked function scope was exempted: {source}"
         );
     }

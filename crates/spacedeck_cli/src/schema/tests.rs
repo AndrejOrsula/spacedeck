@@ -5,6 +5,8 @@ use super::{
     Schema,
 };
 use clap::{CommandFactory, Parser as _};
+use spacedeck::ops::{FleetErrorKind, JobLookupEvidence, JobLookupFailure};
+use std::collections::BTreeSet;
 
 #[test]
 fn there_is_one_verb_per_line_of_help() {
@@ -65,7 +67,7 @@ fn output_kind_table_is_exhaustive_and_agrees_with_each_verb() {
             .values()
             .all(|description| !description.meaning.is_empty())
     );
-    let mut used = std::collections::BTreeSet::new();
+    let mut used = BTreeSet::new();
     for verb in schema.leaves() {
         let output = verb.output.as_ref().unwrap();
         used.insert(output.kind.description().0);
@@ -558,13 +560,13 @@ fn the_error_shape_names_every_optional_field_a_failure_can_carry() {
 
 #[test]
 fn lookup_error_schema_properties_match_serialized_evidence() {
-    let evidence = spacedeck::ops::JobLookupEvidence {
+    let evidence = JobLookupEvidence {
         queried: 1,
         answered: 0,
         failed: 1,
-        failures: vec![spacedeck::ops::JobLookupFailure {
+        failures: vec![JobLookupFailure {
             host: "builder".to_owned(),
-            kind: spacedeck::ops::FleetErrorKind::Transport,
+            kind: FleetErrorKind::Transport,
             retryable: true,
             message: "connection timed out".to_owned(),
             truncated: false,

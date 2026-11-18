@@ -2,9 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use spacedeck_tui::{App, Effect, View};
+use spacedeck_tui::{App, Effect, RequestAccess, View};
 
 use super::MAX_IN_FLIGHT;
+use futures::future::AbortHandle;
+use spacedeck_tui::app;
+use spacedeck_tui::app::{Input, InputKind, Overlay, OverlayKind, RequestKind, RunField};
+use spacedeck_tui::ops::WatchControlId;
 
 /// A request class. One request per class is enough to keep a slow browser
 /// tab bounded while still allowing a fleet sweep, a job sweep and one detail
@@ -106,6 +110,15 @@ impl SelectionFlags {
     }
 }
 
+/// The selected terminal session's host and name.
+#[derive(Clone, PartialEq, Eq)]
+struct SessionIdentity {
+    /// The host running the session.
+    host: String,
+    /// The session name on that host.
+    name: String,
+}
+
 /// The state a response was looking at when it was started.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct SelectionSnapshot {
@@ -113,12 +126,12 @@ pub(super) struct SelectionSnapshot {
     filter: String,
     host: Option<String>,
     job: Option<String>,
-    session: Option<(String, String)>,
+    session: Option<SessionIdentity>,
     profile: Option<String>,
     sync_on: Option<String>,
     plan: Option<String>,
     pub(super) watch_operation: Option<String>,
-    pub(super) watch_control_id: Option<spacedeck_tui::ops::WatchControlId>,
+    pub(super) watch_control_id: Option<WatchControlId>,
     log_job: Option<String>,
     log_offset: u64,
     log_generation: u64,
@@ -138,8 +151,8 @@ pub(super) struct SelectionSnapshot {
     pub(super) run_env: String,
     pub(super) submit_token: String,
     pub(super) submit_text: String,
-    pub(super) input: Option<spacedeck_tui::app::Input>,
-    pub(super) overlay: spacedeck_tui::app::OverlayKind,
+    pub(super) input: Option<Input>,
+    pub(super) overlay: OverlayKind,
 }
 
 impl SelectionSnapshot {
@@ -149,9 +162,10 @@ impl SelectionSnapshot {
             filter: app.filter.clone(),
             host: app.selected_host().map(|host| host.host.clone()),
             job: app.selected_job().map(|job| job.id.clone()),
-            session: app
-                .selected_session()
-                .map(|session| (session.host.clone(), session.name.clone())),
+            session: app.selected_session().map(|session| SessionIdentity {
+                host: session.host.clone(),
+                name: session.name.clone(),
+            }),
             profile: app.selected_profile().map(|profile| profile.name.clone()),
             sync_on: app.sync_on.clone(),
             plan: app
@@ -181,15 +195,11 @@ impl SelectionSnapshot {
             submit_text: app.submit_text.clone(),
             input: app.input.clone(),
             overlay: match app.overlay {
-                spacedeck_tui::app::Overlay::None => spacedeck_tui::app::OverlayKind::None,
-                spacedeck_tui::app::Overlay::Help => spacedeck_tui::app::OverlayKind::Help,
-                spacedeck_tui::app::Overlay::Confirm { .. } => {
-                    spacedeck_tui::app::OverlayKind::Confirm
-                }
-                spacedeck_tui::app::Overlay::Detail { .. } => {
-                    spacedeck_tui::app::OverlayKind::Detail
-                }
-                spacedeck_tui::app::Overlay::Submit => spacedeck_tui::app::OverlayKind::Submit,
+                Overlay::None => OverlayKind::None,
+                Overlay::Help => OverlayKind::Help,
+                Overlay::Confirm { .. } => OverlayKind::Confirm,
+                Overlay::Detail { .. } => OverlayKind::Detail,
+                Overlay::Submit => OverlayKind::Submit,
             },
         }
     }
@@ -203,10 +213,9 @@ impl SelectionSnapshot {
         if self.input.as_ref().is_some_and(|input| {
             matches!(
                 &input.kind,
-                spacedeck_tui::app::InputKind::Run(
-                    spacedeck_tui::app::RunField::Cwd | spacedeck_tui::app::RunField::Env
-                ) | spacedeck_tui::app::InputKind::SubmitToken
-                    | spacedeck_tui::app::InputKind::SubmitText
+                InputKind::Run(RunField::Cwd | RunField::Env)
+                    | InputKind::SubmitToken
+                    | InputKind::SubmitText
             )
         }) {
             self.input = None;
@@ -221,10 +230,10 @@ impl SelectionSnapshot {
         let mut env = self.run_env.as_str();
         if let Some(input) = &self.input {
             match &input.kind {
-                spacedeck_tui::app::InputKind::Run(spacedeck_tui::app::RunField::Cwd) => {
+                InputKind::Run(RunField::Cwd) => {
                     cwd = input.buffer.as_str();
                 }
-                spacedeck_tui::app::InputKind::Run(spacedeck_tui::app::RunField::Env) => {
+                InputKind::Run(RunField::Env) => {
                     env = input.buffer.as_str();
                 }
                 _ => {}
@@ -358,7 +367,7 @@ pub(super) struct RequestTicket {
     /// Keeping it here makes native and browser completions use the same
     /// selection/mutation contract; the private fields above add the browser's
     /// bounded queue and are directly unit-tested in this crate.
-    pub(super) shared: Option<spacedeck_tui::app::RequestTicket>,
+    pub(super) shared: Option<app::RequestTicket>,
 }
 
 /// Browser request bookkeeping. It is deliberately separate from `App::busy`:
@@ -366,7 +375,7 @@ pub(super) struct RequestTicket {
 pub(super) struct RequestBook {
     next_id: u64,
     pub(super) active: BTreeMap<RequestSlot, RequestTicket>,
-    abort_handles: BTreeMap<RequestSlot, futures::future::AbortHandle>,
+    abort_handles: BTreeMap<RequestSlot, AbortHandle>,
     pub(super) deferred: BTreeMap<RequestSlot, Effect>,
     last_selection: Option<SelectionSnapshot>,
     selection_generations: BTreeMap<RequestSlot, u64>,
@@ -423,8 +432,9 @@ impl RequestBook {
         &mut self,
         app: &App,
         slot: RequestSlot,
-        mutation: bool,
+        access: RequestAccess,
     ) -> Option<RequestTicket> {
+        let mutation = matches!(access, RequestAccess::Mutating);
         let selection = self.observe(app);
         let reads = self
             .active
@@ -466,15 +476,11 @@ impl RequestBook {
     }
 
     pub(super) fn defer(&mut self, effect: Effect) {
-        let slot = request_kind(&effect).0;
+        let slot = request_kind(&effect).slot;
         self.deferred.insert(slot, effect);
     }
 
-    pub(super) fn attach_abort(
-        &mut self,
-        ticket: &RequestTicket,
-        handle: futures::future::AbortHandle,
-    ) -> bool {
+    pub(super) fn attach_abort(&mut self, ticket: &RequestTicket, handle: AbortHandle) -> bool {
         let Some(current) = self.active.get(&ticket.slot) else {
             return false;
         };
@@ -507,7 +513,7 @@ impl RequestBook {
     pub(super) fn attach_shared(
         &mut self,
         ticket: &RequestTicket,
-        shared: spacedeck_tui::app::RequestTicket,
+        shared: app::RequestTicket,
     ) -> bool {
         let Some(current) = self.active.get_mut(&ticket.slot) else {
             return false;
@@ -552,9 +558,9 @@ impl RequestBook {
         !self.active.is_empty()
     }
 
-    pub(super) fn forget(&mut self) -> (Vec<RequestTicket>, Vec<futures::future::AbortHandle>) {
+    pub(super) fn forget(&mut self) -> (Vec<RequestTicket>, Vec<AbortHandle>) {
         self.enabled = false;
-        let mut active = self.active.values().cloned().collect::<Vec<_>>();
+        let mut active: Vec<_> = self.active.values().cloned().collect();
         for ticket in &mut active {
             ticket.selection.clear_private();
             ticket.selection.watch_operation = None;
@@ -610,50 +616,104 @@ pub(super) fn effect_contains_private_input(effect: &Effect) -> bool {
     }
 }
 
-pub(super) fn request_kind(effect: &Effect) -> (RequestSlot, bool) {
+/// The request slot and access classification for an [`Effect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RequestKindInfo {
+    /// The slot that bounds concurrency for this request.
+    pub(super) slot: RequestSlot,
+    /// Whether the request can change server-side state.
+    pub(super) access: RequestAccess,
+}
+
+pub(super) fn request_kind(effect: &Effect) -> RequestKindInfo {
+    basic_read_kind(effect)
+        .or_else(|| detail_read_kind(effect))
+        .or_else(|| auxiliary_read_kind(effect))
+        .or_else(|| plan_request_kind(effect))
+        .or_else(|| mutating_action_kind(effect))
+        .unwrap_or(RequestKindInfo {
+            slot: RequestSlot::Action,
+            access: RequestAccess::ReadOnly,
+        })
+}
+
+fn basic_read_kind(effect: &Effect) -> Option<RequestKindInfo> {
+    let slot = match effect {
+        Effect::RefreshFleet => RequestSlot::Fleet,
+        Effect::RefreshJobs => RequestSlot::Jobs,
+        Effect::FetchLogs => RequestSlot::Logs,
+        Effect::RefreshSessions => RequestSlot::Sessions,
+        _ => return None,
+    };
+    Some(read_request(slot))
+}
+
+fn detail_read_kind(effect: &Effect) -> Option<RequestKindInfo> {
+    let slot = match effect {
+        Effect::HostDetail { .. } => RequestSlot::HostDetail,
+        Effect::JobDetail { .. } => RequestSlot::JobDetail,
+        Effect::Peek { .. } => RequestSlot::Peek,
+        Effect::History => RequestSlot::History,
+        Effect::Plans => RequestSlot::Plans,
+        Effect::Ping { .. } => RequestSlot::Ping,
+        _ => return None,
+    };
+    Some(read_request(slot))
+}
+
+fn auxiliary_read_kind(effect: &Effect) -> Option<RequestKindInfo> {
+    let slot = match effect {
+        Effect::FreeSlots => RequestSlot::FreeSlots,
+        Effect::IdleGpus => RequestSlot::IdleGpus,
+        Effect::Ledger => RequestSlot::Ledger,
+        Effect::Checks => RequestSlot::Checks,
+        Effect::RevokePlan { .. } => RequestSlot::RevokePlan,
+        _ => return None,
+    };
+    Some(read_request(slot))
+}
+
+fn plan_request_kind(effect: &Effect) -> Option<RequestKindInfo> {
+    let plan = match effect {
+        Effect::Sync { plan, .. }
+        | Effect::Submit { plan, .. }
+        | Effect::WatchStart { plan, .. }
+        | Effect::WatchGangStart { plan, .. } => *plan,
+        _ => return None,
+    };
+    Some(if plan {
+        read_request(RequestSlot::Preview)
+    } else {
+        RequestKindInfo {
+            slot: RequestSlot::Action,
+            access: RequestAccess::Mutating,
+        }
+    })
+}
+
+fn mutating_action_kind(effect: &Effect) -> Option<RequestKindInfo> {
     match effect {
-        Effect::RefreshFleet => (RequestSlot::Fleet, false),
-        Effect::RefreshJobs => (RequestSlot::Jobs, false),
-        Effect::FetchLogs => (RequestSlot::Logs, false),
-        Effect::RefreshSessions => (RequestSlot::Sessions, false),
-        Effect::HostDetail { .. } => (RequestSlot::HostDetail, false),
-        Effect::JobDetail { .. } => (RequestSlot::JobDetail, false),
-        Effect::Peek { .. } => (RequestSlot::Peek, false),
-        Effect::History => (RequestSlot::History, false),
-        Effect::Plans => (RequestSlot::Plans, false),
-        Effect::Ping { .. } => (RequestSlot::Ping, false),
-        Effect::FreeSlots => (RequestSlot::FreeSlots, false),
-        Effect::IdleGpus => (RequestSlot::IdleGpus, false),
-        Effect::Ledger => (RequestSlot::Ledger, false),
-        Effect::Checks => (RequestSlot::Checks, false),
         Effect::Run { .. }
         | Effect::ConfirmRun { .. }
         | Effect::Cancel { .. }
         | Effect::Wake { .. }
-        | Effect::Sync { plan: false, .. }
-        | Effect::Submit { plan: false, .. }
-        | Effect::WatchStart { plan: false, .. }
-        | Effect::WatchGangStart { plan: false, .. }
         | Effect::WatchStop
-        | Effect::Resume { .. } => (RequestSlot::Action, true),
-        Effect::RevokePlan { .. } => (RequestSlot::RevokePlan, false),
-        Effect::Sync { plan: true, .. }
-        | Effect::Submit { plan: true, .. }
-        | Effect::WatchStart { plan: true, .. }
-        | Effect::WatchGangStart { plan: true, .. } => (RequestSlot::Preview, false),
-        Effect::WatchHeartbeat
-        | Effect::WatchStatus
-        | Effect::None
-        | Effect::Quit
-        | Effect::Exec { .. }
-        | Effect::Confirm { .. }
-        | Effect::Yank(_)
-        | Effect::ProposeHost { .. }
-        | Effect::WriteHost { .. } => (RequestSlot::Action, false),
+        | Effect::Resume { .. } => Some(RequestKindInfo {
+            slot: RequestSlot::Action,
+            access: RequestAccess::Mutating,
+        }),
+        _ => None,
     }
 }
 
-pub(super) fn shared_request_kind(slot: RequestSlot) -> spacedeck_tui::app::RequestKind {
+fn read_request(slot: RequestSlot) -> RequestKindInfo {
+    RequestKindInfo {
+        slot,
+        access: RequestAccess::ReadOnly,
+    }
+}
+
+pub(super) fn shared_request_kind(slot: RequestSlot) -> RequestKind {
     use spacedeck_tui::app::RequestKind;
 
     match slot {

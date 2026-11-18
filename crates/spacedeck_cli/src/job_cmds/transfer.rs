@@ -1,10 +1,16 @@
 //! `spacedeck sync`, `copy` and `fetch`: profile transfers, sync hooks and watch streams.
 
-use super::classify::{attach_class, classify_sync};
-use super::{CopyArgs, FetchArgs, Placement, SyncArgs, expand_tilde};
+use super::classify::classify_sync;
+use super::{CopyArgs, FetchArgs, Placement, SyncArgs, classify};
 use crate::error::CliError;
-use spacedeck::Host;
 use spacedeck::contract::{ErrorCode, ExitCode};
+use spacedeck::ssh::SshConfigFile;
+use spacedeck::sync::{
+    DeletionPreview, Direction, SyncCancellation, SyncError, SyncProfile, Transfer, TransferOutcome,
+};
+use spacedeck::{Host, contract, ssh, sync};
+use std::path::{Path, PathBuf};
+use tokio::signal;
 
 /// `spacedeck copy`: a push with no profile behind it.
 ///
@@ -25,7 +31,7 @@ pub async fn copy(
     let (destination, sources) = paths
         .split_last()
         .ok_or_else(|| "copy needs at least one source and a destination".to_owned())?;
-    let mut profile = spacedeck::sync::SyncProfile::copy(on, sources.to_vec(), destination);
+    let mut profile = SyncProfile::copy(on, sources.to_vec(), destination);
     profile.exclude.clone_from(&args.exclude);
     profile.mkpath = args.mkpath;
     transfer_once(cli, "copy", &profile, on, args.plan, config, hosts_for).await
@@ -43,7 +49,7 @@ pub async fn fetch(
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, CliError>,
 ) -> Result<(ExitCode, Placement), CliError> {
     let (on, remote, into) = args.target()?;
-    let mut profile = spacedeck::sync::SyncProfile::fetch(on, remote, into);
+    let mut profile = SyncProfile::fetch(on, remote, into);
     profile.exclude.clone_from(&args.exclude);
     transfer_once(cli, "fetch", &profile, on, args.plan, config, hosts_for).await
 }
@@ -56,7 +62,7 @@ pub async fn fetch(
 async fn transfer_once(
     cli: &crate::Cli,
     verb: &str,
-    profile: &spacedeck::sync::SyncProfile,
+    profile: &SyncProfile,
     expression: &str,
     plan: bool,
     config: &spacedeck::Config,
@@ -139,8 +145,8 @@ pub async fn sync(
 fn valid_profile<'c>(
     config: &'c spacedeck::Config,
     name: &str,
-) -> Result<(&'c spacedeck::sync::SyncProfile, String), spacedeck::sync::SyncError> {
-    let profile = spacedeck::sync::lookup(&config.sync, name)?;
+) -> Result<(&'c SyncProfile, String), SyncError> {
+    let profile = sync::lookup(&config.sync, name)?;
     profile.validate(name)?;
     let expression = profile.host_set(name)?;
     Ok((profile, expression))
@@ -185,16 +191,18 @@ async fn watch_profile(
     cli: &crate::Cli,
     args: &SyncArgs,
     config: &spacedeck::Config,
-    profile: &spacedeck::sync::SyncProfile,
+    profile: &SyncProfile,
     hosts: &[Host],
 ) -> Result<ExitCode, CliError> {
-    use spacedeck::sync::{self, Direction};
+    use spacedeck::sync;
+    use spacedeck::sync::Direction;
 
     if profile.direction != Direction::Push {
         // A pull watch would mean watching a remote filesystem, which needs
         // something running there — and nothing runs on a target.
         return Err(CliError::usage(
-            "--watch works on push profiles only: watching a remote tree would need an agent on it",
+            "--watch works on push profiles only: watching a remote tree would need an agent on it"
+                .to_owned(),
         ));
     }
     // `--plan` is a one-shot dry run. Starting the watcher first would
@@ -213,10 +221,10 @@ async fn watch_profile(
         .await?;
         return Ok(code);
     }
-    let paths: Vec<std::path::PathBuf> = profile
+    let paths: Vec<PathBuf> = profile
         .sources
         .iter()
-        .map(|s| std::path::PathBuf::from(expand_tilde(s)))
+        .map(|s| PathBuf::from(super::expand_tilde(s)))
         .collect();
     if !cli.json {
         eprintln!(
@@ -262,7 +270,7 @@ async fn watch_profile(
     }));
     let (interrupted, result) = tokio::select! {
         result = &mut watch => (false, result),
-        signal = tokio::signal::ctrl_c() => {
+        signal = signal::ctrl_c() => {
             let signal_error = signal.err().map(|error| sync::SyncError::NotRunnable {
                 message: format!("could not listen for Ctrl-C: {error}"),
             });
@@ -279,7 +287,7 @@ fn close_watch(
     cli: &crate::Cli,
     hosts: usize,
     interrupted: bool,
-    result: Result<(), spacedeck::sync::SyncError>,
+    result: Result<(), SyncError>,
 ) -> ExitCode {
     use spacedeck::sync::SyncError;
 
@@ -315,22 +323,21 @@ fn close_watch(
 async fn preview_profile(
     cli: &crate::Cli,
     name: &str,
-    profile: &spacedeck::sync::SyncProfile,
+    profile: &SyncProfile,
     hosts: &[Host],
     max_concurrent: usize,
-) -> Result<ExitCode, spacedeck::sync::SyncError> {
+) -> Result<ExitCode, SyncError> {
     let mut transfers = Vec::with_capacity(hosts.len());
     for host in hosts {
         transfers.push(profile.preview_for_host(name, host)?);
     }
-    let cancellation = spacedeck::sync::SyncCancellation::new();
+    let cancellation = SyncCancellation::new();
     // No verify command: a dry run leaves nothing new to verify.
     let outcomes =
-        spacedeck::sync::execute_all_with_cancel(&transfers, &[], max_concurrent, &cancellation)
-            .await?;
+        sync::execute_all_with_cancel(&transfers, &[], max_concurrent, &cancellation).await?;
     let previews: Vec<_> = outcomes
         .iter()
-        .map(spacedeck::sync::TransferOutcome::deletion_preview)
+        .map(TransferOutcome::deletion_preview)
         .collect();
     let failed = previews.iter().filter(|preview| !preview.exact).count();
 
@@ -366,8 +373,8 @@ fn fan_out_code(failed: usize, total: usize) -> ExitCode {
 fn preview_body(
     name: &str,
     direction: &str,
-    outcomes: &[spacedeck::sync::TransferOutcome],
-    previews: &[spacedeck::sync::DeletionPreview],
+    outcomes: &[TransferOutcome],
+    previews: &[DeletionPreview],
 ) -> serde_json::Value {
     let failed = previews.iter().filter(|preview| !preview.exact).count();
     let deletions: usize = previews
@@ -376,7 +383,7 @@ fn preview_body(
         .map(|preview| preview.deletions.len())
         .sum();
     serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": failed == 0,
         "command": "sync",
         "preview": true,
@@ -401,10 +408,7 @@ fn preview_body(
 
 /// One host's lines of a human preview: its paths under a count when the
 /// list is exact, and otherwise one line saying why there is no list.
-fn preview_lines(
-    outcome: &spacedeck::sync::TransferOutcome,
-    preview: &spacedeck::sync::DeletionPreview,
-) -> Vec<String> {
+fn preview_lines(outcome: &TransferOutcome, preview: &DeletionPreview) -> Vec<String> {
     if preview.exact {
         let mut lines = vec![format!(
             "{}: would delete {} path(s)",
@@ -429,7 +433,7 @@ fn preview_lines(
 }
 
 /// Why a reachable host's preview is not exact.
-fn inexact_reason(outcome: &spacedeck::sync::TransferOutcome) -> String {
+fn inexact_reason(outcome: &TransferOutcome) -> String {
     if outcome.exit != 0 {
         format!("rsync exited {} {}", outcome.exit, outcome.stderr.trim())
     } else if outcome.output_truncated() {
@@ -465,7 +469,7 @@ fn close_sync_stream_with(
         return;
     }
     let mut body = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "type": "summary",
         "ok": ok,
         "outcome": outcome,
@@ -479,7 +483,7 @@ fn close_sync_stream_with(
         if let Some(map) = body.as_object_mut() {
             map.insert("error".to_owned(), serde_json::json!(error.message));
         }
-        attach_class(&mut body, error);
+        classify::attach_class(&mut body, error);
     }
     println!("{body}");
 }
@@ -519,13 +523,13 @@ pub(super) async fn run_sync_hooks(
     when: &str,
     fatal: bool,
 ) -> Result<(), CliError> {
-    let hook_error = |error: spacedeck::sync::SyncError| {
+    let hook_error = |error: SyncError| {
         let mut classified = classify_sync(&error);
         classified.message = format!("{when}: {error}");
         classified
     };
     for name in names {
-        let profile = spacedeck::sync::lookup(&config.sync, name).map_err(hook_error)?;
+        let profile = sync::lookup(&config.sync, name).map_err(hook_error)?;
         profile.validate(name).map_err(hook_error)?;
         let expression = profile.host_set(name).map_err(hook_error)?;
         let hosts = hosts_for(&expression)?;
@@ -571,12 +575,12 @@ async fn run_profile(
     // exactly the output written for a machine.
     verb: &str,
     name: &str,
-    profile: &spacedeck::sync::SyncProfile,
+    profile: &SyncProfile,
     hosts: &[Host],
     plan_only: bool,
     max_concurrent: usize,
 ) -> Result<ExitCode, CliError> {
-    let cancellation = spacedeck::sync::SyncCancellation::new();
+    let cancellation = SyncCancellation::new();
     run_profile_with_cancel(
         cli,
         verb,
@@ -597,8 +601,8 @@ fn print_transfer_plan(
     cli: &crate::Cli,
     verb: &str,
     name: &str,
-    profile: &spacedeck::sync::SyncProfile,
-    transfers: &[spacedeck::sync::Transfer],
+    profile: &SyncProfile,
+    transfers: &[Transfer],
 ) {
     // A push reads its sources from this machine, so the plan can check them
     // without contacting anyone. It used to exit 0 over a mistyped source and
@@ -606,7 +610,7 @@ fn print_transfer_plan(
     let missing_sources = missing_sources(profile);
 
     if cli.json {
-        let transfers = transfers
+        let transfers: Vec<_> = transfers
             .iter()
             .map(|transfer| {
                 let (argv, argv_redacted) = safe_transfer_argv(profile, transfer, true);
@@ -621,9 +625,9 @@ fn print_transfer_plan(
                 }
                 body
             })
-            .collect::<Vec<_>>();
+            .collect();
         let mut body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": verb,
             "plan": true,
@@ -649,29 +653,29 @@ fn print_transfer_plan(
     }
 }
 
-fn missing_sources(profile: &spacedeck::sync::SyncProfile) -> Vec<&str> {
-    if profile.direction != spacedeck::sync::Direction::Push {
+fn missing_sources(profile: &SyncProfile) -> Vec<&str> {
+    if profile.direction != Direction::Push {
         return Vec::new();
     }
     profile
         .sources
         .iter()
         .map(String::as_str)
-        .filter(|source| !std::path::Path::new(&expand_tilde(source)).exists())
+        .filter(|source| !Path::new(&super::expand_tilde(source)).exists())
         .collect()
 }
 
 /// Keeps the historical `argv` field useful without exposing profile escape
 /// hatches or the generated remote-parent wrapper in a public plan.
 fn safe_transfer_argv(
-    profile: &spacedeck::sync::SyncProfile,
-    transfer: &spacedeck::sync::Transfer,
+    profile: &SyncProfile,
+    transfer: &Transfer,
     dry_run: bool,
 ) -> (Vec<String>, bool) {
     let mut argv = transfer.argv.clone();
     let path_count = match profile.direction {
-        spacedeck::sync::Direction::Push => profile.sources.len().checked_add(1),
-        spacedeck::sync::Direction::Pull => Some(2),
+        Direction::Push => profile.sources.len().checked_add(1),
+        Direction::Pull => Some(2),
     };
     let Some(path_count) = path_count else {
         return (vec!["<redacted-transfer-argv>".to_owned()], true);
@@ -694,8 +698,7 @@ fn safe_transfer_argv(
     // The wrapper is generated by core after profile options. Replace the
     // whole token, including its shell payload, so a path or private value
     // cannot escape through the plan's compatibility `argv` field.
-    let wrapper_expected =
-        profile.mkpath && profile.direction == spacedeck::sync::Direction::Push && !dry_run;
+    let wrapper_expected = profile.mkpath && profile.direction == Direction::Push && !dry_run;
     if wrapper_expected {
         if option_end > 0
             && argv
@@ -737,12 +740,12 @@ async fn run_profile_with_cancel(
     cli: &crate::Cli,
     verb: &str,
     name: &str,
-    profile: &spacedeck::sync::SyncProfile,
+    profile: &SyncProfile,
     hosts: &[Host],
     plan_only: bool,
     max_concurrent: usize,
-    cancellation: &spacedeck::sync::SyncCancellation,
-) -> Result<ExitCode, spacedeck::sync::SyncError> {
+    cancellation: &SyncCancellation,
+) -> Result<ExitCode, SyncError> {
     let mut transfers = Vec::with_capacity(hosts.len());
     for host in hosts {
         transfers.push(profile.transfer_for_host(name, host, plan_only)?);
@@ -753,20 +756,16 @@ async fn run_profile_with_cancel(
         return Ok(ExitCode::Success);
     }
 
-    let outcomes = spacedeck::sync::execute_all_with_cancel(
-        &transfers,
-        &profile.verify,
-        max_concurrent,
-        cancellation,
-    )
-    .await?;
+    let outcomes =
+        sync::execute_all_with_cancel(&transfers, &profile.verify, max_concurrent, cancellation)
+            .await?;
 
     // A source that is not there is separated from a transfer that went wrong.
     // It is only a fault when it is *every* host, which is what a mistyped
     // path in the profile looks like and what a fleet that has simply not run
     // the workload yet does not.
     let absent = outcomes.iter().filter(|o| o.source_absent()).count();
-    let all_absent = spacedeck::sync::every_source_absent(&outcomes);
+    let all_absent = sync::every_source_absent(&outcomes);
     let failed = outcomes
         .iter()
         .filter(|o| o.fails_fan_out(all_absent))
@@ -775,13 +774,13 @@ async fn run_profile_with_cancel(
         println!(
             "{}",
             serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "ok": failed == 0,
                 "command": verb,
                 "profile": name,
                 "output_truncated": outcomes
                     .iter()
-                    .any(spacedeck::sync::TransferOutcome::output_truncated),
+                    .any(TransferOutcome::output_truncated),
                 "results": outcomes.iter().map(|o| serde_json::json!({
                     "host": o.host,
                     "exit": o.exit,
@@ -817,12 +816,12 @@ async fn run_profile_with_cancel(
 /// it is an idle machine, and on every host it is a profile pointing at a path
 /// that does not exist anywhere — so the second case keeps rsync's own words
 /// rather than being softened into "nothing there yet".
-fn report_transfers(outcomes: &[spacedeck::sync::TransferOutcome], all_absent: bool) {
+fn report_transfers(outcomes: &[TransferOutcome], all_absent: bool) {
     // Parsed at most once, and only if some host's failure turns out to be a
     // name rather than a machine. A fan-out where every host is off would
     // otherwise re-read and re-parse `~/.ssh/config` once per host to print a
     // hint that depends on none of them.
-    let mut ssh_config: Option<(std::path::PathBuf, spacedeck::ssh::SshConfigFile)> = None;
+    let mut ssh_config: Option<(PathBuf, SshConfigFile)> = None;
     for outcome in outcomes {
         let truncated = if outcome.output_truncated() {
             " [output truncated]"
@@ -848,13 +847,13 @@ fn report_transfers(outcomes: &[spacedeck::sync::TransferOutcome], all_absent: b
             // and rsync's does not, which is otherwise invisible: `run` reaches
             // the host, `sync` does not, and ssh's message blames the name.
             if let Some(alias) = outcome.alias_unresolved()
-                && let Some(path) = spacedeck::ssh::user_config_path()
+                && let Some(path) = ssh::user_config_path()
             {
                 let (path, ssh) = ssh_config.get_or_insert_with(|| {
-                    let parsed = spacedeck::ssh::SshConfigFile::load(&path);
+                    let parsed = SshConfigFile::load(&path);
                     (path, parsed)
                 });
-                if let Some(hint) = spacedeck::sync::alias_resolution_hint(alias, ssh, path) {
+                if let Some(hint) = sync::alias_resolution_hint(alias, ssh, path) {
                     println!("{}: {hint}", outcome.host);
                 }
             }

@@ -11,12 +11,21 @@ use super::{PreparedGang, SubmitError, SubmitOptions};
 
 #[cfg(test)]
 use super::Prepared;
+use crate::gang::Admission;
+use crate::jobs::{ExistingJobState, run};
+use crate::launch::PollScope;
 #[cfg(test)]
 use crate::manifest::PlannedJob;
+use crate::run::{RunId, RunPermitState, RunRecord};
+use crate::token::{SubmissionMember, SubmissionRecord};
+#[cfg(test)]
+use crate::transport::TransportError;
+use crate::{jobs, token};
+use std::collections::BTreeSet;
 
 pub(super) fn validate_coordinated_retry(
-    actual: &crate::run::RunRecord,
-    proposed: &crate::run::RunRecord,
+    actual: &RunRecord,
+    proposed: &RunRecord,
     actual_snapshot: &[u8],
     proposed_snapshot: &[u8],
     options: &SubmitOptions,
@@ -37,8 +46,8 @@ pub(super) fn validate_coordinated_retry(
         || actual.kind != proposed.kind
         || actual.fingerprint != proposed.fingerprint
         || actual_options != proposed_options
-        || actual.snapshot_digest != crate::jobs::run::run_snapshot_digest(actual_snapshot)
-        || actual.snapshot_digest != crate::jobs::run::run_snapshot_digest(proposed_snapshot)
+        || actual.snapshot_digest != run::run_snapshot_digest(actual_snapshot)
+        || actual.snapshot_digest != run::run_snapshot_digest(proposed_snapshot)
         || actual.authority != proposed.authority
         || proposed.candidates.iter().any(|candidate| {
             !actual
@@ -68,8 +77,8 @@ pub(super) fn validate_coordinated_retry(
 /// the initial coordinated record was created. `RunRecord` validates that any
 /// resolved host is an original candidate and agrees with its permit.
 pub(super) fn coordinated_members_match(
-    actual: &[crate::token::SubmissionMember],
-    proposed: &[crate::token::SubmissionMember],
+    actual: &[SubmissionMember],
+    proposed: &[SubmissionMember],
 ) -> bool {
     actual.len() == proposed.len()
         && actual.iter().zip(proposed).all(|(actual, proposed)| {
@@ -84,10 +93,7 @@ pub(super) fn coordinated_members_match(
         })
 }
 
-fn token_execution_unknown(
-    record: &crate::token::SubmissionRecord,
-    detail: impl Into<String>,
-) -> SubmitError {
+fn token_execution_unknown(record: &SubmissionRecord, detail: impl Into<String>) -> SubmitError {
     SubmitError::TokenExecutionUnknown {
         token: record.submission_id.clone(),
         owner: record.submission_id.clone(),
@@ -108,11 +114,11 @@ fn token_execution_unknown(
 pub(super) async fn preflight_partial_gang_retry(
     client: &JobClient<'_>,
     hosts: &[Host],
-    run: &crate::run::RunRecord,
-    submission: &crate::token::SubmissionRecord,
-    admission: &crate::gang::Admission,
+    run: &RunRecord,
+    submission: &SubmissionRecord,
+    admission: &Admission,
     gang_id: &str,
-    run_id: &crate::run::RunId,
+    run_id: &RunId,
 ) -> Result<(), SubmitError> {
     let unknown = |detail: String| SubmitError::RunProgressUnknown {
         run_id: run_id.clone(),
@@ -165,10 +171,10 @@ struct AcknowledgedGangPeer<'a> {
 /// Ranks whose acknowledgement is durably recorded: a Submitted permit or a
 /// launched submission member.
 fn recorded_gang_acknowledgements(
-    run: &crate::run::RunRecord,
-    submission: &crate::token::SubmissionRecord,
-    admission: &crate::gang::Admission,
-) -> Result<std::collections::BTreeSet<u32>, String> {
+    run: &RunRecord,
+    submission: &SubmissionRecord,
+    admission: &Admission,
+) -> Result<BTreeSet<u32>, String> {
     let expected_world = u32::try_from(admission.assignments.len()).unwrap_or(u32::MAX);
     if admission.world_size != expected_world {
         return Err(format!(
@@ -184,9 +190,9 @@ fn recorded_gang_acknowledgements(
     {
         return Err("saved gang world size does not match its immutable admission".to_owned());
     }
-    let mut acknowledged = std::collections::BTreeSet::new();
+    let mut acknowledged = BTreeSet::new();
     for permit in &run.permits {
-        if permit.state == crate::run::RunPermitState::Submitted {
+        if permit.state == RunPermitState::Submitted {
             let Some(rank) = permit
                 .member_id
                 .strip_prefix("gang-rank:")
@@ -224,12 +230,12 @@ fn recorded_gang_acknowledgements(
 async fn unrecorded_gang_acknowledgements(
     client: &JobClient<'_>,
     hosts: &[Host],
-    run: &crate::run::RunRecord,
-    admission: &crate::gang::Admission,
-    run_id: &crate::run::RunId,
-    recorded: &std::collections::BTreeSet<u32>,
-) -> Result<std::collections::BTreeSet<u32>, String> {
-    let mut unrecorded = std::collections::BTreeSet::new();
+    run: &RunRecord,
+    admission: &Admission,
+    run_id: &RunId,
+    recorded: &BTreeSet<u32>,
+) -> Result<BTreeSet<u32>, String> {
+    let mut unrecorded = BTreeSet::new();
     for assignment in &admission.assignments {
         if recorded.contains(&assignment.rank) {
             continue;
@@ -240,10 +246,10 @@ async fn unrecorded_gang_acknowledgements(
             // so an unreserved rank cannot have reached its target.
             continue;
         };
-        if permit.state != crate::run::RunPermitState::Reserved {
+        if permit.state != RunPermitState::Reserved {
             continue;
         }
-        let expected_job = crate::token::stable_job_id(run_id.as_str(), &id, run.created_at_ms);
+        let expected_job = token::stable_job_id(run_id.as_str(), &id, run.created_at_ms);
         if permit.job_id != expected_job.to_string() || permit.host != assignment.host {
             return Err(format!(
                 "reserved rank {} does not match its durable job and host pin",
@@ -254,11 +260,11 @@ async fn unrecorded_gang_acknowledgements(
             return Err(format!("pinned host {:?} is unavailable", assignment.host));
         };
         match client.deterministic_job_state(host, &expected_job).await {
-            Ok(crate::jobs::ExistingJobState::Absent) => {}
-            Ok(crate::jobs::ExistingJobState::Present) => {
+            Ok(ExistingJobState::Absent) => {}
+            Ok(ExistingJobState::Present) => {
                 unrecorded.insert(assignment.rank);
             }
-            Ok(crate::jobs::ExistingJobState::Indeterminate { reason }) => {
+            Ok(ExistingJobState::Indeterminate { reason }) => {
                 return Err(format!(
                     "cannot establish whether reserved rank {} launched on {:?}: {reason}",
                     assignment.rank, host.name
@@ -277,12 +283,12 @@ async fn unrecorded_gang_acknowledgements(
 
 fn pinned_gang_retry_peers<'a>(
     hosts: &'a [Host],
-    run: &crate::run::RunRecord,
-    submission: &crate::token::SubmissionRecord,
-    admission: &crate::gang::Admission,
-    run_id: &crate::run::RunId,
-    ranks: &std::collections::BTreeSet<u32>,
-    unrecorded: &std::collections::BTreeSet<u32>,
+    run: &RunRecord,
+    submission: &SubmissionRecord,
+    admission: &Admission,
+    run_id: &RunId,
+    ranks: &BTreeSet<u32>,
+    unrecorded: &BTreeSet<u32>,
 ) -> Result<Vec<AcknowledgedGangPeer<'a>>, String> {
     let mut peers = Vec::new();
     for rank in ranks {
@@ -290,16 +296,16 @@ fn pinned_gang_retry_peers<'a>(
             return Err(format!("acknowledgement names unknown gang rank {rank}"));
         };
         let id = format!("gang-rank:{rank}");
-        let expected_job = crate::token::stable_job_id(run_id.as_str(), &id, run.created_at_ms);
+        let expected_job = token::stable_job_id(run_id.as_str(), &id, run.created_at_ms);
         let Some(permit) = run.permits.iter().find(|permit| permit.member_id == id) else {
             return Err(format!(
                 "acknowledged rank {rank} has no retained run permit"
             ));
         };
         let expected_state = if unrecorded.contains(rank) {
-            crate::run::RunPermitState::Reserved
+            RunPermitState::Reserved
         } else {
-            crate::run::RunPermitState::Submitted
+            RunPermitState::Submitted
         };
         if permit.state != expected_state
             || permit.job_id != expected_job.to_string()
@@ -337,8 +343,8 @@ fn pinned_gang_retry_peers<'a>(
 
 async fn validate_gang_retry_metadata(
     client: &JobClient<'_>,
-    run: &crate::run::RunRecord,
-    run_id: &crate::run::RunId,
+    run: &RunRecord,
+    run_id: &RunId,
     gang_id: &str,
     peers: &[AcknowledgedGangPeer<'_>],
 ) -> Result<(), String> {
@@ -374,7 +380,7 @@ async fn validate_gang_retry_metadata(
                     || meta.host != peer.host.name
                 {
                     mismatch = Some(peer.rank);
-                    return Err(crate::jobs::JobClientError::CorruptMetadata {
+                    return Err(jobs::JobClientError::CorruptMetadata {
                         id: id.to_string(),
                         host: host_name.to_owned(),
                         message: "does not match its saved run".to_owned(),
@@ -402,7 +408,7 @@ async fn validate_gang_retry_metadata(
 
 async fn validate_gang_retry_liveness(
     client: &JobClient<'_>,
-    run_id: &crate::run::RunId,
+    run_id: &RunId,
     peers: &[AcknowledgedGangPeer<'_>],
 ) -> Result<(), String> {
     let mut by_host: BTreeMap<&str, (&Host, Vec<&AcknowledgedGangPeer<'_>>)> = BTreeMap::new();
@@ -416,7 +422,7 @@ async fn validate_gang_retry_liveness(
     for (host_name, (host, expected)) in by_host {
         let extra: Vec<JobId> = expected.iter().map(|peer| peer.job_id.clone()).collect();
         let poll = client
-            .poll_scoped(host, &extra, crate::launch::PollScope::Active)
+            .poll_scoped(host, &extra, PollScope::Active)
             .await
             .map_err(|error| format!("cannot poll acknowledged peers on {host_name:?}: {error}"))?;
         for peer in expected {
@@ -457,7 +463,7 @@ async fn validate_gang_retry_liveness(
 /// falls outside the current explicit selection. A pending gang is admitted
 /// only from the intersection of the current and immutable candidate sets.
 pub(super) fn validate_gang_admission_selection(
-    record: &crate::token::SubmissionRecord,
+    record: &SubmissionRecord,
     prepared: &PreparedGang,
 ) -> Result<(), SubmitError> {
     let Some(admission) = &record.admission else {
@@ -515,12 +521,12 @@ pub(super) fn validate_gang_admission_selection(
 
 #[cfg(test)]
 pub(super) fn retry_submission_hosts(
-    record: &crate::token::SubmissionRecord,
+    record: &SubmissionRecord,
     original_hosts: Vec<Host>,
     current_hosts: &[Host],
     has_remaining: bool,
 ) -> Result<Vec<Host>, SubmitError> {
-    let current_names: std::collections::BTreeSet<&str> = current_hosts
+    let current_names: BTreeSet<&str> = current_hosts
         .iter()
         .map(|host| host.name.as_str())
         .collect();
@@ -542,7 +548,7 @@ type MatrixRetryPlan = (Vec<PlannedJob>, Vec<(usize, String)>);
 
 #[cfg(test)]
 pub(super) fn narrow_matrix_retry(
-    record: &crate::token::SubmissionRecord,
+    record: &SubmissionRecord,
     prepared: &Prepared,
     planned: Vec<PlannedJob>,
 ) -> Result<MatrixRetryPlan, SubmitError> {
@@ -654,7 +660,7 @@ pub(super) fn manifest_store_error(
 #[cfg(test)]
 fn manifest_store_is_indeterminate(error: &JobClientError) -> bool {
     match error {
-        JobClientError::Transport(crate::transport::TransportError::TimedOut { .. }) => true,
+        JobClientError::Transport(TransportError::TimedOut { .. }) => true,
         JobClientError::RemoteFailed { exit, stderr, .. } => {
             *exit < 0
                 || stderr.contains("response exceeded the output ceiling")

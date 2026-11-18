@@ -17,17 +17,19 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{panic, thread};
 
 use serde::{Deserialize, Serialize};
 use spacedeck_core::job::{JobId, JobMeta, StateRoot};
 use spacedeck_core::launch::{LaunchSpec, claim_slots_script, launch, parse_claim};
 use spacedeck_core::manifest::RenderedCommand;
 use spacedeck_core::render::WireCommand;
+use std::fs::Permissions;
+use std::{fs, process};
 
 const PROMPT_BOUND: Duration = Duration::from_secs(5);
 const NATURAL_BOUND: Duration = Duration::from_secs(35);
@@ -100,7 +102,7 @@ impl Packet {
             .as_nanos();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-log-watcher-lifecycle-{}-{nonce}",
-            std::process::id()
+            process::id()
         ));
         private_dir(&root);
 
@@ -171,7 +173,7 @@ impl Packet {
             .map(|(path, _)| {
                 (
                     path.file_name().unwrap().to_string_lossy().into_owned(),
-                    String::from_utf8_lossy(&std::fs::read(path).expect("read sentinel")).into(),
+                    String::from_utf8_lossy(&fs::read(path).expect("read sentinel")).into(),
                 )
             })
             .collect()
@@ -180,7 +182,7 @@ impl Packet {
     fn verify_sentinels(&self) {
         for (path, expected) in &self.sentinels {
             assert_eq!(
-                &std::fs::read(path).expect("sentinel disappeared"),
+                &fs::read(path).expect("sentinel disappeared"),
                 expected,
                 "sentinel changed: {}",
                 path.display()
@@ -190,15 +192,13 @@ impl Packet {
 }
 
 fn private_dir(path: &Path) {
-    std::fs::create_dir_all(path).expect("create private directory");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .expect("make directory private");
+    fs::create_dir_all(path).expect("create private directory");
+    fs::set_permissions(path, Permissions::from_mode(0o700)).expect("make directory private");
 }
 
 fn private_file(path: &Path, bytes: &[u8]) {
-    std::fs::write(path, bytes).expect("write private file");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .expect("make file private");
+    fs::write(path, bytes).expect("write private file");
+    fs::set_permissions(path, Permissions::from_mode(0o600)).expect("make file private");
 }
 
 fn job_id(suffix: char) -> JobId {
@@ -289,9 +289,9 @@ fn parse_proc_stat(raw: &str) -> Option<(u32, u32, u32, u64)> {
 
 fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     let proc = PathBuf::from("/proc").join(pid.to_string());
-    let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
+    let stat = fs::read_to_string(proc.join("stat")).ok()?;
     let (parent_pid, process_group, session, start_time_ticks) = parse_proc_stat(&stat)?;
-    let cmdline = std::fs::read(proc.join("cmdline"))
+    let cmdline = fs::read(proc.join("cmdline"))
         .ok()
         .map(|bytes| {
             bytes
@@ -302,7 +302,7 @@ fn process_identity(pid: u32) -> Option<ProcessIdentity> {
                 .join(" ")
         })
         .unwrap_or_default();
-    let wchan = std::fs::read_to_string(proc.join("wchan"))
+    let wchan = fs::read_to_string(proc.join("wchan"))
         .unwrap_or_default()
         .trim()
         .to_owned();
@@ -318,13 +318,13 @@ fn process_identity(pid: u32) -> Option<ProcessIdentity> {
 }
 
 fn group_snapshot(pgid: u32) -> Vec<ProcessIdentity> {
-    let mut members = std::fs::read_dir("/proc")
+    let mut members: Vec<_> = fs::read_dir("/proc")
         .expect("read proc")
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
         .filter_map(process_identity)
         .filter(|process| process.pgrp == pgid)
-        .collect::<Vec<_>>();
+        .collect();
     members.sort_by_key(|process| process.pid);
     members
 }
@@ -370,7 +370,7 @@ fn cleanup_empty(
 
 fn wait_for_numeric_until(path: &Path, deadline: Instant) -> Option<u32> {
     while Instant::now() < deadline {
-        if let Ok(value) = std::fs::read_to_string(path)
+        if let Ok(value) = fs::read_to_string(path)
             && let Ok(value) = value.trim().parse()
         {
             return Some(value);
@@ -411,18 +411,18 @@ fn discover_cleanup_target(id: &JobId, dir: &Path) -> Option<CleanupTarget> {
 }
 
 fn recover_missing_job_dir(dir: &Path) -> bool {
-    if dir.exists() || std::fs::create_dir(dir).is_err() {
+    if dir.exists() || fs::create_dir(dir).is_err() {
         return false;
     }
-    if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-        let _ = std::fs::remove_dir(dir);
+    if fs::set_permissions(dir, Permissions::from_mode(0o700)).is_err() {
+        let _ = fs::remove_dir(dir);
         return false;
     }
     let marker = dir.join("ended");
-    if std::fs::write(&marker, []).is_err()
-        || std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).is_err()
+    if fs::write(&marker, []).is_err()
+        || fs::set_permissions(&marker, Permissions::from_mode(0o600)).is_err()
     {
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir);
         return false;
     }
     true
@@ -431,7 +431,7 @@ fn recover_missing_job_dir(dir: &Path) -> bool {
 fn wait_for_numeric(path: &Path, timeout: Duration) -> u32 {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(value) = std::fs::read_to_string(path)
+        if let Ok(value) = fs::read_to_string(path)
             && let Ok(value) = value.trim().parse()
         {
             return value;
@@ -456,7 +456,7 @@ fn wait_for_status(path: &Path, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     let mut last = String::new();
     while Instant::now() < deadline {
-        std::fs::read_to_string(path)
+        fs::read_to_string(path)
             .unwrap_or_default()
             .trim()
             .clone_into(&mut last);
@@ -472,7 +472,7 @@ fn wait_for_value(path: &Path, timeout: Duration, accepted: impl Fn(&str) -> boo
     let deadline = Instant::now() + timeout;
     let mut last = String::new();
     while Instant::now() < deadline {
-        std::fs::read_to_string(path)
+        fs::read_to_string(path)
             .unwrap_or_default()
             .trim()
             .clone_into(&mut last);
@@ -497,7 +497,7 @@ fn wait_for_absent(path: &Path, timeout: Duration) -> bool {
 
 fn has_sleep_30(members: &[ProcessIdentity]) -> bool {
     members.iter().any(|process| {
-        let args = process.cmdline.split_whitespace().collect::<Vec<_>>();
+        let args: Vec<_> = process.cmdline.split_whitespace().collect();
         args.last().is_some_and(|last| *last == "30")
             && args.first().is_some_and(|first| first.ends_with("sleep"))
     })
@@ -659,7 +659,7 @@ impl FailureCleanupGuard {
             )
         };
         if marker_recovered && natural.all_empty {
-            let _ = std::fs::remove_dir_all(&target.dir);
+            let _ = fs::remove_dir_all(&target.dir);
         }
         let directory_present_after = target.dir.exists();
         Some(UnwindCleanupEvidence {
@@ -683,11 +683,8 @@ impl FailureCleanupGuard {
         let Ok(bytes) = serde_json::to_vec_pretty(evidence) else {
             return;
         };
-        if std::fs::write(&self.evidence_path, bytes).is_ok() {
-            let _ = std::fs::set_permissions(
-                &self.evidence_path,
-                std::fs::Permissions::from_mode(0o600),
-            );
+        if fs::write(&self.evidence_path, bytes).is_ok() {
+            let _ = fs::set_permissions(&self.evidence_path, Permissions::from_mode(0o600));
         }
     }
 }
@@ -695,7 +692,11 @@ impl FailureCleanupGuard {
 impl Drop for FailureCleanupGuard {
     fn drop(&mut self) {
         if !self.finished && (self.target.is_some() || self.dir.exists()) {
-            let evidence = catch_unwind(AssertUnwindSafe(|| self.cleanup_now()))
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the fixture must clean up even when the checked code panics"
+            )]
+            let evidence = panic::catch_unwind(AssertUnwindSafe(|| self.cleanup_now()))
                 .ok()
                 .flatten();
             if let Some(evidence) = evidence {
@@ -760,14 +761,14 @@ fn publish_cancel(id: &JobId, dir: &Path, grace: u32) -> bool {
     let frame = format!(
         "SPACDECK_CONTROL_V2\nnonce={}\nrequest={}\nop=cancel\ngrace={grace}\n",
         id,
-        std::process::id()
+        process::id()
     );
-    let tmp = dir.join(format!("control.tmp.test-{}", std::process::id()));
-    if std::fs::write(&tmp, frame.as_bytes()).is_err()
-        || std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).is_err()
-        || std::fs::rename(&tmp, dir.join("control")).is_err()
+    let tmp = dir.join(format!("control.tmp.test-{}", process::id()));
+    if fs::write(&tmp, frame.as_bytes()).is_err()
+        || fs::set_permissions(&tmp, Permissions::from_mode(0o600)).is_err()
+        || fs::rename(&tmp, dir.join("control")).is_err()
     {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp);
         return false;
     }
     true
@@ -850,7 +851,7 @@ fn natural_case(packet: &Packet, suffix: char, cap_bytes: u64, setsid_wait: bool
         cleanup_empty(&job.groups, &job.controller, Instant::now() + NATURAL_BOUND)
     };
     let active_present_after = !wait_for_absent(&job.active_path(), PROMPT_BOUND);
-    let controller_state = std::fs::read_to_string(job.dir.join("controller_state"))
+    let controller_state = fs::read_to_string(job.dir.join("controller_state"))
         .ok()
         .map(|value| value.trim().to_owned());
     let record = case_record(
@@ -937,7 +938,7 @@ fn vanished_case(packet: &Packet, suffix: char, setsid_wait: bool) -> CaseEviden
     guard.arm(&job);
     let watcher_seen = job.watcher_seen(Duration::from_secs(4));
     let pre_event_members = capture_groups(&job.groups);
-    std::fs::remove_dir_all(&job.dir).expect("remove owned job directory");
+    fs::remove_dir_all(&job.dir).expect("remove owned job directory");
     let post_event_members = capture_groups(&job.groups);
     let prompt = cleanup_empty(&job.groups, &job.controller, Instant::now() + PROMPT_BOUND);
     let natural = if prompt.all_empty {
@@ -973,7 +974,11 @@ fn vanished_case(packet: &Packet, suffix: char, setsid_wait: bool) -> CaseEviden
 
 fn unwind_case(packet: &Packet) {
     let mut copied_target = None;
-    let panic_caught = catch_unwind(AssertUnwindSafe(|| {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the fixture must clean up even when the checked code panics"
+    )]
+    let panic_caught = panic::catch_unwind(AssertUnwindSafe(|| {
         let mut guard = FailureCleanupGuard::new(packet, 'U');
         // Directory loss can end the controller before the guard recreates
         // its marker. Keep this payload within the prompt bound even then;
@@ -987,7 +992,7 @@ fn unwind_case(packet: &Packet) {
             groups: job.groups.clone(),
             controller: job.controller.clone(),
         });
-        std::fs::remove_dir_all(&job.dir).expect("remove exact owned directory before unwind");
+        fs::remove_dir_all(&job.dir).expect("remove exact owned directory before unwind");
         let directory_removed_before_unwind = !job.dir.exists();
         guard.mark_unwind_context(watcher_seen, directory_removed_before_unwind, true);
         panic!("intentional early unwind after launch publication");
@@ -997,7 +1002,7 @@ fn unwind_case(packet: &Packet) {
     let target = copied_target.expect("copied unwind target");
     let evidence_path = packet.root.join("U-failure-cleanup.json");
     let evidence: UnwindCleanupEvidence =
-        serde_json::from_slice(&std::fs::read(&evidence_path).expect("drop cleanup evidence"))
+        serde_json::from_slice(&fs::read(&evidence_path).expect("drop cleanup evidence"))
             .expect("decode drop cleanup evidence");
 
     assert!(evidence.panic_caught);
@@ -1054,7 +1059,7 @@ fn generated_log_watcher_has_bounded_terminal_lifetime() {
     let sentinels_after = packet.sentinel_snapshot();
 
     let report = EvidenceReport {
-        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .unwrap_or_else(|_| "unavailable".to_owned())
             .trim()
             .to_owned(),

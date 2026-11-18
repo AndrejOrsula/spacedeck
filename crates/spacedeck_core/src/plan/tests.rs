@@ -1,11 +1,14 @@
-use super::{
-    DEFAULT_TTL_SECS, Gate, GateError, Gated, Plan, PlanError, PlanStore, may_autoconfirm,
-};
+use super::{DEFAULT_TTL_SECS, Gate, GateError, Gated, Plan, PlanError, PlanStore};
+use crate::audit::Face;
+use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, atomic};
+use std::{fs, process, thread};
 
 fn store(name: &str) -> PlanStore {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-plans-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-plans-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     PlanStore::at(dir)
 }
 
@@ -117,10 +120,10 @@ fn two_plans_minted_in_the_same_second_are_distinct() {
 fn autoconfirm_is_decided_by_host_count_alone() {
     // "This command is read-only" is not machine-classifiable, so content
     // never widens the exemption. `curl … | sh` reads like a fetch.
-    assert!(may_autoconfirm(1, 2));
-    assert!(may_autoconfirm(2, 2));
-    assert!(!may_autoconfirm(3, 2));
-    assert!(!may_autoconfirm(1, 0));
+    assert!(super::may_autoconfirm(1, 2));
+    assert!(super::may_autoconfirm(2, 2));
+    assert!(!super::may_autoconfirm(3, 2));
+    assert!(!super::may_autoconfirm(1, 0));
 }
 
 #[test]
@@ -131,23 +134,23 @@ fn only_one_of_many_concurrent_confirmations_wins() {
     // reached `consume` before the first had returned.
     let store = store("concurrent");
     let plan = mint(&store, "run", 1000);
-    let winners = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let winners = Arc::new(AtomicUsize::new(0));
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         for _ in 0..8 {
             let store = store.clone();
             let token = plan.token.clone();
-            let winners = std::sync::Arc::clone(&winners);
+            let winners = Arc::clone(&winners);
             scope.spawn(move || {
                 if store.consume(&token, "run", 1001).is_ok() {
-                    winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    winners.fetch_add(1, atomic::Ordering::SeqCst);
                 }
             });
         }
     });
 
     assert_eq!(
-        winners.load(std::sync::atomic::Ordering::SeqCst),
+        winners.load(atomic::Ordering::SeqCst),
         1,
         "a one-shot token was spent more than once"
     );
@@ -157,7 +160,7 @@ fn only_one_of_many_concurrent_confirmations_wins() {
 fn a_store_that_was_never_written_lists_nothing_rather_than_failing() {
     let store = PlanStore::at(
         spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-plans-absent-{}", std::process::id())),
+            .join(format!("spacedeck-plans-absent-{}", process::id())),
     );
     assert!(store.pending(1).unwrap().is_empty());
 }
@@ -177,7 +180,7 @@ fn gate_for_action<'a>(
     payload: serde_json::Value,
 ) -> Gate<'a> {
     Gate {
-        face: crate::audit::Face::Cli,
+        face: Face::Cli,
         action,
         token,
         summary: "run uname on three hosts",
@@ -200,7 +203,7 @@ fn resume_confirmation_accepts_only_a_shrunk_approved_point_set() {
     });
     let Gated::Confirm { plan, .. } = super::check(
         &store,
-        &gate_for_action("resume", &hosts, None, approved.clone()),
+        &gate_for_action("resume", &hosts, None, approved),
         2,
         1_000,
     )
@@ -350,7 +353,7 @@ fn a_thousand_plans_minted_in_one_second_are_a_thousand_tokens() {
     // payload, so this loop produced one token a thousand times and the
     // store held one file.
     let store = store("same-second");
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for _ in 0..1000 {
         let plan = mint(&store, "run", 1_000);
         assert!(

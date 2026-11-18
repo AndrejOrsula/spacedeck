@@ -25,7 +25,10 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use crate::inventory;
 use crate::inventory::{Host, Inventory, Limits};
+use std::iter;
+use std::vec::IntoIter;
 
 /// The inventory facts a host-set expression needs to resolve.
 ///
@@ -292,7 +295,7 @@ fn known_groups<C: HostCatalog + ?Sized>(catalog: &C) -> String {
     }
     names.sort_unstable();
     names.dedup();
-    let listed: Vec<String> = std::iter::once("@all".to_owned())
+    let listed: Vec<String> = iter::once("@all".to_owned())
         .chain(names.into_iter().map(|n| format!("@{n}")))
         .collect();
     format!("; known groups: {}", listed.join(", "))
@@ -558,7 +561,7 @@ pub enum Usage {
 /// A name the inventory would refuse as a path component, or as an address,
 /// is refused here too.
 fn fabricated(name: &str) -> Result<Host, HostSetError> {
-    if !crate::inventory::path_safe_host_name(name) {
+    if !inventory::path_safe_host_name(name) {
         return Err(HostSetError::PathUnsafeHost {
             host: name.to_owned(),
         });
@@ -640,7 +643,7 @@ pub fn resolve_hosts(
         }
     }
     if usage == Usage::Exec
-        && let Some(refusal) = crate::inventory::no_exec_refusal(&hosts)
+        && let Some(refusal) = inventory::no_exec_refusal(&hosts)
     {
         return Err(HostSetError::NoExec { refusal });
     }
@@ -649,7 +652,7 @@ pub fn resolve_hosts(
 
 impl IntoIterator for HostSet {
     type Item = String;
-    type IntoIter = std::vec::IntoIter<String>;
+    type IntoIter = IntoIter<String>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.hosts.into_iter()

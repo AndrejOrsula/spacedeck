@@ -10,22 +10,29 @@
 #![cfg(all(feature = "mcp-http", feature = "http"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use rmcp::ClientServiceExt as _;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation,
     PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ResultType,
     SubscriptionFilter,
 };
-use rmcp::service::ClientLifecycleMode;
+use rmcp::service::{ClientLifecycleMode, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientServiceExt as _, RoleClient};
 use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck_server::Spacedeck;
+use spacedeck_server::{Spacedeck, http};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use std::{fs, process, str};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time;
 
 const TOKEN: &str = "correct-horse-battery-staple";
 const OVERFLOW_STDOUT_BYTES: usize = 8 * 1024 * 1024;
@@ -98,11 +105,11 @@ work = ["h[1-6]"]
 "#;
 
 /// A server on a loopback port, with its own audit log and plan store.
-async fn served(name: &str) -> (String, std::path::PathBuf, tokio::task::JoinHandle<()>) {
+async fn served(name: &str) -> (String, PathBuf, JoinHandle<()>) {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-mcp-http-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-mcp-http-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let audit = dir.join("audit.jsonl");
     let deck = Spacedeck::new(
         config,
@@ -114,14 +121,9 @@ async fn served(name: &str) -> (String, std::path::PathBuf, tokio::task::JoinHan
     )
     .with_schema(serde_json::json!({"schema": "spacedeck/v1"}));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let router = spacedeck_server::http::router_with_tokens(
-        deck,
-        TOKEN.to_owned(),
-        Some(READONLY.to_owned()),
-        None,
-    );
+    let router = http::router_with_tokens(deck, TOKEN.to_owned(), Some(READONLY.to_owned()), None);
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -132,9 +134,9 @@ fn counting_deck(name: &str) -> (Spacedeck, Arc<AtomicUsize>) {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-mcp-http-expired-{}-{name}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
     let transport = CountingTransport {
         calls: Arc::clone(&calls),
@@ -154,9 +156,9 @@ fn counting_deck(name: &str) -> (Spacedeck, Arc<AtomicUsize>) {
 fn expire_plan(deck: &Spacedeck, token: &str) {
     let path = deck.plans().path().join(format!("{token}.json"));
     let mut stored: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("the preview stored a plan")).unwrap();
+        serde_json::from_slice(&fs::read(&path).expect("the preview stored a plan")).unwrap();
     stored["expires_at"] = serde_json::json!(0);
-    std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
 }
 
 /// A client over the streamable-HTTP transport, carrying a bearer token.
@@ -167,9 +169,8 @@ fn expire_plan(deck: &Spacedeck, token: &str) {
 async fn connect(
     uri: &str,
     token: Option<&str>,
-) -> Result<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>, String> {
-    let mut config =
-        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(uri);
+) -> Result<RunningService<RoleClient, ClientConfig>, String> {
+    let mut config = StreamableHttpClientTransportConfig::with_uri(uri);
     // The bare token: rmcp's reqwest client calls `bearer_auth`, which adds
     // the scheme itself.
     config.auth_header = token.map(ToOwned::to_owned);
@@ -195,8 +196,8 @@ async fn connect(
 }
 
 /// The records the audit log holds, oldest first.
-fn records(path: &std::path::Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(path)
+fn records(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -255,9 +256,7 @@ async fn the_mcp_endpoint_refuses_a_client_with_no_token() {
             .strip_prefix("http://")
             .and_then(|uri| uri.strip_suffix("/mcp"))
             .expect("loopback MCP URL");
-        let mut stream = tokio::net::TcpStream::connect(address)
-            .await
-            .expect("MCP listener");
+        let mut stream = TcpStream::connect(address).await.expect("MCP listener");
         let authorization = token
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
@@ -348,7 +347,7 @@ async fn a_wide_run_over_http_is_answered_with_a_plan_and_recorded_as_one() {
 async fn raw_post(address: &str, extra: &str, body: &str) -> Result<(String, Vec<u8>), String> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let mut stream = tokio::net::TcpStream::connect(address)
+    let mut stream = TcpStream::connect(address)
         .await
         .map_err(|error| format!("connect: {error}"))?;
     let request = format!(
@@ -384,7 +383,7 @@ async fn raw_post(address: &str, extra: &str, body: &str) -> Result<(String, Vec
             .windows(2)
             .position(|window| window == b"\r\n")
             .ok_or_else(|| "chunk had no size line".to_owned())?;
-        let size = std::str::from_utf8(&rest[..line])
+        let size = str::from_utf8(&rest[..line])
             .ok()
             .and_then(|size| usize::from_str_radix(size.trim(), 16).ok())
             .ok_or_else(|| "chunk size was not hexadecimal".to_owned())?;
@@ -472,9 +471,9 @@ async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-mcp-http-json-overflow-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
@@ -485,15 +484,15 @@ async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
         None,
     );
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
     let uri = format!("http://{bound}/mcp");
 
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let outcome = time::timeout(Duration::from_secs(30), async {
         // First the exact bytes off the socket, then the same call through
         // the official SDK client, which refuses a JSON body over 16 MiB
         // (since 3.9, RUSTSEC-2026-0462) and so could not read this answer
@@ -562,7 +561,7 @@ async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
 
     server.abort();
     let _ = server.await;
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     outcome
         .expect("MCP HTTP 8 MiB regression exceeded 30 seconds")
         .expect("MCP HTTP 8 MiB regression failed");
@@ -571,9 +570,9 @@ async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
 #[tokio::test]
 async fn an_expired_mcp_http_plan_is_refused_before_transport() {
     let (deck, calls) = counting_deck("mcp");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let router = spacedeck_server::http::router(deck.clone(), TOKEN.to_owned());
+    let router = http::router(deck.clone(), TOKEN.to_owned());
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -826,17 +825,14 @@ async fn mcp_status_with_host(uri: &str, host: &str, token: Option<&str>) -> u16
         "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{authorization}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let mut stream = TcpStream::connect(authority).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut head = [0_u8; 12];
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        stream.read_exact(&mut head),
-    )
-    .await
-    .expect("the server answered in time")
-    .unwrap();
-    let line = std::str::from_utf8(&head).unwrap();
+    time::timeout(Duration::from_secs(5), stream.read_exact(&mut head))
+        .await
+        .expect("the server answered in time")
+        .unwrap();
+    let line = str::from_utf8(&head).unwrap();
     line[9..12].parse().unwrap()
 }
 
@@ -866,12 +862,12 @@ async fn mcp_raw(
         "{method} /mcp HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {TOKEN}\r\n{session}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let mut stream = TcpStream::connect(authority).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut received = Vec::new();
     let mut chunk = [0_u8; 4096];
     while !received.windows(4).any(|window| window == b"\r\n\r\n") {
-        let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+        let read = time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
             .await
             .expect("the server answered in time")
             .unwrap();

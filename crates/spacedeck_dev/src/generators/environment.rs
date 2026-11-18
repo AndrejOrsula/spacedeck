@@ -20,11 +20,14 @@
 //! Drift can therefore only be a red build, never a quiet omission.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{GeneratedDoc, repo_root};
+use crate::generated_doc;
+use crate::generated_doc::GeneratedDoc;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
+use syn::visit;
 use syn::visit::Visit;
 
 /// This generator's name, for fail-closed error messages.
@@ -95,8 +98,8 @@ struct Catalog {
 
 /// Reads and parses `environment.toml`.
 fn load_catalog() -> Result<Catalog> {
-    let path = repo_root().join(CATALOG);
-    let text = std::fs::read_to_string(&path).map_err(|io| Error::io(CATALOG, io))?;
+    let path = generated_doc::repo_root().join(CATALOG);
+    let text = fs::read_to_string(&path).map_err(|io| Error::io(CATALOG, io))?;
     toml::from_str(&text).map_err(|error| {
         Error::unclassifiable(GENERATOR, format!("{CATALOG} does not parse: {error}"))
     })
@@ -107,7 +110,7 @@ fn load_catalog() -> Result<Catalog> {
 /// Returns variable name to the set of files reading it, both sorted, so two
 /// runs on the same tree produce the same page.
 fn discover_read_sites() -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let root = repo_root();
+    let root = generated_doc::repo_root();
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for file in rust_sources(&root)? {
@@ -116,7 +119,7 @@ fn discover_read_sites() -> Result<BTreeMap<String, BTreeSet<String>>> {
             .unwrap_or(&file)
             .to_string_lossy()
             .into_owned();
-        let text = std::fs::read_to_string(&file).map_err(|io| Error::io(&relative, io))?;
+        let text = fs::read_to_string(&file).map_err(|io| Error::io(&relative, io))?;
         let sites = read_sites_in(&text, &relative)?;
 
         for (name, files) in sites {
@@ -183,7 +186,7 @@ fn read_sites_in(text: &str, relative: &str) -> Result<BTreeMap<String, BTreeSet
 fn rust_sources(root: &Path) -> Result<Vec<PathBuf>> {
     let crates = root.join("crates");
     let mut out = Vec::new();
-    let entries = std::fs::read_dir(&crates).map_err(|io| Error::io("crates", io))?;
+    let entries = fs::read_dir(&crates).map_err(|io| Error::io("crates", io))?;
     for entry in entries {
         let entry = entry.map_err(|io| Error::io("crates", io))?;
         let name = entry.file_name();
@@ -204,7 +207,7 @@ fn rust_sources(root: &Path) -> Result<Vec<PathBuf>> {
 /// Appends every `.rs` file under `dir`, recursively.
 fn collect_rust(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let entries =
-        std::fs::read_dir(dir).map_err(|io| Error::io(dir.to_string_lossy().into_owned(), io))?;
+        fs::read_dir(dir).map_err(|io| Error::io(dir.to_string_lossy().into_owned(), io))?;
     for entry in entries {
         let entry = entry.map_err(|io| Error::io(dir.to_string_lossy().into_owned(), io))?;
         let path = entry.path();
@@ -231,21 +234,21 @@ impl<'ast> Visit<'ast> for ReadSites {
     fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
         let previous = self.dynamic_scope;
         self.dynamic_scope = has_dynamic_marker(&function.attrs);
-        syn::visit::visit_item_fn(self, function);
+        visit::visit_item_fn(self, function);
         self.dynamic_scope = previous;
     }
 
     fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
         let previous = self.dynamic_scope;
         self.dynamic_scope = has_dynamic_marker(&function.attrs);
-        syn::visit::visit_impl_item_fn(self, function);
+        visit::visit_impl_item_fn(self, function);
         self.dynamic_scope = previous;
     }
 
     fn visit_trait_item_fn(&mut self, function: &'ast syn::TraitItemFn) {
         let previous = self.dynamic_scope;
         self.dynamic_scope = has_dynamic_marker(&function.attrs);
-        syn::visit::visit_trait_item_fn(self, function);
+        visit::visit_trait_item_fn(self, function);
         self.dynamic_scope = previous;
     }
 
@@ -273,7 +276,7 @@ impl<'ast> Visit<'ast> for ReadSites {
                 Some(_) | None => {}
             }
         }
-        syn::visit::visit_expr_call(self, call);
+        visit::visit_expr_call(self, call);
     }
 }
 
@@ -380,8 +383,8 @@ fn verify_declaration(name: &str, entry: &Entry) -> Result<()> {
             format!("{name} is catalogued as `set` but has no `declared_by` file"),
         ));
     };
-    let text =
-        std::fs::read_to_string(repo_root().join(source)).map_err(|io| Error::io(source, io))?;
+    let text = fs::read_to_string(generated_doc::repo_root().join(source))
+        .map_err(|io| Error::io(source, io))?;
     let parsed = syn::parse_file(&text).map_err(|error| {
         Error::unclassifiable(GENERATOR, format!("{source} does not parse: {error}"))
     })?;

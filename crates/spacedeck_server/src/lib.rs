@@ -29,6 +29,8 @@ pub mod answers;
 pub mod http;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+#[cfg(feature = "http")]
+pub mod mcp_origin;
 #[cfg(feature = "mcp-http")]
 mod mcp_sessions;
 #[cfg(any(feature = "http", feature = "mcp"))]
@@ -48,4 +50,12 @@ pub use state::{FaceError, FaceErrorKind, Gate, Spacedeck};
 pub use mcp::serve_stdio;
 
 #[cfg(feature = "http")]
-pub use http::{ServeLimits, ServeOptions, check_servable, serve_http, serve_listener};
+pub use http::ServeLimits;
+#[cfg(feature = "http")]
+pub use http::ServeOptions;
+#[cfg(feature = "http")]
+pub use http::check_servable;
+#[cfg(feature = "http")]
+pub use http::serve_http;
+#[cfg(feature = "http")]
+pub use http::serve_listener;

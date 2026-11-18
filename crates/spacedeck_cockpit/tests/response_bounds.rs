@@ -6,9 +6,13 @@
 #![cfg(target_arch = "wasm32")]
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use futures::future::{Either, select};
-use spacedeck_tui::{FleetOps as _, HttpOps, RunAnswer};
-use wasm_bindgen::prelude::*;
+use futures::future;
+use futures::future::Either;
+use spacedeck::contract;
+use spacedeck::contract::{Envelope, HostResult};
+use spacedeck_tui::ops::OpsError;
+use spacedeck_tui::{FleetOps as _, HttpOps, RunAnswer, remote};
+use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
@@ -160,7 +164,7 @@ impl Drop for FetchGuard {
 /// What a current server advertises, so a run is not refused before it is sent.
 fn capabilities() -> String {
     serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "api_version": "spacedeck/http/v1",
         "approval_version": "spacedeck/approval/v2",
         "features": {
@@ -179,16 +183,16 @@ const CEILING: usize = 64 * 1024;
 const CHUNK: u32 = 16 * 1024;
 
 /// Awaits `fleet()` against the installed fetch, failing if the deadline wins.
-async fn fleet_within_deadline(ops: &HttpOps) -> spacedeck_tui::ops::OpsError {
+async fn fleet_within_deadline(ops: &HttpOps) -> OpsError {
     let answer = ops.fleet();
-    match select(answer, Box::pin(sleep(DEADLINE_MS))).await {
+    match future::select(answer, Box::pin(sleep(DEADLINE_MS))).await {
         Either::Left((answer, _)) => answer.expect_err("an oversized body is not a fleet"),
         Either::Right(((), _)) => panic!("the reader waited for a body that never ends"),
     }
 }
 
 fn client(ceiling: usize) -> HttpOps {
-    HttpOps::new("http://spacedeck.test", "t")
+    HttpOps::try_new("http://spacedeck.test", "t")
         .unwrap()
         .with_response_ceiling(ceiling)
 }
@@ -249,7 +253,7 @@ async fn a_maximal_escaped_run_answer_is_read_whole_at_the_formula_bound() {
     const OUTPUT_PER_HOST: usize = 16 * 1024;
     let results: Vec<_> = (0..HOSTS)
         .map(|index| {
-            spacedeck::contract::HostResult::ok(
+            HostResult::ok(
                 format!("host-{index}"),
                 0,
                 "\u{1}".repeat(OUTPUT_PER_HOST),
@@ -257,8 +261,8 @@ async fn a_maximal_escaped_run_answer_is_read_whole_at_the_formula_bound() {
             )
         })
         .collect();
-    let body = serde_json::to_vec(&spacedeck::contract::Envelope::new("run", results)).unwrap();
-    let formula = spacedeck_tui::remote::response_ceiling(HOSTS * OUTPUT_PER_HOST, HOSTS);
+    let body = serde_json::to_vec(&Envelope::new("run", results)).unwrap();
+    let formula = remote::response_ceiling(HOSTS * OUTPUT_PER_HOST, HOSTS);
     assert!(body.len() > 6 * HOSTS * OUTPUT_PER_HOST, "{}", body.len());
     assert!(body.len() <= formula, "{} > {formula}", body.len());
 
@@ -267,14 +271,16 @@ async fn a_maximal_escaped_run_answer_is_read_whole_at_the_formula_bound() {
         let ops = client(ceiling);
         let command = ["true".to_owned()];
         let answer = ops.run("@all", &command, None, &[]);
-        let answer = match select(answer, Box::pin(sleep(DEADLINE_MS))).await {
+        let answer = match future::select(answer, Box::pin(sleep(DEADLINE_MS))).await {
             Either::Left((answer, _)) => answer,
             Either::Right(((), _)) => panic!("the run answer was never read"),
         };
         match (accepted, answer) {
             (true, Ok(RunAnswer::Rows(rows))) => {
-                assert_eq!(rows.len(), 1, "identical outputs fold into one row");
-                assert_eq!(rows[0].output.len(), OUTPUT_PER_HOST);
+                let [row] = rows.as_slice() else {
+                    panic!("identical outputs fold into one row (got {})", rows.len());
+                };
+                assert_eq!(row.output.len(), OUTPUT_PER_HOST);
             }
             (false, Err(error)) => assert!(error.message.contains("bound"), "{error}"),
             (accepted, other) => panic!("ceiling {ceiling}, accepted {accepted}: {other:?}"),

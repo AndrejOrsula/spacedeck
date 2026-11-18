@@ -3,6 +3,9 @@
 //! Pure decisions over header text, so the listener's middleware only has to
 //! fetch the headers and turn a refusal into a response.
 
+use axum::http::Uri;
+use std::fmt;
+use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
 /// A browser origin the operator declared with `serve --mcp-origin`.
@@ -29,7 +32,7 @@ impl FromStr for McpOrigin {
         let refused = || OriginError {
             given: given.to_owned(),
         };
-        let uri = given.parse::<axum::http::Uri>().map_err(|_| refused())?;
+        let uri = given.parse::<Uri>().map_err(|_| refused())?;
         let scheme = uri.scheme_str().filter(|s| matches!(*s, "http" | "https"));
         let (Some(scheme), Some(authority)) = (scheme, uri.authority()) else {
             return Err(refused());
@@ -44,8 +47,8 @@ impl FromStr for McpOrigin {
     }
 }
 
-impl std::fmt::Display for McpOrigin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for McpOrigin {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -90,7 +93,7 @@ pub fn admit(origins: &[&str], host: Option<&str>, declared: &[McpOrigin]) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::{McpOrigin, admit};
+    use super::McpOrigin;
 
     fn declared(text: &str) -> Vec<McpOrigin> {
         vec![text.parse().unwrap()]
@@ -135,17 +138,20 @@ mod tests {
 
     #[test]
     fn no_origin_and_the_servers_own_are_admitted() {
-        assert_eq!(admit(&[], None, &[]), Ok(()));
-        assert_eq!(admit(&[], Some("deck:1"), &[]), Ok(()));
-        assert_eq!(admit(&["http://deck:1"], Some("deck:1"), &[]), Ok(()));
-        assert_eq!(admit(&["https://Deck"], Some("deck"), &[]), Ok(()));
+        assert_eq!(super::admit(&[], None, &[]), Ok(()));
+        assert_eq!(super::admit(&[], Some("deck:1"), &[]), Ok(()));
+        assert_eq!(
+            super::admit(&["http://deck:1"], Some("deck:1"), &[]),
+            Ok(())
+        );
+        assert_eq!(super::admit(&["https://Deck"], Some("deck"), &[]), Ok(()));
     }
 
     #[test]
     fn another_origin_is_refused_by_name_unless_declared() {
         let known = declared("https://deck.example");
         assert_eq!(
-            admit(&["https://DECK.example"], Some("127.0.0.1:1"), &known),
+            super::admit(&["https://DECK.example"], Some("127.0.0.1:1"), &known),
             Ok(())
         );
         for (origin, host) in [
@@ -158,7 +164,7 @@ mod tests {
             ("http://deck:1", None),
             ("http://", Some("")),
         ] {
-            let reason = admit(&[origin], host, &known).unwrap_err();
+            let reason = super::admit(&[origin], host, &known).unwrap_err();
             assert!(
                 reason.contains(&format!("--mcp-origin {origin}")),
                 "{origin}: {reason}"
@@ -168,7 +174,8 @@ mod tests {
 
     #[test]
     fn two_origin_headers_are_refused_even_when_each_would_pass() {
-        let reason = admit(&["http://deck:1", "http://deck:1"], Some("deck:1"), &[]).unwrap_err();
+        let reason =
+            super::admit(&["http://deck:1", "http://deck:1"], Some("deck:1"), &[]).unwrap_err();
         assert!(reason.contains("more than one Origin"), "{reason}");
         assert!(reason.contains("--mcp-origin"), "{reason}");
     }

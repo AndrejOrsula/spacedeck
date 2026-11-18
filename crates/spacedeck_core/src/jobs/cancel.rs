@@ -3,12 +3,17 @@
 use std::fmt::Write as _;
 
 use crate::inventory::Host;
-use crate::job::{JobId, StateRoot};
+use crate::job::{JobId, JobObservation, PollReport, StateRoot};
 
-use super::submit::workflow_fence_confirmed;
 use super::{
-    CancelOutcome, CancelResolution, CancelSelector, ExistingJobState, JobClient, JobClientError,
+    CancelOutcome, CancelResolution, CancelSelector, CancelTarget, ExistingJobState, JobClient,
+    JobClientError, UnreachableCancelHost, submit,
 };
+use crate::launch::PollScope;
+use crate::ops::ReadBounds;
+use crate::{fanout, job, render, transport, workflow};
+use futures::stream;
+use std::slice;
 
 impl JobClient<'_> {
     /// Cancels one job.
@@ -56,13 +61,13 @@ impl JobClient<'_> {
         if let Some(metadata) = metadata
             && let Some(workflow) = metadata.workflow
         {
-            let response = crate::workflow::fence(self.transport, host, &workflow)
+            let response = workflow::fence(self.transport, host, &workflow)
                 .await
                 .map_err(|error| JobClientError::WorkflowFenceFailed {
                     host: host.name.clone(),
                     reason: error.to_string(),
                 })?;
-            workflow_fence_confirmed(&response).map_err(|reason| {
+            submit::workflow_fence_confirmed(&response).map_err(|reason| {
                 JobClientError::WorkflowFenceFailed {
                     host: host.name.clone(),
                     reason,
@@ -103,14 +108,14 @@ fn controller_cancel_preamble(s: &mut String, state_root: &StateRoot, id: &JobId
     let active = state_root.active_entry(id);
     let _ = writeln!(s, "set -u");
     let _ = writeln!(s, "umask 077");
-    let _ = writeln!(s, "SD_D={}", crate::render::sh_quote(&dir));
-    let _ = writeln!(s, "SD_JOB={}", crate::render::sh_quote(id.as_str()));
+    let _ = writeln!(s, "SD_D={}", render::sh_quote(&dir));
+    let _ = writeln!(s, "SD_JOB={}", render::sh_quote(id.as_str()));
     let _ = writeln!(s, "SD_READY=\"$SD_D/controller_ready\"");
     let _ = writeln!(s, "SD_CONTROL=\"$SD_D/control\"");
     let _ = writeln!(s, "SD_ACK=\"$SD_D/control_ack\"");
     let _ = writeln!(s, "SD_STATE=\"$SD_D/controller_state\"");
     let _ = writeln!(s, "SD_DONE=\"$SD_D/payload_done\"");
-    let _ = writeln!(s, "SD_ACTIVE={}", crate::render::sh_quote(&active));
+    let _ = writeln!(s, "SD_ACTIVE={}", render::sh_quote(&active));
     let _ = writeln!(
         s,
         "[ -L \"$SD_D\" ] && {{ printf 'result=indeterminate\\n'; exit 0; }}"
@@ -134,7 +139,7 @@ fn controller_cancel_preamble(s: &mut String, state_root: &StateRoot, id: &JobId
     let _ = writeln!(
         s,
         "[ \"$SD_LV\" = {} ] || {{ printf 'result=indeterminate\\n'; exit 0; }}",
-        crate::render::sh_quote(crate::job::LIFECYCLE_PROTOCOL)
+        render::sh_quote(job::LIFECYCLE_PROTOCOL)
     );
     controller_cancel_boot_guard(s);
     let _ = writeln!(
@@ -330,34 +335,57 @@ pub async fn resolve_cancel<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     selector: &CancelSelector,
-    bounds: crate::ops::ReadBounds,
+    bounds: ReadBounds,
 ) -> CancelResolution<'h> {
     if let CancelSelector::Job(id) = selector {
         return locate_job(client, hosts, id, bounds).await;
     }
+    let reports = poll_cancel_hosts(client, hosts, bounds).await;
+    let selector_label = cancel_selector_label(selector);
+    let mut resolution =
+        collect_cancel_targets(hosts, reports, selector, selector_label.as_deref());
+    sort_cancel_resolution(&mut resolution);
+    resolution
+}
+
+async fn poll_cancel_hosts(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    bounds: ReadBounds,
+) -> Vec<Result<PollReport, JobClientError>> {
     // Built in a loop rather than by `map`, for the higher-ranked-bound reason
     // `list_jobs` gives. `buffered` keeps the host order.
     let mut polls = Vec::with_capacity(hosts.len());
     for host in hosts {
-        polls.push(crate::transport::within(
+        polls.push(transport::within(
             &host.name,
             bounds.deadline,
-            client.poll_scoped(host, &[], crate::launch::PollScope::Active),
+            client.poll_scoped(host, &[], PollScope::Active),
         ));
     }
-    let reports = crate::fanout::buffered(polls, bounds.concurrency).await;
-    let selector_label = match selector {
-        CancelSelector::Manifest(name) | CancelSelector::Gang(name) => crate::job::poll_label(name),
-        CancelSelector::Job(_) | CancelSelector::AllMine => None,
-    };
+    fanout::buffered(polls, bounds.concurrency).await
+}
 
-    let mut targets: Vec<(&Host, JobId)> = Vec::new();
-    let mut unreachable: Vec<(&Host, JobClientError)> = Vec::new();
+fn cancel_selector_label(selector: &CancelSelector) -> Option<String> {
+    match selector {
+        CancelSelector::Manifest(name) | CancelSelector::Gang(name) => job::poll_label(name),
+        CancelSelector::Job(_) | CancelSelector::AllMine => None,
+    }
+}
+
+fn collect_cancel_targets<'h>(
+    hosts: &'h [Host],
+    reports: Vec<Result<PollReport, JobClientError>>,
+    selector: &CancelSelector,
+    selector_label: Option<&str>,
+) -> CancelResolution<'h> {
+    let mut targets: Vec<CancelTarget<'h>> = Vec::new();
+    let mut unreachable: Vec<UnreachableCancelHost<'h>> = Vec::new();
     for (host, report) in hosts.iter().zip(reports) {
         let report = match report {
             Ok(report) => report,
             Err(error) => {
-                unreachable.push((host, error));
+                unreachable.push(UnreachableCancelHost { host, error });
                 continue;
             }
         };
@@ -365,42 +393,54 @@ pub async fn resolve_cancel<'h>(
             if observation.reconcile(&report.boot_id).is_terminal() {
                 continue;
             }
-            let matches = match selector {
-                // Every job under this state root is this operator's, because
-                // the state root is their own `$HOME` on each host. There is no
-                // filter to apply; another operator's jobs are not reachable
-                // from here at all.
-                CancelSelector::AllMine => true,
-                CancelSelector::Manifest(_) => {
-                    poll_label_matches(observation.manifest.as_deref(), selector_label.as_deref())
-                }
-                // A gang matches on its own id, falling back to the manifest
-                // name it launched under: a rank from before gangs recorded a
-                // gang id has only the second.
-                CancelSelector::Gang(_) => {
-                    poll_label_matches(observation.gang.as_deref(), selector_label.as_deref())
-                        || poll_label_matches(
-                            observation.manifest.as_deref(),
-                            selector_label.as_deref(),
-                        )
-                }
-                // Handled by `locate_job`: a single id is located rather than
-                // matched.
-                CancelSelector::Job(_) => false,
-            };
-            if matches {
-                targets.push((host, observation.id.clone()));
+            if cancel_selector_matches(selector, selector_label, observation) {
+                targets.push(CancelTarget {
+                    host,
+                    job_id: observation.id.clone(),
+                });
             }
         }
     }
-    // Sorted, so two runs against an unchanged fleet cancel in the same order
-    // and print the same list.
-    targets.sort_by(|a, b| (&a.0.name, &a.1).cmp(&(&b.0.name, &b.1)));
-    unreachable.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     CancelResolution {
         targets,
         unreachable,
     }
+}
+
+fn cancel_selector_matches(
+    selector: &CancelSelector,
+    selector_label: Option<&str>,
+    observation: &JobObservation,
+) -> bool {
+    match selector {
+        // Every job under this state root is this operator's, because the
+        // state root is their own `$HOME` on each host. There is no filter to
+        // apply; another operator's jobs are not reachable from here at all.
+        CancelSelector::AllMine => true,
+        CancelSelector::Manifest(_) => {
+            poll_label_matches(observation.manifest.as_deref(), selector_label)
+        }
+        // A gang matches on its own id, falling back to the manifest name it
+        // launched under: a rank from before gangs recorded a gang id has only
+        // the second.
+        CancelSelector::Gang(_) => {
+            poll_label_matches(observation.gang.as_deref(), selector_label)
+                || poll_label_matches(observation.manifest.as_deref(), selector_label)
+        }
+        // Handled by `locate_job`: a single id is located rather than matched.
+        CancelSelector::Job(_) => false,
+    }
+}
+
+fn sort_cancel_resolution(resolution: &mut CancelResolution<'_>) {
+    // Sorted, so two runs against an unchanged fleet cancel in the same order
+    // and print the same list.
+    resolution
+        .targets
+        .sort_by(|a, b| (&a.host.name, &a.job_id).cmp(&(&b.host.name, &b.job_id)));
+    resolution
+        .unreachable
+        .sort_by(|a, b| a.host.name.cmp(&b.host.name));
 }
 
 /// Compares a caller's raw label with the normalized value carried by a poll.
@@ -416,25 +456,25 @@ async fn locate_job<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     id: &JobId,
-    bounds: crate::ops::ReadBounds,
+    bounds: ReadBounds,
 ) -> CancelResolution<'h> {
     use futures::stream::StreamExt as _;
 
     let mut polls = Vec::with_capacity(hosts.len());
     for host in hosts {
         polls.push(async move {
-            let poll = client.poll(host, std::slice::from_ref(id));
+            let poll = client.poll(host, slice::from_ref(id));
             (
                 host,
-                crate::transport::within(&host.name, bounds.deadline, poll).await,
+                transport::within(&host.name, bounds.deadline, poll).await,
             )
         });
     }
     // Unordered, so a found job is not held behind a slower host earlier in
     // the list; the stream is dropped on the first match, which drops the
     // polls still in flight.
-    let mut answers = futures::stream::iter(polls).buffer_unordered(bounds.concurrency.max(1));
-    let mut unreachable: Vec<(&Host, JobClientError)> = Vec::new();
+    let mut answers = stream::iter(polls).buffer_unordered(bounds.concurrency.max(1));
+    let mut unreachable: Vec<UnreachableCancelHost<'h>> = Vec::new();
     while let Some((host, report)) = answers.next().await {
         match report {
             // A job id one host reported is the whole answer. A host that did
@@ -442,15 +482,18 @@ async fn locate_job<'h>(
             // make a complete cancel look partial.
             Ok(report) if report.jobs.iter().any(|j| j.id == *id) => {
                 return CancelResolution {
-                    targets: vec![(host, id.clone())],
+                    targets: vec![CancelTarget {
+                        host,
+                        job_id: id.clone(),
+                    }],
                     unreachable: Vec::new(),
                 };
             }
             Ok(_) => {}
-            Err(error) => unreachable.push((host, error)),
+            Err(error) => unreachable.push(UnreachableCancelHost { host, error }),
         }
     }
-    unreachable.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    unreachable.sort_by(|a, b| a.host.name.cmp(&b.host.name));
     CancelResolution {
         targets: Vec::new(),
         unreachable,

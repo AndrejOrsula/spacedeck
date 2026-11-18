@@ -17,7 +17,27 @@
 
 use std::collections::BTreeMap;
 
+use crate::hostset::HostSetError;
+#[cfg(feature = "system")]
+use crate::jobs::CancelError;
+#[cfg(feature = "system")]
+use crate::jobs::JobClientError;
+#[cfg(feature = "system")]
+use crate::launch::LaunchError;
+#[cfg(feature = "system")]
+use crate::plan::GateError;
+#[cfg(feature = "system")]
+use crate::schedule::PrepareError;
+#[cfg(feature = "system")]
+use crate::schedule::ResumeError;
+#[cfg(feature = "system")]
+use crate::schedule::SubmitError;
+use crate::session::SessionError;
+use crate::telemetry::HostSample;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fmt::{Display, Formatter};
+use std::str::FromStr;
 
 /// The schema identifier stamped on every machine-readable object.
 pub const SCHEMA: &str = "spacedeck/v1";
@@ -356,7 +376,7 @@ impl ErrorCode {
     }
 }
 
-impl std::str::FromStr for ErrorCode {
+impl FromStr for ErrorCode {
     type Err = ();
 
     /// Reads a code back from its wire form.
@@ -389,14 +409,14 @@ impl std::str::FromStr for ErrorCode {
     }
 }
 
-impl std::fmt::Display for ErrorCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for ErrorCode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl From<&crate::hostset::HostSetError> for ErrorCode {
-    fn from(error: &crate::hostset::HostSetError) -> Self {
+impl From<&HostSetError> for ErrorCode {
+    fn from(error: &HostSetError) -> Self {
         use crate::hostset::HostSetError as E;
 
         match error {
@@ -421,8 +441,8 @@ impl From<&crate::hostset::HostSetError> for ErrorCode {
 /// Session data crosses the HTTP boundary into a WASM face, so the shared
 /// contract owns this mapping even though session operations themselves are
 /// system-gated.
-impl From<&crate::session::SessionError> for ErrorCode {
-    fn from(error: &crate::session::SessionError) -> Self {
+impl From<&SessionError> for ErrorCode {
+    fn from(error: &SessionError) -> Self {
         use crate::session::SessionError as E;
 
         match error {
@@ -441,8 +461,8 @@ impl From<&crate::session::SessionError> for ErrorCode {
 }
 
 #[cfg(feature = "system")]
-impl From<&crate::plan::GateError> for ErrorCode {
-    fn from(_: &crate::plan::GateError) -> Self {
+impl From<&GateError> for ErrorCode {
+    fn from(_: &GateError) -> Self {
         Self::PlanRefused
     }
 }
@@ -452,15 +472,15 @@ impl From<&crate::plan::GateError> for ErrorCode {
 // no way to perform. The codes themselves are not gated — a face that receives one of
 // these over HTTP still reads it by name.
 #[cfg(feature = "system")]
-impl From<&crate::jobs::CancelError> for ErrorCode {
-    fn from(_: &crate::jobs::CancelError) -> Self {
+impl From<&CancelError> for ErrorCode {
+    fn from(_: &CancelError) -> Self {
         Self::InvalidArguments
     }
 }
 
 #[cfg(feature = "system")]
-impl From<&crate::schedule::PrepareError> for ErrorCode {
-    fn from(error: &crate::schedule::PrepareError) -> Self {
+impl From<&PrepareError> for ErrorCode {
+    fn from(error: &PrepareError) -> Self {
         use crate::schedule::PrepareError as E;
 
         match error {
@@ -474,8 +494,8 @@ impl From<&crate::schedule::PrepareError> for ErrorCode {
 }
 
 #[cfg(feature = "system")]
-impl From<&crate::schedule::ResumeError> for ErrorCode {
-    fn from(error: &crate::schedule::ResumeError) -> Self {
+impl From<&ResumeError> for ErrorCode {
+    fn from(error: &ResumeError) -> Self {
         use crate::schedule::ResumeError as E;
 
         match error {
@@ -502,8 +522,8 @@ impl From<&crate::schedule::ResumeError> for ErrorCode {
 }
 
 #[cfg(feature = "system")]
-impl From<&crate::schedule::SubmitError> for ErrorCode {
-    fn from(error: &crate::schedule::SubmitError) -> Self {
+impl From<&SubmitError> for ErrorCode {
+    fn from(error: &SubmitError) -> Self {
         use crate::schedule::SubmitError as E;
 
         match error {
@@ -527,8 +547,8 @@ impl From<&crate::schedule::SubmitError> for ErrorCode {
 }
 
 #[cfg(feature = "system")]
-impl From<&crate::jobs::JobClientError> for ErrorCode {
-    fn from(error: &crate::jobs::JobClientError) -> Self {
+impl From<&JobClientError> for ErrorCode {
+    fn from(error: &JobClientError) -> Self {
         use crate::jobs::JobClientError as E;
 
         match error {
@@ -542,7 +562,7 @@ impl From<&crate::jobs::JobClientError> for ErrorCode {
             // Refused before any rank started, as `run` refuses a host
             // outside its window.
             E::GangHostClosed { .. } => Self::NoEligibleHost,
-            E::Launch(crate::launch::LaunchError::Metadata { .. }) => Self::Internal,
+            E::Launch(LaunchError::Metadata { .. }) => Self::Internal,
             // Every launch refusal but metadata serialisation is about the
             // command or environment the caller sent, and nothing was started.
             E::LogFollowZeroBytes | E::Launch(_) => Self::InvalidArguments,
@@ -732,7 +752,7 @@ pub enum StreamEvent {
         /// Schema identifier.
         schema: String,
         /// The measurement, boxed so a sample does not size every event.
-        sample: Box<crate::telemetry::HostSample>,
+        sample: Box<HostSample>,
     },
     /// The final object of every stream.
     Summary {
@@ -859,7 +879,7 @@ impl StreamEvent {
 
     /// Builds a [`StreamEvent::Sample`].
     #[must_use]
-    pub fn sample(sample: crate::telemetry::HostSample) -> Self {
+    pub fn sample(sample: HostSample) -> Self {
         Self::Sample {
             schema: SCHEMA.to_owned(),
             sample: Box::new(sample),

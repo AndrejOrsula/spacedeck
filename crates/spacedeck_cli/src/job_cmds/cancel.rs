@@ -1,13 +1,14 @@
 //! `spacedeck cancel`: selector resolution, cancellation and its per-job report.
 
-use super::CancelArgs;
-use super::classify::{attach_class, classify_cancel_selector, classify_fleet};
-use super::lookup::{resolve_job_id, whole_id};
+use super::classify::classify_cancel_selector;
+use super::{CancelArgs, classify, lookup};
 use crate::error::CliError;
-use spacedeck::Host;
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::job::JobId;
-use spacedeck::jobs::{CancelOutcome, JobClient};
+use spacedeck::jobs::{CancelOutcome, CancelSelector, JobClient, JobClientError};
+use spacedeck::ops::ReadBounds;
+use spacedeck::transport::TransportError;
+use spacedeck::{Host, contract, fanout, jobs};
 
 /// Whether an error returned while asking a target to cancel is ambiguous.
 ///
@@ -15,17 +16,12 @@ use spacedeck::jobs::{CancelOutcome, JobClient};
 /// can happen after the controller received SIGTERM. The process group may
 /// therefore be stopping even though this client has no result line. Transport
 /// failures that prove the command never started remain ordinary errors.
-fn cancel_error_is_indeterminate(error: &spacedeck::jobs::JobClientError) -> bool {
+fn cancel_error_is_indeterminate(error: &JobClientError) -> bool {
     match error {
-        spacedeck::jobs::JobClientError::Transport(
-            spacedeck::transport::TransportError::TimedOut { .. }
-            | spacedeck::transport::TransportError::PostSpawnFailed { .. },
+        JobClientError::Transport(
+            TransportError::TimedOut { .. } | TransportError::PostSpawnFailed { .. },
         ) => true,
-        spacedeck::jobs::JobClientError::RemoteFailed { operation, .. }
-            if operation == "cancel" =>
-        {
-            true
-        }
+        JobClientError::RemoteFailed { operation, .. } if operation == "cancel" => true,
         _ => false,
     }
 }
@@ -39,7 +35,7 @@ pub async fn cancel(
     cli: &crate::Cli,
     args: &CancelArgs,
     hosts: &[Host],
-    bounds: spacedeck::ops::ReadBounds,
+    bounds: ReadBounds,
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
@@ -101,7 +97,7 @@ struct UnansweredHost {
 }
 
 impl UnansweredHost {
-    fn new(host: &Host, error: spacedeck::jobs::JobClientError) -> Self {
+    fn new(host: &Host, error: JobClientError) -> Self {
         // The poll was attempted, so whatever the engine said it is the
         // fleet that failed to answer, never the caller's mistake: the class
         // is `unreachable` even for an answer that did not parse. Retryability
@@ -213,7 +209,7 @@ fn print_cancel_plan(
         println!(
             "{}",
             serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "ok": unanswered.is_empty(),
                 "command": "cancel",
                 "plan": {
@@ -272,7 +268,7 @@ async fn cancel_targets(
     // discard what the first one already did. Hosts are asked at
     // once and one host's jobs one after another: each cancel can wait out
     // its grace on the target, so a series over the fleet took the sum.
-    let runs = spacedeck::fanout::host_runs(
+    let runs = fanout::host_runs(
         targets
             .iter()
             .map(|(host, id)| (host.name.as_str(), id.as_str())),
@@ -288,8 +284,8 @@ async fn cancel_targets(
             answers
         });
     }
-    Ok(spacedeck::fanout::in_given_order(
-        spacedeck::fanout::buffered(asks, concurrency).await,
+    Ok(fanout::in_given_order(
+        fanout::buffered(asks, concurrency).await,
     ))
 }
 
@@ -317,7 +313,7 @@ async fn cancel_one(client: &JobClient<'_>, host: &Host, id: &JobId, grace: u32)
 fn cancel_result_row(result: &CancelResult) -> serde_json::Value {
     let (word, explanation) = result.describe();
     let mut body = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         // The rule the exit code uses, so a row never says `ok` while
         // counting towards exit 1: `stale-boot` and `no-process-group`
         // signalled nothing and printed `ok: true` beside a partial exit.
@@ -338,7 +334,7 @@ fn cancel_result_row(result: &CancelResult) -> serde_json::Value {
         // what a reader deciding on a retry needs.
         let mut class = error.clone();
         class.host = None;
-        attach_class(&mut body, &class);
+        classify::attach_class(&mut body, &class);
     }
     body
 }
@@ -385,7 +381,7 @@ const UNANSWERED_EXPLANATION: &str = "the host could not be asked which jobs to 
 /// is `unreachable`, and the class is attached as a failed target's is.
 fn unanswered_cancel_row(unanswered: &UnansweredHost) -> serde_json::Value {
     let mut body = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": false,
         "command": "cancel",
         "job_id": serde_json::Value::Null,
@@ -396,7 +392,7 @@ fn unanswered_cancel_row(unanswered: &UnansweredHost) -> serde_json::Value {
     });
     let mut class = unanswered.error.clone();
     class.host = None;
-    attach_class(&mut body, &class);
+    classify::attach_class(&mut body, &class);
     body
 }
 
@@ -436,7 +432,7 @@ fn selector_description(args: &CancelArgs, resolved: Option<&JobId>) -> String {
     if let Some(id) = &args.id {
         // A whole id typed in another case reads back canonically, as `job`
         // echoes it, even when no host answered to resolve it.
-        return match whole_id(id) {
+        return match lookup::whole_id(id) {
             Some(canonical) => format!("job {canonical}"),
             None => format!("job {id}"),
         };
@@ -466,15 +462,15 @@ async fn resolve_cancel_targets<'h>(
     client: &JobClient<'_>,
     args: &CancelArgs,
     hosts: &'h [Host],
-    bounds: spacedeck::ops::ReadBounds,
+    bounds: ReadBounds,
 ) -> Result<(Vec<(&'h Host, JobId)>, Vec<UnansweredHost>), CliError> {
     let selector = match &args.id {
-        Some(raw) => spacedeck::jobs::CancelSelector::Job(
-            resolve_job_id(cli, client, hosts, raw, &args.on, bounds)
+        Some(raw) => CancelSelector::Job(
+            lookup::resolve_job_id(cli, client, hosts, raw, &args.on, bounds)
                 .await
-                .map_err(classify_fleet)?,
+                .map_err(classify::classify_fleet)?,
         ),
-        None => spacedeck::jobs::CancelSelector::from_parts(
+        None => CancelSelector::try_from_parts(
             None,
             args.manifest.as_deref(),
             args.gang.as_deref(),
@@ -499,13 +495,18 @@ async fn resolve_cancel_targets<'h>(
         }
     }
 
-    let resolution = spacedeck::jobs::resolve_cancel(client, hosts, &selector, bounds).await;
-    let unanswered = resolution
+    let resolution = jobs::resolve_cancel(client, hosts, &selector, bounds).await;
+    let targets: Vec<(&'h Host, JobId)> = resolution
+        .targets
+        .into_iter()
+        .map(|target| (target.host, target.job_id))
+        .collect();
+    let unanswered: Vec<UnansweredHost> = resolution
         .unreachable
         .into_iter()
-        .map(|(host, error)| UnansweredHost::new(host, error))
+        .map(|u| UnansweredHost::new(u.host, u.error))
         .collect();
-    Ok((resolution.targets, unanswered))
+    Ok((targets, unanswered))
 }
 
 fn describe(outcome: CancelOutcome) -> (&'static str, &'static str) {

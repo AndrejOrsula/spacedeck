@@ -6,8 +6,14 @@
     clippy::cast_precision_loss
 )]
 use crate::job::{JobId, JobStatus};
-use crate::ledger::{By, Ledger, LedgerEntry, tally};
+use crate::ledger;
+use crate::ledger::{By, Ledger, LedgerEntry};
 use crate::schedule::JobOutcome;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+use std::{fs, process, thread};
 
 fn outcome(host: &str, slots: u32, status: JobStatus, placed: u64) -> JobOutcome {
     JobOutcome {
@@ -47,21 +53,21 @@ fn a_drained_manifest_yields_one_row_per_job_with_its_slot_hours() {
     assert_eq!(entries[1].slot_hours, 0.5);
     assert!(entries[0].succeeded() && !entries[2].succeeded());
 
-    let by_manifest = tally(&entries, By::Manifest);
+    let by_manifest = ledger::tally(&entries, By::Manifest);
     assert_eq!(by_manifest[0].key, "sweep");
     assert_eq!(by_manifest[0].jobs, 2);
     assert_eq!(by_manifest[0].slot_hours, 2.5);
     assert_eq!(by_manifest[1].key, "-");
-    let by_host = tally(&entries, By::Host);
+    let by_host = ledger::tally(&entries, By::Host);
     assert_eq!(by_host[0].key, "queue1");
     assert_eq!(by_host.len(), 3);
 }
 
 #[test]
 fn the_file_round_trips_and_the_window_applies() {
-    let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-ledger-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-ledger-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let ledger = Ledger::at(dir.join("ledger.jsonl"));
     let now = 100 * 86_400_000;
     assert!(ledger.read(now, 30).unwrap().is_empty());
@@ -83,14 +89,14 @@ fn the_file_round_trips_and_the_window_applies() {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].host, "a");
     assert_eq!(ledger.read(now, 365).unwrap().len(), 2);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn entries_are_returned_oldest_first_when_appends_are_out_of_order() {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-ledger-order-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-ledger-order-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let ledger = Ledger::at(dir.join("ledger.jsonl"));
     let now = 100 * 86_400_000;
     for (host, at) in [
@@ -113,7 +119,7 @@ fn entries_are_returned_oldest_first_when_appends_are_out_of_order() {
         .map(|entry| entry.host)
         .collect();
     assert_eq!(hosts, ["old", "middle", "new"]);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -131,21 +137,19 @@ fn eight_threads_appending_at_once_leave_eight_whole_records() {
     // lock past its 2 s bound.
     const THREADS: usize = 8;
     const APPENDS_PER_THREAD: u32 = 16;
-    const CONTENTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
-    let dir = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-ledger-concurrent-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    const CONTENTION_BUDGET: Duration = Duration::from_secs(90);
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-ledger-concurrent-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let ledger = Ledger::at(dir.join("ledger.jsonl"));
     let now = 100 * 86_400_000;
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
-    let deadline = std::time::Instant::now() + CONTENTION_BUDGET;
-    std::thread::scope(|scope| {
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let deadline = Instant::now() + CONTENTION_BUDGET;
+    thread::scope(|scope| {
         let mut workers = Vec::with_capacity(THREADS);
         for thread in 0..THREADS {
             let ledger = ledger.clone();
-            let barrier = std::sync::Arc::clone(&barrier);
+            let barrier = Arc::clone(&barrier);
             workers.push(scope.spawn(move || {
                     barrier.wait();
                     let mut retries = 0;
@@ -161,7 +165,7 @@ fn eight_threads_appending_at_once_leave_eight_whole_records() {
                             now,
                         );
                         loop {
-                            if std::time::Instant::now() >= deadline {
+                            if Instant::now() >= deadline {
                                 return Err(format!(
                                     "thread {thread}, run {run}: contention budget {CONTENTION_BUDGET:?} expired after {retries} WouldBlock retries"
                                 ));
@@ -169,11 +173,11 @@ fn eight_threads_appending_at_once_leave_eight_whole_records() {
                             match ledger.append(&entry) {
                                 Ok(()) => break,
                                 Err(error)
-                                    if error.kind() == std::io::ErrorKind::WouldBlock
-                                        && std::time::Instant::now() < deadline =>
+                                    if error.kind() == ErrorKind::WouldBlock
+                                        && Instant::now() < deadline =>
                                 {
                                     retries += 1;
-                                    std::thread::yield_now();
+                                    thread::yield_now();
                                 }
                                 Err(error) => {
                                     return Err(format!(
@@ -203,7 +207,7 @@ fn eight_threads_appending_at_once_leave_eight_whole_records() {
     let read = ledger.read_counted(now, 365).unwrap();
     assert_eq!(read.skipped, 0, "interleaved appends corrupted a line");
     assert_eq!(read.entries.len(), THREADS * APPENDS_PER_THREAD as usize);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -211,9 +215,9 @@ fn a_line_that_does_not_parse_is_counted_rather_than_only_dropped() {
     use std::io::Write as _;
 
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-ledger-torn-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+        .join(format!("spacedeck-ledger-torn-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let path = dir.join("ledger.jsonl");
     let ledger = Ledger::at(&path);
     let now = 100 * 86_400_000;
@@ -225,14 +229,11 @@ fn a_line_that_does_not_parse_is_counted_rather_than_only_dropped() {
         ))
         .unwrap();
     // What a torn write from the old append path left behind.
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .unwrap();
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     file.write_all(b"{\"host\":\"b\",\n").unwrap();
     drop(file);
     let read = ledger.read_counted(now, 365).unwrap();
     assert_eq!(read.entries.len(), 1);
     assert_eq!(read.skipped, 1, "a damaged line was dropped silently");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }

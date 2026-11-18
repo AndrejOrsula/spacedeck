@@ -1,7 +1,9 @@
 //! Tests for drain exit codes and closing summaries.
 
 use spacedeck::contract::ExitCode;
+use spacedeck::job::{JobId, JobStatus};
 use spacedeck::schedule;
+use spacedeck::schedule::JobOutcome;
 
 fn empty_report() -> schedule::DrainReport {
     schedule::DrainReport {
@@ -17,9 +19,9 @@ fn report(
     running: usize,
     unplaced: usize,
 ) -> schedule::DrainReport {
-    let outcome = |status: spacedeck::job::JobStatus| spacedeck::schedule::JobOutcome {
+    let outcome = |status: JobStatus| JobOutcome {
         index: 0,
-        id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
+        id: JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
         host: "here".to_owned(),
         tag: None,
         status,
@@ -28,16 +30,14 @@ fn report(
     };
     let mut finished = Vec::new();
     for _ in 0..succeeded {
-        finished.push(outcome(spacedeck::job::JobStatus::Exited(0)));
+        finished.push(outcome(JobStatus::Exited(0)));
     }
     for _ in 0..failed {
-        finished.push(outcome(spacedeck::job::JobStatus::Exited(1)));
+        finished.push(outcome(JobStatus::Exited(1)));
     }
     schedule::DrainReport {
         finished,
-        running: (0..running)
-            .map(|_| outcome(spacedeck::job::JobStatus::Running))
-            .collect(),
+        running: (0..running).map(|_| outcome(JobStatus::Running)).collect(),
         unplaced: (0..unplaced)
             .map(|i| (i, "no candidate host".to_owned()))
             .collect(),

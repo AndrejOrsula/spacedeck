@@ -21,6 +21,52 @@ use super::{
     WatchKind, WatchLifecycle, WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStatus,
     WatchStopped, Woken,
 };
+use spacedeck::audit::{AuditEntry, AuditLog, Face};
+use spacedeck::contract::Summary;
+use spacedeck::doctor::LocalStores;
+use spacedeck::exec::RunOptions;
+use spacedeck::hostset::Usage;
+use spacedeck::job::{JobId, JobStatus};
+use spacedeck::job_diagnostics::TelemetryContext;
+use spacedeck::jobs::{
+    CancelOutcome, CancelResolution, CancelSelector, CancelTarget, ContextCache, JobClientError,
+    UnreachableCancelHost,
+};
+use spacedeck::launch::PollScope;
+use spacedeck::ledger::{By, Ledger};
+use spacedeck::listing::Retention;
+use spacedeck::manifest::{JobPreview, PlannedJob};
+use spacedeck::ops::{GangWatchError, ReadBounds};
+use spacedeck::plan::{Gate, PlanError, PlanStore};
+use spacedeck::propose::Proposal;
+use spacedeck::ring::{Point, Ring};
+use spacedeck::run::{RunAuthorityPin, RunId};
+use spacedeck::schedule::{
+    CoordinatedResumeError, CoordinatedResumption, DrainReport, Prepared, PreparedSubmission,
+    Recorder, ResumeError, Resumption, SubmitError, SubmitOptions, SubmittedSubmission,
+};
+use spacedeck::session::Backend;
+use spacedeck::ssh::SshConfigFile;
+use spacedeck::statedir::StateLock;
+use spacedeck::sync::{Direction, SyncCancellation, SyncError, SyncProfile, Transfer};
+use spacedeck::telemetry::{BlockingAdmission, HostSample};
+use spacedeck::token::TokenAuthority;
+use spacedeck::usage::UsageCounter;
+use spacedeck::{
+    audit, capability, contract, doctor, env as spacedeck_env, exec, hostset, job_diagnostics,
+    jobs, launch, ledger, listing, manifest, ops, paths, plan, propose, ring, schedule, session,
+    ssh, statedir, sync as spacedeck_sync, telemetry, transport, wake,
+};
+use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, mpsc};
+use std::time::Instant;
+use std::{env, fs, mem, slice, sync, time};
+use tokio::sync::{mpsc as tokio_mpsc, watch};
+use tokio::time as tokio_time;
 
 /// Maximum manifest paths retained by the native picker.
 const MAX_MANIFEST_FILES: usize = 256;
@@ -34,7 +80,7 @@ const MAX_MANIFEST_FILES: usize = 256;
 /// At most [`super::MAX_NOTE_WARNINGS`] are kept, then counted: a failing
 /// ledger warns once per placed job, and a status line is one row.
 #[derive(Default)]
-struct DrainWarnings(std::sync::Mutex<(Vec<String>, usize)>);
+struct DrainWarnings(Mutex<(Vec<String>, usize)>);
 
 impl DrainWarnings {
     fn push(&self, message: &str) {
@@ -54,7 +100,7 @@ impl DrainWarnings {
                 "drain warning diagnostics unavailable (warning recorder lock poisoned)".to_owned(),
             ];
         };
-        let (mut warnings, omitted) = std::mem::take(&mut *kept);
+        let (mut warnings, omitted) = mem::take(&mut *kept);
         if omitted > 0 {
             warnings.push(format!("{omitted} more not shown"));
         }
@@ -78,12 +124,12 @@ const MAX_JOB_HOST_CACHE_ENTRIES: usize = 256;
 /// Bounded positive bindings from a job id to its inventory host.
 #[derive(Default)]
 struct JobHostCache {
-    hosts: BTreeMap<spacedeck::job::JobId, String>,
-    order: VecDeque<spacedeck::job::JobId>,
+    hosts: BTreeMap<JobId, String>,
+    order: VecDeque<JobId>,
 }
 
 impl JobHostCache {
-    fn insert(&mut self, id: spacedeck::job::JobId, host: String) {
+    fn insert(&mut self, id: JobId, host: String) {
         if let Some(cached) = self.hosts.get_mut(&id) {
             *cached = host;
             return;
@@ -97,14 +143,14 @@ impl JobHostCache {
         self.hosts.insert(id, host);
     }
 
-    fn remove(&mut self, id: &spacedeck::job::JobId) {
+    fn remove(&mut self, id: &JobId) {
         self.hosts.remove(id);
         self.order.retain(|cached| cached != id);
     }
 
     fn extend<I>(&mut self, bindings: I)
     where
-        I: IntoIterator<Item = (spacedeck::job::JobId, String)>,
+        I: IntoIterator<Item = (JobId, String)>,
     {
         for (id, host) in bindings {
             self.insert(id, host);
@@ -121,32 +167,32 @@ pub struct NativeOps {
     /// Capability and wire context shared by every job operation in this
     /// cockpit session. A fresh `JobClient` may borrow the same cache, so
     /// opening a log after the Jobs view does not probe the host again.
-    contexts: spacedeck::jobs::ContextCache,
+    contexts: ContextCache,
     /// Successful read-only job placement, bounded to this cockpit's life.
-    job_hosts: std::sync::Mutex<JobHostCache>,
-    sampler: std::sync::Arc<Sampler>,
+    job_hosts: Mutex<JobHostCache>,
+    sampler: sync::Arc<Sampler>,
     /// The telemetry ring the sampler appends to, read back for trends.
-    ring: Option<spacedeck::ring::Ring>,
+    ring: Option<Ring>,
     /// Shared admission for local filesystem reads and sampler ring writes.
     ///
     /// Every synchronous state operation from this native face shares the
     /// core gate with the sampler. A single process-wide budget prevents a
     /// refresh burst from retaining an unbounded set of blocking jobs.
-    blocking: spacedeck::telemetry::BlockingAdmission,
+    blocking: BlockingAdmission,
     /// Where plan tokens live, so the Config view can show and revoke them.
-    plans: Option<spacedeck::plan::PlanStore>,
+    plans: Option<PlanStore>,
     /// The audit log, read back as history and as the Run view's recall.
-    audit: Option<spacedeck::audit::AuditLog>,
+    audit: Option<AuditLog>,
     /// The observed-job ledger selected at this cockpit's boundary.
     ///
     /// Keeping the selection here makes submit, resume, the ledger pane
     /// and doctor inspect the same store. Tests can pass `None` without
     /// discovering the operator's ledger.
-    ledger: Option<spacedeck::ledger::Ledger>,
+    ledger: Option<Ledger>,
     /// The configuration file, for `e` and for the host proposer.
-    config_path: Option<std::path::PathBuf>,
+    config_path: Option<PathBuf>,
     /// The read-path counter, when `[usage] enabled = true`.
-    usage: Option<spacedeck::usage::UsageCounter>,
+    usage: Option<UsageCounter>,
     /// What this session has already counted.
     ///
     /// The counter answers "which verbs does anyone use", and the
@@ -157,11 +203,11 @@ pub struct NativeOps {
     /// cheapest thing to press. Counted once per session per verb: a
     /// session that opened the Jobs view is the fact worth having, and the
     /// four hundred times it flipped back is not.
-    counted: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    counted: Mutex<BTreeSet<String>>,
     /// Client-attached interactive operations owned by this cockpit.
-    watches: Arc<std::sync::Mutex<BTreeMap<String, NativeWatch>>>,
+    watches: Arc<Mutex<BTreeMap<String, NativeWatch>>>,
     /// Native plans retain their complete watch request until confirmation.
-    watch_plans: Arc<std::sync::Mutex<BTreeMap<String, PendingWatchPlan>>>,
+    watch_plans: Arc<Mutex<BTreeMap<String, PendingWatchPlan>>>,
 }
 
 /// Finished watches whose status one cockpit keeps readable.
@@ -217,25 +263,30 @@ fn forget_old_finished_watches(watches: &mut BTreeMap<String, NativeWatch>) {
 struct NativeWatch {
     control_id: WatchControlId,
     request: WatchStartRequest,
-    status: Arc<std::sync::Mutex<NativeWatchStatus>>,
-    cancel: tokio::sync::watch::Sender<bool>,
+    status: Arc<Mutex<NativeWatchStatus>>,
+    cancel: watch::Sender<bool>,
 }
 
 struct NativeWatchStatus {
     kind: WatchKind,
     lifecycle: WatchLifecycle,
-    deadline: std::time::Instant,
+    deadline: Instant,
     error: Option<String>,
     snapshot: Option<GangWatchSnapshot>,
     events: WatchEventLog,
 }
 
-type SyncWatchData = (
-    spacedeck::sync::SyncProfile,
-    Vec<Host>,
-    Vec<std::path::PathBuf>,
-    Vec<spacedeck::sync::Transfer>,
-);
+/// Resolved sync profile, host list, watched paths, and transfers for a sync watch.
+struct SyncWatchData {
+    /// Configured sync profile to run on changes.
+    profile: SyncProfile,
+    /// Target hosts selected for the sync watch.
+    profile_hosts: Vec<Host>,
+    /// Local source paths watched for filesystem events.
+    paths: Vec<PathBuf>,
+    /// Pre-built per-host transfer specifications.
+    transfers: Vec<Transfer>,
+}
 
 struct PreparedWatch {
     request: WatchStartRequest,
@@ -247,30 +298,30 @@ struct PreparedWatch {
 }
 
 struct PreparedSync {
-    profile: spacedeck::sync::SyncProfile,
+    profile: SyncProfile,
     expression: String,
     hosts: Vec<Host>,
     names: Vec<String>,
-    transfers: Vec<spacedeck::sync::Transfer>,
+    transfers: Vec<Transfer>,
     summary: String,
 }
 
 struct PreparedSubmit {
     request: SubmitRequest,
-    prepared: spacedeck::schedule::Prepared,
-    authority_pin: spacedeck::run::RunAuthorityPin,
+    prepared: Prepared,
+    authority_pin: RunAuthorityPin,
     names: Vec<String>,
-    jobs: Vec<spacedeck::manifest::JobPreview>,
+    jobs: Vec<JobPreview>,
     summary: String,
 }
 
 struct PreparedResume {
     request: ResumeRequest,
-    found: spacedeck::schedule::Resumption,
-    coordinated: Option<spacedeck::schedule::CoordinatedResumption>,
+    found: Resumption,
+    coordinated: Option<CoordinatedResumption>,
     search_expression: String,
     names: Vec<String>,
-    jobs: Vec<spacedeck::manifest::JobPreview>,
+    jobs: Vec<JobPreview>,
     summary: String,
 }
 
@@ -284,9 +335,9 @@ struct NativePlanBinding {
 }
 
 impl NativePlanBinding {
-    fn gate<'a>(&'a self, token: Option<&'a str>, plan_only: bool) -> spacedeck::plan::Gate<'a> {
+    fn gate<'a>(&'a self, token: Option<&'a str>, plan_only: bool) -> Gate<'a> {
         spacedeck::plan::Gate {
-            face: spacedeck::audit::Face::Tui,
+            face: Face::Tui,
             action: &self.action,
             token,
             summary: &self.summary,
@@ -303,7 +354,7 @@ impl NativePlanBinding {
 ///
 /// `watch::Receiver::changed` can wake for an unchanged value after a
 /// sender is dropped, so keep checking the value and return on closure.
-async fn wait_for_watch_cancel(receiver: &mut tokio::sync::watch::Receiver<bool>) {
+async fn wait_for_watch_cancel(receiver: &mut watch::Receiver<bool>) {
     loop {
         if *receiver.borrow() {
             return;
@@ -319,11 +370,11 @@ struct NativeWatchWorker {
     sync_data: Option<SyncWatchData>,
     snapshot: Option<GangWatchSnapshot>,
     transport: Arc<spacedeck::HostTransport>,
-    contexts: spacedeck::jobs::ContextCache,
+    contexts: ContextCache,
     hosts: Vec<Host>,
     max_concurrent: usize,
-    status: Arc<std::sync::Mutex<NativeWatchStatus>>,
-    cancel: tokio::sync::watch::Receiver<bool>,
+    status: Arc<Mutex<NativeWatchStatus>>,
+    cancel: watch::Receiver<bool>,
 }
 
 impl NativeWatchWorker {
@@ -340,16 +391,23 @@ impl NativeWatchWorker {
             cancel,
         } = self;
         match (request.spec, sync_data, snapshot) {
-            (WatchSpec::Sync(_), Some((profile, _hosts, paths, transfers)), None) => {
-                Self::run_sync(profile, paths, transfers, max_concurrent, status, cancel).await
-            }
+            (
+                WatchSpec::Sync(_),
+                Some(SyncWatchData {
+                    profile,
+                    profile_hosts: _,
+                    paths,
+                    transfers,
+                }),
+                None,
+            ) => Self::run_sync(profile, paths, transfers, max_concurrent, status, cancel).await,
             (WatchSpec::Gang(spec), None, Some(snapshot)) => {
                 Self::run_gang(
                     transport,
                     contexts,
                     hosts,
                     snapshot,
-                    std::time::Duration::from_secs(spec.interval_secs.max(1)),
+                    time::Duration::from_secs(spec.interval_secs.max(1)),
                     status,
                     cancel,
                 )
@@ -360,14 +418,14 @@ impl NativeWatchWorker {
     }
 
     async fn run_sync(
-        profile: spacedeck::sync::SyncProfile,
-        paths: Vec<std::path::PathBuf>,
-        transfers: Vec<spacedeck::sync::Transfer>,
+        profile: SyncProfile,
+        paths: Vec<PathBuf>,
+        transfers: Vec<Transfer>,
         max_concurrent: usize,
-        status: Arc<std::sync::Mutex<NativeWatchStatus>>,
-        mut cancel: tokio::sync::watch::Receiver<bool>,
+        status: Arc<Mutex<NativeWatchStatus>>,
+        mut cancel: watch::Receiver<bool>,
     ) -> Result<WatchLifecycle, String> {
-        let cancellation = spacedeck::sync::SyncCancellation::new();
+        let cancellation = SyncCancellation::new();
         let callback_cancellation = cancellation.clone();
         let callback_status = Arc::clone(&status);
         let callback = move || {
@@ -379,7 +437,7 @@ impl NativeWatchWorker {
                 if let Ok(mut state) = callback_status.lock() {
                     state.events.push("sync_started", "source change detected");
                 }
-                match spacedeck::sync::execute_all_with_cancel(
+                match spacedeck_sync::execute_all_with_cancel(
                     &transfers,
                     &profile.verify,
                     max_concurrent,
@@ -417,14 +475,14 @@ impl NativeWatchWorker {
                 }
             }
         };
-        let watch = spacedeck::sync::watch_with_cancel(&paths, &cancellation, callback);
+        let watch = spacedeck_sync::watch_with_cancel(&paths, &cancellation, callback);
         tokio::pin!(watch);
         tokio::select! {
             result = &mut watch => result.map(|()| WatchLifecycle::Completed).map_err(|error| error.to_string()),
             () = wait_for_watch_cancel(&mut cancel) => {
                 cancellation.cancel();
                 match watch.await {
-                    Ok(()) | Err(spacedeck::sync::SyncError::Cancelled { .. }) => {
+                    Ok(()) | Err(SyncError::Cancelled { .. }) => {
                         Ok(WatchLifecycle::Detached)
                     }
                     Err(error) => Err(error.to_string()),
@@ -435,15 +493,15 @@ impl NativeWatchWorker {
 
     async fn run_gang(
         transport: Arc<spacedeck::HostTransport>,
-        contexts: spacedeck::jobs::ContextCache,
+        contexts: ContextCache,
         hosts: Vec<Host>,
         snapshot: GangWatchSnapshot,
-        interval: std::time::Duration,
-        status: Arc<std::sync::Mutex<NativeWatchStatus>>,
-        mut cancel: tokio::sync::watch::Receiver<bool>,
+        interval: time::Duration,
+        status: Arc<Mutex<NativeWatchStatus>>,
+        mut cancel: watch::Receiver<bool>,
     ) -> Result<WatchLifecycle, String> {
         let client = spacedeck::jobs::JobClient::with_contexts(transport.as_ref(), contexts);
-        spacedeck::ops::run_gang_watch(
+        ops::run_gang_watch(
             &client,
             hosts,
             snapshot,
@@ -463,7 +521,7 @@ impl NativeWatchWorker {
 }
 
 fn finish_native_watch(
-    status: &Arc<std::sync::Mutex<NativeWatchStatus>>,
+    status: &Arc<Mutex<NativeWatchStatus>>,
     result: Result<WatchLifecycle, String>,
 ) {
     let Ok(mut state) = status.lock() else {
@@ -483,14 +541,11 @@ fn finish_native_watch(
     }
 }
 
-fn spawn_watch_reaper(
-    status: &Arc<std::sync::Mutex<NativeWatchStatus>>,
-    cancel: tokio::sync::watch::Sender<bool>,
-) {
+fn spawn_watch_reaper(status: &Arc<Mutex<NativeWatchStatus>>, cancel: watch::Sender<bool>) {
     let status = Arc::clone(status);
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tokio_time::sleep(time::Duration::from_secs(1)).await;
             let Ok(mut state) = status.lock() else {
                 return;
             };
@@ -502,7 +557,7 @@ fn spawn_watch_reaper(
             {
                 return;
             }
-            if std::time::Instant::now() >= state.deadline {
+            if Instant::now() >= state.deadline {
                 state.lifecycle = match state.kind {
                     WatchKind::Gang => WatchLifecycle::Unsupervised,
                     WatchKind::Sync => WatchLifecycle::Expired,
@@ -524,21 +579,16 @@ impl NativeOps {
     ///
     /// When `@all` does not resolve — an inventory with no usable hosts is
     /// worth refusing at start-up rather than showing as an empty grid.
-    pub fn new<T>(config: Config, inventory: Inventory, transport: T) -> Result<Self, String>
+    pub fn try_new<T>(config: Config, inventory: Inventory, transport: T) -> Result<Self, String>
     where
         T: Into<spacedeck::HostTransport>,
     {
-        Self::new_with_ledger(
-            config,
-            inventory,
-            transport,
-            spacedeck::ledger::Ledger::discover(),
-        )
+        Self::try_new_with_ledger(config, inventory, transport, Ledger::discover())
     }
 
     /// Builds a data source with an explicitly selected ledger.
     ///
-    /// The native application boundary uses [`Self::new`], which selects
+    /// The native application boundary uses [`Self::try_new`], which selects
     /// the operator's conventional ledger once. Fixture callers use this
     /// constructor to avoid ambient ledger discovery; other stores still
     /// need their own fixture isolation.
@@ -547,11 +597,11 @@ impl NativeOps {
     ///
     /// When `@all` does not resolve — an inventory with no usable hosts is
     /// worth refusing at start-up rather than showing as an empty grid.
-    pub fn new_with_ledger<T>(
+    pub fn try_new_with_ledger<T>(
         config: Config,
         inventory: Inventory,
         transport: T,
-        ledger: Option<spacedeck::ledger::Ledger>,
+        ledger: Option<Ledger>,
     ) -> Result<Self, String>
     where
         T: Into<spacedeck::HostTransport>,
@@ -574,36 +624,34 @@ impl NativeOps {
                     .to_owned(),
             );
         }
-        let ring = spacedeck::ring::Ring::discover(config.defaults.ring_samples)
-            .map(|ring| ring.with_sampled_by("native"));
-        let blocking = spacedeck::telemetry::BlockingAdmission::new(
-            spacedeck::telemetry::DEFAULT_BLOCKING_READS,
-        );
-        let sampler = std::sync::Arc::new(
+        let ring =
+            Ring::discover(config.defaults.ring_samples).map(|ring| ring.with_sampled_by("native"));
+        let blocking = BlockingAdmission::new(telemetry::DEFAULT_BLOCKING_READS);
+        let sampler = sync::Arc::new(
             Sampler::new(config.defaults.sampler_ttl)
                 .with_deadline(config.defaults.telemetry_timeout)
                 .with_ring(ring.clone())
                 .with_blocking_admission(blocking.clone()),
         );
-        let usage = spacedeck::usage::UsageCounter::if_enabled(&config.usage);
+        let usage = UsageCounter::if_enabled(&config.usage);
         Ok(Self {
             usage,
             config,
             inventory,
             transport: Arc::new(transport),
             hosts,
-            contexts: spacedeck::jobs::ContextCache::default(),
-            job_hosts: std::sync::Mutex::new(JobHostCache::default()),
+            contexts: ContextCache::default(),
+            job_hosts: Mutex::new(JobHostCache::default()),
             sampler,
             ring,
             blocking,
-            plans: spacedeck::plan::PlanStore::discover(),
-            audit: spacedeck::audit::AuditLog::discover(),
+            plans: PlanStore::discover(),
+            audit: AuditLog::discover(),
             ledger,
             config_path: None,
-            counted: std::sync::Mutex::new(std::collections::BTreeSet::new()),
-            watches: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-            watch_plans: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            counted: Mutex::new(BTreeSet::new()),
+            watches: Arc::new(Mutex::new(BTreeMap::new())),
+            watch_plans: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -622,7 +670,7 @@ impl NativeOps {
         &self,
         manifest: &str,
         warn: &'a (dyn Fn(&str) + Send + Sync),
-    ) -> spacedeck::schedule::Recorder<'a> {
+    ) -> Recorder<'a> {
         spacedeck::schedule::Recorder::for_manifest(manifest)
             .with_ledger(self.ledger.clone())
             .with_job_done(self.config.hooks.job_done.clone())
@@ -643,8 +691,8 @@ impl NativeOps {
     /// The fan-out and single-read deadline of every read that
     /// asks hosts about one job: a host that answered and then stalled is
     /// reported unreachable instead of holding the pane.
-    fn read_bounds(&self) -> spacedeck::ops::ReadBounds {
-        spacedeck::ops::ReadBounds::new(
+    fn read_bounds(&self) -> ReadBounds {
+        ReadBounds::new(
             self.read_concurrency(),
             self.config.defaults.telemetry_timeout,
         )
@@ -669,7 +717,7 @@ impl NativeOps {
     /// `--config`, `$SPACEDECK_CONFIG` and the default in that order, and
     /// two answers to "which file is this" is one too many.
     #[must_use]
-    pub fn with_config_path(mut self, path: Option<std::path::PathBuf>) -> Self {
+    pub fn with_config_path(mut self, path: Option<PathBuf>) -> Self {
         self.config_path = path;
         self
     }
@@ -680,7 +728,7 @@ impl NativeOps {
     /// Read-only: these are the hosts a view is about to *show*, so a host
     /// tagged `no-exec` is one of them.
     fn resolve_hosts(&self, expression: &str) -> Vec<Host> {
-        self.resolve_with(expression, spacedeck::hostset::Usage::ReadOnly)
+        self.resolve_with(expression, Usage::ReadOnly)
             .unwrap_or_default()
     }
 
@@ -698,7 +746,7 @@ impl NativeOps {
         // This view has nowhere to say which hosts it set aside, so a host
         // outside its own window refuses the run rather than vanishing from
         // it.
-        if let Some(refusal) = spacedeck::schedule::window_refusal_now(&hosts) {
+        if let Some(refusal) = schedule::window_refusal_now(&hosts) {
             return Err(refusal);
         }
         let mut script = spacedeck::Script::new(command.to_vec());
@@ -709,7 +757,7 @@ impl NativeOps {
         // running with a credential silently absent is the failure the
         // field exists to avoid. The rule is the core's; the wording is
         // this face's, because the field has a different name here.
-        let carried = spacedeck::env::carried(env).map_err(|missing| {
+        let carried = spacedeck_env::carried(env).map_err(|missing| {
             format!(
                 "env {}: not set in this environment, so there is nothing to carry",
                 missing.join(", ")
@@ -725,16 +773,17 @@ impl NativeOps {
     ///
     /// Left at the type's default this was *no* bound, and the cockpit had
     /// no way out of a command that hung.
-    fn run_options(&self) -> spacedeck::exec::RunOptions {
-        spacedeck::exec::RunOptions::for_commands(&self.config.defaults)
+    fn run_options(&self) -> RunOptions {
+        RunOptions::for_commands(&self.config.defaults)
     }
 
     /// Refuses an incomplete coordinated-run authority before any host
     /// probe or target contact.
-    fn coordinated_authority(&self) -> Result<&spacedeck::token::TokenAuthority, OpsError> {
-        let authority = self.config.token_authority.as_ref().ok_or_else(|| {
-            OpsError::refused(spacedeck::schedule::SubmitError::RunCoordinationRequired.to_string())
-        })?;
+    fn coordinated_authority(&self) -> Result<&TokenAuthority, OpsError> {
+        let authority =
+            self.config.token_authority.as_ref().ok_or_else(|| {
+                OpsError::refused(SubmitError::RunCoordinationRequired.to_string())
+            })?;
         let host = authority
             .host(self.inventory.hosts())
             .map_err(|error| OpsError::refused(error.to_string()))?;
@@ -744,7 +793,7 @@ impl NativeOps {
                 host.name
             )));
         };
-        if !std::path::Path::new(state_root).is_absolute() {
+        if !Path::new(state_root).is_absolute() {
             return Err(OpsError::refused(format!(
                 "coordinated-run authority host {} state_root is not absolute",
                 host.name
@@ -755,12 +804,8 @@ impl NativeOps {
 
     /// The deployment's half of a submit's options, as the other faces
     /// build it from the same configuration.
-    fn submit_options(
-        &self,
-        token: Option<String>,
-        drain_to_completion: bool,
-    ) -> spacedeck::schedule::SubmitOptions {
-        spacedeck::schedule::SubmitOptions {
+    fn submit_options(&self, token: Option<String>, drain_to_completion: bool) -> SubmitOptions {
+        SubmitOptions {
             token,
             allow_degraded: false,
             drain_to_completion,
@@ -768,7 +813,7 @@ impl NativeOps {
             concurrency: self.config.defaults.max_concurrent,
             env_passthrough: self.config.defaults.env_passthrough.clone(),
             max_tenants: Some(self.config.limits.max_tenants),
-            sampler: Some(std::sync::Arc::clone(&self.sampler)),
+            sampler: Some(sync::Arc::clone(&self.sampler)),
             run_id: None,
             wall_clock: None,
         }
@@ -782,19 +827,15 @@ impl NativeOps {
     /// have placed work on a host tagged not to run things, and past the
     /// per-operation cap, from a keystroke.
     fn exec_hosts(&self, expression: &str) -> Result<Vec<Host>, String> {
-        self.resolve_with(expression, spacedeck::hostset::Usage::Exec)
+        self.resolve_with(expression, Usage::Exec)
     }
 
     /// The cockpit's one call into the core resolver.
     ///
     /// `Allowlist::Enforced`, always: the cockpit has no
     /// `--unsafe-any-host` and is not going to grow one from a keystroke.
-    fn resolve_with(
-        &self,
-        expression: &str,
-        usage: spacedeck::hostset::Usage,
-    ) -> Result<Vec<Host>, String> {
-        spacedeck::hostset::resolve_hosts(
+    fn resolve_with(&self, expression: &str, usage: Usage) -> Result<Vec<Host>, String> {
+        hostset::resolve_hosts(
             expression,
             &self.inventory,
             Allowlist::Enforced,
@@ -811,7 +852,7 @@ impl NativeOps {
     /// here reached the same fleet as one typed at a shell and was in no
     /// trail. A failure to write is reported on the status line by the
     /// caller if it cares; the action has already happened.
-    fn record(&self, entry: &spacedeck::audit::AuditEntry) {
+    fn record(&self, entry: &AuditEntry) {
         if let Some(log) = &self.audit {
             let _ = log.append(entry);
         }
@@ -836,9 +877,9 @@ impl NativeOps {
                 }
                 let read_path = path.clone();
                 self.run_blocking(move || {
-                    spacedeck::statedir::read_to_string_bounded(
-                        std::path::Path::new(&read_path),
-                        spacedeck::statedir::MAX_STATE_READ_BYTES,
+                    statedir::read_to_string_bounded(
+                        Path::new(&read_path),
+                        statedir::MAX_STATE_READ_BYTES,
                     )
                 })
                 .await
@@ -885,8 +926,8 @@ impl NativeOps {
                 &summary,
                 &hosts,
                 serde_json::Value::Null,
-                spacedeck::plan::DEFAULT_TTL_SECS,
-                spacedeck::plan::now_secs(),
+                plan::DEFAULT_TTL_SECS,
+                plan::now_secs(),
             )
             .map_err(|error| OpsError::new(OpsErrorKind::Other, error.to_string()))?;
         Ok(Plan {
@@ -910,7 +951,7 @@ impl NativeOps {
             ));
         };
         store
-            .consume(token, action, spacedeck::plan::now_secs())
+            .consume(token, action, plan::now_secs())
             .map(|_| ())
             .map_err(|error| OpsError::refused(error.to_string()))
     }
@@ -971,7 +1012,7 @@ impl NativeOps {
                 "ring_samples": self.config.defaults.ring_samples,
                 "job_retention_days": self.config.defaults.job_retention_days,
                 "env_passthrough": self.config.defaults.env_passthrough,
-                "env_passthrough_values": spacedeck::env::lift(
+                "env_passthrough_values": spacedeck_env::lift(
                     &self.config.defaults.env_passthrough,
                 ),
                 "state_root": self.config.defaults.state_root,
@@ -1003,14 +1044,14 @@ impl NativeOps {
             ));
         };
         let gate = binding.gate(None, true);
-        let decision = spacedeck::plan::check(
+        let decision = plan::check(
             store,
             &gate,
             self.config.limits.autoconfirm_max_hosts,
-            spacedeck::plan::now_secs(),
+            plan::now_secs(),
         )
         .map_err(|error| OpsError::new(OpsErrorKind::Other, error.to_string()))?;
-        let spacedeck::plan::Gated::Confirm { plan, .. } = decision else {
+        let plan::Gated::Confirm { plan, .. } = decision else {
             return Err(OpsError::new(
                 OpsErrorKind::Other,
                 "native plan gate did not return a confirmation",
@@ -1039,16 +1080,16 @@ impl NativeOps {
             ));
         };
         let gate = binding.gate(Some(token), false);
-        let decision = spacedeck::plan::check(
+        let decision = plan::check(
             store,
             &gate,
             self.config.limits.autoconfirm_max_hosts,
-            spacedeck::plan::now_secs(),
+            plan::now_secs(),
         )
         .map_err(|error| OpsError::refused(error.to_string()))?;
         match decision {
-            spacedeck::plan::Gated::Proceed { .. } => Ok(()),
-            spacedeck::plan::Gated::Confirm { .. } => Err(OpsError::new(
+            plan::Gated::Proceed { .. } => Ok(()),
+            plan::Gated::Confirm { .. } => Err(OpsError::new(
                 OpsErrorKind::Other,
                 "native confirmation gate returned a new plan",
             )),
@@ -1089,7 +1130,7 @@ impl NativeOps {
         argv
     }
 
-    fn planned_binding(planned: &[spacedeck::manifest::PlannedJob]) -> Vec<serde_json::Value> {
+    fn planned_binding(planned: &[PlannedJob]) -> Vec<serde_json::Value> {
         planned
             .iter()
             .map(|job| {
@@ -1157,12 +1198,12 @@ impl NativeOps {
             .manifest
             .effective_fingerprint()
             .map_err(|error| OpsError::refused(error.to_string()))?;
-        let remaining = prepared
+        let remaining: Vec<_> = prepared
             .found
             .remaining
             .iter()
             .map(|job| job.index as u64)
-            .collect::<Vec<_>>();
+            .collect();
         self.approval_payload(
             &serde_json::json!({
                 "kind": "resume",
@@ -1226,7 +1267,7 @@ impl NativeOps {
         )
     }
 
-    fn transfer_binding(transfer: &spacedeck::sync::Transfer) -> serde_json::Value {
+    fn transfer_binding(transfer: &Transfer) -> serde_json::Value {
         serde_json::json!({
             "host": transfer.host,
             "argv": transfer.argv,
@@ -1275,7 +1316,13 @@ impl NativeOps {
             "request": request,
             "hosts": hosts.iter().map(|host| host.name.clone()).collect::<Vec<_>>(),
         });
-        if let Some((profile, _profile_hosts, paths, transfers)) = sync_data {
+        if let Some(SyncWatchData {
+            profile,
+            profile_hosts: _,
+            paths,
+            transfers,
+        }) = sync_data
+        {
             payload["sync"] = serde_json::json!({
                 "profile": profile,
                 "paths": paths,
@@ -1295,17 +1342,42 @@ impl NativeOps {
 
     /// Resolves the configured push profile and its local source paths.
     fn prepare_sync_watch(&self, spec: &super::SyncWatchSpec) -> Result<SyncWatchData, OpsError> {
-        let profile = spacedeck::sync::lookup(&self.config.sync, &spec.profile)
+        let profile = self.sync_watch_profile(&spec.profile)?;
+        let hosts = self.sync_watch_hosts(spec, &profile)?;
+        let transfers = Self::sync_watch_transfers(spec, &profile, &hosts)?;
+        let paths = profile
+            .sources
+            .iter()
+            .map(|source| PathBuf::from(expand_tilde(source)))
+            .collect();
+        Ok(SyncWatchData {
+            profile,
+            profile_hosts: hosts,
+            paths,
+            transfers,
+        })
+    }
+
+    fn sync_watch_profile(&self, name: &str) -> Result<SyncProfile, OpsError> {
+        let profile = spacedeck_sync::lookup(&self.config.sync, name)
             .map_err(|error| OpsError::not_found(error.to_string()))?
             .clone();
         profile
-            .validate(&spec.profile)
+            .validate(name)
             .map_err(|error| OpsError::refused(error.to_string()))?;
-        if profile.direction != spacedeck::sync::Direction::Push {
+        if profile.direction != Direction::Push {
             return Err(OpsError::refused(
                 "watch only supports configured push profiles; a pull would need a target-side watcher",
             ));
         }
+        Ok(profile)
+    }
+
+    fn sync_watch_hosts(
+        &self,
+        spec: &super::SyncWatchSpec,
+        profile: &SyncProfile,
+    ) -> Result<Vec<Host>, OpsError> {
         let profile_expression = profile
             .host_set(&spec.profile)
             .map_err(|error| OpsError::refused(error.to_string()))?;
@@ -1314,7 +1386,7 @@ impl NativeOps {
             None => (profile_expression, profile_hosts),
             Some(on) => {
                 let narrowed = self.resolve_hosts(on);
-                let allowed: std::collections::BTreeSet<&str> = profile_hosts
+                let allowed: BTreeSet<&str> = profile_hosts
                     .iter()
                     .map(|host| host.name.as_str())
                     .collect();
@@ -1326,7 +1398,7 @@ impl NativeOps {
                         "sync host set {on:?} widens profile host set {profile_expression:?}"
                     )));
                 }
-                let selected: std::collections::BTreeSet<&str> =
+                let selected: BTreeSet<&str> =
                     narrowed.iter().map(|host| host.name.as_str()).collect();
                 (
                     on.to_owned(),
@@ -1342,25 +1414,101 @@ impl NativeOps {
                 "{expression} matched no hosts"
             )));
         }
+        Ok(hosts)
+    }
+
+    fn sync_watch_transfers(
+        spec: &super::SyncWatchSpec,
+        profile: &SyncProfile,
+        hosts: &[Host],
+    ) -> Result<Vec<Transfer>, OpsError> {
         let mut transfers = Vec::with_capacity(hosts.len());
-        for host in &hosts {
+        for host in hosts {
             transfers.push(
                 profile
                     .transfer_for_host(&spec.profile, host, false)
                     .map_err(|error| OpsError::refused(error.to_string()))?,
             );
         }
-        let paths = profile
-            .sources
-            .iter()
-            .map(|source| std::path::PathBuf::from(expand_tilde(source)))
+        Ok(transfers)
+    }
+
+    fn prepare_cancel_resolution<'a>(
+        job: &str,
+        resolution: CancelResolution<'a>,
+    ) -> Result<CancelPreparation<'a>, OpsError> {
+        let unanswered = resolution.unreachable_hosts();
+        let CancelResolution {
+            targets,
+            unreachable,
+        } = resolution;
+        if targets.is_empty() {
+            return Err(unreachable_cancel_error(job, unreachable)
+                .unwrap_or_else(|| OpsError::not_found(format!("no job {job} on any host"))));
+        }
+        let unreachable = unreachable
+            .into_iter()
+            .map(|entry| CancelUnreachable {
+                host: entry.host.name.clone(),
+                retryable: cancel_error_retryable(&entry.error),
+                error: entry.error.to_string(),
+            })
             .collect();
-        Ok((profile, hosts, paths, transfers))
+        let mut names: Vec<String> = targets
+            .iter()
+            .map(|target| target.host.name.clone())
+            .collect();
+        names.dedup();
+        let summary = cancel_plan_summary(job, &names, &unanswered);
+        Ok(CancelPreparation {
+            targets,
+            unreachable,
+            unanswered,
+            names,
+            summary,
+        })
+    }
+
+    fn cancel_plan(
+        &self,
+        request: &CancelRequest,
+        prepared: &CancelPreparation<'_>,
+    ) -> Result<Option<CancelAnswer>, OpsError> {
+        if !request.plan_only {
+            return Ok(None);
+        }
+        if request.plan_token.is_some() {
+            return Err(OpsError::refused(
+                "a cancel plan request cannot also consume a plan token",
+            ));
+        }
+        Ok(Some(Gated::Plan(self.make_plan(
+            "job_cancel",
+            prepared.summary.clone(),
+            prepared.names.clone(),
+            request.clone(),
+        )?)))
+    }
+
+    fn record_cancel_attempt(&self, request: &CancelRequest, prepared: &CancelPreparation<'_>) {
+        // Record before reporting failure: a cancel whose every target failed
+        // may still have delivered SIGTERM. Hosts it could not ask are named too.
+        let audited: BTreeSet<&String> = prepared
+            .names
+            .iter()
+            .chain(prepared.unanswered.iter())
+            .collect();
+        self.record(
+            &AuditEntry::new(Face::Tui, "cancel")
+                .on(prepared.names.join(","))
+                .hosts(audited)
+                .argv([request.job.clone()]),
+        );
     }
 
     /// Converts mutable native state into the public status type.
     fn public_watch_status(operation_id: &str, state: &NativeWatchStatus) -> WatchStatus {
-        let (events, dropped_events) = state.events.snapshot();
+        let snapshot = state.events.snapshot();
         let lease_secs = (!state.lifecycle.is_terminal()
             && !matches!(
                 state.lifecycle,
@@ -1369,7 +1517,7 @@ impl NativeOps {
         .then(|| {
             state
                 .deadline
-                .saturating_duration_since(std::time::Instant::now())
+                .saturating_duration_since(Instant::now())
                 .as_secs()
         });
         WatchStatus {
@@ -1379,8 +1527,8 @@ impl NativeOps {
             lease_secs,
             error: state.error.clone(),
             snapshot: state.snapshot.clone(),
-            events,
-            dropped_events,
+            events: snapshot.events,
+            dropped_events: snapshot.dropped_events,
         }
     }
 
@@ -1410,8 +1558,8 @@ impl NativeOps {
     fn spawn_watch_worker(
         &self,
         request: WatchStartRequest,
-        status: &Arc<std::sync::Mutex<NativeWatchStatus>>,
-        cancel: tokio::sync::watch::Sender<bool>,
+        status: &Arc<Mutex<NativeWatchStatus>>,
+        cancel: watch::Sender<bool>,
         hosts: Vec<Host>,
         sync_data: Option<SyncWatchData>,
         snapshot: Option<GangWatchSnapshot>,
@@ -1436,7 +1584,7 @@ impl NativeOps {
     }
 
     fn prepare_sync(&self, request: &SyncRequest) -> Result<PreparedSync, OpsError> {
-        let profile = spacedeck::sync::lookup(&self.config.sync, &request.profile)
+        let profile = spacedeck_sync::lookup(&self.config.sync, &request.profile)
             .map_err(|error| OpsError::not_found(error.to_string()))?
             .clone();
         profile
@@ -1450,7 +1598,7 @@ impl NativeOps {
             None => (profile_expression, profile_hosts),
             Some(on) => {
                 let narrowed = self.resolve_hosts(on);
-                let allowed: std::collections::BTreeSet<&str> = profile_hosts
+                let allowed: BTreeSet<&str> = profile_hosts
                     .iter()
                     .map(|host| host.name.as_str())
                     .collect();
@@ -1462,7 +1610,7 @@ impl NativeOps {
                         "sync host set {on:?} widens profile host set {profile_expression:?}"
                     )));
                 }
-                let selected: std::collections::BTreeSet<&str> =
+                let selected: BTreeSet<&str> =
                     narrowed.iter().map(|host| host.name.as_str()).collect();
                 (
                     on.to_owned(),
@@ -1479,14 +1627,14 @@ impl NativeOps {
             )));
         }
         let names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
-        let transfers = hosts
+        let transfers: Vec<_> = hosts
             .iter()
             .map(|host| {
                 profile
                     .transfer_for_host(&request.profile, host, false)
                     .map_err(|error| OpsError::refused(error.to_string()))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<_, _>>()?;
         let summary = profile.plan_summary(&request.profile, &transfers);
         Ok(PreparedSync {
             profile,
@@ -1503,7 +1651,7 @@ impl NativeOps {
         request: &SyncRequest,
         prepared: &PreparedSync,
     ) -> Result<Gated<SyncAnswer, SyncRequest>, OpsError> {
-        let mut entry = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "sync")
+        let mut entry = AuditEntry::new(Face::Tui, "sync")
             .on(&prepared.expression)
             .hosts(prepared.names.clone())
             .argv([request.profile.clone()])
@@ -1553,7 +1701,7 @@ impl NativeOps {
                 },
             )?;
         }
-        let outcomes = spacedeck::sync::execute_all(
+        let outcomes = spacedeck_sync::execute_all(
             &prepared.transfers,
             &prepared.profile.verify,
             self.config.defaults.max_concurrent,
@@ -1561,7 +1709,7 @@ impl NativeOps {
         .await
         .map_err(|error| OpsError::new(OpsErrorKind::Other, error.to_string()))?;
         self.record(
-            &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "sync")
+            &AuditEntry::new(Face::Tui, "sync")
                 .on(&prepared.expression)
                 .hosts(prepared.names.clone())
                 .argv([request.profile.clone()]),
@@ -1578,7 +1726,7 @@ impl NativeOps {
             .collect();
         // A source missing on some hosts but not all is an idle host, as
         // the CLI and the served faces count it.
-        let every_absent = spacedeck::sync::every_source_absent(&outcomes);
+        let every_absent = spacedeck_sync::every_source_absent(&outcomes);
         let failed = outcomes
             .iter()
             .filter(|outcome| outcome.fails_fan_out(every_absent))
@@ -1662,7 +1810,7 @@ impl NativeOps {
         let client = self.job_client();
         let snapshot = if coordinated_requested {
             let authority = self.coordinated_authority()?;
-            match spacedeck::ops::snapshot_gang_watch_with_authority(
+            match ops::snapshot_gang_watch_with_authority(
                 &client,
                 authority,
                 self.inventory.hosts(),
@@ -1676,22 +1824,20 @@ impl NativeOps {
                     spec.run_id.clone_from(&snapshot.run_id);
                     snapshot
                 }
-                Err(spacedeck::ops::GangWatchError::NoCoordinatedRun { .. })
-                    if spec.run_id.is_none() =>
-                {
+                Err(GangWatchError::NoCoordinatedRun { .. }) if spec.run_id.is_none() => {
                     if approved_snapshot.is_some_and(|snapshot| snapshot.run_id.is_some()) {
                         return Err(OpsError::refused(
                             "the coordinated gang run from the watch plan no longer exists",
                         ));
                     }
-                    spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec, self.read_bounds())
+                    ops::snapshot_gang_watch(&client, &hosts, &spec, self.read_bounds())
                         .await
                         .map_err(gang_watch_error)?
                 }
                 Err(error) => return Err(gang_watch_error(error)),
             }
         } else {
-            spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec, self.read_bounds())
+            ops::snapshot_gang_watch(&client, &hosts, &spec, self.read_bounds())
                 .await
                 .map_err(gang_watch_error)?
         };
@@ -1719,20 +1865,16 @@ impl NativeOps {
         let mut effective_request = self.effective_watch_request(request)?;
         let (hosts, sync_data, snapshot, summary) = match &request.spec {
             WatchSpec::Sync(spec) => {
-                let (profile, hosts, paths, transfers) = self.prepare_sync_watch(spec)?;
-                let names: Vec<_> = hosts.iter().map(|host| host.name.clone()).collect();
+                let sync_data = self.prepare_sync_watch(spec)?;
+                let hosts = sync_data.profile_hosts.clone();
+                let names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
                 let summary = format!(
                     "watch sync push profile {:?} across {} host(s): {}",
                     spec.profile,
                     names.len(),
                     names.join(", ")
                 );
-                (
-                    hosts.clone(),
-                    Some((profile, hosts, paths, transfers)),
-                    None,
-                    summary,
-                )
+                (hosts, Some(sync_data), None, summary)
             }
             WatchSpec::Gang(spec) => {
                 let (hosts, spec, snapshot, summary) = self
@@ -1788,7 +1930,7 @@ impl NativeOps {
             .watch_plans
             .lock()
             .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?;
-        forget_stale_watch_plans(&mut plans, spacedeck::plan::now_secs());
+        forget_stale_watch_plans(&mut plans, plan::now_secs());
         plans.insert(
             plan.token.clone(),
             PendingWatchPlan {
@@ -1908,13 +2050,13 @@ impl NativeOps {
         }
         self.check_watch_capacity(&watches)?;
         forget_old_finished_watches(&mut watches);
-        let operation_id = spacedeck::job::JobId::mint().to_string();
-        let (cancel, _receiver) = tokio::sync::watch::channel(false);
+        let operation_id = JobId::mint().to_string();
+        let (cancel, _receiver) = watch::channel(false);
         let kind = request.spec.kind();
-        let status = Arc::new(std::sync::Mutex::new(NativeWatchStatus {
+        let status = Arc::new(Mutex::new(NativeWatchStatus {
             kind,
             lifecycle: WatchLifecycle::Starting,
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(WATCH_LEASE_SECS),
+            deadline: Instant::now() + time::Duration::from_secs(WATCH_LEASE_SECS),
             error: None,
             snapshot: snapshot.clone(),
             events: WatchEventLog::default(),
@@ -1957,7 +2099,7 @@ impl NativeOps {
     /// The search itself is the core's, and fanned out there: this face
     /// walked the fleet one host at a time, so opening a log with one
     /// machine switched off waited for its whole `connect_timeout` first.
-    async fn host_of(&self, id: &spacedeck::job::JobId) -> Result<&Host, OpsError> {
+    async fn host_of(&self, id: &JobId) -> Result<&Host, OpsError> {
         let cached = self
             .job_hosts
             .lock()
@@ -1975,7 +2117,7 @@ impl NativeOps {
                 .remove(id);
         }
         let client = self.job_client();
-        match spacedeck::ops::lookup_job(&client, &self.hosts, id, self.read_bounds()).await {
+        match ops::lookup_job(&client, &self.hosts, id, self.read_bounds()).await {
             spacedeck::ops::JobLookup::Found { location, .. } => {
                 let host = location.host;
                 self.job_hosts
@@ -2010,7 +2152,7 @@ impl NativeOps {
         // Read, override, expand, resolve — in core. The exec
         // rails come with it: a job naming its own machine is confined
         // to it, and a `no-exec` host is refused rather than placed on.
-        let prepared = spacedeck::schedule::prepare_submit(
+        let prepared = schedule::prepare_submit(
             &text,
             request.on.as_deref(),
             None,
@@ -2030,10 +2172,10 @@ impl NativeOps {
             names.len(),
             names.join(", ")
         );
-        let jobs = spacedeck::manifest::preview_matrix(&prepared.manifest, &prepared.planned)
+        let jobs = manifest::preview_matrix(&prepared.manifest, &prepared.planned)
             .map_err(|error| OpsError::refused(error.to_string()))?;
         let mut summary = summary;
-        spacedeck::manifest::append_command_previews(&mut summary, &jobs);
+        manifest::append_command_previews(&mut summary, &jobs);
         Ok(PreparedSubmit {
             request: canonical,
             prepared,
@@ -2052,8 +2194,8 @@ impl NativeOps {
             Some(prepared.request.idempotency_token.clone()),
             prepared.request.drain,
         );
-        let submission = spacedeck::schedule::PreparedSubmission::Matrix(prepared.prepared.clone());
-        let run_id = spacedeck::schedule::submission_run_id(&submission, &options)
+        let submission = PreparedSubmission::Matrix(prepared.prepared.clone());
+        let run_id = schedule::submission_run_id(&submission, &options)
             .map_err(|error| OpsError::refused(error.to_string()))?;
         prepared.request.run_id = Some(run_id.as_str().to_owned());
         let payload = self.submit_approval_payload(&prepared.request, &prepared)?;
@@ -2066,7 +2208,7 @@ impl NativeOps {
             ..
         } = prepared;
         self.record(
-            &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
+            &AuditEntry::new(Face::Tui, "submit")
                 .on(&prepared.expression)
                 .hosts(names.clone())
                 .argv([prepared.manifest.manifest.name.clone()])
@@ -2093,13 +2235,7 @@ impl NativeOps {
     async fn authorize_submit(
         &self,
         prepared: &PreparedSubmit,
-    ) -> Result<
-        (
-            spacedeck::schedule::SubmitOptions,
-            spacedeck::token::TokenAuthority,
-        ),
-        OpsError,
-    > {
+    ) -> Result<(SubmitOptions, TokenAuthority), OpsError> {
         let request = &prepared.request;
         let token = request.plan_token.as_deref();
         if request.run_id.is_some() && token.is_none() {
@@ -2116,8 +2252,7 @@ impl NativeOps {
             .run_id
             .as_deref()
             .map(|value| {
-                spacedeck::run::RunId::parse(value.to_owned())
-                    .map_err(|error| OpsError::refused(error.to_string()))
+                RunId::parse(value.to_owned()).map_err(|error| OpsError::refused(error.to_string()))
             })
             .transpose()?;
         let authority = self.coordinated_authority()?;
@@ -2136,8 +2271,8 @@ impl NativeOps {
         let mut options =
             self.submit_options(Some(request.idempotency_token.clone()), request.drain);
         options.run_id.clone_from(&selected_run_id);
-        let submission = spacedeck::schedule::PreparedSubmission::Matrix(prepared.prepared.clone());
-        let expected_run_id = spacedeck::schedule::submission_run_id(&submission, &options)
+        let submission = PreparedSubmission::Matrix(prepared.prepared.clone());
+        let expected_run_id = schedule::submission_run_id(&submission, &options)
             .map_err(|error| OpsError::refused(error.to_string()))?;
         if selected_run_id
             .as_ref()
@@ -2183,9 +2318,9 @@ impl NativeOps {
         // across whatever the inventory holds today.
         let authority = authority.clone();
         let client = JobClient::with_authority(self.transport.as_ref(), authority.clone());
-        let submitted = spacedeck::schedule::submit_prepared_with_run_authority(
+        let submitted = schedule::submit_prepared_with_run_authority(
             &client,
-            &spacedeck::schedule::PreparedSubmission::Matrix(prepared.clone()),
+            &PreparedSubmission::Matrix(prepared.clone()),
             &options,
             &authority,
             &self.hosts,
@@ -2194,7 +2329,7 @@ impl NativeOps {
         .await
         .map_err(|e| warnings.onto_error(e.to_string().into()))?;
         self.record(
-            &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
+            &AuditEntry::new(Face::Tui, "submit")
                 .on(&prepared.expression)
                 .hosts(names)
                 .argv([prepared.manifest.manifest.name.clone()]),
@@ -2210,13 +2345,13 @@ impl NativeOps {
     /// The submit answer, with the drain's non-fatal `warnings` on its
     /// note so the status line shows them.
     fn submit_answer(
-        prepared: &spacedeck::schedule::Prepared,
-        run_id: &spacedeck::run::RunId,
-        submitted: spacedeck::schedule::SubmittedSubmission,
+        prepared: &Prepared,
+        run_id: &RunId,
+        submitted: SubmittedSubmission,
         warnings: &[String],
     ) -> Result<SubmitAnswer, OpsError> {
         match submitted {
-            spacedeck::schedule::SubmittedSubmission::AlreadyDone { owner } => {
+            SubmittedSubmission::AlreadyDone { owner } => {
                 Ok(SubmitAnswer::Already(AlreadySubmitted {
                     schema: "spacedeck/v1".to_owned(),
                     ok: true,
@@ -2227,7 +2362,7 @@ impl NativeOps {
                         .to_owned(),
                 }))
             }
-            spacedeck::schedule::SubmittedSubmission::Matrix(placed) => {
+            SubmittedSubmission::Matrix(placed) => {
                 let report = placed.report;
                 let finished = report
                     .finished
@@ -2271,7 +2406,7 @@ impl NativeOps {
                     ),
                 }))
             }
-            spacedeck::schedule::SubmittedSubmission::Gang(_) => Err(OpsError::refused(
+            SubmittedSubmission::Gang(_) => Err(OpsError::refused(
                 "the matrix submit adapter received a coordinated gang outcome",
             )),
         }
@@ -2288,11 +2423,10 @@ impl NativeOps {
             .run_id
             .as_deref()
             .map(|value| {
-                spacedeck::run::RunId::parse(value.to_owned())
-                    .map_err(|error| OpsError::refused(error.to_string()))
+                RunId::parse(value.to_owned()).map_err(|error| OpsError::refused(error.to_string()))
             })
             .transpose()?;
-        let coordinated = spacedeck::schedule::find_coordinated_resumption(
+        let coordinated = schedule::find_coordinated_resumption(
             &client,
             authority,
             self.inventory.hosts(),
@@ -2318,9 +2452,9 @@ impl NativeOps {
             names.len(),
             names.join(", ")
         );
-        let jobs = spacedeck::manifest::preview_matrix(&found.manifest, &found.remaining)
+        let jobs = manifest::preview_matrix(&found.manifest, &found.remaining)
             .map_err(|error| OpsError::refused(error.to_string()))?;
-        spacedeck::manifest::append_command_previews(&mut summary, &jobs);
+        manifest::append_command_previews(&mut summary, &jobs);
         if !found.unread_excluded.is_empty() {
             use std::fmt::Write as _;
             let _ = write!(
@@ -2368,7 +2502,7 @@ impl NativeOps {
             ..
         } = prepared;
         self.record(
-            &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "resume")
+            &AuditEntry::new(Face::Tui, "resume")
                 .on(&search_expression)
                 .hosts(names.clone())
                 .argv([request.manifest_id.clone()])
@@ -2395,9 +2529,9 @@ impl NativeOps {
     /// note so the status line shows them.
     fn resumed_answer(
         request: &ResumeRequest,
-        found: spacedeck::schedule::Resumption,
-        run_id: &spacedeck::run::RunId,
-        report: &spacedeck::schedule::DrainReport,
+        found: Resumption,
+        run_id: &RunId,
+        report: &DrainReport,
         warnings: &[String],
     ) -> Resumed {
         let running = report
@@ -2492,7 +2626,7 @@ impl NativeOps {
         options.run_id = Some(coordinated.run_id.clone());
         let warnings = DrainWarnings::default();
         let warn = |message: &str| warnings.push(message);
-        let drained = spacedeck::schedule::resume_coordinated_manifest(
+        let drained = schedule::resume_coordinated_manifest(
             &client,
             &coordinated,
             &options,
@@ -2505,7 +2639,7 @@ impl NativeOps {
         let run_id = drained.run_id;
         let report = drained.report;
         self.record(
-            &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "resume")
+            &AuditEntry::new(Face::Tui, "resume")
                 .on(&found.manifest.manifest.on)
                 .hosts(names)
                 .argv([request.manifest_id.clone()]),
@@ -2516,9 +2650,7 @@ impl NativeOps {
     }
 }
 
-fn resume_liveness_errors(
-    errors: &std::collections::BTreeMap<(String, spacedeck::job::JobId), String>,
-) -> Vec<ResumeLivenessError> {
+fn resume_liveness_errors(errors: &BTreeMap<(String, JobId), String>) -> Vec<ResumeLivenessError> {
     errors
         .iter()
         .map(|((host, job_id), liveness_error)| ResumeLivenessError {
@@ -2537,24 +2669,24 @@ fn resume_liveness_errors(
 /// this crate free of a native-only hashing dependency.
 fn content_identity(text: &str) -> String {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
 /// Expands a leading home marker for a path the local notify watcher opens.
 fn expand_tilde(path: &str) -> String {
-    spacedeck::paths::expand_tilde(path)
+    paths::expand_tilde(path)
 }
 
 /// Whether a failed job poll or cancel could succeed if asked again.
 ///
 /// Only the transport can say; every other job-client failure is an
 /// answer from the host, which asking again does not change.
-fn cancel_error_retryable(error: &spacedeck::jobs::JobClientError) -> bool {
+fn cancel_error_retryable(error: &JobClientError) -> bool {
     matches!(
         error,
-        spacedeck::jobs::JobClientError::Transport(transport) if transport.is_retryable()
+        JobClientError::Transport(transport) if transport.is_retryable()
     )
 }
 
@@ -2585,12 +2717,10 @@ fn cancel_plan_summary(job: &str, names: &[String], unanswered: &[String]) -> St
 /// and `StaleBoot`, `NoProcessGroup` and `NoSuchJob` signalled nothing.
 /// This face counted every answered target as signalled, so an
 /// `Indeterminate` cancel read as a clean one.
-const fn cancel_stopped(outcome: spacedeck::jobs::CancelOutcome) -> bool {
+const fn cancel_stopped(outcome: CancelOutcome) -> bool {
     matches!(
         outcome,
-        spacedeck::jobs::CancelOutcome::Terminated
-            | spacedeck::jobs::CancelOutcome::Killed
-            | spacedeck::jobs::CancelOutcome::AlreadyGone
+        CancelOutcome::Terminated | CancelOutcome::Killed | CancelOutcome::AlreadyGone
     )
 }
 
@@ -2604,6 +2734,15 @@ struct CancelRun {
     nobody_answered: Option<OpsError>,
 }
 
+/// Inputs resolved before a cancel plan or cancellation is executed.
+struct CancelPreparation<'h> {
+    targets: Vec<CancelTarget<'h>>,
+    unreachable: Vec<CancelUnreachable>,
+    unanswered: Vec<String>,
+    names: Vec<String>,
+    summary: String,
+}
+
 /// Cancels every target in turn and keeps every answer, with how many of
 /// them were not seen to stop.
 ///
@@ -2614,17 +2753,16 @@ struct CancelRun {
 /// typed error — its host, whether to retry — says more than a row that
 /// only repeats it; it is returned beside the rows rather than instead of
 /// them, so the caller records the attempt before reporting it.
-async fn cancel_each(
-    client: &JobClient<'_>,
-    targets: &[(&Host, spacedeck::job::JobId)],
-) -> CancelRun {
+async fn cancel_each(client: &JobClient<'_>, targets: &[CancelTarget<'_>]) -> CancelRun {
     let mut first_failure = None;
     let mut answered = 0_usize;
     let mut not_stopped = 0_usize;
     let mut rows = Vec::with_capacity(targets.len());
-    for (host, id) in targets {
+    for target in targets {
+        let host = target.host;
+        let id = &target.job_id;
         let outcome = match client
-            .cancel(host, id, spacedeck::launch::DEFAULT_KILL_GRACE_SECS)
+            .cancel(host, id, launch::DEFAULT_KILL_GRACE_SECS)
             .await
         {
             Ok(outcome) => {
@@ -2665,16 +2803,16 @@ async fn cancel_each(
 /// when there is exactly one, as the other faces do.
 fn unreachable_cancel_error(
     job: &str,
-    unreachable: Vec<(&Host, spacedeck::jobs::JobClientError)>,
+    unreachable: Vec<UnreachableCancelHost<'_>>,
 ) -> Option<OpsError> {
     let hosts: Vec<String> = unreachable
         .iter()
-        .map(|(host, _)| host.name.clone())
+        .map(|entry| entry.host.name.clone())
         .collect();
     let retryable = unreachable
         .iter()
-        .all(|(_, error)| cancel_error_retryable(error));
-    let (_, first) = unreachable.into_iter().next()?;
+        .all(|entry| cancel_error_retryable(&entry.error));
+    let first = unreachable.into_iter().next()?.error;
     let mut error = OpsError::transport(
         format!(
             "cancel {job}: could not ask {} host(s) ({}), so the job may still be running \
@@ -2693,9 +2831,9 @@ fn unreachable_cancel_error(
 /// A gang watch that could not take its snapshot. A read that did not
 /// finish keeps its host, kind and retry flag, as every other unanswered
 /// read does; what the fleet's records said is a refusal.
-fn gang_watch_error(error: spacedeck::ops::GangWatchError) -> OpsError {
+fn gang_watch_error(error: GangWatchError) -> OpsError {
     match error {
-        spacedeck::ops::GangWatchError::Polling(source) => OpsError::from(source),
+        GangWatchError::Polling(source) => OpsError::from(source),
         other => OpsError::refused(other.to_string()),
     }
 }
@@ -2706,29 +2844,29 @@ fn gang_watch_error(error: spacedeck::ops::GangWatchError) -> OpsError {
 /// matrix point still running there would otherwise be placed again
 /// beside itself. The message says so, so the person reads "nothing was
 /// started" rather than a bare transport error.
-fn resume_error(error: &spacedeck::schedule::ResumeError) -> OpsError {
+fn resume_error(error: &ResumeError) -> OpsError {
     match error {
-        spacedeck::schedule::ResumeError::AmbiguousRuns { name, run_ids } => {
+        ResumeError::AmbiguousRuns { name, run_ids } => {
             let candidates = run_ids
                 .iter()
-                .map(spacedeck::run::RunId::as_str)
+                .map(RunId::as_str)
                 .collect::<Vec<_>>()
                 .join(", ");
             return OpsError::refused(format!(
                 "ambiguous coordinated runs for {name:?}; select with `resume {name} --run-id ID`; candidate IDs: {candidates}"
             ));
         }
-        spacedeck::schedule::ResumeError::UnknownRun { name, run_id } => {
+        ResumeError::UnknownRun { name, run_id } => {
             return OpsError::refused(format!(
                 "coordinated run {run_id} for manifest {name:?} does not exist; no name-only fallback was attempted"
             ));
         }
-        spacedeck::schedule::ResumeError::LegacyPlacementRefused { name } => {
+        ResumeError::LegacyPlacementRefused { name } => {
             return OpsError::refused(format!(
                 "manifest {name:?} has no coordinated run record; legacy state is inspection-only and cannot authorize placement"
             ));
         }
-        spacedeck::schedule::ResumeError::Client(source) => {
+        ResumeError::Client(source) => {
             let mut out = OpsError::from(source.clone());
             out.message =
                 format!("resume refused before placement; nothing was started twice: {source}");
@@ -2736,7 +2874,7 @@ fn resume_error(error: &spacedeck::schedule::ResumeError) -> OpsError {
         }
         _ => {}
     }
-    let spacedeck::schedule::ResumeError::Unreachable {
+    let ResumeError::Unreachable {
         name,
         hosts,
         source,
@@ -2764,13 +2902,10 @@ fn resume_error(error: &spacedeck::schedule::ResumeError) -> OpsError {
     out
 }
 
-fn coordinated_resume_ops_error(error: &spacedeck::schedule::CoordinatedResumeError) -> OpsError {
+fn coordinated_resume_ops_error(error: &CoordinatedResumeError) -> OpsError {
     match error {
-        spacedeck::schedule::CoordinatedResumeError::Client(source) => {
-            OpsError::from(source.clone())
-        }
-        spacedeck::schedule::CoordinatedResumeError::Identity { .. }
-        | spacedeck::schedule::CoordinatedResumeError::CapIncrease { .. } => {
+        CoordinatedResumeError::Client(source) => OpsError::from(source.clone()),
+        CoordinatedResumeError::Identity { .. } | CoordinatedResumeError::CapIncrease { .. } => {
             OpsError::refused(error.to_string())
         }
     }
@@ -2806,13 +2941,13 @@ fn unanswered_listing(
 }
 
 impl FleetOps for NativeOps {
-    fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
         Box::pin(async move {
             // Telemetry and the measured job capability share this
             // session's context cache, so a refresh does not probe a host
             // twice and an uncertain capability cannot remove its row.
             let client = self.job_client();
-            Ok(spacedeck::ops::fleet_samples(
+            Ok(ops::fleet_samples(
                 &client,
                 &self.sampler,
                 &self.hosts,
@@ -2836,11 +2971,7 @@ impl FleetOps for NativeOps {
                         let points = ring.read(&host.name);
                         (
                             host.name.clone(),
-                            spacedeck::ring::series(
-                                &points,
-                                spacedeck::ring::TREND_POINTS,
-                                spacedeck::ring::Point::activity,
-                            ),
+                            ring::series(&points, ring::TREND_POINTS, Point::activity),
                         )
                     })
                     .collect()
@@ -2858,9 +2989,9 @@ impl FleetOps for NativeOps {
         Box::pin(async move {
             let client = self.job_client();
             let scope = if all {
-                spacedeck::launch::PollScope::All
+                PollScope::All
             } else {
-                spacedeck::launch::PollScope::Active
+                PollScope::Active
             };
             // The core listing, like every other face. What this
             // loses along with the duplication: a `meta.json` read per job,
@@ -2869,12 +3000,12 @@ impl FleetOps for NativeOps {
             // against a 0.15 s baseline. An unreachable host still
             // contributes nothing rather than failing the whole view, and
             // is still counted, so the gap is announced rather than hidden.
-            let listing = spacedeck::listing::list_jobs_within(
+            let listing = listing::list_jobs_within(
                 &client,
                 &self.hosts,
                 scope,
                 self.read_concurrency(),
-                spacedeck::listing::Retention::Days(self.config.defaults.job_retention_days),
+                Retention::Days(self.config.defaults.job_retention_days),
                 self.config.token_authority.as_ref(),
                 self.inventory.hosts(),
                 self.config.defaults.telemetry_timeout,
@@ -2939,12 +3070,11 @@ impl FleetOps for NativeOps {
         stderr: bool,
     ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
         Box::pin(async move {
-            let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
+            let id = JobId::parse(job).map_err(|e| e.to_string())?;
             let client = self.job_client();
             let host = self.host_of(&id).await?;
             let read = client.log(host, &id, stderr, offset, 64 * 1024);
-            let slice =
-                spacedeck::transport::within(&host.name, self.read_bounds().deadline, read).await?;
+            let slice = transport::within(&host.name, self.read_bounds().deadline, read).await?;
             Ok(LogChunk {
                 text: slice.text().into_owned(),
                 next_offset: slice.next_offset,
@@ -2963,7 +3093,7 @@ impl FleetOps for NativeOps {
         {
             return;
         }
-        let _ = counter.note(spacedeck::audit::Face::Tui, verb);
+        let _ = counter.note(Face::Tui, verb);
     }
 
     fn ssh_target(&self, host: &str) -> Option<String> {
@@ -2979,19 +3109,14 @@ impl FleetOps for NativeOps {
         argv.into_iter().nth(1)
     }
 
-    fn foreground_command(
-        &self,
-        host: &str,
-        argv: &[String],
-    ) -> Result<std::process::Command, String> {
+    fn foreground_command(&self, host: &str, argv: &[String]) -> Result<Command, String> {
         let entry = self
             .inventory
             .get(host)
             .ok_or_else(|| format!("unknown host {host}"))?;
         // A shell or attach opened here is a login on the host: refused
         // outside its window.
-        if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(entry))
-        {
+        if let Some(refusal) = schedule::window_refusal_now(slice::from_ref(entry)) {
             return Err(refusal);
         }
         if entry.local {
@@ -3002,7 +3127,7 @@ impl FleetOps for NativeOps {
             let executable = argv
                 .first()
                 .ok_or_else(|| "cannot start an empty foreground command".to_owned())?;
-            let mut command = std::process::Command::new(executable);
+            let mut command = Command::new(executable);
             command.args(&argv[1..]);
             Ok(command)
         }
@@ -3029,7 +3154,7 @@ impl FleetOps for NativeOps {
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         Box::pin(async move {
             let (hosts, script) = self.prepare_run(host_set, command, cwd, env)?;
-            let results = spacedeck::exec::run(
+            let results = exec::run(
                 self.transport.as_ref(),
                 &hosts,
                 &script,
@@ -3041,20 +3166,18 @@ impl FleetOps for NativeOps {
             // a cockpit run replayed from `history` ran in the wrong
             // directory and without its credentials.
             let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-            self.record(&spacedeck::audit::AuditEntry::for_run(
-                spacedeck::audit::RunRecord {
-                    face: spacedeck::audit::Face::Tui,
-                    on: host_set,
-                    hosts: &names,
-                    argv: command,
-                    cwd,
-                    env,
-                    script: None,
-                    replay_of: None,
-                },
-            ));
+            self.record(&AuditEntry::for_run(spacedeck::audit::RunRecord {
+                face: Face::Tui,
+                on: host_set,
+                hosts: &names,
+                argv: command,
+                cwd,
+                env,
+                script: None,
+                replay_of: None,
+            }));
             Ok(RunAnswer::Rows(
-                spacedeck::contract::fold_results(&results)
+                contract::fold_results(&results)
                     .iter()
                     .map(|fold| RunRow {
                         hosts: fold.label(),
@@ -3074,8 +3197,8 @@ impl FleetOps for NativeOps {
         env: &[String],
     ) -> Result<Option<super::LiveRun>, String> {
         let (hosts, script) = self.prepare_run(host_set, command, cwd, env)?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (events, mut incoming) = tokio::sync::mpsc::channel(256);
+        let (tx, rx) = mpsc::channel();
+        let (events, mut incoming) = tokio_mpsc::channel(256);
         let transport = Arc::clone(&self.transport);
         let options = self.run_options();
         let audit = self.audit.clone();
@@ -3096,28 +3219,20 @@ impl FleetOps for NativeOps {
                 }
             };
             let wire = spacedeck::WireCommand::default();
-            let run = spacedeck::exec::run_streamed(
-                transport.as_ref(),
-                &hosts,
-                &script,
-                &wire,
-                &options,
-                events,
-            );
+            let run =
+                exec::run_streamed(transport.as_ref(), &hosts, &script, &wire, &options, events);
             let ((), _finished) = tokio::join!(forward, run);
             if let Some(log) = audit {
-                let _ = log.append(&spacedeck::audit::AuditEntry::for_run(
-                    spacedeck::audit::RunRecord {
-                        face: spacedeck::audit::Face::Tui,
-                        on: &on,
-                        hosts: &names,
-                        argv: &argv,
-                        cwd: cwd.as_deref(),
-                        env: &env,
-                        script: None,
-                        replay_of: None,
-                    },
-                ));
+                let _ = log.append(&AuditEntry::for_run(spacedeck::audit::RunRecord {
+                    face: Face::Tui,
+                    on: &on,
+                    hosts: &names,
+                    argv: &argv,
+                    cwd: cwd.as_deref(),
+                    env: &env,
+                    script: None,
+                    replay_of: None,
+                }));
             }
         });
         Ok(Some(rx))
@@ -3130,78 +3245,24 @@ impl FleetOps for NativeOps {
         Box::pin(async move {
             // The selector rule is core's, so the cockpit finds the
             // same job the command line would.
-            let selector =
-                spacedeck::jobs::CancelSelector::from_parts(Some(&request.job), None, None, false)
-                    .map_err(|e| e.to_string())?;
+            let selector = CancelSelector::try_from_parts(Some(&request.job), None, None, false)
+                .map_err(|e| e.to_string())?;
             let client = self.job_client();
-            let resolution = spacedeck::jobs::resolve_cancel(
-                &client,
-                &self.hosts,
-                &selector,
-                self.read_bounds(),
-            )
-            .await;
-            let unanswered = resolution.unreachable_hosts();
-            let spacedeck::jobs::CancelResolution {
-                targets,
-                unreachable,
-            } = resolution;
-            // No target *and* a host that did not answer is
-            // "could not ask", never "nothing to cancel" — the job may be
-            // running on exactly the host that was down.
-            if targets.is_empty() {
-                return Err(
-                    unreachable_cancel_error(&request.job, unreachable).unwrap_or_else(|| {
-                        OpsError::not_found(format!("no job {} on any host", request.job))
-                    }),
-                );
-            }
-            let unreachable: Vec<CancelUnreachable> = unreachable
-                .into_iter()
-                .map(|(host, error)| CancelUnreachable {
-                    host: host.name.clone(),
-                    retryable: cancel_error_retryable(&error),
-                    error: error.to_string(),
-                })
-                .collect();
-            let mut names: Vec<String> =
-                targets.iter().map(|(host, _)| host.name.clone()).collect();
-            names.dedup();
-            let summary = cancel_plan_summary(&request.job, &names, &unanswered);
-            if request.plan_only {
-                if request.plan_token.is_some() {
-                    return Err(OpsError::refused(
-                        "a cancel plan request cannot also consume a plan token",
-                    ));
-                }
-                return Ok(Gated::Plan(self.make_plan(
-                    "job_cancel",
-                    summary,
-                    names,
-                    request.clone(),
-                )?));
+            let resolution =
+                jobs::resolve_cancel(&client, &self.hosts, &selector, self.read_bounds()).await;
+            let prepared = Self::prepare_cancel_resolution(&request.job, resolution)?;
+            if let Some(answer) = self.cancel_plan(request, &prepared)? {
+                return Ok(answer);
             }
             if let Some(token) = request.plan_token.as_deref() {
                 self.consume_plan(token, "job_cancel")?;
             }
-            let run = cancel_each(&client, &targets).await;
-            // Recorded before any failure is reported: a cancel whose every
-            // target failed may still have delivered SIGTERM, and returning
-            // first left no trail of an attempt that did something. The
-            // hosts it could not ask are named too, as the command line
-            // records its whole host set.
-            let audited: std::collections::BTreeSet<&String> =
-                names.iter().chain(unanswered.iter()).collect();
-            self.record(
-                &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "cancel")
-                    .on(names.join(","))
-                    .hosts(audited)
-                    .argv([request.job.clone()]),
-            );
+            let run = cancel_each(&client, &prepared.targets).await;
+            self.record_cancel_attempt(request, &prepared);
             if let Some(error) = run.nobody_answered {
                 return Err(error);
             }
-            let ok = run.not_stopped == 0 && unreachable.is_empty();
+            let ok = run.not_stopped == 0 && prepared.unreachable.is_empty();
             Ok(Gated::Completed(Cancelled {
                 schema: "spacedeck/v1".to_owned(),
                 ok,
@@ -3210,22 +3271,19 @@ impl FleetOps for NativeOps {
                     not_stopped: run.not_stopped,
                 },
                 cancelled: run.rows,
-                unreachable,
+                unreachable: prepared.unreachable,
             }))
         })
     }
 
-    fn free_slots(
-        &self,
-    ) -> OpsFuture<'_, Result<std::collections::BTreeMap<String, CapacityRow>, OpsError>> {
+    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, CapacityRow>, OpsError>> {
         Box::pin(async move {
             let client = self.job_client();
             // Leases, which is what capacity means. This pane used
             // to count the non-terminal jobs a poll returned instead, and
             // that is a different question: a slot another operator is
             // holding showed here as free.
-            let capacity =
-                spacedeck::ops::capacity(&client, &self.hosts, self.read_concurrency()).await;
+            let capacity = ops::capacity(&client, &self.hosts, self.read_concurrency()).await;
             Ok(capacity
                 .iter()
                 .map(|host| {
@@ -3251,7 +3309,7 @@ impl FleetOps for NativeOps {
             // The same bound every other face applies: a host
             // that opens a session and never answers `true` must not hang
             // the cockpit.
-            let pong = spacedeck::ops::ping_with_timeout(
+            let pong = ops::ping_with_timeout(
                 self.transport.as_ref(),
                 entry,
                 self.config.defaults.connect_timeout,
@@ -3279,7 +3337,7 @@ impl FleetOps for NativeOps {
             ];
             // A probe rather than a re-read of the configuration: the point
             // of this pane is the difference between the two.
-            match spacedeck::capability::probe(self.transport.as_ref(), entry).await {
+            match capability::probe(self.transport.as_ref(), entry).await {
                 Ok(caps) => {
                     facts.push(("jobs".to_owned(), format!("{:?}", caps.job_support())));
                     facts.push(("uname".to_owned(), caps.uname.clone()));
@@ -3312,7 +3370,7 @@ impl FleetOps for NativeOps {
             // whether somebody else is on it.
             let sampled = self
                 .sampler
-                .sample(self.transport.as_ref(), std::slice::from_ref(entry), 1)
+                .sample(self.transport.as_ref(), slice::from_ref(entry), 1)
                 .await;
             if let Some(sample) = sampled.first() {
                 facts.extend(super::gpu_process_rows(sample));
@@ -3323,23 +3381,22 @@ impl FleetOps for NativeOps {
 
     fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, OpsError>> {
         Box::pin(async move {
-            let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
+            let id = JobId::parse(job).map_err(|e| e.to_string())?;
             let host = self.host_of(&id).await?;
             let client = self.job_client();
             // One deadline over the three reads, as the served
             // status does.
             let reads = async {
                 let meta = client.meta(host, &id).await?;
-                let report = client.poll(host, std::slice::from_ref(&id)).await?;
+                let report = client.poll(host, slice::from_ref(&id)).await?;
                 // The supervisor's own record, which is where
                 // `result_line` lives — the ecosystem's result convention,
                 // and until now reachable only through `job --json`.
                 let outcome = client.outcome(host, &id).await.unwrap_or_default();
-                Ok::<_, spacedeck::jobs::JobClientError>((meta, report, outcome))
+                Ok::<_, JobClientError>((meta, report, outcome))
             };
             let (meta, report, outcome) =
-                spacedeck::transport::within(&host.name, self.read_bounds().deadline, reads)
-                    .await?;
+                transport::within(&host.name, self.read_bounds().deadline, reads).await?;
             let observation = report.jobs.iter().find(|j| j.id == id);
             let status = observation.map(|j| j.reconcile(&report.boot_id));
             let liveness_error = observation.and_then(|j| j.liveness_error.clone());
@@ -3351,10 +3408,10 @@ impl FleetOps for NativeOps {
             let host_name = host.name.clone();
             let started_at = outcome.started_at.clone();
             let ended_at = outcome.ended_at.clone();
-            let now_ms = spacedeck::ring::now_unix_ms();
+            let now_ms = ring::now_unix_ms();
             let telemetry_context = self
                 .run_blocking(move || {
-                    spacedeck::job_diagnostics::from_ring(
+                    job_diagnostics::from_ring(
                         ring.as_ref(),
                         &host_name,
                         started_at.as_deref(),
@@ -3364,9 +3421,7 @@ impl FleetOps for NativeOps {
                     )
                 })
                 .await
-                .unwrap_or_else(|error| {
-                    spacedeck::job_diagnostics::TelemetryContext::unavailable("native", error)
-                });
+                .unwrap_or_else(|error| TelemetryContext::unavailable("native", error));
             let mut extra: Vec<(String, String)> = vec![
                 ("owner".to_owned(), meta.owner.clone()),
                 ("submitted".to_owned(), meta.submitted_at.clone()),
@@ -3393,7 +3448,7 @@ impl FleetOps for NativeOps {
                 manifest: meta.manifest_id.clone(),
                 gang: meta.gang_id.clone(),
                 exit: match status {
-                    Some(spacedeck::job::JobStatus::Exited(code)) => Some(code),
+                    Some(JobStatus::Exited(code)) => Some(code),
                     _ => None,
                 },
                 result_line: outcome.result_line.clone(),
@@ -3421,7 +3476,7 @@ impl FleetOps for NativeOps {
             // The sweep is the core's; the rows are this view's. A host
             // that cannot be reached contributes nothing and is counted,
             // which is the same everywhere because it happens once.
-            let sweep = spacedeck::ops::sessions(
+            let sweep = ops::sessions(
                 &client,
                 &self.hosts,
                 self.read_concurrency(),
@@ -3473,12 +3528,12 @@ impl FleetOps for NativeOps {
             // faces have always resolved it. This one asked zellij for
             // every session, so a tmux session listed one pane away could
             // not be read from the pane that listed it.
-            let peek = spacedeck::ops::peek_session(
+            let peek = ops::peek_session(
                 &client,
                 entry,
                 session,
                 None,
-                spacedeck::ops::DEFAULT_PEEK_LINES,
+                ops::DEFAULT_PEEK_LINES,
                 self.config.defaults.telemetry_timeout,
             )
             .await?;
@@ -3490,17 +3545,17 @@ impl FleetOps for NativeOps {
         &'a self,
         host: &'a str,
         session: &'a str,
-        backend: spacedeck::session::Backend,
+        backend: Backend,
     ) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let entry = self.host_named(host)?;
             let client = self.job_client();
-            let peek = spacedeck::ops::peek_session(
+            let peek = ops::peek_session(
                 &client,
                 entry,
                 session,
                 Some(backend),
-                spacedeck::ops::DEFAULT_PEEK_LINES,
+                ops::DEFAULT_PEEK_LINES,
                 self.config.defaults.telemetry_timeout,
             )
             .await?;
@@ -3512,12 +3567,12 @@ impl FleetOps for NativeOps {
         // Refused rather than defaulted: guessing zellij for every row is
         // exactly how a tmux session came to be attached with the wrong
         // client.
-        let backend = spacedeck::session::Backend::parse(backend)?;
-        spacedeck::session::check_attach_name(backend, session).ok()?;
+        let backend = Backend::parse(backend)?;
+        session::check_attach_name(backend, session).ok()?;
         let entry = self.inventory.get(host)?;
         if entry.local {
             return Some(match backend {
-                spacedeck::session::Backend::Tmux => {
+                Backend::Tmux => {
                     vec![
                         "tmux".to_owned(),
                         "attach".to_owned(),
@@ -3525,19 +3580,19 @@ impl FleetOps for NativeOps {
                         session.to_owned(),
                     ]
                 }
-                spacedeck::session::Backend::Zellij => {
+                Backend::Zellij => {
                     vec!["zellij".to_owned(), "attach".to_owned(), session.to_owned()]
                 }
             });
         }
         let resolved = self.transport.ssh().resolve(entry);
-        let local = std::env::var("USER").unwrap_or_default();
+        let local = env::var("USER").unwrap_or_default();
         // The user spacedeck itself would connect as, stated only when
         // `ssh` would not arrive at the same one — otherwise the printed
         // line logs in as whoever runs it, whose $HOME holds none of the
         // sessions just listed.
         let user = (resolved.user != local).then(|| resolved.user.clone());
-        spacedeck::session::attach_command(backend, &entry.addr, session, user.as_deref()).ok()
+        session::attach_command(backend, &entry.addr, session, user.as_deref()).ok()
     }
 
     fn attach_argv_async<'a>(
@@ -3553,14 +3608,14 @@ impl FleetOps for NativeOps {
                 )))
             });
         };
-        let Some(backend) = spacedeck::session::Backend::parse(backend) else {
+        let Some(backend) = Backend::parse(backend) else {
             return Box::pin(async { Ok(None) });
         };
         if entry.local {
             let transport = Arc::clone(&self.transport);
             let session = session.to_owned();
             return Box::pin(async move {
-                spacedeck::session::local_attach_argv(transport.as_ref(), &entry, backend, &session)
+                session::local_attach_argv(transport.as_ref(), &entry, backend, &session)
                     .await
                     .map(Some)
                     .map_err(|error| OpsError::refused(error.to_string()).on_host(&entry.name))
@@ -3574,7 +3629,7 @@ impl FleetOps for NativeOps {
             let Some(log) = self.audit.clone() else {
                 return Ok(Counted::default());
             };
-            let actor = spacedeck::audit::current_actor();
+            let actor = audit::current_actor();
             let read = self
                 .run_blocking(move || {
                     log.read_counted(200, &|entry| {
@@ -3608,7 +3663,7 @@ impl FleetOps for NativeOps {
                 break;
             }
             let expanded = expand_tilde(dir);
-            let Ok(entries) = std::fs::read_dir(&expanded) else {
+            let Ok(entries) = fs::read_dir(&expanded) else {
                 continue;
             };
             for entry in entries {
@@ -3691,7 +3746,7 @@ impl FleetOps for NativeOps {
                     "watch lease is no longer active and cannot be revived",
                 ));
             }
-            if std::time::Instant::now() >= state.deadline {
+            if Instant::now() >= state.deadline {
                 state.lifecycle = match state.kind {
                     WatchKind::Gang => WatchLifecycle::Unsupervised,
                     WatchKind::Sync => WatchLifecycle::Expired,
@@ -3700,8 +3755,7 @@ impl FleetOps for NativeOps {
                 let _ = entry.cancel.send(true);
                 return Err(OpsError::refused("watch lease expired; start a new watch"));
             }
-            state.deadline =
-                std::time::Instant::now() + std::time::Duration::from_secs(WATCH_LEASE_SECS);
+            state.deadline = Instant::now() + time::Duration::from_secs(WATCH_LEASE_SECS);
             Ok(WatchHeartbeat {
                 operation_id: request.operation_id.clone(),
                 lifecycle: state.lifecycle,
@@ -3823,7 +3877,7 @@ impl FleetOps for NativeOps {
             .hosts
             .iter()
             .flat_map(|h| h.tags.clone())
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         tags.sort();
@@ -3861,7 +3915,7 @@ impl FleetOps for NativeOps {
                 // the send would be, before a confirmation offers it: a
                 // host with no `mac` used to be asked "wake it?" and only
                 // refused after `y`.
-                spacedeck::wake::packets_for(std::slice::from_ref(entry))
+                wake::packets_for(slice::from_ref(entry))
                     .map_err(|e| OpsError::refused(e.to_string()).on_host(&request.host))?;
                 return Ok(Gated::Plan(self.make_plan(
                     "wake",
@@ -3873,9 +3927,8 @@ impl FleetOps for NativeOps {
             if let Some(token) = request.plan_token.as_deref() {
                 self.consume_plan(token, "wake")?;
             }
-            let packets = spacedeck::wake::packets_for(std::slice::from_ref(entry))
-                .map_err(|e| e.to_string())?;
-            let sent = spacedeck::wake::send_locally(&packets);
+            let packets = wake::packets_for(slice::from_ref(entry)).map_err(|e| e.to_string())?;
+            let sent = wake::send_locally(&packets);
             match sent.first() {
                 Some((host, None)) => Ok(Gated::Completed(Woken {
                     schema: "spacedeck/v1".to_owned(),
@@ -3886,7 +3939,7 @@ impl FleetOps for NativeOps {
                         error: None,
                     }],
                     relayed: Vec::new(),
-                    summary: spacedeck::contract::Summary {
+                    summary: Summary {
                         total: 1,
                         ok: 1,
                         failed: 0,
@@ -3917,12 +3970,12 @@ impl FleetOps for NativeOps {
             let names: Vec<String> = self.hosts.iter().map(|h| h.name.clone()).collect();
             let report = self
                 .run_blocking(move || {
-                    spacedeck::ring::idle_over_result(
+                    ring::idle_over_result(
                         &ring,
                         &names,
                         IDLE_WINDOW_MS,
-                        spacedeck::ring::DEFAULT_IDLE_THRESHOLD,
-                        spacedeck::ring::now_unix_ms(),
+                        ring::DEFAULT_IDLE_THRESHOLD,
+                        ring::now_unix_ms(),
                     )
                 })
                 .await
@@ -3944,16 +3997,13 @@ impl FleetOps for NativeOps {
             };
             let read = self
                 .run_blocking(move || {
-                    ledger.read_counted(
-                        spacedeck::ring::now_unix_ms(),
-                        spacedeck::ledger::DEFAULT_DAYS,
-                    )
+                    ledger.read_counted(ring::now_unix_ms(), ledger::DEFAULT_DAYS)
                 })
                 .await
                 .map_err(OpsError::from)?
                 .map_err(|error| error.to_string())?;
             Ok(Counted {
-                rows: spacedeck::ledger::tally(&read.entries, spacedeck::ledger::By::Manifest)
+                rows: ledger::tally(&read.entries, By::Manifest)
                     .into_iter()
                     .map(|row| LedgerRow {
                         key: row.key,
@@ -3971,7 +4021,7 @@ impl FleetOps for NativeOps {
             // This machine only: probing the fleet is a connection per
             // host, and the Config view is a description of what was
             // configured rather than a sweep.
-            let stores = spacedeck::doctor::LocalStores {
+            let stores = LocalStores {
                 audit: self.audit.clone(),
                 usage: self.usage.clone(),
                 ring: self.ring.clone(),
@@ -3979,7 +4029,7 @@ impl FleetOps for NativeOps {
                 plans: self.plans.clone(),
             };
             Ok(
-                spacedeck::doctor::local_checks_with_stores(Some(&self.config), &stores)
+                doctor::local_checks_with_stores(Some(&self.config), &stores)
                     .into_iter()
                     .map(|check| CheckRow {
                         name: check.name,
@@ -3996,7 +4046,7 @@ impl FleetOps for NativeOps {
             let Some(store) = &self.plans else {
                 return Ok(Vec::new());
             };
-            let now = spacedeck::plan::now_secs();
+            let now = plan::now_secs();
             // Off the async worker: the scan reads every file in the store
             // and deletes the expired ones, and the design allows the state root
             // to be a slow or networked `$HOME`.
@@ -4030,17 +4080,14 @@ impl FleetOps for NativeOps {
                 Ok(()) => format!("{token} revoked"),
                 // As the server answers it: cleanup revokes tokens that may
                 // already be spent, and must not replace a real failure.
-                Err(spacedeck::plan::PlanError::Unknown { .. }) => {
+                Err(PlanError::Unknown { .. }) => {
                     "no such token; it was already used, revoked, or expired".to_owned()
                 }
                 Err(error) => return Err(error.to_string().into()),
             };
             // The token is a bearer credential: kept out of the trail, as
             // the server and CLI record it.
-            self.record(
-                &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "plans revoke")
-                    .argv(["revoke"]),
-            );
+            self.record(&AuditEntry::new(Face::Tui, "plans revoke").argv(["revoke"]));
             Ok(note)
         })
     }
@@ -4068,7 +4115,7 @@ impl FleetOps for NativeOps {
         Box::pin(async move {
             if self.config.token_authority.is_none() {
                 return Err(OpsError::refused(
-                    spacedeck::schedule::SubmitError::RunCoordinationRequired.to_string(),
+                    SubmitError::RunCoordinationRequired.to_string(),
                 ));
             }
             if request.plan_only && request.plan_token.is_some() {
@@ -4166,7 +4213,7 @@ impl FleetOps for NativeOps {
             append_host_block(&path, alias, &proposal.rendered)?;
             // A grant of access is the one thing the trail must never miss.
             self.record(
-                &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "config add-host")
+                &AuditEntry::new(Face::Tui, "config add-host")
                     .hosts([alias.to_owned()])
                     .argv([alias.to_owned(), path.display().to_string()]),
             );
@@ -4177,7 +4224,7 @@ impl FleetOps for NativeOps {
         })
     }
 
-    fn refresh_interval(&self) -> std::time::Duration {
+    fn refresh_interval(&self) -> time::Duration {
         self.config.tui.refresh
     }
 }
@@ -4192,12 +4239,12 @@ impl FleetOps for NativeOps {
 /// one, which then read as a fleet with no hosts. A block for an alias the
 /// file already grants is refused rather than duplicated, which is also
 /// what two cockpits adding the same host at once resolve to.
-fn append_host_block(path: &std::path::Path, alias: &str, rendered: &str) -> Result<(), OpsError> {
-    let _lock = spacedeck::statedir::StateLock::acquire(path)
-        .map_err(|e| format!("could not lock {}: {e}", path.display()))?;
-    let mut current = match std::fs::read_to_string(path) {
+fn append_host_block(path: &Path, alias: &str, rendered: &str) -> Result<(), OpsError> {
+    let _lock =
+        StateLock::acquire(path).map_err(|e| format!("could not lock {}: {e}", path.display()))?;
+    let mut current = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => {
             return Err(OpsError::from(format!(
                 "could not read {}: {e}; nothing was written",
@@ -4227,9 +4274,9 @@ fn append_host_block(path: &std::path::Path, alias: &str, rendered: &str) -> Res
     // left an empty `config.toml`, which reads as a fleet with no
     // hosts and an allowlist that permits nothing.
     if path.exists() {
-        spacedeck::statedir::replace_atomically(path, current.as_bytes(), None)
+        statedir::replace_atomically(path, current.as_bytes(), None)
     } else {
-        spacedeck::statedir::publish_private_noclobber(path, current.as_bytes())
+        statedir::publish_private_noclobber(path, current.as_bytes())
     }
     .map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(())
@@ -4243,19 +4290,16 @@ fn append_host_block(path: &std::path::Path, alias: &str, rendered: &str) -> Res
 /// was "not in ~/.ssh/config" here while `config init` proposed it, and a
 /// `config.d/` that happened to sit in the working directory was read
 /// instead. An include that cannot be read hides only its own hosts.
-fn user_ssh_config() -> Option<spacedeck::ssh::SshConfigFile> {
-    let path = spacedeck::ssh::user_config_path()?;
-    std::fs::metadata(&path).ok()?;
-    spacedeck::ssh::SshConfigFile::load_lenient(&path).ok()
+fn user_ssh_config() -> Option<SshConfigFile> {
+    let path = ssh::user_config_path()?;
+    fs::metadata(&path).ok()?;
+    SshConfigFile::load_lenient(&path).ok()
 }
 
 /// The proposal for one alias, or why there is none.
-fn proposal_for(
-    loaded: Option<spacedeck::ssh::SshConfigFile>,
-    alias: &str,
-) -> Result<spacedeck::propose::Proposal, OpsError> {
+fn proposal_for(loaded: Option<SshConfigFile>, alias: &str) -> Result<Proposal, OpsError> {
     let loaded = loaded.ok_or_else(|| "no ~/.ssh/config to propose from".to_owned())?;
-    Ok(spacedeck::propose::propose_host_from(&loaded, alias)
+    Ok(propose::propose_host_from(&loaded, alias)
         .ok_or_else(|| format!("{alias} is not in ~/.ssh/config"))?)
 }
 
@@ -4266,20 +4310,51 @@ mod tests {
         CancelRequest, CancelSummary, CancelUnreachable, Cancelled, CancelledJob, Inventory,
         JobHostCache, MAX_JOB_HOST_CACHE_ENTRIES, NativeOps, NativePlanBinding, NativeWatch,
         NativeWatchStatus, NativeWatchWorker, PreparedResume, PreparedSync, ResumeRequest,
-        SubmitRequest, SyncRequest, coordinated_resume_ops_error, resume_error,
+        SubmitRequest, SyncRequest, SyncWatchData,
     };
-    use crate::FleetOps;
-    use spacedeck::ssh::SshConfigFile;
-    use spacedeck::ssh::SshTransport;
+    use crate::{FleetOps, adapter, ops as spacedeck_tui_ops};
+    use spacedeck::audit::{AuditEntry, AuditLog, Face};
+    use spacedeck::capability::JobSupport;
+    use spacedeck::job::{JobId, JobStatus};
+    use spacedeck::jobs::{ContextCache, JobClientError, UnreachableCancelHost};
+    use spacedeck::ledger::{Ledger, LedgerEntry};
+    use spacedeck::manifest::Manifest;
+    use spacedeck::ops::{
+        FleetErrorKind, GangWatchMember, JobLookupEvidence, JobLookupFailure, SyncWatchSpec,
+        WatchPolicy,
+    };
+    use spacedeck::plan::PlanStore;
+    use spacedeck::run::RunId;
+    use spacedeck::schedule::{
+        CoordinatedResumeError, DrainReport, JobOutcome, ResumeError, Resumption, SubmitReport,
+        SubmittedSubmission,
+    };
+    use spacedeck::ssh::{SshConfigFile, SshTransport};
+    use spacedeck::statedir::StateLock;
+    use spacedeck::sync::{SyncProfile, Transfer};
+    use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+    use spacedeck::{fanout, ops, plan, ring, schedule, statedir, telemetry};
+    use std::collections::BTreeMap;
+    use std::fs::OpenOptions;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Mutex;
+    use std::time::{Instant, SystemTime};
+    use std::{fs, process, sync, thread, time};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use tokio::time as tokio_time;
 
     #[test]
     fn ambiguous_resume_diagnostic_keeps_every_run_selector() {
         let run_ids = [
-            spacedeck::run::RunId::parse("0".repeat(64)).expect("first run ID"),
-            spacedeck::run::RunId::parse("1".repeat(64)).expect("second run ID"),
-            spacedeck::run::RunId::parse("2".repeat(64)).expect("third run ID"),
+            RunId::parse("0".repeat(64)).expect("first run ID"),
+            RunId::parse("1".repeat(64)).expect("second run ID"),
+            RunId::parse("2".repeat(64)).expect("third run ID"),
         ];
-        let error = resume_error(&spacedeck::schedule::ResumeError::AmbiguousRuns {
+        let error = super::resume_error(&ResumeError::AmbiguousRuns {
             name: "manifest".to_owned(),
             run_ids: run_ids.to_vec(),
         });
@@ -4297,14 +4372,11 @@ mod tests {
         // before it scans retained jobs. An unavailable candidate reaches
         // this typed Client variant, rather than the legacy Unreachable
         // aggregate, and must still be shown as a transport refusal.
-        let error =
-            spacedeck::schedule::ResumeError::Client(spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
-                    host: "edge".to_owned(),
-                    message: "connection refused".to_owned(),
-                },
-            ));
-        let error = resume_error(&error);
+        let error = ResumeError::Client(JobClientError::Transport(TransportError::Unreachable {
+            host: "edge".to_owned(),
+            message: "connection refused".to_owned(),
+        }));
+        let error = super::resume_error(&error);
 
         assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
         assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
@@ -4317,15 +4389,13 @@ mod tests {
 
     #[test]
     fn coordinated_resume_client_transport_keeps_typed_context() {
-        let error = spacedeck::schedule::CoordinatedResumeError::Client(
-            spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
-                    host: "edge".to_owned(),
-                    message: "connection refused".to_owned(),
-                },
-            ),
-        );
-        let error = coordinated_resume_ops_error(&error);
+        let error = CoordinatedResumeError::Client(JobClientError::Transport(
+            TransportError::Unreachable {
+                host: "edge".to_owned(),
+                message: "connection refused".to_owned(),
+            },
+        ));
+        let error = super::coordinated_resume_ops_error(&error);
 
         assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
         assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
@@ -4335,14 +4405,14 @@ mod tests {
 
     #[test]
     fn coordinated_resume_identity_and_cap_errors_are_refusals() {
-        let run_id = spacedeck::run::RunId::parse("0".repeat(64)).unwrap();
+        let run_id = RunId::parse("0".repeat(64)).unwrap();
         let errors = [
-            spacedeck::schedule::CoordinatedResumeError::Identity {
+            CoordinatedResumeError::Identity {
                 manifest_id: "m".to_owned(),
                 run_id: run_id.clone(),
                 detail: "snapshot changed".to_owned(),
             },
-            spacedeck::schedule::CoordinatedResumeError::CapIncrease {
+            CoordinatedResumeError::CapIncrease {
                 run_id,
                 persisted: 2,
                 requested: 3,
@@ -4351,23 +4421,23 @@ mod tests {
 
         for source in errors {
             let expected_message = source.to_string();
-            let error = coordinated_resume_ops_error(&source);
+            let error = super::coordinated_resume_ops_error(&source);
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused, "{error}");
             assert!(!error.retryable, "{error}");
             assert_eq!(error.message, expected_message);
         }
     }
 
-    fn scratch_config(label: &str) -> std::path::PathBuf {
+    fn scratch_config(label: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-tui-append-host-{}-{label}-{}",
-            std::process::id(),
+            process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
         dir.join("config.toml")
     }
 
@@ -4376,14 +4446,14 @@ mod tests {
     #[test]
     fn add_host_proposes_an_alias_defined_in_an_include() {
         let dir = scratch_config("include").with_file_name("ssh");
-        std::fs::create_dir_all(dir.join("config.d")).unwrap();
-        std::fs::write(
+        fs::create_dir_all(dir.join("config.d")).unwrap();
+        fs::write(
             dir.join("config.d/extra"),
             "Host pi\n  HostName 192.0.2.50\n",
         )
         .unwrap();
         let root = dir.join("config");
-        std::fs::write(
+        fs::write(
             &root,
             "Include config.d/*\nHost nas\n  HostName 127.0.0.1\n",
         )
@@ -4405,9 +4475,9 @@ mod tests {
     fn appending_a_host_keeps_every_byte_the_operator_wrote() {
         let path = scratch_config("keep");
         let original = "# curated by hand\n[hosts.\"nova\"]\naddr = \"nova\"";
-        std::fs::write(&path, original).unwrap();
+        fs::write(&path, original).unwrap();
         super::append_host_block(&path, "edge", RENDERED).unwrap();
-        let after = std::fs::read_to_string(&path).unwrap();
+        let after = fs::read_to_string(&path).unwrap();
         assert!(after.starts_with(original), "{after}");
         assert!(
             after.ends_with("\n\n[hosts.\"edge\"]\naddr = \"10.254.0.4\"\n"),
@@ -4421,7 +4491,7 @@ mod tests {
         // A directory where the file should be: `read_to_string` fails
         // with something other than NotFound, and the old code turned
         // that into an empty allowlist plus one host.
-        std::fs::create_dir(&path).unwrap();
+        fs::create_dir(&path).unwrap();
         let error = super::append_host_block(&path, "edge", RENDERED).unwrap_err();
         assert!(error.to_string().contains("nothing was written"), "{error}");
         assert!(path.is_dir(), "the unreadable path must not be replaced");
@@ -4430,37 +4500,35 @@ mod tests {
     #[test]
     fn a_host_the_file_already_grants_is_refused_rather_than_duplicated() {
         let path = scratch_config("duplicate");
-        std::fs::write(&path, RENDERED).unwrap();
+        fs::write(&path, RENDERED).unwrap();
         let error = super::append_host_block(&path, "edge", RENDERED).unwrap_err();
         assert!(error.to_string().contains("already in"), "{error}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), RENDERED);
+        assert_eq!(fs::read_to_string(&path).unwrap(), RENDERED);
     }
 
     #[test]
     fn a_missing_configuration_is_created_privately() {
         let path = scratch_config("missing");
         super::append_host_block(&path, "edge", RENDERED).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), RENDERED);
+        assert_eq!(fs::read_to_string(&path).unwrap(), RENDERED);
     }
 
     #[test]
     fn two_appenders_serialise_through_the_sibling_lock() {
         let path = scratch_config("race");
-        std::fs::write(&path, "").unwrap();
-        let lock = spacedeck::statedir::StateLock::acquire(&path).unwrap();
+        fs::write(&path, "").unwrap();
+        let lock = StateLock::acquire(&path).unwrap();
         let other = path.clone();
-        let handle = std::thread::spawn(move || super::append_host_block(&other, "edge", RENDERED));
+        let handle = thread::spawn(move || super::append_host_block(&other, "edge", RENDERED));
         // Held past the bounded acquisition window: the appender must
         // fail rather than write around the lock.
-        std::thread::sleep(
-            spacedeck::statedir::LOCK_TIMEOUT + std::time::Duration::from_millis(200),
-        );
+        thread::sleep(statedir::LOCK_TIMEOUT + time::Duration::from_millis(200));
         let result = handle.join().unwrap();
         assert!(result.is_err(), "the appender wrote around a held lock");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
         drop(lock);
         super::append_host_block(&path, "edge", RENDERED).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), RENDERED);
+        assert_eq!(fs::read_to_string(&path).unwrap(), RENDERED);
     }
 
     const PLAN_MANIFEST: &str = r#"
@@ -4475,7 +4543,7 @@ command = ["true"]
     fn native_plan_ops_with_transport(
         label: &str,
         transport: SshTransport,
-    ) -> (NativeOps, std::path::PathBuf) {
+    ) -> (NativeOps, PathBuf) {
         native_plan_ops_configured(label, transport, false)
     }
 
@@ -4483,31 +4551,31 @@ command = ["true"]
         label: &str,
         transport: SshTransport,
         coordinated: bool,
-    ) -> (NativeOps, std::path::PathBuf) {
+    ) -> (NativeOps, PathBuf) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
         let state = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-tui-native-plan-{}-{label}-{suffix}",
-            std::process::id()
+            process::id()
         ));
-        let _ = std::fs::remove_dir_all(&state);
+        let _ = fs::remove_dir_all(&state);
         let inventory_text = if coordinated {
-            std::fs::create_dir(&state).expect("create private native plan root");
+            fs::create_dir(&state).expect("create private native plan root");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+                fs::set_permissions(&state, Permissions::from_mode(0o700))
                     .expect("secure private native plan root");
             }
             let machine_id: String = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
                 .into_iter()
-                .find_map(|path| std::fs::read_to_string(path).ok())
+                .find_map(|path| fs::read_to_string(path).ok())
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| {
-                    std::process::Command::new("uname")
+                    Command::new("uname")
                         .arg("-n")
                         .output()
                         .expect("read local authority machine identity")
@@ -4529,10 +4597,10 @@ command = ["true"]
         let (mut config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
         config.sync.insert(
             "push".to_owned(),
-            spacedeck::sync::SyncProfile::copy("edge", vec!["/tmp".to_owned()], "/tmp"),
+            SyncProfile::copy("edge", vec!["/tmp".to_owned()], "/tmp"),
         );
-        let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
-        ops.plans = Some(spacedeck::plan::PlanStore::at(&state));
+        let mut ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
+        ops.plans = Some(PlanStore::at(&state));
         // These tests inspect the adapter's plan and transport boundaries;
         // no audit or operator-state record belongs to their fixture.
         ops.audit = None;
@@ -4541,7 +4609,7 @@ command = ["true"]
 
     #[derive(Clone, Default)]
     struct NativeFleetTransport {
-        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+        calls: sync::Arc<Mutex<Vec<(String, bool)>>>,
     }
 
     impl NativeFleetTransport {
@@ -4550,16 +4618,13 @@ command = ["true"]
         }
     }
 
-    impl spacedeck::transport::Transport for NativeFleetTransport {
+    impl Transport for NativeFleetTransport {
         fn exec<'a>(
             &'a self,
             host: &'a spacedeck::Host,
             command: &'a str,
             _stdin: Option<&'a [u8]>,
-        ) -> spacedeck::transport::BoxFuture<
-            'a,
-            Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-        > {
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             let host_name = host.name.clone();
             let telemetry = command.contains("Z3B1X2RlYWRsaW5l");
             self.calls
@@ -4582,7 +4647,7 @@ command = ["true"]
                              home=/tmp\n"
                     )
                 };
-                Ok(spacedeck::transport::ExecOutcome {
+                Ok(ExecOutcome {
                     exit: Some(0),
                     stdout,
                     stderr: String::new(),
@@ -4619,8 +4684,8 @@ command = ["true"]
     #[test]
     fn native_run_refuses_a_host_outside_its_window() {
         // A UTC window opening two hours from now and closing an hour later.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
         let edge = |hours: u64| {
@@ -4637,7 +4702,7 @@ command = ["true"]
         .unwrap();
         let transport =
             spacedeck::HostTransport::from_ssh(SshTransport::from_user_config("nobody".to_owned()));
-        let ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+        let ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
         let command = ["true".to_owned()];
         for set in ["lab03", "lab03,relay01"] {
             let error = ops.prepare_run(set, &command, None, &[]).unwrap_err();
@@ -4663,7 +4728,7 @@ command = ["true"]
             Inventory::from_toml("[hosts.localhost]\nlocal = true\n").unwrap();
         let transport =
             spacedeck::HostTransport::from_ssh(SshTransport::from_user_config("nobody".to_owned()));
-        let ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+        let ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
         assert_eq!(ops.ssh_target("localhost"), None);
         assert_eq!(
             ops.attach_argv("localhost", "work run", "tmux"),
@@ -4685,30 +4750,30 @@ command = ["true"]
         // seam test uses the exact fleet_samples composition and shared
         // ContextCache that NativeOps::fleet uses for each refresh.
         let transport = NativeFleetTransport::default();
-        let contexts = spacedeck::jobs::ContextCache::default();
+        let contexts = ContextCache::default();
         let first_client =
-            spacedeck::jobs::JobClient::with_contexts(&transport, std::sync::Arc::clone(&contexts));
+            spacedeck::jobs::JobClient::with_contexts(&transport, sync::Arc::clone(&contexts));
         let second_client = spacedeck::jobs::JobClient::with_contexts(&transport, contexts);
-        let sampler = spacedeck::telemetry::Sampler::new(std::time::Duration::from_secs(60));
+        let sampler = telemetry::Sampler::new(time::Duration::from_secs(60));
         let hosts = [
             native_fleet_host("native_supported"),
             native_fleet_host("native_noid"),
         ];
 
-        let first = spacedeck::ops::fleet_samples(
+        let first = ops::fleet_samples(
             &first_client,
             &sampler,
             &hosts,
             2,
-            std::time::Duration::from_secs(5),
+            time::Duration::from_secs(5),
         )
         .await;
-        let second = spacedeck::ops::fleet_samples(
+        let second = ops::fleet_samples(
             &second_client,
             &sampler,
             &hosts,
             2,
-            std::time::Duration::from_secs(5),
+            time::Duration::from_secs(5),
         )
         .await;
 
@@ -4718,16 +4783,10 @@ command = ["true"]
             assert_eq!(samples[0].load, Some([0.1, 0.2, 0.3]));
             assert_eq!(samples[0].mem_total_kb, Some(100));
             assert_eq!(samples[0].mem_available_kb, Some(80));
-            assert_eq!(
-                samples[0].job_support,
-                Some(spacedeck::capability::JobSupport::Supported)
-            );
+            assert_eq!(samples[0].job_support, Some(JobSupport::Supported));
             assert!(samples[0].job_support_error.is_none());
             assert!(samples[1].reachable);
-            assert_eq!(
-                samples[1].job_support,
-                Some(spacedeck::capability::JobSupport::Unsupported)
-            );
+            assert_eq!(samples[1].job_support, Some(JobSupport::Unsupported));
             assert!(samples[1].job_support_error.is_none());
         }
 
@@ -4756,18 +4815,11 @@ command = ["true"]
     async fn native_history_counts_the_audit_lines_it_could_not_parse() {
         let (mut ops, state) = native_plan_ops("history-skipped");
         let audit_path = state.join("audit.jsonl");
-        let log = spacedeck::audit::AuditLog::at(audit_path.clone());
-        log.append(&spacedeck::audit::AuditEntry::new(
-            spacedeck::audit::Face::Tui,
-            "run",
-        ))
-        .unwrap();
+        let log = AuditLog::at(audit_path.clone());
+        log.append(&AuditEntry::new(Face::Tui, "run")).unwrap();
         {
             use std::io::Write as _;
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&audit_path)
-                .unwrap();
+            let mut file = OpenOptions::new().append(true).open(&audit_path).unwrap();
             file.write_all(b"this line is not a record\n").unwrap();
         }
         ops.audit = Some(log);
@@ -4778,7 +4830,7 @@ command = ["true"]
             crate::counted_status("1 record(s) of history".to_owned(), history.skipped),
             "1 record(s) of history; 1 unreadable line(s) skipped"
         );
-        let _ = std::fs::remove_dir_all(&state);
+        let _ = fs::remove_dir_all(&state);
     }
 
     /// A transport whose only host, `edge`, refuses the connection at
@@ -4789,8 +4841,8 @@ command = ["true"]
             SshConfigFile::parse("Host edge\n  HostName 127.0.0.1\n  Port 1\n"),
             "nobody".to_owned(),
         )
-        .with_connect_timeout(std::time::Duration::from_millis(200))
-        .with_handshake_timeout(std::time::Duration::from_millis(200))
+        .with_connect_timeout(time::Duration::from_millis(200))
+        .with_handshake_timeout(time::Duration::from_millis(200))
     }
 
     /// On the native face: a listing that read one host and could not
@@ -4801,15 +4853,13 @@ command = ["true"]
     async fn native_jobs_name_the_host_the_listing_could_not_poll() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let state = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-tui-native-unpolled-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&state);
+        let state = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-tui-native-unpolled-{}", process::id()));
+        let _ = fs::remove_dir_all(&state);
         let target = state.join("target");
-        std::fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&target).unwrap();
         for dir in [&state, &target] {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
         }
         // `answering` is this machine under the private state root; `down`
         // refuses at once (port 1 on loopback). A wide read deadline, so a
@@ -4825,14 +4875,14 @@ command = ["true"]
             SshConfigFile::parse("Host down\n  HostName 127.0.0.1\n  Port 1\n"),
             "nobody".to_owned(),
         )
-        .with_connect_timeout(std::time::Duration::from_millis(200))
-        .with_handshake_timeout(std::time::Duration::from_millis(200));
-        let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
-        ops.plans = Some(spacedeck::plan::PlanStore::at(state.join("plans")));
+        .with_connect_timeout(time::Duration::from_millis(200))
+        .with_handshake_timeout(time::Duration::from_millis(200));
+        let mut ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
+        ops.plans = Some(PlanStore::at(state.join("plans")));
         ops.audit = None;
 
         let result = ops.jobs_with_diagnostics(false).await;
-        std::fs::remove_dir_all(&state).unwrap();
+        fs::remove_dir_all(&state).unwrap();
         assert!(!state.exists(), "{}", state.display());
         let listing = result.expect("one host answered, so this is a listing");
         assert!(listing.listing.rows.is_empty(), "{listing:?}");
@@ -4853,15 +4903,13 @@ command = ["true"]
     async fn native_sessions_name_the_host_the_listing_could_not_ask() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let state = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-tui-native-unasked-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&state);
+        let state = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-tui-native-unasked-{}", process::id()));
+        let _ = fs::remove_dir_all(&state);
         let target = state.join("target");
-        std::fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&target).unwrap();
         for dir in [&state, &target] {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
         }
         // `answering` is this machine under the private state root; `down`
         // refuses at once (port 1 on loopback). A wide read deadline, so a
@@ -4877,14 +4925,14 @@ command = ["true"]
             SshConfigFile::parse("Host down\n  HostName 127.0.0.1\n  Port 1\n"),
             "nobody".to_owned(),
         )
-        .with_connect_timeout(std::time::Duration::from_millis(200))
-        .with_handshake_timeout(std::time::Duration::from_millis(200));
-        let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
-        ops.plans = Some(spacedeck::plan::PlanStore::at(state.join("plans")));
+        .with_connect_timeout(time::Duration::from_millis(200))
+        .with_handshake_timeout(time::Duration::from_millis(200));
+        let mut ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
+        ops.plans = Some(PlanStore::at(state.join("plans")));
         ops.audit = None;
 
         let result = ops.sessions_with_diagnostics().await;
-        std::fs::remove_dir_all(&state).unwrap();
+        fs::remove_dir_all(&state).unwrap();
         assert!(!state.exists(), "{}", state.display());
         let listing = result.expect("one host answered, so this is a listing");
         assert_eq!(listing.listing.unreachable, 1, "{listing:?}");
@@ -4921,7 +4969,7 @@ command = ["true"]
             assert!(error.message.contains("may still be running"), "{error}");
             assert!(!error.message.contains("no job"), "{error}");
         }
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[test]
@@ -4931,16 +4979,20 @@ command = ["true"]
             warnings.push(&format!("w{index}"));
         }
         let kept = warnings.take();
-        assert_eq!(kept.len(), crate::ops::MAX_NOTE_WARNINGS + 1, "{kept:?}");
+        assert_eq!(
+            kept.len(),
+            spacedeck_tui_ops::MAX_NOTE_WARNINGS + 1,
+            "{kept:?}"
+        );
         assert_eq!(kept.last().map(String::as_str), Some("12 more not shown"));
         assert!(warnings.take().is_empty());
     }
 
     #[test]
     fn poisoned_drain_warnings_report_diagnostics_unavailable() {
-        let warnings = std::sync::Arc::new(super::DrainWarnings::default());
-        let poisoning_warnings = std::sync::Arc::clone(&warnings);
-        let joined = std::thread::spawn(move || {
+        let warnings = sync::Arc::new(super::DrainWarnings::default());
+        let poisoning_warnings = sync::Arc::clone(&warnings);
+        let joined = thread::spawn(move || {
             let mut kept = poisoning_warnings.0.lock().expect("warning lock");
             kept.0.push("must not be recovered".to_owned());
             panic!("poison warning recorder");
@@ -4962,29 +5014,27 @@ command = ["true"]
         // because the reclaim failed. Without a sink on the recorder the
         // TUI dropped it, and stderr would corrupt the screen.
         let (ops, state) = native_plan_ops_with_transport("reclaim-warning", refusing_transport());
-        let id = spacedeck::job::JobId::mint();
-        let lost = spacedeck::schedule::JobOutcome {
+        let id = JobId::mint();
+        let lost = JobOutcome {
             index: 0,
             id: id.clone(),
             host: "edge".to_owned(),
             tag: None,
-            status: spacedeck::job::JobStatus::Lost,
+            status: JobStatus::Lost,
             slots: 1,
             placed_at_unix_ms: 0,
         };
-        let failure = spacedeck::jobs::JobClientError::Transport(
-            spacedeck::transport::TransportError::ExecFailed {
-                host: "edge".to_owned(),
-                message: "injected reclaim failure".to_owned(),
-            },
-        );
+        let failure = JobClientError::Transport(TransportError::ExecFailed {
+            host: "edge".to_owned(),
+            message: "injected reclaim failure".to_owned(),
+        });
         let warnings = super::DrainWarnings::default();
         let warn = |message: &str| warnings.push(message);
         ops.drain_recorder("reclaim", &warn)
             .reclaim_failed(&lost, &failure);
 
         let host = ops.inventory.hosts()[0].clone();
-        let prepared = spacedeck::schedule::prepare_submit(
+        let prepared = schedule::prepare_submit(
             "[manifest]\nname = \"reclaim\"\non = \"edge\"\n\n[job]\ncommand = [\"true\"]\n",
             None,
             None,
@@ -4992,18 +5042,16 @@ command = ["true"]
             &|_| Ok(vec![host.clone()]),
         )
         .unwrap();
-        let run_id = spacedeck::run::RunId::parse("a".repeat(64)).unwrap();
-        let submitted = spacedeck::schedule::SubmittedSubmission::Matrix(Box::new(
-            spacedeck::schedule::SubmitReport {
-                report: spacedeck::schedule::DrainReport {
-                    finished: vec![lost],
-                    running: Vec::new(),
-                    unplaced: Vec::new(),
-                },
-                prune_failed: Vec::new(),
-                stored_on: Some("edge".to_owned()),
+        let run_id = RunId::parse("a".repeat(64)).unwrap();
+        let submitted = SubmittedSubmission::Matrix(Box::new(SubmitReport {
+            report: DrainReport {
+                finished: vec![lost],
+                running: Vec::new(),
+                unplaced: Vec::new(),
             },
-        ));
+            prune_failed: Vec::new(),
+            stored_on: Some("edge".to_owned()),
+        }));
         let answer =
             NativeOps::submit_answer(&prepared, &run_id, submitted, &warnings.take()).unwrap();
 
@@ -5020,10 +5068,10 @@ command = ["true"]
             "{}",
             placed.note
         );
-        let status = crate::adapter::submit_status(&answer);
+        let status = adapter::submit_status(&answer);
         assert!(status.contains(&expected), "{status}");
         assert!(warnings.take().is_empty(), "each warning is reported once");
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[tokio::test]
@@ -5045,7 +5093,7 @@ command = ["true"]
             0,
             "missing authority must refuse before contacting a target"
         );
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[test]
@@ -5082,7 +5130,7 @@ command = ["true"]
                 retryable: true,
             }],
         };
-        let status = crate::adapter::cancel_status(&answer);
+        let status = adapter::cancel_status(&answer);
         assert_eq!(
             status,
             "cancel: 1/1 job(s) stopped; 1 host(s) could not be asked (b), job(s) there may \
@@ -5094,7 +5142,7 @@ command = ["true"]
             ..answer.clone()
         };
         assert_eq!(
-            crate::adapter::cancel_status(&complete),
+            adapter::cancel_status(&complete),
             "cancel: 1/1 job(s) stopped"
         );
 
@@ -5105,10 +5153,10 @@ command = ["true"]
                 total: 1,
                 not_stopped: 1,
             },
-            ..answer.clone()
+            ..answer
         };
         assert_eq!(
-            crate::adapter::cancel_status(&both),
+            adapter::cancel_status(&both),
             "cancel: 0/1 job(s) stopped; 1 job(s) not confirmed stopped; 1 host(s) could \
                  not be asked (b), job(s) there may still be running"
         );
@@ -5122,7 +5170,7 @@ command = ["true"]
         }))
         .unwrap();
         assert_eq!(
-            crate::adapter::cancel_status(&legacy),
+            adapter::cancel_status(&legacy),
             "cancel: 1/1 job(s) stopped; some jobs were not confirmed stopped"
         );
     }
@@ -5136,26 +5184,45 @@ command = ["true"]
         let a = inventory.get("a").unwrap();
         let b = inventory.get("b").unwrap();
         let refused = |host: &str| {
-            spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
-                    host: host.to_owned(),
-                    message: "connection refused".to_owned(),
-                },
-            )
+            JobClientError::Transport(TransportError::Unreachable {
+                host: host.to_owned(),
+                message: "connection refused".to_owned(),
+            })
         };
-        let denied = spacedeck::jobs::JobClientError::Transport(
-            spacedeck::transport::TransportError::AuthFailed {
-                host: "b".to_owned(),
-                message: "permission denied".to_owned(),
-            },
-        );
-        let mixed =
-            super::unreachable_cancel_error("sd-x", vec![(a, refused("a")), (b, denied)]).unwrap();
+        let denied = JobClientError::Transport(TransportError::AuthFailed {
+            host: "b".to_owned(),
+            message: "permission denied".to_owned(),
+        });
+        let mixed = super::unreachable_cancel_error(
+            "sd-x",
+            vec![
+                UnreachableCancelHost {
+                    host: a,
+                    error: refused("a"),
+                },
+                UnreachableCancelHost {
+                    host: b,
+                    error: denied,
+                },
+            ],
+        )
+        .unwrap();
         assert!(!mixed.retryable, "{mixed}");
         assert_eq!(mixed.host, None);
-        let every =
-            super::unreachable_cancel_error("sd-x", vec![(a, refused("a")), (b, refused("b"))])
-                .unwrap();
+        let every = super::unreachable_cancel_error(
+            "sd-x",
+            vec![
+                UnreachableCancelHost {
+                    host: a,
+                    error: refused("a"),
+                },
+                UnreachableCancelHost {
+                    host: b,
+                    error: refused("b"),
+                },
+            ],
+        )
+        .unwrap();
         assert!(every.retryable, "{every}");
     }
 
@@ -5177,7 +5244,7 @@ command = ["true"]
         }
     }
 
-    fn native_plan_ops(label: &str) -> (NativeOps, std::path::PathBuf) {
+    fn native_plan_ops(label: &str) -> (NativeOps, PathBuf) {
         native_plan_ops_configured(
             label,
             SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
@@ -5188,38 +5255,38 @@ command = ["true"]
     fn native_plan_ops_with_local_authority(
         label: &str,
         transport: SshTransport,
-    ) -> (NativeOps, std::path::PathBuf) {
+    ) -> (NativeOps, PathBuf) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
         let state = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-tui-native-plan-local-auth-{}-{label}-{suffix}",
-            std::process::id()
+            process::id()
         ));
-        let _ = std::fs::remove_dir_all(&state);
-        std::fs::create_dir(&state).expect("create private native plan root");
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir(&state).expect("create private native plan root");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+            fs::set_permissions(&state, Permissions::from_mode(0o700))
                 .expect("secure private native plan root");
         }
         let authority_root = state.join("authority-state");
-        std::fs::create_dir(&authority_root).expect("create private authority state root");
+        fs::create_dir(&authority_root).expect("create private authority state root");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&authority_root, std::fs::Permissions::from_mode(0o700))
+            fs::set_permissions(&authority_root, Permissions::from_mode(0o700))
                 .expect("secure private authority state root");
         }
         let machine_id: String = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
             .into_iter()
-            .find_map(|path| std::fs::read_to_string(path).ok())
+            .find_map(|path| fs::read_to_string(path).ok())
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| {
-                std::process::Command::new("uname")
+                Command::new("uname")
                     .arg("-n")
                     .output()
                     .expect("read local authority machine identity")
@@ -5239,8 +5306,8 @@ command = ["true"]
             authority_root.to_string_lossy()
         );
         let (config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
-        let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
-        ops.plans = Some(spacedeck::plan::PlanStore::at(state.join("plans")));
+        let mut ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
+        ops.plans = Some(PlanStore::at(state.join("plans")));
         ops.audit = None;
         (ops, state)
     }
@@ -5248,30 +5315,24 @@ command = ["true"]
     #[tokio::test]
     async fn native_ledger_reads_the_boundary_selected_store() {
         let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
-        let dir = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-tui-native-ledger-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let ledger = spacedeck::ledger::Ledger::at(dir.join("ledger.jsonl"));
-        let now = spacedeck::ring::now_unix_ms();
-        let outcome = spacedeck::schedule::JobOutcome {
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-tui-native-ledger-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ledger = Ledger::at(dir.join("ledger.jsonl"));
+        let now = ring::now_unix_ms();
+        let outcome = JobOutcome {
             index: 0,
-            id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
+            id: JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
             host: "edge".to_owned(),
             tag: Some("fixture".to_owned()),
-            status: spacedeck::job::JobStatus::Exited(0),
+            status: JobStatus::Exited(0),
             slots: 1,
             placed_at_unix_ms: now.saturating_sub(1_000),
         };
         ledger
-            .append(&spacedeck::ledger::LedgerEntry::of(
-                &outcome,
-                Some("native-ledger"),
-                now,
-            ))
+            .append(&LedgerEntry::of(&outcome, Some("native-ledger"), now))
             .unwrap();
-        let mut ops = NativeOps::new_with_ledger(
+        let mut ops = NativeOps::try_new_with_ledger(
             config,
             inventory,
             SshTransport::from_user_config("nobody".to_owned()),
@@ -5295,17 +5356,17 @@ command = ["true"]
             ledger_check.detail.starts_with(&dir.display().to_string()),
             "{ledger_check:?}"
         );
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir);
     }
 
-    fn expired_plan(store: &spacedeck::plan::PlanStore, action: &str) -> spacedeck::plan::Plan {
+    fn expired_plan(store: &PlanStore, action: &str) -> plan::Plan {
         store
             .mint(
                 action,
                 "native plan fixture",
                 &["edge".to_owned()],
                 serde_json::Value::Null,
-                spacedeck::plan::DEFAULT_TTL_SECS,
+                plan::DEFAULT_TTL_SECS,
                 0,
             )
             .unwrap()
@@ -5320,7 +5381,7 @@ command = ["true"]
             "wake-no-mac",
             SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
         );
-        let mut request = crate::ops::WakeRequest::new("edge");
+        let mut request = spacedeck_tui_ops::WakeRequest::new("edge");
         request.plan_only = true;
         let error = ops.wake(&request).await.unwrap_err();
         assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
@@ -5333,7 +5394,7 @@ command = ["true"]
                 .unwrap_or_default()
                 .is_empty()
         );
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     /// Revoking a token that is already spent is the no-op the server
@@ -5342,7 +5403,7 @@ command = ["true"]
     #[tokio::test]
     async fn revoking_an_unknown_or_spent_token_locally_is_a_no_op() {
         let (mut ops, state) = native_plan_ops("revoke-unknown");
-        let audit = spacedeck::audit::AuditLog::at(state.join("audit.jsonl"));
+        let audit = AuditLog::at(state.join("audit.jsonl"));
         ops.audit = Some(audit.clone());
         let store = ops.plans.clone().unwrap();
         assert!(
@@ -5359,10 +5420,10 @@ command = ["true"]
         // Every revocation is recorded, and none records the token.
         let entries = audit.read(16, &|_| true).unwrap();
         assert_eq!(entries.len(), 3, "{entries:?}");
-        let trail = std::fs::read_to_string(state.join("audit.jsonl")).unwrap();
+        let trail = fs::read_to_string(state.join("audit.jsonl")).unwrap();
         assert!(!trail.contains(&plan.token), "{trail}");
         assert!(!trail.contains("never-minted"), "{trail}");
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     /// Every host silent is a failure; one host answering nothing is an
@@ -5385,9 +5446,9 @@ command = ["true"]
             SshConfigFile::parse("Host down\n  HostName 127.0.0.1\n  Port 1\n"),
             "nobody".to_owned(),
         )
-        .with_connect_timeout(std::time::Duration::from_millis(200))
-        .with_handshake_timeout(std::time::Duration::from_millis(200));
-        let ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+        .with_connect_timeout(time::Duration::from_millis(200))
+        .with_handshake_timeout(time::Duration::from_millis(200));
+        let ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
         let error = ops
             .sessions()
             .await
@@ -5434,7 +5495,7 @@ command = ["true"]
     #[test]
     fn an_empty_inventory_refusal_names_the_next_step() {
         let (config, inventory) = Inventory::from_toml("").unwrap();
-        let Err(message) = NativeOps::new_with_ledger(
+        let Err(message) = NativeOps::try_new_with_ledger(
             config,
             inventory,
             SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
@@ -5476,7 +5537,7 @@ command = ["true"]
         // token is consumed. Exercise its post-preparation seam with an
         // empty remaining set so an expired token still proves that no
         // transport work can start.
-        let manifest = spacedeck::manifest::Manifest::from_toml(PLAN_MANIFEST).unwrap();
+        let manifest = Manifest::from_toml(PLAN_MANIFEST).unwrap();
         let planned = manifest.expand(16).unwrap();
         let resume_plan = expired_plan(&store, "resume");
         let prepared = PreparedResume {
@@ -5487,16 +5548,16 @@ command = ["true"]
                 plan_only: false,
                 plan_token: Some(resume_plan.token),
             },
-            found: spacedeck::schedule::Resumption {
+            found: Resumption {
                 found_on: "edge".to_owned(),
                 manifest,
                 planned,
                 existing: Vec::new(),
-                liveness_errors: std::collections::BTreeMap::new(),
+                liveness_errors: BTreeMap::new(),
                 remaining: Vec::new(),
                 hosts: ops.hosts.clone(),
                 observation_hosts: ops.hosts.clone(),
-                host_sets: std::collections::BTreeMap::new(),
+                host_sets: BTreeMap::new(),
                 max_parallel: 1,
                 unread_excluded: Vec::new(),
             },
@@ -5515,16 +5576,16 @@ command = ["true"]
             opened,
             "an expired confirmation must stop before transport work"
         );
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[tokio::test]
     async fn native_submit_plan_keeps_file_identity_until_confirmation() {
         let (mut ops, state) = native_plan_ops("content");
         let manifests = state.join("manifests");
-        std::fs::create_dir_all(&manifests).unwrap();
+        fs::create_dir_all(&manifests).unwrap();
         let path = manifests.join("job.toml");
-        std::fs::write(&path, PLAN_MANIFEST).unwrap();
+        fs::write(&path, PLAN_MANIFEST).unwrap();
         ops.config.tui.manifest_dirs = vec![manifests.display().to_string()];
 
         let mut request = SubmitRequest::file(path.display().to_string(), "content-token");
@@ -5547,7 +5608,7 @@ command = ["true"]
         // Re-reading a changed allowed file must refuse before consuming
         // the token or reaching the transport.
         let changed = PLAN_MANIFEST.replace("[\"true\"]", "[\"false\"]");
-        std::fs::write(&path, changed).unwrap();
+        fs::write(&path, changed).unwrap();
         let token = plan.token.clone();
         let mut confirmation = plan.request;
         confirmation.plan_only = false;
@@ -5559,11 +5620,11 @@ command = ["true"]
             ops.plans
                 .as_ref()
                 .unwrap()
-                .peek(&token, spacedeck::plan::now_secs())
+                .peek(&token, plan::now_secs())
                 .is_ok()
         );
         assert_eq!(ops.transport.ssh().connections_opened(), 0);
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[tokio::test]
@@ -5572,7 +5633,7 @@ command = ["true"]
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let accepted = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&accepted);
@@ -5606,9 +5667,9 @@ command = ["true"]
             first.is_err(),
             "the fake SSH endpoint cannot execute a submit: {first:?}"
         );
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio_time::timeout(Duration::from_secs(1), async {
             while accepted.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio_time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -5624,7 +5685,7 @@ command = ["true"]
         let started = accepted.load(Ordering::SeqCst);
         let second = ops.submit(&confirmation).await.unwrap_err();
         assert_eq!(second.kind, super::super::OpsErrorKind::Refused);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio_time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
             accepted.load(Ordering::SeqCst),
             started,
@@ -5632,7 +5693,7 @@ command = ["true"]
         );
 
         accept_task.abort();
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[tokio::test]
@@ -5656,7 +5717,7 @@ command = ["true"]
             0,
             "a refused token claim must not open a connection or launch anything"
         );
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[tokio::test]
@@ -5679,23 +5740,23 @@ command = ["true"]
             0,
             "an uncoordinated submission must stop before transport"
         );
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[tokio::test]
     async fn a_native_submit_with_a_relative_authority_root_is_refused_before_transport() {
         let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-tui-relative-authority-{}",
-            std::process::id()
+            process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
         let config_text = "[hosts.edge]\nstate_root = \"relative/state\"\n\
                                \n[token_authority]\nlocator = \"edge\"\n\
                                machine_id = \"fixture-machine\"\nnamespace = \"fixture\"\n";
         let (config, inventory) = Inventory::from_toml(config_text).unwrap();
         let transport = SshTransport::new(SshConfigFile::default(), "nobody".to_owned());
-        let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
-        ops.plans = Some(spacedeck::plan::PlanStore::at(&dir));
+        let mut ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
+        ops.plans = Some(PlanStore::at(&dir));
         ops.audit = None;
 
         let error = ops
@@ -5708,11 +5769,11 @@ command = ["true"]
             "{error}"
         );
         assert_eq!(ops.transport.ssh().connections_opened(), 0);
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir);
     }
 
     async fn assert_duplicate_resume(ops: &NativeOps) {
-        let manifest = spacedeck::manifest::Manifest::from_toml(PLAN_MANIFEST).unwrap();
+        let manifest = Manifest::from_toml(PLAN_MANIFEST).unwrap();
         let planned = manifest.expand(16).unwrap();
         let make_resume = |token: String| PreparedResume {
             request: ResumeRequest {
@@ -5722,16 +5783,16 @@ command = ["true"]
                 plan_only: false,
                 plan_token: Some(token),
             },
-            found: spacedeck::schedule::Resumption {
+            found: Resumption {
                 found_on: "edge".to_owned(),
                 manifest: manifest.clone(),
                 planned: planned.clone(),
                 existing: Vec::new(),
-                liveness_errors: std::collections::BTreeMap::new(),
+                liveness_errors: BTreeMap::new(),
                 remaining: Vec::new(),
                 hosts: Vec::new(),
                 observation_hosts: Vec::new(),
-                host_sets: std::collections::BTreeMap::new(),
+                host_sets: BTreeMap::new(),
                 max_parallel: 1,
                 unread_excluded: Vec::new(),
             },
@@ -5772,7 +5833,7 @@ command = ["true"]
     }
 
     async fn assert_duplicate_sync(ops: &NativeOps) {
-        let profile = ops.config.sync.get("push").unwrap().clone();
+        let profile = ops.config.sync["push"].clone();
         let make_sync = || PreparedSync {
             profile: profile.clone(),
             expression: "edge".to_owned(),
@@ -5825,7 +5886,7 @@ command = ["true"]
         Box::pin(assert_duplicate_resume(&ops)).await;
         assert_duplicate_sync(&ops).await;
         assert_eq!(ops.transport.ssh().connections_opened(), 0);
-        let _ = std::fs::remove_dir_all(state);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[test]
@@ -5833,7 +5894,7 @@ command = ["true"]
         let mut cache = JobHostCache::default();
         let mut ids = Vec::new();
         for index in 0..=MAX_JOB_HOST_CACHE_ENTRIES {
-            let id = spacedeck::job::JobId::mint();
+            let id = JobId::mint();
             cache.insert(id.clone(), format!("host-{index}"));
             ids.push(id);
         }
@@ -5848,14 +5909,14 @@ command = ["true"]
 
     #[test]
     fn unavailable_native_lookup_keeps_transport_evidence_typed() {
-        let id = spacedeck::job::JobId::mint();
-        let evidence = spacedeck::ops::JobLookupEvidence {
+        let id = JobId::mint();
+        let evidence = JobLookupEvidence {
             queried: 2,
             answered: 1,
             failed: 1,
-            failures: vec![spacedeck::ops::JobLookupFailure {
+            failures: vec![JobLookupFailure {
                 host: "ghost".to_owned(),
-                kind: spacedeck::ops::FleetErrorKind::Transport,
+                kind: FleetErrorKind::Transport,
                 retryable: true,
                 message: "connection timed out".to_owned(),
                 truncated: false,
@@ -5888,7 +5949,7 @@ max_concurrent = 2
 ",
         )
         .unwrap();
-        let ops = NativeOps::new_with_ledger(
+        let ops = NativeOps::try_new_with_ledger(
             config,
             inventory,
             SshTransport::from_user_config("nobody".to_owned()),
@@ -5900,13 +5961,13 @@ max_concurrent = 2
         let hosts = ops.hosts.clone();
         let concurrency = ops.read_concurrency();
 
-        let answers = spacedeck::fanout::for_each_host(&hosts, concurrency, |_| {
+        let answers = fanout::for_each_host(&hosts, concurrency, |_| {
             let current = Arc::clone(&current);
             let peak = Arc::clone(&peak);
             async move {
                 let now = current.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio_time::sleep(time::Duration::from_millis(20)).await;
                 current.fetch_sub(1, Ordering::SeqCst);
             }
         })
@@ -5931,7 +5992,7 @@ tags = ["no-exec"]
         // No connection is opened by construction, and none should be
         // opened by the calls below — the refusals happen first.
         let transport = SshTransport::from_user_config("nobody".to_owned());
-        NativeOps::new_with_ledger(config, inventory, transport, None).unwrap()
+        NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap()
     }
 
     #[test]
@@ -5974,16 +6035,16 @@ tags = ["no-exec"]
         );
     }
 
-    async fn wait_for_pid_file(path: &std::path::Path) -> u32 {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    async fn wait_for_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + time::Duration::from_secs(2);
         while !path.exists() {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "native watch did not start its transfer"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio_time::sleep(time::Duration::from_millis(10)).await;
         }
-        std::fs::read_to_string(path)
+        fs::read_to_string(path)
             .unwrap()
             .trim()
             .parse::<u32>()
@@ -5991,25 +6052,25 @@ tags = ["no-exec"]
     }
 
     async fn wait_for_pid_exit(pid: u32) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while std::process::Command::new("kill")
+        let deadline = Instant::now() + time::Duration::from_secs(3);
+        while Command::new("kill")
             .args(["-0", &pid.to_string()])
             .status()
             .is_ok_and(|status| status.success())
         {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "native watch stop returned while its transfer was still alive"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio_time::sleep(time::Duration::from_millis(10)).await;
         }
     }
 
     fn sync_watch_request(control: &str) -> super::WatchStartRequest {
         super::WatchStartRequest {
-            control_id: super::WatchControlId::new(format!("native-watch-control-{control}"))
+            control_id: super::WatchControlId::try_new(format!("native-watch-control-{control}"))
                 .unwrap(),
-            spec: super::WatchSpec::Sync(spacedeck::ops::SyncWatchSpec {
+            spec: super::WatchSpec::Sync(SyncWatchSpec {
                 profile: "test".to_owned(),
                 on: None,
             }),
@@ -6024,21 +6085,21 @@ tags = ["no-exec"]
         NativeWatch {
             control_id: request.control_id.clone(),
             request,
-            status: std::sync::Arc::new(std::sync::Mutex::new(NativeWatchStatus {
+            status: sync::Arc::new(Mutex::new(NativeWatchStatus {
                 kind: super::WatchKind::Sync,
                 lifecycle,
-                deadline: std::time::Instant::now(),
+                deadline: Instant::now(),
                 error: None,
                 snapshot: None,
                 events: super::WatchEventLog::default(),
             })),
-            cancel: tokio::sync::watch::channel(false).0,
+            cancel: watch::channel(false).0,
         }
     }
 
     #[test]
     fn finished_watches_stay_bounded_and_the_recent_ones_stay_readable() {
-        let mut watches = std::collections::BTreeMap::new();
+        let mut watches = BTreeMap::new();
         watches.insert(
             "op-0000-running".to_owned(),
             watch_in(super::WatchLifecycle::Running, "running"),
@@ -6062,7 +6123,7 @@ tags = ["no-exec"]
 
     #[test]
     fn abandoned_watch_plans_stay_bounded_and_the_recent_ones_stay_confirmable() {
-        let mut plans = std::collections::BTreeMap::new();
+        let mut plans = BTreeMap::new();
         let planned = super::WATCH_PLAN_HISTORY + 40;
         for index in 0..planned {
             let now = 1_000 + u64::try_from(index).unwrap();
@@ -6089,7 +6150,7 @@ tags = ["no-exec"]
         use std::time::{Duration, Instant};
 
         let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
-        let ops = NativeOps::new_with_ledger(
+        let ops = NativeOps::try_new_with_ledger(
             config,
             inventory,
             SshTransport::from_user_config("nobody".to_owned()),
@@ -6097,10 +6158,10 @@ tags = ["no-exec"]
         )
         .unwrap();
         let operation_id = "native-watch-cancel".to_owned();
-        let control_id = super::WatchControlId::new("native-watch-control").unwrap();
+        let control_id = super::WatchControlId::try_new("native-watch-control").unwrap();
         let request = super::WatchStartRequest {
             control_id: control_id.clone(),
-            spec: super::WatchSpec::Sync(spacedeck::ops::SyncWatchSpec {
+            spec: super::WatchSpec::Sync(SyncWatchSpec {
                 profile: "test".to_owned(),
                 on: None,
             }),
@@ -6110,14 +6171,14 @@ tags = ["no-exec"]
         };
         let dir = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-native-watch-{}-{}",
-            std::process::id(),
+            process::id(),
             operation_id
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("pid");
         let command = format!("echo $$ > {}; exec sleep 30", pid_file.to_string_lossy());
-        let transfer = spacedeck::sync::Transfer {
+        let transfer = Transfer {
             host: "edge".to_owned(),
             argv: vec!["sh".to_owned(), "-c".to_owned(), command],
             destination: String::new(),
@@ -6125,9 +6186,8 @@ tags = ["no-exec"]
             mkpath: false,
             local: None,
         };
-        let profile =
-            spacedeck::sync::SyncProfile::copy("@all", vec!["source".to_owned()], "/destination");
-        let status = Arc::new(std::sync::Mutex::new(NativeWatchStatus {
+        let profile = SyncProfile::copy("@all", vec!["source".to_owned()], "/destination");
+        let status = Arc::new(Mutex::new(NativeWatchStatus {
             kind: super::WatchKind::Sync,
             lifecycle: super::WatchLifecycle::Starting,
             deadline: Instant::now() + Duration::from_secs(60),
@@ -6135,7 +6195,7 @@ tags = ["no-exec"]
             snapshot: None,
             events: super::WatchEventLog::default(),
         }));
-        let (cancel, _receiver) = tokio::sync::watch::channel(false);
+        let (cancel, _receiver) = watch::channel(false);
         ops.watches.lock().unwrap().insert(
             operation_id.clone(),
             NativeWatch {
@@ -6150,7 +6210,12 @@ tags = ["no-exec"]
             &status,
             cancel,
             Vec::new(),
-            Some((profile, Vec::new(), vec![dir.clone()], vec![transfer])),
+            Some(SyncWatchData {
+                profile,
+                profile_hosts: Vec::new(),
+                paths: vec![dir.clone()],
+                transfers: vec![transfer],
+            }),
             None,
         );
 
@@ -6165,7 +6230,7 @@ tags = ["no-exec"]
         assert_eq!(stop.lifecycle, super::WatchLifecycle::Detached);
 
         wait_for_pid_exit(pid).await;
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -6174,7 +6239,7 @@ tags = ["no-exec"]
         use std::time::{Duration, Instant};
 
         let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
-        let ops = NativeOps::new_with_ledger(
+        let ops = NativeOps::try_new_with_ledger(
             config,
             inventory,
             SshTransport::from_user_config("nobody".to_owned()),
@@ -6185,15 +6250,15 @@ tags = ["no-exec"]
             manifest_id: "gang-1".to_owned(),
             run_id: None,
             found_on: "edge".to_owned(),
-            members: vec![spacedeck::ops::GangWatchMember {
+            members: vec![GangWatchMember {
                 job_id: "job-1".to_owned(),
                 host: "edge".to_owned(),
                 rank: Some(0),
             }],
-            policy: spacedeck::ops::WatchPolicy::Kill,
+            policy: WatchPolicy::Kill,
             grace_secs: 1,
         };
-        let status = Arc::new(std::sync::Mutex::new(NativeWatchStatus {
+        let status = Arc::new(Mutex::new(NativeWatchStatus {
             kind: super::WatchKind::Gang,
             lifecycle: super::WatchLifecycle::Starting,
             deadline: Instant::now() + Duration::from_secs(60),
@@ -6204,7 +6269,7 @@ tags = ["no-exec"]
         // A pre-cancelled controller must detach before its first poll. If
         // it reached the transport, this test would try to contact the
         // fixture host and the detached-workload guarantee would be false.
-        let (_cancel, receiver) = tokio::sync::watch::channel(true);
+        let (_cancel, receiver) = watch::channel(true);
         let result = NativeWatchWorker::run_gang(
             Arc::clone(&ops.transport),
             Arc::clone(&ops.contexts),
@@ -6216,7 +6281,7 @@ tags = ["no-exec"]
         )
         .await;
         assert_eq!(result, Ok(super::WatchLifecycle::Detached));
-        let (events, _) = status.lock().unwrap().events.snapshot();
+        let events = status.lock().unwrap().events.snapshot().events;
         assert_eq!(
             events
                 .iter()

@@ -19,16 +19,23 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rmcp::ClientServiceExt as _;
-use rmcp::ServiceExt as _;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
+    ProtocolVersion,
 };
-use rmcp::service::ClientLifecycleMode;
+use rmcp::service::{ClientLifecycleMode, RunningService};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::{ClientServiceExt as _, RoleClient, ServiceExt as _};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use spacedeck_test_support::Sentinels;
+use std::env::{VarError, consts};
+use std::ffi::{OsStr, OsString};
+use std::fs::{FileType, Permissions};
+use std::{env, fs, io, path, process, str, thread};
 use tokio::process::Command as TokioCommand;
+use tokio::{sync, time};
 
 // `bounded_8mib_output` drives output at the 8 MiB bound through the SDK's
 // default limits, which accept 16 MiB for one message (stdio line and HTTP
@@ -76,7 +83,7 @@ struct Fixture {
     target_state: PathBuf,
     config: PathBuf,
     ssh_calls: PathBuf,
-    sentinels: spacedeck_test_support::Sentinels,
+    sentinels: Sentinels,
     stdio_pids: Mutex<Vec<u32>>,
 }
 
@@ -89,12 +96,11 @@ impl Fixture {
             .as_nanos();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-packaged-mcp-{}-{stamp:x}-{}",
-            std::process::id(),
+            process::id(),
             FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&root).expect("create fixture root");
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .expect("restrict fixture root");
+        fs::create_dir(&root).expect("create fixture root");
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("restrict fixture root");
 
         let home = root.join("home");
         let config_home = root.join("xdg-config");
@@ -120,8 +126,8 @@ impl Fixture {
             &target_state,
             &bin_dir,
         ] {
-            std::fs::create_dir_all(dir).expect("create isolated fixture directory");
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            fs::create_dir_all(dir).expect("create isolated fixture directory");
+            fs::set_permissions(dir, Permissions::from_mode(0o700))
                 .expect("restrict isolated fixture directory");
         }
         let ssh_calls = root.join("ssh.calls");
@@ -142,7 +148,7 @@ impl Fixture {
         ] {
             write_executable(&bin_dir.join(tool), "#!/bin/sh\nexit 127\n");
         }
-        let machine_id = std::fs::read_to_string("/etc/machine-id")
+        let machine_id = fs::read_to_string("/etc/machine-id")
             .expect("Linux fixture requires machine identity")
             .trim()
             .to_owned();
@@ -191,13 +197,13 @@ namespace = "packaged-mcp"
             offline_state = toml_string(&root.join("offline-state").display().to_string()),
             machine_id = toml_string(&machine_id),
         );
-        std::fs::write(&config, config_text).expect("write fixture config");
+        fs::write(&config, config_text).expect("write fixture config");
         // Every child runs with XDG_STATE_HOME set, so spacedeck's state must
         // land there and never in HOME's default location. Watching that
         // default proves the redirection without reading the account's real
         // state, which other spacedeck users change; the opt-in test
         // below checks the real state as well.
-        let sentinels = spacedeck_test_support::Sentinels::capture(&home.join(".local/state"));
+        let sentinels = Sentinels::capture(&home.join(".local/state"));
         Self {
             root,
             binary,
@@ -272,7 +278,7 @@ namespace = "packaged-mcp"
     fn assert_preserved(&self) {
         self.sentinels.assert_unchanged();
         assert!(
-            std::fs::read_to_string(&self.ssh_calls)
+            fs::read_to_string(&self.ssh_calls)
                 .unwrap_or_default()
                 .is_empty(),
             "shadow ssh was invoked; outbound SSH rejected"
@@ -293,12 +299,12 @@ namespace = "packaged-mcp"
             {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(20));
         }
-        let alive = pids
+        let alive: Vec<_> = pids
             .into_iter()
             .filter(|pid| Path::new(&format!("/proc/{pid}")).exists())
-            .collect::<Vec<_>>();
+            .collect();
         assert!(alive.is_empty(), "stdio MCP children remain: {alive:?}");
     }
 
@@ -326,7 +332,7 @@ namespace = "packaged-mcp"
                     match child.try_wait() {
                         Ok(Some(_)) => break,
                         Ok(None) if Instant::now() < child_deadline => {
-                            std::thread::sleep(Duration::from_millis(20));
+                            thread::sleep(Duration::from_millis(20));
                         }
                         _ => {
                             let _ = child.kill();
@@ -344,7 +350,7 @@ namespace = "packaged-mcp"
 impl Drop for Fixture {
     fn drop(&mut self) {
         if self.cleanup_active_jobs() {
-            let _ = std::fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.root);
         } else {
             eprintln!(
                 "retained packaged MCP fixture with unresolved target jobs: {}",
@@ -365,9 +371,7 @@ enum Endpoint<'a> {
     Http(&'a HttpServer),
 }
 
-async fn reconnect(
-    endpoint: Endpoint<'_>,
-) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
+async fn reconnect(endpoint: Endpoint<'_>) -> RunningService<RoleClient, ClientConfig> {
     match endpoint {
         Endpoint::Stdio(fixture) => connect_stdio(fixture).await,
         Endpoint::Http(server) => connect_http(server, TOKEN).await,
@@ -381,21 +385,19 @@ impl Drop for HttpServer {
 }
 
 impl HttpServer {
-    fn shutdown(&mut self) -> std::io::Result<()> {
+    fn shutdown(&mut self) -> io::Result<()> {
         if self.child.try_wait()?.is_none() {
             self.child.kill()?;
         }
         self.child.wait()?;
         if self.child.try_wait()?.is_none() {
-            return Err(std::io::Error::other("HTTP server child not reaped"));
+            return Err(io::Error::other("HTTP server child not reaped"));
         }
         Ok(())
     }
 }
 
-async fn connect_stdio(
-    fixture: &Fixture,
-) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
+async fn connect_stdio(fixture: &Fixture) -> RunningService<RoleClient, ClientConfig> {
     let command = fixture.tokio_command(&["mcp", "--stdio"]);
     let transport = TokioChildProcess::new(command).expect("spawn CLI stdio server");
     fixture
@@ -404,7 +406,7 @@ async fn connect_stdio(
         .expect("stdio pid lock")
         .push(transport.id().expect("stdio server process id"));
     let info = client_info();
-    tokio::time::timeout(CASE_TIMEOUT, info.serve(transport))
+    time::timeout(CASE_TIMEOUT, info.serve(transport))
         .await
         .expect("stdio negotiation timeout")
         .expect("stdio negotiation")
@@ -442,7 +444,7 @@ fn start_http(fixture: &Fixture) -> HttpServer {
         if let Ok(Some(status)) = server.child.try_wait() {
             panic!("CLI HTTP server exited before bind: {status}");
         }
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     panic!("CLI HTTP server did not bind loopback address {address}");
 }
@@ -450,15 +452,13 @@ fn start_http(fixture: &Fixture) -> HttpServer {
 async fn connect_http(
     server: &HttpServer,
     token: &str,
-) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
+) -> RunningService<RoleClient, ClientConfig> {
     let mut config =
-        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
-            format!("http://{}/mcp", server.address),
-        );
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{}/mcp", server.address));
     config.auth_header = Some(token.to_owned());
     let transport = StreamableHttpClientTransport::from_config(config);
     let info = client_info();
-    tokio::time::timeout(
+    time::timeout(
         CASE_TIMEOUT,
         info.serve_with_lifecycle(
             transport,
@@ -472,10 +472,8 @@ async fn connect_http(
     .expect("HTTP negotiation")
 }
 
-async fn catalog(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
-) -> BTreeMap<String, Value> {
-    let listing = tokio::time::timeout(CASE_TIMEOUT, client.list_all_tools())
+async fn catalog(client: &RunningService<RoleClient, ClientConfig>) -> BTreeMap<String, Value> {
+    let listing = time::timeout(CASE_TIMEOUT, client.list_all_tools())
         .await
         .expect("tools/list timeout")
         .expect("tools/list");
@@ -509,7 +507,7 @@ async fn catalog(
 }
 
 async fn call(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     schemas: &BTreeMap<String, Value>,
     name: &str,
     arguments: Value,
@@ -525,7 +523,7 @@ async fn call(
 /// A successful tool call: its schema-checked structured content, and its
 /// text block parsed as JSON.
 async fn call_parts(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     schemas: &BTreeMap<String, Value>,
     name: &str,
     arguments: Value,
@@ -564,14 +562,11 @@ fn run_args(hosts: Value, command: &[&str]) -> Value {
 
 #[allow(clippy::too_many_lines)]
 async fn exercise_full_grant(
-    mut client: rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    mut client: RunningService<RoleClient, ClientConfig>,
     fixture: &Fixture,
     transport: &str,
     endpoint: Endpoint<'_>,
-) -> (
-    Vec<Value>,
-    rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
-) {
+) -> (Vec<Value>, RunningService<RoleClient, ClientConfig>) {
     let schemas = catalog(&client).await;
     assert!(schemas.contains_key("run"), "full grant exposes run tool");
     let mut outcomes = Vec::new();
@@ -921,7 +916,7 @@ async fn exercise_full_grant(
 }
 
 async fn submit_job(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     schemas: &BTreeMap<String, Value>,
     command: &str,
     token: &str,
@@ -957,7 +952,7 @@ async fn submit_job(
 }
 
 async fn wait_job_terminal(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     schemas: &BTreeMap<String, Value>,
     job_id: &str,
 ) {
@@ -975,7 +970,7 @@ async fn wait_job_terminal(
             return;
         }
         assert!(Instant::now() < deadline, "job {job_id} did not terminate");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1000,16 +995,16 @@ fn first_job_id(submit: &Value) -> &str {
 }
 
 async fn invoke(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     name: &str,
     arguments: Value,
-) -> Result<rmcp::model::CallToolResult, String> {
+) -> Result<CallToolResult, String> {
     let request = json!({"tool":name,"arguments":arguments});
     let mut params = CallToolRequestParams::new(name.to_owned());
     if let Value::Object(map) = arguments {
         params = params.with_arguments(map);
     }
-    match tokio::time::timeout(CASE_TIMEOUT, client.call_tool(params)).await {
+    match time::timeout(CASE_TIMEOUT, client.call_tool(params)).await {
         Err(_) => {
             TRANSCRIPT
                 .lock()
@@ -1041,7 +1036,7 @@ async fn invoke(
 }
 
 async fn exercise_readonly(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     transport: &str,
     job_id: &str,
 ) -> Vec<Value> {
@@ -1084,8 +1079,7 @@ fn case_record(transport: &str, id: &str, assertions: Value) -> Value {
 }
 
 fn hash_file(path: &Path) -> String {
-    let bytes =
-        std::fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     hex_digest(Sha256::digest(bytes).as_slice())
 }
 
@@ -1100,14 +1094,14 @@ fn hex_digest(bytes: &[u8]) -> String {
 }
 
 fn selected_binary() -> PathBuf {
-    std::env::var_os("SPACEDECK_PACKAGED_MCP_BINARY").map_or_else(
+    env::var_os("SPACEDECK_PACKAGED_MCP_BINARY").map_or_else(
         || PathBuf::from(env!("CARGO_BIN_EXE_spacedeck")),
         PathBuf::from,
     )
 }
 
 fn validate_binary(binary: &Path) -> String {
-    let metadata = std::fs::metadata(binary).unwrap_or_else(|error| {
+    let metadata = fs::metadata(binary).unwrap_or_else(|error| {
         panic!("inspect selected CLI binary {}: {error}", binary.display())
     });
     assert!(
@@ -1142,31 +1136,31 @@ fn validate_binary(binary: &Path) -> String {
 
 fn provenance(binary: &Path, binary_version: &str) -> Value {
     let binary_hash = hash_file(binary);
-    match std::env::var("SPACEDECK_PACKAGED_MCP_MODE").as_deref() {
+    match env::var("SPACEDECK_PACKAGED_MCP_MODE").as_deref() {
         Ok("archive") => {
             let archive = required_path(
                 "SPACEDECK_PACKAGED_MCP_ARCHIVE",
-                std::env::var_os("SPACEDECK_PACKAGED_MCP_ARCHIVE"),
+                env::var_os("SPACEDECK_PACKAGED_MCP_ARCHIVE"),
             );
             let verification_path = required_path(
                 "SPACEDECK_PACKAGED_MCP_VERIFICATION_RECORD",
-                std::env::var_os("SPACEDECK_PACKAGED_MCP_VERIFICATION_RECORD"),
+                env::var_os("SPACEDECK_PACKAGED_MCP_VERIFICATION_RECORD"),
             );
             let source_archive = required_path(
                 "SPACEDECK_PACKAGED_MCP_SOURCE_ARCHIVE",
-                std::env::var_os("SPACEDECK_PACKAGED_MCP_SOURCE_ARCHIVE"),
+                env::var_os("SPACEDECK_PACKAGED_MCP_SOURCE_ARCHIVE"),
             );
             let expected_archive = required_hash(
                 "SPACEDECK_PACKAGED_MCP_EXPECTED_ARCHIVE_SHA256",
-                std::env::var("SPACEDECK_PACKAGED_MCP_EXPECTED_ARCHIVE_SHA256"),
+                env::var("SPACEDECK_PACKAGED_MCP_EXPECTED_ARCHIVE_SHA256"),
             );
             let expected_source = required_hash(
                 "SPACEDECK_PACKAGED_MCP_EXPECTED_SOURCE_SHA256",
-                std::env::var("SPACEDECK_PACKAGED_MCP_EXPECTED_SOURCE_SHA256"),
+                env::var("SPACEDECK_PACKAGED_MCP_EXPECTED_SOURCE_SHA256"),
             );
             let expected_binary = required_hash(
                 "SPACEDECK_PACKAGED_MCP_EXPECTED_BINARY_SHA256",
-                std::env::var("SPACEDECK_PACKAGED_MCP_EXPECTED_BINARY_SHA256"),
+                env::var("SPACEDECK_PACKAGED_MCP_EXPECTED_BINARY_SHA256"),
             );
             let archive_hash = hash_file(&archive);
             assert!(
@@ -1182,15 +1176,14 @@ fn provenance(binary: &Path, binary_version: &str) -> Value {
                 verify_binding(&binary_hash, Some(&expected_binary)).is_ok(),
                 "selected binary SHA-256 mismatch"
             );
-            let verification: Value = serde_json::from_slice(
-                &std::fs::read(&verification_path).unwrap_or_else(|error| {
+            let verification: Value =
+                serde_json::from_slice(&fs::read(&verification_path).unwrap_or_else(|error| {
                     panic!(
                         "read release verification record {}: {error}",
                         verification_path.display()
                     )
-                }),
-            )
-            .unwrap_or_else(|error| panic!("invalid release verification JSON: {error}"));
+                }))
+                .unwrap_or_else(|error| panic!("invalid release verification JSON: {error}"));
             let verifier_path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../.github/scripts/verify-release.py");
             let package_docs_path = verifier_path.with_file_name("package-docs.py");
@@ -1223,10 +1216,10 @@ fn provenance(binary: &Path, binary_version: &str) -> Value {
                 "source_binary_binding":"verifier record binds these archive and binary hashes to a repository/revision identity label; CI source-to-binary provenance remains external"
             })
         }
-        Ok("local-calibration") | Err(std::env::VarError::NotPresent) => json!({
+        Ok("local-calibration") | Err(VarError::NotPresent) => json!({
             "mode":"local-calibration",
             "archive_evidence":false,
-            "source_sha256":std::env::var("SPACEDECK_PACKAGED_MCP_EXPECTED_SOURCE_SHA256").ok(),
+            "source_sha256":env::var("SPACEDECK_PACKAGED_MCP_EXPECTED_SOURCE_SHA256").ok(),
             "binary":binary,
             "binary_sha256":binary_hash,
             "binary_version":binary_version
@@ -1236,20 +1229,20 @@ fn provenance(binary: &Path, binary_version: &str) -> Value {
     }
 }
 
-fn required_path(name: &str, value: Option<std::ffi::OsString>) -> PathBuf {
+fn required_path(name: &str, value: Option<OsString>) -> PathBuf {
     let path = value.map_or_else(|| panic!("archive mode requires {name}"), PathBuf::from);
     assert!(path.is_file(), "{name} is not a file: {}", path.display());
     path
 }
 
-fn required_hash(name: &str, value: Result<String, std::env::VarError>) -> String {
+fn required_hash(name: &str, value: Result<String, VarError>) -> String {
     let value = value.unwrap_or_else(|_| panic!("archive mode requires {name}"));
     validate_expected_hash(&value)
         .unwrap_or_else(|| panic!("{name} must be a 64-character SHA-256 hex string"))
 }
 
 fn expected_release_target() -> &'static str {
-    match std::env::consts::ARCH {
+    match consts::ARCH {
         "x86_64" => "x86_64-unknown-linux-musl",
         "aarch64" => "aarch64-unknown-linux-musl",
         arch => panic!("archive MCP acceptance does not support target architecture {arch}"),
@@ -1305,7 +1298,7 @@ fn validate_release_record(
     }
     let archive_name = archive
         .file_name()
-        .and_then(std::ffi::OsStr::to_str)
+        .and_then(OsStr::to_str)
         .ok_or_else(|| "archive filename is not UTF-8".to_owned())?;
     let expected_archive_name = format!("spacedeck-{version}-{target}.tar.gz");
     if archive_name != expected_archive_name || field("/archive/name")? != archive_name {
@@ -1351,10 +1344,10 @@ fn verify_binding(actual: &str, expected: Option<&str>) -> Result<(), String> {
 fn write_executable(path: &Path, contents: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, contents)
+    let staging = path::PathBuf::from(staging);
+    fs::write(&staging, contents)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = process::Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -1366,7 +1359,7 @@ fn write_executable(path: &Path, contents: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -1384,18 +1377,18 @@ fn active_job_markers(root: &Path) -> bool {
 
 fn active_job_ids(root: &Path) -> Vec<String> {
     fn collect(path: &Path, jobs: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(path) else {
+        let Ok(entries) = fs::read_dir(path) else {
             return;
         };
         for entry in entries.flatten() {
             let child = entry.path();
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 if entry.file_name() == "active" {
-                    if let Ok(rows) = std::fs::read_dir(&child) {
+                    if let Ok(rows) = fs::read_dir(&child) {
                         jobs.extend(rows.flatten().filter_map(|row| {
                             row.file_type()
                                 .ok()
-                                .filter(std::fs::FileType::is_file)
+                                .filter(FileType::is_file)
                                 .map(|_| row.file_name().to_string_lossy().into_owned())
                         }));
                     }
@@ -1413,16 +1406,16 @@ fn active_job_ids(root: &Path) -> Vec<String> {
 }
 
 fn assert_child_environment(output: &[u8], fixture: &Fixture) {
-    let values = output
+    let values: BTreeMap<_, _> = output
         .split(|byte| *byte == 0)
         .filter_map(|entry| {
             let separator = entry.iter().position(|byte| *byte == b'=')?;
             Some((
-                std::str::from_utf8(&entry[..separator]).ok()?,
-                std::str::from_utf8(&entry[separator + 1..]).ok()?,
+                str::from_utf8(&entry[..separator]).ok()?,
+                str::from_utf8(&entry[separator + 1..]).ok()?,
             ))
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect();
     for (name, expected) in [
         ("HOME", &fixture.home),
         ("XDG_CONFIG_HOME", &fixture.config_home),
@@ -1445,7 +1438,7 @@ fn assert_child_environment(output: &[u8], fixture: &Fixture) {
             == Some(fixture.config.to_str().expect("fixture path is UTF-8")),
         "child config must point to the private fixture config"
     );
-    let config = std::fs::read_to_string(&fixture.config).expect("read fixture config");
+    let config = fs::read_to_string(&fixture.config).expect("read fixture config");
     assert!(
         config.contains(&fixture.target_state.display().to_string()),
         "target state must point into the private fixture"
@@ -1490,7 +1483,7 @@ async fn official_sdk_acceptance_against_selected_cli_binary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "reads the account's real spacedeck state; run alone with --ignored"]
 async fn official_sdk_acceptance_leaves_the_operator_state_alone() {
-    let operator = spacedeck_test_support::Sentinels::capture_operator();
+    let operator = Sentinels::capture_operator();
     sdk_acceptance().await;
     operator.assert_unchanged();
 }
@@ -1498,7 +1491,7 @@ async fn official_sdk_acceptance_leaves_the_operator_state_alone() {
 #[allow(clippy::too_many_lines)]
 async fn sdk_acceptance() {
     // One run at a time: the transcript and evidence files are shared.
-    static RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static RUN: sync::Mutex<()> = sync::Mutex::const_new(());
     let _run = RUN.lock().await;
     TRANSCRIPT.lock().expect("transcript lock").clear();
     let binary = selected_binary();
@@ -1608,34 +1601,34 @@ async fn sdk_acceptance() {
         expected,
         "case count is explicit and stable"
     );
-    let mut expected_ids = FULL_STDIO_CASES
+    let mut expected_ids: Vec<_> = FULL_STDIO_CASES
         .iter()
         .map(|id| format!("stdio/{id}"))
-        .collect::<Vec<_>>();
+        .collect();
     expected_ids.extend(FULL_HTTP_CASES.iter().map(|id| format!("http-full/{id}")));
     expected_ids.extend(
         READONLY_HTTP_CASES
             .iter()
             .map(|id| format!("http-readonly/{id}")),
     );
-    let mut actual_ids = outcomes
+    let mut actual_ids: Vec<_> = outcomes
         .iter()
         .map(|row| row["id"].as_str().expect("case id").to_owned())
-        .collect::<Vec<_>>();
+        .collect();
     expected_ids.sort();
     actual_ids.sort();
     assert_eq!(
         actual_ids, expected_ids,
         "all 26 explicit case identities ran once"
     );
-    let evidence_dir = std::env::var_os("SPACEDECK_PACKAGED_MCP_EVIDENCE")
+    let evidence_dir = env::var_os("SPACEDECK_PACKAGED_MCP_EVIDENCE")
         .map_or_else(|| stdio_fixture.root.join("evidence"), PathBuf::from);
-    std::fs::create_dir_all(&evidence_dir).expect("create MCP evidence directory");
+    fs::create_dir_all(&evidence_dir).expect("create MCP evidence directory");
     let transcript = json!(TRANSCRIPT.lock().expect("transcript lock").clone());
     let transcript_bytes =
         serde_json::to_vec_pretty(&transcript).expect("serialize SDK transcript");
     let transcript_sha256 = hex_digest(Sha256::digest(&transcript_bytes).as_slice());
-    std::fs::write(
+    fs::write(
         evidence_dir.join("packaged-mcp-transcript.json"),
         &transcript_bytes,
     )
@@ -1654,7 +1647,7 @@ async fn sdk_acceptance() {
         "outcomes":outcomes,
         "limitations":["an answer whose structured content alone passes 16 MiB (both streams at the 8 MiB output bound, or several hosts) is not accepted by the SDK default limits and is not exercised","large SSE events beyond the default limit are not accepted","intermediate first output behavior is not asserted","token retry/replay after an ambiguous transport failure is not exercised"]
     });
-    std::fs::write(
+    fs::write(
         evidence_dir.join("packaged-mcp.json"),
         serde_json::to_vec_pretty(&report).unwrap(),
     )
@@ -1731,10 +1724,7 @@ fn archive_provenance_configuration_rejects_missing_hashes_and_binary_mismatch()
     ] {
         let mut mismatched = record.clone();
         let mut value = &mut mismatched;
-        let parts = pointer
-            .trim_start_matches('/')
-            .split('/')
-            .collect::<Vec<_>>();
+        let parts: Vec<_> = pointer.trim_start_matches('/').split('/').collect();
         for part in &parts[..parts.len() - 1] {
             value = value.get_mut(*part).expect("record object path");
         }

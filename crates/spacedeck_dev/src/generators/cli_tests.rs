@@ -1,5 +1,6 @@
-use super::{CliReference, escape, render_schema};
+use super::CliReference;
 use crate::generated_doc::GeneratedDoc;
+use spacedeck_cli::schema;
 
 fn page() -> String {
     CliReference.render().unwrap()
@@ -8,7 +9,7 @@ fn page() -> String {
 #[test]
 fn incomplete_cli_metadata_cannot_generate_a_plausible_page() {
     for missing in ["output", "example", "shape", "human"] {
-        let mut schema = spacedeck_cli::schema::current();
+        let mut schema = schema::current();
         schema.verbs.retain(|verb| verb.name == "run");
         let verb = &mut schema.verbs[0];
         match missing {
@@ -18,7 +19,7 @@ fn incomplete_cli_metadata_cannot_generate_a_plausible_page() {
             _ => verb.output.as_mut().unwrap().human = None,
         }
         assert!(
-            render_schema(&schema).is_err(),
+            super::render_schema(&schema).is_err(),
             "accepted missing {missing}"
         );
     }
@@ -27,7 +28,7 @@ fn incomplete_cli_metadata_cannot_generate_a_plausible_page() {
 #[test]
 fn every_verb_of_the_schema_has_a_section() {
     let rendered = page();
-    for verb in spacedeck_cli::schema::current().verbs {
+    for verb in schema::current().verbs {
         let heading = format!("`spacedeck {}`", verb.name);
         assert!(
             rendered.contains(&heading),
@@ -62,7 +63,7 @@ fn a_default_value_is_carried_onto_the_page() {
 fn every_leaf_says_what_it_prints_and_shows_an_example() {
     let rendered = page();
     let prints = rendered.matches("Prints: ").count();
-    let leaves = spacedeck_cli::schema::current().leaves().len();
+    let leaves = schema::current().leaves().len();
     assert_eq!(prints, leaves, "{rendered}");
     assert!(rendered.contains("$ spacedeck run @work uptime"));
 }
@@ -71,7 +72,7 @@ fn every_leaf_says_what_it_prints_and_shows_an_example() {
 fn every_leaf_names_its_human_stream_roles() {
     let rendered = page();
     let streams = rendered.matches("Human streams: ").count();
-    let leaves = spacedeck_cli::schema::current().leaves().len();
+    let leaves = schema::current().leaves().len();
     assert_eq!(streams, leaves, "{rendered}");
     assert!(rendered.contains("Human streams: stdout = `answer`; stderr = `narration`."));
     assert!(rendered.contains("Human streams: stdout = `none`; stderr = `narration`."));
@@ -89,7 +90,7 @@ fn terminal_handoffs_are_named_with_their_condition() {
         "On successful `--exec`, this command replaces itself with its interactive client, which owns stdout and stderr; if replacement fails under `--json`, the CLI emits one normal error envelope."
     ));
 
-    let mut schema = spacedeck_cli::schema::current();
+    let mut schema = schema::current();
     schema.verbs.retain(|verb| verb.name == "attach");
     schema.verbs[0]
         .output
@@ -99,7 +100,7 @@ fn terminal_handoffs_are_named_with_their_condition() {
         .as_mut()
         .unwrap()
         .terminal_on_exec = false;
-    let rendered_without_condition = render_schema(&schema).unwrap();
+    let rendered_without_condition = super::render_schema(&schema).unwrap();
     assert!(
         !rendered_without_condition.contains("On successful `--exec`"),
         "generator inferred the handoff from clap instead of metadata"
@@ -144,7 +145,7 @@ fn every_table_row_has_exactly_its_columns() {
 
 #[test]
 fn a_pipe_in_a_help_string_is_escaped_rather_than_starting_a_column() {
-    assert_eq!(escape("a | b"), "a \\| b");
+    assert_eq!(super::escape("a | b"), "a \\| b");
     assert_eq!(cells("| a \\| b | c |"), 2);
 }
 

@@ -22,8 +22,26 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
+use crate::audit::AuditLog;
 use crate::capability::{HostCapabilities, JobSupport};
 use crate::contract::ExitCode;
+use crate::inventory::Defaults;
+use crate::ledger::Ledger;
+use crate::plan::PlanStore;
+use crate::ring::Ring;
+use crate::ssh::{SshConfigDiagnostic, SshConfigFile};
+use crate::transport::Transport;
+use crate::usage::UsageCounter;
+use crate::{capability, ledger, paths, plan, ring, ssh, statedir, telemetry};
+use russh::keys;
+use std::fmt::{Display, Formatter};
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic;
+use std::sync::atomic::AtomicU64;
+use std::{env, fmt, fs, process};
 
 /// Local stores a face has already selected for its state reads.
 ///
@@ -35,15 +53,15 @@ use crate::contract::ExitCode;
 #[derive(Debug, Clone, Default)]
 pub struct LocalStores {
     /// The audit trail, when this face records one.
-    pub audit: Option<crate::audit::AuditLog>,
+    pub audit: Option<AuditLog>,
     /// The usage counter, when counting is enabled for this face.
-    pub usage: Option<crate::usage::UsageCounter>,
+    pub usage: Option<UsageCounter>,
     /// The telemetry ring selected by this face.
-    pub ring: Option<crate::ring::Ring>,
+    pub ring: Option<Ring>,
     /// The observed-job ledger selected by this face.
-    pub ledger: Option<crate::ledger::Ledger>,
+    pub ledger: Option<Ledger>,
     /// The pending-plan store selected by this face.
-    pub plans: Option<crate::plan::PlanStore>,
+    pub plans: Option<PlanStore>,
 }
 
 impl LocalStores {
@@ -51,34 +69,28 @@ impl LocalStores {
     #[must_use]
     pub fn discover(config: Option<&crate::Config>) -> Self {
         Self {
-            audit: crate::audit::AuditLog::discover(),
-            usage: config.and_then(|config| {
-                config
-                    .usage
-                    .enabled
-                    .then(crate::usage::UsageCounter::discover)
-                    .flatten()
-            }),
-            ring: config
-                .and_then(|config| crate::ring::Ring::discover(config.defaults.ring_samples)),
-            ledger: crate::ledger::Ledger::discover(),
-            plans: crate::plan::PlanStore::discover(),
+            audit: AuditLog::discover(),
+            usage: config
+                .and_then(|config| config.usage.enabled.then(UsageCounter::discover).flatten()),
+            ring: config.and_then(|config| Ring::discover(config.defaults.ring_samples)),
+            ledger: Ledger::discover(),
+            plans: PlanStore::discover(),
         }
     }
 
-    fn state_dir(&self) -> Option<std::path::PathBuf> {
+    fn state_dir(&self) -> Option<PathBuf> {
         self.audit
             .as_ref()
-            .and_then(|store| store.path().parent().map(std::path::Path::to_path_buf))
+            .and_then(|store| store.path().parent().map(Path::to_path_buf))
             .or_else(|| {
                 self.usage
                     .as_ref()
-                    .and_then(|store| store.path().parent().map(std::path::Path::to_path_buf))
+                    .and_then(|store| store.path().parent().map(Path::to_path_buf))
             })
             .or_else(|| {
                 self.ledger
                     .as_ref()
-                    .and_then(|store| store.path().parent().map(std::path::Path::to_path_buf))
+                    .and_then(|store| store.path().parent().map(Path::to_path_buf))
             })
             .or_else(|| self.ring.as_ref().map(|store| store.dir().to_path_buf()))
             .or_else(|| self.plans.as_ref().map(|store| store.path().to_path_buf()))
@@ -120,8 +132,8 @@ impl Verdict {
     }
 }
 
-impl std::fmt::Display for Verdict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Verdict {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
@@ -195,7 +207,7 @@ pub fn local_checks_with_stores(
     stores: &LocalStores,
 ) -> Vec<Check> {
     let mut checks = vec![state_check_for(stores), ssh_agent()];
-    if let Some(path) = crate::ssh::user_config_path() {
+    if let Some(path) = ssh::user_config_path() {
         checks.extend(ssh_include_checks(&path));
     }
     checks.extend(store_checks_from(config, stores));
@@ -206,11 +218,11 @@ pub fn local_checks_with_stores(
 /// Every host's line, as the first-contact probe measures it.
 #[must_use]
 pub async fn host_checks(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn Transport,
     hosts: &[crate::Host],
     max_concurrent: usize,
 ) -> Vec<Check> {
-    crate::capability::probe_all(transport, hosts, max_concurrent)
+    capability::probe_all(transport, hosts, max_concurrent)
         .await
         .iter()
         .map(host_check)
@@ -230,14 +242,14 @@ fn state_check_for(stores: &LocalStores) -> Check {
             "no state directory: neither an absolute $XDG_STATE_HOME nor an absolute $HOME is set",
         );
     };
-    let writable = crate::statedir::create_private_dir(&dir).is_ok() && can_write_into(&dir);
+    let writable = statedir::create_private_dir(&dir).is_ok() && can_write_into(&dir);
     let mut detail = dir.display().to_string();
     if !writable {
         detail.push_str(": cannot be created or written");
     }
     if let Some((fstype, device)) = home_filesystem() {
         let _ = write!(detail, "; $HOME is {fstype} on {device}");
-        if crate::capability::looks_shared(Some(&fstype), Some(&device)) {
+        if capability::looks_shared(Some(&fstype), Some(&device)) {
             detail.push_str(
                 " — shared, so job state on the targets is keyed by machine id and the audit \
                  log records which machine wrote each line",
@@ -261,18 +273,18 @@ fn state_check_for(stores: &LocalStores) -> Check {
 /// `create_new` so it can never clobber or follow an existing name, and
 /// removed again; the directory is writable only if both steps succeed. A
 /// name that happens to exist is retried a bounded number of times.
-fn can_write_into(dir: &std::path::Path) -> bool {
+fn can_write_into(dir: &Path) -> bool {
     /// So two probes in one process cannot pick the same name.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     const ATTEMPTS: usize = 4;
 
     for _ in 0..ATTEMPTS {
-        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let unique = COUNTER.fetch_add(1, atomic::Ordering::Relaxed);
         let probe = dir.join(format!(
             ".spacedeck-doctor-probe.{}.{unique}",
-            std::process::id()
+            process::id()
         ));
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
         {
@@ -283,9 +295,9 @@ fn can_write_into(dir: &std::path::Path) -> bool {
         match options.open(&probe) {
             Ok(file) => {
                 drop(file);
-                return std::fs::remove_file(&probe).is_ok();
+                return fs::remove_file(&probe).is_ok();
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return false,
         }
     }
@@ -324,15 +336,15 @@ fn store_checks_from(config: Option<&crate::Config>, stores: &LocalStores) -> Ve
     if let Some(ledger) = stores.ledger.as_ref() {
         let path = ledger.path().display().to_string();
         checks.push(match ledger.read_counted(
-            crate::ring::now_unix_ms(),
-            crate::ledger::DEFAULT_DAYS,
+            ring::now_unix_ms(),
+            ledger::DEFAULT_DAYS,
         ) {
             Ok(read) if read.skipped > 0 => Check::warn(
                 "ledger",
                 format!(
                     "{path}: {} job(s) seen ending in the last {} days; {} malformed or unsupported line(s)",
                     read.entries.len(),
-                    crate::ledger::DEFAULT_DAYS,
+                    ledger::DEFAULT_DAYS,
                     read.skipped
                 ),
             ),
@@ -341,14 +353,14 @@ fn store_checks_from(config: Option<&crate::Config>, stores: &LocalStores) -> Ve
                 format!(
                     "{path}: {} job(s) seen ending in the last {} days",
                     read.entries.len(),
-                    crate::ledger::DEFAULT_DAYS
+                    ledger::DEFAULT_DAYS
                 ),
             ),
             Err(error) => Check::warn("ledger", format!("{path}: {error}")),
         });
     }
     if let Some(store) = stores.plans.as_ref() {
-        checks.push(match store.pending(crate::plan::now_secs()) {
+        checks.push(match store.pending(plan::now_secs()) {
             Ok(pending) => Check::ok(
                 "plans",
                 format!(
@@ -369,7 +381,7 @@ fn store_checks_from(config: Option<&crate::Config>, stores: &LocalStores) -> Ve
     checks
 }
 
-fn usage_check(config: &crate::Config, counter: Option<&crate::usage::UsageCounter>) -> Check {
+fn usage_check(config: &crate::Config, counter: Option<&UsageCounter>) -> Check {
     if !config.usage.enabled {
         return Check::ok(
             "usage",
@@ -402,7 +414,7 @@ fn usage_check(config: &crate::Config, counter: Option<&crate::usage::UsageCount
     }
 }
 
-fn ring_check(config: &crate::Config, ring: Option<&crate::ring::Ring>) -> Check {
+fn ring_check(config: &crate::Config, ring: Option<&Ring>) -> Check {
     if config.defaults.ring_samples == 0 {
         return Check::ok(
             "telemetry",
@@ -427,7 +439,7 @@ fn ring_check(config: &crate::Config, ring: Option<&crate::ring::Ring>) -> Check
     };
     let last = match ring.read_summary_result() {
         Ok(Some(summary)) => {
-            let age = crate::ring::now_unix_ms().saturating_sub(summary.at) / 1000;
+            let age = ring::now_unix_ms().saturating_sub(summary.at) / 1000;
             format!("last sweep {age}s ago: {}", summary.glyphs())
         }
         Ok(None) => "no sweep recorded".to_owned(),
@@ -461,7 +473,7 @@ fn ring_check(config: &crate::Config, ring: Option<&crate::ring::Ring>) -> Check
 /// The faces: what `serve` will find.
 #[must_use]
 pub fn faces_check() -> Check {
-    faces_check_for(std::env::var("SPACEDECK_SERVE_TOKEN").is_ok_and(|t| !t.is_empty()))
+    faces_check_for(env::var("SPACEDECK_SERVE_TOKEN").is_ok_and(|t| !t.is_empty()))
 }
 
 /// The faces line for a given state of `SPACEDECK_SERVE_TOKEN`, so the text
@@ -507,10 +519,7 @@ fn faces_check_for(token_set: bool) -> Check {
 /// Zero means unbounded and is never too short. `None` when the deadline
 /// fits.
 #[must_use]
-pub fn telemetry_deadline_check(
-    defaults: &crate::inventory::Defaults,
-    jumped_hosts: &[String],
-) -> Option<Check> {
+pub fn telemetry_deadline_check(defaults: &Defaults, jumped_hosts: &[String]) -> Option<Check> {
     let deadline = defaults.telemetry_timeout;
     if deadline.is_zero() {
         return None;
@@ -540,8 +549,8 @@ pub fn telemetry_deadline_check(
             format!(
                 "telemetry_timeout = {} is below {} ({why}); the deadline covers the \
                  connection, so such a host can read as unreachable until a session is pooled",
-                crate::telemetry::display_duration(deadline),
-                crate::telemetry::display_duration(floor),
+                telemetry::display_duration(deadline),
+                telemetry::display_duration(floor),
             ),
         )
     })
@@ -600,15 +609,15 @@ pub fn host_check(host: &HostCapabilities) -> Check {
 /// include is reported without hiding the others. A missing or unreadable
 /// root file is not reported: no configuration is a normal state.
 #[must_use]
-pub fn ssh_include_checks(path: &std::path::Path) -> Vec<Check> {
-    let Ok(config) = crate::ssh::SshConfigFile::load_lenient(path) else {
+pub fn ssh_include_checks(path: &Path) -> Vec<Check> {
+    let Ok(config) = SshConfigFile::load_lenient(path) else {
         return Vec::new();
     };
     config
         .diagnostics()
         .iter()
         .filter_map(|diagnostic| match diagnostic {
-            crate::ssh::SshConfigDiagnostic::Include(error) => Some(Check::warn(
+            SshConfigDiagnostic::Include(error) => Some(Check::warn(
                 "ssh include",
                 format!(
                     "{error}; spacedeck will not connect to any host while this include is \
@@ -633,9 +642,9 @@ pub fn ssh_include_checks(path: &std::path::Path) -> Vec<Check> {
 /// an `IdentityFile` this check does not read per host can log in.
 #[must_use]
 pub fn ssh_agent() -> Check {
-    let Some(sock) = std::env::var_os("SSH_AUTH_SOCK").filter(|s| !s.is_empty()) else {
-        let home = crate::paths::home();
-        let candidates: Vec<std::path::PathBuf> = home
+    let Some(sock) = env::var_os("SSH_AUTH_SOCK").filter(|s| !s.is_empty()) else {
+        let home = paths::home();
+        let candidates: Vec<PathBuf> = home
             .map(|home| {
                 ["id_ed25519", "id_ecdsa", "id_rsa"]
                     .iter()
@@ -645,7 +654,7 @@ pub fn ssh_agent() -> Check {
             .unwrap_or_default();
         return agentless_check(&candidates);
     };
-    if !std::path::Path::new(&sock).exists() {
+    if !Path::new(&sock).exists() {
         return Check::warn(
             "ssh-agent",
             format!(
@@ -654,7 +663,7 @@ pub fn ssh_agent() -> Check {
             ),
         );
     }
-    match std::process::Command::new("ssh-add").arg("-l").output() {
+    match Command::new("ssh-add").arg("-l").output() {
         Ok(out) if out.status.success() => {
             let keys = String::from_utf8_lossy(&out.stdout).lines().count();
             Check::ok("ssh-agent", format!("{keys} identity(ies) loaded"))
@@ -673,10 +682,10 @@ pub fn ssh_agent() -> Check {
 
 /// The `ssh-agent` line when there is no agent: `ok` when one of `candidates`
 /// loads without a passphrase, `warn` otherwise.
-fn agentless_check(candidates: &[std::path::PathBuf]) -> Check {
+fn agentless_check(candidates: &[PathBuf]) -> Check {
     let usable = candidates
         .iter()
-        .find(|path| path.is_file() && russh::keys::load_secret_key(path, None).is_ok());
+        .find(|path| path.is_file() && keys::load_secret_key(path, None).is_ok());
     match usable {
         Some(path) => Check::ok(
             "ssh-agent",
@@ -697,8 +706,8 @@ fn agentless_check(candidates: &[std::path::PathBuf]) -> Check {
 
 /// `$HOME`'s filesystem type and device, from `/proc/mounts`, on Linux.
 fn home_filesystem() -> Option<(String, String)> {
-    let home = crate::paths::home()?;
-    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    let home = paths::home()?;
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
     // The longest mount point that is a prefix of `$HOME` is the one it is on.
     let mut best: Option<(usize, String, String)> = None;
     for line in mounts.lines() {

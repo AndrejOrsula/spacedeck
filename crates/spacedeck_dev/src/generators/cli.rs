@@ -24,6 +24,8 @@
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
+use clap::CommandFactory;
+use spacedeck_cli::schema;
 use spacedeck_cli::schema::{
     Argument, HumanStreamRole, HumanStreams, Output, OutputKind, Schema, Verb,
 };
@@ -43,7 +45,7 @@ impl GeneratedDoc for CliReference {
     }
 
     fn render(&self) -> Result<String> {
-        let schema = spacedeck_cli::schema::current();
+        let schema = schema::current();
         render_schema(&schema)
     }
 }
@@ -130,7 +132,7 @@ fn render_root(out: &mut String, schema: &Schema) {
     // are what `--help` prints for the bare binary — so they are re-read from
     // clap here, the one place the page needs something the schema does not
     // carry. Both are static strings on `Cli`.
-    let mut command = <spacedeck_cli::Cli as clap::CommandFactory>::command();
+    let mut command = <spacedeck_cli::Cli as CommandFactory>::command();
     command.build();
     let about = command
         .get_long_about()

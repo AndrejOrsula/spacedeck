@@ -2,10 +2,16 @@
 
 use crate::inventory::Host;
 use crate::job::{JobId, JobStatus, PollReport};
-use crate::launch::{self, PollScope, occupancy_script, poll_script};
+use crate::launch;
+use crate::launch::{ForeignJobsRead, PollScope};
 
-use super::clock::now_unix;
-use super::{JobClient, JobClientError, Occupancy};
+use super::{JobClient, JobClientError, Occupancy, clock};
+use crate::job::JobError;
+use crate::placement_read::Read;
+use crate::session::{Backend, Session};
+use crate::telemetry::Sampler;
+use crate::{job, placement_read, session};
+use std::slice;
 
 impl JobClient<'_> {
     /// Lists the multiplexer sessions on one host.
@@ -18,24 +24,15 @@ impl JobClient<'_> {
     /// # Errors
     ///
     /// [`JobClientError::Transport`] for anything the network did.
-    pub async fn sessions(
-        &self,
-        host: &Host,
-    ) -> Result<Vec<crate::session::Session>, JobClientError> {
+    pub async fn sessions(&self, host: &Host) -> Result<Vec<Session>, JobClientError> {
         let context = self.context(host).await?;
         let out = self
-            .exec(
-                host,
-                &context,
-                "sessions",
-                &crate::session::list_script(),
-                None,
-            )
+            .exec(host, &context, "sessions", &session::list_script(), None)
             .await?;
         // The fallback clock is this machine's, and it is used only when the
         // target could not report its own — which is why it is passed in
         // rather than reached for inside the parser.
-        Ok(crate::session::parse_list(&out, now_unix()))
+        Ok(session::parse_list(&out, clock::now_unix()))
     }
 
     /// Reads a session's visible pane without attaching to it.
@@ -51,22 +48,22 @@ impl JobClient<'_> {
     pub async fn peek(
         &self,
         host: &Host,
-        backend: crate::session::Backend,
+        backend: Backend,
         name: &str,
         lines: u32,
     ) -> Result<Vec<u8>, JobClientError> {
-        crate::session::check_name(name)?;
+        session::check_name(name)?;
         let context = self.context(host).await?;
         let out = self
             .exec(
                 host,
                 &context,
                 "peek",
-                &crate::session::peek_script(backend, name, lines),
+                &session::peek_script(backend, name, lines),
                 None,
             )
             .await?;
-        Ok(crate::session::parse_peek(&out, &host.name)?)
+        Ok(session::parse_peek(&out, &host.name)?)
     }
 
     /// Polls one host: every job in its active index, plus any named extras.
@@ -104,7 +101,7 @@ impl JobClient<'_> {
                 host,
                 &context
                     .wire
-                    .render(&poll_script(&context.state_root, extra, scope)),
+                    .render(&launch::poll_script(&context.state_root, extra, scope)),
                 None,
             )
             .await?;
@@ -139,7 +136,7 @@ impl JobClient<'_> {
             .iter()
             .any(|observation| observation.liveness_error.is_some());
         if (exit == 0 && has_unknown) || (exit == 75 && !has_unknown) {
-            return Err(JobClientError::Job(crate::job::JobError::MalformedPoll {
+            return Err(JobClientError::Job(JobError::MalformedPoll {
                 reason: format!("poll exit {exit} is inconsistent with liveness diagnostics"),
             }));
         }
@@ -149,12 +146,12 @@ impl JobClient<'_> {
         // the wire encoding, what the host can do — was probed on the machine
         // before the reboot, and a `serve` that keeps one cache for its whole
         // life would otherwise hold that answer forever.
-        if crate::job::valid_boot_id(&report.boot_id)
+        if job::valid_boot_id(&report.boot_id)
             && context
                 .capabilities
                 .boot_id
                 .as_deref()
-                .is_some_and(|known| crate::job::valid_boot_id(known) && known != report.boot_id)
+                .is_some_and(|known| job::valid_boot_id(known) && known != report.boot_id)
         {
             self.forget(&host.name).await;
         }
@@ -170,7 +167,7 @@ impl JobClient<'_> {
     ///
     /// [`JobClientError::NoSuchJob`] when the status cannot be read.
     pub async fn status(&self, host: &Host, id: &JobId) -> Result<JobStatus, JobClientError> {
-        let report = self.poll(host, std::slice::from_ref(id)).await?;
+        let report = self.poll(host, slice::from_ref(id)).await?;
         report
             .jobs
             .iter()
@@ -264,7 +261,8 @@ impl JobClient<'_> {
                 None,
             )
             .await?;
-        Ok(launch::parse_foreign_jobs(&out))
+        let ForeignJobsRead { jobs, denied } = launch::parse_foreign_jobs(&out);
+        Ok((jobs, denied))
     }
 
     /// Reads a host's slot occupancy from the host itself.
@@ -279,7 +277,7 @@ impl JobClient<'_> {
                 host,
                 &context,
                 "occupancy",
-                &occupancy_script(&context.state_root),
+                &launch::occupancy_script(&context.state_root),
                 None,
             )
             .await?;
@@ -308,10 +306,10 @@ impl JobClient<'_> {
     pub(crate) async fn placement_read(
         &self,
         host: &Host,
-        sampler: Option<&crate::telemetry::Sampler>,
+        sampler: Option<&Sampler>,
         disk_paths: &[String],
-    ) -> Result<crate::placement_read::Read, JobClientError> {
+    ) -> Result<Read, JobClientError> {
         let context = self.context(host).await?;
-        Ok(crate::placement_read::read(self.transport, host, &context, sampler, disk_paths).await)
+        Ok(placement_read::read(self.transport, host, &context, sampler, disk_paths).await)
     }
 }

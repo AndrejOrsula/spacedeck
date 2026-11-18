@@ -16,12 +16,12 @@ use spacedeck::hostset::Allowlist;
 #[cfg(any(feature = "http", feature = "mcp"))]
 use spacedeck::ledger::Ledger;
 use spacedeck::local::HostTransport;
-use spacedeck::plan::{self, PlanStore};
+use spacedeck::plan::PlanStore;
 #[cfg(test)]
 use spacedeck::ssh::SshTransport;
 use spacedeck::transport::Transport;
 use spacedeck::usage::UsageCounter;
-use spacedeck::{Config, Host, Inventory};
+use spacedeck::{Config, Host, Inventory, plan};
 
 /// Maximum number of synchronous state reads admitted to the blocking pool.
 ///
@@ -108,13 +108,13 @@ pub struct PickKeys<'a> {
     /// Whether to run on one chosen host.
     pub pick: Option<bool>,
     /// The local-time window, including optional whole weekdays, in its manifest spelling.
-    pub window: Option<&'a spacedeck::manifest::Window>,
+    pub window: Option<&'a Window>,
     /// The free-disk floor, as a size such as `200G`.
     pub min_disk_avail: Option<&'a str>,
     /// The foreign-session rule.
-    pub unattended: Option<&'a spacedeck::manifest::Unattended>,
+    pub unattended: Option<&'a Unattended>,
     /// Which of equally free hosts to take.
-    pub prefer: Option<spacedeck::manifest::Prefer>,
+    pub prefer: Option<Prefer>,
     /// Where the command runs, which the disk floor measures.
     pub cwd: Option<&'a str>,
 }
@@ -126,7 +126,7 @@ impl PickKeys<'_> {
     ///
     /// `invalid_arguments`, before any host is contacted, for a policy key
     /// without `pick: true` and for a window or size that does not parse.
-    pub fn options(&self) -> Result<Option<spacedeck::schedule::PickOptions>, FaceError> {
+    pub fn options(&self) -> Result<Option<PickOptions>, FaceError> {
         if !self.pick.unwrap_or(false) {
             let given: Vec<&str> = [
                 ("window", self.window.is_some()),
@@ -146,7 +146,7 @@ impl PickKeys<'_> {
                 if given.len() == 1 { "applies" } else { "apply" },
             )));
         }
-        spacedeck::schedule::PickOptions::from_keys(
+        PickOptions::try_from_keys(
             self.window.cloned(),
             self.min_disk_avail,
             self.unattended.cloned(),
@@ -164,12 +164,12 @@ pub struct RunTargets {
     /// The hosts the command is sent to.
     pub hosts: Vec<Host>,
     /// The hosts a weekday reservation kept out of an unpicked run.
-    pub reserved: Vec<spacedeck::schedule::Exclusion>,
+    pub reserved: Vec<Exclusion>,
     /// The effective pick policy the approval binds; `None` without
     /// a pick.
-    pub pick: Option<spacedeck::schedule::PickOptions>,
+    pub pick: Option<PickOptions>,
     /// A pick's choice and exclusions; `None` without a pick.
-    pub placement: Option<spacedeck::schedule::Pick>,
+    pub placement: Option<Pick>,
 }
 
 /// What a face says when it will not do something.
@@ -259,9 +259,9 @@ impl FaceError {
 /// A transfer the core would not build: a push to a host outside its window
 /// is `no_eligible_host`, as `run` answers it; anything else is the
 /// refusal it always was.
-pub(crate) fn transfer_error(error: &spacedeck::sync::SyncError) -> FaceError {
+pub(crate) fn transfer_error(error: &SyncError) -> FaceError {
     match error {
-        spacedeck::sync::SyncError::HostWindowClosed { .. } => {
+        SyncError::HostWindowClosed { .. } => {
             FaceError::coded(ErrorCode::NoEligibleHost, error.to_string())
         }
         _ => FaceError::refused_with_data(error.to_string(), None),
@@ -272,25 +272,25 @@ pub(crate) fn transfer_error(error: &spacedeck::sync::SyncError) -> FaceError {
 ///
 /// This shared projection is also used by native gang watch, which is built
 /// without the protocol `operations` module in one supported feature set.
-pub(crate) fn resume_error(error: &spacedeck::schedule::ResumeError) -> FaceError {
+pub(crate) fn resume_error(error: &ResumeError) -> FaceError {
     if let Some(run_error) = coordinated_selection_error_details(error) {
         return run_error;
     }
     let mut data = serde_json::json!({
-        "code": spacedeck::contract::ErrorCode::from(error),
+        "code": contract::ErrorCode::from(error),
         "host": error.host(),
     });
     if let Some(retryable) = error.retryable() {
         data["retryable"] = serde_json::json!(retryable);
     }
     match error {
-        spacedeck::schedule::ResumeError::Unreachable {
+        ResumeError::Unreachable {
             hosts, retryable, ..
         } => {
             data["hosts"] = serde_json::json!(hosts);
             data["retryable"] = serde_json::json!(retryable.unwrap_or(false));
         }
-        spacedeck::schedule::ResumeError::UnreadableRecord { records, .. } => {
+        ResumeError::UnreadableRecord { records, .. } => {
             data["records"] = records
                 .iter()
                 .map(|record| {
@@ -309,53 +309,45 @@ pub(crate) fn resume_error(error: &spacedeck::schedule::ResumeError) -> FaceErro
 
 /// Keeps run selection failures machine-readable while preserving the public
 /// envelope and existing general error codes.
-fn coordinated_selection_error_details(
-    error: &spacedeck::schedule::ResumeError,
-) -> Option<FaceError> {
+fn coordinated_selection_error_details(error: &ResumeError) -> Option<FaceError> {
     use spacedeck::contract::ErrorCode;
     match error {
-        spacedeck::schedule::ResumeError::AmbiguousRuns { name, run_ids } => {
-            Some(FaceError::refused_with_data(
-                error.to_string(),
-                Some(serde_json::json!({
-                    "code": ErrorCode::InvalidArguments,
-                    "run_error": {
-                        "schema": "spacedeck/run-error-v1",
-                        "kind": "ambiguous_run",
-                        "manifest_id": name,
-                        "candidate_run_ids": run_ids.iter().map(spacedeck::run::RunId::as_str).collect::<Vec<_>>(),
-                    },
-                })),
-            ))
-        }
-        spacedeck::schedule::ResumeError::UnknownRun { name, run_id } => {
-            Some(FaceError::refused_with_data(
-                error.to_string(),
-                Some(serde_json::json!({
-                    "code": ErrorCode::NotFound,
-                    "run_error": {
-                        "schema": "spacedeck/run-error-v1",
-                        "kind": "unknown_run",
-                        "manifest_id": name,
-                        "run_id": run_id.as_str(),
-                    },
-                })),
-            ))
-        }
-        spacedeck::schedule::ResumeError::LegacyPlacementRefused { name } => {
-            Some(FaceError::refused_with_data(
-                error.to_string(),
-                Some(serde_json::json!({
-                    "code": ErrorCode::InvalidArguments,
-                    "run_error": {
-                        "schema": "spacedeck/run-error-v1",
-                        "kind": "legacy_placement_refused",
-                        "manifest_id": name,
-                    },
-                })),
-            ))
-        }
-        spacedeck::schedule::ResumeError::RunCapIncrease {
+        ResumeError::AmbiguousRuns { name, run_ids } => Some(FaceError::refused_with_data(
+            error.to_string(),
+            Some(serde_json::json!({
+                "code": ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "ambiguous_run",
+                    "manifest_id": name,
+                    "candidate_run_ids": run_ids.iter().map(RunId::as_str).collect::<Vec<_>>(),
+                },
+            })),
+        )),
+        ResumeError::UnknownRun { name, run_id } => Some(FaceError::refused_with_data(
+            error.to_string(),
+            Some(serde_json::json!({
+                "code": ErrorCode::NotFound,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "unknown_run",
+                    "manifest_id": name,
+                    "run_id": run_id.as_str(),
+                },
+            })),
+        )),
+        ResumeError::LegacyPlacementRefused { name } => Some(FaceError::refused_with_data(
+            error.to_string(),
+            Some(serde_json::json!({
+                "code": ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "legacy_placement_refused",
+                    "manifest_id": name,
+                },
+            })),
+        )),
+        ResumeError::RunCapIncrease {
             run_id,
             persisted,
             requested,
@@ -377,7 +369,7 @@ fn coordinated_selection_error_details(
 }
 
 /// Shared entry point for operation adapters and native watch selection.
-pub(crate) fn coordinated_selection_error(error: &spacedeck::schedule::ResumeError) -> FaceError {
+pub(crate) fn coordinated_selection_error(error: &ResumeError) -> FaceError {
     coordinated_selection_error_details(error).unwrap_or_else(|| resume_error(error))
 }
 
@@ -396,7 +388,7 @@ impl From<rmcp::ErrorData> for FaceError {
             .and_then(|data| data.get("code"))
             .and_then(serde_json::Value::as_str)
             .and_then(|text| text.parse::<ErrorCode>().ok());
-        let caller = error.code == rmcp::model::ErrorCode::INVALID_PARAMS;
+        let caller = error.code == model::ErrorCode::INVALID_PARAMS;
         Self {
             kind: if caller {
                 FaceErrorKind::Refused
@@ -414,26 +406,26 @@ impl From<rmcp::ErrorData> for FaceError {
     }
 }
 
-impl From<spacedeck::hostset::HostSetError> for FaceError {
-    fn from(error: spacedeck::hostset::HostSetError) -> Self {
+impl From<HostSetError> for FaceError {
+    fn from(error: HostSetError) -> Self {
         Self::coded(ErrorCode::from(&error), error.to_string())
     }
 }
 
-impl From<spacedeck::jobs::CancelError> for FaceError {
-    fn from(error: spacedeck::jobs::CancelError) -> Self {
+impl From<CancelError> for FaceError {
+    fn from(error: CancelError) -> Self {
         Self::coded(ErrorCode::from(&error), error.to_string())
     }
 }
 
-impl From<spacedeck::schedule::PrepareError> for FaceError {
-    fn from(error: spacedeck::schedule::PrepareError) -> Self {
+impl From<PrepareError> for FaceError {
+    fn from(error: PrepareError) -> Self {
         Self::coded(ErrorCode::from(&error), error.to_string())
     }
 }
 
-impl From<spacedeck::jobs::JobClientError> for FaceError {
-    fn from(error: spacedeck::jobs::JobClientError) -> Self {
+impl From<JobClientError> for FaceError {
+    fn from(error: JobClientError) -> Self {
         let code = ErrorCode::from(&error);
         Self {
             kind: if code == ErrorCode::Internal {
@@ -450,18 +442,17 @@ impl From<spacedeck::jobs::JobClientError> for FaceError {
 
 /// Preserve the typed classification and diagnostic while exposing the
 /// failure-origin host and retryability when the job client knows them.
-pub(crate) fn coordinated_job_client_error(error: spacedeck::jobs::JobClientError) -> FaceError {
+pub(crate) fn coordinated_job_client_error(error: JobClientError) -> FaceError {
     let host = error.host().map(str::to_owned);
     let (source_code, retryable) = match &error {
-        spacedeck::jobs::JobClientError::Transport(transport) => {
-            (None, Some(transport.is_retryable()))
-        }
+        JobClientError::Transport(transport) => (None, Some(transport.is_retryable())),
         // Neither is worth a retry: acknowledged progress must be reconciled
         // first, and a target that answered with a failed command will answer
         // the same again (the CLI says so too).
-        spacedeck::jobs::JobClientError::AcknowledgedRunProgress { .. }
-        | spacedeck::jobs::JobClientError::RemoteFailed { .. } => (None, Some(false)),
-        spacedeck::jobs::JobClientError::PartialGangLaunch { source, .. } => (
+        JobClientError::AcknowledgedRunProgress { .. } | JobClientError::RemoteFailed { .. } => {
+            (None, Some(false))
+        }
+        JobClientError::PartialGangLaunch { source, .. } => (
             Some(FaceError::from(source.as_ref().clone()).code),
             Some(false),
         ),
@@ -471,7 +462,7 @@ pub(crate) fn coordinated_job_client_error(error: spacedeck::jobs::JobClientErro
     if let Some(source_code) = source_code {
         face_error.code = source_code;
     }
-    if face_error.code == spacedeck::contract::ErrorCode::Unreachable {
+    if face_error.code == contract::ErrorCode::Unreachable {
         face_error.kind = FaceErrorKind::Internal;
     }
     if host.is_some() || retryable.is_some() {
@@ -496,10 +487,10 @@ pub(crate) fn coordinated_job_client_error(error: spacedeck::jobs::JobClientErro
 pub struct ResolvedCancel {
     /// The jobs the selector names on hosts that answered, sorted by host name
     /// and then by job id.
-    pub targets: Vec<(Host, spacedeck::job::JobId)>,
+    pub targets: Vec<(Host, JobId)>,
     /// The hosts whose poll failed, each with its typed error, sorted by host
     /// name. Empty for a single job id an answering host reported.
-    pub unreachable: Vec<(Host, spacedeck::jobs::JobClientError)>,
+    pub unreachable: Vec<(Host, JobClientError)>,
     /// The selector in words, for summaries and the audit trail.
     pub what: String,
 }
@@ -513,7 +504,7 @@ pub struct ResolvedCancel {
 #[derive(Debug)]
 struct WatcherEntry {
     generation: u64,
-    abort: tokio::task::AbortHandle,
+    abort: AbortHandle,
 }
 
 /// Failure to register or remove a legacy watcher without guessing at state.
@@ -555,7 +546,7 @@ const MAX_TREND_FINGERPRINT_ENTRIES: usize = 16_384;
 /// exactly as before.
 #[derive(Debug, Default)]
 struct TrendCache {
-    state: std::sync::Mutex<TrendCacheState>,
+    state: Mutex<TrendCacheState>,
     /// Host files parsed through core, the narrowest observable seam.
     ring_reads: AtomicU64,
 }
@@ -563,21 +554,21 @@ struct TrendCache {
 #[derive(Debug, Default)]
 struct TrendCacheState {
     fingerprint: Option<RingFingerprint>,
-    series: std::collections::HashMap<String, Vec<Option<u64>>>,
+    series: HashMap<String, Vec<Option<u64>>>,
 }
 
 /// The observable state of one ring directory entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EntryStamp {
     len: u64,
-    modified: Option<std::time::SystemTime>,
-    file_type: Option<std::fs::FileType>,
+    modified: Option<SystemTime>,
+    file_type: Option<FileType>,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64, u32),
 }
 
 impl EntryStamp {
-    fn of(metadata: &std::fs::Metadata) -> Self {
+    fn of(metadata: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
         Self {
@@ -605,15 +596,15 @@ impl EntryStamp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RingFingerprint {
     directory: Option<EntryStamp>,
-    entries: Vec<(std::ffi::OsString, EntryStamp, Option<EntryStamp>)>,
+    entries: Vec<(OsString, EntryStamp, Option<EntryStamp>)>,
 }
 
 impl RingFingerprint {
     /// Takes the fingerprint, or `None` when it cannot be taken reliably.
-    fn take(dir: &std::path::Path) -> Option<Self> {
-        let directory = match std::fs::symlink_metadata(dir) {
+    fn take(dir: &Path) -> Option<Self> {
+        let directory = match fs::symlink_metadata(dir) {
             Ok(metadata) => Some(EntryStamp::of(&metadata)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Some(Self {
                     directory: None,
                     entries: Vec::new(),
@@ -622,17 +613,17 @@ impl RingFingerprint {
             Err(_) => return None,
         };
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(dir).ok()? {
+        for entry in fs::read_dir(dir).ok()? {
             if entries.len() >= MAX_TREND_FINGERPRINT_ENTRIES {
                 return None;
             }
             let entry = entry.ok()?;
             let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path).ok()?;
+            let metadata = fs::symlink_metadata(&path).ok()?;
             let target = metadata
                 .file_type()
                 .is_symlink()
-                .then(|| std::fs::metadata(&path).ok().map(|m| EntryStamp::of(&m)))
+                .then(|| fs::metadata(&path).ok().map(|m| EntryStamp::of(&m)))
                 .flatten();
             entries.push((entry.file_name(), EntryStamp::of(&metadata), target));
         }
@@ -646,11 +637,11 @@ impl TrendCache {
     /// the ring's current fingerprint. Runs on the blocking pool.
     fn series(
         &self,
-        ring: &spacedeck::ring::Ring,
+        ring: &Ring,
         hosts: Vec<Host>,
-    ) -> Result<std::collections::BTreeMap<String, Vec<Option<u64>>>, String> {
+    ) -> Result<BTreeMap<String, Vec<Option<u64>>>, String> {
         let before = RingFingerprint::take(ring.dir());
-        let mut trends = std::collections::BTreeMap::new();
+        let mut trends = BTreeMap::new();
         let mut misses = Vec::new();
         let cache_usable = if let Ok(state) = self.state.lock() {
             let current = before.is_some() && state.fingerprint == before;
@@ -677,11 +668,7 @@ impl TrendCache {
                 .read_report(&name)
                 .map_err(|error| error.to_string())?
                 .points;
-            let series = spacedeck::ring::series(
-                &points,
-                spacedeck::ring::TREND_POINTS,
-                spacedeck::ring::Point::activity,
-            );
+            let series = ring::series(&points, ring::TREND_POINTS, Point::activity);
             fresh.push((name.clone(), series.clone()));
             trends.insert(name, series);
         }
@@ -725,19 +712,19 @@ struct Inner {
     /// own `clap` tree, and the CLI depends on this crate, not the other way
     /// round. So the value arrives from the one caller that has it and the
     /// faces serve it as the resource and the endpoint they promise.
-    schema: std::sync::OnceLock<Arc<Value>>,
+    schema: OnceLock<Arc<Value>>,
     /// The MCP resource watchers, keyed by session and URI.
     ///
     /// A legacy `resources/subscribe` registers one; `unsubscribe` aborts it.
     /// A `subscriptions/listen` runs inside its own request and needs no
     /// entry here. The generation prevents an old worker's cleanup from
     /// removing a replacement for the same owner and URI.
-    watchers: std::sync::Mutex<std::collections::HashMap<(usize, String), WatcherEntry>>,
+    watchers: Mutex<HashMap<(usize, String), WatcherEntry>>,
     /// Monotonic owner/URI generation for watcher cleanup.
     next_watcher_generation: AtomicU64,
     /// Admission shared by all synchronous state reads that use
     /// `spawn_blocking`.
-    blocking_reads: spacedeck::telemetry::BlockingAdmission,
+    blocking_reads: BlockingAdmission,
     /// One capability cache for the whole process.
     ///
     /// A `JobClient` borrows the transport, so the server cannot hold one; it
@@ -746,19 +733,19 @@ struct Inner {
     /// with an empty cache, so `serve` re-probed every host on every call —
     /// the shared-sampling promise was true of the CLI and false
     /// of the face built to have viewers.
-    contexts: spacedeck::jobs::ContextCache,
+    contexts: ContextCache,
     /// One sampler for the whole process, so its TTL means something.
     ///
     /// Constructed per request, a five-second cache never had a second request
     /// to serve.
-    sampler: Arc<spacedeck::telemetry::Sampler>,
+    sampler: Arc<Sampler>,
     /// One bounded resource poller for all connections in this process.
     ///
     /// Watches carry a scope, so sharing this cache does not share answers
     /// across different host selections or grants.
-    resource_poller: Arc<crate::resources::ResourcePoller>,
+    resource_poller: Arc<ResourcePoller>,
     /// Bounded interactive operation registry shared by HTTP and MCP.
-    watch_registry: crate::watch::WatchRegistry,
+    watch_registry: WatchRegistry,
     /// Trend series already derived from an unchanged ring directory.
     trend_cache: Arc<TrendCache>,
 }
@@ -783,15 +770,15 @@ pub struct Spacedeck {
 #[cfg(test)]
 pub(crate) fn poison_legacy_watcher_registry(deck: &Spacedeck) {
     let inner = Arc::clone(&deck.inner);
-    let poison = std::thread::spawn(move || {
+    let poison = thread::spawn(move || {
         let _guard = inner.watchers.lock().unwrap();
         panic!("poison legacy watcher registry");
     });
     assert!(poison.join().is_err(), "the poisoning panic must be joined");
 }
 
-impl std::fmt::Debug for Spacedeck {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Spacedeck {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Spacedeck")
             .field("hosts", &self.inner.inventory.hosts().len())
             .field("over_http", &self.over_http)
@@ -816,7 +803,7 @@ pub fn run_payload(
 ) -> Result<(spacedeck::Script, Vec<String>), FaceError> {
     match (script, command.is_empty()) {
         (Some(body), true) => {
-            if let Some(why) = spacedeck::render::body_refusal(body) {
+            if let Some(why) = render::body_refusal(body) {
                 return Err(FaceError::refused(why));
             }
             Ok((
@@ -833,12 +820,49 @@ pub fn run_payload(
     }
 }
 
+use crate::answers::PlanRequired;
+use crate::requests::JobCancelArgs;
+use crate::resources;
+use crate::resources::ResourcePoller;
+use crate::watch::{WatchError, WatchRegistry};
+#[cfg(all(feature = "http", feature = "mcp"))]
+use rmcp::model;
+#[cfg(any(feature = "http", feature = "mcp"))]
+use spacedeck::doctor::LocalStores;
+use spacedeck::exec::RunOptions;
+use spacedeck::hostset::{HostSetError, Usage};
+use spacedeck::job::JobId;
+use spacedeck::job_diagnostics::TelemetryContext;
+use spacedeck::jobs::{CancelError, CancelSelector, ContextCache, JobClient, JobClientError};
+use spacedeck::manifest::{Prefer, Unattended, Window};
+use spacedeck::ops::ReadBounds;
 /// One mutating call, as the gate reads it.
 ///
 /// Core's: the rail is a function every face calls rather than a
 /// method on this server, so the command line and the cockpit apply the same
 /// rules to the same tokens.
 pub use spacedeck::plan::Gate;
+use spacedeck::ring::{Point, Ring};
+use spacedeck::run::RunId;
+use spacedeck::schedule::{Exclusion, Pick, PickOptions, PrepareError, ResumeError, SubmitOptions};
+use spacedeck::sync::SyncError;
+use spacedeck::telemetry::{BlockingAdmission, Sampler};
+use spacedeck::token::TokenAuthority;
+use spacedeck::{
+    audit, contract, env, hostset, job_diagnostics, jobs, render, ring, schedule, workflow,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::fmt::{Debug, Formatter};
+use std::fs::FileType;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
+use std::thread;
+use std::time::{Duration, SystemTime};
+use std::{fmt, fs};
+use tokio::task::{AbortHandle, JoinHandle};
 
 impl Spacedeck {
     /// Builds a server over an inventory, a transport, and an audit log.
@@ -878,7 +902,7 @@ impl Spacedeck {
             .and_then(|audit| {
                 (config.defaults.ring_samples != 0).then(|| {
                     audit.path().parent().map(|parent| {
-                        spacedeck::ring::Ring::at(
+                        Ring::at(
                             parent.join("telemetry"),
                             config.defaults.ring_samples as usize,
                         )
@@ -911,7 +935,7 @@ impl Spacedeck {
         plans: PlanStore,
         audit: Option<AuditLog>,
         usage: Option<UsageCounter>,
-        ring: Option<spacedeck::ring::Ring>,
+        ring: Option<Ring>,
     ) -> Self {
         #[cfg(any(feature = "http", feature = "mcp"))]
         let ledger = audit.as_ref().and_then(|audit| {
@@ -922,9 +946,9 @@ impl Spacedeck {
         });
         let configured_concurrency = config.defaults.max_concurrent.max(1);
         let configured_watch_limit = config.limits.max_watch_operations;
-        let blocking_reads = spacedeck::telemetry::BlockingAdmission::new(DEFAULT_BLOCKING_READS);
+        let blocking_reads = BlockingAdmission::new(DEFAULT_BLOCKING_READS);
         let sampler = Arc::new(
-            spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl)
+            Sampler::new(config.defaults.sampler_ttl)
                 .with_deadline(config.defaults.telemetry_timeout)
                 .with_ring(ring.map(|ring| ring.with_sampled_by("server")))
                 .with_blocking_admission(blocking_reads.clone()),
@@ -940,17 +964,17 @@ impl Spacedeck {
                 usage,
                 #[cfg(any(feature = "http", feature = "mcp"))]
                 ledger,
-                schema: std::sync::OnceLock::new(),
-                watchers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                schema: OnceLock::new(),
+                watchers: Mutex::new(HashMap::new()),
                 next_watcher_generation: AtomicU64::new(0),
                 blocking_reads,
-                contexts: spacedeck::jobs::ContextCache::default(),
+                contexts: ContextCache::default(),
                 sampler,
-                resource_poller: Arc::new(crate::resources::ResourcePoller::with_concurrency(
-                    crate::resources::WATCH_INTERVAL,
+                resource_poller: Arc::new(ResourcePoller::with_concurrency(
+                    resources::WATCH_INTERVAL,
                     configured_concurrency,
                 )),
-                watch_registry: crate::watch::WatchRegistry::new(configured_watch_limit),
+                watch_registry: WatchRegistry::new(configured_watch_limit),
                 trend_cache: Arc::new(TrendCache::default()),
             }),
         }
@@ -999,7 +1023,7 @@ impl Spacedeck {
         &self,
         session: usize,
         uri: String,
-        handle: tokio::task::JoinHandle<()>,
+        handle: JoinHandle<()>,
     ) -> Option<u64> {
         self.try_add_watcher_checked(session, uri, handle).ok()
     }
@@ -1012,7 +1036,7 @@ impl Spacedeck {
         &self,
         session: usize,
         uri: String,
-        handle: tokio::task::JoinHandle<()>,
+        handle: JoinHandle<()>,
     ) -> Result<u64, LegacyWatcherError> {
         let abort = handle.abort_handle();
         let key = (session, uri.clone());
@@ -1073,12 +1097,7 @@ impl Spacedeck {
     /// The infallible wrapper remains for the small internal test seam and
     /// older callers; zero means that the handle was refused.
     #[must_use]
-    pub fn add_watcher(
-        &self,
-        session: usize,
-        uri: String,
-        handle: tokio::task::JoinHandle<()>,
-    ) -> u64 {
+    pub fn add_watcher(&self, session: usize, uri: String, handle: JoinHandle<()>) -> u64 {
         self.try_add_watcher(session, uri, handle).unwrap_or(0)
     }
 
@@ -1093,12 +1112,12 @@ impl Spacedeck {
         &self,
         session: usize,
         uri: &str,
-    ) -> Result<(), crate::watch::WatchError> {
+    ) -> Result<(), WatchError> {
         let entry = match self.inner.watchers.lock() {
             Ok(mut watchers) => watchers.remove(&(session, uri.to_owned())),
             Err(poisoned) => {
                 drop(poisoned);
-                return Err(crate::watch::WatchError::Unavailable);
+                return Err(WatchError::Unavailable);
             }
         };
         if let Some(entry) = entry {
@@ -1196,26 +1215,26 @@ impl Spacedeck {
     /// costing N probe streams, and a sampler that lives for one request has
     /// nothing to keep.
     #[must_use]
-    pub fn sampler(&self) -> Arc<spacedeck::telemetry::Sampler> {
+    pub fn sampler(&self) -> Arc<Sampler> {
         Arc::clone(&self.inner.sampler)
     }
 
     /// The process-shared resource poller used by MCP subscriptions.
     #[must_use]
-    pub fn resource_poller(&self) -> Arc<crate::resources::ResourcePoller> {
+    pub fn resource_poller(&self) -> Arc<ResourcePoller> {
         Arc::clone(&self.inner.resource_poller)
     }
 
     /// The bounded interactive operation registry shared by server faces.
     #[must_use]
-    pub fn watch_registry(&self) -> crate::watch::WatchRegistry {
+    pub fn watch_registry(&self) -> WatchRegistry {
         self.inner.watch_registry.clone()
     }
 
     /// A job client over this server's transport, sharing the process's
     /// capability cache.
     #[must_use]
-    pub fn job_client(&self) -> spacedeck::jobs::JobClient<'_> {
+    pub fn job_client(&self) -> JobClient<'_> {
         let contexts = Arc::clone(&self.inner.contexts);
         match self.token_authority() {
             Some(authority) => spacedeck::jobs::JobClient::with_contexts_and_authority(
@@ -1230,9 +1249,9 @@ impl Spacedeck {
     /// The trend series per host, from the ring: the last few points'
     /// activity, a gap where the host was down.
     #[must_use]
-    pub fn trends(&self, hosts: &[Host]) -> std::collections::BTreeMap<String, Vec<Option<u64>>> {
+    pub fn trends(&self, hosts: &[Host]) -> BTreeMap<String, Vec<Option<u64>>> {
         let Some(ring) = self.inner.sampler.ring() else {
-            return std::collections::BTreeMap::new();
+            return BTreeMap::new();
         };
         hosts
             .iter()
@@ -1240,11 +1259,7 @@ impl Spacedeck {
                 let points = ring.read(&host.name);
                 (
                     host.name.clone(),
-                    spacedeck::ring::series(
-                        &points,
-                        spacedeck::ring::TREND_POINTS,
-                        spacedeck::ring::Point::activity,
-                    ),
+                    ring::series(&points, ring::TREND_POINTS, Point::activity),
                 )
             })
             .collect()
@@ -1266,9 +1281,9 @@ impl Spacedeck {
     pub async fn trends_bounded(
         &self,
         hosts: &[Host],
-    ) -> Result<std::collections::BTreeMap<String, Vec<Option<u64>>>, String> {
+    ) -> Result<BTreeMap<String, Vec<Option<u64>>>, String> {
         let Some(ring) = self.inner.sampler.ring().cloned() else {
-            return Ok(std::collections::BTreeMap::new());
+            return Ok(BTreeMap::new());
         };
         let hosts = hosts.to_vec();
         let cache = Arc::clone(&self.inner.trend_cache);
@@ -1292,12 +1307,12 @@ impl Spacedeck {
         host: &str,
         started_at: Option<String>,
         ended_at: Option<String>,
-    ) -> spacedeck::job_diagnostics::TelemetryContext {
+    ) -> TelemetryContext {
         let ring = self.inner.sampler.ring().cloned();
         let host = host.to_owned();
-        let now_ms = spacedeck::ring::now_unix_ms();
+        let now_ms = ring::now_unix_ms();
         self.run_blocking(move || {
-            spacedeck::job_diagnostics::from_ring(
+            job_diagnostics::from_ring(
                 ring.as_ref(),
                 &host,
                 started_at.as_deref(),
@@ -1307,9 +1322,7 @@ impl Spacedeck {
             )
         })
         .await
-        .unwrap_or_else(|error| {
-            spacedeck::job_diagnostics::TelemetryContext::unavailable("server", error)
-        })
+        .unwrap_or_else(|error| TelemetryContext::unavailable("server", error))
     }
 
     /// Counts one use of `verb` through `face`, when counting is on.
@@ -1349,7 +1362,7 @@ impl Spacedeck {
     /// Exposed so a test can assert what a face wrote without knowing how the
     /// server found the file.
     #[must_use]
-    pub fn audit_path(&self) -> Option<&std::path::Path> {
+    pub fn audit_path(&self) -> Option<&Path> {
         self.inner.audit.as_ref().map(AuditLog::path)
     }
 
@@ -1360,8 +1373,8 @@ impl Spacedeck {
     /// test fixture and a service launched with explicit state on their own
     /// files.
     #[cfg(any(feature = "http", feature = "mcp"))]
-    pub(crate) fn doctor_stores(&self) -> spacedeck::doctor::LocalStores {
-        spacedeck::doctor::LocalStores {
+    pub(crate) fn doctor_stores(&self) -> LocalStores {
+        LocalStores {
             audit: self.inner.audit.clone(),
             usage: self.inner.usage.clone(),
             ring: self.inner.sampler.ring().cloned(),
@@ -1386,7 +1399,7 @@ impl Spacedeck {
     /// The configured token authority, when this deployment can make new
     /// idempotency claims.
     #[must_use]
-    pub fn token_authority(&self) -> Option<spacedeck::token::TokenAuthority> {
+    pub fn token_authority(&self) -> Option<TokenAuthority> {
         self.inner.config.token_authority.clone()
     }
 
@@ -1404,9 +1417,7 @@ impl Spacedeck {
     ///
     /// Returns a refused error when the authority is missing, invalid, points
     /// at an unknown or mismatched host, or is tagged `no-exec`.
-    pub fn require_token_authority(
-        &self,
-    ) -> Result<(spacedeck::token::TokenAuthority, Host), FaceError> {
+    pub fn require_token_authority(&self) -> Result<(TokenAuthority, Host), FaceError> {
         let authority = self.token_authority().ok_or_else(|| {
             FaceError::coded(
                 ErrorCode::InvalidArguments,
@@ -1436,9 +1447,7 @@ impl Spacedeck {
     ///
     /// Kept in shared state because gang watch is available in native-only
     /// builds where protocol operations are not compiled.
-    pub(crate) fn require_run_authority(
-        &self,
-    ) -> Result<(spacedeck::token::TokenAuthority, Host), FaceError> {
+    pub(crate) fn require_run_authority(&self) -> Result<(TokenAuthority, Host), FaceError> {
         let (authority, host) = self.require_token_authority().map_err(|error| {
             FaceError::refused_with_data(
                 error.message,
@@ -1454,7 +1463,7 @@ impl Spacedeck {
         if !host
             .state_root
             .as_deref()
-            .is_some_and(|root| std::path::Path::new(root).is_absolute())
+            .is_some_and(|root| Path::new(root).is_absolute())
         {
             return Err(FaceError::refused_with_data(
                 format!(
@@ -1462,7 +1471,7 @@ impl Spacedeck {
                     host.name
                 ),
                 Some(serde_json::json!({
-                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "code": contract::ErrorCode::InvalidArguments,
                     "run_error": {
                         "schema": "spacedeck/run-error-v1",
                         "kind": "absolute_authority_root_required",
@@ -1506,7 +1515,7 @@ impl Spacedeck {
                 "ring_samples": config.defaults.ring_samples,
                 "job_retention_days": config.defaults.job_retention_days,
                 "env_passthrough": config.defaults.env_passthrough,
-                "env_passthrough_values": spacedeck::env::lift(&config.defaults.env_passthrough),
+                "env_passthrough_values": env::lift(&config.defaults.env_passthrough),
                 "state_root": config.defaults.state_root,
             },
             "hooks": {
@@ -1580,7 +1589,7 @@ impl Spacedeck {
     /// [`FaceError::refused`] when the expression does not parse, matches
     /// nothing, or resolves to more hosts than `limits.max_hosts_per_op`.
     pub fn hosts(&self, expression: &str) -> Result<Vec<Host>, FaceError> {
-        self.resolve(expression, spacedeck::hostset::Usage::ReadOnly)
+        self.resolve(expression, Usage::ReadOnly)
     }
 
     /// Resolves one exact inventory identity for a workflow query.
@@ -1649,10 +1658,7 @@ impl Spacedeck {
     /// Returns a refused error when the context is invalid, its host is not an
     /// exact executable inventory host, or its state base differs from that
     /// host's configured state root.
-    pub fn workflow_context_host(
-        &self,
-        context: &spacedeck::workflow::Context,
-    ) -> Result<Host, FaceError> {
+    pub fn workflow_context_host(&self, context: &workflow::Context) -> Result<Host, FaceError> {
         context
             .validate()
             .map_err(|error| FaceError::coded(ErrorCode::InvalidArguments, error.to_string()))?;
@@ -1666,12 +1672,8 @@ impl Spacedeck {
         Ok(host)
     }
 
-    fn resolve(
-        &self,
-        expression: &str,
-        usage: spacedeck::hostset::Usage,
-    ) -> Result<Vec<Host>, FaceError> {
-        spacedeck::hostset::resolve_hosts(
+    fn resolve(&self, expression: &str, usage: Usage) -> Result<Vec<Host>, FaceError> {
+        hostset::resolve_hosts(
             expression,
             &self.inner.inventory,
             Allowlist::Enforced,
@@ -1703,13 +1705,13 @@ impl Spacedeck {
     /// a job id does not parse.
     pub async fn resolve_cancel(
         &self,
-        client: &spacedeck::jobs::JobClient<'_>,
+        client: &JobClient<'_>,
         hosts: &[Host],
-        args: &crate::requests::JobCancelArgs,
+        args: &JobCancelArgs,
     ) -> Result<ResolvedCancel, FaceError> {
         // This face has no `--all-mine`: an agent must not be able to stop
         // every job on the fleet with one argument it chose itself.
-        let selector = spacedeck::jobs::CancelSelector::from_parts(
+        let selector = CancelSelector::try_from_parts(
             args.job_id.as_deref(),
             args.manifest_id.as_deref(),
             args.gang_id.as_deref(),
@@ -1718,31 +1720,26 @@ impl Spacedeck {
         .map_err(|e| match e {
             // This face has no `--all-mine`, so its sentence names three
             // selectors rather than four.
-            spacedeck::jobs::CancelError::Selector => FaceError::coded(
+            CancelError::Selector => FaceError::coded(
                 ErrorCode::InvalidArguments,
                 "give exactly one of job_id, manifest_id or gang_id",
             ),
-            other @ spacedeck::jobs::CancelError::Job(_) => FaceError::from(other),
+            other @ CancelError::Job(_) => FaceError::from(other),
         })?;
-        let resolution = spacedeck::jobs::resolve_cancel(
-            client,
-            hosts,
-            &selector,
-            spacedeck::ops::ReadBounds::of(self.config()),
-        )
-        .await;
+        let resolution =
+            jobs::resolve_cancel(client, hosts, &selector, ReadBounds::of(self.config())).await;
         // Owned, so the answer does not borrow the host slice the caller
         // resolved: the tool holds it across the gate and the cancel loop.
         Ok(ResolvedCancel {
             targets: resolution
                 .targets
                 .into_iter()
-                .map(|(host, id)| (host.clone(), id))
+                .map(|target| (target.host.clone(), target.job_id))
                 .collect(),
             unreachable: resolution
                 .unreachable
                 .into_iter()
-                .map(|(host, error)| (host.clone(), error))
+                .map(|unreachable| (unreachable.host.clone(), unreachable.error))
                 .collect(),
             what: selector.describe(),
         })
@@ -1759,7 +1756,7 @@ impl Spacedeck {
     ///
     /// As [`Self::hosts`], plus [`FaceError::refused`] naming the tagged hosts.
     pub fn exec_hosts(&self, expression: &str) -> Result<Vec<Host>, FaceError> {
-        self.resolve(expression, spacedeck::hostset::Usage::Exec)
+        self.resolve(expression, Usage::Exec)
     }
 
     /// Resolves a `run` set and sets aside every host a weekday reservation
@@ -1769,19 +1766,16 @@ impl Spacedeck {
     ///
     /// What [`Self::exec_hosts`] refuses, and `no_eligible_host` when the
     /// reservations leave nothing to run on.
-    pub fn run_hosts(
-        &self,
-        expression: &str,
-    ) -> Result<(Vec<Host>, Vec<spacedeck::schedule::Exclusion>), FaceError> {
+    pub fn run_hosts(&self, expression: &str) -> Result<(Vec<Host>, Vec<Exclusion>), FaceError> {
         let hosts = self.exec_hosts(expression)?;
-        let (hosts, reserved) = spacedeck::schedule::split_by_reservation_now(hosts, expression);
-        if hosts.is_empty() {
+        let split = schedule::split_by_reservation_now(hosts, expression);
+        if split.kept.is_empty() {
             return Err(FaceError::coded(
                 ErrorCode::NoEligibleHost,
-                spacedeck::schedule::reserved_refusal(expression, &reserved),
+                schedule::reserved_refusal(expression, &split.excluded),
             ));
         }
-        Ok((hosts, reserved))
+        Ok((split.kept, split.excluded))
     }
 
     /// The fan-out options a `run` request asks for over the shared command
@@ -1792,15 +1786,15 @@ impl Spacedeck {
         &self,
         max_concurrent: Option<usize>,
         timeout_secs: Option<u64>,
-    ) -> spacedeck::exec::RunOptions {
+    ) -> RunOptions {
         let defaults = &self.config().defaults;
-        spacedeck::exec::RunOptions {
+        RunOptions {
             max_concurrent: max_concurrent
                 .unwrap_or(defaults.max_concurrent)
                 .min(defaults.max_concurrent)
                 .max(1),
-            timeout: timeout_secs.map_or(defaults.command_timeout, std::time::Duration::from_secs),
-            ..spacedeck::exec::RunOptions::for_commands(defaults)
+            timeout: timeout_secs.map_or(defaults.command_timeout, Duration::from_secs),
+            ..RunOptions::for_commands(defaults)
         }
     }
 
@@ -1833,14 +1827,8 @@ impl Spacedeck {
         let hosts = self.exec_hosts(expression)?;
         let client = spacedeck::jobs::JobClient::new(self.transport());
         let sampler = self.sampler();
-        let pick = spacedeck::schedule::pick_host_now(
-            &client,
-            &hosts,
-            expression,
-            &options,
-            Some(&sampler),
-        )
-        .await;
+        let pick =
+            schedule::pick_host_now(&client, &hosts, expression, &options, Some(&sampler)).await;
         let Some(chosen) = pick
             .chosen
             .as_deref()
@@ -1883,7 +1871,7 @@ impl Spacedeck {
             return Ok((profile_expression.to_owned(), profile_hosts));
         };
         let requested = self.hosts(narrowed)?;
-        let allowed: std::collections::BTreeSet<&str> = profile_hosts
+        let allowed: BTreeSet<&str> = profile_hosts
             .iter()
             .map(|host| host.name.as_str())
             .collect();
@@ -1900,8 +1888,7 @@ impl Spacedeck {
         }
         // Keep inventory/profile order even when the narrowing expression uses
         // a different order. Stable order is part of the approval binding.
-        let selected: std::collections::BTreeSet<&str> =
-            requested.iter().map(|host| host.name.as_str()).collect();
+        let selected: BTreeSet<&str> = requested.iter().map(|host| host.name.as_str()).collect();
         let hosts = profile_hosts
             .into_iter()
             .filter(|host| selected.contains(host.name.as_str()))
@@ -1919,9 +1906,9 @@ impl Spacedeck {
         &self,
         token: Option<String>,
         drain_to_completion: bool,
-    ) -> spacedeck::schedule::SubmitOptions {
+    ) -> SubmitOptions {
         let config = &self.inner.config;
-        spacedeck::schedule::SubmitOptions {
+        SubmitOptions {
             token,
             allow_degraded: false,
             drain_to_completion,
@@ -1951,7 +1938,7 @@ impl Spacedeck {
         // the operator, which is why grant attribution is recorded.
         // What is left here is bridging this crate's `Grant`, which is an
         // authorisation decision, to the *name* the trail records.
-        let _ = spacedeck::audit::AUTHORISED_BY.sync_scope(
+        let _ = audit::AUTHORISED_BY.sync_scope(
             Grant::current().map(|grant| grant.as_str().to_owned()),
             || log.append(entry),
         );
@@ -1968,10 +1955,7 @@ impl Spacedeck {
     /// [`FaceError::refused`] for a token that is unknown, spent, expired or
     /// minted for another verb, and [`FaceError::internal`] when the plan store
     /// cannot be written.
-    pub fn gate(
-        &self,
-        request: &Gate<'_>,
-    ) -> Result<Option<crate::answers::PlanRequired>, FaceError> {
+    pub fn gate(&self, request: &Gate<'_>) -> Result<Option<PlanRequired>, FaceError> {
         self.gate_with_plan(request, false)
     }
 
@@ -1990,7 +1974,7 @@ impl Spacedeck {
         &self,
         request: &Gate<'_>,
         plan_only: bool,
-    ) -> Result<Option<crate::answers::PlanRequired>, FaceError> {
+    ) -> Result<Option<PlanRequired>, FaceError> {
         let mut request = request.clone().with_plan_only(plan_only);
         // A host name is only an inventory alias.  Bind the effective
         // configuration and the resolved transport target as part of every
@@ -2030,7 +2014,7 @@ impl Spacedeck {
             }
             plan::Gated::Confirm { entry, plan } => {
                 self.record(&entry.picked(picked));
-                Ok(Some(crate::answers::PlanRequired {
+                Ok(Some(PlanRequired {
                     confirmation_required: true,
                     plan_token: plan.token,
                     expires_at: plan.expires_at,
@@ -2110,6 +2094,17 @@ impl Spacedeck {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::requests::{CopyArgs, FetchArgs, WakeArgs};
+    #[cfg(unix)]
+    use spacedeck::exec::RunOptions;
+    use spacedeck::ring::Ring;
+    use spacedeck::telemetry::HostSample;
+    use std::path::Path;
+    use std::sync::atomic;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, SystemTime};
+    use std::{fs, future, process, thread, time as std_time};
+    use tokio::{task, time};
 
     /// A tool call over a listener that arrives with no grant is refused, not
     /// run.
@@ -2134,9 +2129,9 @@ mod tests {
     #[tokio::test]
     async fn watcher_cleanup_keeps_reconnect_replacement() {
         let deck = deck("watcher-reconnect");
-        let old = tokio::spawn(std::future::pending::<()>());
+        let old = tokio::spawn(future::pending::<()>());
         let old_generation = deck.add_watcher(7, "spacedeck://jobs".to_owned(), old);
-        let replacement = tokio::spawn(std::future::pending::<()>());
+        let replacement = tokio::spawn(future::pending::<()>());
         let replacement_generation =
             deck.add_watcher(7, "spacedeck://jobs".to_owned(), replacement);
         assert_ne!(old_generation, replacement_generation);
@@ -2145,7 +2140,7 @@ mod tests {
             if deck.watcher_count() == 1 {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         assert_eq!(deck.watcher_count(), 1);
         deck.remove_watcher(7, "spacedeck://jobs");
@@ -2153,7 +2148,7 @@ mod tests {
             if deck.watcher_count() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         assert_eq!(deck.watcher_count(), 0);
     }
@@ -2170,7 +2165,7 @@ mod tests {
             if deck.watcher_count() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         assert_eq!(deck.watcher_count(), 0);
 
@@ -2185,14 +2180,14 @@ mod tests {
             if deck.watcher_count() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         assert_eq!(deck.watcher_count(), 0);
     }
 
     #[tokio::test]
     async fn poisoned_watcher_registry_refuses_and_reaps_worker() {
-        struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+        struct Dropped(Arc<AtomicBool>);
         impl Drop for Dropped {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
@@ -2201,17 +2196,17 @@ mod tests {
 
         let deck = deck("watcher-poison");
         let watchers = Arc::clone(&deck.inner);
-        let poison = std::thread::spawn(move || {
+        let poison = thread::spawn(move || {
             let _guard = watchers.watchers.lock().unwrap();
             panic!("poison watcher registry");
         });
         assert!(poison.join().is_err(), "the poisoning panic must be joined");
 
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
         let worker_dropped = Dropped(Arc::clone(&dropped));
         let handle = tokio::spawn(async move {
             let _dropped = worker_dropped;
-            std::future::pending::<()>().await;
+            future::pending::<()>().await;
         });
         assert!(
             deck.try_add_watcher(1, "spacedeck://jobs".to_owned(), handle)
@@ -2221,7 +2216,7 @@ mod tests {
             if dropped.load(Ordering::Acquire) {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         assert!(
             dropped.load(Ordering::Acquire),
@@ -2232,7 +2227,7 @@ mod tests {
     #[tokio::test]
     async fn exhausted_watcher_generations_preserve_the_existing_registration() {
         let deck = deck("watcher-generation-exhaustion");
-        let original = tokio::spawn(std::future::pending::<()>());
+        let original = tokio::spawn(future::pending::<()>());
         let original_abort = original.abort_handle();
         assert!(
             deck.try_add_watcher(9, "spacedeck://jobs".to_owned(), original)
@@ -2240,8 +2235,8 @@ mod tests {
         );
         deck.inner
             .next_watcher_generation
-            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-        let replacement = tokio::spawn(std::future::pending::<()>());
+            .store(u64::MAX, atomic::Ordering::Relaxed);
+        let replacement = tokio::spawn(future::pending::<()>());
         let replacement_abort = replacement.abort_handle();
         assert!(
             deck.try_add_watcher(9, "spacedeck://jobs".to_owned(), replacement)
@@ -2249,9 +2244,9 @@ mod tests {
         );
         assert_eq!(deck.watcher_count(), 1);
         assert!(!original_abort.is_finished());
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        time::timeout(Duration::from_secs(1), async {
             while !replacement_abort.is_finished() {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         })
         .await
@@ -2265,13 +2260,13 @@ mod tests {
         let mut registered = Vec::with_capacity(MAX_LEGACY_WATCHERS);
         for session in 0..MAX_LEGACY_WATCHERS {
             let uri = format!("spacedeck://jobs/{session}/log");
-            let handle = tokio::spawn(std::future::pending::<()>());
+            let handle = tokio::spawn(future::pending::<()>());
             assert!(deck.try_add_watcher(session, uri.clone(), handle).is_some());
             registered.push((session, uri));
         }
         assert_eq!(deck.watcher_count(), MAX_LEGACY_WATCHERS);
 
-        let overflow = tokio::spawn(std::future::pending::<()>());
+        let overflow = tokio::spawn(future::pending::<()>());
         assert!(
             deck.try_add_watcher(
                 MAX_LEGACY_WATCHERS,
@@ -2289,7 +2284,7 @@ mod tests {
             if deck.watcher_count() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         assert_eq!(deck.watcher_count(), 0);
     }
@@ -2301,7 +2296,7 @@ mod tests {
     /// test that found it would append to the operator's own security trail —
     /// which is exactly what happened for a fortnight (see `Spacedeck::new`).
     /// A scratch server whose sampler ring lives under a private directory.
-    fn deck_with_ring(name: &str) -> (Spacedeck, spacedeck::ring::Ring, Vec<Host>) {
+    fn deck_with_ring(name: &str) -> (Spacedeck, Ring, Vec<Host>) {
         let (config, inventory) = Inventory::from_toml(
             r#"
 [hosts.queue1]
@@ -2312,12 +2307,10 @@ addr = "10.254.0.3"
 "#,
         )
         .unwrap();
-        let dir = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-state-trends-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let ring = spacedeck::ring::Ring::at(dir.join("telemetry"), 64);
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-state-trends-{}-{name}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ring = Ring::at(dir.join("telemetry"), 64);
         let hosts = inventory.hosts().to_vec();
         let deck = Spacedeck::new_with_transport(
             config,
@@ -2333,11 +2326,11 @@ addr = "10.254.0.3"
         (deck, ring, hosts)
     }
 
-    fn sample(host: &str) -> spacedeck::telemetry::HostSample {
-        spacedeck::telemetry::HostSample {
+    fn sample(host: &str) -> HostSample {
+        HostSample {
             host: host.to_owned(),
             reachable: true,
-            ..spacedeck::telemetry::HostSample::default()
+            ..HostSample::default()
         }
     }
 
@@ -2379,7 +2372,7 @@ addr = "10.254.0.3"
             ring.record_at(&sample(&host.name), 1_000).unwrap();
         }
         let cache = Arc::clone(&deck.inner.trend_cache);
-        let poison = std::thread::spawn(move || {
+        let poison = thread::spawn(move || {
             let _guard = cache.state.lock().unwrap();
             panic!("poison trend cache");
         });
@@ -2403,8 +2396,8 @@ addr = "10.254.0.3"
     fn run_hosts_set_aside_reserved_hosts_and_refuse_when_none_remain() {
         // Two days that are neither today nor tomorrow in UTC; 1970-01-01
         // was a Thursday.
-        let days = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let days = SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
             .unwrap()
             .as_secs()
             / 86_400;
@@ -2417,7 +2410,7 @@ addr = "10.254.0.3"
         );
         let (config, inventory) = Inventory::from_toml(&text).unwrap();
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-state-reserve-{}", std::process::id()));
+            .join(format!("spacedeck-state-reserve-{}", process::id()));
         let deck = Spacedeck::new_with_transport(
             config,
             inventory,
@@ -2451,7 +2444,7 @@ addr = "10.254.0.3"
             "{}",
             refused.message
         );
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// `run` on a served face sets aside a host outside its own window and
@@ -2459,8 +2452,8 @@ addr = "10.254.0.3"
     #[test]
     fn run_hosts_refuse_a_host_outside_its_window_even_by_name() {
         // A UTC window opening two hours from now and closing an hour later.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
         let edge = |hours: u64| {
@@ -2474,7 +2467,7 @@ addr = "10.254.0.3"
         );
         let (config, inventory) = Inventory::from_toml(&text).unwrap();
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-state-window-{}", std::process::id()));
+            .join(format!("spacedeck-state-window-{}", process::id()));
         let deck = Spacedeck::new_with_transport(
             config,
             inventory,
@@ -2501,7 +2494,7 @@ addr = "10.254.0.3"
             "{}",
             refused.message
         );
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// A served push, a wake of a host and a wake through it all refuse a
@@ -2509,8 +2502,8 @@ addr = "10.254.0.3"
     /// before any transport, while a pull still plans.
     #[tokio::test]
     async fn pushes_and_wakes_refuse_a_host_outside_its_window_before_any_plan() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = SystemTime::now()
+            .duration_since(std_time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
         let edge = |hours: u64| {
@@ -2523,10 +2516,8 @@ addr = "10.254.0.3"
             edge(3),
         );
         let (config, inventory) = Inventory::from_toml(&text).unwrap();
-        let dir = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-state-window-reach-{}",
-            std::process::id()
-        ));
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-state-window-reach-{}", process::id()));
         let deck = Spacedeck::new_with_transport(
             config,
             inventory,
@@ -2539,7 +2530,7 @@ addr = "10.254.0.3"
             None,
         );
         let copy = |hosts: &str| {
-            serde_json::from_value::<crate::requests::CopyArgs>(serde_json::json!({
+            serde_json::from_value::<CopyArgs>(serde_json::json!({
                 "hosts": hosts,
                 "sources": ["/tmp/spacedeck-window-source"],
                 "destination": "/tmp/spacedeck-window-destination/",
@@ -2548,7 +2539,7 @@ addr = "10.254.0.3"
             .unwrap()
         };
         let wake = |hosts: &str, via: Option<&str>| {
-            serde_json::from_value::<crate::requests::WakeArgs>(serde_json::json!({
+            serde_json::from_value::<WakeArgs>(serde_json::json!({
                 "hosts": hosts,
                 "via": via,
                 "plan": true,
@@ -2577,7 +2568,7 @@ addr = "10.254.0.3"
             );
         }
         assert!(deck.copy_operation(copy("relay01")).await.is_ok());
-        let fetch = serde_json::from_value::<crate::requests::FetchArgs>(serde_json::json!({
+        let fetch = serde_json::from_value::<FetchArgs>(serde_json::json!({
             "hosts": "lab03",
             "remote": "/tmp/spacedeck-window-results",
             "into": "/tmp/spacedeck-window-fetched/{host}/",
@@ -2588,7 +2579,7 @@ addr = "10.254.0.3"
             deck.fetch_operation(fetch).await.is_ok(),
             "a pull still plans"
         );
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn deck(name: &str) -> Spacedeck {
@@ -2617,11 +2608,9 @@ addr = "10.254.0.5"
 tags = ["gpu"]
 "#;
         let (config, inventory) = Inventory::from_toml(text).unwrap();
-        let dir = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-state-tests-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-state-tests-{}-{name}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
         Spacedeck::new(
             config,
             inventory,
@@ -2655,9 +2644,9 @@ tags = ["gpu"]
     fn wake_approval_binds_target_mac_without_sending_packets() {
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-wake-approval-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            process::id(),
+            SystemTime::now()
+                .duration_since(std_time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -2741,13 +2730,13 @@ tags = ["gpu"]
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn strict_runner_approval_contract_requires_a_fresh_plan_after_policy_change() {
         let root = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-runner-approval-{}", std::process::id()));
+            .join(format!("spacedeck-runner-approval-{}", process::id()));
         let configured = |strict_runner: bool| {
             let (config, inventory) = Inventory::from_toml(&format!(
                 "[hosts.fixture]\naddr = '192.0.2.1'\nstrict_runner = {strict_runner}\n"
@@ -2818,12 +2807,12 @@ tags = ["gpu"]
                 "deployment fixture"
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn changing_slot_provenance_invalidates_an_existing_approval() {
-        fn configured(explicit: bool, root: &std::path::Path) -> Spacedeck {
+        fn configured(explicit: bool, root: &Path) -> Spacedeck {
             let slots = if explicit { "slots = 2" } else { "" };
             let text = format!("[hosts.recovery]\naddr = '127.0.0.1'\ngpus = 2\n{slots}\n");
             let (config, inventory) = Inventory::from_toml(&text).unwrap();
@@ -2839,9 +2828,9 @@ tags = ["gpu"]
 
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-recovery-approval-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            process::id(),
+            SystemTime::now()
+                .duration_since(std_time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -2862,7 +2851,7 @@ tags = ["gpu"]
             error.to_string().contains("minted for a different run"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
@@ -2870,9 +2859,9 @@ tags = ["gpu"]
     fn changing_local_backend_or_execution_path_invalidates_an_existing_approval() {
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-local-approval-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            process::id(),
+            SystemTime::now()
+                .duration_since(std_time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -2897,7 +2886,7 @@ tags = ["gpu"]
         let payload = serde_json::json!({"command": ["true"]});
         let typed_payload = |deck: &Spacedeck| {
             let script = spacedeck::Script::new(["true"]);
-            let options = spacedeck::exec::RunOptions::for_commands(&deck.config().defaults);
+            let options = RunOptions::for_commands(&deck.config().defaults);
             let identity = deck
                 .transport()
                 .approval_identity(deck.inventory().get("fixture").unwrap())
@@ -2927,7 +2916,7 @@ tags = ["gpu"]
                 );
             }
         }
-        let _ = std::fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

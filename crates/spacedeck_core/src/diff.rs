@@ -21,7 +21,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contract;
 use crate::contract::Fold;
+use std::iter;
 
 /// Above this many lines on either side, the diff degrades to a positional
 /// comparison rather than searching for the best alignment.
@@ -180,7 +182,7 @@ pub fn diff_folds_with_budget(folds: &[Fold], max_bytes: usize) -> Option<DiffRe
         remaining = remaining.saturating_sub(rendered.retained_bytes);
 
         let stderr_limit = remaining.min(fold.stderr.len());
-        let stderr_len = crate::contract::utf8_prefix_len(&fold.stderr, stderr_limit);
+        let stderr_len = contract::utf8_prefix_len(&fold.stderr, stderr_limit);
         let stderr = fold.stderr[..stderr_len].to_owned();
         let stderr_truncated = stderr_len < fold.stderr.len();
         remaining = remaining.saturating_sub(stderr.len());
@@ -222,13 +224,25 @@ enum Op {
     Add,
 }
 
+/// Rendered unified diff text and its hunk count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedDiff {
+    /// The formatted unified diff text.
+    pub text: String,
+    /// Number of hunks in the diff.
+    pub hunks: usize,
+}
+
 /// Renders a unified diff of `from` to `to`, with `---`/`+++` headers naming
 /// the two sides. Returns the text and the hunk count; identical inputs give
 /// the headers alone and zero hunks.
 #[must_use]
-pub fn unified(from: &str, to: &str, from_name: &str, to_name: &str) -> (String, usize) {
+pub fn unified(from: &str, to: &str, from_name: &str, to_name: &str) -> UnifiedDiff {
     let bounded = unified_with_budget(from, to, from_name, to_name, DIFF_OUTPUT_CEILING_BYTES);
-    (bounded.text, bounded.hunks)
+    UnifiedDiff {
+        text: bounded.text,
+        hunks: bounded.hunks,
+    }
 }
 
 /// Renders a unified diff under an explicit byte budget.
@@ -428,7 +442,7 @@ impl BoundedWriter {
         }
         // Keep the hard byte bound even when a caller deliberately supplies a
         // tiny budget. The `truncated` flag remains available in that case.
-        let end = crate::contract::utf8_prefix_len(MARKER_PREFIX, available);
+        let end = contract::utf8_prefix_len(MARKER_PREFIX, available);
         self.text.push_str(&MARKER_PREFIX[..end]);
     }
 
@@ -481,8 +495,8 @@ fn edit_script(old: &[&str], new: &[&str]) -> Vec<Op> {
             col += 1;
         }
     }
-    ops.extend(std::iter::repeat_n(Op::Del, rows - row));
-    ops.extend(std::iter::repeat_n(Op::Add, cols - col));
+    ops.extend(iter::repeat_n(Op::Del, rows - row));
+    ops.extend(iter::repeat_n(Op::Add, cols - col));
     ops
 }
 
@@ -497,14 +511,8 @@ fn positional(a: &[&str], b: &[&str]) -> Vec<Op> {
             ops.push(Op::Add);
         }
     }
-    ops.extend(std::iter::repeat_n(
-        Op::Del,
-        a.len().saturating_sub(b.len()),
-    ));
-    ops.extend(std::iter::repeat_n(
-        Op::Add,
-        b.len().saturating_sub(a.len()),
-    ));
+    ops.extend(iter::repeat_n(Op::Del, a.len().saturating_sub(b.len())));
+    ops.extend(iter::repeat_n(Op::Add, b.len().saturating_sub(a.len())));
     ops
 }
 
@@ -517,7 +525,8 @@ fn positional(a: &[&str], b: &[&str]) -> Vec<Op> {
 )]
 mod tests {
     use super::*;
-    use crate::contract::{HostResult, fold_results};
+    use crate::contract;
+    use crate::contract::HostResult;
 
     const RELEASE: &str = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\n";
 
@@ -536,7 +545,7 @@ mod tests {
 
     #[test]
     fn five_agreeing_hosts_are_the_reference_and_the_sixth_is_one_hunk() {
-        let report = diff_folds(&fold_results(&fixture())).unwrap();
+        let report = diff_folds(&contract::fold_results(&fixture())).unwrap();
         assert_eq!(report.reference.label, "queue[1-5]");
         assert_eq!(report.reference.hosts.len(), 5);
         assert_eq!(report.diffs.len(), 1);
@@ -555,7 +564,7 @@ mod tests {
             HostResult::ok("a", 1, "x\n".to_owned(), 1),
             HostResult::ok("b", 0, "y\n".to_owned(), 1),
         ];
-        let report = diff_folds(&fold_results(&results)).unwrap();
+        let report = diff_folds(&contract::fold_results(&results)).unwrap();
         assert_eq!(report.reference.label, "b");
         assert_eq!(report.diffs[0].label, "a");
         assert_eq!(report.diffs[0].exit, Some(1));
@@ -567,7 +576,7 @@ mod tests {
             HostResult::ok("a", 0, "x\n".to_owned(), 1),
             HostResult::ok("b", 0, "y\n".to_owned(), 1),
         ];
-        let report = diff_folds(&fold_results(&results)).unwrap();
+        let report = diff_folds(&contract::fold_results(&results)).unwrap();
         assert_eq!(report.reference.label, "a");
     }
 
@@ -576,7 +585,7 @@ mod tests {
         let mut odd = HostResult::ok("b", 0, "same\n".to_owned(), 1);
         odd.stderr = "warning: something\n".to_owned();
         let results = vec![HostResult::ok("a", 0, "same\n".to_owned(), 1), odd];
-        let report = diff_folds(&fold_results(&results)).unwrap();
+        let report = diff_folds(&contract::fold_results(&results)).unwrap();
         assert_eq!(report.diffs.len(), 1);
         assert_eq!(report.diffs[0].hunks, 0);
         assert_eq!(report.diffs[0].stderr, "warning: something\n");
@@ -594,7 +603,7 @@ mod tests {
         let to = from
             .replace("line 2\n", "line two\n")
             .replace("line 18\n", "line eighteen\n");
-        let (text, hunks) = unified(&from, &to, "a", "b");
+        let UnifiedDiff { text, hunks } = unified(&from, &to, "a", "b");
         assert_eq!(hunks, 2, "{text}");
         assert!(
             text.contains("@@ -1,5 +1,5 @@\n line 1\n-line 2\n+line two\n line 3\n"),
@@ -605,14 +614,14 @@ mod tests {
 
     #[test]
     fn an_insertion_and_a_deletion_are_marked() {
-        let (text, hunks) = unified("a\nb\nc\n", "a\nc\nd\n", "x", "y");
+        let UnifiedDiff { text, hunks } = unified("a\nb\nc\n", "a\nc\nd\n", "x", "y");
         assert_eq!(hunks, 1);
         assert_eq!(text, "--- x\n+++ y\n@@ -1,3 +1,3 @@\n a\n-b\n c\n+d\n");
     }
 
     #[test]
     fn an_empty_side_is_all_one_sign() {
-        let (text, hunks) = unified("", "only\n", "x", "y");
+        let UnifiedDiff { text, hunks } = unified("", "only\n", "x", "y");
         assert_eq!(hunks, 1);
         assert_eq!(text, "--- x\n+++ y\n@@ -0,0 +1,1 @@\n+only\n");
     }
@@ -621,7 +630,7 @@ mod tests {
     fn a_very_long_output_is_still_diffed() {
         let from: String = (0..MAX_LINES + 10).map(|n| format!("{n}\n")).collect();
         let to = from.replace("\n7\n", "\nseven\n");
-        let (_, hunks) = unified(&from, &to, "a", "b");
-        assert_eq!(hunks, 1);
+        let diff = unified(&from, &to, "a", "b");
+        assert_eq!(diff.hunks, 1);
     }
 }

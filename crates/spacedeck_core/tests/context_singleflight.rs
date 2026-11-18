@@ -5,11 +5,15 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use spacedeck_core::capability::Capabilities;
 use spacedeck_core::inventory::Host;
 use spacedeck_core::jobs::{HostContext, JobClient, JobClientError};
 use spacedeck_core::launch::PollScope;
-use spacedeck_core::transport::{ExecOutcome, Transport, TransportError};
+use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::{task, time};
 
 #[derive(Debug)]
 struct ProbeTransport {
@@ -42,7 +46,7 @@ impl Transport for ProbeTransport {
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let host_name = host.name.clone();
         Box::pin(async move {
@@ -108,14 +112,14 @@ fn leaked_client(transport: &'static ProbeTransport) -> &'static JobClient<'stat
 async fn context(
     client: &'static JobClient<'static>,
     host: Host,
-) -> Result<std::sync::Arc<HostContext>, JobClientError> {
+) -> Result<Arc<HostContext>, JobClientError> {
     client.context(&host).await
 }
 
 async fn capabilities(
     client: &'static JobClient<'static>,
     host: Host,
-) -> Result<std::sync::Arc<spacedeck_core::capability::Capabilities>, JobClientError> {
+) -> Result<Arc<Capabilities>, JobClientError> {
     client.capabilities(&host).await
 }
 
@@ -128,7 +132,7 @@ async fn concurrent_same_host_contexts_run_one_probe() {
     let first = tokio::spawn(context(client, target.clone()));
     transport.started.notified().await;
     let second = tokio::spawn(context(client, target));
-    tokio::task::yield_now().await;
+    task::yield_now().await;
 
     assert_eq!(transport.calls(), 1);
     transport.release.notify_waiters();
@@ -146,7 +150,7 @@ async fn concurrent_raw_and_context_readers_run_one_probe() {
     let raw = tokio::spawn(capabilities(client, target.clone()));
     transport.started.notified().await;
     let context = tokio::spawn(context(client, target));
-    tokio::task::yield_now().await;
+    task::yield_now().await;
 
     assert_eq!(transport.calls(), 1);
     transport.release.notify_waiters();
@@ -162,13 +166,10 @@ async fn a_blocked_first_host_does_not_block_another_host() {
 
     let slow = tokio::spawn(context(client, host("slow")));
     transport.started.notified().await;
-    let fast = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        context(client, host("fast")),
-    )
-    .await
-    .expect("the first host's turnstile blocked another host")
-    .expect("fast host context");
+    let fast = time::timeout(Duration::from_secs(1), context(client, host("fast")))
+        .await
+        .expect("the first host's turnstile blocked another host")
+        .expect("fast host context");
     assert_eq!(fast.capabilities.hostname, "fast");
     assert_eq!(transport.calls(), 2);
 
@@ -192,11 +193,10 @@ async fn canceled_initializer_releases_its_host_turnstile() {
             .is_cancelled()
     );
 
-    let recovered =
-        tokio::time::timeout(std::time::Duration::from_secs(1), context(client, target))
-            .await
-            .expect("canceled initializer left the turnstile locked")
-            .expect("recovery probe");
+    let recovered = time::timeout(Duration::from_secs(1), context(client, target))
+        .await
+        .expect("canceled initializer left the turnstile locked")
+        .expect("recovery probe");
     assert_eq!(recovered.capabilities.hostname, "cancel");
     assert_eq!(transport.calls(), 2);
 }
@@ -282,7 +282,7 @@ impl Transport for BootChangeTransport {
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let host_name = host.name.clone();
         Box::pin(async move {
@@ -338,7 +338,7 @@ impl Transport for UnknownBootTransport {
         host: &'a Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck_core::transport::BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let host_name = host.name.clone();
         Box::pin(async move {

@@ -7,9 +7,11 @@ mod log_bounds;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::process::Command;
+use std::{env, fs};
 
 fn assert_private_tree(path: &Path) {
-    let metadata = std::fs::symlink_metadata(path).unwrap();
+    let metadata = fs::symlink_metadata(path).unwrap();
     assert_eq!(
         metadata.permissions().mode() & 0o077,
         0,
@@ -17,7 +19,7 @@ fn assert_private_tree(path: &Path) {
         path.display()
     );
     if metadata.is_dir() {
-        for entry in std::fs::read_dir(path).unwrap() {
+        for entry in fs::read_dir(path).unwrap() {
             assert_private_tree(&entry.unwrap().path());
         }
     }
@@ -25,7 +27,7 @@ fn assert_private_tree(path: &Path) {
 
 #[test]
 fn log_fixture_is_private_under_permissive_umask() {
-    if std::env::var_os("SPACEDECK_LOG_PRIVACY_WORKER").is_some() {
+    if env::var_os("SPACEDECK_LOG_PRIVACY_WORKER").is_some() {
         let fixture = log_bounds::stored_log_job("privacy");
         assert_private_tree(&fixture.root);
         let root = fixture.root.clone();
@@ -35,9 +37,9 @@ fn log_fixture_is_private_under_permissive_umask() {
         return;
     }
     // A subprocess owns its umask; no process-global changes race other tests.
-    let output = std::process::Command::new("/bin/sh")
+    let output = Command::new("/bin/sh")
         .args(["-c", "umask 022; exec \"$@\"", "log-privacy-worker"])
-        .arg(std::env::current_exe().unwrap())
+        .arg(env::current_exe().unwrap())
         .args([
             "--exact",
             "log_fixture_is_private_under_permissive_umask",

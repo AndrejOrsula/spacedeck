@@ -18,9 +18,14 @@
 
 use crate::inventory::Host;
 use crate::job::{JobId, JobStatus};
-use crate::jobs::JobClient;
+use crate::jobs::{JobClient, JobClientError};
 use crate::launch::PollScope;
+use crate::run::RunId;
 use crate::token::TokenAuthority;
+use crate::transport::TransportError;
+use crate::{fanout, transport};
+use std::time::Duration;
+use tokio::time;
 
 /// One job, as every face reports it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -32,7 +37,7 @@ pub struct JobRecord {
     /// Coordinated manifest run identity, when reported from valid v2
     /// metadata by the batched poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
     /// Why a coordinated run identity could not be established from v2
     /// metadata. Legacy v1 records leave this absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,13 +129,13 @@ pub struct UnreachableHost {
 impl UnreachableHost {
     /// The row for `host`, whose read failed with `error`.
     #[must_use]
-    pub fn unanswered(host: &str, error: &crate::jobs::JobClientError) -> Self {
+    pub fn unanswered(host: &str, error: &JobClientError) -> Self {
         Self {
             host: host.to_owned(),
             error: error.to_string(),
             retryable: matches!(
                 error,
-                crate::jobs::JobClientError::Transport(transport)
+                JobClientError::Transport(transport)
                     if transport.is_retryable()
             ),
         }
@@ -211,7 +216,7 @@ pub async fn list_jobs_with_run_authority(
         retention,
         authority,
         inventory,
-        std::time::Duration::ZERO,
+        Duration::ZERO,
     )
     .await
 }
@@ -251,7 +256,7 @@ pub async fn list_jobs_within(
     retention: Retention,
     authority: Option<&TokenAuthority>,
     inventory: &[Host],
-    deadline: std::time::Duration,
+    deadline: Duration,
 ) -> JobListing {
     let mut listing = JobListing {
         prune_failed: sweep_retention(
@@ -275,13 +280,13 @@ pub async fn list_jobs_within(
     // costs one deadline rather than the whole answer.
     let mut polls = Vec::with_capacity(hosts.len());
     for host in hosts {
-        polls.push(crate::transport::within(
+        polls.push(transport::within(
             &host.name,
             deadline,
             client.poll_scoped(host, &[], scope),
         ));
     }
-    let reports = crate::fanout::buffered(polls, concurrency).await;
+    let reports = fanout::buffered(polls, concurrency).await;
 
     for (host, report) in hosts.iter().zip(reports) {
         let report = match report {
@@ -342,7 +347,7 @@ async fn sweep_retention(
     retention: Retention,
     authority: Option<&TokenAuthority>,
     inventory: &[Host],
-    deadline: std::time::Duration,
+    deadline: Duration,
 ) -> Vec<String> {
     let mut failed = Vec::new();
     if let Retention::Days(days) = retention {
@@ -356,7 +361,7 @@ async fn sweep_retention(
         }
         for (host, outcome) in hosts
             .iter()
-            .zip(crate::fanout::buffered(sweeps, concurrency).await)
+            .zip(fanout::buffered(sweeps, concurrency).await)
         {
             if outcome.is_err() {
                 failed.push(host.name.clone());
@@ -375,20 +380,18 @@ async fn sweep_retention(
 /// `Duration::ZERO` means no bound.
 async fn sweep_within(
     host: &str,
-    deadline: std::time::Duration,
-    sweep: impl Future<Output = Result<usize, crate::jobs::JobClientError>>,
-) -> Result<usize, crate::jobs::JobClientError> {
+    deadline: Duration,
+    sweep: impl Future<Output = Result<usize, JobClientError>>,
+) -> Result<usize, JobClientError> {
     if deadline.is_zero() {
         return sweep.await;
     }
-    match tokio::time::timeout(deadline, sweep).await {
+    match time::timeout(deadline, sweep).await {
         Ok(outcome) => outcome,
-        Err(_) => Err(crate::jobs::JobClientError::Transport(
-            crate::transport::TransportError::TimedOut {
-                host: host.to_owned(),
-                timeout_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
-            },
-        )),
+        Err(_) => Err(JobClientError::Transport(TransportError::TimedOut {
+            host: host.to_owned(),
+            timeout_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+        })),
     }
 }
 

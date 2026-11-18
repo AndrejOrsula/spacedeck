@@ -15,8 +15,9 @@ use spacedeck::Inventory;
 use spacedeck::audit::{AuditEntry, AuditLog, Face};
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
-use spacedeck_server::Spacedeck;
-use spacedeck_server::http::router;
+use spacedeck_server::{Spacedeck, http};
+use std::fs::OpenOptions;
+use std::{fs, process};
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "correct-horse-battery-staple";
@@ -29,12 +30,10 @@ addr = "h[1-2].example"
 #[tokio::test]
 async fn history_counts_the_audit_lines_it_could_not_parse() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    let dir = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-http-history-truth-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-http-history-truth-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let audit_path = dir.join("audit.jsonl");
     let log = AuditLog::at(audit_path.clone());
     log.append(
@@ -47,10 +46,7 @@ async fn history_counts_the_audit_lines_it_could_not_parse() {
     // that is JSON of a schema this reader does not know.
     {
         use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&audit_path)
-            .unwrap();
+        let mut file = OpenOptions::new().append(true).open(&audit_path).unwrap();
         file.write_all(b"{\"schema\":\"spacedeck/audit-v99\",\"id\":\"x\"}\n")
             .unwrap();
         file.write_all(b"not json at all\n").unwrap();
@@ -75,7 +71,7 @@ async fn history_counts_the_audit_lines_it_could_not_parse() {
         .header("Authorization", format!("Bearer {TOKEN}"))
         .body(Body::empty())
         .unwrap();
-    let response = router(deck, TOKEN.to_owned())
+    let response = http::router(deck, TOKEN.to_owned())
         .oneshot(request)
         .await
         .unwrap();
@@ -84,5 +80,5 @@ async fn history_counts_the_audit_lines_it_could_not_parse() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["records"].as_array().map(Vec::len), Some(2), "{body}");
     assert_eq!(body["skipped_lines"], 2, "{body}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }

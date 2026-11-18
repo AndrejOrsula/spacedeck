@@ -1,13 +1,20 @@
 //! Command-line argument types and normalization helpers.
 
-use crate::{job_cmds, session_cmds};
+use crate::job_cmds;
+use crate::session_cmds::{AttachArgs, PeekArgs, SessionsArgs, ShellArgs, WatchSessionArgs};
 use clap::{Args, Parser, Subcommand};
 
+use super::doctor::DoctorArgs;
 use super::error::CliError;
-use super::{
-    dash_command_refusal, doctor, invalid_arguments, migration_cmds, parse_window, workflow_cmds,
-};
-use spacedeck::Script;
+use super::migration_cmds::MigrationArgs;
+use super::workflow_cmds::WorkflowCommand;
+use clap_complete::Shell;
+use spacedeck::schedule::PickOptions;
+use spacedeck::{Script, manifest, render};
+use spacedeck_server::http::McpOrigin;
+use std::io::Read;
+use std::path::PathBuf;
+use std::{fs, io};
 
 /// Command deck for a personal compute fleet.
 // Global flags are bools by nature; grouping them into a struct would only
@@ -29,7 +36,7 @@ pub struct Cli {
     ///
     /// Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`.
     #[arg(long, global = true, value_name = "PATH")]
-    pub(super) config: Option<std::path::PathBuf>,
+    pub(super) config: Option<PathBuf>,
 
     /// Emit machine-readable output.
     #[arg(long, global = true)]
@@ -116,23 +123,23 @@ pub(super) enum Command {
     Watch(job_cmds::WatchArgs),
     /// Acquire and use target-owned host workflow leases.
     #[command(subcommand)]
-    Workflow(workflow_cmds::WorkflowCommand),
+    Workflow(WorkflowCommand),
     /// List the terminal sessions on each host.
-    Sessions(session_cmds::SessionsArgs),
+    Sessions(SessionsArgs),
     /// Read a session's visible pane without attaching to it.
-    Peek(session_cmds::PeekArgs),
+    Peek(PeekArgs),
     /// Follow a session's pane, printing it when it changes.
     #[command(name = "watch-session")]
-    WatchSession(session_cmds::WatchSessionArgs),
+    WatchSession(WatchSessionArgs),
     /// Print the command that attaches a terminal to a session.
-    Attach(session_cmds::AttachArgs),
+    Attach(AttachArgs),
     /// Open an interactive shell on one host, or print its `ssh` argv with `--json`.
     ///
     /// Without `--json` this process becomes `ssh`, whether or not standard
     /// input is a terminal, so the exit code is `ssh`'s own — the remote
     /// shell's, or 255 when `ssh` could not connect — and not one of
     /// spacedeck's 0–4. Under `--json` nothing runs.
-    Shell(session_cmds::ShellArgs),
+    Shell(ShellArgs),
     /// What was run against the fleet, newest first.
     History(HistoryArgs),
     /// Which verbs have been used lately, if counting is enabled.
@@ -140,7 +147,7 @@ pub(super) enum Command {
     /// Slot-hours per manifest, actor or host, as the drain client saw them.
     Ledger(LedgerArgs),
     /// Explain this machine: configuration, state, agent, trail, hosts.
-    Doctor(doctor::DoctorArgs),
+    Doctor(DoctorArgs),
     /// Send the wake-on-LAN packet to hosts that have a `mac`.
     Wake(WakeArgs),
     /// Describe this command line as one JSON document.
@@ -262,7 +269,7 @@ pub(super) struct CompletionsArgs {
     /// from `~/.bashrc`; for zsh, write it to a file named `_spacedeck` on
     /// `$fpath`.
     #[arg(value_name = "SHELL")]
-    pub(super) shell: clap_complete::Shell,
+    pub(super) shell: Shell,
 }
 
 impl Command {
@@ -288,13 +295,13 @@ impl Command {
             Self::Serve(_) => "serve",
             Self::Watch(_) => "watch",
             Self::Workflow(sub) => match sub {
-                workflow_cmds::WorkflowCommand::Query(_) => "workflow query",
-                workflow_cmds::WorkflowCommand::Acquire(_) => "workflow acquire",
-                workflow_cmds::WorkflowCommand::Renew(_) => "workflow renew",
-                workflow_cmds::WorkflowCommand::Fence(_) => "workflow fence",
-                workflow_cmds::WorkflowCommand::Release(_) => "workflow release",
-                workflow_cmds::WorkflowCommand::Submit(_) => "workflow submit",
-                workflow_cmds::WorkflowCommand::Copy(_) => "workflow copy",
+                WorkflowCommand::Query(_) => "workflow query",
+                WorkflowCommand::Acquire(_) => "workflow acquire",
+                WorkflowCommand::Renew(_) => "workflow renew",
+                WorkflowCommand::Fence(_) => "workflow fence",
+                WorkflowCommand::Release(_) => "workflow release",
+                WorkflowCommand::Submit(_) => "workflow submit",
+                WorkflowCommand::Copy(_) => "workflow copy",
             },
             Self::Sessions(_) => "sessions",
             Self::Peek(_) => "peek",
@@ -480,7 +487,7 @@ pub(super) struct RunArgs {
     ///
     /// With `--script` the line carries the host set and nothing after it.
     #[arg(long, value_name = "FILE")]
-    pub(super) script: Option<std::path::PathBuf>,
+    pub(super) script: Option<PathBuf>,
 
     /// Carry a variable from this environment to the job, by name.
     ///
@@ -543,9 +550,7 @@ impl RunArgs {
 
     /// The `--pick` options, or `None` without `--pick`. A malformed value is
     /// `invalid_arguments`, refused before any host is contacted.
-    pub(super) fn pick_options(
-        &self,
-    ) -> Result<Option<spacedeck::schedule::PickOptions>, CliError> {
+    pub(super) fn pick_options(&self) -> Result<Option<PickOptions>, CliError> {
         use spacedeck::manifest::{PlacementPolicy, Prefer, Unattended};
 
         if !self.pick {
@@ -554,19 +559,19 @@ impl RunArgs {
         let window = self
             .window
             .as_deref()
-            .map(parse_window)
+            .map(super::parse_window)
             .transpose()
-            .map_err(invalid_arguments)?;
+            .map_err(super::invalid_arguments)?;
         let min_disk_kib = self
             .min_disk_avail
             .as_deref()
             .map(|raw| {
-                spacedeck::manifest::parse_size_kib(raw).ok_or_else(|| {
+                manifest::parse_size_kib(raw).ok_or_else(|| {
                     format!("--min-disk-avail {raw:?} is not a size such as 200G or 512M")
                 })
             })
             .transpose()
-            .map_err(invalid_arguments)?;
+            .map_err(super::invalid_arguments)?;
         let prefer = self.prefer.as_deref().map(|raw| match raw {
             "least-loaded" => Prefer::LeastLoaded,
             "coolest" => Prefer::Coolest,
@@ -574,7 +579,7 @@ impl RunArgs {
             // clap admits only the four names.
             _ => Prefer::MostDisk,
         });
-        Ok(Some(spacedeck::schedule::PickOptions {
+        Ok(Some(PickOptions {
             window,
             policy: PlacementPolicy {
                 min_disk_kib,
@@ -620,7 +625,7 @@ impl RunArgs {
             // exactly what closes: a command that starts with a
             // dash says so with `--`.
             Some(word) if word.starts_with('-') => {
-                return Err(dash_command_refusal(word, set));
+                return Err(super::dash_command_refusal(word, set));
             }
             _ => argv,
         };
@@ -656,14 +661,14 @@ impl RunArgs {
         }
         let text = if path.as_os_str() == "-" {
             let mut text = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            Read::read_to_string(&mut io::stdin(), &mut text)
                 .map_err(|e| format!("could not read the script from standard input: {e}"))?;
             text
         } else {
-            std::fs::read_to_string(path)
+            fs::read_to_string(path)
                 .map_err(|e| format!("could not read {}: {e}", path.display()))?
         };
-        if let Some(why) = spacedeck::render::body_refusal(&text) {
+        if let Some(why) = render::body_refusal(&text) {
             let source = if path.as_os_str() == "-" {
                 "standard input".to_owned()
             } else {
@@ -731,7 +736,7 @@ pub(super) struct ServeArgs {
     /// Build one with `cargo dev build-cockpit`. Without it the page says so
     /// and points at `tui --remote`, which is the same views over the same API.
     #[arg(long, value_name = "DIR")]
-    pub(super) cockpit: Option<std::path::PathBuf>,
+    pub(super) cockpit: Option<PathBuf>,
 
     /// A browser origin admitted to `/mcp` beside this server's own.
     ///
@@ -741,7 +746,7 @@ pub(super) struct ServeArgs {
     /// it here, as in `https://deck.example`. Repeat for more than one. A
     /// client that sends no `Origin`, as the MCP SDKs do, needs none.
     #[arg(long = "mcp-origin", value_name = "ORIGIN")]
-    pub(super) mcp_origins: Vec<spacedeck_server::http::McpOrigin>,
+    pub(super) mcp_origins: Vec<McpOrigin>,
 
     /// Bind to a public address anyway.
     ///
@@ -965,7 +970,7 @@ pub(super) enum ConfigCommand {
     Init {
         /// Where to read SSH configuration from.
         #[arg(long, value_name = "PATH")]
-        ssh_config: Option<std::path::PathBuf>,
+        ssh_config: Option<PathBuf>,
 
         /// Write the proposal to the configuration path instead of printing it.
         ///
@@ -977,5 +982,5 @@ pub(super) enum ConfigCommand {
         write: bool,
     },
     /// Scan the complete legacy token authority set and print a read-only migration plan.
-    TokenMigrationPlan(migration_cmds::MigrationArgs),
+    TokenMigrationPlan(MigrationArgs),
 }

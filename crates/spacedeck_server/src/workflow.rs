@@ -17,10 +17,23 @@ use spacedeck::audit::AuditEntry;
 use spacedeck::contract::Summary;
 use spacedeck::job::JobId;
 use spacedeck::manifest::RenderedCommand;
-use spacedeck::workflow::{self, Acquire, Context, Lease, Response, WorkflowError};
+use spacedeck::workflow;
+use spacedeck::workflow::{Acquire, Context, Lease, Response, WorkflowError};
 
-use crate::answers;
-use crate::state::{Gate, Spacedeck};
+use crate::answers::Gated;
+use crate::state::{FaceError, Gate, Spacedeck};
+use crate::{answers, mcp, state};
+use spacedeck::contract::ErrorCode;
+use spacedeck::env::SecretEnvironment;
+use spacedeck::jobs::SubmitRequest;
+use spacedeck::sync::{
+    Direction, SyncCancellation, SyncError, SyncProfile, Transfer, TransferOutcome,
+};
+use spacedeck::transport::TransportError;
+use spacedeck::{launch, paths, schedule, sync};
+use std::collections::BTreeMap;
+use std::{fs, slice};
+use tokio::time;
 
 /// The advertised target workflow protocol capability.
 pub const CAPABILITY: &str = workflow::SCHEMA;
@@ -101,7 +114,7 @@ pub struct SubmitArgs {
     pub external_work: bool,
     /// Explicit values delivered through the existing private stdin protocol.
     #[serde(default)]
-    pub env: spacedeck::env::SecretEnvironment,
+    pub env: SecretEnvironment,
     /// Preview and mint a confirmation token without launching a job.
     #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
@@ -242,7 +255,7 @@ pub async fn query(deck: &Spacedeck, args: QueryArgs) -> Result<Json<QueryAnswer
 pub async fn control(
     deck: &Spacedeck,
     args: ControlArgs,
-) -> Result<Json<crate::answers::Gated<ControlAnswer>>, ErrorData> {
+) -> Result<Json<Gated<ControlAnswer>>, ErrorData> {
     let host = deck.workflow_exec_host(&args.host)?;
     let action = args.action.as_str();
     let ControlInputs {
@@ -349,16 +362,12 @@ pub async fn control(
 pub async fn submit(
     deck: &Spacedeck,
     args: SubmitArgs,
-) -> Result<Json<crate::answers::Gated<SubmitAnswer>>, ErrorData> {
+) -> Result<Json<Gated<SubmitAnswer>>, ErrorData> {
     let host = deck.workflow_context_host(&args.context)?;
     // A stage is new work: outside the host's own window it neither runs nor
     // plans, whatever lease it carries.
-    if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(&host)) {
-        return Err(crate::state::FaceError::coded(
-            spacedeck::contract::ErrorCode::NoEligibleHost,
-            refusal,
-        )
-        .into());
+    if let Some(refusal) = schedule::window_refusal_now(slice::from_ref(&host)) {
+        return Err(FaceError::coded(ErrorCode::NoEligibleHost, refusal).into());
     }
     let guarded_argv = workflow::guarded_argv_with_external_work(
         &args.context,
@@ -375,11 +384,11 @@ pub async fn submit(
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
     let names = vec![host.name.clone()];
     let summary = format!("workflow submit stage {:?} on {}", args.stage, host.name);
-    let environment = args
+    let environment: BTreeMap<_, _> = args
         .env
         .iter()
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .collect();
     let payload = json!({
         "kind": "workflow_submit",
         "host": host.name.clone(),
@@ -410,7 +419,7 @@ pub async fn submit(
         return Ok(Json(answers::Gated::Plan(plan)));
     }
 
-    let request = spacedeck::jobs::SubmitRequest {
+    let request = SubmitRequest {
         command: RenderedCommand::Argv(args.argv.clone()),
         cwd: None,
         env: environment,
@@ -419,12 +428,12 @@ pub async fn submit(
         run_id: None,
         gang_id: None,
         rank: None,
-        axes: std::collections::BTreeMap::new(),
+        axes: BTreeMap::new(),
         workflow: Some(args.context.clone()),
         workflow_stage: Some(args.stage.clone()),
         workflow_external_work: args.external_work,
         slots: 0,
-        log_cap_bytes: spacedeck::launch::DEFAULT_LOG_CAP_BYTES,
+        log_cap_bytes: launch::DEFAULT_LOG_CAP_BYTES,
         memory_max_bytes: None,
         allow_degraded: false,
         max_tenants: Some(deck.config().limits.max_tenants),
@@ -434,7 +443,7 @@ pub async fn submit(
         .job_client()
         .submit(&host, &request)
         .await
-        .map_err(|error| ErrorData::from(crate::state::coordinated_job_client_error(error)))?;
+        .map_err(|error| ErrorData::from(state::coordinated_job_client_error(error)))?;
     deck.record(
         &AuditEntry::new(deck.face(), "workflow_submit")
             .on(&host.name)
@@ -457,10 +466,7 @@ pub async fn submit(
 /// Returns an MCP refusal when the configured profile, source, destination, or
 /// workflow context is invalid; transfer failures are returned as MCP internal
 /// errors with the remote state left explicit when cancellation is uncertain.
-pub async fn copy(
-    deck: &Spacedeck,
-    args: CopyArgs,
-) -> Result<Json<crate::answers::Gated<CopyAnswer>>, ErrorData> {
+pub async fn copy(deck: &Spacedeck, args: CopyArgs) -> Result<Json<Gated<CopyAnswer>>, ErrorData> {
     let prepare_deck = deck.clone();
     let prepare_args = args.clone();
     let PreparedCopy {
@@ -561,18 +567,18 @@ async fn execute_copy(
     deck: &Spacedeck,
     host: &spacedeck::Host,
     args: &CopyArgs,
-    transfer: &spacedeck::sync::Transfer,
+    transfer: &Transfer,
     timeout: Duration,
-) -> Result<spacedeck::sync::TransferOutcome, ErrorData> {
-    let cancellation = spacedeck::sync::SyncCancellation::new();
+) -> Result<TransferOutcome, ErrorData> {
+    let cancellation = SyncCancellation::new();
     let transfers = [transfer.clone()];
-    let operation = spacedeck::sync::execute_all_with_cancel(&transfers, &[], 1, &cancellation);
+    let operation = sync::execute_all_with_cancel(&transfers, &[], 1, &cancellation);
     tokio::pin!(operation);
     let outcomes = tokio::select! {
         result = &mut operation => result,
-        () = tokio::time::sleep(timeout) => {
+        () = time::sleep(timeout) => {
             cancellation.cancel();
-            let cleanup = tokio::time::timeout(COPY_CLEANUP_TIMEOUT, &mut operation).await;
+            let cleanup = time::timeout(COPY_CLEANUP_TIMEOUT, &mut operation).await;
             let detail = match cleanup {
                 Ok(Ok(_)) => "; cancellation cleanup completed".to_owned(),
                 Ok(Err(error)) => format!("; cancellation cleanup reported {error}"),
@@ -611,18 +617,18 @@ async fn execute_copy(
 
 struct PreparedCopy {
     host: spacedeck::Host,
-    profile: spacedeck::sync::SyncProfile,
-    transfer: spacedeck::sync::Transfer,
+    profile: SyncProfile,
+    transfer: Transfer,
 }
 
 fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, ErrorData> {
     let host = deck.workflow_context_host(&args.context)?;
-    let configured = spacedeck::sync::lookup(&deck.config().sync, &args.profile)
-        .map_err(|error| crate::mcp::profile_lookup_error(&error))?;
+    let configured = sync::lookup(&deck.config().sync, &args.profile)
+        .map_err(|error| mcp::profile_lookup_error(&error))?;
     configured
         .validate(&args.profile)
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-    if configured.direction != spacedeck::sync::Direction::Push {
+    if configured.direction != Direction::Push {
         return Err(ErrorData::invalid_params(
             "workflow_copy requires a configured push profile",
             None,
@@ -680,9 +686,7 @@ fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, Error
     let mut transfer = profile
         .transfer_for_host(&args.profile, &host, false)
         .map_err(|error| match error {
-            spacedeck::sync::SyncError::HostWindowClosed { .. } => {
-                crate::state::transfer_error(&error).into()
-            }
+            SyncError::HostWindowClosed { .. } => state::transfer_error(&error).into(),
             _ => ErrorData::invalid_params(error.to_string(), None),
         })?;
     if host.local {
@@ -866,7 +870,7 @@ fn require_prepared_source(source: &str, roots: &[String]) -> Result<(), ErrorDa
             None,
         ));
     }
-    let metadata = std::fs::symlink_metadata(source_path).map_err(|error| {
+    let metadata = fs::symlink_metadata(source_path).map_err(|error| {
         ErrorData::invalid_params(
             format!("workflow_copy source is unavailable: {error}"),
             None,
@@ -940,7 +944,7 @@ fn is_rsync_daemon_destination(destination: &str) -> bool {
 }
 
 fn expand_local_path(path: &str) -> String {
-    spacedeck::paths::expand_tilde(path)
+    paths::expand_tilde(path)
 }
 
 /// A target refusal is `invalid_params`, with the target's code in `data`,
@@ -965,7 +969,7 @@ fn workflow_error(error: WorkflowError) -> ErrorData {
         WorkflowError::Timeout => ErrorData::internal_error(
             "workflow control timed out; query ownership before retrying",
             Some(json!({
-                "code": spacedeck::contract::ErrorCode::Unreachable,
+                "code": ErrorCode::Unreachable,
                 "retryable": false,
             })),
         ),
@@ -975,14 +979,11 @@ fn workflow_error(error: WorkflowError) -> ErrorData {
 
 /// A workflow call whose host did not answer: `unreachable`, naming the host,
 /// rather than an internal error with no code.
-fn transport_workflow_error(
-    error: &spacedeck::transport::TransportError,
-    retryable: bool,
-) -> ErrorData {
+fn transport_workflow_error(error: &TransportError, retryable: bool) -> ErrorData {
     ErrorData::internal_error(
         error.to_string(),
         Some(json!({
-            "code": spacedeck::contract::ErrorCode::Unreachable,
+            "code": ErrorCode::Unreachable,
             "host": error.host(),
             "retryable": retryable,
         })),

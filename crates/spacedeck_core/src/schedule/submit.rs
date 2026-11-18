@@ -7,13 +7,28 @@ use crate::inventory::Host;
 use crate::jobs::{JobClient, JobClientError};
 
 use super::{
-    ACTIVE_POLL_INTERVAL, Claimed, DrainObserver, DrainOptions, DrainReport,
+    ACTIVE_POLL_INTERVAL, CheckedPlacementRead, Claimed, DrainObserver, DrainOptions, DrainReport,
     EXTERNAL_CAPACITY_REFRESH_INTERVAL, EarlierJob, GangSubmitReport, InitialRunIdentity,
     MatrixAdmission, Prepared, PreparedGang, PreparedSubmission, PruneFailure,
     RunGangAcknowledgementSink, RunMatrixAdmission, SubmitError, SubmitOptions, SubmitReport,
-    Submitted, SubmittedCoordinated, SubmittedSubmission,
+    Submitted, SubmittedCoordinated, SubmittedSubmission, drain_loop, record, resume, retry,
+    run_admission,
 };
-use super::{drain_loop, record, resume, retry, run_admission};
+use crate::env::CapturedEnvironment;
+use crate::gang::{Admission, GangPlan};
+use crate::inventory::Limits;
+use crate::jobs::GangLaunchOptions;
+use crate::jobs::run::CoordinatedRun;
+use crate::run::{RunError, RunId, RunPermitState, RunRecord};
+use crate::token::{
+    AuthorityClaim, AuthorityError, SubmissionAdmission, SubmissionHookPhase, SubmissionRecord,
+    TokenAuthority, TokenIdentity, TokenOwner,
+};
+use crate::{fanout, launch, token};
+use jiff::Timestamp;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+use ulid::Ulid;
 
 /// Resolves the run identity that a submit plan and approval must bind.
 ///
@@ -28,9 +43,9 @@ use super::{drain_loop, record, resume, retry, run_admission};
 pub fn submission_run_id(
     prepared: &PreparedSubmission,
     options: &SubmitOptions,
-) -> Result<crate::run::RunId, SubmitError> {
+) -> Result<RunId, SubmitError> {
     let manifest = prepared.manifest();
-    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let effective_environment = CapturedEnvironment::capture(&options.env_passthrough);
     let fingerprint = record::effective_submission_fingerprint(
         manifest,
         options,
@@ -39,7 +54,7 @@ pub fn submission_run_id(
     )?;
     let token = options.token.as_deref().filter(|token| !token.is_empty());
     if let Some(token) = token {
-        let id = crate::run::RunId::parse(record::submission_identity(
+        let id = RunId::parse(record::submission_identity(
             &manifest.manifest.name,
             prepared.kind(),
             token,
@@ -62,12 +77,12 @@ pub fn submission_run_id(
         .map_err(|error| SubmitError::Fingerprint(error.to_string()))
 }
 
-fn mint_run_id() -> Result<crate::run::RunId, crate::run::RunError> {
+fn mint_run_id() -> Result<RunId, RunError> {
     // Keep the shared `RunId` model free of a randomness dependency. The
     // scheduler is the authority-facing adapter and mints independent
     // untokened submissions from fresh ULID entropy.
-    let entropy = ulid::Ulid::generate().to_bytes();
-    crate::run::RunId::parse(crate::token::fingerprint_fields(&[(
+    let entropy = Ulid::generate().to_bytes();
+    RunId::parse(token::fingerprint_fields(&[(
         "independent-manifest-run",
         &entropy,
     )]))
@@ -75,10 +90,10 @@ fn mint_run_id() -> Result<crate::run::RunId, crate::run::RunError> {
 
 /// The client clock a submit judges host windows and reservations on: the
 /// caller's injected one, or the real clock.
-fn submit_now(options: &SubmitOptions) -> jiff::Timestamp {
+fn submit_now(options: &SubmitOptions) -> Timestamp {
     options
         .wall_clock
-        .map_or_else(jiff::Timestamp::now, |clock| clock())
+        .map_or_else(Timestamp::now, |clock| clock())
 }
 
 /// Reserves an admitted gang's run permits unless one of its hosts is closed
@@ -95,8 +110,8 @@ async fn reserve_open_gang(
     run_admission: &mut RunMatrixAdmission<'_, '_, '_>,
     reservations: &[(String, String, String)],
     hosts: &[Host],
-    plan: &crate::gang::GangPlan,
-    admission: &crate::gang::Admission,
+    plan: &GangPlan,
+    admission: &Admission,
     options: &SubmitOptions,
 ) -> Result<bool, SubmitError> {
     super::placement::gang_may_start(hosts, plan, admission, submit_now(options))?;
@@ -108,7 +123,7 @@ async fn prune_finished_jobs_with_run_authority(
     hosts: &[Host],
     retention_days: u32,
     concurrency: usize,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
 ) -> Vec<PruneFailure> {
     if retention_days == 0 {
@@ -124,7 +139,7 @@ async fn prune_finished_jobs_with_run_authority(
             .prune_with_run_authority(&host, retention_days, Some(authority), inventory)
             .await
     });
-    let results = crate::fanout::buffered(prunes, concurrency.max(1)).await;
+    let results = fanout::buffered(prunes, concurrency.max(1)).await;
     hosts
         .iter()
         .zip(results)
@@ -174,7 +189,7 @@ pub async fn claim_store_and_prune_with_authority(
     client: &JobClient<'_>,
     prepared: &Prepared,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
 ) -> Result<Claimed, SubmitError> {
     let _ = (client, prepared, options, authority, inventory);
@@ -190,7 +205,7 @@ pub async fn submit_manifest_with_authority(
     client: &JobClient<'_>,
     prepared: &Prepared,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     observer: &dyn DrainObserver,
 ) -> Result<Submitted, SubmitError> {
@@ -220,7 +235,7 @@ pub async fn submit_manifest_with_authority_and_hook<F, Fut>(
     client: &JobClient<'_>,
     prepared: &Prepared,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     observer: &dyn DrainObserver,
     before_launch: F,
@@ -280,7 +295,7 @@ pub async fn submit_prepared_with_authority(
     client: &JobClient<'_>,
     prepared: &PreparedSubmission,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     observer: &dyn DrainObserver,
 ) -> Result<SubmittedSubmission, SubmitError> {
@@ -305,7 +320,7 @@ pub async fn submit_prepared_with_run_authority(
     client: &JobClient<'_>,
     prepared: &PreparedSubmission,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     observer: &dyn DrainObserver,
 ) -> Result<SubmittedCoordinated, SubmitError> {
@@ -335,7 +350,7 @@ pub async fn submit_prepared_with_run_authority_and_hook<F, Fut>(
     client: &JobClient<'_>,
     prepared: &PreparedSubmission,
     options: &SubmitOptions,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
     observer: &dyn DrainObserver,
     before_launch: F,
@@ -388,17 +403,17 @@ struct CoordinatedSubmit<'a, 'transport> {
     client: &'a JobClient<'transport>,
     prepared: &'a PreparedSubmission,
     options: &'a SubmitOptions,
-    authority: &'a crate::token::TokenAuthority,
+    authority: &'a TokenAuthority,
     inventory: &'a [Host],
     observer: &'a dyn DrainObserver,
 }
 
 /// A submit's run identity once the authority holds its token.
 struct ClaimedRun {
-    run_id: crate::run::RunId,
+    run_id: RunId,
     /// The caller's options bound to `run_id`.
     run_options: SubmitOptions,
-    effective_environment: crate::env::CapturedEnvironment,
+    effective_environment: CapturedEnvironment,
     fingerprint: String,
     /// When the authority first claimed the token.
     created_at_ms: u64,
@@ -407,13 +422,13 @@ struct ClaimedRun {
 /// A claimed run opened for placement: its sidecar, its durable submission
 /// record, and the token identity and owner that guard that record.
 struct OpenRun {
-    run_id: crate::run::RunId,
+    run_id: RunId,
     run_options: SubmitOptions,
-    effective_environment: crate::env::CapturedEnvironment,
-    run: crate::run::RunRecord,
-    submission: crate::token::SubmissionRecord,
-    identity: crate::token::TokenIdentity,
-    owner: crate::token::TokenOwner,
+    effective_environment: CapturedEnvironment,
+    run: RunRecord,
+    submission: SubmissionRecord,
+    identity: TokenIdentity,
+    owner: TokenOwner,
 }
 
 impl CoordinatedSubmit<'_, '_> {
@@ -422,8 +437,7 @@ impl CoordinatedSubmit<'_, '_> {
         let run_id = submission_run_id(self.prepared, self.options)?;
         let mut run_options = self.options.clone();
         run_options.run_id = Some(run_id.clone());
-        let effective_environment =
-            crate::env::CapturedEnvironment::capture(&self.options.env_passthrough);
+        let effective_environment = CapturedEnvironment::capture(&self.options.env_passthrough);
         let fingerprint = record::effective_submission_fingerprint(
             self.prepared.manifest(),
             self.options,
@@ -453,14 +467,14 @@ impl CoordinatedSubmit<'_, '_> {
     async fn refuse_legacy_submission_record(
         &self,
         raw_token: &str,
-        run_id: &crate::run::RunId,
+        run_id: &RunId,
         fingerprint: &str,
     ) -> Result<(), SubmitError> {
         let identity = self
             .authority
             .token(raw_token)
             .map_err(JobClientError::Authority)?;
-        let owner = crate::token::TokenOwner::new(run_id.as_str(), Some(fingerprint))
+        let owner = TokenOwner::try_new(run_id.as_str(), Some(fingerprint))
             .map_err(JobClientError::Authority)?;
         if let Some(record) = self
             .client
@@ -480,7 +494,7 @@ impl CoordinatedSubmit<'_, '_> {
     async fn claim_token(
         &self,
         raw_token: String,
-        run_id: &crate::run::RunId,
+        run_id: &RunId,
         fingerprint: &str,
     ) -> Result<u64, SubmitError> {
         let owner = match self
@@ -494,12 +508,11 @@ impl CoordinatedSubmit<'_, '_> {
             )
             .await?
         {
-            crate::token::AuthorityClaim::Won(owner)
-            | crate::token::AuthorityClaim::Existing(owner) => owner,
-            crate::token::AuthorityClaim::Pending | crate::token::AuthorityClaim::Absent => {
+            AuthorityClaim::Won(owner) | AuthorityClaim::Existing(owner) => owner,
+            AuthorityClaim::Pending | AuthorityClaim::Absent => {
                 return Err(SubmitError::TokenPending { token: raw_token });
             }
-            crate::token::AuthorityClaim::Conflict { existing, .. } => {
+            AuthorityClaim::Conflict { existing, .. } => {
                 return Err(SubmitError::TokenConflict {
                     token: raw_token,
                     owner: record::owner_display(&existing)?,
@@ -566,9 +579,9 @@ impl CoordinatedSubmit<'_, '_> {
     /// The run sidecar a retry finds, else the one this attempt registers.
     async fn read_or_create_run(
         &self,
-        proposed: crate::run::RunRecord,
-        run_id: &crate::run::RunId,
-    ) -> Result<crate::run::RunRecord, SubmitError> {
+        proposed: RunRecord,
+        run_id: &RunId,
+    ) -> Result<RunRecord, SubmitError> {
         match self
             .client
             .read_run_with_authority(
@@ -592,9 +605,9 @@ impl CoordinatedSubmit<'_, '_> {
     /// can be read back, whoever registered it, and otherwise returned.
     async fn create_run(
         &self,
-        proposed: crate::run::RunRecord,
-        run_id: &crate::run::RunId,
-    ) -> Result<crate::run::RunRecord, SubmitError> {
+        proposed: RunRecord,
+        run_id: &RunId,
+    ) -> Result<RunRecord, SubmitError> {
         match self
             .client
             .create_run_with_authority(
@@ -626,8 +639,8 @@ impl CoordinatedSubmit<'_, '_> {
     /// Refuses a stored run whose immutable identity differs from `proposed`.
     fn validate_retry(
         &self,
-        stored: &crate::jobs::run::CoordinatedRun,
-        proposed: &crate::run::RunRecord,
+        stored: &CoordinatedRun,
+        proposed: &RunRecord,
     ) -> Result<(), SubmitError> {
         retry::validate_coordinated_retry(
             &stored.record,
@@ -652,18 +665,18 @@ impl CoordinatedSubmit<'_, '_> {
         Fut: Future<Output = Result<(), SubmitError>>,
     {
         match open.submission.progress.hook {
-            crate::token::SubmissionHookPhase::Pending => {
-                self.advance_submission(open, crate::token::SubmissionRecord::mark_hook_running)
+            SubmissionHookPhase::Pending => {
+                self.advance_submission(open, SubmissionRecord::mark_hook_running)
                     .await?;
                 before_launch().await?;
-                self.advance_submission(open, crate::token::SubmissionRecord::mark_hook_completed)
+                self.advance_submission(open, SubmissionRecord::mark_hook_completed)
                     .await
             }
-            crate::token::SubmissionHookPhase::Running => Err(SubmitError::RunProgressUnknown {
+            SubmissionHookPhase::Running => Err(SubmitError::RunProgressUnknown {
                 run_id: open.run_id.clone(),
                 detail: "the durable pre-launch hook started but completion is unknown".to_owned(),
             }),
-            crate::token::SubmissionHookPhase::Completed => Ok(()),
+            SubmissionHookPhase::Completed => Ok(()),
         }
     }
 
@@ -672,9 +685,7 @@ impl CoordinatedSubmit<'_, '_> {
     async fn advance_submission(
         &self,
         open: &mut OpenRun,
-        mark: impl FnOnce(
-            &mut crate::token::SubmissionRecord,
-        ) -> Result<(), crate::token::AuthorityError>,
+        mark: impl FnOnce(&mut SubmissionRecord) -> Result<(), AuthorityError>,
     ) -> Result<(), SubmitError> {
         let expected = open.submission.clone();
         mark(&mut open.submission)
@@ -832,11 +843,11 @@ impl CoordinatedSubmit<'_, '_> {
     async fn gang_submission_hosts(
         &self,
         gang: &PreparedGang,
-        run: &crate::run::RunRecord,
+        run: &RunRecord,
     ) -> Result<Vec<Host>, SubmitError> {
         let original_hosts =
             resume::selected_run_candidates(self.client, self.inventory, run, None).await?;
-        let selected_names: std::collections::BTreeSet<&str> =
+        let selected_names: BTreeSet<&str> =
             gang.hosts.iter().map(|host| host.name.as_str()).collect();
         Ok(original_hosts
             .into_iter()
@@ -851,7 +862,7 @@ impl CoordinatedSubmit<'_, '_> {
         gang: &PreparedGang,
         open: &mut OpenRun,
         submission_hosts: &[Host],
-    ) -> Result<crate::gang::Admission, SubmitError> {
+    ) -> Result<Admission, SubmitError> {
         if let Some(token_admission) = open.submission.admission.as_ref() {
             return stored_gang_admission(&open.submission, gang, token_admission, &open.run_id);
         }
@@ -865,15 +876,12 @@ impl CoordinatedSubmit<'_, '_> {
         gang: &PreparedGang,
         open: &mut OpenRun,
         submission_hosts: &[Host],
-    ) -> Result<crate::gang::Admission, SubmitError> {
+    ) -> Result<Admission, SubmitError> {
         // Boxed: the read's future is large, and holding it inline
         // pushed every gang submission future past Clippy's bound.
-        let (room, refused) = Box::pin(super::placement::read_placement_checked(
-            self.client,
-            submission_hosts,
-            None,
-            &[],
-        ))
+        let CheckedPlacementRead { room, refused } = Box::pin(
+            super::placement::read_placement_checked(self.client, submission_hosts, None, &[]),
+        )
         .await;
         refuse_pinned_host_identity(gang, &refused)?;
         let candidates: Vec<(Host, u32)> = room
@@ -911,7 +919,7 @@ impl CoordinatedSubmit<'_, '_> {
         gang: &PreparedGang,
         open: &mut OpenRun,
         submission_hosts: &[Host],
-        admission: crate::gang::Admission,
+        admission: Admission,
         caller_cap: usize,
     ) -> Result<SubmittedSubmission, SubmitError> {
         let created_at_ms = open.run.created_at_ms;
@@ -985,7 +993,7 @@ impl CoordinatedSubmit<'_, '_> {
             admission,
             launched: launched
                 .into_iter()
-                .map(|(rank, host, id, _origin)| (rank, host, id))
+                .map(|rank| (rank.rank, rank.host, rank.job_id))
                 .collect(),
             prune_failed: Vec::new(),
             stored_on: Some(self.authority.locator.clone()),
@@ -994,7 +1002,7 @@ impl CoordinatedSubmit<'_, '_> {
 }
 
 /// The token a submit claims: the caller's, or one internal to the run.
-fn raw_submission_token(options: &SubmitOptions, run_id: &crate::run::RunId) -> String {
+fn raw_submission_token(options: &SubmitOptions, run_id: &RunId) -> String {
     options
         .token
         .as_deref()
@@ -1006,10 +1014,7 @@ fn raw_submission_token(options: &SubmitOptions, run_id: &crate::run::RunId) -> 
 }
 
 /// The authority's submission record answered something it cannot use.
-fn submission_record_protocol(
-    authority: &crate::token::TokenAuthority,
-    error: &crate::token::AuthorityError,
-) -> SubmitError {
+fn submission_record_protocol(authority: &TokenAuthority, error: &AuthorityError) -> SubmitError {
     SubmitError::Client(JobClientError::SubmissionRecordProtocol {
         host: authority.locator.clone(),
         message: error.to_string(),
@@ -1018,7 +1023,7 @@ fn submission_record_protocol(
 
 /// Refuses a caller cap above the run's immutable `persisted` one.
 pub(super) fn refuse_cap_increase(
-    run_id: &crate::run::RunId,
+    run_id: &RunId,
     persisted: usize,
     requested: usize,
 ) -> Result<(), SubmitError> {
@@ -1055,11 +1060,11 @@ fn resolve_matrix_hosts(
 /// A stored gang admission, once its pinned hosts are checked against the
 /// retry's selection.
 fn stored_gang_admission(
-    submission: &crate::token::SubmissionRecord,
+    submission: &SubmissionRecord,
     gang: &PreparedGang,
-    token_admission: &crate::token::SubmissionAdmission,
-    run_id: &crate::run::RunId,
-) -> Result<crate::gang::Admission, SubmitError> {
+    token_admission: &SubmissionAdmission,
+    run_id: &RunId,
+) -> Result<Admission, SubmitError> {
     retry::validate_gang_admission_selection(submission, gang)?;
     record::gang_from_token_admission(token_admission).map_err(|detail| {
         SubmitError::RunProgressUnknown {
@@ -1086,7 +1091,7 @@ pub(super) fn refuse_pinned_host_identity(
 }
 
 /// The gang's limits, with the caller's tenant cap when it is lower.
-fn gang_limits(gang: &PreparedGang, options: &SubmitOptions) -> crate::inventory::Limits {
+fn gang_limits(gang: &PreparedGang, options: &SubmitOptions) -> Limits {
     let mut limits = gang.limits.clone();
     if let Some(max_tenants) = options.max_tenants {
         limits.max_tenants = limits.max_tenants.min(max_tenants);
@@ -1095,10 +1100,7 @@ fn gang_limits(gang: &PreparedGang, options: &SubmitOptions) -> crate::inventory
 }
 
 /// Refuses an admission with no rank, or more ranks than the run cap.
-fn refuse_gang_above_cap(
-    admission: &crate::gang::Admission,
-    cap: usize,
-) -> Result<(), SubmitError> {
+fn refuse_gang_above_cap(admission: &Admission, cap: usize) -> Result<(), SubmitError> {
     if admission.assignments.is_empty() || admission.assignments.len() > cap {
         return Err(SubmitError::GangAdmission(format!(
             "gang has {} ranks but the coordinated run cap is {}",
@@ -1112,12 +1114,12 @@ fn refuse_gang_above_cap(
 /// Refuses to relaunch an admitted rank whose run permit is a released
 /// tombstone.
 fn refuse_released_gang_tombstone(
-    run: &crate::run::RunRecord,
-    admission: &crate::gang::Admission,
-    run_id: &crate::run::RunId,
+    run: &RunRecord,
+    admission: &Admission,
+    run_id: &RunId,
 ) -> Result<(), SubmitError> {
     if run.permits.iter().any(|permit| {
-        permit.state == crate::run::RunPermitState::Released
+        permit.state == RunPermitState::Released
             && admission
                 .assignments
                 .iter()
@@ -1135,8 +1137,8 @@ fn refuse_released_gang_tombstone(
 
 /// One `(member, stable job ID, host)` reservation per admitted rank.
 fn gang_reservations(
-    admission: &crate::gang::Admission,
-    run_id: &crate::run::RunId,
+    admission: &Admission,
+    run_id: &RunId,
     created_at_ms: u64,
 ) -> Vec<(String, String, String)> {
     admission
@@ -1144,7 +1146,7 @@ fn gang_reservations(
         .iter()
         .map(|assignment| {
             let member_id = format!("gang-rank:{}", assignment.rank);
-            let job_id = crate::token::stable_job_id(run_id.as_str(), &member_id, created_at_ms);
+            let job_id = token::stable_job_id(run_id.as_str(), &member_id, created_at_ms);
             (member_id, job_id.to_string(), assignment.host.clone())
         })
         .collect()
@@ -1154,14 +1156,14 @@ fn gang_reservations(
 fn gang_launch_options(
     gang: &PreparedGang,
     options: &SubmitOptions,
-    run_id: &crate::run::RunId,
-) -> crate::jobs::GangLaunchOptions {
-    crate::jobs::GangLaunchOptions {
+    run_id: &RunId,
+) -> GangLaunchOptions {
+    GangLaunchOptions {
         log_cap_bytes: gang
             .manifest
             .manifest
             .log_cap_bytes
-            .unwrap_or(crate::launch::DEFAULT_LOG_CAP_BYTES),
+            .unwrap_or(launch::DEFAULT_LOG_CAP_BYTES),
         memory_max_bytes: gang.manifest.manifest.memory_max_bytes(),
         allow_degraded: options.allow_degraded,
         env_passthrough: options.env_passthrough.clone(),
@@ -1221,7 +1223,7 @@ pub async fn drain_prepared_with_environment(
     prepared: &Prepared,
     options: &SubmitOptions,
     observer: &dyn DrainObserver,
-    effective_environment: &crate::env::CapturedEnvironment,
+    effective_environment: &CapturedEnvironment,
 ) -> Result<DrainReport, JobClientError> {
     let _ = (client, prepared, options, observer, effective_environment);
     Err(JobClientError::RunAuthorityRequired)
@@ -1248,7 +1250,7 @@ pub async fn drain_prepared_with_submission_id_and_environment(
     observer: &dyn DrainObserver,
     submission_id: &str,
     created_at_ms: Option<u64>,
-    effective_environment: &crate::env::CapturedEnvironment,
+    effective_environment: &CapturedEnvironment,
 ) -> Result<DrainReport, JobClientError> {
     let _ = (
         client,
@@ -1273,12 +1275,12 @@ pub(super) async fn drain_prepared_with_earlier(
     observer: &dyn DrainObserver,
     submission_id: &str,
     created_at_ms: Option<u64>,
-    effective_environment: &crate::env::CapturedEnvironment,
+    effective_environment: &CapturedEnvironment,
     admission: Option<&mut dyn MatrixAdmission>,
     earlier: Vec<EarlierJob>,
     observation_hosts: &[Host],
     report_earlier: bool,
-    occupied_wait: Option<std::time::Duration>,
+    occupied_wait: Option<Duration>,
 ) -> Result<DrainReport, JobClientError> {
     Box::pin(drain_loop::drain_with_clock_and_submission_id(
         client,
@@ -1297,7 +1299,7 @@ pub(super) async fn drain_prepared_with_earlier(
         earlier,
         observation_hosts,
         report_earlier,
-        &std::time::Instant::now,
+        &Instant::now,
     ))
     .await
 }
@@ -1349,7 +1351,7 @@ pub(super) fn drain_options(prepared: &Prepared, options: &SubmitOptions) -> Dra
             .manifest
             .manifest
             .log_cap_bytes
-            .unwrap_or(crate::launch::DEFAULT_LOG_CAP_BYTES),
+            .unwrap_or(launch::DEFAULT_LOG_CAP_BYTES),
         memory_max_bytes: prepared.manifest.manifest.memory_max_bytes(),
         poll_interval: ACTIVE_POLL_INTERVAL,
         max_placements: if options.drain_to_completion {
@@ -1386,7 +1388,7 @@ pub async fn submit_gang_with_hook<F, Fut>(
     client: &JobClient<'_>,
     prepared: &PreparedGang,
     options: &SubmitOptions,
-    authority: Option<&crate::token::TokenAuthority>,
+    authority: Option<&TokenAuthority>,
     inventory: &[Host],
     observer: &dyn DrainObserver,
     before_launch: F,

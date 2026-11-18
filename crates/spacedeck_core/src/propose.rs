@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::inventory::Limits;
 use crate::ssh::{JumpSpec, SshConfigDiagnostic, SshConfigEntry, SshConfigFile};
 
 /// The outcome of proposing an inventory from an SSH configuration.
@@ -109,7 +110,7 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     // produced an inventory that refused its own `@all` with no `[limits]`
     // block in the file to edit, so the proposal carries one, commented out,
     // with the size that would admit this fleet.
-    let cap = crate::inventory::Limits::default().max_hosts_per_op;
+    let cap = Limits::default().max_hosts_per_op;
     if accepted > cap {
         let _ = write!(
             out,
@@ -317,6 +318,8 @@ pub fn propose_host_from(parsed: &SshConfigFile, alias: &str) -> Option<Proposal
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::inventory::Inventory;
+    use std::{fs, process};
 
     const CONFIG: &str = "\
 Host edge
@@ -464,15 +467,15 @@ Host queue1
     #[test]
     fn an_included_host_is_proposed_and_a_broken_include_is_said() {
         let dir = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-propose-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("config.d")).unwrap();
-        std::fs::write(
+            .join(format!("spacedeck-propose-{}", process::id()));
+        fs::create_dir_all(dir.join("config.d")).unwrap();
+        fs::write(
             dir.join("config.d/extra"),
             "Host pi\n    HostName 192.0.2.50\n",
         )
         .unwrap();
         let root = dir.join("config");
-        std::fs::write(
+        fs::write(
             &root,
             "Include config.d/*\n\nHost nas\n    HostName 127.0.0.1\n",
         )
@@ -498,25 +501,23 @@ Host queue1
             "{}",
             proposal.rendered
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The one-alias preview finds a host defined in an include, and tags a
     /// bastion the include names, when given the loaded file.
     #[test]
     fn one_alias_is_found_and_tagged_through_an_include() {
-        let dir = spacedeck_test_support::scratch_root().join(format!(
-            "spacedeck-propose-host-from-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(dir.join("config.d")).unwrap();
-        std::fs::write(
+        let dir = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-propose-host-from-{}", process::id()));
+        fs::create_dir_all(dir.join("config.d")).unwrap();
+        fs::write(
             dir.join("config.d/extra"),
             "Host pi\n    HostName 192.0.2.50\n    ProxyJump gate\n",
         )
         .unwrap();
         let root = dir.join("config");
-        std::fs::write(
+        fs::write(
             &root,
             "Include config.d/*\nHost gate\n    HostName 192.0.2.1\n",
         )
@@ -531,7 +532,7 @@ Host queue1
             gate.rendered
         );
         assert!(propose_host_from(&loaded, "nowhere").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A bastion named by another entry's `ProxyJump` is tagged no-exec, so
@@ -645,8 +646,8 @@ Host queue1
         assert!(proposal.rendered.contains("first.example"));
         assert!(!proposal.rendered.contains("second.example"));
         assert_eq!((proposal.accepted, proposal.skipped), (1, 1));
-        let (_, inventory) = crate::inventory::Inventory::from_toml(&proposal.rendered)
-            .expect("the proposal parses as an inventory");
+        let (_, inventory) =
+            Inventory::from_toml(&proposal.rendered).expect("the proposal parses as an inventory");
         assert_eq!(inventory.hosts().len(), 1);
     }
 

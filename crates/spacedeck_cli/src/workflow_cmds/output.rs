@@ -1,14 +1,16 @@
 use serde_json::{Value, json};
 
 use spacedeck::audit::{AuditEntry, Face};
+use spacedeck::contract;
 use spacedeck::contract::Summary;
 use spacedeck::inventory::Host;
+use spacedeck::plan::Plan;
 use spacedeck::workflow::Response;
 
-pub(super) fn print_plan(cli: &crate::Cli, plan: &spacedeck::plan::Plan) {
+pub(super) fn print_plan(cli: &crate::Cli, plan: &Plan) {
     if cli.json {
         print_json(&json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": plan.action,
             "confirmation_required": true,
@@ -31,7 +33,7 @@ pub(super) fn print_plan(cli: &crate::Cli, plan: &spacedeck::plan::Plan) {
 pub(super) fn print_response(cli: &crate::Cli, action: &str, response: &Response) {
     if cli.json {
         print_json(&json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": action,
             "workflow": response,

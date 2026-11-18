@@ -11,7 +11,13 @@ use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::LocalTransport;
 
-use super::schema_check::mismatch;
+use super::{NoArgs, schema_check};
+use crate::answers;
+use crate::answers::{CancelUnreachable, Gated, Sync, SyncResult, TransferResult, Transfers};
+use serde::de::DeserializeOwned;
+use spacedeck::sync::TransferOutcome;
+use std::path::PathBuf;
+use std::{fs, process};
 
 /// Fails with the path of the first mismatch.
 fn assert_matches(tool: &str, answer: &serde_json::Value) {
@@ -21,24 +27,22 @@ fn assert_matches(tool: &str, answer: &serde_json::Value) {
         .and_then(|candidate| candidate.output_schema)
         .unwrap_or_else(|| panic!("{tool} publishes no outputSchema"));
     let schema = serde_json::Value::Object((*schema).clone());
-    if let Some(reason) = mismatch(&schema, &schema, answer, "$") {
+    if let Some(reason) = schema_check::mismatch(&schema, &schema, answer, "$") {
         panic!("{tool}: {reason}\n{answer}");
     }
 }
 
-fn args<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Parameters<T> {
+fn args<T: DeserializeOwned>(value: serde_json::Value) -> Parameters<T> {
     Parameters(serde_json::from_value(value).unwrap())
 }
 
 /// One host that runs commands on this machine and one that never
 /// answers, with an audit log so a run can be replayed.
-fn deck(name: &str) -> (super::Spacedeck, std::path::PathBuf) {
-    let base = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-answer-schema-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
+fn deck(name: &str) -> (super::Spacedeck, PathBuf) {
+    let base = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-answer-schema-{name}-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
     let text = format!(
         "[hosts.h1]\naddr = \"h1\"\nstate_root = {:?}\n\n[hosts.down]\naddr = \"down\"\n",
         base.join("h1").to_string_lossy()
@@ -134,11 +138,7 @@ async fn executed_answers_match_the_schema_their_tool_publishes() {
         .unwrap()
         .0;
     assert_matches("ping", &serde_json::to_value(&ping).unwrap());
-    let plans = deck
-        .plans_list(Parameters(super::NoArgs {}))
-        .await
-        .unwrap()
-        .0;
+    let plans = deck.plans_list(Parameters(NoArgs {})).await.unwrap().0;
     assert_matches("plans_list", &serde_json::to_value(&plans).unwrap());
     let plan = deck
         .run(args(
@@ -149,7 +149,7 @@ async fn executed_answers_match_the_schema_their_tool_publishes() {
         .0;
     assert_matches("run", &serde_json::to_value(&plan).unwrap());
 
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// A partial cancel, as the tool's own answer builder makes it: rows
@@ -159,14 +159,14 @@ async fn a_partial_cancel_matches_its_schema() {
     let (_deck, base) = deck("cancel");
     let partial = super::cancel_answer(
         Vec::new(),
-        vec![crate::answers::CancelUnreachable {
+        vec![CancelUnreachable {
             host: "down".to_owned(),
             error: "could not reach down".to_owned(),
             retryable: true,
         }],
     );
     assert_matches("job_cancel", &serde_json::to_value(&partial).unwrap());
-    let _ = std::fs::remove_dir_all(base);
+    let _ = fs::remove_dir_all(base);
 }
 
 /// The static half of R3-S1: a field that is omitted when empty must also
@@ -204,7 +204,7 @@ fn no_answer_field_is_skipped_without_a_default() {
 /// with, so the rows are built by the same helpers the tools use.
 #[test]
 fn sync_and_transfer_answers_match_their_schemas() {
-    let outcome = |exit: i32, stderr: &str| spacedeck::sync::TransferOutcome {
+    let outcome = |exit: i32, stderr: &str| TransferOutcome {
         host: "a".to_owned(),
         exit,
         stdout: String::new(),
@@ -217,11 +217,11 @@ fn sync_and_transfer_answers_match_their_schemas() {
         outcome(23, "rsync: some files vanished"),
         outcome(255, "ssh: connect to host a port 22: Connection refused\n"),
     ];
-    let results: Vec<crate::answers::SyncResult> = outcomes
+    let results: Vec<SyncResult> = outcomes
         .iter()
         .map(|outcome| {
             let (status, error, retryable) = super::transfer_verdict(outcome);
-            crate::answers::SyncResult {
+            SyncResult {
                 host: outcome.host.clone(),
                 ok: outcome.ok(),
                 status,
@@ -234,8 +234,8 @@ fn sync_and_transfer_answers_match_their_schemas() {
         })
         .collect();
     let summary = super::sync_counts(&outcomes);
-    let sync = crate::answers::Gated::Done(crate::answers::Sync {
-        schema: crate::answers::schema(),
+    let sync = Gated::Done(Sync {
+        schema: answers::schema(),
         ok: summary.failed == 0,
         profile: "dots".to_owned(),
         direction: "push".to_owned(),
@@ -244,15 +244,15 @@ fn sync_and_transfer_answers_match_their_schemas() {
         summary,
     });
     assert_matches("sync", &serde_json::to_value(&sync).unwrap());
-    let transfers = crate::answers::Gated::Done(crate::answers::Transfers {
-        schema: crate::answers::schema(),
+    let transfers = Gated::Done(Transfers {
+        schema: answers::schema(),
         ok: false,
         direction: "push".to_owned(),
         transfers: outcomes
             .iter()
             .map(|outcome| {
                 let (status, error, retryable) = super::transfer_verdict(outcome);
-                crate::answers::TransferResult {
+                TransferResult {
                     host: outcome.host.clone(),
                     ok: outcome.ok(),
                     status,

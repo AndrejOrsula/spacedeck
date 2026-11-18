@@ -42,8 +42,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Json, Router, routing};
 use serde::Deserialize;
 use serde_json::json;
 use spacedeck::audit::{AuditEntry, Face};
@@ -51,8 +50,67 @@ use spacedeck::job::JobId;
 
 use crate::state::{FaceError, Grant, Spacedeck};
 
-pub mod origin;
-pub use origin::McpOrigin;
+use crate::answers::{Capabilities, CapabilitiesFeatures, Ping};
+#[cfg(feature = "mcp-http")]
+use crate::mcp_sessions;
+use crate::requests::{
+    ConfigCheckArgs, CopyArgs, DoctorArgs, FetchArgs, FreeSlotsArgs, GpusIdleArgs, HistoryArgs,
+    JobCancelArgs, JobStatusArgs, LedgerArgs, LedgerBy, ListSessionsArgs, NoArgs, PeekBackend,
+    PeekSessionArgs, PlansRevokeArgs, ReplayArgs, ResumeArgs, SubmitArgs, SyncArgs, WakeArgs,
+};
+use crate::state::{FaceErrorKind, PickKeys, RunTargets};
+use crate::watch::{WatchStartAnswer, WatchStartRequest};
+use crate::{answers, mcp_origin, state, watch};
+use axum::body::Bytes;
+use axum::extract::ConnectInfo;
+use axum::extract::ws::{CloseCode, CloseFrame, Message, Utf8Bytes, WebSocket, close_code};
+#[cfg(feature = "mcp-http")]
+use axum::http::uri::Authority;
+use axum::http::{HeaderName, HeaderValue, header};
+use axum::middleware::Next;
+use axum::{Extension, body, extract, http, middleware};
+use futures::Sink;
+use hyper::body as hyper_body;
+use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+pub use mcp_origin::McpOrigin;
+#[cfg(feature = "mcp-http")]
+use rmcp::transport::streamable_http_server::tower::StreamableHttpServerConfig;
+use serde::de::{DeserializeOwned, MapAccess, Visitor};
+use serde::{Deserializer, Serialize, de};
+use sha2::Sha256;
+use spacedeck::contract::{Envelope, ErrorCode, StreamEvent, Summary};
+use spacedeck::env::SecretEnvironment;
+use spacedeck::launch::PollScope;
+use spacedeck::listing::{JobRecord, Retention, UnreachableHost};
+use spacedeck::manifest::{Prefer, Unattended, Window};
+use spacedeck::ops::{JobLookupEvidence, ReadBounds};
+use spacedeck::schedule::{Exclusion, Pick};
+use spacedeck::transport::Transport;
+use spacedeck::{contract, exec, jobs, listing, ops, schedule, transport};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fmt::Formatter;
+use std::future::Future;
+use std::io::{ErrorKind, Write};
+use std::net::{IpAddr, Ipv6Addr};
+use std::path::PathBuf;
+use std::pin::Pin;
+#[cfg(feature = "mcp-http")]
+use std::sync;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Mutex, OnceLock, atomic};
+use std::task::Poll;
+use std::time::Duration;
+use std::{error, fmt, io, task};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, mpsc, watch as tokio_watch};
+use tokio::time;
+use tokio::time::Sleep;
+use tower_http::services::ServeFile;
+use tower_http::set_header::SetResponseHeaderLayer;
 
 /// How the listener is configured.
 #[derive(Debug, Clone)]
@@ -77,7 +135,7 @@ pub struct ServeOptions {
     /// Served beside the compiled-in shell rather than instead of it: the shell
     /// is what tells a visitor the bundle is absent, and it has to keep working
     /// when it is.
-    pub cockpit_dir: Option<std::path::PathBuf>,
+    pub cockpit_dir: Option<PathBuf>,
     /// Browser origins admitted to `/mcp` beside the listener's own.
     ///
     /// Needed only behind a proxy that rewrites `Host`; a client that sends no
@@ -138,7 +196,7 @@ pub enum ServeError {
 #[must_use]
 pub fn is_private(addr: &SocketAddr) -> bool {
     match addr.ip() {
-        std::net::IpAddr::V4(v4) => {
+        IpAddr::V4(v4) => {
             let octets = v4.octets();
             // Carrier-grade NAT is 100.64.0.0/**10**, which is where a Tailscale
             // address lives — not 100.0.0.0/8. Testing only the first octet, as
@@ -148,7 +206,7 @@ pub fn is_private(addr: &SocketAddr) -> bool {
             let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
             v4.is_loopback() || v4.is_private() || v4.is_link_local() || cgnat
         }
-        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
 }
 
@@ -172,8 +230,8 @@ pub fn secrets_match(offered: &str, expected: &str) -> bool {
     // timing. The digests are always 32 bytes; hashing costs time in each
     // input's own length, the offered one the caller's and the expected one
     // the same on every request, so no choice of input reveals it.
-    let offered = sha2::Sha256::digest(offered.as_bytes());
-    let expected = sha2::Sha256::digest(expected.as_bytes());
+    let offered = Sha256::digest(offered.as_bytes());
+    let expected = Sha256::digest(expected.as_bytes());
     // Fold every byte into one accumulator, so the loop runs the same number of
     // times whatever the input. An early `return false` on the first mismatch
     // turns the token into something guessable one byte at a time.
@@ -198,13 +256,13 @@ struct Api {
     /// and the socket exists before it does. Unbounded, that is an accepted
     /// connection and a task per caller for the length of the deadline, for
     /// anyone who can reach the port. Bounded, it is a queue with a ceiling.
-    unauthenticated_sockets: Arc<std::sync::atomic::AtomicUsize>,
+    unauthenticated_sockets: Arc<AtomicUsize>,
     /// How many event streams have completed authentication and are active.
     ///
     /// This is separate from the pre-authentication ceiling: a browser must
     /// first upgrade before it can send its token, while a client that can set
     /// headers can be admitted or refused at the HTTP boundary.
-    authenticated_sockets: Arc<std::sync::atomic::AtomicUsize>,
+    authenticated_sockets: Arc<AtomicUsize>,
     /// Each peer address's share of the pre-authentication queue.
     pending_peers: PeerSlots,
 }
@@ -217,20 +275,20 @@ impl IntoResponse for FaceError {
             // internal error. The code is the structured contract;
             // flattening it to 500 makes a retryable unavailable fleet look
             // like a broken server.
-            spacedeck::contract::ErrorCode::Unreachable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Unreachable => StatusCode::SERVICE_UNAVAILABLE,
             // What was asked for is not there: the catalog's own word for it
             // is "HTTP 404", and a missing sync profile, replay record or job
             // answered 400 beside a `not_found` code.
-            spacedeck::contract::ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::NotFound => StatusCode::NOT_FOUND,
             _ => match self.kind {
-                crate::state::FaceErrorKind::Refused => StatusCode::BAD_REQUEST,
-                crate::state::FaceErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+                FaceErrorKind::Refused => StatusCode::BAD_REQUEST,
+                FaceErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             },
         };
         let mut body = serde_json::Map::from_iter([
             (
                 "schema".to_owned(),
-                serde_json::Value::String(spacedeck::contract::SCHEMA.to_owned()),
+                serde_json::Value::String(contract::SCHEMA.to_owned()),
             ),
             ("ok".to_owned(), serde_json::Value::Bool(false)),
             (
@@ -270,7 +328,7 @@ fn authorised(headers: &HeaderMap, api: &Api) -> Result<Grant, Box<Response>> {
             (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
-                    "schema": spacedeck::contract::SCHEMA,
+                    "schema": contract::SCHEMA,
                     "ok": false,
                     // Listener codes beside the operation catalog:
                     // every refusal on this face carries one, and these three
@@ -299,7 +357,7 @@ fn authorised_to_mutate(headers: &HeaderMap, api: &Api) -> Result<(), Box<Respon
         (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "ok": false,
                 // The word the MCP face already sends in `data.code` for the
                 // same refusal.
@@ -329,7 +387,7 @@ fn bearer_token(value: &str) -> Option<&str> {
 /// constant-time.
 fn grant_of(headers: &HeaderMap, api: &Api) -> Option<Grant> {
     let offered = headers
-        .get(axum::http::header::AUTHORIZATION)
+        .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(bearer_token)
         .unwrap_or("");
@@ -422,20 +480,20 @@ impl From<FreeQueryInput> for FreeQuery {
 impl<'de> Deserialize<'de> for FreeQueryInput {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         struct FreeQueryVisitor;
 
-        impl<'de> serde::de::Visitor<'de> for FreeQueryVisitor {
+        impl<'de> Visitor<'de> for FreeQueryVisitor {
             type Value = FreeQueryInput;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
                 formatter.write_str("free-capacity query parameters")
             }
 
             fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
             where
-                M: serde::de::MapAccess<'de>,
+                M: MapAccess<'de>,
             {
                 let mut hosts = None;
                 let mut hosts_seen = false;
@@ -447,7 +505,7 @@ impl<'de> Deserialize<'de> for FreeQueryInput {
                     match key.as_str() {
                         "hosts" | "on" => {
                             if hosts_seen {
-                                return Err(serde::de::Error::duplicate_field("hosts"));
+                                return Err(de::Error::duplicate_field("hosts"));
                             }
                             hosts_seen = true;
                             hosts = Some(map.next_value()?);
@@ -458,13 +516,13 @@ impl<'de> Deserialize<'de> for FreeQueryInput {
                         }
                         "min_free_mem_mb" => {
                             if min_free_mem_seen {
-                                return Err(serde::de::Error::duplicate_field("min_free_mem_mb"));
+                                return Err(de::Error::duplicate_field("min_free_mem_mb"));
                             }
                             min_free_mem_seen = true;
                             min_free_mem_mb = Some(map.next_value()?);
                         }
                         _ => {
-                            return Err(serde::de::Error::unknown_field(
+                            return Err(de::Error::unknown_field(
                                 &key,
                                 &["hosts", "on", "require", "min_free_mem_mb"],
                             ));
@@ -544,7 +602,7 @@ struct RunBody {
     /// Explicit secret environment values delivered on stdin. The server does
     /// not look up these names in its own environment.
     #[serde(default)]
-    env: spacedeck::env::SecretEnvironment,
+    env: SecretEnvironment,
     /// Preview and mint a confirmation token without running anything.
     #[serde(alias = "plan_only")]
     plan: Option<bool>,
@@ -553,18 +611,18 @@ struct RunBody {
     pick: Option<bool>,
     /// With `pick`, the manifest window `{tz, open, close}` and optional
     /// `all_day` weekdays, open in addition to the daily hours.
-    window: Option<spacedeck::manifest::Window>,
+    window: Option<Window>,
     /// With `pick`, the free-disk floor where the command runs, as `200G`.
     min_disk_avail: Option<String>,
     /// With `pick`, the foreign-session rule, as a manifest's `{idle_hours}`.
-    unattended: Option<spacedeck::manifest::Unattended>,
+    unattended: Option<Unattended>,
     /// With `pick`, which of equally free hosts to take.
-    prefer: Option<spacedeck::manifest::Prefer>,
+    prefer: Option<Prefer>,
 }
 
 impl RunBody {
     /// The `pick` keys, as the shared run path reads them.
-    fn pick_keys(&self) -> crate::state::PickKeys<'_> {
+    fn pick_keys(&self) -> PickKeys<'_> {
         crate::state::PickKeys {
             pick: self.pick,
             window: self.window.as_ref(),
@@ -592,7 +650,7 @@ struct SessionsQuery {
 #[serde(deny_unknown_fields)]
 struct PeekQuery {
     /// `tmux` or `zellij`, when one name exists in both.
-    backend: Option<crate::requests::PeekBackend>,
+    backend: Option<PeekBackend>,
     /// How many lines of the pane to return. Defaults to 200.
     lines: Option<u32>,
 }
@@ -606,7 +664,7 @@ struct PeekIdentityQuery {
     /// Literal session name.
     session: String,
     /// `tmux` or `zellij`, when one name exists in both.
-    backend: Option<crate::requests::PeekBackend>,
+    backend: Option<PeekBackend>,
     /// How many lines of the pane to return. Defaults to 200.
     lines: Option<u32>,
 }
@@ -634,7 +692,7 @@ struct LedgerQuery {
     /// How many days back to total. Defaults to 30.
     days: Option<u32>,
     /// `manifest`, `actor` or `host`. Defaults to `manifest`.
-    by: Option<crate::requests::LedgerBy>,
+    by: Option<LedgerBy>,
 }
 
 /// Query parameters for the idle read.
@@ -873,7 +931,7 @@ const SHELL_DIGEST: u64 = shell_digest(&[
 
 /// The service worker as served: its cache is named for this build.
 fn service_worker() -> &'static str {
-    static WORKER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static WORKER: OnceLock<String> = OnceLock::new();
     WORKER.get_or_init(|| {
         SERVICE_WORKER_SOURCE.replace(
             SHELL_BUILD_PLACEHOLDER,
@@ -890,19 +948,18 @@ fn service_worker() -> &'static str {
 /// the page and the bundle were reused on heuristic freshness, and an upgraded
 /// server could meet an old page with a new bundle — two files that share
 /// element ids, event names and the token hand-off.
-const SHELL_CACHE_CONTROL: (axum::http::HeaderName, &str) =
-    (axum::http::header::CACHE_CONTROL, "no-cache");
+const SHELL_CACHE_CONTROL: (HeaderName, &str) = (header::CACHE_CONTROL, "no-cache");
 
 /// An opaque, strong validator for one compiled-in shell asset.
 ///
 /// The value is derived from the bytes rather than the route or package
 /// version, so aliases with identical representations share a validator and a
 /// changed asset cannot answer a conditional request with an old body.
-fn shell_etag(body: &[u8]) -> axum::http::HeaderValue {
+fn shell_etag(body: &[u8]) -> HeaderValue {
     let digest = shell_digest(&[body]);
-    match axum::http::HeaderValue::try_from(format!("\"{digest:016x}\"")) {
+    match HeaderValue::try_from(format!("\"{digest:016x}\"")) {
         Ok(value) => value,
-        Err(_) => axum::http::HeaderValue::from_static("\"0\""),
+        Err(_) => HeaderValue::from_static("\"0\""),
     }
 }
 
@@ -911,7 +968,7 @@ fn shell_etag(body: &[u8]) -> axum::http::HeaderValue {
 /// GET and HEAD use weak comparison: a `W/` validator, a comma-separated list
 /// and `*` all have the HTTP meaning browsers expect. Commas inside a quoted
 /// opaque tag are retained, matching `tower-http`'s disk-serving path.
-fn if_none_match_matches(value: &axum::http::HeaderValue, etag: &axum::http::HeaderValue) -> bool {
+fn if_none_match_matches(value: &HeaderValue, etag: &HeaderValue) -> bool {
     let bytes = value.as_bytes();
     if trim_ows(bytes) == b"*" {
         return true;
@@ -963,16 +1020,16 @@ fn trim_ows(value: &[u8]) -> &[u8] {
 
 /// Builds an embedded shell response with its validator and conditional body.
 fn compiled_shell_response(
-    request: &axum::extract::Request,
+    request: &extract::Request,
     mut headers: HeaderMap,
     body: &'static [u8],
-    etag: &axum::http::HeaderValue,
+    etag: &HeaderValue,
 ) -> Response {
-    headers.insert(axum::http::header::ETAG, etag.clone());
-    if (request.method() == axum::http::Method::GET || request.method() == axum::http::Method::HEAD)
+    headers.insert(header::ETAG, etag.clone());
+    if (request.method() == http::Method::GET || request.method() == http::Method::HEAD)
         && request
             .headers()
-            .get_all(axum::http::header::IF_NONE_MATCH)
+            .get_all(header::IF_NONE_MATCH)
             .iter()
             .any(|value| if_none_match_matches(value, etag))
     {
@@ -995,9 +1052,9 @@ pub fn router_with_tokens(
     deck: Spacedeck,
     token: String,
     readonly_token: Option<String>,
-    cockpit_dir: Option<std::path::PathBuf>,
+    cockpit_dir: Option<PathBuf>,
 ) -> Router {
-    build_router(deck, token, readonly_token, cockpit_dir, Vec::new()).0
+    build_router(deck, token, readonly_token, cockpit_dir, Vec::new()).router
 }
 
 /// Builds the router with origins declared for `/mcp`.
@@ -1008,16 +1065,12 @@ pub fn router_with_mcp_origins(
     token: String,
     mcp_origins: Vec<McpOrigin>,
 ) -> Router {
-    build_router(deck, token, None, None, mcp_origins).0
+    build_router(deck, token, None, None, mcp_origins).router
 }
 
 /// Builds the router, optionally serving a built cockpit bundle from disk.
-pub fn router_with_cockpit(
-    deck: Spacedeck,
-    token: String,
-    cockpit_dir: Option<std::path::PathBuf>,
-) -> Router {
-    build_router(deck, token, None, cockpit_dir, Vec::new()).0
+pub fn router_with_cockpit(deck: Spacedeck, token: String, cockpit_dir: Option<PathBuf>) -> Router {
+    build_router(deck, token, None, cockpit_dir, Vec::new()).router
 }
 
 /// What ends the streams a router holds open, so a drain need not wait them out.
@@ -1027,20 +1080,28 @@ pub fn router_with_cockpit(
 /// open agent session held `serve` for the whole shutdown grace.
 type ShutdownHook = Box<dyn FnOnce() + Send>;
 
+/// The router with its stream-closing hook for a graceful drain.
+struct BuiltRouter {
+    /// The assembled application router.
+    router: Router,
+    /// Ends open MCP SSE streams on shutdown.
+    shutdown: ShutdownHook,
+}
+
 fn build_router(
     deck: Spacedeck,
     token: String,
     readonly_token: Option<String>,
-    cockpit_dir: Option<std::path::PathBuf>,
+    cockpit_dir: Option<PathBuf>,
     mcp_origins: Vec<McpOrigin>,
-) -> (Router, ShutdownHook) {
+) -> BuiltRouter {
     let api = Api {
         deck,
         token: Arc::new(token),
         readonly_token: Arc::new(readonly_token),
         mcp_origins: mcp_origins.into(),
-        unauthenticated_sockets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        authenticated_sockets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        unauthenticated_sockets: Arc::new(AtomicUsize::new(0)),
+        authenticated_sockets: Arc::new(AtomicUsize::new(0)),
         pending_peers: PeerSlots::default(),
     };
     let mut router = Router::new();
@@ -1054,29 +1115,23 @@ fn build_router(
         // stored token applies, and tap-jack the keypad's `y` on a pending
         // confirmation. Both headers: `frame-ancestors` is the standard one,
         // `X-Frame-Options` the one older WebViews still read.
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static(content_type),
-        );
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
         headers.insert(
             SHELL_CACHE_CONTROL.0,
-            axum::http::HeaderValue::from_static(SHELL_CACHE_CONTROL.1),
+            HeaderValue::from_static(SHELL_CACHE_CONTROL.1),
         );
         if content_type.starts_with("text/html") {
             headers.insert(
-                axum::http::header::CONTENT_SECURITY_POLICY,
-                axum::http::HeaderValue::from_static("frame-ancestors 'none'"),
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("frame-ancestors 'none'"),
             );
-            headers.insert(
-                axum::http::header::X_FRAME_OPTIONS,
-                axum::http::HeaderValue::from_static("DENY"),
-            );
+            headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
         }
         let etag = shell_etag(body);
         router = router.route(
             path,
-            get(move |request: axum::extract::Request| {
+            routing::get(move |request: extract::Request| {
                 let headers = headers.clone();
                 let etag = etag.clone();
                 async move { compiled_shell_response(&request, headers, body, &etag) }
@@ -1090,35 +1145,33 @@ fn build_router(
     if let Some(dir) = cockpit_dir {
         use tower::Layer as _;
         let revalidated = || {
-            tower_http::set_header::SetResponseHeaderLayer::overriding(
+            SetResponseHeaderLayer::overriding(
                 SHELL_CACHE_CONTROL.0,
-                axum::http::HeaderValue::from_static(SHELL_CACHE_CONTROL.1),
+                HeaderValue::from_static(SHELL_CACHE_CONTROL.1),
             )
         };
         router = router.nest_service(
             "/cockpit.js",
-            revalidated().layer(tower_http::services::ServeFile::new(dir.join("cockpit.js"))),
+            revalidated().layer(ServeFile::new(dir.join("cockpit.js"))),
         );
         router = router.nest_service(
             "/cockpit_bg.wasm",
-            revalidated().layer(tower_http::services::ServeFile::new(
-                dir.join("cockpit_bg.wasm"),
-            )),
+            revalidated().layer(ServeFile::new(dir.join("cockpit_bg.wasm"))),
         );
     }
     let api_routes = api_routes(&api);
     let router = router
         .route(
             "/sw.js",
-            get(|request: axum::extract::Request| async move {
+            routing::get(|request: extract::Request| async move {
                 let mut headers = HeaderMap::new();
                 headers.insert(
-                    axum::http::header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static("text/javascript"),
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/javascript"),
                 );
                 headers.insert(
                     SHELL_CACHE_CONTROL.0,
-                    axum::http::HeaderValue::from_static(SHELL_CACHE_CONTROL.1),
+                    HeaderValue::from_static(SHELL_CACHE_CONTROL.1),
                 );
                 let body = service_worker();
                 compiled_shell_response(
@@ -1129,23 +1182,20 @@ fn build_router(
                 )
             }),
         )
-        .route("/health", get(health))
-        .route("/api/v1/events", get(events))
+        .route("/health", routing::get(health))
+        .route("/api/v1/events", routing::get(events))
         .merge(api_routes)
         .with_state(api.clone())
         // Last, so it sees every answer under `/api/v1` — the routes', the
         // extractors' rejections and the unmatched-path 404 — and only those.
-        .layer(axum::middleware::from_fn(json_refusals));
+        .layer(middleware::from_fn(json_refusals));
 
     // Every request passes here on its way in, so the audit trail can say
     // which token acted without each handler remembering to. It refuses
     // nothing: `require_token` and the handlers own that, and a layer that
     // answered 401 first would also answer it for `/health` and for the
     // cockpit bundle.
-    let router = router.layer(axum::middleware::from_fn_with_state(
-        api.clone(),
-        note_grant,
-    ));
+    let router = router.layer(middleware::from_fn_with_state(api.clone(), note_grant));
     mount_mcp(router, api)
 }
 
@@ -1171,87 +1221,84 @@ fn api_routes(api: &Api) -> Router<Api> {
     // On the method route it runs only for the method the route accepts, after
     // the token check below.
     Router::new()
-        .route("/api/v1/fleet", get(fleet))
-        .route("/api/v1/jobs", get(jobs))
-        .route("/api/v1/jobs/{id}/logs", get(logs))
+        .route("/api/v1/fleet", routing::get(fleet))
+        .route("/api/v1/jobs", routing::get(jobs))
+        .route("/api/v1/jobs/{id}/logs", routing::get(logs))
         .route(
             "/api/v1/sync",
-            get(sync_profiles)
+            routing::get(sync_profiles)
                 .post(run_sync)
-                .route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+                .route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/copy",
-            post(copy).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(copy).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/fetch",
-            post(fetch).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(fetch).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
-        .route("/api/v1/capabilities", get(capabilities))
-        .route("/api/v1/schema", get(schema))
+        .route("/api/v1/capabilities", routing::get(capabilities))
+        .route("/api/v1/schema", routing::get(schema))
         .route(
             "/api/v1/run",
-            post(run).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(run).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/watch",
-            post(start_watch).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(start_watch).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
-        .route("/api/v1/watch/{id}", get(watch_status))
+        .route("/api/v1/watch/{id}", routing::get(watch_status))
         .route(
             "/api/v1/watch/{id}/heartbeat",
-            post(watch_heartbeat).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(watch_heartbeat).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/watch/{id}/stop",
-            post(stop_watch).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(stop_watch).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         // The routes the cockpit's `FleetOps` asks for. Each is an
         // adapter over the tool of the same name — one implementation, two
         // doors — and each notes its use under `Face::Server`, so a month of
         // phone use is a month the counter can read.
-        .route("/api/v1/free", get(free))
-        .route("/api/v1/ping/{host}", get(ping))
-        .route("/api/v1/hosts/{host}", get(host_detail))
-        .route("/api/v1/config/check", get(config_check))
-        .route("/api/v1/jobs/{id}", get(job_detail))
-        .route("/api/v1/sessions", get(sessions))
-        .route("/api/v1/sessions/peek", get(peek_alias))
-        .route("/api/v1/sessions/{host}/{session}", get(peek))
-        .route("/api/v1/history", get(history))
-        .route("/api/v1/ledger", get(ledger))
-        .route("/api/v1/doctor", get(doctor))
-        .route("/api/v1/gpus/idle", get(gpus_idle))
-        .route("/api/v1/plans", get(plans))
+        .route("/api/v1/free", routing::get(free))
+        .route("/api/v1/ping/{host}", routing::get(ping))
+        .route("/api/v1/hosts/{host}", routing::get(host_detail))
+        .route("/api/v1/config/check", routing::get(config_check))
+        .route("/api/v1/jobs/{id}", routing::get(job_detail))
+        .route("/api/v1/sessions", routing::get(sessions))
+        .route("/api/v1/sessions/peek", routing::get(peek_alias))
+        .route("/api/v1/sessions/{host}/{session}", routing::get(peek))
+        .route("/api/v1/history", routing::get(history))
+        .route("/api/v1/ledger", routing::get(ledger))
+        .route("/api/v1/doctor", routing::get(doctor))
+        .route("/api/v1/gpus/idle", routing::get(gpus_idle))
+        .route("/api/v1/plans", routing::get(plans))
         .route(
             "/api/v1/plans/{token}/revoke",
-            post(revoke_plan).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(revoke_plan).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/jobs/{id}/cancel",
-            post(cancel_job).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(cancel_job).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/submit",
-            post(submit).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(submit).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/resume",
-            post(resume).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(resume).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/replay",
-            post(replay).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(replay).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/wake",
-            post(wake).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+            routing::post(wake).route_layer(middleware::from_fn(refuse_mutation_query)),
         )
-        .route_layer(axum::middleware::from_fn_with_state(
-            api.clone(),
-            require_token,
-        ))
+        .route_layer(middleware::from_fn_with_state(api.clone(), require_token))
 }
 
 /// How much of a framework refusal's plain-text body is kept as its `error`.
@@ -1272,7 +1319,7 @@ const REFUSAL_TEXT_BYTES: usize = 4096;
 /// and `code` is `not_found` for a path that is not a route and
 /// `invalid_arguments` for the rest. A response that is already JSON, or is
 /// not a client error, passes through untouched.
-async fn json_refusals(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+async fn json_refusals(request: extract::Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
     let response = next.run(request).await;
@@ -1283,20 +1330,20 @@ async fn json_refusals(request: axum::extract::Request, next: axum::middleware::
     }
     let already_json = response
         .headers()
-        .get(axum::http::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
     if already_json {
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    let text = axum::body::to_bytes(body, REFUSAL_TEXT_BYTES)
+    let text = body::to_bytes(body, REFUSAL_TEXT_BYTES)
         .await
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
         .unwrap_or_default();
     let (code, error) = match status {
         StatusCode::NOT_FOUND if text.is_empty() => (
-            spacedeck::contract::ErrorCode::NotFound,
+            ErrorCode::NotFound,
             format!(
                 "there is no route {method} {path}; the routes are listed in \
                  docs/reference/http.md"
@@ -1305,21 +1352,21 @@ async fn json_refusals(request: axum::extract::Request, next: axum::middleware::
         StatusCode::METHOD_NOT_ALLOWED => {
             let allowed = parts
                 .headers
-                .get(axum::http::header::ALLOW)
+                .get(header::ALLOW)
                 .and_then(|value| value.to_str().ok())
                 .filter(|value| !value.is_empty())
                 .map(|value| format!("; this path accepts {value}"))
                 .unwrap_or_default();
             (
-                spacedeck::contract::ErrorCode::InvalidArguments,
+                ErrorCode::InvalidArguments,
                 format!("{method} is not allowed on {path}{allowed}"),
             )
         }
         _ => (
             if status == StatusCode::NOT_FOUND {
-                spacedeck::contract::ErrorCode::NotFound
+                ErrorCode::NotFound
             } else {
-                spacedeck::contract::ErrorCode::InvalidArguments
+                ErrorCode::InvalidArguments
             },
             if text.is_empty() {
                 status
@@ -1331,18 +1378,18 @@ async fn json_refusals(request: axum::extract::Request, next: axum::middleware::
             },
         ),
     };
-    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
     );
     let body = json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": false,
         "code": code,
         "error": error,
     });
-    Response::from_parts(parts, axum::body::Body::from(body.to_string()))
+    Response::from_parts(parts, body::Body::from(body.to_string()))
 }
 
 /// Refuses a query string on any `/api/v1` request that is not a read, before
@@ -1357,12 +1404,9 @@ async fn json_refusals(request: axum::extract::Request, next: axum::middleware::
 /// inside `require_token`, so the token is checked first and an unknown path
 /// or a method the route does not accept keeps its 404 or 405; inside
 /// [`json_refusals`], so the answer is the envelope.
-async fn refuse_mutation_query(
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+async fn refuse_mutation_query(request: extract::Request, next: Next) -> Response {
     let method = request.method();
-    let read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+    let read = method == http::Method::GET || method == http::Method::HEAD;
     let path = request.uri().path();
     let api_path = path == "/api/v1" || path.starts_with("/api/v1/");
     match request.uri().query() {
@@ -1381,9 +1425,9 @@ async fn refuse_mutation_query(
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "schema": spacedeck::contract::SCHEMA,
+                    "schema": contract::SCHEMA,
                     "ok": false,
-                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "code": ErrorCode::InvalidArguments,
                     "error": format!(
                         "{method} {path} takes its arguments in the JSON body, not the query \
                          string; {fix}"
@@ -1397,13 +1441,9 @@ async fn refuse_mutation_query(
 }
 
 /// Puts the request's grant in scope for whatever it goes on to record.
-async fn note_grant(
-    State(api): State<Api>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+async fn note_grant(State(api): State<Api>, request: extract::Request, next: Next) -> Response {
     match grant_of(request.headers(), &api) {
-        Some(grant) => crate::state::GRANT.scope(grant, next.run(request)).await,
+        Some(grant) => state::GRANT.scope(grant, next.run(request)).await,
         // No token, or one this listener does not know: the handler refuses
         // it, and there is no grant to name in a record that will not exist.
         None => next.run(request).await,
@@ -1419,13 +1459,9 @@ async fn note_grant(
 /// is no more entitled to have its upload received than to have it acted on.
 /// The handlers keep their checks, so a route mounted without this layer is
 /// still refused, only later.
-async fn require_token(
-    State(api): State<Api>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+async fn require_token(State(api): State<Api>, request: extract::Request, next: Next) -> Response {
     let method = request.method();
-    let refused = if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+    let refused = if method == http::Method::GET || method == http::Method::HEAD {
         authorised(request.headers(), &api).err()
     } else {
         authorised_to_mutate(request.headers(), &api).err()
@@ -1443,7 +1479,7 @@ async fn require_token(
 /// which matches how long the answers are useful for — the server is the party
 /// that polls the fleet, and its events exist only while it runs.
 #[cfg(feature = "mcp-http")]
-fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
+fn mount_mcp(router: Router, api: Api) -> BuiltRouter {
     use crate::mcp_sessions::{BoundedSessions, MAX_MCP_SESSIONS};
     use rmcp::transport::StreamableHttpService;
 
@@ -1460,14 +1496,13 @@ fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
     // hold. rmcp's `Origin` allowlist is off too, because it is a fixed list:
     // `guard_mcp` applies this server's own `Origin` policy, which
     // also admits the origin the request was sent to.
-    let config =
-        rmcp::transport::streamable_http_server::tower::StreamableHttpServerConfig::default()
-            // Duplicated text/structured run output can exceed the SDK's
-            // SSE event cap. Terminal stateless replies use JSON; intermediate
-            // messages, subscriptions and legacy sessions retain SSE.
-            .with_json_response(true)
-            .disable_allowed_hosts()
-            .disable_allowed_origins();
+    let config = StreamableHttpServerConfig::default()
+        // Duplicated text/structured run output can exceed the SDK's
+        // SSE event cap. Terminal stateless replies use JSON; intermediate
+        // messages, subscriptions and legacy sessions retain SSE.
+        .with_json_response(true)
+        .disable_allowed_hosts()
+        .disable_allowed_origins();
     // Cancelled when the listener shuts down, which ends every open SSE stream
     // at once rather than after the whole shutdown grace. Taken from the
     // config's own token so this crate does not name `tokio_util` for it.
@@ -1477,7 +1512,7 @@ fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
         move || Ok(deck.clone()),
         // At most this many legacy sessions; see `guard_mcp` for the
         // answer a refused `initialize` gets.
-        std::sync::Arc::new(BoundedSessions::new(MAX_MCP_SESSIONS)),
+        sync::Arc::new(BoundedSessions::new(MAX_MCP_SESSIONS)),
         config,
     );
     // The token check has to be *added* here rather than inherited. A nested
@@ -1486,16 +1521,19 @@ fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
     // and `submit` included — reachable by anything that could open the port.
     let guarded = Router::new()
         .fallback_service(service)
-        .layer(axum::middleware::from_fn_with_state(api, guard_mcp));
-    (router.nest_service("/mcp", guarded), shutdown)
+        .layer(middleware::from_fn_with_state(api, guard_mcp));
+    BuiltRouter {
+        router: router.nest_service("/mcp", guarded),
+        shutdown,
+    }
 }
 
 /// Refuses an unauthenticated request before it reaches the MCP service.
 #[cfg(feature = "mcp-http")]
 async fn guard_mcp(
-    axum::extract::State(api): axum::extract::State<Api>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
+    extract::State(api): extract::State<Api>,
+    request: extract::Request,
+    next: Next,
 ) -> Response {
     if let Err(response) = origin_admitted(&request, &api.mcp_origins) {
         return *response;
@@ -1510,25 +1548,23 @@ async fn guard_mcp(
     // to where the tool is refused.
     let mut request = request;
     request.extensions_mut().insert(grant);
-    let (response, full) = crate::mcp_sessions::watching_admission(
-        crate::state::GRANT.scope(grant, next.run(request)),
-    )
-    .await;
-    if !full {
-        return response;
+    let admission =
+        mcp_sessions::watching_admission(state::GRANT.scope(grant, next.run(request))).await;
+    if !admission.over_limit {
+        return admission.result;
     }
     // The SDK answers any session-manager error with 500; a full table is
     // neither the server's fault nor permanent, so say which.
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": false,
             "code": "refused",
             "error": format!(
                 "{} MCP sessions are open, the most this server holds; close one or wait \
                  for an idle one to expire",
-                crate::mcp_sessions::MAX_MCP_SESSIONS
+                mcp_sessions::MAX_MCP_SESSIONS
             ),
         })),
     )
@@ -1542,31 +1578,26 @@ async fn guard_mcp(
 /// origin, and one nobody declared.
 #[cfg(feature = "mcp-http")]
 fn origin_admitted(
-    request: &axum::extract::Request,
+    request: &extract::Request,
     declared: &[McpOrigin],
 ) -> Result<(), Box<Response>> {
     let headers = request.headers();
     let origins: Vec<&str> = headers
-        .get_all(axum::http::header::ORIGIN)
+        .get_all(header::ORIGIN)
         .iter()
         .map(|value| value.to_str().unwrap_or("(not text)"))
         .collect();
     // HTTP/2 carries the authority in the request target, not in `Host`.
     let host = headers
-        .get(axum::http::header::HOST)
+        .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-        .or_else(|| {
-            request
-                .uri()
-                .authority()
-                .map(axum::http::uri::Authority::as_str)
-        });
-    origin::admit(&origins, host, declared).map_err(|reason| {
+        .or_else(|| request.uri().authority().map(Authority::as_str));
+    mcp_origin::admit(&origins, host, declared).map_err(|reason| {
         Box::new(
             (
                 StatusCode::FORBIDDEN,
                 Json(json!({
-                    "schema": spacedeck::contract::SCHEMA,
+                    "schema": contract::SCHEMA,
                     "ok": false,
                     "code": "refused",
                     "error": reason,
@@ -1578,8 +1609,11 @@ fn origin_admitted(
 }
 
 #[cfg(not(feature = "mcp-http"))]
-fn mount_mcp(router: Router, _api: Api) -> (Router, ShutdownHook) {
-    (router, Box::new(|| {}))
+fn mount_mcp(router: Router, _api: Api) -> BuiltRouter {
+    BuiltRouter {
+        router,
+        shutdown: Box::new(|| {}),
+    }
 }
 
 /// Liveness, and the only endpoint that does not need the token.
@@ -1588,7 +1622,7 @@ fn mount_mcp(router: Router, _api: Api) -> (Router, ShutdownHook) {
 /// reached the port already knows.
 async fn health() -> impl IntoResponse {
     Json(json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": true,
         "service": "spacedeck",
         "version": spacedeck::VERSION,
@@ -1629,11 +1663,11 @@ async fn capabilities(
         return *response;
     }
     api.deck.note_usage(Face::Server, "capabilities");
-    Json(crate::answers::Capabilities {
-        schema: crate::answers::schema(),
-        api_version: crate::answers::API_VERSION,
-        approval_version: crate::answers::APPROVAL_VERSION,
-        features: crate::answers::CapabilitiesFeatures {
+    Json(Capabilities {
+        schema: answers::schema(),
+        api_version: answers::API_VERSION,
+        approval_version: answers::APPROVAL_VERSION,
+        features: CapabilitiesFeatures {
             plan_only: true,
             narrowed_sync: true,
             safe_plan_summaries: true,
@@ -1683,7 +1717,7 @@ async fn sync_profiles(
         })
         .collect();
     Json(json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": true,
         "command": "sync_profiles",
         "results": profiles,
@@ -1720,7 +1754,7 @@ async fn fleet(
     };
     let client = api.deck.job_client();
     let telemetry = api.deck.sampler();
-    let samples = spacedeck::ops::fleet_samples(
+    let samples = ops::fleet_samples(
         &client,
         &telemetry,
         &hosts,
@@ -1743,7 +1777,7 @@ async fn fleet(
     // that host.
     let unreachable = samples.iter().filter(|s| !s.reachable).count();
     Json(json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "ok": unreachable == 0,
         "command": "status",
         "results": samples,
@@ -1784,9 +1818,9 @@ async fn jobs(
     // satisfy a higher-ranked bound the borrow of `client` cannot meet, and
     // axum rejects the handler rather than the call.
     let scope = if query.all.unwrap_or(false) {
-        spacedeck::launch::PollScope::All
+        PollScope::All
     } else {
-        spacedeck::launch::PollScope::Active
+        PollScope::Active
     };
     // One listing for every face. This route used to fan out and build
     // its own rows, and it neither dropped a job that had already reached a
@@ -1798,12 +1832,12 @@ async fn jobs(
     // retention window is what bounds.
     // Each host's poll is bounded like the other faces' (`telemetry_timeout`),
     // so one wedged host reads as unreachable instead of holding the route.
-    let listing = spacedeck::listing::list_jobs_within(
+    let listing = listing::list_jobs_within(
         &client,
         &hosts,
         scope,
         api.deck.config().defaults.max_concurrent.max(1),
-        spacedeck::listing::Retention::Days(api.deck.config().defaults.job_retention_days),
+        Retention::Days(api.deck.config().defaults.job_retention_days),
         api.deck.config().token_authority.as_ref(),
         api.deck.inventory().hosts(),
         api.deck.config().defaults.telemetry_timeout,
@@ -1813,13 +1847,9 @@ async fn jobs(
     // The CLI's row, so the two faces cannot drift again: this route once
     // omitted the label and manifest that `HttpOps` reads (leaving the
     // browser's Jobs columns empty), and later `run_id_error`.
-    let rows: Vec<serde_json::Value> = listing
-        .rows
-        .iter()
-        .map(spacedeck::listing::JobRecord::to_json)
-        .collect();
+    let rows: Vec<serde_json::Value> = listing.rows.iter().map(JobRecord::to_json).collect();
     let body = json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         // The query succeeded whatever the jobs did, which is the exit-code
         // rule; a host that could not be *asked* is a different thing and is
         // what `unreachable` reports. Its CLI twin has carried this summary
@@ -1834,7 +1864,7 @@ async fn jobs(
         "unreachable": listing
             .unreachable
             .iter()
-            .map(spacedeck::listing::UnreachableHost::to_json)
+            .map(UnreachableHost::to_json)
             .collect::<Vec<_>>(),
         "summary": {
             "total": rows.len(),
@@ -1867,7 +1897,7 @@ fn listing_answer(
         return Json(body).into_response();
     }
     body["ok"] = json!(false);
-    body["code"] = json!(spacedeck::contract::ErrorCode::Unreachable);
+    body["code"] = json!(ErrorCode::Unreachable);
     body["error"] = json!(format!(
         "no host answered the {what} listing: {unreachable} of {hosts} host(s) could not be \
          asked, so an empty list here says nothing about what is running"
@@ -1904,7 +1934,7 @@ async fn logs(
     let max_bytes = query
         .max_bytes
         .unwrap_or(64 * 1024)
-        .min(spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES);
+        .min(jobs::LOG_FOLLOW_CHUNK_BYTES);
 
     // The search for the host holding this job is the core's, and fanned out
     // there for the same reason the jobs listing is: walked serially it paid
@@ -1912,8 +1942,8 @@ async fn logs(
     // the cockpit's Log view waited on the whole fleet to read one file. The
     // hosts' order is kept, so the host that answers for a job is still the
     // first one in the inventory that has it.
-    let bounds = spacedeck::ops::ReadBounds::of(api.deck.config());
-    let found = match spacedeck::ops::lookup_job(&client, &hosts, &job, bounds).await {
+    let bounds = ReadBounds::of(api.deck.config());
+    let found = match ops::lookup_job(&client, &hosts, &job, bounds).await {
         spacedeck::ops::JobLookup::Found { location, .. } => Some(location),
         spacedeck::ops::JobLookup::NotFound { .. } => None,
         spacedeck::ops::JobLookup::Unavailable { evidence } => {
@@ -1925,9 +1955,9 @@ async fn logs(
         // Under the same deadline as the lookup: the host answered
         // its poll, which does not mean it will finish this read.
         let read = client.log(host, &job, query.stderr.unwrap_or(false), offset, max_bytes);
-        return match spacedeck::transport::within(&host.name, bounds.deadline, read).await {
+        return match transport::within(&host.name, bounds.deadline, read).await {
             Ok(slice) => Json(json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "ok": true,
                 "command": "logs",
                 "job_id": job,
@@ -1940,24 +1970,24 @@ async fn logs(
             .into_response(),
             // Typed, like the lookup above: a read that timed out is a 503
             // with its host and retryability, not a bare 500.
-            Err(error) => crate::state::coordinated_job_client_error(error).into_response(),
+            Err(error) => state::coordinated_job_client_error(error).into_response(),
         };
     }
     FaceError::coded(
-        spacedeck::contract::ErrorCode::NotFound,
+        ErrorCode::NotFound,
         format!("no job {job} on any host in that set"),
     )
     .into_response()
 }
 
-fn unavailable_job_lookup(job: &JobId, evidence: &spacedeck::ops::JobLookupEvidence) -> Response {
+fn unavailable_job_lookup(job: &JobId, evidence: &JobLookupEvidence) -> Response {
     let error = evidence.unavailable_error(job.as_str());
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": false,
-            "code": spacedeck::contract::ErrorCode::Unreachable,
+            "code": ErrorCode::Unreachable,
             "kind": error.kind,
             "host": error.host,
             "retryable": error.retryable,
@@ -1979,8 +2009,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
         return *response;
     }
     api.deck.note_usage(Face::Server, "run");
-    let (script, recorded) = match crate::state::run_payload(&body.command, body.script.as_deref())
-    {
+    let (script, recorded) = match state::run_payload(&body.command, body.script.as_deref()) {
         Ok(payload) => payload,
         Err(error) => return error.into_response(),
     };
@@ -1991,7 +2020,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     for (name, value) in body.env.iter() {
         script = script.with_secret_env(name, value);
     }
-    let crate::state::RunTargets {
+    let RunTargets {
         hosts,
         reserved,
         pick,
@@ -2004,7 +2033,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     let options = api.deck.run_options(body.max_concurrent, body.timeout_secs);
     let identities = match hosts
         .iter()
-        .map(|host| spacedeck::transport::Transport::approval_identity(api.deck.transport(), host))
+        .map(|host| Transport::approval_identity(api.deck.transport(), host))
         .collect::<Result<Vec<_>, _>>()
     {
         Ok(identities) => identities,
@@ -2044,7 +2073,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
         Err(error) => return error.into_response(),
     }
 
-    let results = match spacedeck::exec::run(
+    let results = match exec::run(
         api.deck.transport(),
         &hosts,
         &script,
@@ -2064,24 +2093,16 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
             .cwd(body.cwd.clone())
             .env(body.env.names().map(str::to_owned))
             .picked(placement.is_some())
-            .summary(spacedeck::contract::Summary::of(&results)),
+            .summary(Summary::of(&results)),
     );
-    run_response(
-        spacedeck::contract::Envelope::new("run", results),
-        &reserved,
-        placement.as_ref(),
-    )
+    run_response(Envelope::new("run", results), &reserved, placement.as_ref())
 }
 
 /// The run envelope, with the hosts a weekday reservation kept out as an
 /// additive `reserved` array and a pick's choice as an additive
 /// `placement` object, as on the command line. An envelope without
 /// either is byte-for-byte what it was.
-fn run_response(
-    envelope: spacedeck::contract::Envelope,
-    reserved: &[spacedeck::schedule::Exclusion],
-    placement: Option<&spacedeck::schedule::Pick>,
-) -> Response {
+fn run_response(envelope: Envelope, reserved: &[Exclusion], placement: Option<&Pick>) -> Response {
     if reserved.is_empty() && placement.is_none() {
         return Json(envelope).into_response();
     }
@@ -2108,11 +2129,11 @@ fn run_response(
 /// which is the only thing that genuinely differs between the two.
 async fn served<F, T>(api: &Api, verb: &str, call: F) -> Response
 where
-    F: std::future::Future<Output = Result<T, FaceError>>,
-    T: serde::Serialize,
+    F: Future<Output = Result<T, FaceError>>,
+    T: Serialize,
 {
     api.deck.note_usage(Face::Server, verb);
-    match crate::state::FACE.scope(Face::Server, call).await {
+    match state::FACE.scope(Face::Server, call).await {
         Ok(body) => {
             // Through `Value` rather than straight to a response body: the
             // status depends on what the answer *is*, and a plan and a result
@@ -2146,7 +2167,7 @@ async fn free(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::FreeSlotsArgs {
+    let args = FreeSlotsArgs {
         hosts: query.hosts,
         require: query.require,
         min_free_mem_mb: query.min_free_mem_mb,
@@ -2170,11 +2191,8 @@ async fn ping(
         Err(error) => return error.into_response(),
     };
     let Some(host_info) = hosts.into_iter().find(|candidate| candidate.name == host) else {
-        return FaceError::coded(
-            spacedeck::contract::ErrorCode::NotFound,
-            format!("no host named {host:?}"),
-        )
-        .into_response();
+        return FaceError::coded(ErrorCode::NotFound, format!("no host named {host:?}"))
+            .into_response();
     };
     // The same row every face renders — bounded by the contact
     // timeout, timed on failure too, so a slow refusal reads as one — and
@@ -2183,19 +2201,19 @@ async fn ping(
     // a transport failure whatever refused it, and the route says so with
     // 503 rather than reading a class the probe never produces.
     let timeout = api.deck.config().defaults.connect_timeout;
-    let report = spacedeck::ops::ping_report(api.deck.transport(), &host_info, timeout).await;
+    let report = ops::ping_report(api.deck.transport(), &host_info, timeout).await;
     if report.ok {
-        return Json(crate::answers::Ping::from(report)).into_response();
+        return Json(Ping::from(report)).into_response();
     }
     // A failed ping is a refusal like every other 503 under `/api/v1`, so it
     // carries a `code` beside its row: `unreachable` for a probe that
     // never ran, `internal` for one that ran and failed.
     let code = if report.ran {
-        spacedeck::contract::ErrorCode::Internal
+        ErrorCode::Internal
     } else {
-        spacedeck::contract::ErrorCode::Unreachable
+        ErrorCode::Unreachable
     };
-    let Ok(mut body) = serde_json::to_value(crate::answers::Ping::from(report)) else {
+    let Ok(mut body) = serde_json::to_value(Ping::from(report)) else {
         return FaceError::internal("this answer could not be rendered as JSON").into_response();
     };
     body["code"] = json!(code);
@@ -2212,7 +2230,7 @@ async fn host_detail(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::ConfigCheckArgs { hosts: Some(host) };
+    let args = ConfigCheckArgs { hosts: Some(host) };
     served(&api, "host", api.deck.config_check_operation(args)).await
 }
 
@@ -2228,7 +2246,7 @@ async fn config_check(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::ConfigCheckArgs { hosts: query.hosts };
+    let args = ConfigCheckArgs { hosts: query.hosts };
     served(&api, "config_check", api.deck.config_check_operation(args)).await
 }
 
@@ -2242,7 +2260,7 @@ async fn job_detail(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::JobStatusArgs {
+    let args = JobStatusArgs {
         job_id: Some(id),
         manifest_id: None,
         gang_id: None,
@@ -2260,12 +2278,12 @@ async fn sessions(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::ListSessionsArgs {
+    let args = ListSessionsArgs {
         hosts: query.hosts,
         include_exited: query.include_exited,
     };
     api.deck.note_usage(Face::Server, "sessions");
-    match crate::state::FACE
+    match state::FACE
         .scope(Face::Server, api.deck.list_sessions_operation(args))
         .await
     {
@@ -2298,7 +2316,7 @@ async fn peek(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::PeekSessionArgs {
+    let args = PeekSessionArgs {
         host,
         session,
         backend: query.backend,
@@ -2321,7 +2339,7 @@ async fn peek_alias(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::PeekSessionArgs {
+    let args = PeekSessionArgs {
         host: query.host,
         session: query.session,
         backend: query.backend,
@@ -2339,7 +2357,7 @@ async fn history(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::HistoryArgs {
+    let args = HistoryArgs {
         limit: query.limit,
         host: query.host,
         action: query.action,
@@ -2347,7 +2365,7 @@ async fn history(
         all_actors: query.all_actors,
     };
     api.deck.note_usage(Face::Server, "history");
-    match crate::state::FACE
+    match state::FACE
         .scope(Face::Server, async {
             api.deck.history_operation(args).await
         })
@@ -2367,7 +2385,7 @@ async fn ledger(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::LedgerArgs {
+    let args = LedgerArgs {
         days: query.days,
         by: query.by,
     };
@@ -2383,7 +2401,7 @@ async fn doctor(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::DoctorArgs { probe: query.probe };
+    let args = DoctorArgs { probe: query.probe };
     served(&api, "doctor", api.deck.doctor_operation(args)).await
 }
 
@@ -2396,7 +2414,7 @@ async fn gpus_idle(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::GpusIdleArgs {
+    let args = GpusIdleArgs {
         hosts: query.hosts,
         window: query.window,
         threshold: query.threshold,
@@ -2415,11 +2433,8 @@ async fn plans(
     }
     let may_mutate = grant_of(&headers, &api).is_some_and(Grant::may_mutate);
     api.deck.note_usage(Face::Server, "plans");
-    match crate::state::FACE
-        .scope(
-            Face::Server,
-            api.deck.plans_list_operation(crate::requests::NoArgs {}),
-        )
+    match state::FACE
+        .scope(Face::Server, api.deck.plans_list_operation(NoArgs {}))
         .await
     {
         Ok(mut body) => {
@@ -2452,10 +2467,10 @@ async fn revoke_plan(
         return *response;
     }
     api.deck.note_usage(Face::Server, "plans revoke");
-    let args = crate::requests::PlansRevokeArgs { plan_token: token };
+    let args = PlansRevokeArgs { plan_token: token };
     // No gate of its own: revoking removes an authorisation, so the failure
     // mode is that something does not happen.
-    match crate::state::FACE
+    match state::FACE
         .scope(Face::Server, async {
             api.deck.plans_revoke_operation(args).await
         })
@@ -2471,7 +2486,7 @@ async fn cancel_job(
     State(api): State<Api>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    body: axum::body::Bytes,
+    body: Bytes,
 ) -> Response {
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
@@ -2484,7 +2499,7 @@ async fn cancel_job(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let args = crate::requests::JobCancelArgs {
+    let args = JobCancelArgs {
         job_id: Some(id),
         manifest_id: None,
         gang_id: None,
@@ -2501,7 +2516,7 @@ async fn cancel_job(
 /// Refusals keep the shapes axum's `Json` extractor gives them — 415 for a
 /// present body not declared as JSON, 400 for one that does not parse, 422
 /// for one of the wrong shape — in the JSON envelope the rest of the API uses.
-fn optional_json_body<T: serde::de::DeserializeOwned + Default>(
+fn optional_json_body<T: DeserializeOwned + Default>(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<T, Box<Response>> {
@@ -2509,7 +2524,7 @@ fn optional_json_body<T: serde::de::DeserializeOwned + Default>(
         return Ok(T::default());
     }
     let declared_json = headers
-        .get(axum::http::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|mime| {
@@ -2522,9 +2537,9 @@ fn optional_json_body<T: serde::de::DeserializeOwned + Default>(
             (
                 status,
                 Json(json!({
-                    "schema": spacedeck::contract::SCHEMA,
+                    "schema": contract::SCHEMA,
                     "ok": false,
-                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "code": ErrorCode::InvalidArguments,
                     "error": error,
                 })),
             )
@@ -2561,7 +2576,7 @@ async fn submit(
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::SubmitArgs {
+    let args = SubmitArgs {
         manifest: body.manifest,
         drain: body.drain,
         idempotency_token: body.idempotency_token,
@@ -2583,7 +2598,7 @@ async fn submit(
 async fn replay(
     State(api): State<Api>,
     headers: HeaderMap,
-    Json(args): Json<crate::requests::ReplayArgs>,
+    Json(args): Json<ReplayArgs>,
 ) -> Response {
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
@@ -2600,7 +2615,7 @@ async fn resume(
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::ResumeArgs {
+    let args = ResumeArgs {
         manifest_id: body.manifest_id,
         run_id: body.run_id,
         hosts: body.hosts,
@@ -2619,7 +2634,7 @@ async fn run_sync(
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::SyncArgs {
+    let args = SyncArgs {
         profile: body.profile,
         on: body.on,
         plan: body.plan,
@@ -2632,18 +2647,18 @@ async fn run_sync(
 async fn start_watch(
     State(api): State<Api>,
     headers: HeaderMap,
-    Json(request): Json<crate::watch::WatchStartRequest>,
+    Json(request): Json<WatchStartRequest>,
 ) -> Response {
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     api.deck.note_usage(Face::Server, "watch_start");
-    match crate::watch::start(&api.deck, request).await {
-        Ok(answer @ crate::watch::WatchStartAnswer::Plan(_)) => {
+    match watch::start(&api.deck, request).await {
+        Ok(answer @ WatchStartAnswer::Plan(_)) => {
             (StatusCode::ACCEPTED, Json(answer)).into_response()
         }
-        Ok(crate::watch::WatchStartAnswer::Started(started)) => {
-            Json(crate::watch::WatchStartAnswer::Started(started)).into_response()
+        Ok(WatchStartAnswer::Started(started)) => {
+            Json(WatchStartAnswer::Started(started)).into_response()
         }
         Err(error) => error.into_response(),
     }
@@ -2662,7 +2677,7 @@ async fn watch_heartbeat(
     api.deck.note_usage(Face::Server, "watch_heartbeat");
     match api.deck.watch_registry().heartbeat(&id, &body.control_id) {
         Ok(status) => Json(status).into_response(),
-        Err(error) => crate::watch::registry_error(error).into_response(),
+        Err(error) => watch::registry_error(error).into_response(),
     }
 }
 
@@ -2683,7 +2698,7 @@ async fn watch_status(
         .status(&id, &query.control_id, query.after.unwrap_or(0))
     {
         Ok(status) => Json(status).into_response(),
-        Err(error) => crate::watch::registry_error(error).into_response(),
+        Err(error) => watch::registry_error(error).into_response(),
     }
 }
 
@@ -2700,7 +2715,7 @@ async fn stop_watch(
     api.deck.note_usage(Face::Server, "watch_stop");
     match api.deck.watch_registry().stop(&id, &body.control_id) {
         Ok(status) => Json(status).into_response(),
-        Err(error) => crate::watch::registry_error(error).into_response(),
+        Err(error) => watch::registry_error(error).into_response(),
     }
 }
 
@@ -2713,7 +2728,7 @@ async fn copy(State(api): State<Api>, headers: HeaderMap, Json(body): Json<CopyB
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::CopyArgs {
+    let args = CopyArgs {
         hosts: body.hosts,
         sources: body.sources,
         destination: body.destination,
@@ -2734,7 +2749,7 @@ async fn fetch(
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::FetchArgs {
+    let args = FetchArgs {
         hosts: body.hosts,
         remote: body.remote,
         into: body.into,
@@ -2750,7 +2765,7 @@ async fn wake(State(api): State<Api>, headers: HeaderMap, Json(body): Json<WakeB
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::requests::WakeArgs {
+    let args = WakeArgs {
         hosts: body.hosts,
         via: body.via,
         plan: body.plan,
@@ -2767,8 +2782,8 @@ async fn wake(State(api): State<Api>, headers: HeaderMap, Json(body): Json<WakeB
 /// always-on host rather than a laptop.
 async fn events(
     State(api): State<Api>,
-    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
-    quota: Option<axum::Extension<PendingSocketQuota>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    quota: Option<Extension<PendingSocketQuota>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -2813,10 +2828,9 @@ async fn events(
         // stamps it on the request; a router served some other way keeps the
         // global ceiling and nothing finer.
         let peer = match (peer, quota) {
-            (
-                Some(axum::Extension(axum::extract::ConnectInfo(peer))),
-                Some(axum::Extension(PendingSocketQuota(quota))),
-            ) => Some((peer.ip(), quota)),
+            (Some(Extension(ConnectInfo(peer))), Some(Extension(PendingSocketQuota(quota)))) => {
+                Some((peer.ip(), quota))
+            }
             _ => None,
         };
         match admit_pending_socket(&api.pending_peers, &api.unauthenticated_sockets, peer) {
@@ -2855,7 +2869,7 @@ pub const MAX_CLIENT_FRAME_BYTES: usize = 4096;
 ///
 /// Short: the frame is the first thing a client sends, and a socket waiting on
 /// one is a socket an unauthenticated party is holding open.
-const TOKEN_FRAME_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+const TOKEN_FRAME_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How many sockets may be waiting for their token frame at once.
 ///
@@ -2892,7 +2906,7 @@ const MAX_EVENT_FRAME_BYTES: usize = 64 << 10;
 /// Maximum time allowed for a single outbound frame, including flushing it to
 /// the peer. A reader that stays behind is disconnected so its queue cannot
 /// pin the sampler or a socket permit indefinitely.
-const EVENT_SEND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+const EVENT_SEND_DEADLINE: Duration = Duration::from_secs(1);
 
 /// A socket's place in the pre-authentication queue: the global one, and its
 /// peer's share when the peer is known. Both are given back when dropped.
@@ -2910,8 +2924,8 @@ struct PendingPermit {
 /// error is the refusal's reason.
 fn admit_pending_socket(
     peers: &PeerSlots,
-    global: &Arc<std::sync::atomic::AtomicUsize>,
-    peer: Option<(std::net::IpAddr, usize)>,
+    global: &Arc<AtomicUsize>,
+    peer: Option<(IpAddr, usize)>,
 ) -> Result<PendingPermit, String> {
     let peer_permit = match peer {
         Some((address, quota)) => Some(
@@ -2943,23 +2957,20 @@ fn admit_pending_socket(
 }
 
 /// Gives a socket's place back, whichever way the wait or stream ended.
-struct SocketPermit(Arc<std::sync::atomic::AtomicUsize>);
+struct SocketPermit(Arc<AtomicUsize>);
 
 impl Drop for SocketPermit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.fetch_sub(1, atomic::Ordering::AcqRel);
     }
 }
 
 /// Attempts one bounded reservation without transiently exceeding the limit.
-fn try_acquire(
-    counter: &Arc<std::sync::atomic::AtomicUsize>,
-    limit: usize,
-) -> Option<SocketPermit> {
+fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<SocketPermit> {
     if limit == 0 {
         return None;
     }
-    let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
+    let mut current = counter.load(atomic::Ordering::Acquire);
     loop {
         if current >= limit {
             return None;
@@ -2967,8 +2978,8 @@ fn try_acquire(
         match counter.compare_exchange_weak(
             current,
             current + 1,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
+            atomic::Ordering::AcqRel,
+            atomic::Ordering::Acquire,
         ) {
             Ok(_) => return Some(SocketPermit(Arc::clone(counter))),
             Err(observed) => current = observed,
@@ -2983,30 +2994,30 @@ enum EventFrame {
     /// A protocol-visible reason for stopping the stream.
     Close {
         /// WebSocket close code.
-        code: axum::extract::ws::CloseCode,
+        code: CloseCode,
         /// Human and log readable reason.
         reason: String,
     },
 }
 
 /// Serializes one event without allocating beyond its frame budget.
-fn encode_event(event: &spacedeck::contract::StreamEvent) -> Result<String, bool> {
+fn encode_event(event: &StreamEvent) -> Result<String, bool> {
     struct BoundedWriter {
         bytes: Vec<u8>,
         exceeded: bool,
     }
 
-    impl std::io::Write for BoundedWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    impl Write for BoundedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes.len() > MAX_EVENT_FRAME_BYTES.saturating_sub(self.bytes.len()) {
                 self.exceeded = true;
-                return Err(std::io::Error::other("event frame exceeds its byte limit"));
+                return Err(io::Error::other("event frame exceeds its byte limit"));
             }
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
@@ -3026,7 +3037,7 @@ fn event_socket_refused(reason: &str) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": false,
             "code": "event_socket_limit",
             "error": reason,
@@ -3040,7 +3051,7 @@ fn unauthenticated_socket_refused(reason: &str) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": false,
             "code": "refused",
             "error": reason,
@@ -3050,23 +3061,18 @@ fn unauthenticated_socket_refused(reason: &str) -> Response {
 }
 
 /// Sends a close frame, bounded by the same deadline as event data.
-async fn send_close<S>(
-    sink: &mut S,
-    code: axum::extract::ws::CloseCode,
-    reason: impl Into<axum::extract::ws::Utf8Bytes>,
-) where
-    S: futures::Sink<axum::extract::ws::Message> + Unpin,
+async fn send_close<S>(sink: &mut S, code: CloseCode, reason: impl Into<Utf8Bytes>)
+where
+    S: Sink<Message> + Unpin,
 {
     use futures::SinkExt as _;
 
-    let _ = tokio::time::timeout(
+    let _ = time::timeout(
         EVENT_SEND_DEADLINE,
-        sink.send(axum::extract::ws::Message::Close(Some(
-            axum::extract::ws::CloseFrame {
-                code,
-                reason: reason.into(),
-            },
-        ))),
+        sink.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
     )
     .await;
 }
@@ -3080,16 +3086,11 @@ enum SendResult {
 /// Sends one event and bounds time spent flushing a slow peer.
 async fn send_event<S>(sink: &mut S, line: String) -> SendResult
 where
-    S: futures::Sink<axum::extract::ws::Message> + Unpin,
+    S: Sink<Message> + Unpin,
 {
     use futures::SinkExt as _;
 
-    match tokio::time::timeout(
-        EVENT_SEND_DEADLINE,
-        sink.send(axum::extract::ws::Message::Text(line.into())),
-    )
-    .await
-    {
+    match time::timeout(EVENT_SEND_DEADLINE, sink.send(Message::Text(line.into()))).await {
         Ok(Ok(())) => SendResult::Sent,
         Ok(Err(_)) => SendResult::PeerGone,
         Err(_) => SendResult::TimedOut,
@@ -3097,12 +3098,12 @@ where
 }
 
 /// Produces bounded event frames for one authenticated subscriber.
-async fn events_pump(api: Api, sender: tokio::sync::mpsc::Sender<EventFrame>) {
+async fn events_pump(api: Api, sender: mpsc::Sender<EventFrame>) {
     let telemetry = api.deck.sampler();
     let Ok(hosts) = api.deck.hosts("@all") else {
         let _ = sender
             .send(EventFrame::Close {
-                code: axum::extract::ws::close_code::POLICY,
+                code: close_code::POLICY,
                 reason: "event stream could not resolve the configured fleet".to_owned(),
             })
             .await;
@@ -3120,17 +3121,17 @@ async fn events_pump(api: Api, sender: tokio::sync::mpsc::Sender<EventFrame>) {
             )
             .await;
         for sample in samples {
-            let event = spacedeck::contract::StreamEvent::sample(sample);
+            let event = StreamEvent::sample(sample);
             let frame = match encode_event(&event) {
                 Ok(line) => EventFrame::Text(line),
                 Err(true) => EventFrame::Close {
-                    code: axum::extract::ws::close_code::SIZE,
+                    code: close_code::SIZE,
                     reason: format!(
                         "event stream frame exceeded the {MAX_EVENT_FRAME_BYTES}-byte limit"
                     ),
                 },
                 Err(false) => EventFrame::Close {
-                    code: axum::extract::ws::close_code::PROTOCOL,
+                    code: close_code::PROTOCOL,
                     reason: "event stream produced an invalid JSON frame".to_owned(),
                 },
             };
@@ -3142,7 +3143,7 @@ async fn events_pump(api: Api, sender: tokio::sync::mpsc::Sender<EventFrame>) {
                 return;
             }
         }
-        tokio::time::sleep(spacedeck::schedule::IDLE_POLL_INTERVAL).await;
+        time::sleep(schedule::IDLE_POLL_INTERVAL).await;
     }
 }
 
@@ -3156,12 +3157,12 @@ async fn events_pump(api: Api, sender: tokio::sync::mpsc::Sender<EventFrame>) {
 /// buffered.
 async fn first_frame_permit<S>(api: &Api, stream: &mut S) -> Result<SocketPermit, String>
 where
-    S: futures::Stream<Item = Result<axum::extract::ws::Message, axum::Error>> + Unpin,
+    S: futures::Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
     use axum::extract::ws::Message;
     use futures::StreamExt as _;
 
-    let offered = match tokio::time::timeout(TOKEN_FRAME_DEADLINE, stream.next()).await {
+    let offered = match time::timeout(TOKEN_FRAME_DEADLINE, stream.next()).await {
         Ok(Some(Ok(Message::Text(offered)))) => offered,
         Ok(Some(Err(_))) => {
             return Err(format!(
@@ -3188,7 +3189,7 @@ where
 
 async fn stream_events(
     api: Api,
-    socket: axum::extract::ws::WebSocket,
+    socket: WebSocket,
     pre_authorised: bool,
     mut authenticated: Option<SocketPermit>,
     unauthenticated: Option<PendingPermit>,
@@ -3240,7 +3241,7 @@ async fn stream_events(
         return;
     };
 
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(EVENT_QUEUE_CAPACITY);
+    let (sender, mut receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
     let pump = tokio::spawn(events_pump(api.clone(), sender));
     loop {
         tokio::select! {
@@ -3331,13 +3332,16 @@ pub fn check_servable(options: &ServeOptions) -> Result<(), ServeError> {
 /// [`ServeError`] for a refused bind or a missing token.
 pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), ServeError> {
     check_servable(&options)?;
-    let listener = tokio::net::TcpListener::bind(options.addr)
+    let listener = TcpListener::bind(options.addr)
         .await
         .map_err(|e| ServeError::Bind {
             addr: options.addr,
             message: e.to_string(),
         })?;
-    let (app, end_streams) = build_router(
+    let BuiltRouter {
+        router: app,
+        shutdown: end_streams,
+    } = build_router(
         deck,
         options.token,
         options.readonly_token,
@@ -3394,7 +3398,7 @@ pub struct ServeLimits {
     /// far longer than any real client on a tailnet takes to send a few
     /// hundred bytes of headers, and short enough that a peer trickling them
     /// has to keep reconnecting to hold anything.
-    pub header_read_timeout: std::time::Duration,
+    pub header_read_timeout: Duration,
     /// How long a request's body may take to arrive, counted from the moment
     /// its head was complete.
     ///
@@ -3409,7 +3413,7 @@ pub struct ServeLimits {
     /// body needs about 550 kbit/s sustained to arrive within the default
     /// 30 s, and a 4 MB one twice that. A slower link sees its upload answered
     /// 408.
-    pub body_read_timeout: std::time::Duration,
+    pub body_read_timeout: Duration,
     /// How many connections the listener holds at once, across every peer.
     ///
     /// Past this the listener stops accepting until one closes, so the kernel's
@@ -3456,18 +3460,18 @@ pub struct ServeLimits {
     /// Upgraded event-stream sockets are not waited for: a stream never finishes
     /// on its own, and it ends with the process. `serve_http` ends open MCP SSE
     /// streams when shutdown begins, for the same reason.
-    pub shutdown_grace: std::time::Duration,
+    pub shutdown_grace: Duration,
 }
 
 impl Default for ServeLimits {
     fn default() -> Self {
         Self {
-            header_read_timeout: std::time::Duration::from_secs(10),
-            body_read_timeout: std::time::Duration::from_secs(30),
+            header_read_timeout: Duration::from_secs(10),
+            body_read_timeout: Duration::from_secs(30),
             max_connections: 1024,
             max_connections_per_peer: 256,
             max_pending_sockets_per_peer: 4,
-            shutdown_grace: std::time::Duration::from_secs(10),
+            shutdown_grace: Duration::from_secs(10),
         }
     }
 }
@@ -3529,11 +3533,12 @@ fn descriptor_targets(soft: u64, hard: Option<u64>) -> Vec<u64> {
 /// `None` where the limit is unlimited or this platform has none to read.
 #[cfg(unix)]
 fn raise_descriptor_limit() -> Option<u64> {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-    let limit = getrlimit(Resource::Nofile);
+    use rustix::process;
+    use rustix::process::{Resource, Rlimit};
+    let limit = process::getrlimit(Resource::Nofile);
     let soft = limit.current?;
     for target in descriptor_targets(soft, limit.maximum) {
-        if setrlimit(
+        if process::setrlimit(
             Resource::Nofile,
             Rlimit {
                 current: Some(target),
@@ -3562,12 +3567,13 @@ fn raise_descriptor_limit() -> Option<u64> {
 /// not the default "terminate now". (`tokio::signal::ctrl_c` installs its
 /// handler only on first poll, which is why it is used only where there is no
 /// Unix signal API.)
-fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut terminate = signal(SignalKind::terminate())?;
+        use tokio::signal::unix;
+        use tokio::signal::unix::SignalKind;
+        let mut interrupt = unix::signal(SignalKind::interrupt())?;
+        let mut terminate = unix::signal(SignalKind::terminate())?;
         Ok(async move {
             // `None` means the handler could not be kept registered; waiting
             // forever would make the signal do nothing at all, so it counts as
@@ -3603,20 +3609,16 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()> + 
 /// every open connection is told to finish the request it is serving and
 /// close, and this returns once they have or once
 /// [`ServeLimits::shutdown_grace`] has passed.
-pub async fn serve_listener<F>(
-    listener: tokio::net::TcpListener,
-    app: Router,
-    limits: ServeLimits,
-    shutdown: F,
-) where
-    F: std::future::Future<Output = ()> + Send + 'static,
+pub async fn serve_listener<F>(listener: TcpListener, app: Router, limits: ServeLimits, shutdown: F)
+where
+    F: Future<Output = ()> + Send + 'static,
 {
-    let connections = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
+    let connections = Arc::new(Semaphore::new(limits.max_connections.max(1)));
     let peers = PeerSlots::default();
     // Every connection task holds a receiver; `closed()` on the sender resolves
     // once the last of them has gone, which is what "drained" means.
-    let (drain, draining) = tokio::sync::watch::channel(false);
-    let app = app.layer(axum::Extension(PendingSocketQuota(
+    let (drain, draining) = tokio_watch::channel(false);
+    let app = app.layer(Extension(PendingSocketQuota(
         limits.max_pending_sockets_per_peer,
     )));
     let mut shutdown = std::pin::pin!(shutdown);
@@ -3642,7 +3644,7 @@ pub async fn serve_listener<F>(
                     if !is_connection_error(&error) {
                         tokio::select! {
                             () = &mut shutdown => break,
-                            () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                            () = time::sleep(Duration::from_secs(1)) => {}
                         }
                     }
                     continue;
@@ -3659,29 +3661,27 @@ pub async fn serve_listener<F>(
         let _ = stream.set_nodelay(true);
         let body_read_timeout = limits.body_read_timeout;
         let routes = app.clone();
-        let service = hyper_util::service::TowerToHyperService::new(tower::service_fn(
-            move |request: axum::http::Request<hyper::body::Incoming>| {
+        let service = TowerToHyperService::new(tower::service_fn(
+            move |request: http::Request<Incoming>| {
                 let routes = routes.clone();
                 async move {
                     // The head is complete by the time this runs, so this is
                     // where the body's clock starts.
-                    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let expired = Arc::new(AtomicBool::new(false));
                     let mut request = request.map(|body| {
                         DeadlineBody::new(body, body_read_timeout, Arc::clone(&expired))
                     });
-                    request
-                        .extensions_mut()
-                        .insert(axum::extract::ConnectInfo(peer));
+                    request.extensions_mut().insert(ConnectInfo(peer));
                     let response = tower::ServiceExt::oneshot(routes, request).await?;
                     // Whatever read the body answered its failure in its own
                     // way — axum's extractors with a plain-text 400 "Failed to
                     // buffer the request body", which reads as a malformed
                     // request. A body that ran out of time is a timeout, and is
                     // answered as one in the API's envelope.
-                    if expired.load(std::sync::atomic::Ordering::Acquire) {
+                    if expired.load(atomic::Ordering::Acquire) {
                         return Ok(body_deadline_response(body_read_timeout));
                     }
-                    Ok::<_, std::convert::Infallible>(response)
+                    Ok::<_, Infallible>(response)
                 }
             },
         ));
@@ -3690,12 +3690,12 @@ pub async fn serve_listener<F>(
         tokio::spawn(async move {
             let _permit = permit;
             let _peer_permit = peer_permit;
-            let mut builder = hyper::server::conn::http1::Builder::new();
+            let mut builder = http1::Builder::new();
             builder
-                .timer(hyper_util::rt::TokioTimer::new())
+                .timer(TokioTimer::new())
                 .header_read_timeout(header_read_timeout);
             let connection = builder
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades();
             let mut connection = std::pin::pin!(connection);
             tokio::select! {
@@ -3714,16 +3714,14 @@ pub async fn serve_listener<F>(
     drop(listener);
     let _ = drain.send(true);
     drop(draining);
-    let _ = tokio::time::timeout(limits.shutdown_grace, drain.closed()).await;
+    let _ = time::timeout(limits.shutdown_grace, drain.closed()).await;
 }
 
 /// Whether an accept error belongs to one connection rather than the listener.
-fn is_connection_error(error: &std::io::Error) -> bool {
+fn is_connection_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionReset
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
     )
 }
 
@@ -3739,19 +3737,15 @@ fn is_connection_error(error: &std::io::Error) -> bool {
 /// extractor, left alone, answers it as a plain-text 400.
 struct DeadlineBody<B> {
     inner: B,
-    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
-    expired: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Pin<Box<Sleep>>,
+    expired: Arc<AtomicBool>,
 }
 
 impl<B> DeadlineBody<B> {
-    fn new(
-        inner: B,
-        within: std::time::Duration,
-        expired: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    fn new(inner: B, within: Duration, expired: Arc<AtomicBool>) -> Self {
         Self {
             inner,
-            deadline: Box::pin(tokio::time::sleep(within)),
+            deadline: Box::pin(time::sleep(within)),
             expired,
         }
     }
@@ -3762,11 +3756,11 @@ impl<B> DeadlineBody<B> {
 ///
 /// hyper closes the connection afterwards, because the body was not read to
 /// its end.
-fn body_deadline_response(within: std::time::Duration) -> Response {
+fn body_deadline_response(within: Duration) -> Response {
     (
         StatusCode::REQUEST_TIMEOUT,
         Json(json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": false,
             "code": "timeout",
             "error": format!(
@@ -3783,31 +3777,30 @@ fn body_deadline_response(within: std::time::Duration) -> Response {
 #[error("the request body did not arrive within the listener's body deadline")]
 struct BodyDeadlineElapsed;
 
-impl<B> hyper::body::Body for DeadlineBody<B>
+impl<B> hyper_body::Body for DeadlineBody<B>
 where
-    B: hyper::body::Body + Unpin,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B: hyper_body::Body + Unpin,
+    B::Error: Into<Box<dyn error::Error + Send + Sync>>,
 {
     type Data = B::Data;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Error = Box<dyn error::Error + Send + Sync>;
 
     fn poll_frame(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         // The body first, so data that is already here is never refused for
         // arriving at the deadline.
-        if let std::task::Poll::Ready(frame) = std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
-            return std::task::Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
+        if let Poll::Ready(frame) = Pin::new(&mut this.inner).poll_frame(cx) {
+            return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
         }
-        match std::future::Future::poll(this.deadline.as_mut(), cx) {
-            std::task::Poll::Ready(()) => {
-                this.expired
-                    .store(true, std::sync::atomic::Ordering::Release);
-                std::task::Poll::Ready(Some(Err(Box::new(BodyDeadlineElapsed))))
+        match Future::poll(this.deadline.as_mut(), cx) {
+            Poll::Ready(()) => {
+                this.expired.store(true, atomic::Ordering::Release);
+                Poll::Ready(Some(Err(Box::new(BodyDeadlineElapsed))))
             }
-            std::task::Poll::Pending => std::task::Poll::Pending,
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -3815,7 +3808,7 @@ where
         self.inner.is_end_stream()
     }
 
-    fn size_hint(&self) -> hyper::body::SizeHint {
+    fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
 }
@@ -3848,17 +3841,17 @@ enum PeerKey {
     /// Every loopback peer, together.
     Loopback,
     /// One address, or one global unicast /64.
-    Address(std::net::IpAddr),
+    Address(IpAddr),
 }
 
 /// The [`PeerKey`] a peer address is counted under.
-fn peer_key(peer: std::net::IpAddr) -> PeerKey {
+fn peer_key(peer: IpAddr) -> PeerKey {
     match peer {
-        std::net::IpAddr::V4(v4) if v4.is_loopback() => PeerKey::Loopback,
-        std::net::IpAddr::V4(v4) => PeerKey::Address(std::net::IpAddr::V4(v4)),
-        std::net::IpAddr::V6(v6) => {
+        IpAddr::V4(v4) if v4.is_loopback() => PeerKey::Loopback,
+        IpAddr::V4(v4) => PeerKey::Address(IpAddr::V4(v4)),
+        IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return peer_key(std::net::IpAddr::V4(v4));
+                return peer_key(IpAddr::V4(v4));
             }
             if v6.is_loopback() {
                 return PeerKey::Loopback;
@@ -3867,11 +3860,9 @@ fn peer_key(peer: std::net::IpAddr) -> PeerKey {
             // fc00::/7 unique-local and fe80::/10 link-local: one address is
             // one host, and the /64 is shared by many.
             if a & 0xfe00 == 0xfc00 || a & 0xffc0 == 0xfe80 {
-                return PeerKey::Address(std::net::IpAddr::V6(v6));
+                return PeerKey::Address(IpAddr::V6(v6));
             }
-            PeerKey::Address(std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-                a, b, c, d, 0, 0, 0, 0,
-            )))
+            PeerKey::Address(IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0)))
         }
     }
 }
@@ -3883,7 +3874,7 @@ fn peer_key(peer: std::net::IpAddr) -> PeerKey {
 /// is removed as soon as its count returns to zero, so the map holds only the
 /// peers that are connected right now. Keyed by [`peer_key`].
 #[derive(Debug, Clone, Default)]
-struct PeerSlots(Arc<std::sync::Mutex<std::collections::HashMap<PeerKey, usize>>>);
+struct PeerSlots(Arc<Mutex<HashMap<PeerKey, usize>>>);
 
 impl PeerSlots {
     /// Takes one of `peer`'s places, or `None` if it already holds its quota.
@@ -3895,7 +3886,7 @@ impl PeerSlots {
     /// cap means anything there.
     fn try_acquire(
         &self,
-        peer: std::net::IpAddr,
+        peer: IpAddr,
         limit: usize,
         loopback_limit: Option<usize>,
     ) -> Option<PeerPermit> {
@@ -3932,7 +3923,7 @@ impl PeerSlots {
 
     /// How many places `peer`'s key holds.
     #[cfg(test)]
-    fn held(&self, peer: std::net::IpAddr) -> Option<usize> {
+    fn held(&self, peer: IpAddr) -> Option<usize> {
         Some(
             self.0
                 .lock()

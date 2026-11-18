@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ring::{self, Point};
+use crate::ring;
+use crate::ring::Point;
+#[cfg(feature = "system")]
+use crate::ring::Ring;
 
 /// Maximum bytes retained for a diagnostic writer or reader label.
 pub const MAX_DIAGNOSTIC_LABEL_BYTES: usize = 64;
@@ -385,7 +388,7 @@ pub fn summarize(
 #[cfg(feature = "system")]
 #[must_use]
 pub fn from_ring(
-    ring: Option<&crate::ring::Ring>,
+    ring: Option<&Ring>,
     host: &str,
     started_at: Option<&str>,
     ended_at: Option<&str>,

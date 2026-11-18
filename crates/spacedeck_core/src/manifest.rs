@@ -24,9 +24,17 @@
 //! syntax; quoting it is the manifest author's job.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write as _};
+use std::fmt;
+use std::fmt::{Debug, Write as _};
 
+use crate::{render, token};
+#[cfg(feature = "system")]
+use jiff::civil;
+#[cfg(feature = "system")]
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
+use std::fmt::{Display, Formatter};
+use std::mem;
 
 /// Template variables spacedeck supplies for every job, whatever the axes are.
 ///
@@ -103,8 +111,8 @@ pub enum Prefer {
     MostDisk,
 }
 
-impl std::fmt::Display for Prefer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Prefer {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Coolest => "coolest",
             Self::LeastLoaded => "least-loaded",
@@ -151,15 +159,15 @@ impl Weekday {
     }
 
     #[cfg(feature = "system")]
-    pub(crate) const fn from_civil(day: jiff::civil::Weekday) -> Self {
+    pub(crate) const fn from_civil(day: civil::Weekday) -> Self {
         match day {
-            jiff::civil::Weekday::Monday => Self::Mon,
-            jiff::civil::Weekday::Tuesday => Self::Tue,
-            jiff::civil::Weekday::Wednesday => Self::Wed,
-            jiff::civil::Weekday::Thursday => Self::Thu,
-            jiff::civil::Weekday::Friday => Self::Fri,
-            jiff::civil::Weekday::Saturday => Self::Sat,
-            jiff::civil::Weekday::Sunday => Self::Sun,
+            civil::Weekday::Monday => Self::Mon,
+            civil::Weekday::Tuesday => Self::Tue,
+            civil::Weekday::Wednesday => Self::Wed,
+            civil::Weekday::Thursday => Self::Thu,
+            civil::Weekday::Friday => Self::Fri,
+            civil::Weekday::Saturday => Self::Sat,
+            civil::Weekday::Sunday => Self::Sun,
         }
     }
 }
@@ -254,11 +262,11 @@ impl From<jiff::Error> for WindowError {
 
 #[cfg(feature = "system")]
 impl Window {
-    fn timezone(&self) -> Result<jiff::tz::TimeZone, WindowError> {
+    fn timezone(&self) -> Result<TimeZone, WindowError> {
         if self.tz.trim().is_empty() {
             return Err(WindowError::invalid());
         }
-        Ok(jiff::tz::TimeZone::get(&self.tz)?)
+        Ok(TimeZone::get(&self.tz)?)
     }
 
     fn edges(&self) -> Result<(u16, u16), WindowError> {
@@ -585,8 +593,8 @@ pub enum ManifestKind {
     Gang,
 }
 
-impl fmt::Display for ManifestKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ManifestKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Matrix => "matrix",
             Self::Gang => "gang",
@@ -665,8 +673,8 @@ pub enum AxisValue {
     Bool(bool),
 }
 
-impl fmt::Display for AxisValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for AxisValue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Str(s) => f.write_str(s),
             Self::Int(i) => write!(f, "{i}"),
@@ -917,8 +925,8 @@ pub struct RenderedJob {
 }
 
 /// Prints the environment's names only; launch keeps its values private.
-impl fmt::Debug for RenderedJob {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for RenderedJob {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("RenderedJob")
             .field("cwd", &self.cwd)
             .field("command", &self.command)
@@ -976,7 +984,7 @@ impl JobPreview {
     #[must_use]
     pub fn human_command_line(&self) -> String {
         match &self.command {
-            RenderedCommand::Argv(argv) => crate::render::sh_display(argv),
+            RenderedCommand::Argv(argv) => render::sh_display(argv),
             RenderedCommand::Shell(text) => text.clone(),
         }
     }
@@ -1243,7 +1251,7 @@ impl Manifest {
         let canonical = toml::to_string(self).map_err(|e| ManifestError::Parse {
             message: format!("could not serialize manifest for fingerprint: {e}"),
         })?;
-        Ok(crate::token::fingerprint(canonical.as_bytes()))
+        Ok(token::fingerprint(canonical.as_bytes()))
     }
 
     /// Checks everything that can be checked without an inventory.
@@ -1830,7 +1838,7 @@ enum DiskRefusal {
 /// How many bytes a disk path adds to the placement read's script: its
 /// `sd_disk_path` line, quoted.
 pub(crate) fn disk_line_bytes(path: &str) -> usize {
-    "sd_disk_path ".len() + crate::render::sh_quote(path).len() + 1
+    "sd_disk_path ".len() + render::sh_quote(path).len() + 1
 }
 
 /// A job `cwd` split at its variables for placement's disk paths.
@@ -1935,7 +1943,7 @@ fn split_template(template: &str) -> (Vec<String>, Vec<String>, bool) {
     let mut names = Vec::new();
     let mut sink = String::new();
     let complete = render(template, &mut sink, |name, sink| {
-        literals.push(std::mem::take(sink));
+        literals.push(mem::take(sink));
         names.push(name.to_owned());
         Ok(())
     })

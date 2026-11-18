@@ -1,13 +1,14 @@
 //! Gang admission: free capacity per host, the rank-to-host map and admission refusals.
 
-use super::for_each_host;
-use super::plan::{preview_error, preview_json};
+use super::plan;
+use super::plan::preview_error;
 use crate::error::CliError;
-use spacedeck::Host;
 use spacedeck::contract::ErrorCode;
-use spacedeck::jobs::JobClient;
+use spacedeck::gang::{Admission, GangPlan};
+use spacedeck::jobs::{JobClient, JobClientError};
 use spacedeck::manifest::Manifest;
 use spacedeck::recovery::CapacityPolicy;
+use spacedeck::{Host, contract, manifest};
 
 /// A fresh capacity policy observed while preparing a gang plan.
 ///
@@ -28,8 +29,8 @@ pub(super) struct CapacityObservation {
 pub(super) fn show_admission(
     cli: &crate::Cli,
     manifest: &Manifest,
-    plan: &spacedeck::gang::GangPlan,
-    admission: &spacedeck::gang::Admission,
+    plan: &GangPlan,
+    admission: &Admission,
     capacity_policies: Option<&[CapacityObservation]>,
     is_plan: bool,
     run_id: Option<&str>,
@@ -46,7 +47,7 @@ pub(super) fn show_admission(
         .unwrap_or_else(|| format!("{}:{}", admission.coord_addr, admission.coord_port));
     if cli.json {
         let mut body = serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "ok": true,
             "command": "submit",
             "kind": "gang",
@@ -62,7 +63,7 @@ pub(super) fn show_admission(
                 "local_rank": a.local_rank,
                 "slots": a.slots,
             })).collect::<Vec<_>>(),
-            "jobs": previews.iter().map(preview_json).collect::<Vec<_>>(),
+            "jobs": previews.iter().map(plan::preview_json).collect::<Vec<_>>(),
             "sync_before": manifest.manifest.sync_before,
             "sync_after": manifest.manifest.sync_after,
         });
@@ -111,7 +112,7 @@ pub(super) fn show_admission(
     if !previews.is_empty() {
         println!("  commands:");
         let mut commands = String::new();
-        spacedeck::manifest::append_command_previews(&mut commands, &previews);
+        manifest::append_command_previews(&mut commands, &previews);
         print!("{commands}");
     }
     // The matrix plan has always named these, and `--plan` promises "exactly
@@ -178,7 +179,7 @@ fn capacity_observation_line(observation: &CapacityObservation) -> String {
 /// capacity answer from the ones that did, and stays the usage refusal.
 pub(super) fn admission_failure(refusal: &str, unreachable: &[&str], total: usize) -> CliError {
     if unreachable.is_empty() {
-        return CliError::usage(refusal);
+        return CliError::usage(refusal.to_owned());
     }
     let message = format!(
         "{refusal}\n  {} of {total} candidate host(s) could not be reached and so counted as \
@@ -193,7 +194,7 @@ pub(super) fn admission_failure(refusal: &str, unreachable: &[&str], total: usiz
         .with_code(ErrorCode::Unreachable)
         .with_retryable(true);
     match unreachable {
-        [host] => error.with_host(*host),
+        [host] => error.with_host((*host).to_owned()),
         _ => error,
     }
 }
@@ -213,6 +214,28 @@ pub(super) fn warn_about_unreachable(cli: &crate::Cli, unreachable: &[&str]) {
     );
 }
 
+/// One host candidate and its observed free slot count.
+#[derive(Debug, Clone)]
+pub(super) struct GangCandidate {
+    /// Target host record.
+    pub(super) host: Host,
+    /// Observed free slots on that host.
+    pub(super) free_slots: u32,
+}
+
+/// Partitioned host-probe outcome for gang admission.
+#[derive(Debug)]
+pub(super) struct GangCandidates<'h> {
+    /// Hosts paired with their free slot counts.
+    pub(super) candidates: Vec<GangCandidate>,
+    /// Names of unreachable hosts.
+    pub(super) unreachable: Vec<&'h str>,
+    /// Capacity policies reported by answering hosts.
+    pub(super) capacity_policies: Vec<CapacityObservation>,
+    /// Hosts refused due to identity mismatch.
+    pub(super) refused: Vec<JobClientError>,
+}
+
 /// Free capacity per host, the hosts that could not be asked, and the hosts
 /// that are not the machine their entry pins.
 ///
@@ -226,32 +249,28 @@ pub(super) async fn gang_candidates<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     concurrency: usize,
-) -> (
-    Vec<(Host, u32)>,
-    Vec<&'h str>,
-    Vec<CapacityObservation>,
-    Vec<spacedeck::jobs::JobClientError>,
-) {
+) -> GangCandidates<'h> {
     let mut candidates = Vec::with_capacity(hosts.len());
     let mut unreachable = Vec::new();
     let mut capacity_policies = Vec::new();
     let mut refused = Vec::new();
-    let seen = for_each_host(hosts, concurrency, move |host| async move {
+    let seen = super::for_each_host(hosts, concurrency, move |host| async move {
         client.occupancy(host).await
     })
     .await;
     for (host, occupancy) in hosts.iter().zip(seen) {
-        let free = match occupancy {
+        let free_slots = match occupancy {
             Ok(occupancy) => {
-                if let Some(policy) = occupancy.capacity_policy.clone() {
+                let free_slots = occupancy.free();
+                if let Some(policy) = occupancy.capacity_policy {
                     capacity_policies.push(CapacityObservation {
                         host: host.name.clone(),
                         policy,
                     });
                 }
-                occupancy.free()
+                free_slots
             }
-            Err(error @ spacedeck::jobs::JobClientError::IdentityMismatch { .. }) => {
+            Err(error @ JobClientError::IdentityMismatch { .. }) => {
                 refused.push(error);
                 continue;
             }
@@ -260,9 +279,17 @@ pub(super) async fn gang_candidates<'h>(
                 0
             }
         };
-        candidates.push((host.clone(), free));
+        candidates.push(GangCandidate {
+            host: host.clone(),
+            free_slots,
+        });
     }
-    (candidates, unreachable, capacity_policies, refused)
+    GangCandidates {
+        candidates,
+        unreachable,
+        capacity_policies,
+        refused,
+    }
 }
 
 #[cfg(test)]

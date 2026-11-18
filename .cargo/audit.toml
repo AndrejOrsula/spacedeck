@@ -15,4 +15,9 @@ ignore = [
     # dependency reaches lru >= 0.18.2, or its target, panic strategy or cache
     # call paths change.
     "RUSTSEC-2026-0253",
+    # RUSTSEC-2026-0543 (chrono, unmaintained; no vulnerability): required
+    # unconditionally by rmcp, the MCP SDK, on every target. Re-judge when
+    # rmcp drops or replaces chrono, or when an advisory names a
+    # vulnerability in it.
+    "RUSTSEC-2026-0543",
 ]

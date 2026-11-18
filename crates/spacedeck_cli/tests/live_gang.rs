@@ -6,16 +6,33 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::cell::Cell;
-use std::cell::RefCell;
-use std::fmt::{self, Display, Formatter};
+use spacedeck::hostset::{Allowlist, HostSet};
+use spacedeck::inventory::{Hooks, HostSpec};
+use spacedeck::job::{JobId, JobObservation, PollReport};
+use spacedeck::launch::PollScope;
+use spacedeck::local::HostTransport;
+use spacedeck::ssh::{HostKeyPolicy, SshTransport};
+use spacedeck::token::TokenAuthority;
+use spacedeck::{contract, job};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{Display, Formatter};
+#[cfg(unix)]
+use std::fs::DirBuilder;
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread;
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+#[cfg(target_os = "linux")]
+use std::time as std_time;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{env, fmt, fs, io, process, slice, thread};
+use tokio::{runtime, time};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(120);
 const CURL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -242,8 +259,8 @@ fn run_bounded_with_output_limit(
     }
 }
 
-fn manifest() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+fn manifest() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .unwrap()
@@ -251,10 +268,7 @@ fn manifest() -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
-fn private_state_root(
-    paths: &[(&str, std::path::PathBuf)],
-    home_owner: u32,
-) -> Result<std::path::PathBuf, String> {
+fn private_state_root(paths: &[(&str, PathBuf)], home_owner: u32) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
 
     let tmp = paths
@@ -264,12 +278,12 @@ fn private_state_root(
         .ok_or_else(|| "TMPDIR is missing".to_owned())?;
     tmp.ancestors()
         .find(|candidate| {
-            let private_and_owned = std::fs::metadata(candidate).is_ok_and(|metadata| {
+            let private_and_owned = fs::metadata(candidate).is_ok_and(|metadata| {
                 metadata.uid() == home_owner && metadata.mode() & 0o777 == 0o700
             });
             private_and_owned && paths.iter().all(|(_, path)| path.starts_with(candidate))
         })
-        .map(std::path::Path::to_path_buf)
+        .map(Path::to_path_buf)
         .ok_or_else(|| {
             format!(
                 "TMPDIR {} and local stores need a common user-owned mode-0700 root",
@@ -283,23 +297,23 @@ fn require_private_local_state() -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
 
     let values = [
-        ("HOME", std::env::var("HOME")),
-        ("XDG_CONFIG_HOME", std::env::var("XDG_CONFIG_HOME")),
-        ("XDG_CONFIG_DIRS", std::env::var("XDG_CONFIG_DIRS")),
-        ("XDG_CACHE_HOME", std::env::var("XDG_CACHE_HOME")),
-        ("XDG_DATA_HOME", std::env::var("XDG_DATA_HOME")),
-        ("XDG_DATA_DIRS", std::env::var("XDG_DATA_DIRS")),
-        ("XDG_STATE_HOME", std::env::var("XDG_STATE_HOME")),
-        ("XDG_RUNTIME_DIR", std::env::var("XDG_RUNTIME_DIR")),
-        ("TMPDIR", std::env::var("TMPDIR")),
+        ("HOME", env::var("HOME")),
+        ("XDG_CONFIG_HOME", env::var("XDG_CONFIG_HOME")),
+        ("XDG_CONFIG_DIRS", env::var("XDG_CONFIG_DIRS")),
+        ("XDG_CACHE_HOME", env::var("XDG_CACHE_HOME")),
+        ("XDG_DATA_HOME", env::var("XDG_DATA_HOME")),
+        ("XDG_DATA_DIRS", env::var("XDG_DATA_DIRS")),
+        ("XDG_STATE_HOME", env::var("XDG_STATE_HOME")),
+        ("XDG_RUNTIME_DIR", env::var("XDG_RUNTIME_DIR")),
+        ("TMPDIR", env::var("TMPDIR")),
     ];
-    let paths: Vec<(&str, std::path::PathBuf)> = values
+    let paths: Vec<(&str, PathBuf)> = values
         .iter()
         .map(|(name, value)| {
             let value = value
                 .as_ref()
                 .map_err(|_| format!("{name} must point inside a private test state root"))?;
-            let path = std::fs::canonicalize(value)
+            let path = fs::canonicalize(value)
                 .map_err(|error| format!("cannot resolve {name}={value:?}: {error}"))?;
             if !path.is_dir() {
                 return Err(format!("{name} is not a directory: {}", path.display()));
@@ -313,7 +327,7 @@ fn require_private_local_state() -> Result<(), String> {
         .unwrap()
         .1
         .clone();
-    let home_owner = std::fs::metadata(&home)
+    let home_owner = fs::metadata(&home)
         .map_err(|error| format!("cannot inspect HOME {}: {error}", home.display()))?
         .uid();
     private_state_root(&paths, home_owner).map(|_| ())
@@ -326,8 +340,8 @@ fn private_state_root_accepts_sibling_stores_and_rejects_non_0700_parent() {
 
     let outer = OwnedPrivateDirectory::create().unwrap();
     let root = outer.path().join("common-root");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
     let names = [
         "HOME",
         "XDG_CONFIG_HOME",
@@ -343,19 +357,19 @@ fn private_state_root_accepts_sibling_stores_and_rejects_non_0700_parent() {
         .iter()
         .map(|name| {
             let path = root.join(name);
-            std::fs::create_dir(&path).unwrap();
-            (*name, std::fs::canonicalize(path).unwrap())
+            fs::create_dir(&path).unwrap();
+            (*name, fs::canonicalize(path).unwrap())
         })
         .collect();
     let tmp = &paths.iter().find(|(name, _)| *name == "TMPDIR").unwrap().1;
-    std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let owner = std::fs::metadata(&paths[0].1).unwrap().uid();
+    fs::set_permissions(tmp, Permissions::from_mode(0o700)).unwrap();
+    let owner = fs::metadata(&paths[0].1).unwrap().uid();
     assert_eq!(
         private_state_root(&paths, owner).as_deref(),
         Ok(root.as_path())
     );
 
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o710)).unwrap();
+    fs::set_permissions(&root, Permissions::from_mode(0o710)).unwrap();
     let selected = private_state_root(&paths, owner).unwrap();
     assert_eq!(selected, outer.path());
 }
@@ -366,14 +380,14 @@ fn require_private_local_state() -> Result<(), String> {
 }
 
 struct OwnedManifest {
-    path: std::path::PathBuf,
+    path: PathBuf,
     directory: OwnedPrivateDirectory,
     remove_on_drop: Cell<bool>,
 }
 
 impl OwnedManifest {
     fn remove(&self) -> io::Result<()> {
-        std::fs::remove_file(&self.path)?;
+        fs::remove_file(&self.path)?;
         self.remove_on_drop.set(false);
         Ok(())
     }
@@ -389,7 +403,7 @@ impl OwnedManifest {
 }
 
 struct OwnedConfig {
-    path: std::path::PathBuf,
+    path: PathBuf,
     directory: OwnedPrivateDirectory,
     selected_hosts: Vec<String>,
     target_root: String,
@@ -402,11 +416,11 @@ struct OwnedConfig {
 struct AcknowledgedGangRank {
     rank: u64,
     host: String,
-    id: spacedeck::job::JobId,
+    id: JobId,
 }
 
 struct OwnedPrivateDirectory {
-    path: std::path::PathBuf,
+    path: PathBuf,
     remove_on_drop: Cell<bool>,
 }
 
@@ -419,12 +433,12 @@ impl OwnedPrivateDirectory {
         for serial in 0..100 {
             let path = spacedeck_test_support::scratch_root().join(format!(
                 "sd-live-gang-private-{}-{timestamp}-{serial}",
-                std::process::id()
+                process::id()
             ));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
-                match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                match DirBuilder::new().mode(0o700).create(&path) {
                     Ok(()) => {
                         return Ok(Self {
                             path,
@@ -450,7 +464,7 @@ impl OwnedPrivateDirectory {
         Err("could not allocate a unique private gang directory".to_owned())
     }
 
-    fn path(&self) -> &std::path::Path {
+    fn path(&self) -> &Path {
         &self.path
     }
 
@@ -462,7 +476,7 @@ impl OwnedPrivateDirectory {
 impl Drop for OwnedPrivateDirectory {
     fn drop(&mut self) {
         if self.remove_on_drop.get()
-            && let Err(error) = std::fs::remove_dir_all(&self.path)
+            && let Err(error) = fs::remove_dir_all(&self.path)
         {
             eprintln!(
                 "cannot remove owned gang config directory {}: {error}",
@@ -486,7 +500,7 @@ impl OwnedConfig {
             );
         }
         let authority =
-            spacedeck::token::TokenAuthority::new(locator, machine_id, format!("live-gang-{gang}"))
+            TokenAuthority::try_new(locator, machine_id, format!("live-gang-{gang}"))
                 .map_err(|error| format!("validate private live gang run authority: {error}"))?;
         let mut config: spacedeck::Config = toml::from_str(contents)
             .map_err(|error| format!("parse private gang inventory for authority: {error}"))?;
@@ -565,18 +579,11 @@ impl OwnedConfig {
             .map_err(|error| format!("validate explicitly selected inventory: {error}"))?;
         let manifest = spacedeck::Manifest::from_toml(manifest_source)
             .map_err(|error| format!("parse gang manifest host scope: {error}"))?;
-        let manifest_hosts = spacedeck::hostset::HostSet::resolve(
-            &manifest.manifest.on,
-            &inventory,
-            spacedeck::hostset::Allowlist::Enforced,
-        )
-        .map_err(|error| format!("resolve manifest host scope: {error}"))?;
-        let requested_hosts = spacedeck::hostset::HostSet::resolve(
-            selected_set,
-            &inventory,
-            spacedeck::hostset::Allowlist::Enforced,
-        )
-        .map_err(|error| format!("resolve explicitly authorized host scope: {error}"))?;
+        let manifest_hosts =
+            HostSet::resolve(&manifest.manifest.on, &inventory, Allowlist::Enforced)
+                .map_err(|error| format!("resolve manifest host scope: {error}"))?;
+        let requested_hosts = HostSet::resolve(selected_set, &inventory, Allowlist::Enforced)
+            .map_err(|error| format!("resolve explicitly authorized host scope: {error}"))?;
         let selected_hosts: Vec<String> = requested_hosts
             .hosts()
             .iter()
@@ -601,7 +608,7 @@ impl OwnedConfig {
                     .expect("resolved manifest host exists in source inventory");
                 (
                     name.clone(),
-                    spacedeck::inventory::HostSpec {
+                    HostSpec {
                         addr: (!host.local).then(|| host.addr.clone()),
                         local: host.local,
                         peer_addr: host.peer_addr.clone(),
@@ -635,7 +642,7 @@ impl OwnedConfig {
         // Bootstrap config is used only for the read-only, selected-host
         // identity probe; `create` installs the measured private authority
         config.token_authority = None;
-        config.hooks = spacedeck::inventory::Hooks::default();
+        config.hooks = Hooks::default();
         config.usage.enabled = false;
         let contents = toml::to_string(&config)
             .map_err(|error| format!("serialize private gang inventory: {error}"))?;
@@ -643,12 +650,12 @@ impl OwnedConfig {
     }
 
     fn create(gang: &str, selected_set: &str) -> Result<Self, String> {
-        let source = std::env::var_os("SPACEDECK_CONFIG")
-            .map(std::path::PathBuf::from)
+        let source = env::var_os("SPACEDECK_CONFIG")
+            .map(PathBuf::from)
             .ok_or_else(|| "SPACEDECK_CONFIG must name the authorized inventory".to_owned())?;
-        let source = std::fs::read_to_string(&source)
+        let source = fs::read_to_string(&source)
             .map_err(|error| format!("read explicitly selected inventory: {error}"))?;
-        let manifest_source = std::fs::read_to_string(manifest())
+        let manifest_source = fs::read_to_string(manifest())
             .map_err(|error| format!("read canonical gang manifest: {error}"))?;
         let (contents, selected_hosts, target_root) =
             Self::isolated_contents(&source, &manifest_source, selected_set, gang)?;
@@ -656,7 +663,7 @@ impl OwnedConfig {
         let path = directory.path().join("config.toml");
         spacedeck::Inventory::from_toml(&contents)
             .map_err(|error| format!("validate private gang inventory: {error}"))?;
-        std::fs::write(&path, contents)
+        fs::write(&path, contents)
             .map_err(|error| format!("write private gang inventory: {error}"))?;
         let config = Self {
             path,
@@ -672,7 +679,7 @@ impl OwnedConfig {
             .first()
             .ok_or_else(|| "private gang inventory has no selected authority host".to_owned())?;
         let machine_id = config.measured_machine_id(locator)?;
-        let contents = std::fs::read_to_string(&config.path)
+        let contents = fs::read_to_string(&config.path)
             .map_err(|error| format!("read private gang inventory for authority pin: {error}"))?;
         let contents = Self::with_run_authority(
             &contents,
@@ -681,7 +688,7 @@ impl OwnedConfig {
             &machine_id,
             gang,
         )?;
-        std::fs::write(&config.path, contents)
+        fs::write(&config.path, contents)
             .map_err(|error| format!("write private gang run authority: {error}"))?;
         Ok(config)
     }
@@ -691,25 +698,25 @@ impl OwnedConfig {
         command
             .env_clear()
             .envs(spacedeck_test_support::coverage_profile())
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", env::var_os("PATH").unwrap_or_default())
             .env("SPACEDECK_CONFIG", &self.path)
             .arg("--config")
             .arg(&self.path)
             .args(args);
         for (name, value) in [
-            ("HOME", std::env::var_os("HOME")),
-            ("XDG_CONFIG_HOME", std::env::var_os("XDG_CONFIG_HOME")),
-            ("XDG_CONFIG_DIRS", std::env::var_os("XDG_CONFIG_DIRS")),
-            ("XDG_CACHE_HOME", std::env::var_os("XDG_CACHE_HOME")),
-            ("XDG_DATA_HOME", std::env::var_os("XDG_DATA_HOME")),
-            ("XDG_DATA_DIRS", std::env::var_os("XDG_DATA_DIRS")),
-            ("XDG_STATE_HOME", std::env::var_os("XDG_STATE_HOME")),
-            ("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")),
-            ("TMPDIR", std::env::var_os("TMPDIR")),
-            ("SSH_AUTH_SOCK", std::env::var_os("SSH_AUTH_SOCK")),
-            ("LANG", std::env::var_os("LANG")),
-            ("LC_ALL", std::env::var_os("LC_ALL")),
-            ("TERM", std::env::var_os("TERM")),
+            ("HOME", env::var_os("HOME")),
+            ("XDG_CONFIG_HOME", env::var_os("XDG_CONFIG_HOME")),
+            ("XDG_CONFIG_DIRS", env::var_os("XDG_CONFIG_DIRS")),
+            ("XDG_CACHE_HOME", env::var_os("XDG_CACHE_HOME")),
+            ("XDG_DATA_HOME", env::var_os("XDG_DATA_HOME")),
+            ("XDG_DATA_DIRS", env::var_os("XDG_DATA_DIRS")),
+            ("XDG_STATE_HOME", env::var_os("XDG_STATE_HOME")),
+            ("XDG_RUNTIME_DIR", env::var_os("XDG_RUNTIME_DIR")),
+            ("TMPDIR", env::var_os("TMPDIR")),
+            ("SSH_AUTH_SOCK", env::var_os("SSH_AUTH_SOCK")),
+            ("LANG", env::var_os("LANG")),
+            ("LC_ALL", env::var_os("LC_ALL")),
+            ("TERM", env::var_os("TERM")),
         ] {
             if let Some(value) = value {
                 command.env(name, value);
@@ -791,7 +798,7 @@ impl OwnedConfig {
                             self.target_root
                         )
                     })?,
-                std::slice::from_ref(host),
+                slice::from_ref(host),
                 "target-root removal",
             )?;
             validate_run_hosts(
@@ -814,7 +821,7 @@ impl OwnedConfig {
                             self.target_root
                         )
                     })?,
-                std::slice::from_ref(host),
+                slice::from_ref(host),
                 "target-root absence assertion",
             )?;
             self.owned_roots.borrow_mut().retain(|owned| owned != host);
@@ -979,7 +986,7 @@ state_root = "/fixture-user/a"
 [hosts.b]
 addr = "b.example"
 "#;
-    let manifest_source = std::fs::read_to_string(manifest())
+    let manifest_source = fs::read_to_string(manifest())
         .unwrap()
         .replace("on = \"%queue!%ci\"", "on = \"a,b\"");
     let (isolated, selected, target_root) =
@@ -1058,7 +1065,7 @@ addr = "b.example"
 impl Drop for OwnedManifest {
     fn drop(&mut self) {
         if self.remove_on_drop.get()
-            && let Err(error) = std::fs::remove_file(&self.path)
+            && let Err(error) = fs::remove_file(&self.path)
         {
             eprintln!(
                 "cannot remove owned gang manifest {}: {error}",
@@ -1069,7 +1076,7 @@ impl Drop for OwnedManifest {
 }
 
 fn create_owned_manifest() -> Result<(String, OwnedManifest), String> {
-    let source = std::fs::read_to_string(manifest())
+    let source = fs::read_to_string(manifest())
         .map_err(|error| format!("read gang manifest source: {error}"))?;
     let needle = "name = \"distributed-service\"";
     if source.matches(needle).count() != 1 {
@@ -1082,7 +1089,7 @@ fn create_owned_manifest() -> Result<(String, OwnedManifest), String> {
     let mut serial = MANIFEST_SERIAL.fetch_add(1, Ordering::Relaxed);
     let directory = OwnedPrivateDirectory::create()?;
     loop {
-        let name = format!("sd-live-gang-{}-{timestamp}-{serial}", std::process::id());
+        let name = format!("sd-live-gang-{}-{timestamp}-{serial}", process::id());
         let path = directory.path().join(format!("{name}.toml"));
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => file,
@@ -1093,7 +1100,7 @@ fn create_owned_manifest() -> Result<(String, OwnedManifest), String> {
             Err(error) => return Err(format!("create owned gang manifest: {error}")),
         };
         let guard = OwnedManifest {
-            path: path.clone(),
+            path,
             directory,
             remove_on_drop: Cell::new(true),
         };
@@ -1109,13 +1116,13 @@ fn create_owned_manifest() -> Result<(String, OwnedManifest), String> {
 
 #[test]
 fn owned_manifest_uses_a_private_identity_and_removes_only_its_file() {
-    let original = std::fs::read_to_string(manifest()).unwrap();
+    let original = fs::read_to_string(manifest()).unwrap();
     let (first_name, first) = create_owned_manifest().unwrap();
     let (second_name, second) = create_owned_manifest().unwrap();
     assert_ne!(first_name, second_name);
     let first_path = first.path.clone();
     let second_path = second.path.clone();
-    let first_contents = std::fs::read_to_string(&first_path).unwrap();
+    let first_contents = fs::read_to_string(&first_path).unwrap();
     assert!(first_contents.contains(&format!("name = \"{first_name}\"")));
     assert!(!first_contents.contains("name = \"distributed-service\""));
     assert_eq!(
@@ -1158,20 +1165,19 @@ fn cancel_and_verify(config: &OwnedConfig, set: &str, gang: &str) -> Result<(), 
 fn validate_cleanup_poll_reports(
     selected_hosts: &[String],
     acknowledged: &[AcknowledgedGangRank],
-    reports: &[Result<(String, spacedeck::job::PollReport), String>],
+    reports: &[Result<(String, PollReport), String>],
 ) -> Result<(), String> {
     if selected_hosts.is_empty() || acknowledged.is_empty() {
         return Err("cleanup proof needs selected hosts and acknowledged gang ranks".to_owned());
     }
-    let expected_hosts: std::collections::BTreeSet<_> =
-        selected_hosts.iter().map(String::as_str).collect();
+    let expected_hosts: BTreeSet<_> = selected_hosts.iter().map(String::as_str).collect();
     if expected_hosts.len() != selected_hosts.len() || reports.len() != expected_hosts.len() {
         return Err(format!(
             "cleanup poll did not cover each selected host exactly once: selected={selected_hosts:?}, reports={}",
             reports.len()
         ));
     }
-    let mut expected_jobs = std::collections::BTreeMap::new();
+    let mut expected_jobs = BTreeMap::new();
     for job in acknowledged {
         if expected_jobs.insert(job.id.to_string(), job).is_some() {
             return Err(format!("duplicate acknowledged job id {}", job.id));
@@ -1184,9 +1190,9 @@ fn validate_cleanup_poll_reports(
         }
     }
 
-    let mut seen_hosts = std::collections::BTreeSet::new();
-    let mut seen_jobs = std::collections::BTreeSet::new();
-    let mut seen_acknowledged = std::collections::BTreeSet::new();
+    let mut seen_hosts = BTreeSet::new();
+    let mut seen_jobs = BTreeSet::new();
+    let mut seen_acknowledged = BTreeSet::new();
     for report in reports {
         let (host, report) = report
             .as_ref()
@@ -1212,9 +1218,7 @@ fn validate_cleanup_poll_reports(
             }
             if !matches!(
                 &observation.status,
-                spacedeck::job::JobStatus::Exited(_)
-                    | spacedeck::job::JobStatus::Killed
-                    | spacedeck::job::JobStatus::Lost
+                job::JobStatus::Exited(_) | job::JobStatus::Killed | job::JobStatus::Lost
             ) {
                 return Err(format!(
                     "job {id} on {host} is not safely terminal: {:?}",
@@ -1253,11 +1257,11 @@ fn verify_owned_target_roots(
     const PER_HOST_POLL_TIMEOUT: Duration = Duration::from_secs(10);
     const OVERALL_POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    let source = std::fs::read_to_string(&owned.path)
+    let source = fs::read_to_string(&owned.path)
         .map_err(|error| format!("read copied private inventory for cleanup proof: {error}"))?;
     let (config, inventory) = spacedeck::Inventory::from_toml(&source)
         .map_err(|error| format!("parse copied private inventory for cleanup proof: {error}"))?;
-    let hosts = owned
+    let hosts: Vec<_> = owned
         .selected_hosts
         .iter()
         .map(|name| {
@@ -1266,28 +1270,28 @@ fn verify_owned_target_roots(
                 .cloned()
                 .ok_or_else(|| format!("copied private inventory lost selected host {name:?}"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
     let user = config
         .defaults
         .user
         .clone()
         .unwrap_or_else(|| "root".to_owned());
-    let transport = spacedeck::local::HostTransport::from_ssh(
-        spacedeck::ssh::SshTransport::from_user_config(user)
-            .with_host_key_policy(spacedeck::ssh::HostKeyPolicy::Strict)
+    let transport = HostTransport::from_ssh(
+        SshTransport::from_user_config(user)
+            .with_host_key_policy(HostKeyPolicy::Strict)
             .with_connect_timeout(config.defaults.connect_timeout)
             .with_handshake_timeout(config.defaults.handshake_timeout),
     );
     let client = spacedeck::jobs::JobClient::new(&transport);
     let selected_hosts = owned.selected_hosts.clone();
     let acknowledged = acknowledged.to_vec();
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("create bounded cleanup poll runtime: {error}"))?;
 
     runtime.block_on(async move {
-        let deadline = tokio::time::Instant::now() + OVERALL_POLL_TIMEOUT;
+        let deadline = time::Instant::now() + OVERALL_POLL_TIMEOUT;
         let mut last_error = "cleanup proof did not complete".to_owned();
         loop {
             let mut reports = Vec::with_capacity(hosts.len());
@@ -1297,14 +1301,13 @@ fn verify_owned_target_roots(
                     .filter(|job| job.host == host.name)
                     .map(|job| job.id.clone())
                     .collect();
-                let poll_deadline =
-                    (tokio::time::Instant::now() + PER_HOST_POLL_TIMEOUT).min(deadline);
-                if tokio::time::Instant::now() >= deadline {
+                let poll_deadline = (time::Instant::now() + PER_HOST_POLL_TIMEOUT).min(deadline);
+                if time::Instant::now() >= deadline {
                     return Err(last_error);
                 }
-                let result = match tokio::time::timeout_at(
+                let result = match time::timeout_at(
                     poll_deadline,
-                    client.poll_scoped(host, &extra, spacedeck::launch::PollScope::All),
+                    client.poll_scoped(host, &extra, PollScope::All),
                 )
                 .await
                 {
@@ -1321,13 +1324,13 @@ fn verify_owned_target_roots(
                 Ok(()) => return Ok(()),
                 Err(error) => last_error = error,
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(time::Instant::now());
             if remaining.is_zero() {
                 return Err(format!(
                     "cleanup proof did not reach confirmed absence before deadline: {last_error}"
                 ));
             }
-            tokio::time::sleep(remaining.min(Duration::from_millis(500))).await;
+            time::sleep(remaining.min(Duration::from_millis(500))).await;
         }
     })
 }
@@ -1391,7 +1394,7 @@ fn validate_submit_output(
         let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if record["schema"] == spacedeck::contract::SCHEMA
+        if record["schema"] == contract::SCHEMA
             && record["ok"] == true
             && record["command"] == "submit"
             && record["kind"] == "gang"
@@ -1406,14 +1409,13 @@ fn validate_submit_output(
             if planned_assignments.is_empty() || launched.len() != planned_assignments.len() {
                 continue;
             }
-            let expected: std::collections::BTreeMap<_, _> =
-                planned_assignments.iter().cloned().collect();
+            let expected: BTreeMap<_, _> = planned_assignments.iter().cloned().collect();
             if expected.len() != planned_assignments.len() {
                 continue;
             }
-            let mut seen_ranks = std::collections::BTreeSet::new();
-            let mut seen_hosts = std::collections::BTreeSet::new();
-            let mut seen_job_ids = std::collections::BTreeSet::new();
+            let mut seen_ranks = BTreeSet::new();
+            let mut seen_hosts = BTreeSet::new();
+            let mut seen_job_ids = BTreeSet::new();
             let mut acknowledged = Vec::with_capacity(launched.len());
             let all_launched_match = launched.iter().all(|launch| {
                 let Some(rank) = launch["rank"].as_u64() else {
@@ -1425,7 +1427,7 @@ fn validate_submit_output(
                 let Some(job_id) = launch["job_id"].as_str() else {
                     return false;
                 };
-                let Ok(id) = spacedeck::job::JobId::parse(job_id) else {
+                let Ok(id) = JobId::parse(job_id) else {
                     return false;
                 };
                 if expected.get(&rank).map(String::as_str) != Some(host)
@@ -1485,9 +1487,9 @@ fn probe_is_ready(result: Result<Output, BoundedCommandError>) -> Result<bool, S
 
 #[test]
 fn bounded_process_child_fixture() {
-    if std::env::var_os("SPACEDECK_BOUNDED_CHILD_SLEEP").is_some() {
+    if env::var_os("SPACEDECK_BOUNDED_CHILD_SLEEP").is_some() {
         #[cfg(target_os = "linux")]
-        if let Some(pid_path) = std::env::var_os("SPACEDECK_BOUNDED_CHILD_PID") {
+        if let Some(pid_path) = env::var_os("SPACEDECK_BOUNDED_CHILD_PID") {
             let mut shell = Command::new("/bin/sh");
             shell
                 .args(["-c", "sleep 30 & echo $! > \"$1\"; wait", "sh"])
@@ -1501,11 +1503,9 @@ fn bounded_process_child_fixture() {
 #[test]
 fn bounded_command_timeout_kills_and_reaps_the_child() {
     let started = Instant::now();
-    let pid_path = spacedeck_test_support::scratch_root().join(format!(
-        "bounded-child-grandchild-{}.pid",
-        std::process::id()
-    ));
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let pid_path = spacedeck_test_support::scratch_root()
+        .join(format!("bounded-child-grandchild-{}.pid", process::id()));
+    let mut command = Command::new(env::current_exe().unwrap());
     command
         .args(["bounded_process_child_fixture", "--exact", "--nocapture"])
         .env_clear()
@@ -1520,12 +1520,12 @@ fn bounded_command_timeout_kills_and_reaps_the_child() {
     assert!(started.elapsed() < Duration::from_secs(3));
     #[cfg(target_os = "linux")]
     {
-        let pid: u32 = std::fs::read_to_string(&pid_path)
+        let pid: u32 = fs::read_to_string(&pid_path)
             .expect("grandchild fixture recorded its pid")
             .trim()
             .parse()
             .expect("grandchild pid is numeric");
-        let _ = std::fs::remove_file(pid_path);
+        let _ = fs::remove_file(pid_path);
         let state = settled_process_state(pid);
         assert!(
             state.is_none() || state.as_deref() == Some("Z"),
@@ -1545,28 +1545,26 @@ fn bounded_command_timeout_kills_and_reaps_the_child() {
 #[cfg(target_os = "linux")]
 fn settled_process_state(pid: u32) -> Option<String> {
     let read = || {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
             .and_then(|stat| stat.split_whitespace().nth(2).map(str::to_owned))
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std_time::Instant::now() + Duration::from_secs(2);
     loop {
         let state = read();
-        if state.is_none() || state.as_deref() == Some("Z") || std::time::Instant::now() >= deadline
+        if state.is_none() || state.as_deref() == Some("Z") || std_time::Instant::now() >= deadline
         {
             return state;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn bounded_output_overflow_kills_and_reaps_the_owned_group() {
-    let pid_path = spacedeck_test_support::scratch_root().join(format!(
-        "bounded-output-grandchild-{}.pid",
-        std::process::id()
-    ));
+    let pid_path = spacedeck_test_support::scratch_root()
+        .join(format!("bounded-output-grandchild-{}.pid", process::id()));
     let mut command = Command::new("/bin/sh");
     command
         .args([
@@ -1591,12 +1589,12 @@ fn bounded_output_overflow_kills_and_reaps_the_owned_group() {
         ),
         "overflow was not reported after bounded group cleanup: {error:?}"
     );
-    let pid: u32 = std::fs::read_to_string(&pid_path)
+    let pid: u32 = fs::read_to_string(&pid_path)
         .expect("overflow fixture recorded its grandchild pid")
         .trim()
         .parse()
         .expect("grandchild pid is numeric");
-    let _ = std::fs::remove_file(pid_path);
+    let _ = fs::remove_file(pid_path);
     let state = settled_process_state(pid);
     assert!(
         state.is_none() || state.as_deref() == Some("Z"),
@@ -1609,10 +1607,8 @@ fn curl_probe_retries_http_failure_but_surfaces_spawn_failure() {
     let unavailable = run_bounded(Command::new("/bin/false"), Duration::from_secs(1)).unwrap();
     assert_eq!(probe_is_ready(Ok(unavailable)), Ok(false));
 
-    let missing = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-missing-curl-fixture-{}",
-        std::process::id()
-    ));
+    let missing = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-missing-curl-fixture-{}", process::id()));
     let error = run_bounded(Command::new(missing), Duration::from_secs(1)).unwrap_err();
     assert!(
         matches!(&error, BoundedCommandError::Failed(message) if message.starts_with("spawn child:")),
@@ -1654,12 +1650,12 @@ fn submit_acceptance_requires_the_successful_gang_envelope() {
             AcknowledgedGangRank {
                 rank: 0,
                 host: "queue-a".to_owned(),
-                id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3E").unwrap(),
+                id: JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3E").unwrap(),
             },
             AcknowledgedGangRank {
                 rank: 1,
                 host: "queue-b".to_owned(),
-                id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
+                id: JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
             },
         ]
     );
@@ -1740,14 +1736,14 @@ fn gang_cleanup_requires_confirmed_cancel_and_typed_completion_proof() {
 
 fn cleanup_fixture_observation(
     id: &str,
-    status: spacedeck::job::JobStatus,
+    status: job::JobStatus,
     group_alive: bool,
     supervisor_alive: bool,
     gang: Option<&str>,
     liveness_error: Option<&str>,
-) -> spacedeck::job::JobObservation {
-    spacedeck::job::JobObservation {
-        id: spacedeck::job::JobId::parse(id).unwrap(),
+) -> JobObservation {
+    JobObservation {
+        id: JobId::parse(id).unwrap(),
         run_id: None,
         run_id_error: None,
         status,
@@ -1769,11 +1765,11 @@ fn cleanup_fixture_observation(
 )]
 fn cleanup_fixture_poll(
     host: &str,
-    jobs: Vec<spacedeck::job::JobObservation>,
-) -> Result<(String, spacedeck::job::PollReport), String> {
+    jobs: Vec<JobObservation>,
+) -> Result<(String, PollReport), String> {
     Ok((
         host.to_owned(),
-        spacedeck::job::PollReport {
+        PollReport {
             boot_id: "fixture-boot".to_owned(),
             jobs,
         },
@@ -1790,12 +1786,12 @@ fn cleanup_poll_requires_each_acknowledged_rank_terminal_and_liveness_absent() {
         AcknowledgedGangRank {
             rank: 0,
             host: "a".to_owned(),
-            id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3E").unwrap(),
+            id: JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3E").unwrap(),
         },
         AcknowledgedGangRank {
             rank: 1,
             host: "b".to_owned(),
-            id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
+            id: JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
         },
     ];
     let valid = vec![
@@ -1996,7 +1992,7 @@ fn cleanup_poll_requires_each_acknowledged_rank_terminal_and_liveness_absent() {
         ),
     ];
     assert!(validate_cleanup_poll_reports(&hosts, &acknowledged, &liveness_unknown).is_err());
-    let malformed_poll = spacedeck::job::PollReport::parse_complete("job\tbad")
+    let malformed_poll = PollReport::parse_complete("job\tbad")
         .map(|report| ("a".to_owned(), report))
         .map_err(|error| error.to_string());
     let malformed = vec![malformed_poll, cleanup_fixture_poll("b", Vec::new())];
@@ -2064,8 +2060,8 @@ where
 
 #[test]
 fn lost_submit_output_cleans_the_preselected_owned_gang() {
-    let started = std::cell::Cell::new(false);
-    let cancelled = std::cell::RefCell::new(None::<(String, String)>);
+    let started = Cell::new(false);
+    let cancelled = RefCell::new(None::<(String, String)>);
     let name = "sd-live-gang-private-test-42";
     let (submit_result, mut cleanup) = submit_with_cleanup_guard(
         "test-hosts",
@@ -2094,7 +2090,7 @@ fn lost_submit_output_cleans_the_preselected_owned_gang() {
 fn the_recipe_plans_two_ranks_on_distinct_queues_and_serves_a_model() {
     require_private_local_state()
         .unwrap_or_else(|error| panic!("private HOME/XDG/TMP prerequisite failed: {error}"));
-    let set = std::env::var("SPACEDECK_LIVE_GANG")
+    let set = env::var("SPACEDECK_LIVE_GANG")
         .expect("SPACEDECK_LIVE_GANG is required when this ignored test is selected");
     assert!(
         !set.trim().is_empty(),
@@ -2136,14 +2132,16 @@ fn the_recipe_plans_two_ranks_on_distinct_queues_and_serves_a_model() {
             )
         })
         .collect();
-    let hosts: std::collections::BTreeSet<&str> =
-        ranks.iter().filter_map(|r| r["host"].as_str()).collect();
+    let hosts: BTreeSet<&str> = ranks.iter().filter_map(|r| r["host"].as_str()).collect();
     assert_eq!(hosts.len(), ranks.len(), "one rank per Queue: {body}");
     let coord = body["coord"].as_str().unwrap_or_default();
     assert!(coord.ends_with(":6379"), "{body}");
     let peer_list = body["peers"].as_array().expect("planned peer list");
-    assert!(!peer_list.is_empty(), "{body}");
-    let rank_zero_peer = peer_list[0].as_str().expect("rank-zero peer address");
+    let rank_zero_peer = peer_list
+        .first()
+        .unwrap_or_else(|| panic!("{body}"))
+        .as_str()
+        .expect("rank-zero peer address");
     assert_eq!(
         coord, rank_zero_peer,
         "rank-zero coordinator differs from peer list: {body}"

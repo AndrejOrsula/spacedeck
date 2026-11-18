@@ -122,3 +122,11 @@ unimplemented = "warn"
 unreachable = "warn"
 exit = "warn"
 panic_in_result_fn = "warn"
+# Google Rust Style Guide: types and traits are imported and named
+# bare, free functions are called as `module::function`, so no path in code
+# has more than two segments.
+absolute_paths = "warn"
+# Guide: name the cheap reference-count increment as such, and index with a
+# pattern or `get` rather than `get().unwrap()`.
+clone_on_ref_ptr = "warn"
+get_unwrap = "warn"

@@ -1,7 +1,7 @@
 #[cfg(all(test, feature = "native"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod placement_tests {
-    use super::{Placement, placed_argv};
+    use super::Placement;
 
     fn ssh() -> Vec<String> {
         vec!["ssh".to_owned(), "user@fieldnode".to_owned()]
@@ -14,14 +14,14 @@ mod placement_tests {
     /// into "command not found".
     #[test]
     fn suspending_runs_the_command_itself_and_nothing_around_it() {
-        assert_eq!(placed_argv(&ssh(), Placement::Suspend, "fieldnode"), ssh());
+        assert_eq!(crate::placed_argv(&ssh(), Placement::Suspend, "fieldnode"), ssh());
     }
 
     /// A pane is named, closes when the shell exits, and opens beside the
     /// cockpit rather than over it.
     #[test]
     fn a_pane_is_named_and_closes_with_the_shell() {
-        let argv = placed_argv(&ssh(), Placement::Pane, "fieldnode");
+        let argv = crate::placed_argv(&ssh(), Placement::Pane, "fieldnode");
         assert_eq!(argv[0], "zellij");
         assert_eq!(argv[1], "run");
         assert!(argv.contains(&"--name".to_owned()));
@@ -36,7 +36,7 @@ mod placement_tests {
 
     #[test]
     fn a_floating_pane_asks_for_one() {
-        let argv = placed_argv(&ssh(), Placement::Floating, "fieldnode");
+        let argv = crate::placed_argv(&ssh(), Placement::Floating, "fieldnode");
         assert!(argv.contains(&"--floating".to_owned()));
     }
 
@@ -47,7 +47,7 @@ mod placement_tests {
     /// pane opened beside the cockpit never produces one.
     #[test]
     fn an_editor_replaces_the_cockpits_pane_and_blocks() {
-        let argv = placed_argv(
+        let argv = crate::placed_argv(
             &["vi".to_owned(), "/tmp/config.toml".to_owned()],
             Placement::InPlace,
             "config.toml",
@@ -117,7 +117,7 @@ mod key_tests {
 
 #[cfg(all(test, feature = "native"))]
 mod ctrl_c_tests {
-    use crate::app::{App, RequestKind};
+    use crate::app::{App, RequestAccess, RequestKind};
 
     /// Ctrl-C quits unless something that changes the fleet is out: a read
     /// in the action slot is dropped like a sweep, with no "may still be
@@ -125,10 +125,10 @@ mod ctrl_c_tests {
     #[test]
     fn ctrl_c_quits_over_a_read_and_abandons_only_a_mutation() {
         let mut app = App::new(Vec::new());
-        let read = app.begin_request(RequestKind::Jobs, false);
+        let read = app.begin_request(RequestKind::Jobs, RequestAccess::ReadOnly);
         assert!(super::ctrl_c_quits(Some(&read), false));
         assert!(super::ctrl_c_quits(None, false));
-        let mutation = app.begin_request(RequestKind::Action, true);
+        let mutation = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
         assert!(!super::ctrl_c_quits(Some(&mutation), false));
         assert!(!super::ctrl_c_quits(None, true), "a live run is a mutation");
     }
@@ -170,8 +170,8 @@ mod theme_tests {
 #[cfg(all(test, feature = "native"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod sweep_tests {
-    use super::{Answer, Freshness, absorb, finish_request, start_fenced, start_sweep};
-    use crate::View;
+    use super::{Answer, Freshness, SweepMode, absorb, finish_request, start_fenced, start_sweep};
+    use crate::{RequestAccess, RequestCompletion, RequestKind, View};
     use crate::app::App;
     use crate::ops::{
         CancelAnswer, CancelRequest, CannedOps, FleetOps, Gated, JobListing, JobRow, Listing,
@@ -179,6 +179,56 @@ mod sweep_tests {
     };
     use spacedeck::telemetry::{GpuSample, HostSample};
     use std::sync::{Arc, Mutex};
+use crate::adapter;
+use crate::app;
+use crate::app::Input;
+use crate::app::InputKind;
+use crate::app::Overlay;
+use crate::app::PendingPlan;
+use crate::ops;
+use crate::ops::AlreadySubmitted;
+use crate::ops::CancelSummary;
+use crate::ops::Cancelled;
+use crate::ops::GangWatchSnapshot;
+use crate::ops::GangWatchSpec;
+use crate::ops::HistoryRow;
+use crate::ops::ResumeLivenessError;
+use crate::ops::ResumePreview;
+use crate::ops::RunRow;
+use crate::ops::SubmitAnswer;
+use crate::ops::SubmitRequest;
+use crate::ops::Submitted;
+use crate::ops::SyncRequest;
+use crate::ops::SyncWatchSpec;
+use crate::ops::WatchControlId;
+use crate::ops::WatchKind;
+use crate::ops::WatchLifecycle;
+use crate::ops::WatchPolicy;
+use crate::ops::WatchSpec;
+use crate::ops::WatchStartAnswer;
+use crate::ops::WatchStartRequest;
+use crate::ops::WatchStatus;
+use crate::view;
+use crossterm::event;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Cell;
+use spacedeck::contract::HostResult;
+use spacedeck::contract::HostStatus;
+use spacedeck::job::JobStatus;
+use spacedeck::run::RunId;
+use spacedeck::session::Backend;
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::future;
+use std::io;
+use std::process::Command;
+use std::process::ExitStatus;
+use std::process::Stdio;
+use std::sync::atomic::AtomicBool;
+use std::thread;
+use std::time as std_time;
+use tokio::sync::mpsc;
+use tokio::time;
 
     /// Each canned cancel and wake answer shows the status line
     /// and alarm the fixture records. The browser cockpit reads the same file
@@ -250,8 +300,8 @@ mod sweep_tests {
         );
 
         let mut typing = jobs_app();
-        typing.input = Some(crate::app::Input {
-            kind: crate::app::InputKind::Filter,
+        typing.input = Some(Input {
+            kind: InputKind::Filter,
             buffer: String::new(),
         });
         assert_eq!(swept(&mut typing, overdue(), false), (false, false));
@@ -261,9 +311,9 @@ mod sweep_tests {
         reading.last_peek = Some((
             "edge".to_owned(),
             "main".to_owned(),
-            spacedeck::session::Backend::Zellij,
+            Backend::Zellij,
         ));
-        reading.overlay = crate::app::Overlay::Help;
+        reading.overlay = Overlay::Help;
         assert_eq!(swept(&mut reading, overdue(), false), (false, false));
         assert_eq!(
             swept(&mut reading, overdue(), true),
@@ -274,7 +324,7 @@ mod sweep_tests {
         // A sweep still in flight is neither replaced nor does it restart
         // the interval.
         let mut app = jobs_app();
-        let mut sweep = start_sweep(&mut app, &ops, false);
+        let mut sweep = start_sweep(&mut app, &ops, SweepMode::Initial);
         assert!(sweep.is_some());
         let since = overdue();
         let mut last_refresh = since;
@@ -320,7 +370,7 @@ mod sweep_tests {
         // A reader that panicked holding the gate has left the terminal.
         let poisoned = input();
         let gate = Arc::clone(&poisoned.gate);
-        let _ = std::thread::spawn(move || {
+        let _ = thread::spawn(move || {
             let _held = gate.lock().unwrap();
             panic!("reader died");
         })
@@ -335,7 +385,7 @@ mod sweep_tests {
 
     /// A terminal the event loop can be driven over without a tty.
     struct TestScreen {
-        terminal: ratatui::Terminal<ratatui::backend::TestBackend>,
+        terminal: ratatui::Terminal<TestBackend>,
         frames: usize,
         /// `release` and `reclaim`, in the order the loop called them.
         handed: Vec<&'static str>,
@@ -344,7 +394,7 @@ mod sweep_tests {
     impl TestScreen {
         fn new() -> Self {
             Self {
-                terminal: ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24))
+                terminal: ratatui::Terminal::new(TestBackend::new(100, 24))
                     .unwrap(),
                 frames: 0,
                 handed: Vec::new(),
@@ -356,26 +406,26 @@ mod sweep_tests {
             buffer
                 .content()
                 .iter()
-                .map(ratatui::buffer::Cell::symbol)
+                .map(Cell::symbol)
                 .collect()
         }
     }
 
     impl super::Screen for TestScreen {
-        fn draw(&mut self, app: &App) -> std::io::Result<()> {
+        fn draw(&mut self, app: &App) -> io::Result<()> {
             self.frames += 1;
             self.terminal
-                .draw(|frame| crate::view::draw(frame, app))
+                .draw(|frame| view::draw(frame, app))
                 .map(|_| ())
-                .map_err(std::io::Error::other)
+                .map_err(io::Error::other)
         }
 
-        fn release(&mut self) -> std::io::Result<()> {
+        fn release(&mut self) -> io::Result<()> {
             self.handed.push("release");
             Ok(())
         }
 
-        fn reclaim(&mut self) -> std::io::Result<()> {
+        fn reclaim(&mut self) -> io::Result<()> {
             self.handed.push("reclaim");
             Ok(())
         }
@@ -390,7 +440,7 @@ mod sweep_tests {
     }
 
     impl FleetOps for ForegroundOps {
-        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
             self.canned.fleet()
         }
 
@@ -407,7 +457,7 @@ mod sweep_tests {
             self.canned.logs(job, offset, stderr)
         }
 
-        fn sync_profiles(&self) -> Vec<crate::ops::SyncRow> {
+        fn sync_profiles(&self) -> Vec<ops::SyncRow> {
             self.canned.sync_profiles()
         }
 
@@ -436,10 +486,10 @@ mod sweep_tests {
             &self,
             _host: &str,
             argv: &[String],
-        ) -> Result<std::process::Command, String> {
+        ) -> Result<Command, String> {
             self.started.lock().unwrap().push(argv.to_vec());
-            let mut command = std::process::Command::new(self.program);
-            command.stdin(std::process::Stdio::null());
+            let mut command = Command::new(self.program);
+            command.stdin(Stdio::null());
             Ok(command)
         }
 
@@ -456,8 +506,8 @@ mod sweep_tests {
         use std::os::unix::process::ExitStatusExt as _;
 
         let pane = ["opened", "zellij exited", "could not ask zellij for a pane"];
-        let ok = std::process::ExitStatus::from_raw(0);
-        let failed = std::process::ExitStatus::from_raw(3 << 8);
+        let ok = ExitStatus::from_raw(0);
+        let failed = ExitStatus::from_raw(3 << 8);
         assert_eq!(super::exec_status("edge", Ok(ok), pane), "edge: opened");
         assert_eq!(
             super::exec_status("edge", Ok(failed), pane),
@@ -487,12 +537,12 @@ mod sweep_tests {
         let mut screen = TestScreen::new();
         let input = idle_input();
         let mut action = Some(super::InFlight {
-            ticket: app.begin_request(crate::RequestKind::Action, true),
+            ticket: app.begin_request(RequestKind::Action, RequestAccess::Mutating),
             approved_plan_token: Some("approved-token".to_owned()),
-            future: Box::pin(std::future::pending()),
+            future: Box::pin(future::pending()),
         });
         let mut sweep = None;
-        let mut revoke_queue = std::collections::VecDeque::new();
+        let mut revoke_queue = VecDeque::new();
         macro_rules! press {
             ($key:expr) => {{
                 let mut controls = super::TerminalControl {
@@ -534,16 +584,16 @@ mod sweep_tests {
         assert_eq!(ops.revoked.lock().unwrap().len(), 1);
     }
 
-    fn scripted_key(code: crossterm::event::KeyCode) -> super::InputEvent {
-        super::InputEvent::Event(crossterm::event::Event::Key(
-            crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+    fn scripted_key(code: event::KeyCode) -> super::InputEvent {
+        super::InputEvent::Event(event::Event::Key(
+            event::KeyEvent::new(code, event::KeyModifiers::NONE),
         ))
     }
 
     fn idle_input() -> super::TerminalInput {
         super::TerminalInput {
-            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            active: Arc::new(AtomicBool::new(true)),
+            stopped: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(Mutex::new(())),
         }
     }
@@ -556,20 +606,20 @@ mod sweep_tests {
         ops: &dyn FleetOps,
         events: Vec<super::InputEvent>,
     ) -> Result<(), String> {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         for event in events {
             sender.send(event).map_err(|_| "queue closed").unwrap();
         }
         let mut state = super::EventLoopState {
-            sweep: start_sweep(app, ops, false),
+            sweep: start_sweep(app, ops, SweepMode::Initial),
             action: None,
-            revoke_queue: std::collections::VecDeque::new(),
+            revoke_queue: VecDeque::new(),
             retries: super::RevokeRetryClock::default(),
         };
         let mut signals = super::TerminalSignals::register().unwrap();
         let mut input = idle_input();
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        let outcome = time::timeout(
+            std_time::Duration::from_secs(10),
             super::drive(
                 screen,
                 app,
@@ -639,7 +689,7 @@ mod sweep_tests {
         assert!(app.quit);
         assert_eq!(app.view, View::Jobs);
         assert!(
-            matches!(app.overlay, crate::app::Overlay::None),
+            matches!(app.overlay, Overlay::None),
             "esc closed the help the key before it opened"
         );
         // One frame before each key was read.
@@ -663,7 +713,7 @@ mod sweep_tests {
             &mut TestScreen::new(),
             &mut App::new(Vec::new()),
             &ops,
-            vec![super::InputEvent::Error(std::io::Error::other(
+            vec![super::InputEvent::Error(io::Error::other(
                 "terminal gone",
             ))],
         )
@@ -793,8 +843,8 @@ mod sweep_tests {
     #[test]
     fn successful_approved_submit_does_not_return_its_token_for_revocation() {
         let answer = Answer::Submit {
-            result: Ok(Gated::Completed(crate::ops::SubmitAnswer::Already(
-                crate::ops::AlreadySubmitted {
+            result: Ok(Gated::Completed(SubmitAnswer::Already(
+                AlreadySubmitted {
                     schema: "v1".to_owned(),
                     ok: true,
                     idempotent: true,
@@ -822,7 +872,7 @@ mod sweep_tests {
                 next_step: "retry".to_owned(),
                 jobs: None,
                 run_id: None,
-                request: crate::ops::SubmitRequest::text("manifest", "idempotency"),
+                request: SubmitRequest::text("manifest", "idempotency"),
             })),
         };
         assert_eq!(
@@ -833,16 +883,16 @@ mod sweep_tests {
 
     #[test]
     fn approved_effects_capture_tokens_from_every_pending_plan_kind() {
-        let effect_token = |plan: crate::app::PendingPlan, effect: crate::Effect| {
+        let effect_token = |plan: PendingPlan, effect: crate::Effect| {
             let mut app = App::new(Vec::new());
             app.set_pending_plan(plan);
             super::approved_plan_token(&app, &effect)
         };
-        let mut submit = crate::ops::SubmitRequest::text("manifest", "submit-id");
+        let mut submit = SubmitRequest::text("manifest", "submit-id");
         submit.plan_token = Some("submit-plan".to_owned());
         assert_eq!(
             effect_token(
-                crate::app::PendingPlan::Submit(submit),
+                PendingPlan::Submit(submit),
                 crate::Effect::Submit {
                     manifest: "manifest".to_owned(),
                     token: "submit-id".to_owned(),
@@ -857,7 +907,7 @@ mod sweep_tests {
         resume.plan_token = Some("resume-plan".to_owned());
         assert_eq!(
             effect_token(
-                crate::app::PendingPlan::Resume(resume),
+                PendingPlan::Resume(resume),
                 crate::Effect::Resume {
                     manifest: "manifest".to_owned(),
                     run_id: None,
@@ -867,11 +917,11 @@ mod sweep_tests {
             .as_deref(),
             Some("resume-plan")
         );
-        let mut sync = crate::ops::SyncRequest::new("profile");
+        let mut sync = SyncRequest::new("profile");
         sync.plan_token = Some("sync-plan".to_owned());
         assert_eq!(
             effect_token(
-                crate::app::PendingPlan::Sync(sync),
+                PendingPlan::Sync(sync),
                 crate::Effect::Sync {
                     profile: "profile".to_owned(),
                     on: None,
@@ -885,7 +935,7 @@ mod sweep_tests {
         cancel.plan_token = Some("cancel-plan".to_owned());
         assert_eq!(
             effect_token(
-                crate::app::PendingPlan::Cancel(cancel),
+                PendingPlan::Cancel(cancel),
                 crate::Effect::Cancel {
                     job: "job".to_owned(),
                 }
@@ -897,7 +947,7 @@ mod sweep_tests {
         wake.plan_token = Some("wake-plan".to_owned());
         assert_eq!(
             effect_token(
-                crate::app::PendingPlan::Wake(wake),
+                PendingPlan::Wake(wake),
                 crate::Effect::Wake {
                     host: "host".to_owned(),
                 }
@@ -905,9 +955,9 @@ mod sweep_tests {
             .as_deref(),
             Some("wake-plan")
         );
-        let watch = crate::ops::WatchStartRequest {
-            control_id: crate::ops::WatchControlId::new("tui-watch-test-0001").unwrap(),
-            spec: crate::ops::WatchSpec::Sync(crate::ops::SyncWatchSpec {
+        let watch = WatchStartRequest {
+            control_id: WatchControlId::try_new("tui-watch-test-0001").unwrap(),
+            spec: WatchSpec::Sync(SyncWatchSpec {
                 profile: "profile".to_owned(),
                 on: None,
             }),
@@ -917,7 +967,7 @@ mod sweep_tests {
         };
         assert_eq!(
             effect_token(
-                crate::app::PendingPlan::Watch(watch),
+                PendingPlan::Watch(watch),
                 crate::Effect::WatchStart {
                     profile: "profile".to_owned(),
                     on: None,
@@ -931,11 +981,11 @@ mod sweep_tests {
 
     struct PeekRecordingOps {
         canned: CannedOps,
-        requested: Arc<Mutex<Vec<spacedeck::session::Backend>>>,
+        requested: Arc<Mutex<Vec<Backend>>>,
     }
 
     impl FleetOps for PeekRecordingOps {
-        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
             self.canned.fleet()
         }
 
@@ -952,7 +1002,7 @@ mod sweep_tests {
             self.canned.logs(job, offset, stderr)
         }
 
-        fn sync_profiles(&self) -> Vec<crate::ops::SyncRow> {
+        fn sync_profiles(&self) -> Vec<ops::SyncRow> {
             self.canned.sync_profiles()
         }
 
@@ -981,11 +1031,31 @@ mod sweep_tests {
             &'a self,
             _host: &'a str,
             _session: &'a str,
-            backend: spacedeck::session::Backend,
+            backend: Backend,
         ) -> OpsFuture<'a, Result<String, OpsError>> {
             self.requested.lock().unwrap().push(backend);
             Box::pin(async { Ok("pane".to_owned()) })
         }
+    }
+
+    #[tokio::test]
+    async fn an_initial_sessions_sweep_lists_sessions_instead_of_repeeking() {
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let ops = PeekRecordingOps {
+            canned: CannedOps::default(),
+            requested: Arc::clone(&requested),
+        };
+        let mut app = App::new(Vec::new());
+        app.view = View::Sessions;
+        app.last_peek = Some(("edge".to_owned(), "main".to_owned(), Backend::Zellij));
+
+        let sweep = start_sweep(&mut app, &ops, SweepMode::Initial).expect("sessions sweep");
+        let answer = sweep.future.await;
+        assert!(
+            !matches!(answer, Answer::Peek { .. }),
+            "an initial sweep must list sessions, not re-peek the last pane"
+        );
+        assert!(requested.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1000,10 +1070,10 @@ mod sweep_tests {
         app.last_peek = Some((
             "edge".to_owned(),
             "main".to_owned(),
-            spacedeck::session::Backend::Zellij,
+            Backend::Zellij,
         ));
 
-        let sweep = start_sweep(&mut app, &ops, true).expect("session re-peek");
+        let sweep = start_sweep(&mut app, &ops, SweepMode::Repeek).expect("session re-peek");
         match sweep.future.await {
             Answer::Peek {
                 backend,
@@ -1011,14 +1081,14 @@ mod sweep_tests {
                 result: Ok(text),
                 ..
             } => {
-                assert_eq!(backend, spacedeck::session::Backend::Zellij);
+                assert_eq!(backend, Backend::Zellij);
                 assert_eq!(text, "pane");
             }
             _ => panic!("expected a successful session re-peek"),
         }
         assert_eq!(
             requested.lock().unwrap().as_slice(),
-            [spacedeck::session::Backend::Zellij]
+            [Backend::Zellij]
         );
     }
 
@@ -1026,12 +1096,12 @@ mod sweep_tests {
     struct ResumeRecordingOps {
         canned: CannedOps,
         requests: Arc<Mutex<Vec<ResumeRequest>>>,
-        diagnostic_jobs: Arc<Mutex<std::collections::VecDeque<Result<JobListing, OpsError>>>>,
+        diagnostic_jobs: Arc<Mutex<VecDeque<Result<JobListing, OpsError>>>>,
         cancel_completed: bool,
     }
 
     impl FleetOps for ResumeRecordingOps {
-        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
             self.canned.fleet()
         }
 
@@ -1059,7 +1129,7 @@ mod sweep_tests {
             self.canned.logs(job, offset, stderr)
         }
 
-        fn sync_profiles(&self) -> Vec<crate::ops::SyncRow> {
+        fn sync_profiles(&self) -> Vec<ops::SyncRow> {
             self.canned.sync_profiles()
         }
 
@@ -1079,11 +1149,11 @@ mod sweep_tests {
         ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
             if self.cancel_completed {
                 Box::pin(async {
-                    Ok(Gated::Completed(crate::ops::Cancelled {
+                    Ok(Gated::Completed(Cancelled {
                         schema: "spacedeck/v1".to_owned(),
                         ok: true,
                         cancelled: Vec::new(),
-                        summary: crate::ops::CancelSummary {
+                        summary: CancelSummary {
                             total: 0,
                             not_stopped: 0,
                         },
@@ -1130,7 +1200,7 @@ mod sweep_tests {
                     }))
                 } else {
                     Ok(Gated::Completed(ResumeAnswer::Preview(
-                        crate::ops::ResumePreview {
+                        ResumePreview {
                             schema: "spacedeck/v1".to_owned(),
                             ok: true,
                             manifest_id: request.manifest_id,
@@ -1141,7 +1211,7 @@ mod sweep_tests {
                             remaining: 0,
                             placed_now: 0,
                             unread_excluded: Vec::new(),
-                            liveness_errors: vec![crate::ops::ResumeLivenessError {
+                            liveness_errors: vec![ResumeLivenessError {
                                 host: "work-1".to_owned(),
                                 job_id: "sd-01JQZ000000000000000000000".to_owned(),
                                 liveness_error: "process_group_liveness_unknown".to_owned(),
@@ -1161,7 +1231,7 @@ mod sweep_tests {
             tag: None,
             manifest: None,
             gang: None,
-            status: spacedeck::job::JobStatus::Running,
+            status: JobStatus::Running,
             liveness_error: None,
         }
     }
@@ -1171,7 +1241,7 @@ mod sweep_tests {
         let ops = ResumeRecordingOps {
             canned: CannedOps::default(),
             requests: Arc::new(Mutex::new(Vec::new())),
-            diagnostic_jobs: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            diagnostic_jobs: Arc::new(Mutex::new(VecDeque::new())),
             cancel_completed: false,
         };
         let mut app = App::new(Vec::new());
@@ -1187,7 +1257,7 @@ mod sweep_tests {
             ops.requests.lock().expect("resume request lock")[0].on,
             Some("@work".to_owned())
         );
-        let crate::app::Overlay::Confirm { plan, then } = app.overlay.clone() else {
+        let Overlay::Confirm { plan, then } = app.overlay.clone() else {
             panic!("resume plan did not ask for confirmation")
         };
         assert!(plan.contains("process_group_liveness_unknown"), "{plan}");
@@ -1225,7 +1295,7 @@ mod sweep_tests {
         let ops = ResumeRecordingOps {
             canned: CannedOps::default(),
             requests: Arc::new(Mutex::new(Vec::new())),
-            diagnostic_jobs: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            diagnostic_jobs: Arc::new(Mutex::new(VecDeque::new())),
             cancel_completed: false,
         };
         let mut app = App::new(Vec::new());
@@ -1238,7 +1308,7 @@ mod sweep_tests {
         let preview = super::start(&mut app, &ops, effect).expect("resume plan request");
         absorb(&mut app, &mut fresh, &ops, preview.await);
 
-        let crate::app::Overlay::Confirm { then, .. } = app.overlay.clone() else {
+        let Overlay::Confirm { then, .. } = app.overlay.clone() else {
             panic!("resume plan did not ask for confirmation")
         };
         assert_eq!(
@@ -1275,12 +1345,12 @@ mod sweep_tests {
             &mut fresh,
             &ops,
             Answer::Resume {
-                result: Err(crate::ops::OpsError::refused(message.clone())),
+                result: Err(ops::OpsError::refused(message.clone())),
             },
         );
 
         assert_eq!(app.failure.as_deref(), Some(message.as_str()));
-        let crate::app::Overlay::Detail { title, body } = app.overlay else {
+        let Overlay::Detail { title, body } = app.overlay else {
             panic!("refusal should open its scrollable details")
         };
         assert_eq!(title, "resume refused");
@@ -1290,7 +1360,7 @@ mod sweep_tests {
     #[test]
     fn submit_status_exposes_full_run_identity_for_new_and_replayed_submissions() {
         let run_id = "b".repeat(64);
-        let replay = crate::ops::SubmitAnswer::Already(crate::ops::AlreadySubmitted {
+        let replay = SubmitAnswer::Already(AlreadySubmitted {
             schema: "spacedeck/v1".to_owned(),
             ok: true,
             idempotent: true,
@@ -1298,7 +1368,7 @@ mod sweep_tests {
             run_id: Some(run_id.clone()),
             note: "same token".to_owned(),
         });
-        let placed = crate::ops::SubmitAnswer::Placed(crate::ops::Submitted {
+        let placed = SubmitAnswer::Placed(Submitted {
             schema: "spacedeck/v1".to_owned(),
             ok: true,
             manifest_id: "sweep".to_owned(),
@@ -1310,26 +1380,26 @@ mod sweep_tests {
             note: String::new(),
         });
 
-        assert!(crate::adapter::submit_status(&replay).contains(&format!("run-id {run_id}")));
-        assert!(crate::adapter::submit_status(&placed).contains(&format!("run-id {run_id}")));
+        assert!(adapter::submit_status(&replay).contains(&format!("run-id {run_id}")));
+        assert!(adapter::submit_status(&placed).contains(&format!("run-id {run_id}")));
     }
 
     #[test]
     fn gang_watch_plan_keeps_the_selected_run_in_the_confirmation_request() {
         let run_id = "e".repeat(64);
-        let typed_run_id = spacedeck::run::RunId::parse(run_id.clone()).unwrap();
-        let snapshot = crate::ops::GangWatchSnapshot {
+        let typed_run_id = RunId::parse(run_id.clone()).unwrap();
+        let snapshot = GangWatchSnapshot {
             manifest_id: "study-42".to_owned(),
             run_id: Some(typed_run_id.clone()),
             found_on: "edge".to_owned(),
             members: Vec::new(),
-            policy: crate::ops::WatchPolicy::Kill,
+            policy: WatchPolicy::Kill,
             grace_secs: 5,
         };
-        let request = crate::ops::WatchStartRequest {
-            control_id: crate::ops::WatchControlId::new("tui-watch-test-0001")
+        let request = WatchStartRequest {
+            control_id: WatchControlId::try_new("tui-watch-test-0001")
                 .expect("watch control identity"),
-            spec: crate::ops::WatchSpec::Gang(crate::ops::GangWatchSpec {
+            spec: WatchSpec::Gang(GangWatchSpec {
                 gang_id: "study-42".to_owned(),
                 run_id: Some(typed_run_id),
                 on: "@all".to_owned(),
@@ -1349,7 +1419,7 @@ mod sweep_tests {
             &mut fresh,
             &ops,
             Answer::WatchStart {
-                result: Ok(crate::ops::WatchStartAnswer::Planned {
+                result: Ok(WatchStartAnswer::Planned {
                     plan_token: "watch-plan".to_owned(),
                     expires_at: u64::MAX,
                     summary: "watch gang study-42".to_owned(),
@@ -1358,7 +1428,7 @@ mod sweep_tests {
             },
         );
 
-        let crate::app::Overlay::Confirm { plan, then } = app.overlay.clone() else {
+        let Overlay::Confirm { plan, then } = app.overlay.clone() else {
             panic!("gang watch plan should ask for confirmation")
         };
         assert!(plan.contains(&run_id), "{plan}");
@@ -1371,7 +1441,7 @@ mod sweep_tests {
                 plan: false,
             }
         );
-        let Some(crate::app::PendingPlan::Watch(request)) = app.pending_plan else {
+        let Some(PendingPlan::Watch(request)) = app.pending_plan else {
             panic!("canonical watch request should remain pending")
         };
         assert_eq!(
@@ -1379,7 +1449,7 @@ mod sweep_tests {
                 .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.run_id.as_ref()),
-            Some(&spacedeck::run::RunId::parse(run_id).unwrap())
+            Some(&RunId::parse(run_id).unwrap())
         );
     }
 
@@ -1421,7 +1491,7 @@ mod sweep_tests {
             &crate::Effect::Peek {
                 host: "h1".to_owned(),
                 session: "main".to_owned(),
-                backend: spacedeck::session::Backend::Tmux,
+                backend: Backend::Tmux,
             },
         );
         super::note_usage(&ops, View::Sessions, View::Sessions, &crate::Effect::None);
@@ -1466,7 +1536,7 @@ mod sweep_tests {
             &mut app,
             &mut fresh,
             &CannedOps::default(),
-            Answer::Fleet(Err("down".into()), std::collections::BTreeMap::new()),
+            Answer::Fleet(Err("down".into()), BTreeMap::new()),
         );
         assert_eq!(app.status, "down");
     }
@@ -1508,7 +1578,8 @@ mod sweep_tests {
         let mut fresh = Freshness::default();
         app.view = View::Jobs;
 
-        let mut initial = start_sweep(&mut app, &ops, false).expect("initial jobs sweep");
+        let mut initial =
+            start_sweep(&mut app, &ops, SweepMode::Initial).expect("initial jobs sweep");
         let answer = initial.future.as_mut().await;
         finish_request(&mut app, &mut fresh, &ops, &initial, answer);
         assert_eq!(app.jobs[0].id, "sd-initial");
@@ -1583,25 +1654,25 @@ mod sweep_tests {
         let mut app = App::new(Vec::new());
         let run_id = "f".repeat(64);
         app.watch_operation = Some("watch-1".to_owned());
-        app.watch_kind = Some(crate::ops::WatchKind::Gang);
+        app.watch_kind = Some(WatchKind::Gang);
         app.watch_gang_id = Some("study-42".to_owned());
         let mut fresh = Freshness::default();
         absorb(
             &mut app,
             &mut fresh,
             &CannedOps::default(),
-            Answer::WatchStatus(Ok(crate::ops::WatchStatus {
+            Answer::WatchStatus(Ok(WatchStatus {
                 operation_id: "watch-1".to_owned(),
-                kind: crate::ops::WatchKind::Gang,
-                lifecycle: crate::ops::WatchLifecycle::Unsupervised,
+                kind: WatchKind::Gang,
+                lifecycle: WatchLifecycle::Unsupervised,
                 lease_secs: None,
                 error: None,
-                snapshot: Some(crate::ops::GangWatchSnapshot {
+                snapshot: Some(GangWatchSnapshot {
                     manifest_id: "study-42".to_owned(),
-                    run_id: Some(spacedeck::run::RunId::parse(run_id.clone()).unwrap()),
+                    run_id: Some(RunId::parse(run_id.clone()).unwrap()),
                     found_on: "edge".to_owned(),
                     members: Vec::new(),
-                    policy: crate::ops::WatchPolicy::Notify,
+                    policy: WatchPolicy::Notify,
                     grace_secs: 1,
                 }),
                 events: Vec::new(),
@@ -1610,7 +1681,7 @@ mod sweep_tests {
         );
         assert_eq!(
             app.watch_lifecycle,
-            Some(crate::ops::WatchLifecycle::Unsupervised)
+            Some(WatchLifecycle::Unsupervised)
         );
         assert_eq!(app.watch_gang_id.as_deref(), Some("study-42"));
         assert_eq!(app.watch_run_id.as_deref(), Some(run_id.as_str()));
@@ -1641,7 +1712,7 @@ mod sweep_tests {
 
     #[test]
     fn recent_submit_history_reorders_only_available_native_files() {
-        let history = vec![crate::ops::HistoryRow {
+        let history = vec![HistoryRow {
             at: "now".to_owned(),
             action: "submit".to_owned(),
             on: "@all".to_owned(),
@@ -1675,7 +1746,7 @@ mod sweep_tests {
     #[tokio::test]
     async fn an_action_is_started_then_absorbed_with_the_state_free_in_between() {
         let ops = CannedOps {
-            run: vec![crate::ops::RunRow {
+            run: vec![RunRow {
                 hosts: "edge".to_owned(),
                 exit: Some(0),
                 output: "ok".to_owned(),
@@ -1713,17 +1784,17 @@ mod sweep_tests {
     /// as empty rows under "N distinct answer(s)".
     #[tokio::test]
     async fn a_whole_run_from_a_remote_source_shows_the_hosts_that_did_not_run() {
-        let mut down = spacedeck::contract::HostResult::ok("node1", 0, String::new(), 5);
-        down.status = spacedeck::contract::HostStatus::Unreachable;
+        let mut down = HostResult::ok("node1", 0, String::new(), 5);
+        down.status = HostStatus::Unreachable;
         down.exit = None;
         down.error = Some("could not reach node1: No route to host".to_owned());
         let ops = CannedOps {
-            run: vec![crate::ops::RunRow {
+            run: vec![RunRow {
                 hosts: "node1".to_owned(),
                 exit: None,
                 output: String::new(),
             }],
-            run_outcomes: std::sync::Arc::new(std::sync::Mutex::new(vec![down])),
+            run_outcomes: Arc::new(Mutex::new(vec![down])),
             ..CannedOps::default()
         };
         let mut app = App::new(Vec::new());
@@ -1742,11 +1813,11 @@ mod sweep_tests {
         let answer = work.await;
         absorb(&mut app, &mut fresh, &ops, answer);
         let outcome = app.row_outcome(&app.run_results[0]).expect("an outcome");
-        assert_eq!(outcome.status, spacedeck::contract::HostStatus::Unreachable);
+        assert_eq!(outcome.status, HostStatus::Unreachable);
         assert!(app.status.contains("1 unreachable"), "{}", app.status);
         assert!(app.alarm);
         assert!(
-            crate::ops::FleetOps::take_run_outcomes(&ops).is_empty(),
+            ops::FleetOps::take_run_outcomes(&ops).is_empty(),
             "outcomes are taken once"
         );
     }
@@ -1775,7 +1846,7 @@ mod sweep_tests {
         assert_eq!(wakes.len(), 1);
         assert!(wakes[0].plan_only, "{wakes:?}");
         assert!(wakes[0].plan_token.is_none(), "{wakes:?}");
-        assert!(matches!(app.overlay, crate::app::Overlay::Confirm { .. }));
+        assert!(matches!(app.overlay, Overlay::Confirm { .. }));
 
         // Only `y` on that plan sends the request that consumes it.
         let effect = app.on_key(crate::Key::Char('y'));
@@ -1834,7 +1905,7 @@ mod sweep_tests {
                 None,
                 None,
             );
-            let busy: super::AnswerFuture<'_> = Box::pin(std::future::pending());
+            let busy: super::AnswerFuture<'_> = Box::pin(future::pending());
             let mut action = Some(super::attach_ticket(
                 &mut app,
                 &crate::Effect::WatchHeartbeat,
@@ -1842,7 +1913,7 @@ mod sweep_tests {
                 None,
             ));
             let mut sweep = None;
-            let mut revoke_queue = std::collections::VecDeque::new();
+            let mut revoke_queue = VecDeque::new();
 
             let outcome = super::apply_key(
                 &mut app,
@@ -1856,7 +1927,7 @@ mod sweep_tests {
             assert!(matches!(outcome, super::KeyOutcome::Done));
             if key == 'y' {
                 assert!(
-                    matches!(app.overlay, crate::app::Overlay::Confirm { .. }),
+                    matches!(app.overlay, Overlay::Confirm { .. }),
                     "{:?}",
                     app.overlay
                 );
@@ -1880,7 +1951,7 @@ mod sweep_tests {
     }
 
     impl FleetOps for RevokeRecordingOps {
-        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
             self.canned.fleet()
         }
 
@@ -1897,7 +1968,7 @@ mod sweep_tests {
             self.canned.logs(job, offset, stderr)
         }
 
-        fn sync_profiles(&self) -> Vec<crate::ops::SyncRow> {
+        fn sync_profiles(&self) -> Vec<ops::SyncRow> {
             self.canned.sync_profiles()
         }
 
@@ -1937,7 +2008,7 @@ mod sweep_tests {
             token: "withdrawn".to_owned(),
         };
         let token = super::approved_plan_token(&app, &withdraw);
-        let busy: super::AnswerFuture<'_> = Box::pin(std::future::pending());
+        let busy: super::AnswerFuture<'_> = Box::pin(future::pending());
         let in_flight = super::attach_ticket(&mut app, &withdraw, busy, token);
         let failed = |retryable| super::Answer::RevokePlan {
             result: Err(OpsError::transport("server gone", retryable)),
@@ -1960,11 +2031,11 @@ mod sweep_tests {
             None
         );
 
-        let start = std::time::Instant::now();
+        let start = std_time::Instant::now();
         let mut clock = super::RevokeRetryClock::default();
-        let mut queue = std::collections::VecDeque::new();
+        let mut queue = VecDeque::new();
         let mut now = start;
-        for delay in crate::app::REVOKE_RETRY_DELAYS {
+        for delay in app::REVOKE_RETRY_DELAYS {
             clock.record(
                 &mut app,
                 super::revocation_outcome(&in_flight, &failed(true)),
@@ -1977,7 +2048,7 @@ mod sweep_tests {
                 app.status
             );
             clock.release_due(
-                now + delay.saturating_sub(std::time::Duration::from_millis(1)),
+                now + delay.saturating_sub(std_time::Duration::from_millis(1)),
                 &mut queue,
             );
             assert!(queue.is_empty(), "released before its wait: {queue:?}");
@@ -1992,7 +2063,7 @@ mod sweep_tests {
             now,
         );
         assert!(app.status.contains("expires on its own"), "{}", app.status);
-        clock.release_due(now + std::time::Duration::from_secs(3_600), &mut queue);
+        clock.release_due(now + std_time::Duration::from_secs(3_600), &mut queue);
         assert!(queue.is_empty(), "retried past its bound: {queue:?}");
 
         // Not retryable: left to the TTL at once. Success: forgotten.
@@ -2019,11 +2090,11 @@ mod sweep_tests {
             token: "withdrawn".to_owned(),
         };
         let token = super::approved_plan_token(&app, &withdraw);
-        let busy: super::AnswerFuture<'_> = Box::pin(std::future::pending());
+        let busy: super::AnswerFuture<'_> = Box::pin(future::pending());
         let mut action = Some(super::attach_ticket(&mut app, &withdraw, busy, token));
         let mut sweep = None;
         let mut revoke_queue =
-            std::collections::VecDeque::from(["queued-a".to_owned(), "queued-b".to_owned()]);
+            VecDeque::from(["queued-a".to_owned(), "queued-b".to_owned()]);
 
         super::leave(&mut app, &ops, &mut action, &mut sweep, &mut revoke_queue).await;
 
@@ -2049,11 +2120,11 @@ mod sweep_tests {
             token: "withdrawn".to_owned(),
         };
         let token = super::approved_plan_token(&app, &withdraw);
-        let busy: super::AnswerFuture<'_> = Box::pin(std::future::pending());
+        let busy: super::AnswerFuture<'_> = Box::pin(future::pending());
         let mut action = Some(super::attach_ticket(&mut app, &withdraw, busy, token));
         let mut sweep = None;
         let mut revoke_queue =
-            std::collections::VecDeque::from(["queued", "withdrawn", "queued"].map(str::to_owned));
+            VecDeque::from(["queued", "withdrawn", "queued"].map(str::to_owned));
 
         super::leave(&mut app, &ops, &mut action, &mut sweep, &mut revoke_queue).await;
 
@@ -2072,7 +2143,7 @@ mod sweep_tests {
             &mut fresh,
             &ops,
             super::Answer::Run {
-                result: Ok(crate::ops::RunAnswer::NeedsConfirmation {
+                result: Ok(ops::RunAnswer::NeedsConfirmation {
                     token: "held-token".to_owned(),
                     expires_at: 4_000_000_000,
                     summary: "held run".to_owned(),
@@ -2102,7 +2173,7 @@ mod sweep_tests {
     #[tokio::test]
     async fn a_completed_mutation_is_not_lost_after_cursor_move() {
         let ops = CannedOps {
-            run: vec![crate::ops::RunRow {
+            run: vec![RunRow {
                 hosts: "edge".to_owned(),
                 exit: Some(0),
                 output: "ok".to_owned(),
@@ -2192,7 +2263,7 @@ mod sweep_tests {
         let mut app = App::new(Vec::new());
         let mut wake = WakeRequest::new("work-1");
         wake.plan_token = Some("wake-plan".to_owned());
-        app.set_pending_plan(crate::app::PendingPlan::Wake(wake));
+        app.set_pending_plan(PendingPlan::Wake(wake));
         let in_flight = super::start_fenced(
             &mut app,
             &ops,
@@ -2244,7 +2315,7 @@ mod sweep_tests {
                 result: Ok(vec![("jobs".to_owned(), "Supported".to_owned())]),
             },
         );
-        let crate::app::Overlay::Detail { body, .. } = app.overlay else {
+        let Overlay::Detail { body, .. } = app.overlay else {
             panic!("host detail answer did not open a detail overlay");
         };
         assert_eq!(body[0], "latest Fleet sample");
@@ -2255,7 +2326,7 @@ mod sweep_tests {
     #[test]
     fn failed_string_mutations_do_not_advance_the_generation() {
         let mut app = App::new(Vec::new());
-        let revoke = app.begin_request(crate::RequestKind::Action, true);
+        let revoke = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
         assert!(!super::mutation_completed(
             &revoke,
             &super::Answer::RevokePlan {
@@ -2263,14 +2334,14 @@ mod sweep_tests {
                 plans: None,
             }
         ));
-        assert!(app.finish_request(&revoke, false));
+        assert!(app.finish_request(&revoke, RequestCompletion::Unchanged));
 
-        let write = app.begin_request(crate::RequestKind::Action, true);
+        let write = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
         assert!(!super::mutation_completed(
             &write,
             &super::Answer::WriteHost(Err("write refused".into()))
         ));
-        assert!(app.finish_request(&write, false));
+        assert!(app.finish_request(&write, RequestCompletion::Unchanged));
         assert_eq!(app.request_state.mutation_generation(), 0);
     }
 
@@ -2285,7 +2356,7 @@ mod sweep_tests {
             then: Box::new(crate::Effect::None),
         };
         assert!(super::start(&mut app, &ops, confirm).is_none());
-        assert!(matches!(app.overlay, crate::app::Overlay::Confirm { .. }));
+        assert!(matches!(app.overlay, Overlay::Confirm { .. }));
     }
 
     /// A log chunk that arrives for a job no longer being looked at is dropped.
@@ -2315,6 +2386,50 @@ mod sweep_tests {
         assert_eq!(app.log_offset, 0);
         let _ = View::Logs;
     }
+
+    #[tokio::test]
+    async fn a_watch_preview_starts_under_a_fresh_control_identity() {
+        use crate::ops::WatchControlId;
+
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        app.session_nonce = "feedfacefeedface".to_owned();
+
+        let in_flight = start_fenced(
+            &mut app,
+            &ops,
+            &crate::Effect::WatchStart {
+                profile: "profile".to_owned(),
+                on: None,
+                plan: true,
+            },
+        )
+        .expect("a watch preview is a request");
+
+        assert_eq!(
+            app.watch_control_id,
+            Some(WatchControlId::try_new("tui-watch-feedfacefeedface").unwrap())
+        );
+        assert!(matches!(in_flight.future.await, Answer::WatchStart { .. }));
+    }
+
+    #[test]
+    fn e_in_the_submit_picker_opens_the_selected_manifest_in_place() {
+        let mut app = App::new(Vec::new());
+        app.overlay = Overlay::Submit;
+        app.manifests = vec!["first.toml".to_owned(), "second.toml".to_owned()];
+        app.manifest_cursor = 1;
+
+        assert_eq!(
+            app.on_key(crate::Key::Char('e')),
+            crate::Effect::Exec {
+                what: crate::ExecTarget::EditManifest {
+                    path: "second.toml".to_owned(),
+                },
+                how: crate::Placement::InPlace,
+            }
+        );
+    }
 }
 
 /// On a private pseudo-terminal.
@@ -2328,7 +2443,8 @@ mod sweep_tests {
 #[cfg(all(test, feature = "native", target_os = "linux"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::exit)]
 mod terminal_lifecycle_tests {
-    use super::{TerminalGuard, restore_terminal_on_panic};
+    use super::{Screen, TerminalGuard, restore_terminal_on_panic};
+    use ratatui::backend::CrosstermBackend;
     use crate::ops::{
         CancelAnswer, CancelRequest, FleetOps, JobRow, Listing, LogChunk, OpsError, OpsFuture,
         RunAnswer, SyncRow,
@@ -2337,6 +2453,32 @@ mod terminal_lifecycle_tests {
     use std::io::Read as _;
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
+use crate::runtime as spacedeck_tui_runtime;
+use crossterm::cursor::Hide;
+use crossterm::event;
+use crossterm::terminal;
+use crossterm::terminal::EnterAlternateScreen;
+use rustix::fs as rustix_fs;
+use spacedeck::inventory;
+use spacedeck::telemetry::HostSample;
+use std::any::Any;
+use std::env;
+use std::fs;
+use std::fs::File;
+use std::io;
+use std::io::ErrorKind;
+use std::mem;
+use std::panic;
+use std::panic::AssertUnwindSafe;
+use std::process;
+use std::sync::mpsc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::thread;
+use std::thread::JoinHandle;
+use std::time;
+use std::time::SystemTime;
+use tokio::runtime;
+use tokio::time as tokio_time;
 
     const ENTER_SCREEN: &[u8] = b"\x1b[?1049h";
     const LEAVE_SCREEN: &[u8] = b"\x1b[?1049l";
@@ -2349,16 +2491,16 @@ mod terminal_lifecycle_tests {
     struct ReadyOps;
 
     impl FleetOps for ReadyOps {
-        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
             use std::io::Write as _;
-            let modes = tcgetattr(std::io::stdin()).unwrap().local_modes;
+            let modes = tcgetattr(io::stdin()).unwrap().local_modes;
             assert!(
                 !modes.contains(LocalModes::ICANON) && !modes.contains(LocalModes::ECHO),
                 "the event loop starts after raw mode is enabled: {modes:?}"
             );
             println!("{RAW_ON}");
             println!("{EVENT_LOOP_READY}");
-            std::io::stdout().flush().unwrap();
+            io::stdout().flush().unwrap();
             Box::pin(async { Ok(Vec::new()) })
         }
 
@@ -2406,30 +2548,30 @@ mod terminal_lifecycle_tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn pty_child() {
-        let Ok(mode) = std::env::var("SPACEDECK_TUI_PTY_CHILD") else {
+        let Ok(mode) = env::var("SPACEDECK_TUI_PTY_CHILD") else {
             return;
         };
         // crossterm falls back to `/dev/tty` when stdin is no terminal; the
         // child refuses to go on rather than reach for any terminal but the
         // PTY it was given.
         assert!(
-            isatty(std::io::stdin()),
+            isatty(io::stdin()),
             "the child's stdin must be the PTY"
         );
         let raw_on = || {
-            let modes = tcgetattr(std::io::stdin()).unwrap().local_modes;
+            let modes = tcgetattr(io::stdin()).unwrap().local_modes;
             if !modes.contains(LocalModes::ICANON) && !modes.contains(LocalModes::ECHO) {
                 println!("{RAW_ON}");
             }
         };
         restore_terminal_on_panic();
-        if let Ok(marker) = std::env::var("SPACEDECK_TUI_RESTORE_MARKER")
+        if let Ok(marker) = env::var("SPACEDECK_TUI_RESTORE_MARKER")
             && !marker.is_empty()
         {
-            std::panic::set_hook(Box::new(move |info| {
+            panic::set_hook(Box::new(move |info| {
                 let _ = super::restore_terminal();
-                let _ = std::fs::write(&marker, format!("restore attempted after panic: {info}"));
-                std::process::exit(0);
+                let _ = fs::write(&marker, format!("restore attempted after panic: {info}"));
+                process::exit(0);
             }));
         }
         match mode.as_str() {
@@ -2437,42 +2579,42 @@ mod terminal_lifecycle_tests {
                 let entered = TerminalGuard::enter_with(|| {
                     raw_on();
                     crossterm::execute!(
-                        std::io::stdout(),
-                        crossterm::terminal::EnterAlternateScreen
+                        io::stdout(),
+                        EnterAlternateScreen
                     )?;
-                    Err(std::io::Error::other("injected setup failure"))
+                    Err(io::Error::other("injected setup failure"))
                 });
                 assert!(entered.is_err(), "the injected failure is returned");
             }
             "panic" | "panic-unguarded" => {
                 let guard = TerminalGuard::enter().unwrap();
                 raw_on();
-                crossterm::execute!(std::io::stdout(), crossterm::cursor::Hide).unwrap();
+                crossterm::execute!(io::stdout(), Hide).unwrap();
                 if mode == "panic-unguarded" {
                     // Nothing unwinds past the guard, as under `panic =
                     // "abort"` or in a thread that never reaches it: only the
                     // hook can restore the terminal.
-                    std::mem::forget(guard);
+                    mem::forget(guard);
                 }
                 panic!("{PANIC}");
             }
             "burst" => {
-                crossterm::terminal::enable_raw_mode().unwrap();
+                terminal::enable_raw_mode().unwrap();
                 println!("{EVENT_LOOP_READY}");
                 let (_input, mut events) = super::TerminalInput::start().unwrap();
-                let runtime = tokio::runtime::Builder::new_current_thread()
+                let runtime = runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
                 let mut keys = Vec::new();
                 while keys.len() < 2 {
-                    if let Some(super::InputEvent::Event(crossterm::event::Event::Key(key))) =
+                    if let Some(super::InputEvent::Event(event::Event::Key(key))) =
                         runtime.block_on(events.recv())
                     {
                         keys.push(key.code);
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                thread::sleep(time::Duration::from_millis(250));
                 assert!(
                     events.try_recv().is_err(),
                     "an extra terminal event was queued"
@@ -2480,61 +2622,62 @@ mod terminal_lifecycle_tests {
                 assert_eq!(
                     keys,
                     [
-                        crossterm::event::KeyCode::Char('a'),
-                        crossterm::event::KeyCode::Char('b')
+                        event::KeyCode::Char('a'),
+                        event::KeyCode::Char('b')
                     ]
                 );
-                crossterm::terminal::disable_raw_mode().unwrap();
+                terminal::disable_raw_mode().unwrap();
                 println!("BURST_OK");
             }
             "pause" => {
-                crossterm::terminal::enable_raw_mode().unwrap();
+                terminal::enable_raw_mode().unwrap();
                 let (input, mut events) = super::TerminalInput::start().unwrap();
                 input.pause();
                 println!("{EVENT_LOOP_READY}");
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                thread::sleep(time::Duration::from_millis(300));
                 assert!(events.try_recv().is_err(), "a paused reader took a key");
                 input.resume();
-                let runtime = tokio::runtime::Builder::new_current_thread()
+                let runtime = runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
-                let bound = std::time::Duration::from_secs(5);
+                let bound = time::Duration::from_secs(5);
                 let resumed = runtime
-                    .block_on(async { tokio::time::timeout(bound, events.recv()).await })
+                    .block_on(async { tokio_time::timeout(bound, events.recv()).await })
                     .expect("the resumed reader delivers the waiting key");
                 assert!(matches!(
                     resumed,
-                    Some(super::InputEvent::Event(crossterm::event::Event::Key(key)))
-                        if key.code == crossterm::event::KeyCode::Char('a')
+                    Some(super::InputEvent::Event(event::Event::Key(key)))
+                        if key.code == event::KeyCode::Char('a')
                 ));
                 drop(input);
                 let closed = runtime
-                    .block_on(async { tokio::time::timeout(bound, events.recv()).await })
+                    .block_on(async { tokio_time::timeout(bound, events.recv()).await })
                     .expect("dropping the input ends its reader");
                 assert!(closed.is_none());
-                crossterm::terminal::disable_raw_mode().unwrap();
+                terminal::disable_raw_mode().unwrap();
                 println!("PAUSE_OK");
             }
             "signal" | "hangup" => {
-                if let Ok(marker) = std::env::var("SPACEDECK_TUI_RESTORE_MARKER")
+                if let Ok(marker) = env::var("SPACEDECK_TUI_RESTORE_MARKER")
                     && !marker.is_empty()
                 {
-                    std::fs::write(&marker, "started").unwrap();
+                    fs::write(&marker, "started").unwrap();
                 }
-                let runtime = tokio::runtime::Builder::new_multi_thread()
+                let runtime = runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
                     .build()
                     .unwrap();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    runtime.block_on(crate::runtime::run(
+                #[expect(clippy::disallowed_methods, reason = "the fixture must clean up even when the checked code panics")]
+                let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    runtime.block_on(spacedeck_tui_runtime::run(
                         Box::new(ReadyOps),
                         crate::Placement::Suspend,
-                        spacedeck::inventory::Theme::default(),
+                        inventory::Theme::default(),
                     ))
                 }));
-                if let Ok(marker) = std::env::var("SPACEDECK_TUI_RESTORE_MARKER")
+                if let Ok(marker) = env::var("SPACEDECK_TUI_RESTORE_MARKER")
                     && !marker.is_empty()
                 {
                     let result = match &result {
@@ -2542,12 +2685,25 @@ mod terminal_lifecycle_tests {
                         Ok(Err(error)) => format!("restore attempted; run returned: {error}"),
                         Err(payload) => format!("panic: {}", panic_text(payload.as_ref())),
                     };
-                    std::fs::write(marker, result).unwrap();
+                    fs::write(marker, result).unwrap();
                 }
                 if mode == "hangup" {
-                    std::process::exit(0);
+                    process::exit(0);
                 }
                 result.unwrap().unwrap();
+            }
+            "reclaim" => {
+                // A foreground program (an editor, a shell) ran between
+                // `release` and `reclaim`; the cockpit must take raw mode and
+                // the alternate screen back, not merely return Ok.
+                let mut screen = ratatui::Terminal::new(CrosstermBackend::new(io::stdout())).unwrap();
+                terminal::enable_raw_mode().unwrap();
+                Screen::release(&mut screen).unwrap();
+                let modes = tcgetattr(io::stdin()).unwrap().local_modes;
+                assert!(modes.contains(LocalModes::ICANON), "release left raw mode on");
+                Screen::reclaim(&mut screen).unwrap();
+                raw_on();
+                super::restore_terminal().unwrap();
             }
             other => panic!("unknown child mode {other:?}"),
         }
@@ -2569,7 +2725,7 @@ mod terminal_lifecycle_tests {
         grantpt(&master).unwrap();
         unlockpt(&master).unwrap();
         let name = ptsname(&master, Vec::new()).unwrap();
-        let slave = rustix::fs::open(
+        let slave = rustix_fs::open(
             name.as_c_str(),
             OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -2579,19 +2735,19 @@ mod terminal_lifecycle_tests {
     }
 
     type PtyReader = (
-        std::thread::JoinHandle<Vec<u8>>,
-        Option<std::sync::mpsc::Receiver<Vec<u8>>>,
-        std::sync::mpsc::Sender<()>,
+        JoinHandle<Vec<u8>>,
+        Option<mpsc::Receiver<Vec<u8>>>,
+        mpsc::Sender<()>,
     );
 
     fn spawn_pty_reader(master: OwnedFd, stream: bool) -> PtyReader {
         use rustix::fs::{OFlags, fcntl_setfl};
         fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
-        let mut master = std::fs::File::from(master);
-        let (output_tx, output_rx) = std::sync::mpsc::channel();
-        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let mut master = File::from(master);
+        let (output_tx, output_rx) = mpsc::channel();
+        let (close_tx, close_rx) = mpsc::channel();
         let output_tx = stream.then_some(output_tx);
-        let reader = std::thread::spawn(move || {
+        let reader = thread::spawn(move || {
             let mut output = Vec::new();
             let mut chunk = [0; 4096];
             // Ends in EIO once every slave descriptor is closed.
@@ -2609,9 +2765,9 @@ mod terminal_lifecycle_tests {
                             break;
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(time::Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
@@ -2626,7 +2782,7 @@ mod terminal_lifecycle_tests {
         let (master, slave) = open_pty();
         // `try_clone` keeps close-on-exec: a copy inherited by the child would
         // hold the master open and the PTY could never hang up.
-        let mut master_writer = std::fs::File::from(master.try_clone().unwrap());
+        let mut master_writer = File::from(master.try_clone().unwrap());
         let cooked = tcgetattr(&slave).unwrap().local_modes;
         assert!(
             cooked.contains(LocalModes::ICANON | LocalModes::ECHO),
@@ -2636,25 +2792,25 @@ mod terminal_lifecycle_tests {
         // child blocked on a full one would never exit.
         let (reader, output_rx, close_master) = spawn_pty_reader(
             master,
-            signal.is_some() || matches!(mode, "hangup" | "burst" | "pause"),
+            signal.is_some() || matches!(mode, "hangup" | "burst" | "pause" | "reclaim"),
         );
         let test_module = module_path!()
             .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
             .expect("module path starts with the crate name");
         let child_test = format!("{test_module}::pty_child");
         let restore_marker = (mode == "hangup").then(|| {
-            std::env::temp_dir().join(format!(
+            env::temp_dir().join(format!(
                 "spacedeck-tui-restore-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                process::id(),
+                SystemTime::now()
+                    .duration_since(time::UNIX_EPOCH)
                     .unwrap()
                     .as_nanos()
             ))
         });
         let mut child = Command::new("setsid")
             .arg("--wait")
-            .arg(std::env::current_exe().unwrap())
+            .arg(env::current_exe().unwrap())
             .arg("--exact")
             .arg(child_test)
             .args(["--nocapture", "--test-threads=1"])
@@ -2671,25 +2827,25 @@ mod terminal_lifecycle_tests {
             .stderr(Stdio::from(slave.try_clone().unwrap()))
             .spawn()
             .expect("setsid starts the child");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = time::Instant::now() + time::Duration::from_secs(60);
         let mut observed = Vec::new();
         if signal.is_some() || matches!(mode, "hangup" | "burst" | "pause") {
             let output_rx = output_rx.as_ref().expect("signal runs stream PTY output");
             let ready = loop {
-                if std::time::Instant::now() > deadline {
+                if time::Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     panic!("the {mode} child did not reach the event loop");
                 }
-                match output_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                match output_rx.recv_timeout(time::Duration::from_millis(20)) {
                     Ok(bytes) => {
                         observed.extend_from_slice(&bytes);
                         if find(&observed, EVENT_LOOP_READY.as_bytes(), 0).is_some() {
                             break true;
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break false,
                 }
                 if child.try_wait().unwrap().is_some() {
                     break false;
@@ -2722,31 +2878,53 @@ mod terminal_lifecycle_tests {
                 master_writer.flush().unwrap();
             }
         }
+        if mode == "reclaim" {
+            // Clearing the reclaimed screen asks the terminal where its
+            // cursor is; answer the way a terminal would.
+            use std::io::Write as _;
+            let output_rx = output_rx.as_ref().expect("reclaim streams PTY output");
+            while find(&observed, b"\x1b[6n", 0).is_none() {
+                if time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the reclaim child never asked for the cursor position");
+                }
+                match output_rx.recv_timeout(time::Duration::from_millis(20)) {
+                    Ok(bytes) => observed.extend_from_slice(&bytes),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        panic!("the reclaim child closed the PTY: {observed:?}")
+                    }
+                }
+            }
+            master_writer.write_all(b"\x1b[1;1R").unwrap();
+            master_writer.flush().unwrap();
+        }
         if mode == "hangup" {
             // Past the first frames: the idle cockpit is what must notice.
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            thread::sleep(time::Duration::from_millis(500));
             // The duplicate must go too: a PTY hangs up only when its last
             // master descriptor closes.
             drop(master_writer);
             close_master.send(()).unwrap();
         }
-        let exit_deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(if mode == "hangup" { 2 } else { 60 });
+        let exit_deadline = time::Instant::now()
+            + time::Duration::from_secs(if mode == "hangup" { 2 } else { 60 });
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
             let bound = if mode == "hangup" { 2 } else { 60 };
-            if std::time::Instant::now() > exit_deadline {
+            if time::Instant::now() > exit_deadline {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("the {mode} child did not exit within {bound} s");
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            thread::sleep(time::Duration::from_millis(20));
         };
         let restore_result = restore_marker.as_ref().map(|path| {
-            let result = std::fs::read_to_string(path).unwrap_or_else(|error| error.to_string());
-            let _ = std::fs::remove_file(path);
+            let result = fs::read_to_string(path).unwrap_or_else(|error| error.to_string());
+            let _ = fs::remove_file(path);
             result
         });
         let modes = if mode == "hangup" {
@@ -2775,7 +2953,7 @@ mod terminal_lifecycle_tests {
             .map(|at| at + from)
     }
 
-    fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    fn panic_text(payload: &(dyn Any + Send)) -> &str {
         payload
             .downcast_ref::<&str>()
             .copied()
@@ -2819,6 +2997,20 @@ mod terminal_lifecycle_tests {
             String::from_utf8_lossy(&outcome.output)
         );
         assert_restored("setup-error", &outcome, ENTER_SCREEN);
+    }
+
+    #[test]
+    fn reclaiming_after_a_foreground_program_reenters_raw_mode_and_the_alternate_screen() {
+        let outcome = run_child("reclaim", None);
+        let text = String::from_utf8_lossy(&outcome.output).into_owned();
+        assert_eq!(outcome.code, Some(0), "{text}");
+        let left = find(&outcome.output, LEAVE_SCREEN, 0)
+            .unwrap_or_else(|| panic!("release never left the alternate screen: {text:?}"));
+        assert!(
+            find(&outcome.output, ENTER_SCREEN, left).is_some(),
+            "reclaim never re-entered the alternate screen: {text:?}"
+        );
+        assert!(text.contains(RAW_ON), "reclaim never re-enabled raw mode: {text:?}");
     }
 
     #[test]

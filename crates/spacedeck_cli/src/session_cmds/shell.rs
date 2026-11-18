@@ -4,8 +4,12 @@ use clap::Args;
 use spacedeck::contract::ExitCode;
 use spacedeck::inventory::Host;
 
-use super::shared::{exec_replacing, not_in_host_set};
+use super::shared;
+use super::shared::not_in_host_set;
 use crate::error::CliError;
+use spacedeck::contract::ErrorCode;
+use spacedeck::{contract, schedule};
+use std::slice;
 
 /// Arguments for `shell`.
 #[derive(Debug, Args)]
@@ -50,14 +54,13 @@ pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitC
             "shell cannot target local host {}; use a local terminal directly",
             host.name
         ))
-        .with_code(spacedeck::contract::ErrorCode::InvalidArguments));
+        .with_code(ErrorCode::InvalidArguments));
     }
     // A login is use of the host, printed or executed: neither is offered
     // outside its window.
-    if let Some(refusal) = spacedeck::schedule::window_refusal_now(std::slice::from_ref(host)) {
+    if let Some(refusal) = schedule::window_refusal_now(slice::from_ref(host)) {
         return Err(
-            CliError::classified(refusal, spacedeck::contract::ErrorCode::NoEligibleHost)
-                .with_host(host.name.clone()),
+            CliError::classified(refusal, ErrorCode::NoEligibleHost).with_host(host.name.clone())
         );
     }
     let transport = crate::transport_for(cli)?;
@@ -68,7 +71,7 @@ pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitC
         println!(
             "{}",
             serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 "ok": true,
                 "command": "shell",
                 "host": host.name,
@@ -82,7 +85,7 @@ pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitC
     // Replaces this process, so the login owns the terminal outright. Anything
     // less — a child, a pipe — is how an interactive session ends up with a
     // mangled TTY on exit.
-    let error = exec_replacing(&line);
+    let error = shared::exec_replacing(&line);
     Err(CliError::total_failure(format!(
         "could not run {}: {error}",
         line.join(" ")

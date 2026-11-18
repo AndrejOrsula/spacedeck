@@ -2,7 +2,11 @@
 
 use super::GangRankAcknowledgement;
 use super::model::GangAcknowledgementDisplay;
-use crate::launch;
+use crate::job::JobError;
+use crate::launch::LaunchError;
+use crate::run::RunId;
+use crate::session::SessionError;
+use crate::token::AuthorityError;
 use crate::transport::TransportError;
 
 /// Errors from a client-side job operation.
@@ -13,13 +17,13 @@ pub enum JobClientError {
     Transport(#[from] TransportError),
     /// The scripts could not be rendered.
     #[error(transparent)]
-    Launch(#[from] launch::LaunchError),
+    Launch(#[from] LaunchError),
     /// A response could not be parsed.
     #[error(transparent)]
-    Job(#[from] crate::job::JobError),
+    Job(#[from] JobError),
     /// The session layer refused, or could not read what came back.
     #[error(transparent)]
-    Session(#[from] crate::session::SessionError),
+    Session(#[from] SessionError),
     /// A target acknowledged a coordinated job, but durable run progress could
     /// not be recorded. Reconcile the run before retrying.
     #[error(
@@ -27,7 +31,7 @@ pub enum JobClientError {
     )]
     AcknowledgedRunProgress {
         /// Durable coordinated run identity.
-        run_id: crate::run::RunId,
+        run_id: RunId,
         /// Manifest member whose target job was acknowledged.
         member_id: String,
         /// Exact acknowledged target job identity.
@@ -74,7 +78,7 @@ pub enum JobClientError {
     },
     /// A configured token authority or its pinned target identity is invalid.
     #[error(transparent)]
-    Authority(#[from] crate::token::AuthorityError),
+    Authority(#[from] AuthorityError),
     /// A token claim needs an explicit stable authority.
     #[error(
         "idempotency token claims need an explicit [token_authority] (locator, machine_id and namespace); no claim was attempted"
@@ -494,7 +498,7 @@ pub enum CancelError {
     Selector,
     /// A job id did not parse.
     #[error(transparent)]
-    Job(#[from] crate::job::JobError),
+    Job(#[from] JobError),
 }
 
 impl JobClientError {
@@ -508,14 +512,14 @@ impl JobClientError {
         match self {
             Self::Transport(error) => Some(error.host()),
             Self::Session(error) => match error {
-                crate::session::SessionError::NoSuchSession { host, .. }
-                | crate::session::SessionError::NotLocal { host }
-                | crate::session::SessionError::MalformedPeek { host, .. } => Some(host),
-                crate::session::SessionError::Transport { source, .. } => Some(source.host()),
-                crate::session::SessionError::MalformedTarget { .. }
-                | crate::session::SessionError::EmptyName
-                | crate::session::SessionError::MalformedName { .. }
-                | crate::session::SessionError::ZellijOptionLikeName { .. } => None,
+                SessionError::NoSuchSession { host, .. }
+                | SessionError::NotLocal { host }
+                | SessionError::MalformedPeek { host, .. } => Some(host),
+                SessionError::Transport { source, .. } => Some(source.host()),
+                SessionError::MalformedTarget { .. }
+                | SessionError::EmptyName
+                | SessionError::MalformedName { .. }
+                | SessionError::ZellijOptionLikeName { .. } => None,
             },
             Self::AcknowledgedRunProgress { source, .. }
             | Self::PartialGangLaunch { source, .. }

@@ -22,14 +22,34 @@ use std::collections::BTreeMap;
 #[cfg(feature = "system")]
 use std::io::Write as _;
 #[cfg(feature = "system")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(feature = "system")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+#[cfg(feature = "system")]
+use std::time::SystemTime;
+#[cfg(feature = "system")]
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "system")]
-use crate::audit::{Face, rfc3339_utc};
+use crate::audit;
+#[cfg(feature = "system")]
+use crate::audit::Face;
+#[cfg(feature = "system")]
+use crate::paths;
+#[cfg(feature = "system")]
+use crate::statedir;
+#[cfg(feature = "system")]
+use crate::statedir::PruneReport;
+#[cfg(feature = "system")]
+use crate::statedir::StateLock;
+#[cfg(feature = "system")]
+use std::io;
+#[cfg(feature = "system")]
+use std::io::ErrorKind;
+#[cfg(feature = "system")]
+use std::ops::Range;
 
 /// The `[usage]` table of `config.toml`.
 ///
@@ -98,7 +118,7 @@ impl UsageCounter {
     /// at, one to exclude from a sync profile, one to delete.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
-        let base = crate::paths::state_home()?;
+        let base = paths::state_home()?;
         Some(base.join("spacedeck").join("usage.tsv"))
     }
 
@@ -131,12 +151,12 @@ impl UsageCounter {
     /// When the state directory or the file cannot be created or written. A
     /// caller should not fail its own work over this — a counter that could
     /// not count is not an event worth reporting to someone using the tool.
-    pub fn note(&self, face: Face, verb: &str) -> std::io::Result<()> {
+    pub fn note(&self, face: Face, verb: &str) -> io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default();
-        self.note_on(&rfc3339_utc(now)[..10], face, verb)
+        self.note_on(&audit::rfc3339_utc(now)[..10], face, verb)
     }
 
     /// [`Self::note`] with the date supplied, for tests and for replay.
@@ -147,18 +167,18 @@ impl UsageCounter {
     /// anything is written for a date that is not a calendar `YYYY-MM-DD`, or a
     /// verb that is empty or holds a control character: either would be a
     /// line the tally skips, or several lines where one use was meant.
-    pub fn note_on(&self, date: &str, face: Face, verb: &str) -> std::io::Result<()> {
+    pub fn note_on(&self, date: &str, face: Face, verb: &str) -> io::Result<()> {
         if !valid_date(date) || verb.is_empty() || verb.chars().any(char::is_control) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
                 format!("not a usage line: date {date:?}, verb {verb:?}"),
             ));
         }
         if let Some(dir) = self.path.parent() {
-            crate::statedir::create_private_dir(dir)?;
+            statedir::create_private_dir(dir)?;
         }
-        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
-        let mut file = crate::statedir::open_private(&self.path, true)?;
+        let _lock = StateLock::acquire(&self.path)?;
+        let mut file = statedir::open_private(&self.path, true)?;
         // One `write_all` of one line: with `O_APPEND` that is one atomic
         // append on every platform this runs on, so two faces writing at once
         // cannot leave half a line each.
@@ -177,7 +197,7 @@ impl UsageCounter {
     /// # Errors
     ///
     /// When the file exists and cannot be read.
-    pub fn tally(&self, days: u32) -> std::io::Result<Tally> {
+    pub fn tally(&self, days: u32) -> io::Result<Tally> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -197,12 +217,8 @@ impl UsageCounter {
     /// # Errors
     ///
     /// The read or the replacement.
-    pub fn prune(
-        &self,
-        since: &str,
-        dry_run: bool,
-    ) -> std::io::Result<crate::statedir::PruneReport> {
-        crate::statedir::prune_lines(
+    pub fn prune(&self, since: &str, dry_run: bool) -> io::Result<PruneReport> {
+        statedir::prune_lines(
             &self.path,
             &|line| {
                 let (date, _, _) = parse_row(line)?;
@@ -216,10 +232,10 @@ impl UsageCounter {
     #[must_use]
     pub fn tally_at(&self, now_unix: u64, days: u32) -> Tally {
         self.tally_at_result(now_unix, days).unwrap_or_else(|_| {
-            let since =
-                rfc3339_utc(now_unix.saturating_sub(u64::from(days.saturating_sub(1)) * 86_400))
-                    [..10]
-                    .to_owned();
+            let since = audit::rfc3339_utc(
+                now_unix.saturating_sub(u64::from(days.saturating_sub(1)) * 86_400),
+            )[..10]
+                .to_owned();
             Tally {
                 since,
                 ..Tally::default()
@@ -236,18 +252,17 @@ impl UsageCounter {
     /// # Errors
     ///
     /// The underlying lock or read error.
-    pub fn tally_at_result(&self, now_unix: u64, days: u32) -> std::io::Result<Tally> {
-        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
-        let text = match crate::statedir::read_to_string_bounded(
-            &self.path,
-            crate::statedir::MAX_STATE_READ_BYTES,
-        ) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error),
-        };
+    pub fn tally_at_result(&self, now_unix: u64, days: u32) -> io::Result<Tally> {
+        let _lock = StateLock::acquire(&self.path)?;
+        let text =
+            match statedir::read_to_string_bounded(&self.path, statedir::MAX_STATE_READ_BYTES) {
+                Ok(text) => text,
+                Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error),
+            };
         let since =
-            rfc3339_utc(now_unix.saturating_sub(u64::from(days.saturating_sub(1)) * 86_400))[..10]
+            audit::rfc3339_utc(now_unix.saturating_sub(u64::from(days.saturating_sub(1)) * 86_400))
+                [..10]
                 .to_owned();
         Ok(tally_lines(&text, &since))
     }
@@ -307,7 +322,7 @@ fn valid_date(date: &str) -> bool {
     if !shaped {
         return false;
     }
-    let number = |range: std::ops::Range<usize>| date[range].parse::<u32>().unwrap_or(0);
+    let number = |range: Range<usize>| date[range].parse::<u32>().unwrap_or(0);
     let (year, month, day) = (number(0..4), number(5..7), number(8..10));
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let days = match month {

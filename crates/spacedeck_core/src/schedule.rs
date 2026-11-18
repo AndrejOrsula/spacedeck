@@ -43,10 +43,10 @@ use model::{InitialRunIdentity, Release, SubmissionRecordValidation};
 pub use observer::{DrainObserver, Recorder, SilentObserver};
 pub use pick::{Pick, PickOptions, pick_host, pick_host_now};
 pub use placement::{
-    IdentityRefusal, admit, choose, no_room, rank_may_use, read_capacity, read_placement,
-    read_placement_checked, reservation_reason, reserved_refusal, resolve_job_host_sets,
-    split_by_reservation, split_by_reservation_now, window_reason, window_refusal,
-    window_refusal_now,
+    AdmissionResult, CheckedPlacementRead, IdentityRefusal, ReservationSplit, admit, choose,
+    no_room, rank_may_use, read_capacity, read_placement, read_placement_checked,
+    reservation_reason, reserved_refusal, resolve_job_host_sets, split_by_reservation,
+    split_by_reservation_now, window_reason, window_refusal, window_refusal_now,
 };
 pub use prepare::{
     prepare_submission, prepare_submission_with, prepare_submit, prepare_submit_with,
@@ -67,10 +67,10 @@ pub use submit::{
 };
 
 /// How often the poller runs while a manifest is draining.
-pub const ACTIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+pub const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often the poller runs when nothing is draining.
-pub const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+pub const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Maximum time a queued job may wait for a capacity change made by another
 /// client while this drain still has one of its own jobs in flight.
@@ -79,8 +79,7 @@ pub const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// drain's jobs finishing. That optimization is safe only for changes made by
 /// this client. Another client can release a lease at any time, so a long job
 /// must not suppress reads forever.
-pub const EXTERNAL_CAPACITY_REFRESH_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(5);
+pub const EXTERNAL_CAPACITY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Consecutive rounds with no answer from any host before a drain gives up.
 const SILENT_ROUNDS_BEFORE_GIVING_UP: u32 = 10;
@@ -94,7 +93,7 @@ const BARREN_ROUNDS_BEFORE_GIVING_UP: u32 = 60;
 
 /// Time a reachable, otherwise-eligible but occupied fleet may take to free a
 /// slot for a drain before the queued work is reported unplaced.
-const OCCUPIED_FLEET_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+const OCCUPIED_FLEET_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Polls a finished job may spend in its supervisor's epilogue before what it
 /// holds is treated as a static hold. The epilogue is a few file operations,
@@ -102,6 +101,7 @@ const OCCUPIED_FLEET_WAIT: std::time::Duration = std::time::Duration::from_secs(
 const RELEASE_POLLS_BEFORE_HOLDING: u32 = 60;
 
 pub use error::{CoordinatedResumeError, PrepareError, ResumeError, SubmitError};
+use std::time::Duration;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

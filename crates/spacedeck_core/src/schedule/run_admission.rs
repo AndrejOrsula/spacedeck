@@ -10,17 +10,22 @@ use crate::jobs::{
     GangAcknowledgementSink, GangRankAcknowledgement, JobClient, JobClientError, SubmitOrigin,
 };
 
-use super::record;
 use super::{
     JobOutcome, MatrixAdmission, RunGangAcknowledgementSink, RunMatrixAdmission,
-    SubmissionRecordValidation, SubmitError,
+    SubmissionRecordValidation, SubmitError, record,
 };
+use crate::job::{JobMeta, JobObservation};
+use crate::manifest::ManifestKind;
+use crate::ring;
+use crate::run::{RunPermitState, RunRecord, RunReleaseEvidence, RunReserveResult};
+use crate::token::{SubmissionRecord, TokenAuthority, TokenIdentity, TokenOwner};
+use crate::transport::BoxFuture;
 
 impl GangAcknowledgementSink for RunGangAcknowledgementSink<'_, '_, '_, '_> {
     fn acknowledged(
         &mut self,
         acknowledgement: GangRankAcknowledgement,
-    ) -> crate::transport::BoxFuture<'_, Result<(), JobClientError>> {
+    ) -> BoxFuture<'_, Result<(), JobClientError>> {
         Box::pin(async move {
             let member_id = format!("gang-rank:{}", acknowledgement.rank);
             if let Err(source) = self
@@ -55,7 +60,7 @@ impl GangAcknowledgementSink for RunGangAcknowledgementSink<'_, '_, '_, '_> {
                     tag: None,
                     status: JobStatus::Launching,
                     slots,
-                    placed_at_unix_ms: crate::ring::now_unix_ms(),
+                    placed_at_unix_ms: ring::now_unix_ms(),
                 });
             }
 
@@ -104,15 +109,14 @@ impl GangAcknowledgementSink for RunGangAcknowledgementSink<'_, '_, '_, '_> {
 }
 
 pub(super) fn run_reservation_matches_candidate(
-    result: &crate::run::RunReserveResult,
+    result: &RunReserveResult,
     candidate: &str,
 ) -> bool {
     match result {
-        crate::run::RunReserveResult::Acquired { permit }
-        | crate::run::RunReserveResult::ExistingIdentical { permit } => {
-            permit.host == candidate && permit.state != crate::run::RunPermitState::Released
+        RunReserveResult::Acquired { permit } | RunReserveResult::ExistingIdentical { permit } => {
+            permit.host == candidate && permit.state != RunPermitState::Released
         }
-        crate::run::RunReserveResult::Full { .. } | crate::run::RunReserveResult::Conflict => false,
+        RunReserveResult::Full { .. } | RunReserveResult::Conflict => false,
     }
 }
 
@@ -129,12 +133,12 @@ impl RunMatrixAdmission<'_, '_, '_> {
         ) else {
             return Ok(());
         };
-        let candidate_hosts = self
+        let candidate_hosts: Vec<_> = self
             .record
             .candidates
             .iter()
             .map(|candidate| candidate.name.clone())
-            .collect::<Vec<_>>();
+            .collect();
         for _ in 0..5 {
             let expected = submission.clone();
             let mut next = expected.clone();
@@ -351,9 +355,10 @@ impl RunMatrixAdmission<'_, '_, '_> {
 
 impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
     fn holds_permit(&self, job_id: &str) -> bool {
-        self.record.permits.iter().any(|permit| {
-            permit.job_id == job_id && permit.state != crate::run::RunPermitState::Released
-        })
+        self.record
+            .permits
+            .iter()
+            .any(|permit| permit.job_id == job_id && permit.state != RunPermitState::Released)
     }
 
     fn pinned_host(&self, member_id: &str) -> Option<String> {
@@ -385,7 +390,7 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
                         message: error.to_string(),
                     })?;
                 match reservation {
-                    crate::run::RunReserveResult::Full { .. } => {
+                    RunReserveResult::Full { .. } => {
                         // `Full` is computed from this client's snapshot, and
                         // only a CAS conflict used to refresh it. A refusal
                         // never writes, so a snapshot taken while a concurrent
@@ -419,19 +424,19 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
                             Err(_) => return Ok(false),
                         }
                     }
-                    crate::run::RunReserveResult::Conflict => {
+                    RunReserveResult::Conflict => {
                         return Err(JobClientError::RunSidecarProtocol {
                             host: self.authority.locator.clone(),
                             message: format!("member {member_id:?} has a conflicting run permit"),
                         });
                     }
-                    crate::run::RunReserveResult::ExistingIdentical { permit } => {
+                    RunReserveResult::ExistingIdentical { permit } => {
                         // Another writer may have won a different host while
                         // this round was probing. Defer so the next round
                         // observes the winning pin and rebuilds the request
                         // there; never submit the stale proposal.
                         if !run_reservation_matches_candidate(
-                            &crate::run::RunReserveResult::ExistingIdentical { permit },
+                            &RunReserveResult::ExistingIdentical { permit },
                             &host,
                         ) {
                             return Ok(false);
@@ -439,7 +444,7 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
                         self.persist_submission_admission(&member_id, &host).await?;
                         return Ok(true);
                     }
-                    crate::run::RunReserveResult::Acquired { .. } => {}
+                    RunReserveResult::Acquired { .. } => {}
                 }
                 match self
                     .client
@@ -504,7 +509,7 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
                                 .to_owned(),
                         });
                     }
-                    if permit.state == crate::run::RunPermitState::Released {
+                    if permit.state == RunPermitState::Released {
                         self.persist_submission_admission(&member_id, &host).await?;
                         self.persist_submission_launch(&member_id).await?;
                         return Ok(());
@@ -566,7 +571,7 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
         &'a mut self,
         host: &'a str,
         boot_id: &'a str,
-        observation: &'a crate::job::JobObservation,
+        observation: &'a JobObservation,
     ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
         let host = host.to_owned();
         let boot_id = boot_id.to_owned();
@@ -580,7 +585,7 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
             else {
                 return Ok(());
             };
-            if permit.state == crate::run::RunPermitState::Released {
+            if permit.state == RunPermitState::Released {
                 return Ok(());
             }
             let member_id = permit.member_id.clone();
@@ -590,7 +595,7 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
                 // A CAS conflict may have advanced the permit from Reserved
                 // to Submitted. Bind the same target observation against the
                 // newly read record before releasing it.
-                let Ok(evidence) = crate::run::RunReleaseEvidence::from_observation(
+                let Ok(evidence) = RunReleaseEvidence::from_observation(
                     &expected,
                     &member_id,
                     &host,
@@ -649,27 +654,27 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
 
 pub(super) async fn reconcile_submission_progress_from_run(
     client: &JobClient<'_>,
-    authority: &crate::token::TokenAuthority,
+    authority: &TokenAuthority,
     inventory: &[Host],
-    run: &mut crate::run::RunRecord,
-    submission: &mut crate::token::SubmissionRecord,
-    identity: &crate::token::TokenIdentity,
-    owner: &crate::token::TokenOwner,
+    run: &mut RunRecord,
+    submission: &mut SubmissionRecord,
+    identity: &TokenIdentity,
+    owner: &TokenOwner,
 ) -> Result<(), JobClientError> {
-    if run.kind != crate::manifest::ManifestKind::Matrix {
+    if run.kind != ManifestKind::Matrix {
         return Ok(());
     }
-    let launched = run
+    let launched: Vec<_> = run
         .permits
         .iter()
         .filter(|permit| {
             matches!(
                 permit.state,
-                crate::run::RunPermitState::Submitted | crate::run::RunPermitState::Released
+                RunPermitState::Submitted | RunPermitState::Released
             )
         })
         .map(|permit| (permit.member_id.clone(), permit.host.clone()))
-        .collect::<Vec<_>>();
+        .collect();
     if launched.is_empty() {
         return Ok(());
     }
@@ -695,13 +700,13 @@ pub(super) async fn reconcile_submission_progress_from_run(
 
 pub(super) async fn reconcile_reserved_submission_progress(
     admission: &mut RunMatrixAdmission<'_, '_, '_>,
-    existing: &[(String, crate::job::JobMeta, JobStatus)],
+    existing: &[(String, JobMeta, JobStatus)],
 ) -> Result<(), JobClientError> {
-    let reserved = admission
+    let reserved: Vec<_> = admission
         .record
         .permits
         .iter()
-        .filter(|permit| permit.state == crate::run::RunPermitState::Reserved)
+        .filter(|permit| permit.state == RunPermitState::Reserved)
         .map(|permit| {
             (
                 permit.member_id.clone(),
@@ -709,7 +714,7 @@ pub(super) async fn reconcile_reserved_submission_progress(
                 permit.host.clone(),
             )
         })
-        .collect::<Vec<_>>();
+        .collect();
     for (member_id, job_id, host) in reserved {
         let target_record_exists = existing.iter().any(|(observed_host, meta, _)| {
             observed_host == &host

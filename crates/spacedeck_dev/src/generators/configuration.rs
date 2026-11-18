@@ -23,7 +23,11 @@ use std::fmt::Write as _;
 use syn::{Fields, ItemStruct};
 
 use crate::error::{Error, Result};
+use crate::generated_doc;
 use crate::generated_doc::GeneratedDoc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::{fs, mem};
+use syn::punctuated::Punctuated;
 
 /// This generator's name, for fail-closed messages.
 const GENERATOR: &str = "configuration";
@@ -139,12 +143,11 @@ const SCANNED: [&str; 5] = [
 /// catalogue had drifted by four enums for exactly that reason; this is the
 /// same guard, before the same thing happens here.
 fn refuse_undocumented_sections() -> Result<()> {
-    let documented: std::collections::BTreeSet<&str> =
-        SECTIONS.iter().map(|(_, name, _)| *name).collect();
+    let documented: BTreeSet<&str> = SECTIONS.iter().map(|(_, name, _)| *name).collect();
 
     // Every struct declared in the files a section can come from, so a field's
     // type can be told apart from `String` or `u32`.
-    let mut declared: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
+    let mut declared: BTreeMap<String, &str> = BTreeMap::new();
     for file in SCANNED {
         for name in structs_in(file)? {
             declared.insert(name, file);
@@ -152,7 +155,7 @@ fn refuse_undocumented_sections() -> Result<()> {
     }
 
     let mut queue = vec!["Config".to_owned()];
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut missing = Vec::new();
     while let Some(name) = queue.pop() {
         if !seen.insert(name.clone()) {
@@ -187,9 +190,8 @@ fn refuse_undocumented_sections() -> Result<()> {
 
 /// Every `pub struct` declared in one file.
 fn structs_in(path: &str) -> Result<Vec<String>> {
-    let root = crate::generated_doc::repo_root();
-    let text =
-        std::fs::read_to_string(root.join(path)).map_err(|io| Error::io(path.to_owned(), io))?;
+    let root = generated_doc::repo_root();
+    let text = fs::read_to_string(root.join(path)).map_err(|io| Error::io(path.to_owned(), io))?;
     let parsed = syn::parse_file(&text)
         .map_err(|e| Error::unclassifiable(GENERATOR, format!("{path} does not parse: {e}")))?;
     Ok(parsed
@@ -298,9 +300,7 @@ fn field_required(attrs: &[syn::Attribute], field: &syn::Field) -> Result<bool> 
 fn serde_default(attrs: &[syn::Attribute]) -> Result<bool> {
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
         let items = attr
-            .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            )
+            .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
             .map_err(|error| {
                 Error::unclassifiable(GENERATOR, format!("invalid serde metadata: {error}"))
             })?;
@@ -313,9 +313,9 @@ fn serde_default(attrs: &[syn::Attribute]) -> Result<bool> {
 
 /// Finds one struct in one file.
 fn find_struct(path: &str, name: &str) -> Result<ItemStruct> {
-    let root = crate::generated_doc::repo_root();
+    let root = generated_doc::repo_root();
     let full = root.join(path);
-    let text = std::fs::read_to_string(&full).map_err(|io| Error::io(path.to_owned(), io))?;
+    let text = fs::read_to_string(&full).map_err(|io| Error::io(path.to_owned(), io))?;
     let parsed = syn::parse_file(&text)
         .map_err(|e| Error::unclassifiable(GENERATOR, format!("{path} does not parse: {e}")))?;
 
@@ -414,13 +414,13 @@ fn doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
             }
         } else if is_fence(&line) {
             if !prose.is_empty() {
-                paragraphs.push(std::mem::take(&mut prose));
+                paragraphs.push(mem::take(&mut prose));
             }
             fence.push(line);
             in_fence = true;
         } else if line.is_empty() {
             if !prose.is_empty() {
-                paragraphs.push(std::mem::take(&mut prose));
+                paragraphs.push(mem::take(&mut prose));
             }
         } else {
             if !prose.is_empty() {

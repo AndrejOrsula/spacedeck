@@ -88,6 +88,14 @@ ignore = [
     # renderer's locked dependency reaches `lru >= 0.18.2`, or its target,
     # panic strategy or cache call paths change.
     { id = "RUSTSEC-2026-0253", reason = "unsound `pop` on the wasm-only ratzilla path; the cockpit does not call it and wasm does not unwind — see the note above" },
+    # RUSTSEC-2026-0543 — `chrono` is unmaintained (informational, no
+    # vulnerability). It is reached only through `rmcp`, the MCP SDK, which
+    # depends on it unconditionally on every target (rmcp 3.9.0 Cargo.toml,
+    # both the wasm and non-wasm `chrono` dependency tables), so no feature
+    # choice here removes it. Added 2026-11-18 when the advisory first failed
+    # the gate. Re-judge when rmcp drops or replaces chrono, or when an
+    # advisory names a vulnerability in it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; required unconditionally by rmcp — see the note above" },
 ]
 
 [licenses]

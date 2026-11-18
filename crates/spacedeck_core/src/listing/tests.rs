@@ -1,30 +1,35 @@
 use super::{JobRecord, UnreachableHost};
 use crate::job::{JobId, JobStatus};
+use crate::jobs::{JobClientError, SubmitRequest};
+use crate::launch::PollScope;
+use crate::manifest::RenderedCommand;
+use crate::run::RunId;
+use crate::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
+use base64::engine::general_purpose;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use std::{fs, future, process};
+use tokio::time;
 
 /// The real shell for every host but `wedged`, whose execs never finish: an
 /// SSH session that connected to a machine whose shell never answers. The
 /// wedged host's execs are counted, so a test can tell that it was asked
 /// and abandoned rather than skipped.
 struct Wedged {
-    inner: crate::transport::LocalTransport,
+    inner: LocalTransport,
     wedged_calls: AtomicUsize,
 }
 
-impl crate::transport::Transport for Wedged {
+impl Transport for Wedged {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if host.name == "wedged" {
             self.wedged_calls.fetch_add(1, Ordering::SeqCst);
-            return Box::pin(std::future::pending());
+            return Box::pin(future::pending());
         }
         self.inner.exec(host, command, stdin)
     }
@@ -32,9 +37,9 @@ impl crate::transport::Transport for Wedged {
 
 fn host(name: &str) -> crate::Host {
     let root = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-listing-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+        .join(format!("spacedeck-listing-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
     crate::Host {
         name: name.to_owned(),
         addr: name.to_owned(),
@@ -62,7 +67,7 @@ async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
     // cockpit forever. With the bound it is the same unanswered host a
     // failed poll produces, and the answering host's rows are kept.
     let transport = Wedged {
-        inner: crate::transport::LocalTransport::new(),
+        inner: LocalTransport::new(),
         wedged_calls: AtomicUsize::new(0),
     };
     let client = crate::jobs::JobClient::new(&transport);
@@ -70,26 +75,26 @@ async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
     let job = client
         .submit(
             &fine,
-            &crate::jobs::SubmitRequest {
-                command: crate::manifest::RenderedCommand::Argv(vec![
+            &SubmitRequest {
+                command: RenderedCommand::Argv(vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
                     "exit 0".to_owned(),
                 ]),
                 log_cap_bytes: 0,
-                ..crate::jobs::SubmitRequest::default()
+                ..SubmitRequest::default()
             },
         )
         .await
         .unwrap();
     let hosts = [fine.clone(), host("wedged")];
 
-    let listing = tokio::time::timeout(
+    let listing = time::timeout(
         Duration::from_secs(30),
         super::list_jobs_within(
             &client,
             &hosts,
-            crate::launch::PollScope::All,
+            PollScope::All,
             2,
             super::Retention::Skip,
             None,
@@ -124,34 +129,27 @@ async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
 /// which never finishes: a host whose poll answers but whose prune wedges
 /// (a hung `find` under a stale mount). Those scans are counted.
 struct WedgedSweep {
-    inner: crate::transport::LocalTransport,
+    inner: LocalTransport,
     wedged_scans: AtomicUsize,
 }
 
-impl crate::transport::Transport for WedgedSweep {
+impl Transport for WedgedSweep {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         use base64::Engine as _;
 
         let scan = command
             .split_whitespace()
             .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
-            .and_then(|encoded| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .ok()
-            })
+            .and_then(|encoded| general_purpose::STANDARD.decode(encoded).ok())
             .is_some_and(|script| String::from_utf8_lossy(&script).contains("prune-candidates-v1"));
         if host.name == "sweep" && scan {
             self.wedged_scans.fetch_add(1, Ordering::SeqCst);
-            return Box::pin(std::future::pending());
+            return Box::pin(future::pending());
         }
         self.inner.exec(host, command, stdin)
     }
@@ -165,7 +163,7 @@ async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_pr
     // the host still answers its poll, and the other host's rows stay. A
     // host that is down fails both, and is named once, as unreachable.
     let transport = WedgedSweep {
-        inner: crate::transport::LocalTransport::new().with_unreachable("sweep-down"),
+        inner: LocalTransport::new().with_unreachable("sweep-down"),
         wedged_scans: AtomicUsize::new(0),
     };
     let client = crate::jobs::JobClient::new(&transport);
@@ -173,26 +171,26 @@ async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_pr
     let job = client
         .submit(
             &fine,
-            &crate::jobs::SubmitRequest {
-                command: crate::manifest::RenderedCommand::Argv(vec![
+            &SubmitRequest {
+                command: RenderedCommand::Argv(vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
                     "exit 0".to_owned(),
                 ]),
                 log_cap_bytes: 0,
-                ..crate::jobs::SubmitRequest::default()
+                ..SubmitRequest::default()
             },
         )
         .await
         .unwrap();
     let hosts = [fine.clone(), host("sweep"), host("sweep-down")];
 
-    let listing = tokio::time::timeout(
+    let listing = time::timeout(
         Duration::from_secs(30),
         super::list_jobs_within(
             &client,
             &hosts,
-            crate::launch::PollScope::All,
+            PollScope::All,
             3,
             super::Retention::Days(7),
             None,
@@ -225,14 +223,14 @@ async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_pr
     let elapsed = super::sweep_within(
         "sweep",
         Duration::from_millis(1),
-        std::future::pending::<Result<usize, crate::jobs::JobClientError>>(),
+        future::pending::<Result<usize, JobClientError>>(),
     )
     .await;
     assert!(
         matches!(
             elapsed,
-            Err(crate::jobs::JobClientError::Transport(
-                crate::transport::TransportError::TimedOut { ref host, timeout_ms: 1 }
+            Err(JobClientError::Transport(
+                TransportError::TimedOut { ref host, timeout_ms: 1 }
             )) if host == "sweep"
         ),
         "{elapsed:?}"
@@ -246,44 +244,39 @@ struct Unpollable {
     refusing_calls: AtomicUsize,
 }
 
-impl crate::transport::Transport for Unpollable {
+impl Transport for Unpollable {
     fn exec<'a>(
         &'a self,
         host: &'a crate::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> crate::transport::BoxFuture<
-        'a,
-        Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
-    > {
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let outcome = match host.name.as_str() {
-            "down" => Err(crate::transport::TransportError::Unreachable {
+            "down" => Err(TransportError::Unreachable {
                 host: host.name.clone(),
                 message: "connection refused".to_owned(),
             }),
-            "locked" => Err(crate::transport::TransportError::AuthFailed {
+            "locked" => Err(TransportError::AuthFailed {
                 host: host.name.clone(),
                 message: "publickey".to_owned(),
             }),
-            _ if self.refusing_calls.fetch_add(1, Ordering::SeqCst) == 0 => {
-                Ok(crate::transport::ExecOutcome {
-                    exit: Some(0),
-                    stdout: format!(
-                        "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
-                        host.name
-                    ),
-                    stderr: String::new(),
-                    truncated: false,
-                })
-            }
-            _ => Ok(crate::transport::ExecOutcome {
+            _ if self.refusing_calls.fetch_add(1, Ordering::SeqCst) == 0 => Ok(ExecOutcome {
+                exit: Some(0),
+                stdout: format!(
+                    "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
+                    host.name
+                ),
+                stderr: String::new(),
+                truncated: false,
+            }),
+            _ => Ok(ExecOutcome {
                 exit: Some(1),
                 stdout: String::new(),
                 stderr: "permission denied\n".to_owned(),
                 truncated: false,
             }),
         };
-        Box::pin(std::future::ready(outcome))
+        Box::pin(future::ready(outcome))
     }
 }
 
@@ -304,7 +297,7 @@ async fn a_listing_names_each_host_it_could_not_poll_and_whether_to_ask_again() 
     let listing = super::list_jobs_within(
         &client,
         &hosts,
-        crate::launch::PollScope::Active,
+        PollScope::Active,
         3,
         super::Retention::Skip,
         None,
@@ -383,10 +376,8 @@ fn legacy_job_record_serialization_omits_run_identity_fields() {
 
 #[test]
 fn coordinated_job_record_serializes_its_run_id_and_diagnostic() {
-    let run_id = crate::run::RunId::parse(
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    )
-    .unwrap();
+    let run_id =
+        RunId::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
     let record = JobRecord {
         host: "edge".to_owned(),
         job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),

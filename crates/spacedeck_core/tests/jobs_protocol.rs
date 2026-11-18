@@ -8,18 +8,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose;
 use spacedeck_core::gang::GangPlan;
-use spacedeck_core::inventory::Host;
-use spacedeck_core::job::{JobStatus, StateRoot};
-use spacedeck_core::jobs::{JobClient, JobClientError, SubmitRequest};
-use spacedeck_core::launch::MANIFEST_FRAME_CEILING;
+use spacedeck_core::inventory::{Host, Limits};
+use spacedeck_core::job::{JobId, JobStatus, StateRoot};
+use spacedeck_core::jobs::{
+    GangLaunchOptions, JobClient, JobClientError, SubmitOrigin, SubmitRequest,
+};
+use spacedeck_core::launch::{MANIFEST_FRAME_CEILING, PollScope};
 use spacedeck_core::local::HostTransport;
-use spacedeck_core::manifest::RenderedCommand;
+use spacedeck_core::manifest::{Manifest, RenderedCommand};
 use spacedeck_core::ssh::{SshConfigFile, SshTransport};
 use spacedeck_core::token::{AuthorityClaim, TokenAuthority};
 use spacedeck_core::transport::{
     BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,
 };
+use spacedeck_core::{contract, job, launch, schedule, token};
+use std::collections::BTreeSet;
+use std::fs::{DirBuilder, Permissions};
+use std::io::ErrorKind;
+use std::os::unix;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+use std::process::Command;
+use std::sync::atomic::AtomicUsize;
+use std::{fs, process, slice, str, thread, time as std_time};
+use tokio::{task, time};
 
 type RecordedCalls = Arc<Mutex<Vec<(String, Option<Vec<u8>>)>>>;
 
@@ -165,13 +180,13 @@ impl TenantRaceCleanup {
     }
 
     fn release(&self) {
-        let _ = std::fs::write(&self.gate, b"release\n");
+        let _ = fs::write(&self.gate, b"release\n");
     }
 
     fn try_remove(&mut self) -> bool {
         let quiesced = wait_for_no_active_jobs(&self.root, Duration::from_secs(5));
         if quiesced {
-            let _ = std::fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.root);
         } else {
             eprintln!(
                 "tenant race cleanup retained uncertain target state at {}",
@@ -203,9 +218,9 @@ impl Drop for TenantRaceCleanup {
 fn target_has_no_active_jobs(root: &Path) -> Option<bool> {
     // The launch-owned active index is removed only after the supervisor has
     // reached terminal state and released the job's leases.
-    let machines = match std::fs::read_dir(root) {
+    let machines = match fs::read_dir(root) {
         Ok(machines) => machines,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Some(true),
         Err(_) => return None,
     };
     for machine in machines {
@@ -214,13 +229,13 @@ fn target_has_no_active_jobs(root: &Path) -> Option<bool> {
             continue;
         }
         let active = machine.path().join("active");
-        match std::fs::read_dir(active) {
+        match fs::read_dir(active) {
             Ok(mut entries) => match entries.next() {
                 None => {}
                 Some(Ok(_)) => return Some(false),
                 Some(Err(_)) => return None,
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(_) => return None,
         }
     }
@@ -236,12 +251,12 @@ fn wait_for_no_active_jobs(root: &Path, timeout: Duration) -> bool {
             Some(false) if Instant::now() >= deadline => return false,
             Some(false) => {}
         }
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
 fn child_names(path: &Path) -> Vec<String> {
-    let mut names = std::fs::read_dir(path)
+    let mut names: Vec<_> = fs::read_dir(path)
         .expect("target state directory")
         .map(|entry| {
             entry
@@ -250,7 +265,7 @@ fn child_names(path: &Path) -> Vec<String> {
                 .to_string_lossy()
                 .into_owned()
         })
-        .collect::<Vec<_>>();
+        .collect();
     names.sort();
     names
 }
@@ -344,7 +359,7 @@ impl Transport for GangRecording {
             let is_probe = stdin.is_none() && call_number == 0;
             let is_hostfile = stdin
                 .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|bytes| str::from_utf8(bytes).ok())
                 .is_some_and(|text| {
                     !text.trim().is_empty()
                         && text.lines().all(|line| {
@@ -390,7 +405,7 @@ struct FailFirstRankLaunch {
 
 struct UncertainGangCleanup {
     inner: GangRecording,
-    launches: std::sync::atomic::AtomicUsize,
+    launches: AtomicUsize,
     failed: AtomicBool,
 }
 
@@ -413,8 +428,7 @@ impl Transport for UncertainGangCleanup {
                 });
             }
             if self.failed.load(Ordering::SeqCst) && stdin.is_none() {
-                let id = spacedeck_core::job::JobId::parse(&self.inner.rank_ids[0])
-                    .expect("rank job id");
+                let id = JobId::parse(&self.inner.rank_ids[0]).expect("rank job id");
                 let state_root = StateRoot::under(
                     host.state_root.as_deref().expect("test state root"),
                     "machine-a",
@@ -429,7 +443,7 @@ impl Transport for UncertainGangCleanup {
                     return Ok(ExecOutcome {
                         exit: Some(0),
                         stdout: serde_json::json!({
-                            "schema": spacedeck_core::contract::SCHEMA,
+                            "schema": contract::SCHEMA,
                             "job_id": self.inner.rank_ids[0],
                             "host": host.name,
                             "owner": "test",
@@ -484,21 +498,13 @@ impl Transport for FailFirstRankLaunch {
     }
 }
 
-async fn wait_for_terminal_quiescence(
-    client: &spacedeck_core::jobs::JobClient<'_>,
-    target: &Host,
-    id: &spacedeck_core::job::JobId,
-) {
+async fn wait_for_terminal_quiescence(client: &JobClient<'_>, target: &Host, id: &JobId) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    let tokio_deadline = time::Instant::from_std(deadline);
     loop {
-        let report = tokio::time::timeout_at(
+        let report = time::timeout_at(
             tokio_deadline,
-            client.poll_scoped(
-                target,
-                std::slice::from_ref(id),
-                spacedeck_core::launch::PollScope::All,
-            ),
+            client.poll_scoped(target, slice::from_ref(id), PollScope::All),
         )
         .await
         .unwrap_or_else(|_| panic!("poll reconciled worker rank {id} timed out before quiescence"))
@@ -528,7 +534,7 @@ async fn wait_for_terminal_quiescence(
             Instant::now() < deadline,
             "worker rank did not reach terminal quiescence: {observation:?}"
         );
-        tokio::task::yield_now().await;
+        task::yield_now().await;
     }
 }
 
@@ -546,9 +552,9 @@ async fn manifest_bytes_use_complete_stdin_frame_and_never_command_text() {
     };
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-manifest-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let target = host("authority", &root);
     let client = JobClient::new(&transport);
     let toml = "[job]\ncommand = [\"printf\", \"secret\"]\n# synthetic secret ✓\n";
@@ -589,13 +595,13 @@ async fn manifest_bytes_use_complete_stdin_frame_and_never_command_text() {
             .await
             .is_err()
     );
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 fn decoded_wire_script(command: &str) -> Option<String> {
     let (_, encoded) = command.split_once("SPACEDECK_SCRIPT_B64=")?;
     let encoded = encoded.split_once(" sh -c '")?.0;
-    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()?;
+    let bytes = Engine::decode(&general_purpose::STANDARD, encoded).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -613,9 +619,9 @@ async fn manifest_secrets_never_reach_the_decoded_wire_script_or_command() {
     };
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-manifest-secret-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let target = host("authority", &root);
     let client = JobClient::new(&transport);
     let secret = "SECRET_FIXTURE_VALUE_7f3a";
@@ -656,23 +662,21 @@ async fn manifest_secrets_never_reach_the_decoded_wire_script_or_command() {
         "encoded launch frame must retain the serialized manifest"
     );
     drop(calls);
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn authority_claim_is_atomic_framed_and_fingerprint_bound() {
-    let root = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-jobs-protocol-token-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-jobs-protocol-token-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
     let target = host("authority", &root);
     let inventory = vec![target.clone()];
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .expect("machine id")
         .trim()
         .to_owned();
-    let authority = TokenAuthority::new("authority", machine_id, "fleet-test").unwrap();
+    let authority = TokenAuthority::try_new("authority", machine_id, "fleet-test").unwrap();
     let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let fingerprint = "a".repeat(64);
@@ -724,23 +728,24 @@ async fn authority_claim_is_atomic_framed_and_fingerprint_bound() {
         matches!(changed, AuthorityClaim::Conflict { .. }),
         "{changed:?}"
     );
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn authority_lookup_is_read_only_and_rejects_legacy_sync_marker() {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-token-lookup-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let target = host("authority", &root);
     let inventory = vec![target.clone()];
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .expect("machine id")
         .trim()
         .to_owned();
-    let authority = TokenAuthority::new("authority", machine_id.clone(), "fleet-lookup").unwrap();
+    let authority =
+        TokenAuthority::try_new("authority", machine_id.clone(), "fleet-lookup").unwrap();
     let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let fingerprint = "c".repeat(64);
@@ -765,11 +770,11 @@ async fn authority_lookup_is_read_only_and_rejects_legacy_sync_marker() {
     let state = StateRoot::under(&root.to_string_lossy(), &machine_id);
     let identity = authority.token("lookup-token").unwrap();
     let owner_path = format!("{}/owner", state.token_dir(&identity.digest));
-    let owner = std::fs::read_to_string(&owner_path).expect("durable owner record");
+    let owner = fs::read_to_string(&owner_path).expect("durable owner record");
     assert!(owner.contains("durability=python-fsync-v1\n"));
 
     let legacy = owner.replace("durability=python-fsync-v1", "durability=global-sync-v1");
-    std::fs::write(&owner_path, legacy).expect("legacy marker fixture");
+    fs::write(&owner_path, legacy).expect("legacy marker fixture");
     let error = client
         .lookup_token_with_authority(&authority, &inventory, "lookup-token", &fingerprint)
         .await
@@ -778,19 +783,19 @@ async fn authority_lookup_is_read_only_and_rejects_legacy_sync_marker() {
         error,
         JobClientError::TokenAuthorityUnavailable { .. }
     ));
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn authority_claim_refuses_an_old_probe_without_python3_before_mutation() {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-token-capability-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let target = host("authority", &root);
     let inventory = vec![target];
-    let authority = TokenAuthority::new("authority", "machine-a", "fleet-capability").unwrap();
+    let authority = TokenAuthority::try_new("authority", "machine-a", "fleet-capability").unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let transport = Recording {
         calls: Arc::clone(&calls),
@@ -824,13 +829,13 @@ struct MatrixRetryRelease {
 
 impl MatrixRetryRelease {
     fn release(&self) {
-        std::fs::write(&self.path, b"release\n").expect("release matrix retry barrier");
+        fs::write(&self.path, b"release\n").expect("release matrix retry barrier");
     }
 }
 
 impl Drop for MatrixRetryRelease {
     fn drop(&mut self) {
-        let _ = std::fs::write(&self.path, b"release\n");
+        let _ = fs::write(&self.path, b"release\n");
     }
 }
 
@@ -840,10 +845,10 @@ impl Drop for MatrixRetryRelease {
 )]
 #[tokio::test]
 async fn authority_matrix_retry_counts_a_held_member_before_placing_pending_work() {
+    use spacedeck_core::schedule;
     use spacedeck_core::schedule::{
         DrainObserver, JobOutcome, Prepared, PreparedSubmission, SubmitOptions,
-        SubmittedCoordinated, SubmittedSubmission, prepare_submit,
-        submit_prepared_with_run_authority,
+        SubmittedCoordinated, SubmittedSubmission,
     };
 
     #[derive(Default)]
@@ -874,11 +879,11 @@ async fn authority_matrix_retry_counts_a_held_member_before_placing_pending_work
         .as_nanos();
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-authority-cap-{}-{nonce}",
-        std::process::id()
+        process::id()
     ));
-    let mut root_builder = std::fs::DirBuilder::new();
+    let mut root_builder = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    DirBuilderExt::mode(&mut root_builder, 0o700);
     root_builder
         .create(&root)
         .expect("private authority retry root");
@@ -911,21 +916,18 @@ tag = "s{{seed}}"
         root.display(),
         release.path.display()
     );
-    let prepared: Prepared = prepare_submit(
-        &manifest_text,
-        None,
-        None,
-        &spacedeck_core::inventory::Limits::default(),
-        &|_| Ok(inventory.clone()),
-    )
-    .expect("authority matrix preparation");
+    let prepared: Prepared =
+        schedule::prepare_submit(&manifest_text, None, None, &Limits::default(), &|_| {
+            Ok(inventory.clone())
+        })
+        .expect("authority matrix preparation");
     let prepared = PreparedSubmission::Matrix(prepared);
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .expect("machine id")
         .trim()
         .to_owned();
-    let authority =
-        TokenAuthority::new("authority", machine_id, "matrix-retry-cap").expect("token authority");
+    let authority = TokenAuthority::try_new("authority", machine_id, "matrix-retry-cap")
+        .expect("token authority");
     let transport = explicit_local_transport();
     let client = JobClient::new(transport.as_ref());
     let options = SubmitOptions {
@@ -935,7 +937,7 @@ tag = "s{{seed}}"
     };
 
     let first_observer = Observer::default();
-    let first = submit_prepared_with_run_authority(
+    let first = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &options,
@@ -971,7 +973,7 @@ tag = "s{{seed}}"
 
     let start_deadline = Instant::now() + Duration::from_secs(10);
     while !held_started.exists() && Instant::now() < start_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         held_started.exists(),
@@ -996,7 +998,7 @@ tag = "s{{seed}}"
     );
 
     let retry_observer = Observer::default();
-    let retry = submit_prepared_with_run_authority(
+    let retry = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &options,
@@ -1043,7 +1045,7 @@ tag = "s{{seed}}"
     release.release();
     wait_for_terminal_quiescence(&client, &target, &held_id).await;
     let progress_observer = Observer::default();
-    let progress = submit_prepared_with_run_authority(
+    let progress = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &options,
@@ -1064,13 +1066,13 @@ tag = "s{{seed}}"
         progress_run_id, first_run_id,
         "later retry changed run identity"
     );
-    let reported_ids = progress
+    let reported_ids: BTreeSet<_> = progress
         .report
         .finished
         .iter()
         .chain(&progress.report.running)
         .map(|outcome| outcome.id.to_string())
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect();
     assert_eq!(
         progress.report.finished.len() + progress.report.running.len(),
         reported_ids.len(),
@@ -1119,13 +1121,13 @@ tag = "s{{seed}}"
     );
     assert_eq!(runs[0].run_id, first_run_id);
     let retained = client
-        .jobs_of_manifest_strict(&inventory, "authority-cap-retry", std::time::Duration::ZERO)
+        .jobs_of_manifest_strict(&inventory, "authority-cap-retry", std_time::Duration::ZERO)
         .await
         .expect("coordinated job metadata");
     assert_eq!(retained.len(), 2);
-    assert!(retained.iter().all(|(_, meta, _)| {
-        meta.schema == spacedeck_core::job::JOB_META_V2_SCHEMA
-            && meta.run_id.as_ref() == Some(&first_run_id)
+    assert!(retained.iter().all(|job| {
+        job.meta.schema == job::JOB_META_V2_SCHEMA
+            && job.meta.run_id.as_ref() == Some(&first_run_id)
     }));
 
     wait_for_terminal_quiescence(&client, &target, &held_id).await;
@@ -1134,7 +1136,7 @@ tag = "s{{seed}}"
         wait_for_no_active_jobs(&state, Duration::from_secs(5)),
         "authority retry target retained active jobs before fixture cleanup"
     );
-    std::fs::remove_dir_all(root).expect("remove authority retry private state");
+    fs::remove_dir_all(root).expect("remove authority retry private state");
 }
 
 #[tokio::test]
@@ -1199,22 +1201,23 @@ impl Transport for ApprovalPolicyFlip {
 )]
 #[tokio::test]
 async fn a_run_pinned_to_an_earlier_transport_does_not_block_a_new_submission() {
+    use spacedeck_core::schedule;
     use spacedeck_core::schedule::{
         PreparedSubmission, SilentObserver, SubmitOptions, SubmittedCoordinated,
-        SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
+        SubmittedSubmission,
     };
 
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-run-transport-change-{}-{}",
-        std::process::id(),
+        process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos()
     ));
-    let mut root_builder = std::fs::DirBuilder::new();
+    let mut root_builder = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    DirBuilderExt::mode(&mut root_builder, 0o700);
     root_builder
         .create(&root)
         .expect("exclusive private transport-change root");
@@ -1233,23 +1236,20 @@ seed = ["one"]
 [job]
 command = ["true"]
 "#;
-    let prepared = prepare_submission(
-        manifest_text,
-        None,
-        None,
-        &spacedeck_core::inventory::Limits::default(),
-        &|_| Ok(inventory.clone()),
-    )
-    .expect("prepared coordinated manifest");
+    let prepared =
+        schedule::prepare_submission(manifest_text, None, None, &Limits::default(), &|_| {
+            Ok(inventory.clone())
+        })
+        .expect("prepared coordinated manifest");
     let PreparedSubmission::Matrix(_) = &prepared else {
         panic!("matrix fixture prepared with the wrong manifest kind");
     };
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .expect("machine id")
         .trim()
         .to_owned();
-    let authority =
-        TokenAuthority::new("authority", machine_id, "transport-change").expect("token authority");
+    let authority = TokenAuthority::try_new("authority", machine_id, "transport-change")
+        .expect("token authority");
     let transport = ApprovalPolicyFlip {
         inner: explicit_local_transport(),
         changed: AtomicBool::new(false),
@@ -1274,7 +1274,7 @@ command = ["true"]
     let SubmittedCoordinated {
         run_id: earlier_run,
         outcome: earlier,
-    } = submit_prepared_with_run_authority(
+    } = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &submit("earlier"),
@@ -1289,7 +1289,7 @@ command = ["true"]
     wait_for_terminal_quiescence(&client, &target, &earlier_jobs[0]).await;
 
     transport.changed.store(true, Ordering::SeqCst);
-    let later = submit_prepared_with_run_authority(
+    let later = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &submit("later"),
@@ -1311,10 +1311,7 @@ command = ["true"]
         .list_runs_with_authority(Some(&authority), &inventory, "transport-change")
         .await
         .expect("the run catalog lists runs whatever pin they carry");
-    let mut listed = catalog
-        .iter()
-        .map(|record| record.run_id.clone())
-        .collect::<Vec<_>>();
+    let mut listed: Vec<_> = catalog.iter().map(|record| record.run_id.clone()).collect();
     listed.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     let mut expected = vec![earlier_run.clone(), later.run_id.clone()];
     expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
@@ -1340,7 +1337,7 @@ command = ["true"]
         ),
         "reading the earlier run under the changed transport was not refused: {fenced:?}"
     );
-    let retry = submit_prepared_with_run_authority(
+    let retry = schedule::submit_prepared_with_run_authority(
         &client,
         &prepared,
         &submit("earlier"),
@@ -1352,7 +1349,7 @@ command = ["true"]
     assert!(
         matches!(
             &retry,
-            Err(spacedeck_core::schedule::SubmitError::Client(
+            Err(schedule::SubmitError::Client(
                 JobClientError::RunSidecarUnavailable { message, .. }
             )) if message.contains("transport changed")
         ),
@@ -1363,49 +1360,48 @@ command = ["true"]
         wait_for_no_active_jobs(&state, Duration::from_secs(5)),
         "transport-change target retained active jobs before fixture cleanup"
     );
-    std::fs::remove_dir_all(root).expect("remove transport-change private root");
+    fs::remove_dir_all(root).expect("remove transport-change private root");
 }
 
 fn poll_identity_jobs(root: &Path, run_a: &str, run_b: &str) -> (StateRoot, PathBuf, PathBuf) {
     let state_base = root.to_string_lossy();
     let state_root = StateRoot::under(&state_base, "machine-a");
     let jobs = Path::new(state_root.path()).join("jobs");
-    std::fs::create_dir_all(&jobs).expect("jobs directory");
+    fs::create_dir_all(&jobs).expect("jobs directory");
     restrict_tree(root, &jobs);
 
     let linked_job = jobs.join("sd-01ARZ3NDEKTSV4RRFFQ69G5FAV");
-    std::fs::create_dir(&linked_job).expect("linked job directory");
+    fs::create_dir(&linked_job).expect("linked job directory");
     restrict_tree(root, &linked_job);
-    std::fs::write(
+    fs::write(
         linked_job.join("meta.json"),
         serde_json::json!({
-            "schema": spacedeck_core::job::JOB_META_V2_SCHEMA,
+            "schema": job::JOB_META_V2_SCHEMA,
             "run_id": run_a,
         })
         .to_string(),
     )
     .expect("linked job metadata");
-    std::fs::write(linked_job.join("status"), "exited:0\n").expect("linked job status");
+    fs::write(linked_job.join("status"), "exited:0\n").expect("linked job status");
     let other_identity = root.join("other-run-identity");
-    std::fs::write(&other_identity, format!("v2:{run_b}\n")).expect("other run identity");
-    std::os::unix::fs::symlink(&other_identity, linked_job.join("run_identity"))
+    fs::write(&other_identity, format!("v2:{run_b}\n")).expect("other run identity");
+    unix::fs::symlink(&other_identity, linked_job.join("run_identity"))
         .expect("run identity symlink");
 
     let valid_job = jobs.join("sd-01ARZ3NDEKTSV4RRFFQ69G5FAW");
-    std::fs::create_dir(&valid_job).expect("valid job directory");
+    fs::create_dir(&valid_job).expect("valid job directory");
     restrict_tree(root, &valid_job);
-    std::fs::write(
+    fs::write(
         valid_job.join("meta.json"),
         serde_json::json!({
-            "schema": spacedeck_core::job::JOB_META_V2_SCHEMA,
+            "schema": job::JOB_META_V2_SCHEMA,
             "run_id": run_b,
         })
         .to_string(),
     )
     .expect("valid job metadata");
-    std::fs::write(valid_job.join("status"), "exited:0\n").expect("valid job status");
-    std::fs::write(valid_job.join("run_identity"), format!("v2:{run_b}\n"))
-        .expect("valid run identity");
+    fs::write(valid_job.join("status"), "exited:0\n").expect("valid job status");
+    fs::write(valid_job.join("run_identity"), format!("v2:{run_b}\n")).expect("valid run identity");
 
     (state_root, linked_job, valid_job)
 }
@@ -1418,11 +1414,11 @@ fn poll_rejects_run_identity_symlink_without_corrupting_other_run_row() {
         .as_nanos();
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-poll-identity-{}-{nonce}",
-        std::process::id()
+        process::id()
     ));
-    let mut root_builder = std::fs::DirBuilder::new();
+    let mut root_builder = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    DirBuilderExt::mode(&mut root_builder, 0o700);
     root_builder
         .create(&root)
         .expect("private poll fixture root");
@@ -1431,12 +1427,8 @@ fn poll_rejects_run_identity_symlink_without_corrupting_other_run_row() {
     let run_b = "b".repeat(64);
     let (state_root, linked_job, valid_job) = poll_identity_jobs(&root, &run_a, &run_b);
 
-    let script = spacedeck_core::launch::poll_script(
-        &state_root,
-        &[],
-        spacedeck_core::launch::PollScope::All,
-    );
-    let output = std::process::Command::new("sh")
+    let script = launch::poll_script(&state_root, &[], PollScope::All);
+    let output = Command::new("sh")
         .arg("-c")
         .arg(script)
         .output()
@@ -1460,7 +1452,7 @@ fn poll_rejects_run_identity_symlink_without_corrupting_other_run_row() {
     let rows = stdout
         .lines()
         .filter_map(|line| {
-            let fields = line.split('\t').collect::<Vec<_>>();
+            let fields: Vec<_> = line.split('\t').collect();
             (fields.first() == Some(&"job")).then_some(fields)
         })
         .collect::<Vec<_>>();
@@ -1489,7 +1481,7 @@ fn poll_rejects_run_identity_symlink_without_corrupting_other_run_row() {
         "a valid regular marker on another job must remain usable: {valid_row:?}"
     );
 
-    std::fs::remove_dir_all(root).expect("remove private poll fixture");
+    fs::remove_dir_all(root).expect("remove private poll fixture");
 }
 
 fn authority_refusal_fixture(
@@ -1498,22 +1490,23 @@ fn authority_refusal_fixture(
     PathBuf,
     PathBuf,
     Vec<Host>,
-    spacedeck_core::schedule::PreparedSubmission,
+    schedule::PreparedSubmission,
     TokenAuthority,
 ) {
-    use spacedeck_core::schedule::{PreparedSubmission, prepare_submission};
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::PreparedSubmission;
 
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-run-authority-refusal-{}-{mismatch}-{}",
-        std::process::id(),
+        process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos()
     ));
-    let mut root_builder = std::fs::DirBuilder::new();
+    let mut root_builder = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    DirBuilderExt::mode(&mut root_builder, 0o700);
     root_builder
         .create(&root)
         .expect("exclusive private authority refusal root");
@@ -1535,22 +1528,19 @@ seed = ["one"]
 [job]
 command = ["true"]
 "#;
-    let prepared = prepare_submission(
-        manifest_text,
-        None,
-        None,
-        &spacedeck_core::inventory::Limits::default(),
-        &|_| Ok(inventory.clone()),
-    )
-    .expect("prepared coordinated manifest");
+    let prepared =
+        schedule::prepare_submission(manifest_text, None, None, &Limits::default(), &|_| {
+            Ok(inventory.clone())
+        })
+        .expect("prepared coordinated manifest");
     let PreparedSubmission::Matrix(_) = &prepared else {
         panic!("matrix fixture prepared with the wrong manifest kind");
     };
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .expect("machine id")
         .trim()
         .to_owned();
-    let authority = TokenAuthority::new(
+    let authority = TokenAuthority::try_new(
         "authority",
         if mismatch {
             "wrong-machine"
@@ -1564,9 +1554,8 @@ command = ["true"]
 }
 
 async fn assert_authority_refusal_before_side_effects(mismatch: bool) {
-    use spacedeck_core::schedule::{
-        SilentObserver, SubmitError, SubmitOptions, submit_prepared_with_run_authority_and_hook,
-    };
+    use spacedeck_core::schedule;
+    use spacedeck_core::schedule::{SilentObserver, SubmitError, SubmitOptions};
 
     let (root, state_root, inventory, prepared, authority) = authority_refusal_fixture(mismatch);
     let launches = Arc::new(AtomicBool::new(false));
@@ -1577,7 +1566,7 @@ async fn assert_authority_refusal_before_side_effects(mismatch: bool) {
     let client = JobClient::new(&transport);
     let hook_called = Arc::new(AtomicBool::new(false));
     let hook_flag = Arc::clone(&hook_called);
-    let result = submit_prepared_with_run_authority_and_hook(
+    let result = schedule::submit_prepared_with_run_authority_and_hook(
         &client,
         &prepared,
         &SubmitOptions {
@@ -1614,20 +1603,18 @@ async fn assert_authority_refusal_before_side_effects(mismatch: bool) {
         !state_root.exists(),
         "authority refusal mutated the target state root"
     );
-    std::fs::remove_dir_all(root).expect("remove authority refusal private root");
+    fs::remove_dir_all(root).expect("remove authority refusal private root");
 }
 
 #[tokio::test]
 async fn gang_rank_ids_are_stable_and_hostfile_precedes_rank_launches() {
-    let root = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-jobs-protocol-gang-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-jobs-protocol-gang-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
     let mut target = host("authority", &root);
     target.peer_addr = Some("127.0.0.1".to_owned());
     target.slots = 0;
-    let manifest = spacedeck_core::manifest::Manifest::from_toml(
+    let manifest = Manifest::from_toml(
         r#"
 [manifest]
 name = "protocol-gang"
@@ -1648,7 +1635,7 @@ slots_per_job = 0
         .expect("gang admission");
     let expected_ids: Vec<String> = (0..2)
         .map(|rank| {
-            spacedeck_core::token::stable_job_id(
+            token::stable_job_id(
                 "submission-protocol",
                 &format!("gang-rank:{rank}"),
                 1_700_000_000_000,
@@ -1666,23 +1653,21 @@ slots_per_job = 0
 
     let launched = client
         .launch_gang_with_submission_id_at(
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &plan,
             &admission,
             "gang-protocol",
             "submission-protocol",
             1_700_000_000_000,
-            &spacedeck_core::jobs::GangLaunchOptions::default(),
+            &GangLaunchOptions::default(),
         )
         .await
         .expect("gang launch");
-    assert_eq!(
-        launched
-            .iter()
-            .map(|(_, _, id)| id.to_string())
-            .collect::<Vec<_>>(),
-        expected_ids
-    );
+    let launched_ids: Vec<String> = launched
+        .iter()
+        .map(|rank| rank.job_id.to_string())
+        .collect();
+    assert_eq!(launched_ids, expected_ids);
 
     let calls = calls.lock().expect("recording lock");
     assert_eq!(
@@ -1695,7 +1680,7 @@ slots_per_job = 0
         .position(|(_, stdin)| {
             stdin
                 .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|bytes| str::from_utf8(bytes).ok())
                 .is_some_and(|text| text.contains("slots=2"))
         })
         .expect("hostfile publication");
@@ -1704,26 +1689,26 @@ slots_per_job = 0
         .enumerate()
         .filter_map(|(index, (_, stdin))| {
             let bytes = stdin.as_deref()?;
-            let text = std::str::from_utf8(bytes).ok()?;
+            let text = str::from_utf8(bytes).ok()?;
             (!text.contains("slots=2") && bytes.contains(&0)).then_some(index)
         })
         .collect();
     assert_eq!(launch_indices, vec![3, 5], "rank launches follow probes");
     assert!(launch_indices.iter().all(|index| hostfile_index < *index));
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn gang_retry_does_not_cancel_a_reconciled_rank() {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-gang-retry-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root);
     let mut target = host("authority", &root);
     target.peer_addr = Some("127.0.0.1".to_owned());
     target.slots = 0;
-    let manifest = spacedeck_core::manifest::Manifest::from_toml(
+    let manifest = Manifest::from_toml(
         r#"
 [manifest]
 name = "retry-gang"
@@ -1749,13 +1734,13 @@ slots_per_job = 0
     for _ in 0..4 {
         match first_client
             .launch_gang_with_submission_id_at(
-                std::slice::from_ref(&target),
+                slice::from_ref(&target),
                 &plan,
                 &admission,
                 "gang-retry",
                 "submission-retry",
                 1_700_000_000_000,
-                &spacedeck_core::jobs::GangLaunchOptions::default(),
+                &GangLaunchOptions::default(),
             )
             .await
         {
@@ -1765,21 +1750,21 @@ slots_per_job = 0
             }
             Err(error) => {
                 last_error = Some(error);
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         }
     }
     let first = first.unwrap_or_else(|| panic!("initial gang launch: {last_error:?}"));
-    let rank_one = first.get(1).expect("worker rank").2.clone();
-    for (_, _, rank_id) in &first {
-        wait_for_terminal_quiescence(&first_client, &target, rank_id).await;
+    let rank_one = first.get(1).expect("worker rank").job_id.clone();
+    for rank in &first {
+        wait_for_terminal_quiescence(&first_client, &target, &rank.job_id).await;
     }
-    let machine_id = std::fs::read_to_string("/etc/machine-id")
+    let machine_id = fs::read_to_string("/etc/machine-id")
         .expect("machine id")
         .trim()
         .to_owned();
     let state_root = StateRoot::under(root.to_string_lossy().as_ref(), &machine_id);
-    std::fs::remove_dir_all(state_root.job_dir(&rank_one)).expect("remove worker record");
+    fs::remove_dir_all(state_root.job_dir(&rank_one)).expect("remove worker record");
 
     let failed = Arc::new(AtomicBool::new(false));
     let cancellation_after_failure = Arc::new(AtomicBool::new(false));
@@ -1792,27 +1777,27 @@ slots_per_job = 0
     let client = spacedeck_core::jobs::JobClient::new(&transport);
     let error = client
         .launch_gang_with_submission_id_at(
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &plan,
             &admission,
             "gang-retry",
             "submission-retry",
             1_700_000_000_000,
-            &spacedeck_core::jobs::GangLaunchOptions::default(),
+            &GangLaunchOptions::default(),
         )
         .await
         .expect_err("synthetic worker failure");
-    assert_reconciled_gang_failure(&error, &first[0].2);
+    assert_reconciled_gang_failure(&error, &first[0].job_id);
     assert!(failed.load(Ordering::SeqCst));
     assert!(!cancellation_after_failure.load(Ordering::SeqCst));
     assert!(
         wait_for_no_active_jobs(&root, Duration::from_secs(5)),
         "gang target retained active jobs before fixture cleanup"
     );
-    std::fs::remove_dir_all(root).expect("remove gang retry target state");
+    fs::remove_dir_all(root).expect("remove gang retry target state");
 }
 
-fn assert_reconciled_gang_failure(error: &JobClientError, job_id: &spacedeck_core::job::JobId) {
+fn assert_reconciled_gang_failure(error: &JobClientError, job_id: &JobId) {
     let JobClientError::PartialGangLaunch {
         submission_id,
         acknowledged,
@@ -1826,10 +1811,7 @@ fn assert_reconciled_gang_failure(error: &JobClientError, job_id: &spacedeck_cor
     assert_eq!(acknowledged[0].rank, 0);
     assert_eq!(acknowledged[0].host, "authority");
     assert_eq!(&acknowledged[0].job_id, job_id);
-    assert_eq!(
-        acknowledged[0].origin,
-        spacedeck_core::jobs::SubmitOrigin::Existing
-    );
+    assert_eq!(acknowledged[0].origin, SubmitOrigin::Existing);
     assert!(matches!(
         source.as_ref(),
         JobClientError::LaunchIndeterminate { .. }
@@ -1840,12 +1822,12 @@ fn assert_reconciled_gang_failure(error: &JobClientError, job_id: &spacedeck_cor
 async fn invalid_gang_admission_fails_before_target_probe_or_publication() {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-gang-invalid-{}",
-        std::process::id()
+        process::id()
     ));
     let mut target = host("authority", &root);
     target.peer_addr = Some("127.0.0.1".to_owned());
     target.slots = 0;
-    let manifest = spacedeck_core::manifest::Manifest::from_toml(
+    let manifest = Manifest::from_toml(
         r#"
 [manifest]
 name = "invalid-gang"
@@ -1872,27 +1854,27 @@ slots_per_job = 0
     let client = JobClient::new(&transport);
     let error = client
         .launch_gang_with_submission_id(
-            std::slice::from_ref(&target),
+            slice::from_ref(&target),
             &plan,
             &admission,
             "gang-invalid",
             "submission-invalid",
-            &spacedeck_core::jobs::GangLaunchOptions::default(),
+            &GangLaunchOptions::default(),
         )
         .await
         .expect_err("invalid admission");
     assert!(matches!(error, JobClientError::GangLaunchInvalid { .. }));
     assert!(calls.lock().expect("recording lock").is_empty());
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn gang_launch_reports_uncertain_survivor_cleanup() {
     let root = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-gang-unwind-{}", std::process::id()));
+        .join(format!("spacedeck-gang-unwind-{}", process::id()));
     let mut target = host("authority", &root);
     target.peer_addr = Some("127.0.0.1".to_owned());
-    let manifest = spacedeck_core::manifest::Manifest::from_toml(
+    let manifest = Manifest::from_toml(
         r#"
 [manifest]
 name = "uncertain-cleanup"
@@ -1912,15 +1894,14 @@ slots_per_job = 0
         .admit(&[(target.clone(), 1)], &|_, _| true)
         .expect("admission");
     let first_id =
-        spacedeck_core::token::stable_job_id("unwind-submission", "gang-rank:0", 1_700_000_000_000)
-            .to_string();
+        token::stable_job_id("unwind-submission", "gang-rank:0", 1_700_000_000_000).to_string();
     let transport = UncertainGangCleanup {
         inner: GangRecording {
             calls: Arc::new(Mutex::new(Vec::new())),
             rank_ids: vec![first_id.clone()],
             launches: Arc::new(Mutex::new(0)),
         },
-        launches: std::sync::atomic::AtomicUsize::new(0),
+        launches: AtomicUsize::new(0),
         failed: AtomicBool::new(false),
     };
     let error = JobClient::new(&transport)
@@ -1931,7 +1912,7 @@ slots_per_job = 0
             "unwind-gang",
             "unwind-submission",
             1_700_000_000_000,
-            &spacedeck_core::jobs::GangLaunchOptions::default(),
+            &GangLaunchOptions::default(),
         )
         .await
         .expect_err("second rank fails");
@@ -1952,10 +1933,7 @@ slots_per_job = 0
             assert_eq!(acknowledged[0].rank, 0);
             assert_eq!(acknowledged[0].host, "authority");
             assert_eq!(acknowledged[0].job_id.to_string(), first_id);
-            assert_eq!(
-                acknowledged[0].origin,
-                spacedeck_core::jobs::SubmitOrigin::Created
-            );
+            assert_eq!(acknowledged[0].origin, SubmitOrigin::Created);
             match *source {
                 JobClientError::GangCleanupUnresolved {
                     submission_id,
@@ -1984,10 +1962,10 @@ slots_per_job = 0
 #[tokio::test]
 async fn sparse_global_gang_ranks_fail_before_any_target_work() {
     let root = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-gang-sparse-{}", std::process::id()));
+        .join(format!("spacedeck-gang-sparse-{}", process::id()));
     let mut target = host("authority", &root);
     target.peer_addr = Some("127.0.0.1".to_owned());
-    let manifest = spacedeck_core::manifest::Manifest::from_toml(
+    let manifest = Manifest::from_toml(
         r#"
 [manifest]
 name = "sparse-gang"
@@ -2025,7 +2003,7 @@ slots_per_job = 0
             &admission,
             "sparse-gang",
             "sparse-submission",
-            &spacedeck_core::jobs::GangLaunchOptions::default(),
+            &GangLaunchOptions::default(),
         )
         .await
         .expect_err("rank 2 cannot belong to a world of size 2");
@@ -2095,7 +2073,7 @@ async fn submit_one_slot_with_failing_launch(
     };
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-post-spawn-{}",
-        std::process::id()
+        process::id()
     ));
     let target = host("authority", &root);
     let client = JobClient::new(&transport);
@@ -2180,10 +2158,8 @@ async fn launch_readiness_loss_preserves_a_zero_slot_submission() {
             truncated: false,
         },
     };
-    let root = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-jobs-protocol-launch-{}",
-        std::process::id()
-    ));
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-jobs-protocol-launch-{}", process::id()));
     let target = host("authority", &root);
     let client = JobClient::new(&transport);
     let error = client
@@ -2203,11 +2179,9 @@ async fn launch_readiness_loss_preserves_a_zero_slot_submission() {
 
 #[tokio::test]
 async fn target_tenant_reservation_enforces_the_cap_before_launch() {
-    let root = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-jobs-protocol-tenant-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-jobs-protocol-tenant-{}", process::id()));
+    let _ = fs::remove_dir_all(&root);
     let target = host("tenant", &root);
     let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
@@ -2233,19 +2207,19 @@ async fn target_tenant_reservation_enforces_the_cap_before_launch() {
     );
 
     let _ = client.cancel(&target, &first, 2).await;
-    let _ = std::fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn concurrent_clients_racing_a_zero_slot_tenant_cap_admit_exactly_one() {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-jobs-protocol-tenant-race-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
-    let mut root_builder = std::fs::DirBuilder::new();
+    let _ = fs::remove_dir_all(&root);
+    let mut root_builder = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    DirBuilderExt::mode(&mut root_builder, 0o700);
     root_builder.create(&root).expect("tenant race root");
     let gate = root.join("release");
     let cleanup = TenantRaceCleanup::new(root.clone(), gate.clone());
@@ -2320,10 +2294,10 @@ async fn concurrent_clients_racing_a_zero_slot_tenant_cap_admit_exactly_one() {
         .state_root
         .clone();
     let tenants = Path::new(state_root.path()).join("tenants");
-    let leases = child_names(&tenants)
+    let leases: Vec<_> = child_names(&tenants)
         .into_iter()
         .filter(|name| name != ".lock")
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(leases, vec![winner.as_str().to_owned()], "{leases:?}");
     assert!(!tenants.join(".lock").exists(), "tenant lock leaked");
 
@@ -2340,25 +2314,25 @@ async fn concurrent_clients_racing_a_zero_slot_tenant_cap_admit_exactly_one() {
 async fn tenant_claim_signal_exits_before_reporting_claimed() {
     let root = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-tenant-signal-{}-{}",
-        std::process::id(),
+        process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock")
             .as_nanos()
     ));
-    let mut root_builder = std::fs::DirBuilder::new();
+    let mut root_builder = DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    DirBuilderExt::mode(&mut root_builder, 0o700);
     root_builder.create(&root).expect("tenant signal root");
     let private_bin = root.join("bin");
-    std::fs::create_dir(&private_bin).expect("private command directory");
+    fs::create_dir(&private_bin).expect("private command directory");
     let fake_sync = private_bin.join("sync");
-    std::fs::write(&fake_sync, "#!/bin/sh\nkill -TERM \"$PPID\"\nexit 0\n")
+    fs::write(&fake_sync, "#!/bin/sh\nkill -TERM \"$PPID\"\nexit 0\n")
         .expect("write scoped sync signaler");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_sync, std::fs::Permissions::from_mode(0o700))
+        fs::set_permissions(&fake_sync, Permissions::from_mode(0o700))
             .expect("make scoped sync executable");
     }
 
@@ -2377,13 +2351,13 @@ async fn tenant_claim_signal_exits_before_reporting_claimed() {
         log_cap_bytes: 0,
         ..SubmitRequest::default()
     };
-    let result = tokio::time::timeout(Duration::from_secs(10), client.submit(&target, &request))
+    let result = time::timeout(Duration::from_secs(10), client.submit(&target, &request))
         .await
         .expect("signalled tenant claim returned promptly");
     let outcomes = claims.lock().expect("tenant signal claim log").clone();
     let quiesced = wait_for_no_active_jobs(&root, Duration::from_secs(5));
     if quiesced {
-        std::fs::remove_dir_all(&root).expect("remove quiescent tenant signal fixture");
+        fs::remove_dir_all(&root).expect("remove quiescent tenant signal fixture");
     } else {
         eprintln!(
             "tenant signal fixture retained because active job state remains at {}",
@@ -2419,9 +2393,9 @@ async fn tenant_claim_signal_exits_before_reporting_claimed() {
 /// Restricts every directory from `leaf` up to `root` to 0700, so the fixture
 /// does not depend on the process umask: target state refuses group-writable
 /// path components.
-fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
+fn restrict_tree(root: &Path, leaf: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     for dir in leaf.ancestors().take_while(|dir| dir.starts_with(root)) {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
     }
 }

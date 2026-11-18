@@ -49,11 +49,19 @@ use spacedeck_tui::{App, Effect, FleetOps, HttpOps};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 #[cfg(test)]
-use crate::absorb::{absorb_browser_answer, absorb_watch_status, plan_text};
+use crate::absorb::absorb_browser_answer;
+#[cfg(test)]
+use crate::absorb::absorb_watch_status;
+#[cfg(test)]
+use crate::absorb::plan_text;
 #[cfg(test)]
 use crate::execute::BrowserAnswer;
 #[cfg(all(test, target_arch = "wasm32"))]
-use crate::execute::{EffectContext, browser_environment, wake_request};
+use crate::execute::EffectContext;
+#[cfg(all(test, target_arch = "wasm32"))]
+use crate::execute::browser_environment;
+#[cfg(all(test, target_arch = "wasm32"))]
+use crate::execute::wake_request;
 use crate::executor::EffectExecutor;
 #[cfg(test)]
 use crate::frame::EINK_REPAINT_MS;
@@ -65,9 +73,19 @@ use crate::page::{
     browser_storage_problem, browser_watch_control_id, eink_requested, page_credentials,
 };
 #[cfg(test)]
-use crate::plans::{PendingPlan, remember_watch_plan, take_resume_plan, take_watch_plan};
+use crate::plans::PendingPlan;
+#[cfg(test)]
+use crate::plans::remember_watch_plan;
+#[cfg(test)]
+use crate::plans::take_resume_plan;
+#[cfg(test)]
+use crate::plans::take_watch_plan;
 #[cfg(all(test, target_arch = "wasm32"))]
 use crate::requests::RequestSlot;
+use spacedeck::inventory::Theme;
+use spacedeck_tui::app::Face;
+use std::panic;
+use web_sys::console;
 
 /// Where the token is kept between visits.
 const TOKEN_KEY: &str = "spacedeck.token";
@@ -130,123 +148,25 @@ pub fn start() -> Result<(), wasm_bindgen::JsValue> {
     let credentials = page_credentials();
     let base = credentials.base;
     let token = credentials.token;
-    let mut initial_app = App::new(Vec::new());
-    initial_app.face = spacedeck_tui::app::Face::Browser;
-    // The browser has no native process id or filesystem from which to derive
-    // a session nonce. The shell creates one with WebCrypto before importing
-    // this module; reuse it for idempotency tokens and watch ownership.
-    if let Ok(control_id) = browser_watch_control_id() {
-        control_id
-            .as_str()
-            .clone_into(&mut initial_app.session_nonce);
-    }
-    let eink = eink_requested();
-    if eink {
-        // No colour roles at all: the e-ink stylesheet draws every cell black
-        // on white, and a selected row as white on black. The view already
-        // carries every state in words, so nothing is lost with the colour.
-        initial_app.theme = spacedeck::inventory::Theme::Mono;
-    }
-    let app = Rc::new(RefCell::new(initial_app));
-    // A browser has no server-side path picker. The page's text/file controls
-    // provide bytes explicitly; this label only makes the shared submit modal
-    // reachable and is never sent as a path.
-    app.borrow_mut().manifests = vec![BROWSER_MANIFEST.to_owned()];
-    if let Some(message) = initial_status(!token.is_empty(), browser_storage_problem()) {
-        app.borrow_mut().status = message;
-    }
-
-    let ops = Rc::new(RefCell::new(if token.is_empty() {
-        None
-    } else {
-        Some(
-            Rc::new(HttpOps::new(&base, &token).map_err(|e| wasm_bindgen::JsValue::from_str(&e))?)
-                as Rc<dyn FleetOps>,
-        )
-    }));
-    app.borrow_mut().inventory_is_readable = false;
+    let (app, eink) = create_initial_app(&token);
+    let ops = Rc::new(RefCell::new(create_ops(&base, &token)?));
     let runtime = EffectExecutor::new(Rc::clone(&app), Rc::clone(&ops));
-    if credentials.unsaved && !token.is_empty() {
-        *runtime.unsaved_token.borrow_mut() = Some(token.clone());
-    }
-    credentials
-        .saved
-        .clone_into(&mut runtime.saved_token.borrow_mut());
-    base.clone_into(&mut runtime.base.borrow_mut());
+    configure_runtime(
+        &runtime,
+        credentials.unsaved,
+        credentials.saved,
+        &token,
+        &base,
+    );
 
-    let mut backend = DomBackend::new_by_id("cockpit")
-        .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?;
-    // A fixed viewport the size of the grid the backend actually built. The
-    // default full-screen viewport asks the backend for its size, which
-    // Ratzilla answers from the window (or, on a phone, the whole screen)
-    // divided by a nominal cell — not from the box the grid is in — so the
-    // frame was taller than the page and the status line, the one feedback
-    // channel, sat below the fold at every size.
-    let grid = backend
-        .window_size()
-        .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?
-        .columns_rows;
-    let area = Rect::new(0, 0, grid.width, grid.height);
-    let mut terminal = Terminal::with_options(
-        backend,
-        TerminalOptions {
-            viewport: Viewport::Fixed(area),
-        },
-    )
-    .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?;
-
-    // Ratzilla attaches its native listener to the current grid element. The
-    // DOM backend replaces that element after a resize, so keep a document
-    // listener as a fallback. The shared flag prevents one event from being
-    // handled twice while the original grid listener is still attached.
-    let key_handled = Rc::new(Cell::new(false));
-    {
-        let runtime = runtime.clone();
-        let key_handled = Rc::clone(&key_handled);
-        terminal
-            .on_key_event(move |event| {
-                key_handled.set(true);
-                let Some(key) = translate(&event) else {
-                    return;
-                };
-                runtime.key(key);
-            })
-            .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?;
-    }
-    install_key_guard()?;
-    install_document_key_listener(runtime.clone(), key_handled)?;
+    let (mut terminal, area) = create_terminal()?;
+    install_keyboard_handlers(&mut terminal, runtime.clone())?;
 
     runtime.install_browser_controls();
     runtime.install_visibility_refresh();
-
-    if token.is_empty() {
-        // The field a first visit needs, open rather than folded away under a
-        // summary nobody has a reason to click yet.
-        open_browser_controls();
-    } else {
-        // The sync profiles, which a browser has no local configuration to
-        // read. Fetched once rather than on a timer: a profile list comes from
-        // the server's configuration and does not change while it runs.
-        let http = HttpOps::new(&base, &token).map_err(|e| wasm_bindgen::JsValue::from_str(&e))?;
-        runtime.load_profiles(http);
-        // The first load, so the grid is populated before anybody touches a
-        // key. No countdown without a token: "refresh in 4s" beside "no token"
-        // promised a refresh that could not happen.
-        runtime.schedule_refresh_clock();
-        runtime.dispatch(Effect::RefreshFleet);
-    }
-
+    initialize_page(&runtime, &base, &token)?;
     if eink {
-        // Tell the page, so its CSS can drop to pure black on white. The
-        // terminal aesthetic is most of the way there already — monospace,
-        // high contrast, no animation — which is why the frontend spec names e-readers as a
-        // target rather than an accident.
-        if let Some(root) = web_sys::window()
-            .and_then(|window| window.document())
-            .and_then(|document| document.document_element())
-        {
-            let _ = root.set_attribute("data-theme", "eink");
-        }
+        set_eink_theme();
     }
 
     run_frames(Painter {
@@ -261,6 +181,131 @@ pub fn start() -> Result<(), wasm_bindgen::JsValue> {
         area,
     });
     Ok(())
+}
+
+fn create_initial_app(token: &str) -> (Rc<RefCell<App>>, bool) {
+    let mut initial_app = App::new(Vec::new());
+    initial_app.face = Face::Browser;
+    // The browser has no native process id or filesystem from which to derive
+    // a session nonce. The shell creates one with WebCrypto before importing
+    // this module; reuse it for idempotency tokens and watch ownership.
+    if let Ok(control_id) = browser_watch_control_id() {
+        control_id
+            .as_str()
+            .clone_into(&mut initial_app.session_nonce);
+    }
+    let eink = eink_requested();
+    if eink {
+        // No colour roles at all: the e-ink stylesheet draws every cell black
+        // on white, and a selected row as white on black. The view already
+        // carries every state in words, so nothing is lost with the colour.
+        initial_app.theme = Theme::Mono;
+    }
+    let app = Rc::new(RefCell::new(initial_app));
+    // A browser has no server-side path picker. The page's text/file controls
+    // provide bytes explicitly; this label only makes the shared submit modal
+    // reachable and is never sent as a path.
+    app.borrow_mut().manifests = vec![BROWSER_MANIFEST.to_owned()];
+    if let Some(message) = initial_status(!token.is_empty(), browser_storage_problem()) {
+        app.borrow_mut().status = message;
+    }
+    app.borrow_mut().inventory_is_readable = false;
+    (app, eink)
+}
+
+fn create_ops(base: &str, token: &str) -> Result<Option<Rc<dyn FleetOps>>, wasm_bindgen::JsValue> {
+    if token.is_empty() {
+        Ok(None)
+    } else {
+        let http = HttpOps::try_new(base, token)
+            .map_err(|error| wasm_bindgen::JsValue::from_str(&error))?;
+        Ok(Some(Rc::new(http) as Rc<dyn FleetOps>))
+    }
+}
+
+fn configure_runtime(
+    runtime: &EffectExecutor,
+    unsaved: bool,
+    saved: String,
+    token: &str,
+    base: &str,
+) {
+    if unsaved && !token.is_empty() {
+        *runtime.unsaved_token.borrow_mut() = Some(token.to_owned());
+    }
+    *runtime.saved_token.borrow_mut() = saved;
+    base.clone_into(&mut runtime.base.borrow_mut());
+}
+
+fn create_terminal() -> Result<(Terminal<DomBackend>, Rect), wasm_bindgen::JsValue> {
+    let mut backend = DomBackend::new_by_id("cockpit")
+        .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?;
+    // Fix the viewport to the actual grid. The default uses the whole window,
+    // which can place the status line below the page on a phone.
+    let grid = backend
+        .window_size()
+        .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?
+        .columns_rows;
+    let area = Rect::new(0, 0, grid.width, grid.height);
+    let terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Fixed(area),
+        },
+    )
+    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?;
+    Ok((terminal, area))
+}
+
+fn install_keyboard_handlers(
+    terminal: &mut Terminal<DomBackend>,
+    runtime: EffectExecutor,
+) -> Result<(), wasm_bindgen::JsValue> {
+    // The document listener covers grid replacement after resize; the flag
+    // prevents duplicate handling while the original grid listener remains.
+    let key_handled = Rc::new(Cell::new(false));
+    let event_runtime = runtime.clone();
+    let event_handled = Rc::clone(&key_handled);
+    terminal
+        .on_key_event(move |event| {
+            event_handled.set(true);
+            let Some(key) = translate(&event) else {
+                return;
+            };
+            event_runtime.key(key);
+        })
+        .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?;
+    install_key_guard()?;
+    install_document_key_listener(runtime, key_handled)
+}
+
+fn initialize_page(
+    runtime: &EffectExecutor,
+    base: &str,
+    token: &str,
+) -> Result<(), wasm_bindgen::JsValue> {
+    if token.is_empty() {
+        // The field a first visit needs, open rather than folded away.
+        open_browser_controls();
+    } else {
+        // Profiles are stable configuration, fetched once rather than on a timer.
+        let http = HttpOps::try_new(base, token)
+            .map_err(|error| wasm_bindgen::JsValue::from_str(&error))?;
+        runtime.load_profiles(http);
+        // Populate the grid before input, then start its refresh clock.
+        runtime.schedule_refresh_clock();
+        runtime.dispatch(Effect::RefreshFleet);
+    }
+    Ok(())
+}
+
+fn set_eink_theme() {
+    if let Some(root) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.document_element())
+    {
+        let _ = root.set_attribute("data-theme", "eink");
+    }
 }
 
 /// The first status line, before any request has been made.
@@ -297,8 +342,8 @@ fn console_error_panic_hook() {
 
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        std::panic::set_hook(Box::new(|info| {
-            web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&info.to_string()));
+        panic::set_hook(Box::new(|info| {
+            console::error_1(&wasm_bindgen::JsValue::from_str(&info.to_string()));
         }));
     });
 }

@@ -2,15 +2,22 @@
 
 use std::io::Write as _;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use spacedeck::Inventory;
+use spacedeck::job::{JobId, StateRoot};
 use spacedeck::plan::PlanStore;
-use spacedeck::transport::LocalTransport;
+use spacedeck::transport::{LocalTransport, Transport};
+use spacedeck::{Inventory, contract};
 use spacedeck_server::Spacedeck;
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::ErrorKind;
+use std::process::Command;
+use std::{fs, io, process};
 
 const JOB: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
 const STDOUT_BYTES: usize = 1_100_000;
@@ -33,7 +40,7 @@ impl StoredLogJob {
         {
             let _deck = deck;
         }
-        std::fs::remove_dir_all(root).expect("remove private log bounds fixture");
+        fs::remove_dir_all(root).expect("remove private log bounds fixture");
     }
 }
 
@@ -43,10 +50,7 @@ pub(crate) fn stored_log_job(name: &str) -> StoredLogJob {
 
 /// As [`stored_log_job`], with the deck over `transport`, which should reach
 /// the fixture's local state root.
-pub(crate) fn stored_log_job_over(
-    name: &str,
-    transport: Arc<dyn spacedeck::transport::Transport>,
-) -> StoredLogJob {
+pub(crate) fn stored_log_job_over(name: &str, transport: Arc<dyn Transport>) -> StoredLogJob {
     stored_log_job_configured(name, transport, "")
 }
 
@@ -54,18 +58,18 @@ pub(crate) fn stored_log_job_over(
 /// `[defaults]`) placed before the fixture's host table.
 pub(crate) fn stored_log_job_configured(
     name: &str,
-    transport: Arc<dyn spacedeck::transport::Transport>,
+    transport: Arc<dyn Transport>,
     config: &str,
 ) -> StoredLogJob {
     let root = loop {
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let candidate = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-log-bounds-{}-{name}-{serial}",
-            std::process::id()
+            process::id()
         ));
         match private_dir_builder().create(&candidate) {
             Ok(()) => break candidate,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => panic!("create private log bounds fixture: {error}"),
         }
     };
@@ -79,9 +83,8 @@ pub(crate) fn stored_log_job_configured(
         target.display().to_string()
     );
     let (config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
-    let id = spacedeck::job::JobId::parse(JOB).unwrap();
-    let state_root =
-        spacedeck::job::StateRoot::under(&target.to_string_lossy(), &local_machine_id());
+    let id = JobId::parse(JOB).unwrap();
+    let state_root = StateRoot::under(&target.to_string_lossy(), &local_machine_id());
     let job_dir = PathBuf::from(state_root.job_dir(&id));
     private_dir_builder()
         .recursive(true)
@@ -102,7 +105,7 @@ pub(crate) fn stored_log_job_configured(
     write_private(
         job_dir.join("meta.json"),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "job_id": JOB,
             "host": "target",
             "owner": "log-bounds-test",
@@ -136,8 +139,8 @@ pub(crate) fn stored_log_job_configured(
 }
 
 /// Set creation modes before any fixture data becomes visible.
-fn private_dir_builder() -> std::fs::DirBuilder {
-    let builder = std::fs::DirBuilder::new();
+fn private_dir_builder() -> DirBuilder {
+    let builder = DirBuilder::new();
     #[cfg(unix)]
     {
         let mut builder = builder;
@@ -150,8 +153,8 @@ fn private_dir_builder() -> std::fs::DirBuilder {
     }
 }
 
-fn write_private(path: PathBuf, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
+fn write_private(path: PathBuf, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
@@ -160,14 +163,14 @@ fn write_private(path: PathBuf, contents: impl AsRef<[u8]>) -> std::io::Result<(
 
 fn local_machine_id() -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();
             }
         }
     }
-    let output = std::process::Command::new("uname")
+    let output = Command::new("uname")
         .arg("-n")
         .output()
         .expect("uname target identity");

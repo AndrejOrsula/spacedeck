@@ -10,6 +10,10 @@ use spacedeck_core::inventory::{Host, Inventory};
 use spacedeck_core::local::HostTransport;
 use spacedeck_core::ssh::{SshConfigFile, SshTransport};
 use spacedeck_core::transport::Transport;
+use std::os::unix;
+use std::{env, fs, process, thread};
+use tokio::sync::mpsc;
+use tokio::time;
 
 fn local_host() -> Host {
     Inventory::from_toml(
@@ -33,13 +37,13 @@ fn transport() -> HostTransport {
 }
 
 fn private_tmpdir() -> PathBuf {
-    let path = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
-    std::fs::create_dir_all(&path).expect("private TMPDIR");
+    let path = env::var_os("TMPDIR").map_or_else(env::temp_dir, PathBuf::from);
+    fs::create_dir_all(&path).expect("private TMPDIR");
     path
 }
 
 fn expected_term() -> Option<String> {
-    let term = std::env::var("TERM").ok()?;
+    let term = env::var("TERM").ok()?;
     if term.is_empty() || term.len() > 64 {
         return None;
     }
@@ -51,11 +55,11 @@ fn expected_term() -> Option<String> {
 #[tokio::test]
 async fn local_process_uses_home_and_clears_inherited_secrets() {
     let host = local_host();
-    let expected_home = std::env::var("HOME").expect("isolated HOME");
-    let expected_user = std::env::var("USER").expect("isolated USER");
-    let expected_path = std::env::var("PATH").expect("isolated PATH");
-    let expected_lang = std::env::var("LANG").expect("isolated LANG");
-    let expected_tmpdir = std::env::var("TMPDIR").expect("isolated TMPDIR");
+    let expected_home = env::var("HOME").expect("isolated HOME");
+    let expected_user = env::var("USER").expect("isolated USER");
+    let expected_path = env::var("PATH").expect("isolated PATH");
+    let expected_lang = env::var("LANG").expect("isolated LANG");
+    let expected_tmpdir = env::var("TMPDIR").expect("isolated TMPDIR");
     let out = transport()
         .exec(
             &host,
@@ -104,7 +108,7 @@ async fn local_process_preserves_stdin_streaming_and_output_limits() {
     assert_eq!(limited.stdout.len(), 11);
     assert!(limited.truncated);
 
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+    let (sender, mut receiver) = mpsc::channel(4);
     let streamed = transport
         .exec_streaming_with_limit(&host, "printf streamed", None, sender, 64)
         .await
@@ -121,7 +125,7 @@ async fn local_process_preserves_stdin_streaming_and_output_limits() {
 async fn production_streaming_forwards_before_exit_and_drains_after_consumer_drop() {
     let host = local_host();
     let transport = transport();
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let (sender, mut receiver) = mpsc::channel(1);
     let future = transport.exec_streaming(
         &host,
         "printf first; sleep 0.5; printf second",
@@ -129,7 +133,7 @@ async fn production_streaming_forwards_before_exit_and_drains_after_consumer_dro
         sender,
     );
     tokio::pin!(future);
-    let first = tokio::time::timeout(Duration::from_millis(300), async {
+    let first = time::timeout(Duration::from_millis(300), async {
         tokio::select! {
             result = &mut future => {
                 Err(format!("stream finished before first chunk: {result:?}"))
@@ -147,7 +151,7 @@ async fn production_streaming_forwards_before_exit_and_drains_after_consumer_dro
     assert_eq!(first, "first");
 
     drop(receiver);
-    let outcome = tokio::time::timeout(Duration::from_secs(2), future)
+    let outcome = time::timeout(Duration::from_secs(2), future)
         .await
         .expect("stream drains after receiver drop")
         .expect("local streaming");
@@ -158,7 +162,7 @@ async fn production_streaming_forwards_before_exit_and_drains_after_consumer_dro
 async fn production_streaming_preserves_split_utf8_and_cap_boundaries() {
     let host = local_host();
     let transport = transport();
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+    let (sender, mut receiver) = mpsc::channel(8);
     let outcome = transport
         .exec_streaming_with_limit(
             &host,
@@ -176,7 +180,7 @@ async fn production_streaming_preserves_split_utf8_and_cap_boundaries() {
     assert_eq!(outcome.stdout, "x€");
     assert_eq!(chunks, outcome.stdout);
 
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+    let (sender, mut receiver) = mpsc::channel(8);
     let outcome = transport
         .exec_streaming_with_limit(&host, "printf '\\342\\202\\254'", None, sender, 2)
         .await
@@ -194,9 +198,9 @@ async fn production_streaming_preserves_split_utf8_and_cap_boundaries() {
 fn foreground_local_command_uses_the_sanitized_context_and_host_path() {
     let mut host = local_host();
     host.path = Some("/private/payload/bin".to_owned());
-    let expected_home = std::env::var("HOME").expect("isolated HOME");
-    let expected_user = std::env::var("USER").expect("isolated USER");
-    let expected_tmpdir = std::env::var("TMPDIR").expect("isolated TMPDIR");
+    let expected_home = env::var("HOME").expect("isolated HOME");
+    let expected_user = env::var("USER").expect("isolated USER");
+    let expected_tmpdir = env::var("TMPDIR").expect("isolated TMPDIR");
     let argv = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
@@ -225,12 +229,12 @@ fn foreground_local_command_uses_the_sanitized_context_and_host_path() {
 #[test]
 fn foreground_local_command_resolves_the_configured_host_path() {
     let mut host = local_host();
-    let bin_dir = private_tmpdir().join(format!("spacedeck-local-bin-{}", std::process::id()));
-    std::fs::create_dir_all(&bin_dir).expect("private local bin");
+    let bin_dir = private_tmpdir().join(format!("spacedeck-local-bin-{}", process::id()));
+    fs::create_dir_all(&bin_dir).expect("private local bin");
     let executable = bin_dir.join("spacedeck-local-path-tool");
     // Reuse an installed executable rather than executing a newly written
     // script, which can transiently return ETXTBSY during parallel tests.
-    std::os::unix::fs::symlink("/bin/sh", &executable).expect("private path tool");
+    unix::fs::symlink("/bin/sh", &executable).expect("private path tool");
     host.path = Some(bin_dir.to_string_lossy().into_owned());
     let argv = vec![
         "spacedeck-local-path-tool".to_owned(),
@@ -244,7 +248,7 @@ fn foreground_local_command_resolves_the_configured_host_path() {
         .expect("foreground local command");
     assert!(output.status.success());
     assert_eq!(output.stdout, b"resolved");
-    std::fs::remove_dir_all(bin_dir).expect("private local bin cleanup");
+    fs::remove_dir_all(bin_dir).expect("private local bin cleanup");
 }
 
 #[tokio::test]
@@ -253,12 +257,12 @@ async fn local_tmpdir_is_caller_owned_after_transport_drop_and_detach() {
     let tmpdir = private_tmpdir();
     let marker = format!(
         "spacedeck-local-detached-{}-{}",
-        std::process::id(),
-        std::thread::current().name().unwrap_or("test")
+        process::id(),
+        thread::current().name().unwrap_or("test")
     );
     let marker = marker.replace(|character: char| !character.is_ascii_alphanumeric(), "-");
     let marker_path = tmpdir.join(&marker);
-    let _ = std::fs::remove_file(&marker_path);
+    let _ = fs::remove_file(&marker_path);
     let command = format!("(/bin/sleep 0.3; printf done >\"$TMPDIR/{marker}\") >/dev/null 2>&1 &");
 
     let transport = transport();
@@ -272,13 +276,13 @@ async fn local_tmpdir_is_caller_owned_after_transport_drop_and_detach() {
     );
     drop(transport);
 
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    time::sleep(Duration::from_millis(650)).await;
     assert!(tmpdir.is_dir(), "production TMPDIR was removed");
     assert_eq!(
-        std::fs::read_to_string(&marker_path).expect("detached marker"),
+        fs::read_to_string(&marker_path).expect("detached marker"),
         "done"
     );
-    let _ = std::fs::remove_file(marker_path);
+    let _ = fs::remove_file(marker_path);
 }
 
 #[test]
@@ -291,21 +295,12 @@ fn local_approval_identity_is_backend_typed_and_nonprobing() {
     assert_eq!(identity["backend"], "local");
     assert!(identity["uid"].is_u64());
     assert!(identity["hostname"].is_string());
-    assert_eq!(
-        identity["home"],
-        std::env::var("HOME").expect("isolated HOME")
-    );
-    assert_eq!(
-        identity["path"],
-        std::env::var("PATH").expect("isolated PATH")
-    );
-    assert_eq!(
-        identity["lang"],
-        std::env::var("LANG").expect("isolated LANG")
-    );
+    assert_eq!(identity["home"], env::var("HOME").expect("isolated HOME"));
+    assert_eq!(identity["path"], env::var("PATH").expect("isolated PATH"));
+    assert_eq!(identity["lang"], env::var("LANG").expect("isolated LANG"));
     assert_eq!(
         identity["tmpdir"],
-        std::env::var("TMPDIR").expect("isolated TMPDIR")
+        env::var("TMPDIR").expect("isolated TMPDIR")
     );
 }
 

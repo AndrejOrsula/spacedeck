@@ -1,13 +1,16 @@
 //! This machine's clock, for the timestamps the client records itself.
 
+use std::time;
+use std::time::SystemTime;
+
 /// This machine's clock, in Unix seconds.
 ///
 /// Only ever a *fallback*: a session's age is relative to the target's present,
 /// so the target reports its own clock in the same round trip and this is what
 /// is used when it could not.
 pub(super) fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
@@ -18,8 +21,8 @@ pub(super) fn now_unix() -> u64 {
 /// target-written `started_at` precisely so that skew between the two is
 /// visible rather than authoritative.
 pub(super) fn now_rfc3339() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let secs = SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let days = secs / 86_400;
     let time = secs % 86_400;

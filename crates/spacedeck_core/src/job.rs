@@ -12,9 +12,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
+use crate::run::RunId;
+use crate::{contract, workflow};
+use base64::engine::general_purpose;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::borrow::Cow;
+use std::str;
 
 /// The prefix every job id carries.
 ///
@@ -305,8 +312,8 @@ pub fn short_span(seconds: u64) -> String {
     }
 }
 
-impl fmt::Display for JobId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for JobId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -437,8 +444,8 @@ impl FromStr for JobStatus {
     }
 }
 
-impl fmt::Display for JobStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for JobStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Launching => f.write_str("launching"),
             Self::Running => f.write_str("running"),
@@ -518,7 +525,7 @@ pub struct JobMeta {
     /// Durable coordinated manifest identity. Present only with
     /// [`JOB_META_V2_SCHEMA`]; legacy v1 metadata omits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
     /// This job's id.
     pub job_id: JobId,
     /// The manifest that produced it, if any.
@@ -557,7 +564,7 @@ pub struct JobMeta {
     /// Target-owned workflow authority attributable to this job, when it is a
     /// guarded zero-slot stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<crate::workflow::Context>,
+    pub workflow: Option<workflow::Context>,
     /// Stable target workflow stage identity, when [`Self::workflow`] exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_stage: Option<String>,
@@ -571,14 +578,14 @@ pub struct JobMeta {
 
 impl JobMeta {
     /// Sets the coordinated run identity and upgrades the metadata schema.
-    pub fn set_run_id(&mut self, run_id: crate::run::RunId) {
+    pub fn set_run_id(&mut self, run_id: RunId) {
         JOB_META_V2_SCHEMA.clone_into(&mut self.schema);
         self.run_id = Some(run_id);
     }
 
     /// Sets the coordinated run identity and upgrades the metadata schema.
     #[must_use]
-    pub fn with_run_id(mut self, run_id: crate::run::RunId) -> Self {
+    pub fn with_run_id(mut self, run_id: RunId) -> Self {
         self.set_run_id(run_id);
         self
     }
@@ -591,7 +598,7 @@ impl JobMeta {
     #[must_use]
     pub fn is_supported_version(&self) -> bool {
         match (self.schema.as_str(), self.run_id.as_ref()) {
-            (crate::contract::SCHEMA, None) => true,
+            (contract::SCHEMA, None) => true,
             (JOB_META_V2_SCHEMA, Some(run_id)) => run_id.validate().is_ok(),
             _ => false,
         }
@@ -768,7 +775,7 @@ fn machine_component(machine_id: &str) -> String {
     if cleaned == machine_id {
         return cleaned;
     }
-    let digest = sha2::Sha256::digest(machine_id.as_bytes());
+    let digest = Sha256::digest(machine_id.as_bytes());
     let mut component = cleaned;
     component.push('-');
     for byte in &digest[..6] {
@@ -849,7 +856,7 @@ pub struct JobObservation {
     /// The recorded identity guard.
     pub start_key: Option<StartKey>,
     /// Coordinated manifest run identity from v2 metadata, when valid.
-    pub run_id: Option<crate::run::RunId>,
+    pub run_id: Option<RunId>,
     /// Why a v2 run identity could not be reported, if poll found a bad
     /// schema/run-id pair. Legacy v1 metadata leaves both run fields empty.
     pub run_id_error: Option<String>,
@@ -1075,14 +1082,14 @@ impl LogSlice {
 
     /// The slice as text, for the common case of a UTF-8 log.
     #[must_use]
-    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+    pub fn text(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.data)
     }
 }
 
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD.decode(text).ok()
+    general_purpose::STANDARD.decode(text).ok()
 }
 
 /// The length of the longest prefix of `bytes` that is whole UTF-8.
@@ -1090,7 +1097,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 /// Only the final few bytes can ever be an incomplete sequence, so this walks
 /// backwards from the end rather than validating the whole slice.
 fn complete_utf8_prefix(bytes: &[u8]) -> usize {
-    match std::str::from_utf8(bytes) {
+    match str::from_utf8(bytes) {
         Ok(_) => bytes.len(),
         Err(error) => {
             // A slice that is invalid *before* its tail is genuinely corrupt
@@ -1292,7 +1299,7 @@ const POLL_LIVENESS_REASONS: &[&str] = &[
 /// Old poll scripts have no field and remain readable with an explicit
 /// identity diagnostic. Current scripts distinguish legacy metadata from
 /// malformed or incomplete v2 metadata explicitly.
-fn parse_poll_run_identity(field: Option<&str>) -> (Option<crate::run::RunId>, Option<String>) {
+fn parse_poll_run_identity(field: Option<&str>) -> (Option<RunId>, Option<String>) {
     match field {
         None => (None, Some("poll omitted run identity".to_owned())),
         Some("legacy") => (None, None),
@@ -1311,7 +1318,7 @@ fn parse_poll_run_identity(field: Option<&str>) -> (Option<crate::run::RunId>, O
                     Some("poll reported malformed run identity".to_owned()),
                 );
             };
-            match crate::run::RunId::parse(raw) {
+            match RunId::parse(raw) {
                 Ok(run_id) => (Some(run_id), None),
                 Err(_) => (
                     None,

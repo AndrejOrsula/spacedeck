@@ -9,15 +9,23 @@ use std::time::Duration;
 use spacedeck_core::audit::Face;
 use spacedeck_core::exec::RunOptions;
 use spacedeck_core::inventory::{Defaults, Limits};
-use spacedeck_core::plan::{self, Gate, GateError, Gated, PlanError, PlanStore, RunApproval};
+use spacedeck_core::manifest::Weekday;
+use spacedeck_core::plan::{Gate, GateError, Gated, PlanError, PlanStore, RunApproval};
 use spacedeck_core::render::Script;
+use spacedeck_core::{exec, plan};
+use std::fs::File;
+#[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
+use std::time::Instant;
+use std::{env, fs, process};
 
 fn store(name: &str) -> PlanStore {
     let path = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-approval-contract-{name}-{}",
-        std::process::id()
+        process::id()
     ));
-    let _ = std::fs::remove_dir_all(&path);
+    let _ = fs::remove_dir_all(&path);
     PlanStore::at(path)
 }
 
@@ -181,7 +189,7 @@ fn a_picked_run_binds_its_policy_and_an_unpicked_run_is_unchanged() {
         close: "06:00".to_owned(),
         all_day: Vec::new(),
     };
-    let policy = PickOptions::from_keys(
+    let policy = PickOptions::try_from_keys(
         Some(night.clone()),
         Some("200G"),
         Some(Unattended { idle_hours: 2 }),
@@ -203,10 +211,7 @@ fn a_picked_run_binds_its_policy_and_an_unpicked_run_is_unchanged() {
     assert_ne!(picked(&PickOptions::default()), unpicked);
 
     let mut weekend = night.clone();
-    weekend.all_day = vec![
-        spacedeck_core::manifest::Weekday::Sat,
-        spacedeck_core::manifest::Weekday::Sun,
-    ];
+    weekend.all_day = vec![Weekday::Sat, Weekday::Sun];
     let extended = PickOptions {
         window: Some(weekend),
         ..policy.clone()
@@ -228,7 +233,7 @@ fn a_picked_run_binds_its_policy_and_an_unpicked_run_is_unchanged() {
             window: None,
             ..policy.clone()
         },
-        PickOptions::from_keys(
+        PickOptions::try_from_keys(
             policy.window.clone(),
             Some("201G"),
             Some(Unattended { idle_hours: 2 }),
@@ -236,7 +241,7 @@ fn a_picked_run_binds_its_policy_and_an_unpicked_run_is_unchanged() {
             None,
         )
         .unwrap(),
-        PickOptions::from_keys(
+        PickOptions::try_from_keys(
             policy.window.clone(),
             Some("200G"),
             Some(Unattended { idle_hours: 0 }),
@@ -250,7 +255,7 @@ fn a_picked_run_binds_its_policy_and_an_unpicked_run_is_unchanged() {
         },
         PickOptions {
             prefer: None,
-            ..policy.clone()
+            ..policy
         },
     ];
     for changed in &changes {
@@ -293,7 +298,7 @@ fn malformed_pick_keys_are_refused_with_the_key_named() {
             "min_disk_avail \"200 GB\" is not a size",
         ),
     ] {
-        let error = PickOptions::from_keys(window, size, None, None, None).unwrap_err();
+        let error = PickOptions::try_from_keys(window, size, None, None, None).unwrap_err();
         assert!(error.starts_with(refusal), "{error}");
     }
 }
@@ -308,7 +313,7 @@ fn structurally_equivalent_run_defaults_have_one_payload() {
         retries: 0,
         retry_backoff: Duration::from_millis(250),
         supervision: generated.supervision.clone(),
-        aggregate_output_bytes: spacedeck_core::exec::DEFAULT_AGGREGATE_OUTPUT_BYTES,
+        aggregate_output_bytes: exec::DEFAULT_AGGREGATE_OUTPUT_BYTES,
     };
     let constructed = Script::new(["echo"]);
     let literal = Script {
@@ -342,7 +347,7 @@ fn supervision_binds_protocol_mode_but_not_per_call_nonces() {
 
     let disabled = RunOptions {
         supervision: None,
-        ..first.clone()
+        ..first
     };
     assert_ne!(
         run_payload(&script, &first, &identities),
@@ -385,7 +390,7 @@ fn public_plans_omit_payload_and_private_records_keep_only_a_binding() {
     assert_eq!(plan.payload, serde_json::Value::Null);
 
     let path = store.path().join(format!("{}.json", plan.token));
-    let private = std::fs::read_to_string(path).unwrap();
+    let private = fs::read_to_string(path).unwrap();
     assert!(private.contains("binding_key"));
     assert!(private.contains("binding_fingerprint"));
     assert!(!private.contains(secret));
@@ -412,9 +417,9 @@ fn private_records_with_unknown_secret_fields_are_unsupported() {
         .unwrap();
     let path = store.path().join(format!("{}.json", plan.token));
     let mut record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     record["payload"] = serde_json::json!({"API_KEY": "synthetic-secret"});
-    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
 
     assert!(matches!(
         store.peek(&plan.token, 1_001),
@@ -556,7 +561,7 @@ fn force_plan_holds_a_narrow_request_and_does_not_consume_its_token() {
 #[test]
 fn legacy_public_plan_records_are_unsupported_and_remain_for_replanning() {
     let store = store("legacy");
-    std::fs::create_dir_all(store.path()).unwrap();
+    fs::create_dir_all(store.path()).unwrap();
     let token = "plan-legacy";
     let old = serde_json::json!({
         "schema": "spacedeck/v1",
@@ -569,7 +574,7 @@ fn legacy_public_plan_records_are_unsupported_and_remain_for_replanning() {
         "expires_at": 2_000,
     });
     let path = store.path().join(format!("{token}.json"));
-    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
 
     assert!(matches!(
         store.peek(token, 1_001),
@@ -602,15 +607,15 @@ fn legacy_public_plan_records_are_unsupported_and_remain_for_replanning() {
 #[test]
 fn pending_reports_record_io_failures_instead_of_treating_them_as_empty() {
     let store = store("io");
-    std::fs::create_dir_all(store.path().join("bad.json")).unwrap();
+    fs::create_dir_all(store.path().join("bad.json")).unwrap();
     assert!(matches!(store.pending(1_001), Err(PlanError::Io { .. })));
 }
 
 #[test]
 fn plan_consume_worker() {
     let (Ok(path), Ok(token)) = (
-        std::env::var("SPACEDECK_APPROVAL_STORE"),
-        std::env::var("SPACEDECK_APPROVAL_TOKEN"),
+        env::var("SPACEDECK_APPROVAL_STORE"),
+        env::var("SPACEDECK_APPROVAL_TOKEN"),
     ) else {
         return;
     };
@@ -651,7 +656,7 @@ fn separate_process_confirmations_have_one_winner() {
     let mut children = Vec::new();
     for _ in 0..4 {
         children.push(
-            Command::new(std::env::current_exe().unwrap())
+            Command::new(env::current_exe().unwrap())
                 .args(["--exact", "plan_consume_worker", "--nocapture"])
                 .env("SPACEDECK_APPROVAL_STORE", store.path())
                 .env("SPACEDECK_APPROVAL_TOKEN", &plan.token)
@@ -685,7 +690,7 @@ fn separate_process_confirmations_have_one_winner() {
 #[test]
 fn gate_debug_does_not_expose_private_material_or_bearer_token() {
     let gate = spacedeck_core::plan::Gate {
-        face: spacedeck_core::audit::Face::Cli,
+        face: Face::Cli,
         action: "run",
         token: Some("fixture-private-token"),
         summary: "fixture-private-summary",
@@ -793,7 +798,7 @@ fn approval_error_display_never_echoes_bearer_tokens() {
 #[test]
 fn a_fifo_plan_record_cannot_pin_a_state_reader() {
     let store = store("fifo");
-    std::fs::create_dir_all(store.path()).unwrap();
+    fs::create_dir_all(store.path()).unwrap();
     let token = "plan-fifo";
     let path = store.path().join(format!("{token}.json"));
     assert!(
@@ -803,7 +808,7 @@ fn a_fifo_plan_record_cannot_pin_a_state_reader() {
             .unwrap()
             .success()
     );
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(env::current_exe().unwrap())
         .args(["--exact", "plan_consume_worker", "--nocapture"])
         .env("SPACEDECK_APPROVAL_STORE", store.path())
         .env("SPACEDECK_APPROVAL_TOKEN", token)
@@ -811,20 +816,20 @@ fn a_fifo_plan_record_cannot_pin_a_state_reader() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let completed = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status.success();
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             child.kill().unwrap();
             child.wait().unwrap();
             break false;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     };
     let output = child.wait_with_output().unwrap();
-    std::fs::remove_file(path).unwrap();
+    fs::remove_file(path).unwrap();
     assert!(completed, "a plan reader blocked opening a FIFO record");
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("APPROVAL_PLAN_WORKER_ASSERTIONS_PASSED"),
@@ -841,9 +846,9 @@ fn oversized_plan_records_are_refused_on_write_and_read() {
         store.mint("run", &summary, &[], serde_json::Value::Null, 100, 1_000),
         Err(PlanError::Io { .. })
     ));
-    std::fs::create_dir_all(store.path()).unwrap();
+    fs::create_dir_all(store.path()).unwrap();
     let path = store.path().join("plan-large.json");
-    std::fs::File::create(&path)
+    File::create(&path)
         .unwrap()
         .set_len(8 * 1024 * 1024 + 1)
         .unwrap();
@@ -852,30 +857,30 @@ fn oversized_plan_records_are_refused_on_write_and_read() {
         Err(PlanError::Io { .. })
     ));
     assert!(matches!(store.pending(1_001), Err(PlanError::Io { .. })));
-    std::fs::remove_file(path).unwrap();
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn pending_plan_byte_budget_counts_malformed_records_too() {
     let store = store("scan-byte-budget");
-    std::fs::create_dir_all(store.path()).unwrap();
+    fs::create_dir_all(store.path()).unwrap();
     for index in 0..5 {
-        std::fs::File::create(store.path().join(format!("plan-bad-{index}.json")))
+        File::create(store.path().join(format!("plan-bad-{index}.json")))
             .unwrap()
             .set_len(plan::MAX_STORED_PLAN_BYTES)
             .unwrap();
     }
     assert!(matches!(store.pending(1_001), Err(PlanError::Io { .. })));
-    std::fs::remove_dir_all(store.path()).unwrap();
+    fs::remove_dir_all(store.path()).unwrap();
 }
 
 #[test]
 fn pending_plan_entry_budget_counts_unrelated_names_too() {
     let store = store("scan-entry-budget");
-    std::fs::create_dir_all(store.path()).unwrap();
+    fs::create_dir_all(store.path()).unwrap();
     for index in 0..=plan::MAX_PENDING_PLAN_ENTRIES {
-        std::fs::File::create(store.path().join(format!("unrelated-{index}"))).unwrap();
+        File::create(store.path().join(format!("unrelated-{index}"))).unwrap();
     }
     assert!(matches!(store.pending(1_001), Err(PlanError::Io { .. })));
-    std::fs::remove_dir_all(store.path()).unwrap();
+    fs::remove_dir_all(store.path()).unwrap();
 }

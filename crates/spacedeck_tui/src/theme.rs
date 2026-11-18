@@ -1,3 +1,6 @@
+use spacedeck::inventory::Theme;
+use std::env;
+
 /// The colour scheme, with `NO_COLOR` overriding the configuration.
 ///
 /// `NO_COLOR` is honoured because it is the one convention every terminal tool
@@ -8,22 +11,15 @@
 ///
 /// <https://no-color.org>
 #[must_use]
-pub fn resolve_theme(configured: spacedeck::inventory::Theme) -> spacedeck::inventory::Theme {
+pub fn resolve_theme(configured: Theme) -> Theme {
     theme_for(
         configured,
-        std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
+        env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
     )
 }
 
 /// The decision itself, with the environment as a parameter.
 #[must_use]
-pub fn theme_for(
-    configured: spacedeck::inventory::Theme,
-    no_color: bool,
-) -> spacedeck::inventory::Theme {
-    if no_color {
-        spacedeck::inventory::Theme::Mono
-    } else {
-        configured
-    }
+pub fn theme_for(configured: Theme, no_color: bool) -> Theme {
+    if no_color { Theme::Mono } else { configured }
 }

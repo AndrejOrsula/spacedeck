@@ -21,19 +21,32 @@ mod schema_validation;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rmcp::ServiceExt as _;
+use log_bounds_fixture::StoredLogJob;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
-    TASKS_EXTENSION_ID,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitationCapability, ErrorData,
+    FormElicitationCapability, GetPromptRequestParams, Implementation, ProtocolVersion,
+    ReadResourceRequestParams, ResourceContents, RootsCapabilities, SubscribeRequestParams,
+    TASKS_EXTENSION_ID, UnsubscribeRequestParams,
 };
-use spacedeck::HostTransport;
-use spacedeck::Inventory;
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, ServiceExt as _};
 use spacedeck::audit::AuditLog;
+use spacedeck::job::{JobId, StateRoot};
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
-use spacedeck::transport::LocalTransport;
+use spacedeck::token::TokenAuthority;
+use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
 use spacedeck::usage::UsageCounter;
+use spacedeck::{HostTransport, Inventory, contract, jobs, ring};
 use spacedeck_server::Spacedeck;
+use std::fs::Permissions;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::time::SystemTime;
+use std::{fs, process, time};
+use tokio::io;
 
 const INVENTORY: &str = r#"
 [hosts."h[1-6]"]
@@ -78,22 +91,22 @@ partly = ["w1", "w7"]
 "#;
 
 /// A server with its own audit log and plan store, never the operator's.
-fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
+fn deck(name: &str) -> (Spacedeck, PathBuf) {
     deck_over(name, INVENTORY)
 }
 
 /// A server over an inventory of the caller's choosing.
-fn deck_over(name: &str, toml: &str) -> (Spacedeck, std::path::PathBuf) {
+fn deck_over(name: &str, toml: &str) -> (Spacedeck, PathBuf) {
     let (config, inventory) = Inventory::from_toml(toml).unwrap();
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-mcp-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-mcp-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let audit = dir.join("audit.jsonl");
     let deck = Spacedeck::new(
         config,
         inventory,
         SshTransport::from_user_config("nobody".to_owned()),
-        PlanStore::at(dir.clone()),
+        PlanStore::at(dir),
         Some(AuditLog::at(audit.clone())),
         None,
     )
@@ -103,11 +116,11 @@ fn deck_over(name: &str, toml: &str) -> (Spacedeck, std::path::PathBuf) {
 
 /// A server with an explicit usage counter, so rejected requests can prove
 /// they did not count as a tool use.
-fn deck_with_usage(name: &str) -> (Spacedeck, std::path::PathBuf, std::path::PathBuf) {
+fn deck_with_usage(name: &str) -> (Spacedeck, PathBuf, PathBuf) {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-mcp-usage-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-mcp-usage-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let audit = dir.join("audit.jsonl");
     let usage = dir.join("usage.tsv");
     let deck = Spacedeck::new(
@@ -127,7 +140,7 @@ async fn connect(
     deck: Spacedeck,
     protocol: ProtocolVersion,
     extensions: &[&str],
-) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
+) -> RunningService<RoleClient, ClientConfig> {
     let mut capabilities = ClientCapabilities::default();
     if !extensions.is_empty() {
         capabilities.extensions = Some(
@@ -145,9 +158,9 @@ async fn connect_declaring(
     deck: Spacedeck,
     protocol: ProtocolVersion,
     capabilities: ClientCapabilities,
-) -> rmcp::service::RunningService<rmcp::RoleClient, ClientConfig> {
-    let (client_side, server_side) = tokio::io::duplex(1 << 16);
-    let (server_read, server_write) = tokio::io::split(server_side);
+) -> RunningService<RoleClient, ClientConfig> {
+    let (client_side, server_side) = io::duplex(1 << 16);
+    let (server_read, server_write) = io::split(server_side);
     tokio::spawn(async move {
         let running = deck.serve((server_read, server_write)).await.unwrap();
         let _ = running.waiting().await;
@@ -155,13 +168,13 @@ async fn connect_declaring(
 
     let mut info = ClientConfig::new(capabilities, Implementation::new("test-client", "0.0.1"));
     info.protocol_version = protocol;
-    let (client_read, client_write) = tokio::io::split(client_side);
+    let (client_read, client_write) = io::split(client_side);
     info.serve((client_read, client_write)).await.unwrap()
 }
 
 /// The records the audit log holds, oldest first.
-fn records(path: &std::path::Path) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(path)
+fn records(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -359,11 +372,9 @@ async fn plan_only_diagnostic_cleanup_preserves_lookalike_text() {
 async fn a_client_that_declares_elicitation_is_recorded_declaring_it() {
     let (deck, audit) = deck("declares-capabilities");
     let mut capabilities = ClientCapabilities::default();
-    capabilities.elicitation = Some(
-        rmcp::model::ElicitationCapability::new()
-            .with_form(rmcp::model::FormElicitationCapability::default()),
-    );
-    capabilities.roots = Some(rmcp::model::RootsCapabilities::default());
+    capabilities.elicitation =
+        Some(ElicitationCapability::new().with_form(FormElicitationCapability::default()));
+    capabilities.roots = Some(RootsCapabilities::default());
     let client = connect_declaring(deck, ProtocolVersion::V_2026_07_28, capabilities).await;
     client.call_tool(planned_run()).await.unwrap();
 
@@ -408,12 +419,10 @@ async fn the_resource_list_names_the_schema() {
     );
 
     let read = client
-        .read_resource(rmcp::model::ReadResourceRequestParams::new(
-            "spacedeck://schema",
-        ))
+        .read_resource(ReadResourceRequestParams::new("spacedeck://schema"))
         .await
         .unwrap();
-    let rmcp::model::ResourceContents::TextResourceContents { text, .. } = &read.contents[0] else {
+    let ResourceContents::TextResourceContents { text, .. } = &read.contents[0] else {
         panic!("the schema is text");
     };
     assert_eq!(
@@ -429,12 +438,10 @@ async fn the_jobs_resource_reads_as_the_tool_does_and_subscribes_by_name() {
     let client = connect(deck, ProtocolVersion::V_2025_11_25, &[]).await;
     // Six hosts nobody can reach: an empty active index, not an error.
     let read = client
-        .read_resource(rmcp::model::ReadResourceRequestParams::new(
-            "spacedeck://jobs",
-        ))
+        .read_resource(ReadResourceRequestParams::new("spacedeck://jobs"))
         .await
         .unwrap();
-    let rmcp::model::ResourceContents::TextResourceContents {
+    let ResourceContents::TextResourceContents {
         text, mime_type, ..
     } = &read.contents[0]
     else {
@@ -447,35 +454,27 @@ async fn the_jobs_resource_reads_as_the_tool_does_and_subscribes_by_name() {
     // The legacy pair: a known URI is watched, an unknown one is refused by
     // name, and unsubscribing is idempotent.
     client
-        .subscribe(rmcp::model::SubscribeRequestParams::new("spacedeck://jobs"))
+        .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
         .await
         .unwrap();
     client
-        .subscribe(rmcp::model::SubscribeRequestParams::new(
-            "spacedeck://jobs/sd-01X/log",
-        ))
+        .subscribe(SubscribeRequestParams::new("spacedeck://jobs/sd-01X/log"))
         .await
         .unwrap();
     let refused = client
-        .subscribe(rmcp::model::SubscribeRequestParams::new("spacedeck://nope"))
+        .subscribe(SubscribeRequestParams::new("spacedeck://nope"))
         .await;
     assert!(refused.is_err());
     client
-        .unsubscribe(rmcp::model::UnsubscribeRequestParams::new(
-            "spacedeck://jobs",
-        ))
+        .unsubscribe(UnsubscribeRequestParams::new("spacedeck://jobs"))
         .await
         .unwrap();
     client
-        .unsubscribe(rmcp::model::UnsubscribeRequestParams::new(
-            "spacedeck://jobs",
-        ))
+        .unsubscribe(UnsubscribeRequestParams::new("spacedeck://jobs"))
         .await
         .unwrap();
     let missing = client
-        .read_resource(rmcp::model::ReadResourceRequestParams::new(
-            "spacedeck://nope",
-        ))
+        .read_resource(ReadResourceRequestParams::new("spacedeck://nope"))
         .await;
     assert!(missing.is_err());
     client.cancel().await.unwrap();
@@ -487,7 +486,7 @@ async fn the_jobs_resource_reads_as_the_tool_does_and_subscribes_by_name() {
 /// typed builder here would test this test's idea of the schema rather than
 /// the schema the server publishes.
 async fn call(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     tool: &str,
     arguments: serde_json::Value,
 ) -> String {
@@ -507,7 +506,7 @@ async fn call(
 
 /// As [`call`], but for the answers that are structured content.
 async fn call_json(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     tool: &str,
     arguments: serde_json::Value,
 ) -> serde_json::Value {
@@ -775,7 +774,7 @@ async fn the_prompts_are_listed_and_render_their_arguments() {
     // the rendered message would hand the agent `{hosts}` to run against.
     let rendered = client
         .get_prompt(
-            rmcp::model::GetPromptRequestParams::new("drift").with_arguments(
+            GetPromptRequestParams::new("drift").with_arguments(
                 serde_json::json!({"hosts": "%gpu"})
                     .as_object()
                     .unwrap()
@@ -796,7 +795,7 @@ async fn the_prompts_are_listed_and_render_their_arguments() {
     // A required argument that is missing is refused by name rather than
     // rendered as a prompt about nothing.
     let refused = client
-        .get_prompt(rmcp::model::GetPromptRequestParams::new("drain-report"))
+        .get_prompt(GetPromptRequestParams::new("drain-report"))
         .await;
     assert!(
         format!("{refused:?}").contains("manifest_id"),
@@ -804,7 +803,7 @@ async fn the_prompts_are_listed_and_render_their_arguments() {
     );
 
     let unknown = client
-        .get_prompt(rmcp::model::GetPromptRequestParams::new("nosuch"))
+        .get_prompt(GetPromptRequestParams::new("nosuch"))
         .await;
     assert!(
         format!("{unknown:?}").contains("no prompt named"),
@@ -1044,11 +1043,11 @@ async fn doctor_answers_about_this_machine_without_touching_the_fleet() {
 #[tokio::test]
 async fn ledger_reads_the_server_selected_state() {
     let (deck, audit) = deck("f1-ledger-state");
-    let now = spacedeck::ring::now_unix_ms();
+    let now = ring::now_unix_ms();
     let ledger = audit.parent().unwrap().join("ledger.jsonl");
-    std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    fs::create_dir_all(audit.parent().unwrap()).unwrap();
     let entry = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "at_unix_ms": now,
         "at": "2026-09-08T00:00:00Z",
         "actor": "state-test",
@@ -1062,7 +1061,7 @@ async fn ledger_reads_the_server_selected_state() {
         "wall_s": 1,
         "slot_hours": 0.000_277_777_8
     });
-    std::fs::write(&ledger, format!("{entry}\n")).unwrap();
+    fs::write(&ledger, format!("{entry}\n")).unwrap();
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
     let body = call_json(&client, "ledger", serde_json::json!({"days": 1})).await;
     assert_eq!(body["jobs"], 1, "{body}");
@@ -1088,20 +1087,20 @@ async fn fleet_status_carries_the_trends_the_http_route_carries() {
     client.cancel().await.unwrap();
 }
 
-static JOURNAL_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static JOURNAL_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// The identity the capability probe reports for this machine, mirrored so a
 /// test can write a job directory where the real state root will look.
 fn local_machine_id() -> String {
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        if let Ok(value) = std::fs::read_to_string(path) {
+        if let Ok(value) = fs::read_to_string(path) {
             let value = value.trim();
             if !value.is_empty() {
                 return value.to_owned();
             }
         }
     }
-    let output = std::process::Command::new("uname")
+    let output = Command::new("uname")
         .arg("-n")
         .output()
         .expect("uname target identity");
@@ -1116,27 +1115,27 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     const OTHER: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3G";
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-journal-{}-{name}-{}",
-        std::process::id(),
-        JOURNAL_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        process::id(),
+        JOURNAL_SERIAL.fetch_add(1, atomic::Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     let target = dir.join("target");
-    std::fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&target).unwrap();
     restrict_tree(&dir, &target);
     let text = format!(
         "[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
         target.display().to_string()
     );
     let (config, inventory) = Inventory::from_toml(&text).unwrap();
-    let id = spacedeck::job::JobId::parse(JOB).unwrap();
-    let root = spacedeck::job::StateRoot::under(target.to_str().unwrap(), &local_machine_id());
-    let job_dir = std::path::PathBuf::from(root.job_dir(&id));
-    std::fs::create_dir_all(&job_dir).unwrap();
+    let id = JobId::parse(JOB).unwrap();
+    let root = StateRoot::under(target.to_str().unwrap(), &local_machine_id());
+    let job_dir = PathBuf::from(root.job_dir(&id));
+    fs::create_dir_all(&job_dir).unwrap();
     restrict_tree(&dir, &job_dir);
-    std::fs::write(
+    fs::write(
         job_dir.join("meta.json"),
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "job_id": JOB,
             "host": "target",
             "owner": "me",
@@ -1146,12 +1145,12 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
         .to_string(),
     )
     .unwrap();
-    std::fs::write(job_dir.join("status"), "exited:3\n").unwrap();
-    std::fs::write(job_dir.join("result_line"), "result: 0.5\n").unwrap();
+    fs::write(job_dir.join("status"), "exited:3\n").unwrap();
+    fs::write(job_dir.join("result_line"), "result: 0.5\n").unwrap();
     let line = |event: &str, job: &str| {
         format!(r#"{{"schema":"spacedeck/lifecycle-v1","event":"{event}","job_id":"{job}"}}"#)
     };
-    std::fs::write(
+    fs::write(
         job_dir.join("events.jsonl"),
         [
             line("supervisor_started", JOB),
@@ -1168,7 +1167,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
-        Arc::new(spacedeck::transport::LocalTransport::new()),
+        Arc::new(LocalTransport::new()),
         PlanStore::at(dir.join("plans")),
         None,
         None,
@@ -1215,8 +1214,8 @@ async fn job_status_carries_the_lifecycle_journal_within_its_published_schema() 
 }
 
 async fn assert_mcp_log_sizes(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
-    fixture: &log_bounds_fixture::StoredLogJob,
+    client: &RunningService<RoleClient, ClientConfig>,
+    fixture: &StoredLogJob,
     ceiling: u64,
 ) {
     let expected_ceiling = usize::try_from(ceiling).expect("core log ceiling fits usize");
@@ -1278,8 +1277,8 @@ async fn assert_mcp_log_sizes(
 }
 
 async fn assert_mcp_log_continuations(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
-    fixture: &log_bounds_fixture::StoredLogJob,
+    client: &RunningService<RoleClient, ClientConfig>,
+    fixture: &StoredLogJob,
     ceiling: u64,
 ) {
     let first = call_json(
@@ -1345,7 +1344,7 @@ async fn assert_mcp_log_continuations(
 #[tokio::test]
 async fn job_logs_clamps_requested_bytes() {
     let fixture = log_bounds_fixture::stored_log_job("mcp");
-    let ceiling = spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES;
+    let ceiling = jobs::LOG_FOLLOW_CHUNK_BYTES;
     let client = connect(fixture.deck.clone(), ProtocolVersion::LATEST, &[]).await;
     assert_mcp_log_sizes(&client, &fixture, ceiling).await;
     assert_mcp_log_continuations(&client, &fixture, ceiling).await;
@@ -1359,8 +1358,8 @@ async fn job_logs_clamps_requested_bytes() {
 async fn a_ping_is_read_only_and_each_row_says_whether_to_retry() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-mcp-{}-d064-ping", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-mcp-{}-d064-ping", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
@@ -1424,8 +1423,8 @@ async fn a_ping_is_read_only_and_each_row_says_whether_to_retry() {
 async fn job_status_listings_count_unreachable_hosts_within_their_published_schema() {
     let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-mcp-{}-d067-status", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+        .join(format!("spacedeck-mcp-{}-d067-status", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
@@ -1497,7 +1496,7 @@ async fn job_status_listings_count_unreachable_hosts_within_their_published_sche
         "{manifest}"
     );
     client.cancel().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -1612,12 +1611,10 @@ async fn a_log_read_and_a_peek_need_the_arguments_they_declare() {
 
 /// A server whose configuration names a token authority, so a confirming
 /// `submit` reaches the plan gate rather than refusing for want of one.
-fn deck_with_authority(name: &str) -> (Spacedeck, std::path::PathBuf) {
-    let dir = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-mcp-authority-{}-{name}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+fn deck_with_authority(name: &str) -> (Spacedeck, PathBuf) {
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-mcp-authority-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
     let state_root = dir.join("authority-state");
     let inventory_text = format!(
         "[hosts.h1]\nlocal = true\npeer_addr = \"127.0.0.1\"\ntags = [\"gpu\"]\nstate_root = {:?}\n\n[hosts.\"h[2-6]\"]\naddr = \"h[2-6].example\"\ntags = [\"gpu\"]\nstate_root = {:?}\n\n[groups]\nwork = [\"h1\", \"h[2-6]\"]\n",
@@ -1625,10 +1622,8 @@ fn deck_with_authority(name: &str) -> (Spacedeck, std::path::PathBuf) {
         state_root.display().to_string()
     );
     let (mut config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
-    config.token_authority = Some(
-        spacedeck::token::TokenAuthority::new("h1", local_machine_id(), "fixture-namespace")
-            .unwrap(),
-    );
+    config.token_authority =
+        Some(TokenAuthority::try_new("h1", local_machine_id(), "fixture-namespace").unwrap());
     let audit = dir.join("audit.jsonl");
     let transport = HostTransport::from_ssh(SshTransport::new(
         SshConfigFile::default(),
@@ -1899,17 +1894,17 @@ async fn a_plan_says_what_it_approved_and_what_a_changed_call_changed() {
 /// Restricts every directory from `leaf` up to `root` to 0700, so the fixture
 /// does not depend on the process umask: target state refuses group-writable
 /// path components.
-fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
+fn restrict_tree(root: &Path, leaf: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     for dir in leaf.ancestors().take_while(|dir| dir.starts_with(root)) {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
     }
 }
 
 /// Seconds into the current UTC day, and today's weekday with Monday zero.
 fn utc_now() -> (u64, usize) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let secs = SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     // 1970-01-01 was a Thursday.
@@ -1931,11 +1926,11 @@ fn utc_window(from: i64, to: i64) -> serde_json::Value {
 }
 
 /// A scratch directory of the test's own.
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> PathBuf {
     let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-mcp-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+        .join(format!("spacedeck-mcp-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     dir
 }
 
@@ -1945,7 +1940,7 @@ fn scratch(name: &str) -> std::path::PathBuf {
 /// `reserve_p1`, `p1` is reserved as well and the same pick chooses `p2`.
 /// The plan store and the audit log are the directory's, so two decks over
 /// one directory share them.
-fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
+fn pick_deck(dir: &Path, reserve_p1: bool) -> Spacedeck {
     use std::fmt::Write as _;
 
     // A reservation names the days the host is open to a broad set, so two
@@ -1960,7 +1955,7 @@ fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
     let mut text = String::new();
     for name in ["p1", "p2", "p3"] {
         let root = dir.join(format!("{name}-state"));
-        std::fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         write!(
             text,
             "[hosts.{name}]\naddr = \"{name}.example\"\nslots = 1\nstate_root = {:?}\n",
@@ -1987,10 +1982,10 @@ fn pick_deck(dir: &std::path::Path, reserve_p1: bool) -> Spacedeck {
 
 /// The JSON-RPC refusal a call ends in.
 async fn refusal(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     tool: &str,
     arguments: serde_json::Value,
-) -> rmcp::model::ErrorData {
+) -> ErrorData {
     let params = CallToolRequestParams::new(tool.to_owned())
         .with_arguments(arguments.as_object().unwrap().clone());
     match client.call_tool(params).await {
@@ -2114,26 +2109,23 @@ async fn a_picked_run_names_its_choice_and_binds_policy_and_host_to_its_plan() {
         "{trail:?}"
     );
     client.cancel().await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A transport that answers every call with nothing and counts the calls.
 #[derive(Clone, Default)]
-struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+struct Counting(Arc<AtomicUsize>);
 
-impl spacedeck::transport::Transport for Counting {
+impl Transport for Counting {
     fn exec<'a>(
         &'a self,
         _host: &'a spacedeck::Host,
         _command: &'a str,
         _stdin: Option<&'a [u8]>,
-    ) -> spacedeck::transport::BoxFuture<
-        'a,
-        Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
-    > {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.0.fetch_add(1, atomic::Ordering::SeqCst);
         Box::pin(async {
-            Ok(spacedeck::transport::ExecOutcome {
+            Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
@@ -2249,7 +2241,7 @@ async fn a_pick_refuses_bad_keys_and_a_closed_window_without_contacting_a_host()
         "{data}"
     );
 
-    assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(counting.0.load(atomic::Ordering::SeqCst), 0);
     assert!(
         records(&audit)
             .iter()
@@ -2258,9 +2250,9 @@ async fn a_pick_refuses_bad_keys_and_a_closed_window_without_contacting_a_host()
         records(&audit)
     );
     assert!(
-        std::fs::read_dir(dir.join("plans")).map_or(true, |mut entries| entries.next().is_none()),
+        fs::read_dir(dir.join("plans")).map_or(true, |mut entries| entries.next().is_none()),
         "a refused pick left a plan"
     );
     client.cancel().await.unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }

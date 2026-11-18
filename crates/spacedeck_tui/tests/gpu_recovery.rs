@@ -1,11 +1,13 @@
 //! Per-host GPU-recovery capacity presentation on native Fleet views.
 
+use std::env;
+
 #[path = "support/gpu_recovery.rs"]
 mod gpu_recovery;
 
 fn capture_rows(app: &spacedeck_tui::App, width: u16, height: u16) -> String {
     let rows = gpu_recovery::native_rows(app, width, height);
-    if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+    if env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
         println!("recovery {width}x{height}\n{rows}\n");
     }
     rows

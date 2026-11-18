@@ -2,9 +2,16 @@
 
 use super::JobsArgs;
 use crate::error::CliError;
-use spacedeck::Host;
 use spacedeck::contract::ExitCode;
+use spacedeck::job::JobId;
 use spacedeck::jobs::JobClient;
+use spacedeck::launch::{ForeignJob, PollScope};
+use spacedeck::listing::{JobRecord, Retention, UnreachableHost};
+use spacedeck::token::TokenAuthority;
+use spacedeck::{Host, contract, job, listing, transport};
+use std::time as std_time;
+use std::time::{Duration, SystemTime};
+use tokio::{signal, time};
 
 /// Collects other users' jobs across the host set, with the count of home
 /// directories that could not be read.
@@ -18,14 +25,14 @@ async fn foreign_rows(
     hosts: &[Host],
     wanted: bool,
     concurrency: usize,
-    deadline: std::time::Duration,
+    deadline: Duration,
 ) -> ForeignScan {
     let mut scan = ForeignScan::default();
     if !wanted {
         return scan;
     }
     let found = super::for_each_host(hosts, concurrency, move |host| async move {
-        spacedeck::transport::within(&host.name, deadline, client.foreign_jobs(host)).await
+        transport::within(&host.name, deadline, client.foreign_jobs(host)).await
     })
     .await;
     for (host, result) in hosts.iter().zip(found) {
@@ -48,7 +55,7 @@ async fn foreign_rows(
 /// scan did not answer with why.
 #[derive(Debug, Default)]
 struct ForeignScan {
-    rows: Vec<(String, spacedeck::launch::ForeignJob)>,
+    rows: Vec<(String, ForeignJob)>,
     denied: u32,
     unread: Vec<(String, String)>,
 }
@@ -59,7 +66,7 @@ pub async fn list(
     hosts: &[Host],
     retention_days: u32,
     concurrency: usize,
-    authority: Option<&spacedeck::token::TokenAuthority>,
+    authority: Option<&TokenAuthority>,
     inventory: &[Host],
 ) -> Result<ExitCode, CliError> {
     if !args.watch {
@@ -76,7 +83,7 @@ pub async fn list(
     }
     let interval = crate::parse_duration(&args.interval)
         .map_err(|e| crate::invalid_arguments(format!("--interval {}: {e}", args.interval)))?;
-    let ctrl_c = tokio::signal::ctrl_c();
+    let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
     loop {
         tokio::select! {
@@ -102,7 +109,7 @@ pub async fn list(
                 {
                     eprintln!("spacedeck: {message}");
                 }
-                tokio::time::sleep(interval).await;
+                time::sleep(interval).await;
             } => {}
             _ = &mut ctrl_c => {
                 close_stream(cli, hosts.len());
@@ -118,7 +125,7 @@ async fn list_once(
     hosts: &[Host],
     retention_days: u32,
     concurrency: usize,
-    authority: Option<&spacedeck::token::TokenAuthority>,
+    authority: Option<&TokenAuthority>,
     inventory: &[Host],
 ) -> Result<ExitCode, CliError> {
     // The configuration `transport_for` would load anyway: one read gives the
@@ -133,11 +140,11 @@ async fn list_once(
     // is part of the listing rather than of this face, so an operator who never
     // opens a terminal collects too.
     let scope = if args.all {
-        spacedeck::launch::PollScope::All
+        PollScope::All
     } else {
-        spacedeck::launch::PollScope::Active
+        PollScope::Active
     };
-    let listing = spacedeck::listing::list_jobs_within(
+    let listing = listing::list_jobs_within(
         &client,
         hosts,
         scope,
@@ -189,14 +196,11 @@ async fn list_once(
     };
 
     if cli.json {
-        let jobs: Vec<_> = rows
-            .iter()
-            .map(spacedeck::listing::JobRecord::to_json)
-            .collect();
+        let jobs: Vec<_> = rows.iter().map(JobRecord::to_json).collect();
         println!(
             "{}",
             serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
+                "schema": contract::SCHEMA,
                 // The body agrees with the exit code, the rule `Envelope::new`
                 // gives `status`, `ping` and `run`: exit 3 beside `ok: true`
                 // told a reader of the body that an empty list was complete.
@@ -223,7 +227,7 @@ async fn list_once(
                 // row is core's, so `GET /api/v1/jobs` sends the same one.
                 "unreachable": unreachable
                     .iter()
-                    .map(spacedeck::listing::UnreachableHost::to_json)
+                    .map(UnreachableHost::to_json)
                     .collect::<Vec<_>>(),
                 "summary": {
                     "total": rows.len(),
@@ -248,11 +252,11 @@ async fn list_once(
     Ok(code)
 }
 
-fn listing_retention(args: &JobsArgs, retention_days: u32) -> spacedeck::listing::Retention {
+fn listing_retention(args: &JobsArgs, retention_days: u32) -> Retention {
     if args.no_prune {
-        spacedeck::listing::Retention::Skip
+        Retention::Skip
     } else {
-        spacedeck::listing::Retention::Days(retention_days)
+        Retention::Days(retention_days)
     }
 }
 
@@ -262,24 +266,24 @@ fn listing_retention(args: &JobsArgs, retention_days: u32) -> spacedeck::listing
 /// `now` and nothing else — no round trip, and no per-job read of the kind
 /// This avoids a per-job read.
 fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(std_time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// One age cell: the span, or a dash when the id does not say.
 fn age_column(seconds: Option<u64>) -> String {
-    seconds.map_or_else(|| "-".to_owned(), spacedeck::job::short_span)
+    seconds.map_or_else(|| "-".to_owned(), job::short_span)
 }
 
 /// The human form of a job listing: the rows, then every way the listing may
 /// be incomplete, each said out loud.
 fn print_job_listing(
     args: &JobsArgs,
-    rows: &[spacedeck::listing::JobRecord],
-    foreign: &[(String, spacedeck::launch::ForeignJob)],
+    rows: &[JobRecord],
+    foreign: &[(String, ForeignJob)],
     denied_total: u32,
-    unreachable: &[spacedeck::listing::UnreachableHost],
+    unreachable: &[UnreachableHost],
     host_count: usize,
 ) {
     let lines = job_listing_lines(
@@ -299,10 +303,10 @@ fn print_job_listing(
 /// [`print_job_listing`]'s lines, aged against `now_ms`.
 fn job_listing_lines(
     all: bool,
-    rows: &[spacedeck::listing::JobRecord],
-    foreign: &[(String, spacedeck::launch::ForeignJob)],
+    rows: &[JobRecord],
+    foreign: &[(String, ForeignJob)],
     denied_total: u32,
-    unreachable: &[spacedeck::listing::UnreachableHost],
+    unreachable: &[UnreachableHost],
     host_count: usize,
     now_ms: u64,
 ) -> Vec<String> {
@@ -344,8 +348,8 @@ fn job_listing_lines(
 
 /// The table of a listing: a header, this user's jobs, then other users'.
 fn job_table_lines(
-    rows: &[spacedeck::listing::JobRecord],
-    foreign: &[(String, spacedeck::launch::ForeignJob)],
+    rows: &[JobRecord],
+    foreign: &[(String, ForeignJob)],
     now_ms: u64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -376,7 +380,7 @@ fn job_table_lines(
         // Another user's id is text this client has never validated, so it is
         // dated only when it decodes as one of ours. A foreign job tree may
         // hold anything.
-        let age = spacedeck::job::JobId::parse(&job.job_id)
+        let age = JobId::parse(&job.job_id)
             .ok()
             .and_then(|id| id.age_seconds(now_ms));
         lines.push(format!(
@@ -392,10 +396,7 @@ fn job_table_lines(
 
 /// The hosts a listing could not poll: the count, then each host with its
 /// reason, as `cancel --plan` lists the hosts it could not ask.
-fn unreachable_lines(
-    unreachable: &[spacedeck::listing::UnreachableHost],
-    host_count: usize,
-) -> Vec<String> {
+fn unreachable_lines(unreachable: &[UnreachableHost], host_count: usize) -> Vec<String> {
     if unreachable.is_empty() {
         return Vec::new();
     }
@@ -422,7 +423,7 @@ fn close_stream(cli: &crate::Cli, total: usize) {
     println!(
         "{}",
         serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
+            "schema": contract::SCHEMA,
             "type": "summary",
             "ok": false,
             "summary": { "total": total, "cancelled": total },

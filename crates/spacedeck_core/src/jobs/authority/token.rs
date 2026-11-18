@@ -6,8 +6,13 @@ use super::super::{HostContext, JobClient, JobClientError};
 use super::{AUTHORITY_DURABILITY_HELPER, AUTHORITY_DURABILITY_MARKER};
 use crate::inventory::Host;
 use crate::job::StateRoot;
-use crate::launch;
-use crate::token::{AuthorityClaim, TokenAuthority, TokenIdentity, TokenOwner};
+use crate::token::{
+    AuthorityClaim, AuthorityError, TokenAuthority, TokenClaim, TokenIdentity, TokenOwner,
+};
+use crate::{launch, render, token};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::time;
 
 impl JobClient<'_> {
     /// Claims an idempotency token on one host.
@@ -20,7 +25,7 @@ impl JobClient<'_> {
         host: &Host,
         digest: &str,
         owner: &str,
-    ) -> Result<crate::token::TokenClaim, JobClientError> {
+    ) -> Result<TokenClaim, JobClientError> {
         validate_legacy_token_inputs(digest, owner)?;
         let context = self.context(host).await?;
         let out = self
@@ -44,7 +49,7 @@ impl JobClient<'_> {
         &self,
         host: &Host,
         digest: &str,
-    ) -> Result<crate::token::TokenClaim, JobClientError> {
+    ) -> Result<TokenClaim, JobClientError> {
         validate_legacy_digest(digest)?;
         let context = self.context(host).await?;
         let out = self
@@ -128,7 +133,7 @@ impl JobClient<'_> {
         fingerprint: &str,
     ) -> Result<AuthorityClaim, JobClientError> {
         let identity = authority.token(token)?;
-        let owner_record = TokenOwner::new(owner, Some(fingerprint))?;
+        let owner_record = TokenOwner::try_new(owner, Some(fingerprint))?;
         let (host, context) = self
             .authority_context(authority, inventory)
             .await
@@ -192,7 +197,7 @@ impl JobClient<'_> {
         fingerprint: &str,
     ) -> Result<AuthorityClaim, JobClientError> {
         let identity = authority.token(token)?;
-        let owner_record = TokenOwner::new("lookup", Some(fingerprint))?;
+        let owner_record = TokenOwner::try_new("lookup", Some(fingerprint))?;
         let (host, context) = self
             .authority_context(authority, inventory)
             .await
@@ -236,8 +241,9 @@ impl JobClient<'_> {
         hosts: &[Host],
         token: &str,
         owner: &str,
-    ) -> Result<crate::token::TokenClaim, JobClientError> {
-        use crate::token::{self, TokenClaim};
+    ) -> Result<TokenClaim, JobClientError> {
+        use crate::token;
+        use crate::token::TokenClaim;
 
         let digest = token::digest(token);
         let Some(home) = token::home(token, hosts) else {
@@ -249,7 +255,7 @@ impl JobClient<'_> {
                 // The winner is mid-claim. Bounded backoff, because the gap
                 // between the two `mkdir`s is one round trip at most.
                 for _ in 0..5 {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    time::sleep(Duration::from_millis(200)).await;
                     match self.lookup_token(home, &digest).await {
                         Ok(TokenClaim::Pending) => {}
                         other => return other,
@@ -338,18 +344,16 @@ fn validate_legacy_token_inputs(digest: &str, owner: &str) -> Result<(), JobClie
 
 fn validate_legacy_owner(owner: &str) -> Result<(), JobClientError> {
     if owner.is_empty()
-        || owner.len() > crate::token::MAX_OWNER_BYTES
+        || owner.len() > token::MAX_OWNER_BYTES
         || owner == "."
         || owner == ".."
         || !owner
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
-        return Err(JobClientError::Authority(
-            crate::token::AuthorityError::InvalidOwner {
-                reason: "legacy token owner is not a single ASCII path component",
-            },
-        ));
+        return Err(JobClientError::Authority(AuthorityError::InvalidOwner {
+            reason: "legacy token owner is not a single ASCII path component",
+        }));
     }
     Ok(())
 }
@@ -357,18 +361,16 @@ fn validate_legacy_owner(owner: &str) -> Result<(), JobClientError> {
 /// Validates the digest/path component accepted by the compatibility helper.
 fn validate_legacy_digest(digest: &str) -> Result<(), JobClientError> {
     if digest.is_empty()
-        || digest.len() > crate::token::MAX_AUTHORITY_COMPONENT_BYTES
+        || digest.len() > token::MAX_AUTHORITY_COMPONENT_BYTES
         || digest == "."
         || digest == ".."
         || !digest
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
-        return Err(JobClientError::Authority(
-            crate::token::AuthorityError::InvalidDigest {
-                digest: digest.to_owned(),
-            },
-        ));
+        return Err(JobClientError::Authority(AuthorityError::InvalidDigest {
+            digest: digest.to_owned(),
+        }));
     }
     Ok(())
 }
@@ -378,10 +380,7 @@ fn validate_legacy_digest(digest: &str) -> Result<(), JobClientError> {
 /// The stable authority protocol below has its own complete parser. Legacy
 /// responses still reach scheduling callers, so a target supplied owner must
 /// satisfy the old path-component grammar before it is returned to any face.
-fn parse_legacy_token_claim(
-    stdout: &str,
-    host: &Host,
-) -> Result<crate::token::TokenClaim, JobClientError> {
+fn parse_legacy_token_claim(stdout: &str, host: &Host) -> Result<TokenClaim, JobClientError> {
     use crate::token::TokenClaim;
 
     let mut result = None;
@@ -448,6 +447,15 @@ fn authority_token_stdin_payload(identity: &TokenIdentity, owner: &TokenOwner) -
     .into_bytes()
 }
 
+/// Selects whether the target-side token script claims or only looks up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenScriptMode {
+    /// Create the token record when it is absent.
+    Claim,
+    /// Read an existing token record without writing.
+    Lookup,
+}
+
 /// Generates the target-side token claim or lookup script.
 // The shell protocol is intentionally emitted in one place so claim and lookup
 // share every validation and publication guard; splitting it would risk the
@@ -456,37 +464,34 @@ fn authority_token_stdin_payload(identity: &TokenIdentity, owner: &TokenOwner) -
     clippy::too_many_lines,
     reason = "claim and lookup must share one target-side validation/publication protocol"
 )]
-fn authority_token_script(state_root: &StateRoot, identity: &TokenIdentity, claim: bool) -> String {
+fn authority_token_script(
+    state_root: &StateRoot,
+    identity: &TokenIdentity,
+    mode: TokenScriptMode,
+) -> String {
+    let claim = matches!(mode, TokenScriptMode::Claim);
     let mut s = String::new();
-    let helper = crate::render::sh_quote(AUTHORITY_DURABILITY_HELPER);
+    let helper = render::sh_quote(AUTHORITY_DURABILITY_HELPER);
     let token_dir = state_root.token_dir(&identity.digest);
     let token_parent = format!("{}/tokens", state_root.path());
     let _ = writeln!(s, "set -u");
     let _ = writeln!(s, "umask 077");
-    let _ = writeln!(s, "SD_TROOT={}", crate::render::sh_quote(&token_parent));
-    let _ = writeln!(s, "SD_T={}", crate::render::sh_quote(&token_dir));
+    let _ = writeln!(s, "SD_TROOT={}", render::sh_quote(&token_parent));
+    let _ = writeln!(s, "SD_T={}", render::sh_quote(&token_dir));
     let _ = writeln!(s, "SD_OWNER_FILE=\"$SD_T/owner\"");
     let _ = writeln!(s, "SD_IN_OWNER=''");
     let _ = writeln!(s, "SD_IN_FP=''");
     let _ = writeln!(s, "SD_IN_CREATED_AT=''");
     let _ = writeln!(s, "SD_TMP=''");
     let _ = writeln!(s, "SD_CLAIM={}", usize::from(claim));
-    let _ = writeln!(
-        s,
-        "SD_PROTOCOL={}",
-        crate::render::sh_quote(&identity.protocol)
-    );
+    let _ = writeln!(s, "SD_PROTOCOL={}", render::sh_quote(&identity.protocol));
     let _ = writeln!(
         s,
         "SD_DIGEST_VERSION={}",
-        crate::render::sh_quote(&identity.digest_version)
+        render::sh_quote(&identity.digest_version)
     );
-    let _ = writeln!(
-        s,
-        "SD_NAMESPACE={}",
-        crate::render::sh_quote(&identity.namespace)
-    );
-    let _ = writeln!(s, "SD_DIGEST={}", crate::render::sh_quote(&identity.digest));
+    let _ = writeln!(s, "SD_NAMESPACE={}", render::sh_quote(&identity.namespace));
+    let _ = writeln!(s, "SD_DIGEST={}", render::sh_quote(&identity.digest));
     let _ = writeln!(
         s,
         "sd_base() {{ printf 'protocol=%s\\ndigest_version=%s\\nnamespace=%s\\ndigest=%s\\n' \"$SD_PROTOCOL\" \"$SD_DIGEST_VERSION\" \"$SD_NAMESPACE\" \"$SD_DIGEST\"; }}"
@@ -520,7 +525,7 @@ fn authority_token_script(state_root: &StateRoot, identity: &TokenIdentity, clai
     let _ = writeln!(
         s,
         "  [ \"$SD_OL\" -le {} ] 2>/dev/null || return 1",
-        crate::token::MAX_OWNER_BYTES
+        token::MAX_OWNER_BYTES
     );
     let _ = writeln!(
         s,
@@ -545,7 +550,7 @@ fn authority_token_script(state_root: &StateRoot, identity: &TokenIdentity, clai
     let _ = writeln!(
         s,
         "sd_publish() {{ SD_TMP=\"$SD_OWNER_FILE.tmp.$$\"; (set -C; : >\"$SD_TMP\") 2>/dev/null || return 1; {{ printf 'protocol=%s\\n' \"$SD_PROTOCOL\"; printf 'digest_version=%s\\n' \"$SD_DIGEST_VERSION\"; printf 'namespace=%s\\n' \"$SD_NAMESPACE\"; printf 'digest=%s\\n' \"$SD_DIGEST\"; printf 'owner=%s\\n' \"$SD_IN_OWNER\"; printf 'fingerprint=%s\\n' \"$SD_IN_FP\"; printf 'created_at_ms=%s\\n' \"$SD_RC\"; printf 'durability=%s\\n' {marker}; }} >\"$SD_TMP\" 2>/dev/null || {{ rm -f \"$SD_TMP\"; return 1; }}; chmod 600 \"$SD_TMP\" 2>/dev/null || {{ rm -f \"$SD_TMP\"; return 1; }}; python3 -c {helper} publish \"$SD_TMP\" \"$SD_OWNER_FILE\" \"$SD_ANCHOR\" >/dev/null 2>&1 || return 1; SD_TMP=''; }}",
-        marker = crate::render::sh_quote(AUTHORITY_DURABILITY_MARKER),
+        marker = render::sh_quote(AUTHORITY_DURABILITY_MARKER),
     );
     if claim {
         let _ = writeln!(
@@ -629,7 +634,7 @@ fn authority_token_script(state_root: &StateRoot, identity: &TokenIdentity, clai
         let _ = writeln!(
             s,
             "[ -z \"$SD_IN_CREATED_AT\" ] || ( [ \"$SD_IN_CREATED_AT\" -gt 0 ] 2>/dev/null && [ \"$SD_IN_CREATED_AT\" -le {} ] 2>/dev/null ) || sd_fail request_created_at",
-            crate::token::MAX_ULID_TIMESTAMP_MS
+            token::MAX_ULID_TIMESTAMP_MS
         );
         let _ = writeln!(
             s,
@@ -719,7 +724,7 @@ fn authority_token_script(state_root: &StateRoot, identity: &TokenIdentity, clai
     let _ = writeln!(
         s,
         "  [ \"$SD_RC\" -gt 0 ] 2>/dev/null && [ \"$SD_RC\" -le {} ] 2>/dev/null || sd_fail owner_created_at",
-        crate::token::MAX_ULID_TIMESTAMP_MS
+        token::MAX_ULID_TIMESTAMP_MS
     );
     let _ = writeln!(
         s,
@@ -769,7 +774,7 @@ fn authority_token_script(state_root: &StateRoot, identity: &TokenIdentity, clai
         let _ = writeln!(
             s,
             "[ \"$SD_RC\" -gt 0 ] 2>/dev/null && [ \"$SD_RC\" -le {} ] 2>/dev/null || sd_fail token_clock",
-            crate::token::MAX_ULID_TIMESTAMP_MS
+            token::MAX_ULID_TIMESTAMP_MS
         );
         let _ = writeln!(s, "sd_publish || sd_fail owner_publish");
         let _ = writeln!(
@@ -783,11 +788,11 @@ fn authority_token_script(state_root: &StateRoot, identity: &TokenIdentity, clai
 }
 
 fn authority_token_claim_script(state_root: &StateRoot, identity: &TokenIdentity) -> String {
-    authority_token_script(state_root, identity, true)
+    authority_token_script(state_root, identity, TokenScriptMode::Claim)
 }
 
 fn authority_token_lookup_script(state_root: &StateRoot, identity: &TokenIdentity) -> String {
-    authority_token_script(state_root, identity, false)
+    authority_token_script(state_root, identity, TokenScriptMode::Lookup)
 }
 
 /// Parses a complete, versioned authority response.
@@ -803,7 +808,7 @@ fn parse_authority_claim(
     requested: &TokenOwner,
     host: &Host,
 ) -> Result<AuthorityClaim, JobClientError> {
-    let mut fields = std::collections::BTreeMap::<&str, &str>::new();
+    let mut fields = BTreeMap::<&str, &str>::new();
     for line in stdout.lines() {
         let Some((key, value)) = line.trim().split_once('=') else {
             return Err(JobClientError::TokenProtocol {

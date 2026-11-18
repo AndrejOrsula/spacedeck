@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use super::{Backend, SessionError, local_attach_argv, local_attach_argv_with_timeout};
+use super::{Backend, SessionError};
+use crate::ops::FleetError;
 use crate::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use std::future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,7 +94,7 @@ impl Transport for ReplyTransport {
         match self.reply.clone() {
             Reply::Outcome(outcome) => Box::pin(async move { Ok(outcome) }),
             Reply::Error(error) => Box::pin(async move { Err(error) }),
-            Reply::Pending => Box::pin(std::future::pending()),
+            Reply::Pending => Box::pin(future::pending()),
         }
     }
 }
@@ -100,7 +102,7 @@ impl Transport for ReplyTransport {
 #[tokio::test]
 async fn local_zellij_attach_is_literal_direct_argv() {
     let transport = LookupTransport::default();
-    let argv = local_attach_argv(&transport, &host(true), Backend::Zellij, "work run")
+    let argv = super::local_attach_argv(&transport, &host(true), Backend::Zellij, "work run")
         .await
         .unwrap();
     assert_eq!(argv, ["zellij", "attach", "work run"]);
@@ -110,7 +112,7 @@ async fn local_zellij_attach_is_literal_direct_argv() {
 #[tokio::test]
 async fn local_tmux_numeric_name_is_resolved_once_through_transport() {
     let transport = LookupTransport::default();
-    let argv = local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
+    let argv = super::local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
         .await
         .unwrap();
     assert_eq!(argv, ["tmux", "attach", "-t", "=$7"]);
@@ -126,7 +128,7 @@ async fn local_tmux_lookup_failure_is_typed() {
         host: "workstation".to_owned(),
         message: "test failure".to_owned(),
     });
-    let error = local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
+    let error = super::local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -146,7 +148,7 @@ async fn local_tmux_lookup_truncation_is_typed() {
         truncated: true,
         ..ExecOutcome::default()
     });
-    let error = local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
+    let error = super::local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -161,7 +163,7 @@ async fn local_tmux_lookup_truncation_is_typed() {
 #[tokio::test]
 async fn local_tmux_lookup_timeout_is_a_retryable_read_deadline() {
     let transport = ReplyTransport::pending();
-    let error = local_attach_argv_with_timeout(
+    let error = super::local_attach_argv_with_timeout(
         &transport,
         &host(true),
         Backend::Tmux,
@@ -182,14 +184,14 @@ async fn local_tmux_lookup_timeout_is_a_retryable_read_deadline() {
     );
     // The lookup is a read-only `tmux list-sessions`, so the retry verdict a
     // face receives must invite asking again.
-    let fleet = crate::ops::FleetError::from(error);
+    let fleet = FleetError::from(error);
     assert!(fleet.retryable, "{fleet:?}");
 }
 
 #[tokio::test]
 async fn local_attach_refuses_ssh_hosts_before_lookup() {
     let transport = LookupTransport::default();
-    let error = local_attach_argv(&transport, &host(false), Backend::Tmux, "work")
+    let error = super::local_attach_argv(&transport, &host(false), Backend::Tmux, "work")
         .await
         .unwrap_err();
     assert!(matches!(error, SessionError::NotLocal { ref host } if host == "workstation"));

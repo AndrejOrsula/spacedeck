@@ -13,20 +13,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use rmcp::ClientServiceExt as _;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion,
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
+    ProtocolVersion,
 };
-use rmcp::service::ClientLifecycleMode;
+use rmcp::service::{ClientLifecycleMode, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ClientServiceExt as _, RoleClient};
 use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck_server::Spacedeck;
+use spacedeck_server::{Spacedeck, http};
+use std::path::PathBuf;
+use std::{fs, process};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio::time;
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "d075-server-face-token";
@@ -214,7 +222,7 @@ impl Transport for MixedTransport {
     }
 }
 
-struct FixtureRoot(std::path::PathBuf);
+struct FixtureRoot(PathBuf);
 
 impl FixtureRoot {
     fn new(label: &str) -> Self {
@@ -222,14 +230,14 @@ impl FixtureRoot {
         let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
         Self(spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-d075-server-{label}-{}-{suffix}",
-            std::process::id()
+            process::id()
         )))
     }
 }
 
 impl Drop for FixtureRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -251,8 +259,8 @@ fn deck(name: &str) -> (Spacedeck, FixtureRoot) {
     (deck, root)
 }
 
-async fn rest(router: &axum::Router, path: &str) -> (StatusCode, serde_json::Value) {
-    tokio::time::timeout(IO_TIMEOUT, async {
+async fn rest(router: &Router, path: &str) -> (StatusCode, serde_json::Value) {
+    time::timeout(IO_TIMEOUT, async {
         let response = router
             .clone()
             .oneshot(
@@ -281,13 +289,13 @@ async fn rest(router: &axum::Router, path: &str) -> (StatusCode, serde_json::Val
 }
 
 struct McpFixture {
-    client: Option<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>>,
-    server: Option<tokio::task::JoinHandle<()>>,
+    client: Option<RunningService<RoleClient, ClientConfig>>,
+    server: Option<JoinHandle<()>>,
 }
 
 impl McpFixture {
-    async fn connect(router: axum::Router, token: &str) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    async fn connect(router: Router, token: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("MCP listener");
         let address = listener.local_addr().expect("MCP address");
@@ -296,9 +304,7 @@ impl McpFixture {
         });
 
         let mut config =
-            rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
-                format!("http://{address}/mcp"),
-            );
+            StreamableHttpClientTransportConfig::with_uri(format!("http://{address}/mcp"));
         config.auth_header = Some(token.to_owned());
         let transport = StreamableHttpClientTransport::from_config(config);
         let mut info = ClientConfig::new(
@@ -306,7 +312,7 @@ impl McpFixture {
             Implementation::new("d075-test", "0.0.1"),
         );
         info.protocol_version = ProtocolVersion::V_2026_07_28;
-        let client = match tokio::time::timeout(
+        let client = match time::timeout(
             IO_TIMEOUT,
             info.serve_with_lifecycle(
                 transport,
@@ -335,7 +341,7 @@ impl McpFixture {
 
     async fn shutdown(mut self) {
         if let Some(client) = self.client.take() {
-            let _ = tokio::time::timeout(IO_TIMEOUT, client.cancel()).await;
+            let _ = time::timeout(IO_TIMEOUT, client.cancel()).await;
         }
         if let Some(server) = self.server.take() {
             abort_server(server).await;
@@ -351,17 +357,17 @@ impl Drop for McpFixture {
     }
 }
 
-async fn abort_server(mut server: tokio::task::JoinHandle<()>) {
+async fn abort_server(mut server: JoinHandle<()>) {
     server.abort();
-    let _ = tokio::time::timeout(IO_TIMEOUT, &mut server).await;
+    let _ = time::timeout(IO_TIMEOUT, &mut server).await;
 }
 
 async fn call_tool(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>,
+    client: &RunningService<RoleClient, ClientConfig>,
     request: CallToolRequestParams,
     label: &'static str,
-) -> rmcp::model::CallToolResult {
-    tokio::time::timeout(IO_TIMEOUT, client.call_tool(request))
+) -> CallToolResult {
+    time::timeout(IO_TIMEOUT, client.call_tool(request))
         .await
         .unwrap_or_else(|_| panic!("{label} timed out"))
         .unwrap_or_else(|error| panic!("{label}: {error}"))
@@ -424,7 +430,7 @@ fn assert_liveness_rows(value: &serde_json::Value, found: &mut BTreeSet<String>)
 #[tokio::test]
 async fn http_and_mcp_preserve_mixed_liveness_rows_and_detail_route() {
     let (deck, _root) = deck("parity");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
 
     let (status, http_jobs) = rest(&router, "/api/v1/jobs").await;
     assert_eq!(status, StatusCode::OK, "{http_jobs}");
@@ -523,10 +529,10 @@ async fn http_and_mcp_preserve_mixed_liveness_rows_and_detail_route() {
 #[tokio::test]
 async fn job_status_schema_publishes_additive_optional_liveness_error() {
     let (deck, _root) = deck("schema");
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = http::router(deck, TOKEN.to_owned());
     let fixture = McpFixture::connect(router, TOKEN).await;
     let client = fixture.client.as_ref().expect("MCP client is running");
-    let tools = tokio::time::timeout(IO_TIMEOUT, client.list_all_tools())
+    let tools = time::timeout(IO_TIMEOUT, client.list_all_tools())
         .await
         .expect("MCP tools/list must complete within five seconds")
         .expect("tool catalog");

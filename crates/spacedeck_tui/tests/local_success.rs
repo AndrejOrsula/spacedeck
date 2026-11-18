@@ -21,17 +21,21 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::FutureExt as _;
-use spacedeck::HostTransport;
-use spacedeck::Inventory;
 use spacedeck::job::{JobId, JobStatus, StateRoot};
 use spacedeck::ledger::Ledger;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
+use spacedeck::{HostTransport, Inventory};
+use spacedeck_test_support::{PrivateEnv, Sentinels};
 use spacedeck_tui::NativeOps;
 use spacedeck_tui::ops::{
     CancelRequest, FleetOps, Gated, JobRow, ResumeAnswer, ResumeRequest, RunAnswer, SubmitAnswer,
-    SubmitRequest, SyncRequest, WatchControlId, WatchControlRequest, WatchKind, WatchSpec,
-    WatchStartAnswer, WatchStartRequest,
+    SubmitRequest, SyncRequest, SyncWatchSpec, WatchControlId, WatchControlRequest, WatchKind,
+    WatchSpec, WatchStartAnswer, WatchStartRequest,
 };
+use std::fs::Permissions;
+use std::panic::AssertUnwindSafe;
+use std::{env, fs, io, panic, process};
+use tokio::{process as tokio_process, time};
 
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
 const EXERCISE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -67,17 +71,17 @@ impl PruneRetentionFixture {
     fn corrupt_and_age(job_dir: &Path, expected_run_id: &str) -> Self {
         let marker = job_dir.join("run_identity");
         let ended = job_dir.join("ended");
-        let marker_bytes = std::fs::read(&marker).expect("read owned job run identity");
+        let marker_bytes = fs::read(&marker).expect("read owned job run identity");
         assert_eq!(
             marker_bytes.as_slice(),
             format!("v2:{expected_run_id}\n").as_bytes(),
             "completed job does not have its expected coordinated run marker"
         );
-        let marker_modified = std::fs::metadata(&marker)
+        let marker_modified = fs::metadata(&marker)
             .expect("owned job run identity metadata")
             .modified()
             .expect("owned job run identity modification time");
-        let ended_modified = std::fs::metadata(&ended)
+        let ended_modified = fs::metadata(&ended)
             .expect("owned ended marker metadata")
             .modified()
             .expect("owned ended marker modification time");
@@ -91,14 +95,14 @@ impl PruneRetentionFixture {
             armed: true,
         };
 
-        std::fs::write(&fixture.marker, b"unknown\n").expect("corrupt owned run identity");
+        fs::write(&fixture.marker, b"unknown\n").expect("corrupt owned run identity");
         let old = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
         File::open(&fixture.ended)
             .expect("open owned ended marker")
             .set_times(FileTimes::new().set_modified(old))
             .expect("age owned ended marker");
         fixture.aged_ended_modified = Some(
-            std::fs::metadata(&fixture.ended)
+            fs::metadata(&fixture.ended)
                 .expect("aged ended marker metadata")
                 .modified()
                 .expect("aged ended marker modification time"),
@@ -112,8 +116,8 @@ impl PruneRetentionFixture {
         self.armed = false;
     }
 
-    fn restore_inner(&self) -> std::io::Result<()> {
-        std::fs::write(&self.marker, &self.marker_bytes)?;
+    fn restore_inner(&self) -> io::Result<()> {
+        fs::write(&self.marker, &self.marker_bytes)?;
         File::open(&self.marker)?.set_times(FileTimes::new().set_modified(self.marker_modified))?;
         File::open(&self.ended)?.set_times(FileTimes::new().set_modified(self.ended_modified))?;
         Ok(())
@@ -146,24 +150,21 @@ impl Fixture {
             );
         }
 
-        let root =
-            spacedeck_test_support::scratch_root().join(format!("n-{:x}", std::process::id()));
-        std::fs::create_dir(&root).expect("create fixture root");
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .expect("restrict fixture root");
+        let root = spacedeck_test_support::scratch_root().join(format!("n-{:x}", process::id()));
+        fs::create_dir(&root).expect("create fixture root");
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("restrict fixture root");
 
         // HostTransport reads the private child account's HOME. Use that same
         // directory for tilde expansion and foreground session assertions.
-        let home = PathBuf::from(std::env::var_os("HOME").expect("private child HOME"));
-        let state =
-            PathBuf::from(std::env::var_os("XDG_STATE_HOME").expect("private child state root"));
-        let tmp = PathBuf::from(std::env::var_os("TMPDIR").expect("private child TMPDIR"));
+        let home = PathBuf::from(env::var_os("HOME").expect("private child HOME"));
+        let state = PathBuf::from(env::var_os("XDG_STATE_HOME").expect("private child state root"));
+        let tmp = PathBuf::from(env::var_os("TMPDIR").expect("private child TMPDIR"));
         let target_state = root.join("target-state");
         let bin = root.join("bin");
         let source = root.join("source");
         for directory in [&home, &state, &tmp, &target_state, &bin, &source] {
-            std::fs::create_dir_all(directory).expect("create fixture directory");
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            fs::create_dir_all(directory).expect("create fixture directory");
+            fs::set_permissions(directory, Permissions::from_mode(0o700))
                 .expect("restrict fixture directory");
         }
 
@@ -171,8 +172,8 @@ impl Fixture {
         let ssh_calls = root.join("ssh.calls");
         let gpu_calls = root.join("gpu.calls");
         let config = root.join("config.toml");
-        let user = std::env::var("USER").unwrap_or_else(|_| "spacedeck-fixture".to_owned());
-        let machine_id = std::fs::read_to_string("/etc/machine-id")
+        let user = env::var("USER").unwrap_or_else(|_| "spacedeck-fixture".to_owned());
+        let machine_id = fs::read_to_string("/etc/machine-id")
             .expect("local fixture needs /etc/machine-id")
             .trim()
             .to_owned();
@@ -203,8 +204,7 @@ impl Fixture {
         write_executable(&bin.join("xpu-smi"), "#!/bin/sh\nexit 127\n");
         write_executable(&bin.join("zellij"), "#!/bin/sh\nexit 127\n");
 
-        std::fs::write(source.join("payload.txt"), b"native-sync-payload\n")
-            .expect("write sync source");
+        fs::write(source.join("payload.txt"), b"native-sync-payload\n").expect("write sync source");
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let sync_root = target_state.join("sync-root");
         let config_text = format!(
@@ -257,7 +257,7 @@ into = "~/pulled/{{host}}/"
             source = toml_string(&format!("{}/", source.display())),
             sync_root = sync_root.display(),
         );
-        std::fs::write(&config, config_text).expect("write fixture config");
+        fs::write(&config, config_text).expect("write fixture config");
 
         Self {
             cleanup_verified: false,
@@ -276,11 +276,11 @@ into = "~/pulled/{{host}}/"
     }
 
     fn ops(&self) -> NativeOps {
-        let text = std::fs::read_to_string(&self.config).expect("read fixture config");
+        let text = fs::read_to_string(&self.config).expect("read fixture config");
         let (config, inventory) = Inventory::from_toml(&text).expect("parse fixture inventory");
         let ssh = SshTransport::new(SshConfigFile::default(), self.user.clone());
         let transport = HostTransport::from_ssh(ssh);
-        NativeOps::new_with_ledger(
+        NativeOps::try_new_with_ledger(
             config,
             inventory,
             transport,
@@ -356,7 +356,7 @@ into = "~/pulled/{{host}}/"
         for path in [self.audit_path(), self.usage_path(), self.ledger_path()] {
             assert!(path.is_file(), "missing private store {}", path.display());
             assert!(
-                std::fs::metadata(&path).expect("store metadata").len() > 0,
+                fs::metadata(&path).expect("store metadata").len() > 0,
                 "empty private store {}",
                 path.display()
             );
@@ -367,7 +367,7 @@ into = "~/pulled/{{host}}/"
             "missing private telemetry ring"
         );
         assert!(
-            std::fs::read_dir(self.telemetry_path())
+            fs::read_dir(self.telemetry_path())
                 .expect("read telemetry ring")
                 .next()
                 .is_some(),
@@ -380,7 +380,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.stop_tmux();
         if self.cleanup_verified {
-            let _ = std::fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.root);
         } else {
             eprintln!(
                 "cleanup unverified; retaining fixture root {}",
@@ -394,7 +394,7 @@ async fn bounded<F, T>(label: &str, future: F) -> T
 where
     F: Future<Output = T>,
 {
-    tokio::time::timeout(OP_TIMEOUT, future)
+    time::timeout(OP_TIMEOUT, future)
         .await
         .unwrap_or_else(|_| panic!("{label} timed out after {OP_TIMEOUT:?}"))
 }
@@ -408,7 +408,7 @@ where
     if remaining.is_zero() {
         return Err(format!("{label}: cleanup deadline reached"));
     }
-    match tokio::time::timeout(remaining.min(OP_TIMEOUT), future).await {
+    match time::timeout(remaining.min(OP_TIMEOUT), future).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(format!("{label} failed: {error:?}")),
         Err(error) => Err(format!("{label} timed out: {error}")),
@@ -462,7 +462,7 @@ async fn assert_retention_warning(
     .await
     .expect("read jobs despite retention warning");
     assert_eq!(
-        std::fs::read(&retention_fixture.marker).expect("corrupted run identity remains"),
+        fs::read(&retention_fixture.marker).expect("corrupted run identity remains"),
         b"unknown\n",
         "retention sweep changed the unknown run identity"
     );
@@ -471,7 +471,7 @@ async fn assert_retention_warning(
         "retention sweep deleted the aged ended marker"
     );
     assert_eq!(
-        std::fs::metadata(&retention_fixture.ended)
+        fs::metadata(&retention_fixture.ended)
             .expect("aged ended marker remains")
             .modified()
             .expect("aged ended marker modification time remains"),
@@ -482,12 +482,12 @@ async fn assert_retention_warning(
     );
     retention_fixture.restore();
     assert_eq!(
-        std::fs::read(&retention_fixture.marker).expect("restored run identity"),
+        fs::read(&retention_fixture.marker).expect("restored run identity"),
         retention_fixture.marker_bytes,
         "run identity bytes were not restored"
     );
     assert_eq!(
-        std::fs::metadata(&retention_fixture.marker)
+        fs::metadata(&retention_fixture.marker)
             .expect("restored run identity metadata")
             .modified()
             .expect("restored run identity modification time"),
@@ -495,7 +495,7 @@ async fn assert_retention_warning(
         "run identity modification time was not restored"
     );
     assert_eq!(
-        std::fs::metadata(&retention_fixture.ended)
+        fs::metadata(&retention_fixture.ended)
             .expect("restored ended marker metadata")
             .modified()
             .expect("restored ended marker modification time"),
@@ -561,7 +561,7 @@ async fn cleanup(ops: &NativeOps, watch: &mut Option<WatchControlRequest>) -> Re
             }
             Err(error) => failures.push(error),
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     if !terminal {
         failures.push("cleanup could not establish terminal local jobs".to_owned());
@@ -780,7 +780,7 @@ command = ["sleep", "300"]
             free_after_cancel = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
         free_after_cancel,
@@ -906,15 +906,16 @@ command = ["sleep", "300"]
     };
     assert!(pulled.ok, "sync pull failed: {pulled:?}");
     assert_eq!(
-        std::fs::read_to_string(fixture.home.join("pulled/target/payload.txt"))
+        fs::read_to_string(fixture.home.join("pulled/target/payload.txt"))
             .expect("read pulled payload"),
         "native-sync-payload\n"
     );
 
-    let control_id = WatchControlId::new("native-sync-watch-control").expect("watch control id");
+    let control_id =
+        WatchControlId::try_new("native-sync-watch-control").expect("watch control id");
     let request = WatchStartRequest {
         control_id: control_id.clone(),
-        spec: WatchSpec::Sync(spacedeck_tui::ops::SyncWatchSpec {
+        spec: WatchSpec::Sync(SyncWatchSpec {
             profile: "push-local".to_owned(),
             on: Some("target".to_owned()),
         }),
@@ -999,10 +1000,7 @@ command = ["sleep", "300"]
     );
     fixture.assert_stores();
     assert!(
-        !fixture.ssh_calls.exists()
-            || std::fs::read(&fixture.ssh_calls)
-                .unwrap_or_default()
-                .is_empty(),
+        !fixture.ssh_calls.exists() || fs::read(&fixture.ssh_calls).unwrap_or_default().is_empty(),
         "local matrix invoked SSH: {}",
         fixture.ssh_calls.display()
     );
@@ -1013,8 +1011,8 @@ command = ["sleep", "300"]
 }
 
 async fn run_isolated_child() {
-    let env = spacedeck_test_support::PrivateEnv::new("tui-local-success-child");
-    let mut command = Command::new(std::env::current_exe().expect("native TUI test executable"));
+    let env = PrivateEnv::new("tui-local-success-child");
+    let mut command = Command::new(env::current_exe().expect("native TUI test executable"));
     command
         .args(["--exact", "local_native_success_paths", "--nocapture"])
         .env_clear()
@@ -1026,10 +1024,10 @@ async fn run_isolated_child() {
     command.env("SPACEDECK_TUI_NATIVE_LOCAL_CHILD", "1");
     let child_marker = env.root().join("child-completed");
     command.env("SPACEDECK_TUI_NATIVE_LOCAL_MARKER", &child_marker);
-    let mut child = tokio::process::Command::from(command)
+    let mut child = tokio_process::Command::from(command)
         .spawn()
         .expect("spawn isolated native TUI test");
-    let status = match tokio::time::timeout(CHILD_TIMEOUT, child.wait()).await {
+    let status = match time::timeout(CHILD_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             let _ = child.start_kill();
@@ -1040,7 +1038,7 @@ async fn run_isolated_child() {
         }
         Err(error) => {
             let kill = child.start_kill();
-            let reap = tokio::time::timeout(OP_TIMEOUT, child.wait()).await;
+            let reap = time::timeout(OP_TIMEOUT, child.wait()).await;
             panic!(
                 "native local child timed out after {CHILD_TIMEOUT:?}: {error}; kill={kill:?} reap={reap:?}; root retained at {}",
                 env.root().display()
@@ -1053,11 +1051,11 @@ async fn run_isolated_child() {
         env.root().display()
     );
     assert_eq!(
-        std::fs::read(&child_marker).unwrap_or_default(),
+        fs::read(&child_marker).unwrap_or_default(),
         b"native-local-assertions-passed\n",
         "native local child assertions did not run"
     );
-    std::fs::remove_dir_all(env.root()).expect("remove isolated child root");
+    fs::remove_dir_all(env.root()).expect("remove isolated child root");
 }
 
 /// Installed by a child process so this process never holds a writable
@@ -1067,10 +1065,10 @@ async fn run_isolated_child() {
 fn write_executable(path: &Path, text: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, text)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, text)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = process::Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -1082,7 +1080,7 @@ fn write_executable(path: &Path, text: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -1097,11 +1095,11 @@ fn toml_string(text: &str) -> String {
 
 #[tokio::test]
 async fn local_native_success_paths() {
-    if std::env::var_os("SPACEDECK_TUI_NATIVE_LOCAL_CHILD").is_none() {
+    if env::var_os("SPACEDECK_TUI_NATIVE_LOCAL_CHILD").is_none() {
         // The account's real state: the child must not touch it. Another
         // session may append its own records meanwhile, so only a rewrite or
         // a removal fails.
-        let sentinels = spacedeck_test_support::Sentinels::capture_operator();
+        let sentinels = Sentinels::capture_operator();
         run_isolated_child().await;
         sentinels.assert_only_appended();
         return;
@@ -1110,9 +1108,13 @@ async fn local_native_success_paths() {
     let mut fixture = Fixture::new();
     let ops = fixture.ops();
     let mut watch = None;
-    let outcome = tokio::time::timeout(
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the fixture must clean up even when the checked code panics"
+    )]
+    let outcome = time::timeout(
         EXERCISE_TIMEOUT,
-        std::panic::AssertUnwindSafe(exercise(&ops, &fixture, &mut watch)).catch_unwind(),
+        AssertUnwindSafe(exercise(&ops, &fixture, &mut watch)).catch_unwind(),
     )
     .await;
     let cleanup_result = cleanup(&ops, &mut watch).await;
@@ -1124,8 +1126,8 @@ async fn local_native_success_paths() {
             if let Err(error) = cleanup_result {
                 panic!("native local cleanup failed: {error}");
             }
-            std::fs::write(
-                std::env::var_os("SPACEDECK_TUI_NATIVE_LOCAL_MARKER").unwrap(),
+            fs::write(
+                env::var_os("SPACEDECK_TUI_NATIVE_LOCAL_MARKER").unwrap(),
                 b"native-local-assertions-passed\n",
             )
             .expect("write native local child completion marker");
@@ -1134,7 +1136,7 @@ async fn local_native_success_paths() {
             if let Err(error) = cleanup_result {
                 eprintln!("native local cleanup after exercise failure: {error}");
             }
-            std::panic::resume_unwind(payload);
+            panic::resume_unwind(payload);
         }
         Err(error) => {
             if let Err(cleanup_error) = cleanup_result {

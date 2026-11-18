@@ -30,6 +30,18 @@ repos:
         types: [rust]
         pass_filenames: false
 
+      # The Google Rust Style Guide's import, hex-literal and macro-matcher
+      # rules are nightly-only rustfmt options; stable `cargo fmt`
+      # above and in CI keeps their result but cannot restore it. The pinned
+      # nightly is never installed from here: a missing toolchain
+      # fails the hook instead.
+      - id: cargo-fmt-guide
+        name: cargo fmt guide options (write)
+        entry: env RUSTUP_AUTO_INSTALL=0 cargo +nightly-2026-07-26 fmt --all -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true
+        language: system
+        types: [rust]
+        pass_filenames: false
+
       - id: cargo-clippy
         name: cargo clippy
         entry: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

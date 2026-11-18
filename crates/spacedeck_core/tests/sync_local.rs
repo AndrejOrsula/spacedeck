@@ -6,9 +6,15 @@
 use std::path::PathBuf;
 
 use spacedeck_core::inventory::{Host, Inventory};
-use spacedeck_core::sync::{SyncError, SyncProfile, execute};
+use spacedeck_core::sync::{SyncError, SyncProfile, Transfer};
 use spacedeck_core::transport::LocalTransport;
-use spacedeck_core::workflow::{self, Acquire};
+use spacedeck_core::workflow::Acquire;
+use spacedeck_core::{sync, workflow};
+use std::os::unix;
+use std::sync::atomic;
+use std::sync::atomic::AtomicUsize;
+use std::time::SystemTime;
+use std::{env, fs, process, time};
 
 struct Scratch {
     root: PathBuf,
@@ -20,33 +26,33 @@ impl Scratch {
         // removes its root, so two started in one clock tick must not share
         // it. A shared root losing its source mid-copy is the likely cause of
         // an rsync exit 23 seen once in CI.
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, atomic::Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-sync-local-{}-{sequence}-{nonce}",
-            std::process::id()
+            process::id()
         ));
-        std::fs::create_dir(&root).unwrap();
+        fs::create_dir(&root).unwrap();
         Self { root }
     }
 
     fn source(&self, name: &str) -> PathBuf {
         let path = self.root.join(name);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
+            fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(&path, b"local sync fixture\n").unwrap();
+        fs::write(&path, b"local sync fixture\n").unwrap();
         path
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -65,8 +71,8 @@ fn workflow_host(scratch: &Scratch) -> Host {
 }
 
 /// Runs a transfer that must succeed, printing rsync's output when it does not.
-async fn assert_transferred(transfer: &spacedeck_core::sync::Transfer) {
-    let outcome = execute(transfer, &[]).await.unwrap();
+async fn assert_transferred(transfer: &Transfer) {
+    let outcome = sync::execute(transfer, &[]).await.unwrap();
     assert_eq!(
         outcome.exit, 0,
         "rsync stdout: {}\nrsync stderr: {}",
@@ -74,7 +80,7 @@ async fn assert_transferred(transfer: &spacedeck_core::sync::Transfer) {
     );
 }
 
-fn run_local(profile: &SyncProfile, host: &Host, dry_run: bool) -> spacedeck_core::sync::Transfer {
+fn run_local(profile: &SyncProfile, host: &Host, dry_run: bool) -> Transfer {
     let mut transfer = profile.transfer_for_host("local", host, dry_run).unwrap();
     "/usr/bin/rsync".clone_into(&mut transfer.argv[0]);
     transfer
@@ -104,7 +110,7 @@ async fn local_push_default_keeps_missing_parent_refusal() {
             .any(|argument| argument.contains("local:"))
     );
 
-    let outcome = execute(&transfer, &[]).await.unwrap();
+    let outcome = sync::execute(&transfer, &[]).await.unwrap();
     assert_ne!(outcome.exit, 0);
     assert!(!destination.parent().unwrap().exists());
 }
@@ -125,7 +131,7 @@ async fn local_push_mkpath_creates_only_the_parent_and_preserves_spaces() {
     assert_transferred(&transfer).await;
     assert!(destination.parent().unwrap().is_dir());
     assert_eq!(
-        std::fs::read_to_string(destination).unwrap(),
+        fs::read_to_string(destination).unwrap(),
         "local sync fixture\n"
     );
 }
@@ -148,7 +154,7 @@ async fn local_rsync_accepts_dollar_and_quote_paths_after_structural_validation(
     let transfer = run_local(&profile, &local_host(), false);
     assert_transferred(&transfer).await;
     assert_eq!(
-        std::fs::read_to_string(destination).unwrap(),
+        fs::read_to_string(destination).unwrap(),
         "local sync fixture\n"
     );
 }
@@ -172,10 +178,10 @@ addr = "remote.example"
     let profile = SyncProfile::copy("@all", vec!["/tmp/source".to_owned()], "/tmp/a$b");
 
     profile.validate("mixed").unwrap();
-    let transfers = hosts
+    let transfers: Result<Vec<_>, _> = hosts
         .iter()
         .map(|host| profile.transfer_for_host("mixed", host, false))
-        .collect::<Result<Vec<_>, _>>();
+        .collect();
     assert!(matches!(
         transfers,
         Err(SyncError::UnsafeRemotePath { character: '$', .. })
@@ -228,7 +234,7 @@ async fn guarded_local_workflow_copy_owns_nested_parent_and_stale_copy_is_inert(
     transfer.mark_local_parent_guarded();
     assert_transferred(&transfer).await;
     assert_eq!(
-        std::fs::read_to_string(&destination).unwrap(),
+        fs::read_to_string(&destination).unwrap(),
         "local sync fixture\n"
     );
 
@@ -248,7 +254,7 @@ async fn guarded_local_workflow_copy_owns_nested_parent_and_stale_copy_is_inert(
     )
     .unwrap();
     transfer.mark_local_parent_guarded();
-    assert_ne!(execute(&transfer, &[]).await.unwrap().exit, 0);
+    assert_ne!(sync::execute(&transfer, &[]).await.unwrap().exit, 0);
     assert!(!stale.parent().unwrap().exists());
 }
 
@@ -265,7 +271,7 @@ async fn local_pull_keeps_automatic_parent_creation() {
     let transfer = run_local(&profile, &local_host(), false);
     assert_transferred(&transfer).await;
     assert_eq!(
-        std::fs::read_to_string(destination.join("remote source.txt")).unwrap(),
+        fs::read_to_string(destination.join("remote source.txt")).unwrap(),
         "local sync fixture\n"
     );
 }
@@ -293,7 +299,7 @@ async fn local_dry_run_flags_never_create_a_destination() {
                 .iter()
                 .any(|argument| argument.starts_with("--rsync-path="))
         );
-        let outcome = execute(&transfer, &[]).await.unwrap();
+        let outcome = sync::execute(&transfer, &[]).await.unwrap();
         assert_ne!(outcome.exit, 0);
         assert!(!destination.parent().unwrap().exists());
     }
@@ -306,10 +312,10 @@ fn local_paths_expand_home_and_refuse_named_user_and_relative_colon() {
     let mut tilde = SyncProfile::copy("local", vec![source.to_owned()], "~/nested-target");
     tilde.mkpath = true;
     let transfer = tilde.transfer_for_host("local", &host, false).unwrap();
-    let home = std::env::var("HOME").unwrap();
+    let home = env::var("HOME").unwrap();
     assert_eq!(transfer.destination, format!("{home}/nested-target"));
 
-    let cwd = std::env::current_dir().unwrap();
+    let cwd = env::current_dir().unwrap();
     let relative = SyncProfile::copy(
         "local",
         vec!["relative/source".to_owned()],
@@ -382,9 +388,9 @@ fn local_delete_refuses_lexical_and_symlink_alias_overlaps() {
     }
 
     let actual = scratch.root.join("actual");
-    std::fs::create_dir_all(actual.join("tree")).unwrap();
+    fs::create_dir_all(actual.join("tree")).unwrap();
     let alias = scratch.root.join("alias");
-    std::os::unix::fs::symlink(&actual, &alias).unwrap();
+    unix::fs::symlink(&actual, &alias).unwrap();
     let source = actual.join("tree");
     let destination = alias.join("tree").join("target");
     let mut symlink = SyncProfile::copy(
@@ -403,7 +409,7 @@ fn local_delete_refuses_lexical_and_symlink_alias_overlaps() {
 fn local_delete_refuses_unresolvable_symlink_with_typed_error() {
     let scratch = Scratch::new();
     let dangling = scratch.root.join("dangling");
-    std::os::unix::fs::symlink(scratch.root.join("missing"), &dangling).unwrap();
+    unix::fs::symlink(scratch.root.join("missing"), &dangling).unwrap();
     let destination = scratch.root.join("destination");
     let mut profile = SyncProfile::copy(
         "local",
@@ -429,8 +435,8 @@ async fn local_delete_rechecks_overlap_before_execution_effects() {
     );
     profile.delete = true;
     let transfer = run_local(&profile, &local_host(), false);
-    std::os::unix::fs::symlink(&source, &destination).unwrap();
-    let error = execute(&transfer, &[]).await.unwrap_err();
+    unix::fs::symlink(&source, &destination).unwrap();
+    let error = sync::execute(&transfer, &[]).await.unwrap_err();
     assert!(matches!(error, SyncError::LocalPathOverlap { .. }));
     assert!(source.exists());
 }

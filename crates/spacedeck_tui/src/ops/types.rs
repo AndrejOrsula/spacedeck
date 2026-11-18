@@ -1,7 +1,15 @@
 use std::collections::BTreeMap;
 
-use spacedeck::job::JobStatus;
+#[cfg(not(target_arch = "wasm32"))]
+use futures::future::BoxFuture;
+#[cfg(target_arch = "wasm32")]
+use futures::future::LocalBoxFuture;
+use spacedeck::contract::{HostResult, StreamEvent, Summary};
+use spacedeck::job::{JobStatus, LifecycleEvent};
+use spacedeck::job_diagnostics::TelemetryContext;
+use spacedeck::manifest::JobPreview;
 use spacedeck::recovery::CapacityPolicy;
+use std::sync::mpsc;
 
 /// One row of the jobs view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +219,7 @@ pub struct JobDetail {
     /// Diagnostic only: `status`, `exit` and `result_line` stay the truth.
     /// Defaulted on decode so a server that predates the field still answers.
     #[serde(default)]
-    pub events: Vec<spacedeck::job::LifecycleEvent>,
+    pub events: Vec<LifecycleEvent>,
     /// Journal lines nothing could read.
     #[serde(default)]
     pub events_skipped: usize,
@@ -220,7 +228,7 @@ pub struct JobDetail {
     /// This is diagnostic context only: it does not attribute host usage to
     /// this job or change the recorded lifecycle state.
     #[serde(default)]
-    pub telemetry_context: Option<spacedeck::job_diagnostics::TelemetryContext>,
+    pub telemetry_context: Option<TelemetryContext>,
     /// The bounded trailing stderr diagnostic, when the target could read it.
     ///
     /// An absent value means unreadable or unavailable; an empty value means
@@ -515,7 +523,7 @@ pub struct Plan<R> {
     /// Older backends may omit this additive field. Keeping it optional lets
     /// the shared face preserve their plan response while newer native and
     /// HTTP paths show the same redacted command matrix.
-    pub jobs: Option<Vec<spacedeck::manifest::JobPreview>>,
+    pub jobs: Option<Vec<JobPreview>>,
     /// Durable run identity, when the backend has resolved one for the plan.
     pub run_id: Option<String>,
     /// Canonical request to send on confirmation.
@@ -729,9 +737,9 @@ pub struct Woken {
     /// Packets sent locally by the operation.
     pub sent: Vec<WakeSent>,
     /// Relay host outcomes, where a relay was requested.
-    pub relayed: Vec<spacedeck::contract::HostResult>,
+    pub relayed: Vec<HostResult>,
     /// Counts of packet and relay outcomes.
-    pub summary: spacedeck::contract::Summary,
+    pub summary: Summary,
 }
 
 /// Typed cancel response, including a confirmation plan.
@@ -1026,11 +1034,11 @@ pub type SyncResponse = Gated<SyncAnswer, SyncRequest>;
 /// alias is where that difference between the two targets lives, and it is the
 /// only place it does.
 #[cfg(not(target_arch = "wasm32"))]
-pub type OpsFuture<'a, T> = futures::future::BoxFuture<'a, T>;
+pub type OpsFuture<'a, T> = BoxFuture<'a, T>;
 
 /// The future a [`FleetOps`](crate::ops::FleetOps) method returns.
 #[cfg(target_arch = "wasm32")]
-pub type OpsFuture<'a, T> = futures::future::LocalBoxFuture<'a, T>;
+pub type OpsFuture<'a, T> = LocalBoxFuture<'a, T>;
 
 /// Thread-safety, where the target has threads.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1069,4 +1077,4 @@ pub struct CapacityRow {
 ///
 /// A standard-library channel rather than an async one, so the event loop can
 /// drain it between frames with `try_recv` on any target.
-pub type LiveRun = std::sync::mpsc::Receiver<spacedeck::contract::StreamEvent>;
+pub type LiveRun = mpsc::Receiver<StreamEvent>;

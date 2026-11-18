@@ -11,32 +11,32 @@
 #![cfg(feature = "http")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt as _;
 use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
-use spacedeck_server::Spacedeck;
-use spacedeck_server::http::{router, router_with_cockpit};
+use spacedeck_server::{Spacedeck, http};
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{fs, process};
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "correct-horse-battery-staple";
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// A deck with one host and every piece of state inside its own directory.
-fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
+fn deck(name: &str) -> (Spacedeck, PathBuf) {
     let (config, inventory) = Inventory::from_toml("[hosts.h1]\naddr = \"h1.example\"\n").unwrap();
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let dir = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-shell-{}-{name}-{serial}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-shell-{}-{name}-{serial}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     (
         Spacedeck::new(
             config,
@@ -51,7 +51,7 @@ fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
 }
 
 /// One public GET: status, headers and body.
-async fn fetch(router: axum::Router, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+async fn fetch(router: Router, path: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
     fetch_request(
         router,
         Request::builder()
@@ -63,10 +63,7 @@ async fn fetch(router: axum::Router, path: &str) -> (StatusCode, axum::http::Hea
     .await
 }
 
-async fn fetch_request(
-    router: axum::Router,
-    request: Request<Body>,
-) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+async fn fetch_request(router: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let response = router.oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
@@ -75,11 +72,11 @@ async fn fetch_request(
 }
 
 async fn fetch_with_validator(
-    router: axum::Router,
+    router: Router,
     method: &str,
     path: &str,
     validator: &str,
-) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+) -> (StatusCode, HeaderMap, Vec<u8>) {
     fetch_request(
         router,
         Request::builder()
@@ -94,8 +91,8 @@ async fn fetch_with_validator(
 
 async fn page() -> String {
     let (deck, dir) = deck("page");
-    let (status, _, body) = fetch(router(deck, TOKEN.to_owned()), "/").await;
-    let _ = std::fs::remove_dir_all(dir);
+    let (status, _, body) = fetch(http::router(deck, TOKEN.to_owned()), "/").await;
+    let _ = fs::remove_dir_all(dir);
     assert_eq!(status, StatusCode::OK);
     String::from_utf8(body).unwrap()
 }
@@ -106,9 +103,9 @@ async fn every_shell_and_bundle_file_is_revalidated_so_an_upgrade_reaches_the_pa
     // heuristic freshness, and a new binary could pair an old page with a new
     // bundle — two files that share element ids and event names.
     let (deck, dir) = deck("no-cache");
-    std::fs::write(dir.join("cockpit.js"), "export default async () => {};").unwrap();
-    std::fs::write(dir.join("cockpit_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
-    let app = router_with_cockpit(deck, TOKEN.to_owned(), Some(dir.clone()));
+    fs::write(dir.join("cockpit.js"), "export default async () => {};").unwrap();
+    fs::write(dir.join("cockpit_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    let app = http::router_with_cockpit(deck, TOKEN.to_owned(), Some(dir.clone()));
     for path in [
         "/",
         "/index.html",
@@ -128,13 +125,13 @@ async fn every_shell_and_bundle_file_is_revalidated_so_an_upgrade_reaches_the_pa
         );
         assert!(headers.get("etag").is_some(), "{path}");
     }
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn compiled_shell_etags_follow_http_conditional_request_rules() {
     let (deck, dir) = deck("shell-etag");
-    let app = router(deck, TOKEN.to_owned());
+    let app = http::router(deck, TOKEN.to_owned());
     let (status, headers, body) = fetch(app.clone(), "/").await;
     assert_eq!(status, StatusCode::OK);
     let etag = headers
@@ -205,14 +202,14 @@ async fn compiled_shell_etags_follow_http_conditional_request_rules() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn disk_bundle_etags_change_with_the_file_and_keep_conditional_headers() {
     let (deck, dir) = deck("disk-etag");
-    std::fs::write(dir.join("cockpit.js"), "old bundle").unwrap();
-    let app = router_with_cockpit(deck, TOKEN.to_owned(), Some(dir.clone()));
+    fs::write(dir.join("cockpit.js"), "old bundle").unwrap();
+    let app = http::router_with_cockpit(deck, TOKEN.to_owned(), Some(dir.clone()));
     let (status, headers, _body) = fetch(app.clone(), "/cockpit.js").await;
     assert_eq!(status, StatusCode::OK);
     let etag = headers
@@ -228,7 +225,7 @@ async fn disk_bundle_etags_change_with_the_file_and_keep_conditional_headers() {
     assert!(unchanged.is_empty());
     assert_eq!(headers.get("etag").unwrap().to_str().unwrap(), etag);
 
-    std::fs::write(dir.join("cockpit.js"), "new bundle bytes").unwrap();
+    fs::write(dir.join("cockpit.js"), "new bundle bytes").unwrap();
     let (status, headers, changed) =
         fetch_with_validator(app.clone(), "GET", "/cockpit.js", &etag).await;
     assert_eq!(status, StatusCode::OK);
@@ -239,14 +236,14 @@ async fn disk_bundle_etags_change_with_the_file_and_keep_conditional_headers() {
     let (status, _, body) = fetch_with_validator(app, "HEAD", "/cockpit.js", "*").await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(body.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn the_service_worker_cache_name_changes_with_the_build_and_pages_come_from_the_network() {
     let (deck, dir) = deck("sw");
-    let (status, _, body) = fetch(router(deck, TOKEN.to_owned()), "/sw.js").await;
-    let _ = std::fs::remove_dir_all(dir);
+    let (status, _, body) = fetch(http::router(deck, TOKEN.to_owned()), "/sw.js").await;
+    let _ = fs::remove_dir_all(dir);
     assert_eq!(status, StatusCode::OK);
     let source = String::from_utf8(body).unwrap();
     // A constant name meant the worker's bytes never changed when the page
@@ -275,13 +272,13 @@ async fn the_service_worker_cache_name_changes_with_the_build_and_pages_come_fro
         include_bytes!("../assets/apple-touch-icon.png"),
         include_bytes!("../assets/sw.js"),
     ];
-    let digest = spacedeck_server::http::shell_digest(&files);
+    let digest = http::shell_digest(&files);
     assert!(rest.starts_with(&format!("{digest:016x}'")), "{rest}");
     let mut edited = include_bytes!("../assets/index.html").to_vec();
     edited.push(b' ');
     let mut changed = files;
     changed[0] = &edited;
-    assert_ne!(spacedeck_server::http::shell_digest(&changed), digest);
+    assert_ne!(http::shell_digest(&changed), digest);
     let digest: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
     assert_eq!(
         digest.len(),
@@ -355,7 +352,7 @@ async fn the_terminal_grid_keeps_a_dark_surface_and_eink_draws_black_on_white() 
 #[tokio::test]
 async fn every_manifest_icon_is_served_with_its_declared_type() {
     let (deck, dir) = deck("icons");
-    let app = router(deck, TOKEN.to_owned());
+    let app = http::router(deck, TOKEN.to_owned());
     let (_, _, manifest) = fetch(app.clone(), "/manifest.webmanifest").await;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
     let icons = manifest["icons"].as_array().unwrap();
@@ -390,7 +387,7 @@ async fn every_manifest_icon_is_served_with_its_declared_type() {
     );
     assert!(body.starts_with(b"\x89PNG"));
     assert!(page().await.contains("rel=\"apple-touch-icon\""));
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -398,7 +395,7 @@ async fn the_page_refuses_to_be_framed() {
     // A page the operator visits could frame the cockpit, where the stored
     // token applies, and tap-jack the keypad's `y` on a pending confirmation.
     let (deck, dir) = deck("frame");
-    let app = router(deck, TOKEN.to_owned());
+    let app = http::router(deck, TOKEN.to_owned());
     for path in ["/", "/index.html"] {
         let (_, headers, _) = fetch(app.clone(), path).await;
         assert_eq!(
@@ -414,14 +411,14 @@ async fn the_page_refuses_to_be_framed() {
             "{path}"
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn the_worker_keeps_the_bundle_from_install_and_rides_out_a_proxy_5xx() {
     let (deck, dir) = deck("sw-offline");
-    let (_, _, body) = fetch(router(deck, TOKEN.to_owned()), "/sw.js").await;
-    let _ = std::fs::remove_dir_all(dir);
+    let (_, _, body) = fetch(http::router(deck, TOKEN.to_owned()), "/sw.js").await;
+    let _ = fs::remove_dir_all(dir);
     let source = String::from_utf8(body).unwrap();
     // Installed with the bundle, best effort (a server without `--cockpit` has
     // none), so the first offline open is the cockpit and not the fallback.
@@ -437,8 +434,8 @@ async fn the_worker_keeps_the_bundle_from_install_and_rides_out_a_proxy_5xx() {
 #[tokio::test]
 async fn the_worker_clears_only_its_own_older_shells_on_activate() {
     let (deck, dir) = deck("sw-activate");
-    let (_, _, body) = fetch(router(deck, TOKEN.to_owned()), "/sw.js").await;
-    let _ = std::fs::remove_dir_all(dir);
+    let (_, _, body) = fetch(http::router(deck, TOKEN.to_owned()), "/sw.js").await;
+    let _ = fs::remove_dir_all(dir);
     let source = String::from_utf8(body).unwrap();
     // Cache Storage is per origin, not per worker: a cockpit behind a shared
     // origin (`tailscale serve`, a reverse proxy path) that deleted every key
@@ -524,8 +521,8 @@ fn shell_prefix(scope: &str) -> String {
 #[tokio::test]
 async fn the_worker_keeps_another_scopes_shell_on_activate() {
     let (deck, dir) = deck("sw-scope");
-    let (_, _, body) = fetch(router(deck, TOKEN.to_owned()), "/sw.js").await;
-    let _ = std::fs::remove_dir_all(dir);
+    let (_, _, body) = fetch(http::router(deck, TOKEN.to_owned()), "/sw.js").await;
+    let _ = fs::remove_dir_all(dir);
     let source = String::from_utf8(body).unwrap();
     // Two cockpits under different paths of one origin (`/deck/` and `/ops/`
     // behind one `tailscale serve`) share Cache Storage. With one origin-wide

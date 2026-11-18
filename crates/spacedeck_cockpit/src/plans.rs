@@ -4,9 +4,14 @@ use std::cell::RefCell;
 
 use spacedeck_tui::App;
 
-use crate::execute::{BrowserAnswer, validate_gang_watch_snapshot};
-use crate::frame::wall_clock_ms;
+use crate::execute::BrowserAnswer;
 use crate::requests::SelectionSnapshot;
+use crate::{execute, frame};
+use spacedeck_tui::app::OverlayKind;
+use spacedeck_tui::ops::{
+    CancelRequest, Gated, ManifestInput, OpsError, ResumeRequest, RunAnswer, SubmitRequest,
+    SyncRequest, WakeRequest, WatchSpec, WatchStartAnswer, WatchStartRequest,
+};
 
 pub(super) fn pending_has_token(pending: &PendingPlans, token: &str) -> bool {
     let has = |plan: &Option<PendingPlan>| match plan {
@@ -84,29 +89,29 @@ pub(super) fn held_plan_tokens(app: &App, pending: &PendingPlans) -> Vec<String>
 pub(super) fn answer_plan_token(answer: &BrowserAnswer) -> Option<String> {
     match answer {
         BrowserAnswer::Run {
-            result: Ok(spacedeck_tui::ops::RunAnswer::NeedsConfirmation { token, .. }),
+            result: Ok(RunAnswer::NeedsConfirmation { token, .. }),
             ..
         } => Some(token.clone()),
         BrowserAnswer::Sync {
-            result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+            result: Ok(Gated::Plan(plan)),
             ..
         } => Some(plan.token.clone()),
         BrowserAnswer::Submit {
-            result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+            result: Ok(Gated::Plan(plan)),
             ..
         } => Some(plan.token.clone()),
         BrowserAnswer::Resume {
-            result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+            result: Ok(Gated::Plan(plan)),
             ..
         } => Some(plan.token.clone()),
         BrowserAnswer::Cancel {
-            result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+            result: Ok(Gated::Plan(plan)),
         } => Some(plan.token.clone()),
         BrowserAnswer::Wake {
-            result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+            result: Ok(Gated::Plan(plan)),
         } => Some(plan.token.clone()),
         BrowserAnswer::WatchStart {
-            result: Ok(spacedeck_tui::ops::WatchStartAnswer::Planned { plan_token, .. }),
+            result: Ok(WatchStartAnswer::Planned { plan_token, .. }),
             ..
         } => Some(plan_token.clone()),
         _ => None,
@@ -130,32 +135,32 @@ pub(super) enum PendingPlan {
         expires_at: u64,
     },
     Sync {
-        request: spacedeck_tui::ops::SyncRequest,
+        request: SyncRequest,
         selection: SelectionSnapshot,
         expires_at: u64,
     },
     Submit {
-        request: spacedeck_tui::ops::SubmitRequest,
+        request: SubmitRequest,
         selection: SelectionSnapshot,
         expires_at: u64,
     },
     Resume {
-        request: spacedeck_tui::ops::ResumeRequest,
+        request: ResumeRequest,
         selection: SelectionSnapshot,
         expires_at: u64,
     },
     Watch {
-        request: spacedeck_tui::ops::WatchStartRequest,
+        request: WatchStartRequest,
         selection: SelectionSnapshot,
         expires_at: u64,
     },
     Cancel {
-        request: spacedeck_tui::ops::CancelRequest,
+        request: CancelRequest,
         selection: SelectionSnapshot,
         expires_at: u64,
     },
     Wake {
-        request: spacedeck_tui::ops::WakeRequest,
+        request: WakeRequest,
         selection: SelectionSnapshot,
         expires_at: u64,
     },
@@ -179,7 +184,7 @@ pub(super) fn remember_run_plan(
 ) {
     let BrowserAnswer::Run {
         result:
-            Ok(spacedeck_tui::ops::RunAnswer::NeedsConfirmation {
+            Ok(RunAnswer::NeedsConfirmation {
                 token,
                 expires_at,
                 summary: _,
@@ -210,7 +215,7 @@ pub(super) fn remember_sync_plan(
     selection: &SelectionSnapshot,
 ) {
     let BrowserAnswer::Sync {
-        result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+        result: Ok(Gated::Plan(plan)),
         ..
     } = answer
     else {
@@ -233,7 +238,7 @@ pub(super) fn remember_submit_plan(
 ) {
     pending.submit = None;
     let BrowserAnswer::Submit {
-        result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+        result: Ok(Gated::Plan(plan)),
         ..
     } = answer
     else {
@@ -259,7 +264,7 @@ pub(super) fn remember_resume_plan(
 ) {
     pending.resume = None;
     let BrowserAnswer::Resume {
-        result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+        result: Ok(Gated::Plan(plan)),
         ..
     } = answer
     else {
@@ -290,7 +295,7 @@ pub(super) fn remember_watch_plan(
     let BrowserAnswer::WatchStart {
         request: requested,
         result:
-            Ok(spacedeck_tui::ops::WatchStartAnswer::Planned {
+            Ok(WatchStartAnswer::Planned {
                 plan_token,
                 expires_at,
                 request,
@@ -305,14 +310,14 @@ pub(super) fn remember_watch_plan(
         return;
     }
     let mut request = request.clone();
-    if let spacedeck_tui::ops::WatchSpec::Gang(spec) = &request.spec {
+    if let WatchSpec::Gang(spec) = &request.spec {
         let Some(snapshot) = request.snapshot.as_ref() else {
             return;
         };
-        if validate_gang_watch_snapshot(spec, snapshot, None).is_err() {
+        if execute::validate_gang_watch_snapshot(spec, snapshot, None).is_err() {
             return;
         }
-        if let spacedeck_tui::ops::WatchSpec::Gang(requested) = &requested.spec
+        if let WatchSpec::Gang(requested) = &requested.spec
             && requested.run_id.is_some()
             && requested.run_id != spec.run_id
         {
@@ -334,7 +339,7 @@ pub(super) fn remember_cancel_plan(
     selection: &SelectionSnapshot,
 ) {
     let BrowserAnswer::Cancel {
-        result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+        result: Ok(Gated::Plan(plan)),
     } = answer
     else {
         return;
@@ -355,7 +360,7 @@ pub(super) fn remember_wake_plan(
     selection: &SelectionSnapshot,
 ) {
     let BrowserAnswer::Wake {
-        result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
+        result: Ok(Gated::Plan(plan)),
     } = answer
     else {
         return;
@@ -371,7 +376,7 @@ pub(super) fn remember_wake_plan(
 }
 
 fn plan_is_live(expires_at: u64) -> bool {
-    wall_clock_ms().is_none_or(|now| now / 1_000 < expires_at)
+    frame::wall_clock_ms().is_none_or(|now| now / 1_000 < expires_at)
 }
 
 pub(super) fn take_run_plan(
@@ -382,7 +387,7 @@ pub(super) fn take_run_plan(
     env: &[String],
     token: &str,
     selection: &SelectionSnapshot,
-) -> Result<(), spacedeck_tui::ops::OpsError> {
+) -> Result<(), OpsError> {
     let mut plans = pending.borrow_mut();
     let Some(PendingPlan::Run {
         host_set: planned_hosts,
@@ -412,9 +417,9 @@ pub(super) fn take_run_plan(
 
 pub(super) fn take_sync_plan(
     pending: &RefCell<PendingPlans>,
-    request: &spacedeck_tui::ops::SyncRequest,
+    request: &SyncRequest,
     selection: &SelectionSnapshot,
-) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
+) -> Result<Option<String>, OpsError> {
     let mut plans = pending.borrow_mut();
     let Some(PendingPlan::Sync {
         request: planned,
@@ -437,9 +442,9 @@ pub(super) fn take_sync_plan(
 
 pub(super) fn take_submit_plan(
     pending: &RefCell<PendingPlans>,
-    request: &mut spacedeck_tui::ops::SubmitRequest,
+    request: &mut SubmitRequest,
     selection: &SelectionSnapshot,
-) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
+) -> Result<Option<String>, OpsError> {
     let mut plans = pending.borrow_mut();
     let Some(PendingPlan::Submit {
         request: planned,
@@ -450,10 +455,7 @@ pub(super) fn take_submit_plan(
         return Ok(None);
     };
     let same_manifest = match (&planned.manifest, &request.manifest) {
-        (
-            spacedeck_tui::ops::ManifestInput::Text(expected),
-            spacedeck_tui::ops::ManifestInput::Text(actual),
-        ) => expected == actual,
+        (ManifestInput::Text(expected), ManifestInput::Text(actual)) => expected == actual,
         _ => false,
     };
     if plan_selection_matches(&planned_selection, selection)
@@ -476,9 +478,9 @@ pub(super) fn take_submit_plan(
 
 pub(super) fn take_resume_plan(
     pending: &RefCell<PendingPlans>,
-    request: &spacedeck_tui::ops::ResumeRequest,
+    request: &ResumeRequest,
     selection: &SelectionSnapshot,
-) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
+) -> Result<Option<String>, OpsError> {
     let mut plans = pending.borrow_mut();
     let Some(PendingPlan::Resume {
         request: planned,
@@ -502,9 +504,9 @@ pub(super) fn take_resume_plan(
 
 pub(super) fn take_cancel_plan(
     pending: &RefCell<PendingPlans>,
-    request: &spacedeck_tui::ops::CancelRequest,
+    request: &CancelRequest,
     selection: &SelectionSnapshot,
-) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
+) -> Result<Option<String>, OpsError> {
     let mut plans = pending.borrow_mut();
     let Some(PendingPlan::Cancel {
         request: planned,
@@ -526,9 +528,9 @@ pub(super) fn take_cancel_plan(
 
 pub(super) fn take_wake_plan(
     pending: &RefCell<PendingPlans>,
-    request: &spacedeck_tui::ops::WakeRequest,
+    request: &WakeRequest,
     selection: &SelectionSnapshot,
-) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
+) -> Result<Option<String>, OpsError> {
     let mut plans = pending.borrow_mut();
     let Some(PendingPlan::Wake {
         request: planned,
@@ -555,7 +557,7 @@ fn plan_selection_matches(planned: &SelectionSnapshot, current: &SelectionSnapsh
     let mut planned = planned.clone();
     let mut current = current.clone();
     planned.input = None;
-    planned.overlay = spacedeck_tui::app::OverlayKind::None;
+    planned.overlay = OverlayKind::None;
     // A watch plan records the browser's private identity in its request. The
     // answer installs that identity in App before the confirmation is shown,
     // so it is expected to differ from the pre-plan snapshot. Compare it in
@@ -563,15 +565,15 @@ fn plan_selection_matches(planned: &SelectionSnapshot, current: &SelectionSnapsh
     planned.watch_control_id = None;
     current.watch_control_id = None;
     current.input = None;
-    current.overlay = spacedeck_tui::app::OverlayKind::None;
+    current.overlay = OverlayKind::None;
     planned == current
 }
 
 pub(super) fn take_watch_plan(
     pending: &RefCell<PendingPlans>,
-    request: &spacedeck_tui::ops::WatchStartRequest,
+    request: &WatchStartRequest,
     selection: &SelectionSnapshot,
-) -> Result<Option<spacedeck_tui::ops::WatchStartRequest>, spacedeck_tui::ops::OpsError> {
+) -> Result<Option<WatchStartRequest>, OpsError> {
     let mut plans = pending.borrow_mut();
     let Some(PendingPlan::Watch {
         request: planned,
@@ -595,8 +597,8 @@ pub(super) fn take_watch_plan(
     }
 }
 
-pub(super) fn stale_plan_error(action: &str) -> spacedeck_tui::ops::OpsError {
-    spacedeck_tui::ops::OpsError::refused(format!(
+pub(super) fn stale_plan_error(action: &str) -> OpsError {
+    OpsError::refused(format!(
         "the {action} confirmation no longer matches the selected request; request a fresh plan"
     ))
 }
@@ -604,25 +606,25 @@ pub(super) fn stale_plan_error(action: &str) -> spacedeck_tui::ops::OpsError {
 pub(super) fn answer_mutation_completed(answer: &BrowserAnswer) -> bool {
     match answer {
         BrowserAnswer::Run { result, .. } => {
-            matches!(result, Ok(spacedeck_tui::ops::RunAnswer::Rows(_)))
+            matches!(result, Ok(RunAnswer::Rows(_)))
         }
         BrowserAnswer::Cancel { result, .. } => {
-            matches!(result, Ok(spacedeck_tui::ops::Gated::Completed(_)))
+            matches!(result, Ok(Gated::Completed(_)))
         }
         BrowserAnswer::Wake { result, .. } => {
-            matches!(result, Ok(spacedeck_tui::ops::Gated::Completed(_)))
+            matches!(result, Ok(Gated::Completed(_)))
         }
         BrowserAnswer::Sync { result, .. } => {
-            matches!(result, Ok(spacedeck_tui::ops::Gated::Completed(_)))
+            matches!(result, Ok(Gated::Completed(_)))
         }
         BrowserAnswer::Submit { result, .. } => {
-            matches!(result, Ok(spacedeck_tui::ops::Gated::Completed(_)))
+            matches!(result, Ok(Gated::Completed(_)))
         }
         BrowserAnswer::Resume { result, .. } => {
-            matches!(result, Ok(spacedeck_tui::ops::Gated::Completed(_)))
+            matches!(result, Ok(Gated::Completed(_)))
         }
         BrowserAnswer::WatchStart { result, .. } => {
-            matches!(result, Ok(spacedeck_tui::ops::WatchStartAnswer::Started(_)))
+            matches!(result, Ok(WatchStartAnswer::Started(_)))
         }
         BrowserAnswer::WatchStop(result) => result.is_ok(),
         BrowserAnswer::RevokePlan { result, .. } => result.is_ok(),
@@ -667,13 +669,21 @@ pub(super) fn run_private_completed(answer: &BrowserAnswer) -> bool {
     matches!(
         answer,
         BrowserAnswer::Run {
-            result: Ok(spacedeck_tui::ops::RunAnswer::Rows(_)) | Err(_),
+            result: Ok(RunAnswer::Rows(_)) | Err(_),
             ..
         }
     )
 }
 
-pub(super) fn completed_run_fields(answer: &BrowserAnswer) -> Option<(Option<&str>, &[String])> {
+/// The working directory and environment variables from a completed browser run.
+pub(super) struct CompletedRunFields<'a> {
+    /// The working directory supplied to the run, if any.
+    pub(super) cwd: Option<&'a str>,
+    /// The environment variable assignments supplied to the run.
+    pub(super) env: &'a [String],
+}
+
+pub(super) fn completed_run_fields(answer: &BrowserAnswer) -> Option<CompletedRunFields<'_>> {
     let BrowserAnswer::Run {
         result: _,
         cwd,
@@ -683,5 +693,8 @@ pub(super) fn completed_run_fields(answer: &BrowserAnswer) -> Option<(Option<&st
     else {
         return None;
     };
-    run_private_completed(answer).then_some((cwd.as_deref(), env.as_slice()))
+    run_private_completed(answer).then_some(CompletedRunFields {
+        cwd: cwd.as_deref(),
+        env: env.as_slice(),
+    })
 }

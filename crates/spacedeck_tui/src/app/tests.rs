@@ -4,10 +4,17 @@ use super::{
     App, BROWSER_ENV_INVALID, BROWSER_QUIT, BROWSER_QUIT_IN_FLIGHT, ConfigHostRow, Effect,
     ExecTarget, Face, HistoryRow, HostSample, Input, InputKind, JobDetail, JobListing, JobRow, Key,
     LIFECYCLE_ROWS, LOG_RETAINED_BYTES, Listing, LogBuffer, LogChunk, Overlay, PendingPlan,
-    Placement, PlanRow, REVOKE_RETRY_DELAYS, RequestKind, RevokeRetries, RunField, RunRow,
-    SelectionIdentity, SessionRow, SetRow, SubmitRequest, SyncRow, View, WakeRequest, WatchKind,
-    WatchLifecycle,
+    Placement, PlanRow, REVOKE_RETRY_DELAYS, RequestAccess, RequestCompletion, RequestKind,
+    RevokeRetries, RunField, RunFormIdentity, RunRow, SelectionIdentity, SessionRow, SetRow,
+    SubmitRequest, SyncRow, View, WakeRequest, WatchKind, WatchLifecycle,
 };
+use crate::ops::{CancelUnreachable, CheckRow, LedgerRow, SyncSummary, Synced};
+use crate::view;
+use spacedeck::job::JobStatus;
+use spacedeck::job_diagnostics::TelemetryContext;
+use spacedeck::{diff, env, job};
+use std::sync::mpsc;
+use std::thread;
 
 #[test]
 fn a_retryable_revocation_failure_is_retried_three_times_then_left_to_its_ttl() {
@@ -43,7 +50,7 @@ fn job(id: &str) -> JobRow {
         tag: None,
         manifest: None,
         gang: None,
-        status: spacedeck::job::JobStatus::Running,
+        status: JobStatus::Running,
         liveness_error: None,
     }
 }
@@ -151,12 +158,12 @@ fn unpolled_hosts_travel_with_the_listing_that_counted_them() {
     // The names belong to the listing that counted them. A refresh
     // replaces them, a failed one keeps them, and a listing from a source
     // that cannot name hosts clears them rather than showing stale names.
-    let named = |host: &str| crate::ops::CancelUnreachable {
+    let named = |host: &str| CancelUnreachable {
         host: host.to_owned(),
         error: format!("could not reach {host}: connection refused"),
         retryable: true,
     };
-    let listing = |hosts: Vec<crate::ops::CancelUnreachable>| JobListing {
+    let listing = |hosts: Vec<CancelUnreachable>| JobListing {
         listing: Listing {
             rows: vec![job("sd-a")],
             unreachable: hosts.len(),
@@ -284,7 +291,7 @@ fn browser_environment_parser_rejects_malformed_input_without_echoing_it() {
 
 #[test]
 fn browser_environment_parser_enforces_duplicate_and_private_input_limits() {
-    let too_many = (0..=spacedeck::env::MAX_SECRET_ENV_ENTRIES)
+    let too_many = (0..=env::MAX_SECRET_ENV_ENTRIES)
         .map(|index| format!("V{index}="))
         .collect::<Vec<_>>()
         .join(" ");
@@ -293,7 +300,7 @@ fn browser_environment_parser_enforces_duplicate_and_private_input_limits() {
         Err(BROWSER_ENV_INVALID)
     );
 
-    let too_large = format!("TOKEN={}", "x".repeat(spacedeck::env::MAX_SECRET_ENV_BYTES));
+    let too_large = format!("TOKEN={}", "x".repeat(env::MAX_SECRET_ENV_BYTES));
     assert_eq!(
         super::parse_browser_environment(&too_large),
         Err(BROWSER_ENV_INVALID)
@@ -356,6 +363,28 @@ fn browser_environment_display_redacts_values_and_invalid_input() {
 }
 
 #[test]
+fn selection_identity_tracks_only_the_active_rows_cursor() {
+    let mut app = App::new(Vec::new());
+
+    let fleet_identity = app.selection_identity();
+    app.job_cursor = 1;
+    assert_eq!(
+        app.selection_identity(),
+        fleet_identity,
+        "a hidden jobs cursor must not stale a fleet request"
+    );
+
+    app.view = View::Jobs;
+    let jobs_identity = app.selection_identity();
+    app.job_cursor = 2;
+    assert_ne!(
+        app.selection_identity(),
+        jobs_identity,
+        "the active jobs cursor must stale a jobs request"
+    );
+}
+
+#[test]
 fn browser_environment_debug_redacts_form_and_effect_values() {
     let mut app = App::new(Vec::new());
     app.face = Face::Browser;
@@ -409,13 +438,13 @@ fn browser_environment_debug_redacts_form_and_effect_values() {
     assert!(debug.contains("[redacted]"), "{debug}");
 
     let identity = SelectionIdentity {
-        run_form: Some((
-            "@all".to_owned(),
-            "true".to_owned(),
-            String::new(),
-            "TOKEN='secret value'".to_owned(),
-            RunField::Env,
-        )),
+        run_form: Some(RunFormIdentity {
+            hosts: "@all".to_owned(),
+            command: "true".to_owned(),
+            cwd: String::new(),
+            env: "TOKEN='secret value'".to_owned(),
+            field: RunField::Env,
+        }),
         plan: Some("plan-sentinel".to_owned()),
         ..SelectionIdentity::default()
     };
@@ -425,13 +454,13 @@ fn browser_environment_debug_redacts_form_and_effect_values() {
     assert!(debug.contains("TOKEN=[redacted]"), "{debug}");
 
     let identity = SelectionIdentity {
-        run_form: Some((
-            "@all".to_owned(),
-            "true".to_owned(),
-            String::new(),
-            "raw-sentinel-secret".to_owned(),
-            RunField::Env,
-        )),
+        run_form: Some(RunFormIdentity {
+            hosts: "@all".to_owned(),
+            command: "true".to_owned(),
+            cwd: String::new(),
+            env: "raw-sentinel-secret".to_owned(),
+            field: RunField::Env,
+        }),
         ..SelectionIdentity::default()
     };
     let debug = format!("{identity:?}");
@@ -473,7 +502,7 @@ fn browser_environment_debug_redacts_cwd_and_inline_submit() {
     app.view = View::Run;
     app.run_cwd = cwd.to_owned();
     app.input = Some(input.clone());
-    let ticket = app.begin_request(RequestKind::Action, true);
+    let ticket = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
     for debug in [
         format!("{run:?}"),
         format!("{confirm_run:?}"),
@@ -525,32 +554,21 @@ fn clearing_stale_run_form_preserves_submit_input_and_fences() {
         buffer: "new editor text".to_owned(),
     };
     app.input = Some(input.clone());
-    let ticket = app.begin_request(RequestKind::Action, false);
+    let ticket = app.begin_request(RequestKind::Action, RequestAccess::ReadOnly);
 
     assert!(app.clear_private_run_form_if_matches("", "TOKEN=old", Some(&input)));
 
     assert!(app.run_env.is_empty());
     assert_eq!(app.input, Some(input.clone()));
     for selection in [
-        &app.request_state
-            .active
-            .get(&RequestKind::Action)
-            .unwrap()
-            .selection,
+        &app.request_state.active[&RequestKind::Action].selection,
         app.request_state.last_selection.as_ref().unwrap(),
     ] {
         assert_eq!(selection.submit_text, "new draft");
         assert_eq!(selection.input, Some(input.clone()));
-        assert_eq!(selection.submit_form.as_ref().unwrap().1, "new token");
+        assert_eq!(selection.submit_form.as_ref().unwrap().token, "new token");
     }
-    assert_eq!(
-        app.request_state
-            .active
-            .get(&RequestKind::Action)
-            .unwrap()
-            .id,
-        ticket.id
-    );
+    assert_eq!(app.request_state.active[&RequestKind::Action].id, ticket.id);
 }
 
 #[test]
@@ -563,7 +581,7 @@ fn clearing_private_run_state_scrubs_request_fences_without_resetting_identity()
         kind: InputKind::Run(RunField::Env),
         buffer: "TOKEN=secret".to_owned(),
     });
-    let ticket = app.begin_request(RequestKind::Action, true);
+    let ticket = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
     let selection_generation = app.request_state.selection_generation();
     let mutation_generation = app.request_state.mutation_generation();
 
@@ -585,7 +603,7 @@ fn clearing_private_run_state_scrubs_request_fences_without_resetting_identity()
             selection
                 .run_form
                 .as_ref()
-                .is_some_and(|form| { form.2.is_empty() && form.3.is_empty() })
+                .is_some_and(|form| { form.cwd.is_empty() && form.env.is_empty() })
         );
         assert!(selection.input.is_none());
     }
@@ -726,7 +744,7 @@ fn the_ledger_and_the_self_check_close_the_way_they_opened() {
     let mut app = App::new(Vec::new());
     app.view = View::Jobs;
     assert_eq!(app.on_key(Key::Char('L')), Effect::Ledger);
-    app.ledger = vec![crate::ops::LedgerRow {
+    app.ledger = vec![LedgerRow {
         key: "sweep".to_owned(),
         jobs: 1,
         slot_hours: 0.5,
@@ -736,7 +754,7 @@ fn the_ledger_and_the_self_check_close_the_way_they_opened() {
 
     app.view = View::Config;
     assert_eq!(app.on_key(Key::Char('d')), Effect::Checks);
-    app.checks = vec![crate::ops::CheckRow {
+    app.checks = vec![CheckRow {
         name: "state".to_owned(),
         verdict: "ok".to_owned(),
         detail: "somewhere".to_owned(),
@@ -1057,14 +1075,14 @@ fn populated(view: View) -> App {
     probe.manifests = vec!["a.toml".to_owned(), "b.toml".to_owned()];
     probe.sync_results.insert(
         "push-code".to_owned(),
-        crate::ops::Synced {
+        Synced {
             schema: "spacedeck/v1".to_owned(),
             ok: true,
             profile: "push-code".to_owned(),
             direction: "push".to_owned(),
             hosts: vec!["edge".to_owned()],
             results: Vec::new(),
-            summary: crate::ops::SyncSummary {
+            summary: SyncSummary {
                 total: 1,
                 ok: 1,
                 failed: 0,
@@ -1162,7 +1180,7 @@ fn every_key_that_does_something_is_in_the_help_overlay() {
 fn quitting_mid_action_asks_again_and_escape_never_quits() {
     let mut app = app();
     app.view = View::Run;
-    let _ticket = app.begin_request(RequestKind::Action, true);
+    let _ticket = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
     assert_eq!(app.on_key(Key::Char('q')), Effect::None);
     assert!(!app.quit);
     assert!(app.status.contains("still running"), "{}", app.status);
@@ -1175,7 +1193,7 @@ fn quitting_mid_action_asks_again_and_escape_never_quits() {
 
     // A read in flight is not worth a second keystroke.
     let mut reading = App::new(Vec::new());
-    let _ticket = reading.begin_request(RequestKind::Fleet, false);
+    let _ticket = reading.begin_request(RequestKind::Fleet, RequestAccess::ReadOnly);
     assert_eq!(reading.on_key(Key::Char('q')), Effect::Quit);
     assert!(!reading.quit_abandoned);
 
@@ -1213,7 +1231,7 @@ fn a_browser_face_has_no_quit_and_no_ctrl_c() {
     }
     let mut app = App::new(Vec::new());
     app.face = Face::Browser;
-    let _ticket = app.begin_request(RequestKind::Action, true);
+    let _ticket = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
     app.on_key(Key::Char('q'));
     app.on_key(Key::Char('q'));
     assert!(!app.quit);
@@ -1235,7 +1253,7 @@ fn a_browser_never_advertises_q_quitting() {
         app.on_key(Key::Esc);
         assert!(!app.status.contains("q quits"), "{view:?}: {}", app.status);
         for width in [40, 80, 120] {
-            let footer = crate::view::status_line_text(&app, width);
+            let footer = view::status_line_text(&app, width);
             assert!(!footer.contains("q: quit"), "{view:?} at {width}: {footer}");
             assert!(!footer.contains("q quits"), "{view:?} at {width}: {footer}");
         }
@@ -1243,7 +1261,7 @@ fn a_browser_never_advertises_q_quitting() {
     let mut terminal = populated(View::Fleet);
     terminal.on_key(Key::Esc);
     assert!(terminal.status.contains("q quits"));
-    assert!(crate::view::status_line_text(&terminal, 120).contains("q: quit"));
+    assert!(view::status_line_text(&terminal, 120).contains("q: quit"));
 }
 
 /// One closing line for a run, whether it streamed or came back whole:
@@ -1718,22 +1736,22 @@ fn a_typed_plan_keeps_its_canonical_request_until_y_is_executed() {
 fn request_fences_reject_a_response_after_selection_or_mutation_changes() {
     let mut app = app();
     app.view = View::Jobs;
-    let read = app.begin_request(RequestKind::Jobs, false);
+    let read = app.begin_request(RequestKind::Jobs, RequestAccess::ReadOnly);
     app.job_cursor = 1;
     assert!(
         !app.accepts_request(&read),
         "a moved cursor is a new selection"
     );
-    assert!(app.finish_request(&read, false));
+    assert!(app.finish_request(&read, RequestCompletion::Unchanged));
 
-    let old_read = app.begin_request(RequestKind::Jobs, false);
-    let write = app.begin_request(RequestKind::Action, true);
-    assert!(app.finish_request(&write, true));
+    let old_read = app.begin_request(RequestKind::Jobs, RequestAccess::ReadOnly);
+    let write = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
+    assert!(app.finish_request(&write, RequestCompletion::MutationCompleted));
     assert!(
         !app.accepts_request(&old_read),
         "a completed write invalidates reads"
     );
-    assert!(app.finish_request(&old_read, false));
+    assert!(app.finish_request(&old_read, RequestCompletion::Unchanged));
     assert!(!app.requests_busy());
 }
 
@@ -1741,7 +1759,7 @@ fn request_fences_reject_a_response_after_selection_or_mutation_changes() {
 fn request_fences_remember_a_selection_that_moved_away_and_back() {
     let mut app = app();
     app.view = View::Jobs;
-    let read = app.begin_request(RequestKind::Jobs, false);
+    let read = app.begin_request(RequestKind::Jobs, RequestAccess::ReadOnly);
 
     app.view = View::Fleet;
     app.observe_selection();
@@ -1750,20 +1768,20 @@ fn request_fences_remember_a_selection_that_moved_away_and_back() {
 
     assert_eq!(app.job_cursor, read.selection.job_cursor);
     assert!(!app.accepts_request(&read));
-    assert!(app.finish_request(&read, false));
+    assert!(app.finish_request(&read, RequestCompletion::Unchanged));
 }
 
 #[test]
 fn request_identity_ignores_hidden_tables() {
     let mut app = app();
     app.view = View::Fleet;
-    let read = app.begin_request(RequestKind::Fleet, false);
+    let read = app.begin_request(RequestKind::Fleet, RequestAccess::ReadOnly);
 
     // A jobs refresh can populate this hidden table while the fleet sweep
     // is waiting. That data must not make the fleet answer stale.
     app.absorb_jobs(vec![job("sd-hidden")]);
     assert!(app.accepts_request(&read));
-    assert!(app.finish_request(&read, false));
+    assert!(app.finish_request(&read, RequestCompletion::Unchanged));
 }
 
 #[test]
@@ -1804,7 +1822,7 @@ fn opening_submit_requests_history_for_recent_file_ordering() {
 #[test]
 fn a_live_run_owns_the_action_slot_until_it_is_abandoned() {
     let mut app = app();
-    let (_sender, receiver) = std::sync::mpsc::channel();
+    let (_sender, receiver) = mpsc::channel();
     app.begin_live_run(receiver);
     assert!(app.requests_busy());
     app.abandon_live_run();
@@ -3117,8 +3135,8 @@ fn a_job_detail_shows_the_lifecycle_journal_tail_after_the_facts() {
         host: "h1".to_owned(),
         status: "killed".to_owned(),
         events: vec![
-            event("supervisor_started", spacedeck::job::LIFECYCLE_EVENT_SCHEMA),
-            event("cancel_requested", spacedeck::job::LIFECYCLE_EVENT_SCHEMA),
+            event("supervisor_started", job::LIFECYCLE_EVENT_SCHEMA),
+            event("cancel_requested", job::LIFECYCLE_EVENT_SCHEMA),
             event("killed", "spacedeck/lifecycle-v9"),
         ],
         events_skipped: 2,
@@ -3149,7 +3167,7 @@ fn a_job_detail_shows_the_lifecycle_journal_tail_after_the_facts() {
     // A long journal shows its tail, and says so.
     let detail = JobDetail {
         events: (0..LIFECYCLE_ROWS + 3)
-            .map(|n| event(&format!("e{n}"), spacedeck::job::LIFECYCLE_EVENT_SCHEMA))
+            .map(|n| event(&format!("e{n}"), job::LIFECYCLE_EVENT_SCHEMA))
             .collect(),
         ..detail
     };
@@ -3184,8 +3202,7 @@ fn a_job_detail_shows_the_lifecycle_journal_tail_after_the_facts() {
 
 #[test]
 fn a_job_detail_keeps_diagnostics_additive_and_scrollable() {
-    let context =
-        spacedeck::job_diagnostics::TelemetryContext::unavailable("native", "ring unavailable");
+    let context = TelemetryContext::unavailable("native", "ring unavailable");
     let mut app = App::new(Vec::new());
     let detail = JobDetail {
         id: "sd-01JDIAGNOSTICDETAIL000000000".to_owned(),
@@ -3281,7 +3298,7 @@ fn batched_live_drain_matches_sequential_event_absorption() {
     }
 
     let mut batch_app = App::new(Vec::new());
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     batch_app.begin_live_run(rx);
     for ev in events {
         tx.send(ev).unwrap();
@@ -3315,7 +3332,7 @@ fn in_flight_live_drain_matches_sequential_event_absorption() {
     }
 
     let mut batch_app = App::new(Vec::new());
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     batch_app.begin_live_run(rx);
     for ev in events {
         tx.send(ev).unwrap();
@@ -3331,7 +3348,7 @@ fn in_flight_live_drain_matches_sequential_event_absorption() {
 fn poisoned_log_search_cache_is_bypassed_after_joined_panic() {
     let buffer = LogBuffer::from("first\nNeedle\nlast");
     let search = &buffer.search;
-    let joined = std::thread::scope(|scope| {
+    let joined = thread::scope(|scope| {
         scope
             .spawn(|| {
                 let _guard = search.lock().unwrap();
@@ -3359,7 +3376,7 @@ fn poisoned_diff_cache_is_bypassed_after_joined_panic() {
         output: "new\n".to_owned(),
     };
     let cache = &app.diff_cache;
-    let joined = std::thread::scope(|scope| {
+    let joined = thread::scope(|scope| {
         scope
             .spawn(|| {
                 let _guard = cache.lock().unwrap();
@@ -3370,6 +3387,6 @@ fn poisoned_diff_cache_is_bypassed_after_joined_panic() {
     assert!(joined.is_err(), "worker panic was joined");
 
     let actual = app.with_diff(&from, &to, |text, hunks| (text.to_owned(), hunks));
-    let expected = spacedeck::diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
-    assert_eq!(actual, expected);
+    let expected = diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
+    assert_eq!(actual, (expected.text, expected.hunks));
 }

@@ -1,10 +1,31 @@
 #[cfg(feature = "system")]
+use super::ACTOR;
+#[cfg(feature = "system")]
+use super::AUTHORISED_BY;
+#[cfg(feature = "system")]
+use super::AuditLog;
+#[cfg(feature = "system")]
+use super::AuditLookupError;
+#[cfg(feature = "system")]
+use super::ClientRecord;
+#[cfg(feature = "system")]
 use super::RunRecord;
 #[cfg(feature = "system")]
-use super::{ACTOR, AUTHORISED_BY, AuditLog, AuditLookupError, ClientRecord, find_record, stamped};
+use super::stamped;
 use super::{AuditEntry, Face, Replay};
 #[cfg(feature = "system")]
+use crate::contract;
+#[cfg(feature = "system")]
 use crate::contract::Summary;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::io::ErrorKind;
+use std::path::PathBuf;
+#[cfg(feature = "system")]
+use std::process;
+#[cfg(feature = "system")]
+use std::thread;
 pub(super) fn model_entry(face: Face, action: &str) -> AuditEntry {
     serde_json::from_value(serde_json::json!({
         "schema": "spacedeck/v1",
@@ -24,10 +45,10 @@ pub(super) fn model_entry(face: Face, action: &str) -> AuditEntry {
 #[cfg(feature = "system")]
 #[test]
 fn pruning_a_trail_keeps_every_newer_record_byte_for_byte() {
-    let dir = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-prune-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir =
+        spacedeck_test_support::scratch_root().join(format!("spacedeck-prune-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let path = dir.join("audit.jsonl");
     let log = AuditLog::at(path.clone());
 
@@ -42,15 +63,15 @@ fn pruning_a_trail_keeps_every_newer_record_byte_for_byte() {
     log.append(&old).unwrap();
     log.append(&recent).unwrap();
     // A line from a release this one does not know.
-    std::fs::write(
+    fs::write(
         &path,
         format!(
             "{}{{\"schema\":\"spacedeck/v2\",\"something\":true}}\n",
-            std::fs::read_to_string(&path).unwrap()
+            fs::read_to_string(&path).unwrap()
         ),
     )
     .unwrap();
-    let before = std::fs::read_to_string(&path).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
     let kept_line = before
         .lines()
         .find(|line| line.contains("false"))
@@ -60,29 +81,29 @@ fn pruning_a_trail_keeps_every_newer_record_byte_for_byte() {
     // Without `--yes`: counted, and the file untouched.
     let would = log.prune(90 * day, now, true).unwrap();
     assert_eq!(would.removed, 1, "{would:?}");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
 
     let report = log.prune(90 * day, now, false).unwrap();
     assert_eq!(report.removed, 1, "{report:?}");
     // The unreadable line is kept and counted rather than deleted for
     // being unreadable, which is the one outcome a trail must not have.
     assert_eq!(report.unreadable, 1, "{report:?}");
-    let after = std::fs::read_to_string(&path).unwrap();
+    let after = fs::read_to_string(&path).unwrap();
     assert!(after.contains(&kept_line), "{after}");
     assert!(!after.contains("true\""), "{after}");
     assert!(after.contains("spacedeck/v2"), "{after}");
 
     // And the kept record still answers to its id.
-    let found = find_record(&log, &recent.id, &recent.actor).unwrap();
+    let found = super::find_record(&log, &recent.id, &recent.actor).unwrap();
     assert_eq!(found.id, recent.id);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "system")]
 #[test]
 fn finding_a_missing_record_keeps_the_not_found_text_and_type() {
     let log = temp_log();
-    let error = find_record(&log, "missing", "fixture-user").unwrap_err();
+    let error = super::find_record(&log, "missing", "fixture-user").unwrap_err();
     assert!(matches!(
         &error,
         AuditLookupError::NotFound { id, path }
@@ -92,7 +113,7 @@ fn finding_a_missing_record_keeps_the_not_found_text_and_type() {
         error.to_string(),
         format!("no record with id missing in {}", log.path().display())
     );
-    let _ = std::fs::remove_dir_all(log.path().parent().unwrap());
+    let _ = fs::remove_dir_all(log.path().parent().unwrap());
 }
 
 #[cfg(feature = "system")]
@@ -106,7 +127,7 @@ fn finding_an_ambiguous_record_keeps_the_ids_and_type() {
     log.append(&first).unwrap();
     log.append(&second).unwrap();
 
-    let error = find_record(&log, "prefix", "fixture-user").unwrap_err();
+    let error = super::find_record(&log, "prefix", "fixture-user").unwrap_err();
     assert!(matches!(
         &error,
         AuditLookupError::Ambiguous { id, count, ids }
@@ -116,27 +137,27 @@ fn finding_an_ambiguous_record_keeps_the_ids_and_type() {
         error.to_string(),
         "prefix names 2 records; give more of the id: prefix-one, prefix-two"
     );
-    let _ = std::fs::remove_dir_all(log.path().parent().unwrap());
+    let _ = fs::remove_dir_all(log.path().parent().unwrap());
 }
 
 #[cfg(feature = "system")]
 #[test]
 fn an_unreadable_audit_log_keeps_the_read_error_type_and_text() {
     let log = temp_log();
-    std::fs::create_dir_all(log.path().parent().unwrap()).unwrap();
-    std::fs::create_dir(log.path()).unwrap();
+    fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+    fs::create_dir(log.path()).unwrap();
 
-    let error = find_record(&log, "anything", "fixture-user").unwrap_err();
+    let error = super::find_record(&log, "anything", "fixture-user").unwrap_err();
     let AuditLookupError::Read { path, source } = &error else {
         panic!("expected a typed read error, got {error:?}");
     };
     assert_eq!(path, log.path());
-    assert_eq!(source.kind(), std::io::ErrorKind::IsADirectory);
+    assert_eq!(source.kind(), ErrorKind::IsADirectory);
     assert_eq!(
         error.to_string(),
         format!("could not read {}: {source}", log.path().display())
     );
-    let _ = std::fs::remove_dir_all(log.path().parent().unwrap());
+    let _ = fs::remove_dir_all(log.path().parent().unwrap());
 }
 
 // Replaying a record, moved here with `replay_of` from the command
@@ -242,7 +263,7 @@ fn a_script_from_a_file_replays_by_path_and_a_body_is_refused_by_name() {
     match super::replay_of(&from_file).unwrap() {
         Replay::Run { argv, script, .. } => {
             assert!(argv.is_empty());
-            assert_eq!(script, Some(std::path::PathBuf::from("deploy.sh")));
+            assert_eq!(script, Some(PathBuf::from("deploy.sh")));
         }
         other @ Replay::Submit { .. } => panic!("{other:?}"),
     }
@@ -266,12 +287,12 @@ fn a_submit_needs_its_digest_and_other_verbs_do_not_replay() {
             .unwrap_err()
             .contains("predates the manifest digest")
     );
-    let with = old.clone().digest(Some("abc".to_owned()));
+    let with = old.digest(Some("abc".to_owned()));
     assert_eq!(
         super::replay_of(&with).unwrap(),
         Replay::Submit {
             on: Some("@queues".to_owned()),
-            manifest: std::path::PathBuf::from("sweep.toml"),
+            manifest: PathBuf::from("sweep.toml"),
             digest: "abc".to_owned(),
         }
     );
@@ -294,10 +315,10 @@ fn a_submit_needs_its_digest_and_other_verbs_do_not_replay() {
 fn temp_log() -> AuditLog {
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-audit-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
+        process::id(),
+        thread::current().id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir);
     AuditLog::at(dir.join("audit.jsonl"))
 }
 
@@ -316,7 +337,7 @@ fn a_record_is_one_line_of_json() {
         });
     log.append(&entry).unwrap();
 
-    let text = std::fs::read_to_string(log.path()).unwrap();
+    let text = fs::read_to_string(log.path()).unwrap();
     assert_eq!(text.lines().count(), 1);
     let parsed: AuditEntry = serde_json::from_str(text.trim()).unwrap();
     assert_eq!(parsed.action, "run");
@@ -348,7 +369,7 @@ fn appending_never_rewrites_what_is_already_there() {
         log.append(&AuditEntry::new(Face::Cli, format!("action{n}")))
             .unwrap();
     }
-    let text = std::fs::read_to_string(log.path()).unwrap();
+    let text = fs::read_to_string(log.path()).unwrap();
     assert_eq!(text.lines().count(), 5);
     assert!(text.contains("action0"));
     assert!(text.contains("action4"));
@@ -361,7 +382,7 @@ fn the_argv_is_recorded_as_an_array_because_that_is_what_ran() {
     log.append(&AuditEntry::new(Face::Cli, "run").argv(["echo", "two words", "$(id)"]))
         .unwrap();
     let value: serde_json::Value =
-        serde_json::from_str(std::fs::read_to_string(log.path()).unwrap().trim()).unwrap();
+        serde_json::from_str(fs::read_to_string(log.path()).unwrap().trim()).unwrap();
     assert_eq!(value["argv"][1], "two words");
     assert_eq!(value["argv"][2], "$(id)");
 }
@@ -386,7 +407,7 @@ fn timestamps_convert_to_the_dates_they_are_known_to_mean() {
 #[test]
 fn every_record_carries_the_schema_key_like_the_rest_of_the_surface() {
     let entry = AuditEntry::new(Face::Mcp, "submit");
-    assert_eq!(entry.schema, crate::contract::SCHEMA);
+    assert_eq!(entry.schema, contract::SCHEMA);
 }
 
 #[cfg(feature = "system")]

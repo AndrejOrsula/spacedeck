@@ -3,6 +3,8 @@ use super::{
     SubmissionOptions, SubmissionRecord, SubmissionRecordVersion, TokenAuthority, TokenOwner,
 };
 use crate::inventory::Host;
+use crate::manifest::ManifestKind;
+use std::collections::BTreeSet;
 
 fn host(name: &str) -> Host {
     Host {
@@ -50,11 +52,11 @@ fn a_legacy_owner_that_merely_starts_with_the_frame_version_is_a_raw_owner() {
         .expect("a raw legacy owner must migrate");
     assert_eq!(
         plan.claims["legacy"],
-        TokenOwner::new("owner-v1legacy", None).unwrap()
+        TokenOwner::try_new("owner-v1legacy", None).unwrap()
     );
     assert_eq!(
         plan.claims["framed"],
-        TokenOwner::new("client", None).unwrap()
+        TokenOwner::try_new("client", None).unwrap()
     );
 }
 
@@ -149,7 +151,7 @@ fn different_tokens_spread_over_the_fleet() {
         .into_iter()
         .map(host)
         .collect();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for i in 0..64 {
         seen.insert(
             super::home(&format!("token-{i}"), &hosts)
@@ -173,10 +175,10 @@ fn one_host_is_always_the_home() {
 }
 
 fn pending_submission_record() -> SubmissionRecord {
-    SubmissionRecord::new(
+    SubmissionRecord::try_new(
         "a".repeat(64),
         "manifest",
-        crate::manifest::ManifestKind::Matrix,
+        ManifestKind::Matrix,
         "b".repeat(64),
         1,
         SubmissionOptions {

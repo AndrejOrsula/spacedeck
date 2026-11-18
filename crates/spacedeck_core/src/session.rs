@@ -54,7 +54,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::render::sh_quote;
+use crate::render;
+#[cfg(feature = "system")]
+use crate::transport;
+#[cfg(feature = "system")]
+use crate::transport::Transport;
+#[cfg(feature = "system")]
+use crate::transport::TransportError;
+use base64::engine::general_purpose;
+use std::fmt;
+use std::fmt::{Display, Formatter};
 
 /// Which multiplexer a session belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -87,8 +96,8 @@ impl Backend {
     }
 }
 
-impl std::fmt::Display for Backend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Backend {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
@@ -179,7 +188,7 @@ pub enum SessionError {
         name: String,
         /// The transport failure.
         #[source]
-        source: crate::transport::TransportError,
+        source: TransportError,
     },
     /// The peek produced something that was not the expected shape.
     #[error("cannot read the pane dump from {host}: {reason}")]
@@ -538,7 +547,7 @@ fn tmux_numeric_name_id(name: &str) -> String {
 /// transport hands back text.
 #[must_use]
 pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
-    let quoted = sh_quote(name);
+    let quoted = render::sh_quote(name);
     let mut s = String::new();
     match backend {
         Backend::Tmux => {
@@ -564,7 +573,7 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
                 let _ = writeln!(s, "test -n \"$SD_TMUX_SESSION_ID\" || exit 1");
                 tmux_capture_script(&mut s, name, "\"=$SD_TMUX_SESSION_ID:\"", lines);
             } else {
-                tmux_capture_script(&mut s, name, &sh_quote(&format!("={name}:")), lines);
+                tmux_capture_script(&mut s, name, &render::sh_quote(&format!("={name}:")), lines);
             }
         }
         Backend::Zellij => zellij_peek_script(&mut s, &quoted, lines),
@@ -593,7 +602,7 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
 /// Shell variables cannot hold NUL bytes, which `capture-pane -p` does not
 /// emit.
 fn tmux_capture_script(s: &mut String, name: &str, target: &str, lines: u32) {
-    let failed = sh_quote(&format!("tmux could not read the pane of session {name}"));
+    let failed = render::sh_quote(&format!("tmux could not read the pane of session {name}"));
     let _ = writeln!(s, "tmux has-session -t {target} || exit 1");
     let _ = writeln!(
         s,
@@ -727,7 +736,7 @@ pub fn parse_peek(stdout: &str, host: &str) -> Result<Vec<u8>, SessionError> {
             host: host.to_owned(),
             reason: "the response carried no pane data".to_owned(),
         })?;
-    base64::engine::general_purpose::STANDARD
+    general_purpose::STANDARD
         .decode(encoded.trim())
         .map_err(|e| SessionError::MalformedPeek {
             host: host.to_owned(),
@@ -910,7 +919,7 @@ pub fn attach_command(
 /// the lookup could not be completed.
 #[cfg(feature = "system")]
 pub async fn local_attach_argv(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn Transport,
     host: &crate::Host,
     backend: Backend,
     session: &str,
@@ -930,7 +939,7 @@ const LOCAL_ATTACH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(feature = "system")]
 async fn local_attach_argv_with_timeout(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn Transport,
     host: &crate::Host,
     backend: Backend,
     session: &str,
@@ -970,7 +979,7 @@ async fn local_attach_argv_with_timeout(
 /// through `transport`, within `lookup_timeout`.
 #[cfg(feature = "system")]
 async fn numeric_tmux_session_id(
-    transport: &dyn crate::transport::Transport,
+    transport: &dyn Transport,
     host: &crate::Host,
     session: &str,
     lookup_timeout: Duration,
@@ -978,7 +987,7 @@ async fn numeric_tmux_session_id(
     let lookup = tmux_numeric_name_id(session);
     // The lookup only lists sessions, so its deadline is a
     // retryable read deadline, not a command timeout.
-    let outcome = crate::transport::within(
+    let outcome = transport::within(
         &host.name,
         lookup_timeout,
         transport.exec_with_limit(host, &lookup, None, 4096),
@@ -993,7 +1002,7 @@ async fn numeric_tmux_session_id(
         return Err(SessionError::Transport {
             host: host.name.clone(),
             name: session.to_owned(),
-            source: crate::transport::TransportError::PostSpawnFailed {
+            source: TransportError::PostSpawnFailed {
                 host: host.name.clone(),
                 message: "tmux session-name lookup exceeded its output limit".to_owned(),
             },

@@ -2,6 +2,7 @@
 
 use super::args::{Cli, Command, RunArgs};
 use clap::Parser as _;
+use std::ffi::OsString;
 
 /// Parses a command line, reading `run`'s own flags wherever the design lets them be.
 ///
@@ -30,9 +31,9 @@ use clap::Parser as _;
 pub fn parse_from<I, T>(raw: I) -> Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString> + Clone,
+    T: Into<OsString> + Clone,
 {
-    let raw: Vec<std::ffi::OsString> = raw.into_iter().map(Into::into).collect();
+    let raw: Vec<OsString> = raw.into_iter().map(Into::into).collect();
     let cli = Cli::try_parse_from(&raw)?;
     let Some(Command::Run(args)) = &cli.command else {
         return Ok(cli);
@@ -98,7 +99,7 @@ pub fn run_payload(cli: &Cli) -> Option<Result<Vec<String>, String>> {
 /// word just before the command is `--` or it is not. Without this, the `--on`
 /// spelling sent a misspelt flag to the hosts that the first-word spelling
 /// refuses.
-fn unseparated_dash_after_on(raw: &[std::ffi::OsString], args: &RunArgs) -> Option<String> {
+fn unseparated_dash_after_on(raw: &[OsString], args: &RunArgs) -> Option<String> {
     let on = args.on.as_deref()?;
     let first = args.argv.first().filter(|word| word.starts_with('-'))?;
     if word_before_command(raw, args) == Some("--") {
@@ -108,7 +109,7 @@ fn unseparated_dash_after_on(raw: &[std::ffi::OsString], args: &RunArgs) -> Opti
 }
 
 /// The raw word just before `run`'s trailing words, when it is text.
-fn word_before_command<'a>(raw: &'a [std::ffi::OsString], args: &RunArgs) -> Option<&'a str> {
+fn word_before_command<'a>(raw: &'a [OsString], args: &RunArgs) -> Option<&'a str> {
     raw.len()
         .checked_sub(args.argv.len() + 1)
         .and_then(|index| raw.get(index))
@@ -129,14 +130,14 @@ pub(super) fn dash_command_refusal(word: &str, set: &str) -> String {
 /// A `run` line with its flags lifted in front of the set.
 struct Hoisted {
     /// The rewritten command line.
-    line: Vec<std::ffi::OsString>,
+    line: Vec<OsString>,
     /// The value-taking flag, and the value, when that value was the last word.
     value_took_command: Option<(String, String)>,
 }
 
 /// The command line with `run`'s flags moved from after the set to before it,
 /// or `None` when there are none there to move.
-fn hoisted_run_line(raw: &[std::ffi::OsString], args: &RunArgs) -> Option<Hoisted> {
+fn hoisted_run_line(raw: &[OsString], args: &RunArgs) -> Option<Hoisted> {
     if args.on.is_some() {
         return None;
     }

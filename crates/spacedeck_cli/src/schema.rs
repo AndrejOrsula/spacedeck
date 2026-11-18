@@ -26,7 +26,11 @@ use clap::{Arg, Command, CommandFactory as _};
 use serde::{Deserialize, Serialize};
 use spacedeck::contract::{Envelope, ExitCode, SCHEMA, StreamEvent};
 
+use crate::job_cmds::GangWatchEvent;
 use crate::output::LogEvent;
+use crate::session_cmds::WatchSessionEvent;
+use clap::ArgAction;
+use spacedeck::contract::ErrorCode;
 
 /// The synthesised subcommand clap adds, which is not one of spacedeck's.
 const SYNTHETIC_SUBCOMMAND: &str = "help";
@@ -633,11 +637,11 @@ pub fn current() -> Schema {
     );
     shapes.insert(
         "gang_watch_event".to_owned(),
-        schemars::schema_for!(crate::job_cmds::GangWatchEvent).to_value(),
+        schemars::schema_for!(GangWatchEvent).to_value(),
     );
     shapes.insert(
         "watch_session_event".to_owned(),
-        schemars::schema_for!(crate::session_cmds::WatchSessionEvent).to_value(),
+        schemars::schema_for!(WatchSessionEvent).to_value(),
     );
     shapes.insert("error".to_owned(), error_shape());
 
@@ -686,7 +690,7 @@ fn output_kinds() -> BTreeMap<String, OutputKindDescription> {
 fn error_shape() -> serde_json::Value {
     // The closed set of codes, from the type the envelopes serialize, so a
     // code added there is published here without a second list to forget.
-    let mut code = schemars::schema_for!(spacedeck::contract::ErrorCode).to_value();
+    let mut code = schemars::schema_for!(ErrorCode).to_value();
     if let Some(map) = code.as_object_mut() {
         map.remove("$schema");
         map.remove("title");
@@ -853,10 +857,7 @@ fn argument(arg: &Arg) -> Argument {
     let positional = arg.get_long().is_none() && arg.get_short().is_none();
     let takes_value = arg.get_action().takes_values();
     let variadic = matches!(arg.get_num_args(), Some(range) if range.max_values() > 1)
-        || matches!(
-            arg.get_action(),
-            clap::ArgAction::Append | clap::ArgAction::Count
-        );
+        || matches!(arg.get_action(), ArgAction::Append | ArgAction::Count);
     Argument {
         name: arg.get_id().to_string(),
         long: arg.get_long().map(ToOwned::to_owned),

@@ -1,8 +1,8 @@
-use super::{
-    Host, HostTransport, LocalProcessContext, LocalTransport, OnceLock, SshTransport, validate_term,
-};
+use super::{Host, HostTransport, LocalProcessContext, LocalTransport, OnceLock, SshTransport};
 use crate::ssh::SshConfigFile;
 use crate::transport::Transport;
+use std::path::PathBuf;
+use std::process::Command;
 
 fn host(path: Option<&str>) -> Host {
     Host {
@@ -27,11 +27,11 @@ fn host(path: Option<&str>) -> Host {
 
 fn context(path: &str, term: Option<&str>) -> LocalProcessContext {
     LocalProcessContext {
-        home: std::path::PathBuf::from("/tmp"),
+        home: PathBuf::from("/tmp"),
         user: "spacedeck-test".to_owned(),
         path: path.to_owned(),
         lang: "C".to_owned(),
-        tmpdir: std::path::PathBuf::from("/tmp"),
+        tmpdir: PathBuf::from("/tmp"),
         term: term.map(str::to_owned),
     }
 }
@@ -82,7 +82,7 @@ fn approval_identity_binds_cached_baseline_path_without_environment_races() {
 #[test]
 fn foreground_keeps_validated_term_and_excludes_other_environment() {
     let transport = router(context("/baseline/bin", Some("xterm-256color")));
-    let mut command = std::process::Command::new("/bin/sh");
+    let mut command = Command::new("/bin/sh");
     command
         .args([
             "-c",
@@ -110,10 +110,10 @@ async fn async_children_do_not_receive_term() {
 #[test]
 fn term_validation_rejects_unbounded_and_shell_shaped_values() {
     assert_eq!(
-        validate_term("screen-256color".to_owned()).as_deref(),
+        super::validate_term("screen-256color".to_owned()).as_deref(),
         Some("screen-256color")
     );
-    assert!(validate_term("screen value".to_owned()).is_none());
-    assert!(validate_term("xterm\nTERM=secret".to_owned()).is_none());
-    assert!(validate_term("x".repeat(65)).is_none());
+    assert!(super::validate_term("screen value".to_owned()).is_none());
+    assert!(super::validate_term("xterm\nTERM=secret".to_owned()).is_none());
+    assert!(super::validate_term("x".repeat(65)).is_none());
 }

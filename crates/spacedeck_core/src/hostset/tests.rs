@@ -2,9 +2,13 @@
 
 use super::{
     Allowlist, HostCatalog, HostSet, HostSetError, MAX_BRACKET_GROUPS, Usage, did_you_mean,
-    expand_rangeset, named_exactly, resolve_hosts,
 };
+use crate::contract::ErrorCode;
+#[cfg(feature = "system")]
+use crate::exec::ExecError;
+use crate::inventory;
 use crate::inventory::{Inventory, Limits};
+use std::collections::HashSet;
 
 /// A catalog standing in for a parsed inventory.
 /// A deterministic generator, so a failure is reproducible from the seed
@@ -100,7 +104,7 @@ fn a_union_never_repeats_a_host() {
         let Some(hosts) = resolve_opt(&expr) else {
             continue;
         };
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for host in &hosts {
             assert!(
                 seen.insert(host.clone()),
@@ -187,7 +191,7 @@ fn a_rangeset_expands_to_exactly_its_range() {
         let span = rng.below(12);
         let high = low + span;
         let pattern = format!("node[{low}-{high}]");
-        let expanded = expand_rangeset(&pattern).unwrap();
+        let expanded = super::expand_rangeset(&pattern).unwrap();
         assert_eq!(
             expanded.len(),
             span + 1,
@@ -205,7 +209,7 @@ fn a_reversed_or_absurd_range_is_refused_rather_than_guessed() {
         let low = rng.below(50) + 1;
         let high = rng.below(low);
         assert!(
-            expand_rangeset(&format!("node[{low}-{high}]")).is_err(),
+            super::expand_rangeset(&format!("node[{low}-{high}]")).is_err(),
             "`node[{low}-{high}]` must be refused"
         );
     }
@@ -249,13 +253,13 @@ fn resolve(expr: &str) -> Vec<String> {
 
 #[test]
 fn a_plain_name_is_a_degenerate_rangeset() {
-    assert_eq!(expand_rangeset("edge").unwrap(), ["edge"]);
+    assert_eq!(super::expand_rangeset("edge").unwrap(), ["edge"]);
 }
 
 #[test]
 fn a_rangeset_expands_over_its_bounds() {
     assert_eq!(
-        expand_rangeset("queue[1-4]").unwrap(),
+        super::expand_rangeset("queue[1-4]").unwrap(),
         ["queue1", "queue2", "queue3", "queue4"]
     );
 }
@@ -263,7 +267,7 @@ fn a_rangeset_expands_over_its_bounds() {
 #[test]
 fn a_rangeset_accepts_a_mixed_list() {
     assert_eq!(
-        expand_rangeset("queue[1-2,5]").unwrap(),
+        super::expand_rangeset("queue[1-2,5]").unwrap(),
         ["queue1", "queue2", "queue5"]
     );
 }
@@ -271,7 +275,7 @@ fn a_rangeset_accepts_a_mixed_list() {
 #[test]
 fn a_rangeset_keeps_the_zero_padding_it_was_written_with() {
     assert_eq!(
-        expand_rangeset("node[08-10]").unwrap(),
+        super::expand_rangeset("node[08-10]").unwrap(),
         ["node08", "node09", "node10"]
     );
 }
@@ -279,7 +283,7 @@ fn a_rangeset_keeps_the_zero_padding_it_was_written_with() {
 #[test]
 fn a_rangeset_expands_around_a_suffix() {
     assert_eq!(
-        expand_rangeset("queue[1-2].tailnet.ts.net").unwrap(),
+        super::expand_rangeset("queue[1-2].tailnet.ts.net").unwrap(),
         ["queue1.tailnet.ts.net", "queue2.tailnet.ts.net"]
     );
 }
@@ -287,7 +291,7 @@ fn a_rangeset_expands_around_a_suffix() {
 #[test]
 fn several_bracket_groups_compose() {
     assert_eq!(
-        expand_rangeset("rack[1-2]node[1-2]").unwrap(),
+        super::expand_rangeset("rack[1-2]node[1-2]").unwrap(),
         ["rack1node1", "rack1node2", "rack2node1", "rack2node2"]
     );
 }
@@ -295,7 +299,7 @@ fn several_bracket_groups_compose() {
 #[test]
 fn an_unclosed_bracket_is_an_error_rather_than_a_literal() {
     assert!(matches!(
-        expand_rangeset("queue[1-4"),
+        super::expand_rangeset("queue[1-4"),
         Err(HostSetError::UnclosedBracket { .. })
     ));
 }
@@ -303,7 +307,7 @@ fn an_unclosed_bracket_is_an_error_rather_than_a_literal() {
 #[test]
 fn a_backwards_range_is_an_error() {
     assert!(matches!(
-        expand_rangeset("queue[4-1]"),
+        super::expand_rangeset("queue[4-1]"),
         Err(HostSetError::InvalidRange { .. })
     ));
 }
@@ -311,7 +315,7 @@ fn a_backwards_range_is_an_error() {
 #[test]
 fn a_non_numeric_range_is_an_error() {
     assert!(matches!(
-        expand_rangeset("queue[a-c]"),
+        super::expand_rangeset("queue[a-c]"),
         Err(HostSetError::InvalidRange { .. })
     ));
 }
@@ -320,18 +324,23 @@ fn a_non_numeric_range_is_an_error() {
 fn a_composed_rangeset_is_capped_where_names_are_made_not_where_ranges_are() {
     // Exactly the cap is allowed: EXPANSION_CAP is the largest expansion,
     // not the first refused one.
-    assert_eq!(expand_rangeset("rack[1-64]node[1-64]").unwrap().len(), 4096);
+    assert_eq!(
+        super::expand_rangeset("rack[1-64]node[1-64]")
+            .unwrap()
+            .len(),
+        4096
+    );
 
     // Over the cap must fail. Every individual range here is tiny, so this
     // only holds if the count is checked where a name is produced. The
     // previous version checked it in the range loop instead, where a whole
     // inner expansion could slip in between two checks.
     assert!(matches!(
-        expand_rangeset("rack[1-100]node[1-100]"),
+        super::expand_rangeset("rack[1-100]node[1-100]"),
         Err(HostSetError::TooLarge { .. })
     ));
     assert!(matches!(
-        expand_rangeset("a[1-9]b[1-9]c[1-9]d[1-9]"),
+        super::expand_rangeset("a[1-9]b[1-9]c[1-9]d[1-9]"),
         Err(HostSetError::TooLarge { .. })
     ));
 }
@@ -343,25 +352,25 @@ fn a_composed_rangeset_is_capped_where_names_are_made_not_where_ranges_are() {
 fn a_pattern_with_too_many_bracket_groups_is_refused() {
     let at_limit = format!("n{}", "[1]".repeat(MAX_BRACKET_GROUPS));
     assert_eq!(
-        expand_rangeset(&at_limit).unwrap(),
+        super::expand_rangeset(&at_limit).unwrap(),
         [format!("n{}", "1".repeat(MAX_BRACKET_GROUPS))]
     );
     let over = format!("n{}", "[1]".repeat(MAX_BRACKET_GROUPS + 1));
     assert!(
         matches!(
-            expand_rangeset(&over),
+            super::expand_rangeset(&over),
             Err(HostSetError::TooManyGroups {
                 max: MAX_BRACKET_GROUPS,
                 ..
             })
         ),
         "{:?}",
-        expand_rangeset(&over)
+        super::expand_rangeset(&over)
     );
     // Deep enough to exhaust a thread's stack through the old recursion.
     let deep = format!("n{}", "[1]".repeat(200_000));
     assert!(matches!(
-        expand_rangeset(&deep),
+        super::expand_rangeset(&deep),
         Err(HostSetError::TooManyGroups { .. })
     ));
 }
@@ -369,7 +378,7 @@ fn a_pattern_with_too_many_bracket_groups_is_refused() {
 #[test]
 fn an_absurd_range_is_refused_instead_of_allocated() {
     assert!(matches!(
-        expand_rangeset("node[1-99999]"),
+        super::expand_rangeset("node[1-99999]"),
         Err(HostSetError::TooLarge { .. })
     ));
 }
@@ -598,7 +607,7 @@ fn limits(cap: usize) -> Limits {
 
 #[test]
 fn the_resolver_answers_hosts_rather_than_names() {
-    let hosts = resolve_hosts(
+    let hosts = super::resolve_hosts(
         "@work",
         &fleet(),
         Allowlist::Enforced,
@@ -617,7 +626,7 @@ fn the_resolver_answers_hosts_rather_than_names() {
 /// over zero hosts that reports success is the answer nobody can act on.
 #[test]
 fn an_expression_that_matches_nothing_is_refused() {
-    let error = resolve_hosts(
+    let error = super::resolve_hosts(
         "%gpu",
         &fleet(),
         Allowlist::Enforced,
@@ -640,7 +649,7 @@ fn an_expression_that_matches_nothing_is_refused() {
 fn the_blast_radius_cap_is_the_configurations() {
     // `@all` is two hosts here, because the login node is tagged
     // `no-exec`; naming all three is what exceeds a cap of two.
-    let error = resolve_hosts(
+    let error = super::resolve_hosts(
         "edge,relay01,login",
         &fleet(),
         Allowlist::Enforced,
@@ -652,11 +661,11 @@ fn the_blast_radius_cap_is_the_configurations() {
     #[cfg(feature = "system")]
     assert_eq!(
         error.to_string(),
-        crate::exec::ExecError::TooManyHosts { count: 3, cap: 2 }.to_string()
+        ExecError::TooManyHosts { count: 3, cap: 2 }.to_string()
     );
     // One under the cap is fine, so the comparison is not off by one.
     assert!(
-        resolve_hosts(
+        super::resolve_hosts(
             "@all",
             &fleet(),
             Allowlist::Enforced,
@@ -671,7 +680,7 @@ fn the_blast_radius_cap_is_the_configurations() {
 /// case the rule exists for.
 #[test]
 fn a_no_exec_host_refuses_a_verb_that_runs_something() {
-    let error = resolve_hosts(
+    let error = super::resolve_hosts(
         "edge,login",
         &fleet(),
         Allowlist::Enforced,
@@ -681,11 +690,11 @@ fn a_no_exec_host_refuses_a_verb_that_runs_something() {
     .unwrap_err();
     let message = error.to_string();
     assert!(message.contains("login"), "{message}");
-    assert!(message.contains(crate::inventory::NO_EXEC_TAG), "{message}");
+    assert!(message.contains(inventory::NO_EXEC_TAG), "{message}");
 
     // The same set is readable: the tag says where not to run things, not
     // which machines to hide.
-    let hosts = resolve_hosts(
+    let hosts = super::resolve_hosts(
         "edge,login",
         &fleet(),
         Allowlist::Enforced,
@@ -701,7 +710,7 @@ fn a_no_exec_host_refuses_a_verb_that_runs_something() {
 /// invent a different one.
 #[test]
 fn a_host_outside_the_inventory_needs_the_override_and_is_then_fabricated() {
-    let error = resolve_hosts(
+    let error = super::resolve_hosts(
         "stranger",
         &fleet(),
         Allowlist::Enforced,
@@ -714,7 +723,7 @@ fn a_host_outside_the_inventory_needs_the_override_and_is_then_fabricated() {
         "{error}"
     );
 
-    let hosts = resolve_hosts(
+    let hosts = super::resolve_hosts(
         "stranger",
         &fleet(),
         Allowlist::Bypassed,
@@ -733,7 +742,7 @@ fn a_host_outside_the_inventory_needs_the_override_and_is_then_fabricated() {
     // here too.
     for name in ["..", ".", "../x", "a/b"] {
         assert_eq!(
-            resolve_hosts(name, &fleet(), Allowlist::Bypassed, &limits(8), Usage::Exec),
+            super::resolve_hosts(name, &fleet(), Allowlist::Bypassed, &limits(8), Usage::Exec),
             Err(HostSetError::PathUnsafeHost {
                 host: name.to_owned()
             }),
@@ -741,17 +750,17 @@ fn a_host_outside_the_inventory_needs_the_override_and_is_then_fabricated() {
         );
     }
     assert_eq!(
-        crate::contract::ErrorCode::from(&HostSetError::PathUnsafeHost {
+        ErrorCode::from(&HostSetError::PathUnsafeHost {
             host: "..".to_owned()
         }),
-        crate::contract::ErrorCode::InvalidHostSet
+        ErrorCode::InvalidHostSet
     );
 
     // The name becomes the address, which reaches `rsync`'s remote shell
     // as an argument; a leading dash would make it an `ssh` option.
     for name in ["-oProxyCommand=true", "-v"] {
         assert_eq!(
-            resolve_hosts(name, &fleet(), Allowlist::Bypassed, &limits(8), Usage::Exec),
+            super::resolve_hosts(name, &fleet(), Allowlist::Bypassed, &limits(8), Usage::Exec),
             Err(HostSetError::OptionLikeHost {
                 host: name.to_owned()
             }),
@@ -759,10 +768,10 @@ fn a_host_outside_the_inventory_needs_the_override_and_is_then_fabricated() {
         );
     }
     assert_eq!(
-        crate::contract::ErrorCode::from(&HostSetError::OptionLikeHost {
+        ErrorCode::from(&HostSetError::OptionLikeHost {
             host: "-v".to_owned()
         }),
-        crate::contract::ErrorCode::InvalidHostSet
+        ErrorCode::InvalidHostSet
     );
 }
 
@@ -771,15 +780,16 @@ fn a_host_outside_the_inventory_needs_the_override_and_is_then_fabricated() {
 #[test]
 fn an_empty_expression_is_refused_before_the_inventory_is_consulted() {
     assert_eq!(
-        resolve_hosts("", &fleet(), Allowlist::Enforced, &limits(8), Usage::Exec),
+        super::resolve_hosts("", &fleet(), Allowlist::Enforced, &limits(8), Usage::Exec),
         Err(HostSetError::Empty)
     );
 }
 
 #[test]
 fn only_a_bare_union_term_names_a_host_exactly() {
-    let named =
-        |expression: &str| -> Vec<String> { named_exactly(expression).into_iter().collect() };
+    let named = |expression: &str| -> Vec<String> {
+        super::named_exactly(expression).into_iter().collect()
+    };
     assert_eq!(named("queue1-ops"), ["queue1-ops"]);
     assert_eq!(named("%gpu,queue1-ops"), ["queue1-ops"]);
     assert_eq!(named(" queue1-ops , %gpu "), ["queue1-ops"]);

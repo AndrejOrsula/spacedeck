@@ -19,11 +19,15 @@
 //! fires" made enforceable rather than aspirational.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{GeneratedDoc, repo_root};
+use crate::generated_doc;
+use crate::generated_doc::GeneratedDoc;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
+use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
-use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, Meta, Token, Variant};
+use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, LitStr, Meta, Token, Variant};
 
 /// This generator's name, for fail-closed error messages.
 const GENERATOR: &str = "errors";
@@ -239,9 +243,8 @@ const SCANNED: [&str; 3] = [
 /// `SessionError`, `FaceError` and `ServeError`. Adding them fixes today; this
 /// is what stops tomorrow.
 fn refuse_unlisted_enums() -> Result<()> {
-    let root = crate::generated_doc::repo_root();
-    let listed: std::collections::BTreeSet<&str> =
-        ERROR_ENUMS.iter().map(|(_, name, _)| *name).collect();
+    let root = generated_doc::repo_root();
+    let listed: BTreeSet<&str> = ERROR_ENUMS.iter().map(|(_, name, _)| *name).collect();
     let mut missing = Vec::new();
 
     for path in rust_sources(&root)? {
@@ -285,7 +288,7 @@ fn rust_sources(root: &Path) -> Result<Vec<PathBuf>> {
 /// Appends regular Rust source files below `directory`.
 fn collect_rust(directory: &Path, root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     let relative = relative_path(root, directory);
-    let entries = std::fs::read_dir(directory).map_err(|io| Error::io(&relative, io))?;
+    let entries = fs::read_dir(directory).map_err(|io| Error::io(&relative, io))?;
     for entry in entries {
         let entry = entry.map_err(|io| Error::io(&relative, io))?;
         let path = entry.path();
@@ -313,7 +316,7 @@ fn relative_path(root: &Path, path: &Path) -> String {
 /// Reads one source file with the path that failed attached to the error.
 fn source_text(root: &Path, path: &Path) -> Result<String> {
     let relative = relative_path(root, path);
-    std::fs::read_to_string(path).map_err(|io| Error::io(relative, io))
+    fs::read_to_string(path).map_err(|io| Error::io(relative, io))
 }
 
 /// Every enum deriving `thiserror::Error` in one file, inline modules included.
@@ -563,7 +566,8 @@ fn render_error_enum(out: &mut String, path: &str, name: &str, module: &str) -> 
 
 /// Parses `path` and returns the enum called `name`.
 fn find_enum(path: &str, name: &str) -> Result<ItemEnum> {
-    let text = std::fs::read_to_string(repo_root().join(path)).map_err(|io| Error::io(path, io))?;
+    let text = fs::read_to_string(generated_doc::repo_root().join(path))
+        .map_err(|io| Error::io(path, io))?;
     find_enum_in(&text, path, name)
 }
 
@@ -623,8 +627,8 @@ fn error_message(enum_name: &str, variant: &Variant) -> Result<String> {
     // shorthand such as `.field` that is not a standalone Rust expression.
     // The macro validates those arguments; the catalog only needs the template.
     let template = attribute
-        .parse_args_with(|input: syn::parse::ParseStream<'_>| {
-            let literal = input.parse::<syn::LitStr>()?;
+        .parse_args_with(|input: ParseStream<'_>| {
+            let literal = input.parse::<LitStr>()?;
             if !input.is_empty() {
                 input.parse::<syn::Token![,]>()?;
                 let _ = input

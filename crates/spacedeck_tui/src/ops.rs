@@ -51,7 +51,7 @@ pub use native::NativeOps;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::gpu_process_rows;
+    use spacedeck::job::JobStatus;
     use spacedeck::telemetry::{GpuProcess, HostSample};
 
     #[test]
@@ -150,7 +150,7 @@ mod tests {
             (
                 "watch_start",
                 ops.watch_start(&super::WatchStartRequest {
-                    control_id: super::WatchControlId::new("control-id-12345678")
+                    control_id: super::WatchControlId::try_new("control-id-12345678")
                         .expect("control id"),
                     spec: super::WatchSpec::Sync(super::SyncWatchSpec {
                         profile: "p".to_owned(),
@@ -168,7 +168,7 @@ mod tests {
                 ops.watch_heartbeat(
                     &super::WatchControlRequest::new(
                         "operation",
-                        super::WatchControlId::new("control-id-12345678").expect("control id"),
+                        super::WatchControlId::try_new("control-id-12345678").expect("control id"),
                     )
                     .expect("control request"),
                 )
@@ -180,7 +180,7 @@ mod tests {
                 ops.watch_status(
                     &super::WatchControlRequest::new(
                         "operation",
-                        super::WatchControlId::new("control-id-12345678").expect("control id"),
+                        super::WatchControlId::try_new("control-id-12345678").expect("control id"),
                     )
                     .expect("control request"),
                 )
@@ -192,7 +192,7 @@ mod tests {
                 ops.watch_stop(
                     &super::WatchControlRequest::new(
                         "operation",
-                        super::WatchControlId::new("control-id-12345678").expect("control id"),
+                        super::WatchControlId::try_new("control-id-12345678").expect("control id"),
                     )
                     .expect("control request"),
                 )
@@ -396,7 +396,7 @@ mod tests {
             ],
             ..HostSample::default()
         };
-        let rows = gpu_process_rows(&sample);
+        let rows = super::gpu_process_rows(&sample);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, "gpu 0 pid 4021");
         assert!(rows[0].1.contains("kwame"), "{rows:?}");
@@ -415,7 +415,7 @@ mod tests {
             reachable: true,
             ..HostSample::default()
         };
-        assert!(gpu_process_rows(&sample).is_empty());
+        assert!(super::gpu_process_rows(&sample).is_empty());
     }
 
     /// The canned source names the hosts it was given as unpolled and counts
@@ -438,7 +438,7 @@ mod tests {
                 tag: None,
                 manifest: None,
                 gang: None,
-                status: spacedeck::job::JobStatus::Running,
+                status: JobStatus::Running,
                 liveness_error: None,
             }],
             unreachable_hosts: vec![nova.clone()],

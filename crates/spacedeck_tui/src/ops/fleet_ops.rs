@@ -9,18 +9,150 @@ use super::{
     SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Threadsafe, Trends, WakeAnswer, WakeRequest,
 };
 
+use spacedeck::contract::HostResult;
+use spacedeck::env::SecretEnvironment;
 /// The failure every operation reports, which is the core's own.
 ///
 /// Re-exported rather than redefined: this seam is the cockpit's presentation
 /// adapter over `spacedeck::ops`, and an adapter that invents a second error
 /// vocabulary is the drift S1 exists to remove.
-pub use spacedeck::ops::{
-    FleetError as OpsError, FleetErrorKind as OpsErrorKind, GangWatchMember, GangWatchSnapshot,
-    GangWatchSpec, SyncWatchSpec, WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS, WatchControlId,
-    WatchControlRequest, WatchEvent, WatchEventLog, WatchHeartbeat, WatchKind, WatchLifecycle,
-    WatchPolicy, WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStarted, WatchState,
-    WatchStatus, WatchStopped,
-};
+pub use spacedeck::ops::FleetError as OpsError;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::FleetErrorKind as OpsErrorKind;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::GangWatchMember;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::GangWatchSnapshot;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::GangWatchSpec;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::SyncWatchSpec;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WATCH_ACTIVE_HARD_CAP;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WATCH_LEASE_SECS;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchControlId;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchControlRequest;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchEvent;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchEventLog;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchHeartbeat;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchKind;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchLifecycle;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchPolicy;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchSpec;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchStartAnswer;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchStartRequest;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchStarted;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchState;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchStatus;
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::WatchStopped;
+use spacedeck::session::Backend;
+#[cfg(feature = "native")]
+use std::process::Command;
+use std::time::Duration;
 
 /// What the cockpit can ask of a fleet.
 ///
@@ -97,7 +229,7 @@ pub trait FleetOps: Threadsafe {
         host_set: &'a str,
         command: &'a [String],
         cwd: Option<&'a str>,
-        env: &'a spacedeck::env::SecretEnvironment,
+        env: &'a SecretEnvironment,
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         let _ = (host_set, command, cwd, env);
         Box::pin(async {
@@ -151,7 +283,7 @@ pub trait FleetOps: Threadsafe {
         host_set: &'a str,
         command: &'a [String],
         cwd: Option<&'a str>,
-        env: &'a spacedeck::env::SecretEnvironment,
+        env: &'a SecretEnvironment,
         plan_token: &'a str,
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         let _ = (host_set, command, cwd, env, plan_token);
@@ -170,7 +302,7 @@ pub trait FleetOps: Threadsafe {
     /// `status` and `error` and no output. Taken rather than peeked, so an
     /// answer is read against the run it came from and never a later one;
     /// the default, for a source whose rows need no such note, is empty.
-    fn take_run_outcomes(&self) -> Vec<spacedeck::contract::HostResult> {
+    fn take_run_outcomes(&self) -> Vec<HostResult> {
         Vec::new()
     }
 
@@ -296,7 +428,7 @@ pub trait FleetOps: Threadsafe {
         &'a self,
         host: &'a str,
         session: &'a str,
-        backend: spacedeck::session::Backend,
+        backend: Backend,
     ) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = backend;
         self.peek(host, session)
@@ -337,15 +469,11 @@ pub trait FleetOps: Threadsafe {
     ///
     /// Returns a message when the command cannot be constructed.
     #[cfg(feature = "native")]
-    fn foreground_command(
-        &self,
-        _host: &str,
-        argv: &[String],
-    ) -> Result<std::process::Command, String> {
+    fn foreground_command(&self, _host: &str, argv: &[String]) -> Result<Command, String> {
         let executable = argv
             .first()
             .ok_or_else(|| "cannot start an empty foreground command".to_owned())?;
-        let mut command = std::process::Command::new(executable);
+        let mut command = Command::new(executable);
         command.args(&argv[1..]);
         Ok(command)
     }
@@ -541,8 +669,8 @@ pub trait FleetOps: Threadsafe {
     }
 
     /// How often the Fleet and Jobs views re-read.
-    fn refresh_interval(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(5)
+    fn refresh_interval(&self) -> Duration {
+        Duration::from_secs(5)
     }
 }
 

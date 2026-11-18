@@ -1,19 +1,26 @@
 //! Failure classification: typed core errors as CLI exit codes, codes and JSON failure fields.
 
-use super::Printer;
-use super::drain::attach_run_id;
+use super::{Printer, drain};
 use crate::error::CliError;
+use spacedeck::contract;
 use spacedeck::contract::{ErrorCode, ExitCode};
+use spacedeck::jobs::{CancelError, JobClientError};
+use spacedeck::ops::{FleetError, GangWatchError};
+use spacedeck::run::RunId;
+use spacedeck::schedule::{CoordinatedResumeError, PrepareError, ResumeError, SubmitError};
+use spacedeck::sync::SyncError;
+use spacedeck::transport::TransportError;
+use std::path::Path;
 
 /// A job lookup that failed, keeping the kind and the host the core decided.
 ///
 /// A transport failure is never exit 2 even though no job was touched: the
 /// fleet was asked and did not answer, and an agent must not read that as
 /// "nothing was executed, retry freely".
-pub(super) fn classify_fleet(error: spacedeck::ops::FleetError) -> CliError {
+pub(super) fn classify_fleet(error: FleetError) -> CliError {
     use spacedeck::ops::FleetErrorKind as K;
 
-    let spacedeck::ops::FleetError {
+    let FleetError {
         host,
         kind,
         retryable,
@@ -38,15 +45,12 @@ pub(super) fn classify_fleet(error: spacedeck::ops::FleetError) -> CliError {
 
 /// A manifest that could not be prepared: the file or the inventory is wrong,
 /// and nothing has run.
-pub(super) fn classify_prepare(
-    path: &std::path::Path,
-    error: &spacedeck::schedule::PrepareError,
-) -> CliError {
+pub(super) fn classify_prepare(path: &Path, error: &PrepareError) -> CliError {
     CliError::classified(prepare_message(path, error), ErrorCode::from(error))
 }
 
 /// A cancel selector that does not make sense as asked.
-pub(super) fn classify_cancel_selector(error: &spacedeck::jobs::CancelError) -> CliError {
+pub(super) fn classify_cancel_selector(error: &CancelError) -> CliError {
     CliError::classified(error.to_string(), ErrorCode::from(error))
 }
 
@@ -55,7 +59,7 @@ pub(super) fn classify_cancel_selector(error: &spacedeck::jobs::CancelError) -> 
 /// The claim is the first thing that touches a target, so a refusal from it
 /// is still "nothing was executed" — but a store that may have landed, or a
 /// client error that names a host, is not.
-pub(super) fn classify_submit(error: &spacedeck::schedule::SubmitError) -> CliError {
+pub(super) fn classify_submit(error: &SubmitError) -> CliError {
     use spacedeck::schedule::SubmitError as E;
 
     let message = error.to_string();
@@ -91,7 +95,7 @@ pub(super) fn classify_submit(error: &spacedeck::schedule::SubmitError) -> CliEr
 }
 
 /// A resume that could not find or read what it was asked to continue.
-pub(super) fn classify_resume(error: spacedeck::schedule::ResumeError, on: &str) -> CliError {
+pub(super) fn classify_resume(error: ResumeError, on: &str) -> CliError {
     use spacedeck::schedule::ResumeError as E;
 
     match error {
@@ -99,7 +103,7 @@ pub(super) fn classify_resume(error: spacedeck::schedule::ResumeError, on: &str)
             "manifest {name:?} has multiple coordinated runs; select one with --run-id: {}",
             run_ids
                 .iter()
-                .map(spacedeck::run::RunId::as_str)
+                .map(RunId::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
         ))
@@ -140,7 +144,7 @@ pub(super) fn classify_resume(error: spacedeck::schedule::ResumeError, on: &str)
             let mut out = CliError::total_failure(unreachable.to_string())
                 .with_code(ErrorCode::from(&unreachable));
             if let Some(host) = unreachable.host() {
-                out = out.with_host(host);
+                out = out.with_host(host.to_owned());
             }
             // Always a bool, by the rule `cancel` follows: true only when
             // every unanswered host's failure is retryable, and a failure
@@ -156,7 +160,7 @@ pub(super) fn classify_resume(error: spacedeck::schedule::ResumeError, on: &str)
                 .with_code(ErrorCode::from(&unreadable))
                 .with_retryable(false);
             if let Some(host) = unreadable.host() {
-                out = out.with_host(host);
+                out = out.with_host(host.to_owned());
             }
             out
         }
@@ -164,9 +168,7 @@ pub(super) fn classify_resume(error: spacedeck::schedule::ResumeError, on: &str)
 }
 
 /// Classifies a refusal after a coordinated run has been selected.
-pub(super) fn classify_coordinated_resume(
-    error: spacedeck::schedule::CoordinatedResumeError,
-) -> CliError {
+pub(super) fn classify_coordinated_resume(error: CoordinatedResumeError) -> CliError {
     use spacedeck::schedule::CoordinatedResumeError as E;
 
     match error {
@@ -181,7 +183,7 @@ pub(super) fn classify_coordinated_resume(
 }
 
 /// A gang watch that could not take its first snapshot.
-pub(super) fn classify_gang_watch(error: spacedeck::ops::GangWatchError) -> CliError {
+pub(super) fn classify_gang_watch(error: GangWatchError) -> CliError {
     use spacedeck::ops::GangWatchError as E;
 
     let message = error.to_string();
@@ -197,7 +199,7 @@ pub(super) fn classify_gang_watch(error: spacedeck::ops::GangWatchError) -> CliE
             "gang {gang_id:?} has multiple coordinated runs; select one with --run-id: {}",
             run_ids
                 .iter()
-                .map(spacedeck::run::RunId::as_str)
+                .map(RunId::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
         ))
@@ -219,7 +221,7 @@ pub(super) fn classify_gang_watch(error: spacedeck::ops::GangWatchError) -> CliE
 /// The profile and endpoint errors are configuration read before `rsync` is
 /// spawned: exit 2. Anything from the run itself may follow a transfer that
 /// already moved bytes on another host, so it is exit 3 whatever it says.
-pub(super) fn classify_sync(error: &spacedeck::sync::SyncError) -> CliError {
+pub(super) fn classify_sync(error: &SyncError) -> CliError {
     use spacedeck::sync::SyncError as E;
 
     let message = error.to_string();
@@ -267,7 +269,7 @@ pub(super) fn drain_failure(
     cli: &crate::Cli,
     command: &str,
     observer: &Printer,
-    error: &spacedeck::jobs::JobClientError,
+    error: &JobClientError,
     claimed: bool,
 ) -> ExitCode {
     let indeterminate = submission_error_is_indeterminate(error);
@@ -312,7 +314,7 @@ pub(super) fn drain_failure_classified(
             observer.anything_placed(),
             indeterminate,
         );
-        attach_run_id(&mut body, observer.run_id.as_deref());
+        drain::attach_run_id(&mut body, observer.run_id.as_deref());
         println!("{body}");
     } else {
         if let Some(run_id) = observer.run_id.as_deref() {
@@ -339,22 +341,20 @@ pub(super) fn drain_failure_classified(
 /// A lost launch or lease/authority response can therefore precede the first
 /// callback and still have changed the fleet. Keep this test at the CLI boundary
 /// so an exit code never infers safety from an empty progress counter.
-pub(super) fn submission_error_is_indeterminate(error: &spacedeck::jobs::JobClientError) -> bool {
+pub(super) fn submission_error_is_indeterminate(error: &JobClientError) -> bool {
     match error {
-        spacedeck::jobs::JobClientError::LaunchIndeterminate { .. }
-        | spacedeck::jobs::JobClientError::GangCleanupUnresolved { .. }
-        | spacedeck::jobs::JobClientError::TenantLeaseIndeterminate { .. }
-        | spacedeck::jobs::JobClientError::TokenAuthorityUnavailable { .. }
-        | spacedeck::jobs::JobClientError::TokenProtocol { .. }
-        | spacedeck::jobs::JobClientError::SubmissionRecordProtocol { .. }
-        | spacedeck::jobs::JobClientError::SubmissionRecordUnavailable { .. }
-        | spacedeck::jobs::JobClientError::SubmissionRecordConflict { .. }
-        | spacedeck::jobs::JobClientError::PartialGangLaunch { .. }
-        | spacedeck::jobs::JobClientError::AcknowledgedRunProgress { .. }
-        | spacedeck::jobs::JobClientError::Transport(
-            spacedeck::transport::TransportError::TimedOut { .. },
-        ) => true,
-        spacedeck::jobs::JobClientError::RemoteFailed { exit, stderr, .. } => {
+        JobClientError::LaunchIndeterminate { .. }
+        | JobClientError::GangCleanupUnresolved { .. }
+        | JobClientError::TenantLeaseIndeterminate { .. }
+        | JobClientError::TokenAuthorityUnavailable { .. }
+        | JobClientError::TokenProtocol { .. }
+        | JobClientError::SubmissionRecordProtocol { .. }
+        | JobClientError::SubmissionRecordUnavailable { .. }
+        | JobClientError::SubmissionRecordConflict { .. }
+        | JobClientError::PartialGangLaunch { .. }
+        | JobClientError::AcknowledgedRunProgress { .. }
+        | JobClientError::Transport(TransportError::TimedOut { .. }) => true,
+        JobClientError::RemoteFailed { exit, stderr, .. } => {
             *exit < 0 || stderr.contains("response exceeded the output ceiling")
         }
         _ => false,
@@ -374,7 +374,7 @@ pub(super) fn failure_summary(
     indeterminate: bool,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
-        "schema": spacedeck::contract::SCHEMA,
+        "schema": contract::SCHEMA,
         "type": "summary",
         "ok": false,
         "command": command,
@@ -407,10 +407,7 @@ pub(super) fn attach_class(body: &mut serde_json::Value, error: &CliError) {
 /// A parse or expansion failure is about the file the operator just pointed at;
 /// a host-set failure is about the inventory, and prefixing it with a path
 /// would send the reader to the wrong place.
-pub(super) fn prepare_message(
-    path: &std::path::Path,
-    error: &spacedeck::schedule::PrepareError,
-) -> String {
+pub(super) fn prepare_message(path: &Path, error: &PrepareError) -> String {
     use spacedeck::schedule::PrepareError;
 
     match error {

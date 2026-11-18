@@ -1,4 +1,4 @@
-use super::prompt_manifest;
+use rmcp::model::ErrorCode;
 
 fn arguments(pairs: &[(&str, serde_json::Value)]) -> serde_json::Map<String, serde_json::Value> {
     pairs
@@ -12,7 +12,7 @@ fn every_published_prompt_renders() {
     // The list and the renderer are two places holding one set of names,
     // and a prompt published but not rendered is an error a client meets
     // rather than a build does.
-    for prompt in prompt_manifest() {
+    for prompt in super::prompt_manifest() {
         let required: Vec<String> = prompt
             .arguments
             .unwrap_or_default()
@@ -197,7 +197,7 @@ fn an_undeclared_argument_is_refused_by_name() {
         Some(&arguments(&[("host", serde_json::json!("@gpu"))])),
     )
     .unwrap_err();
-    assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
     assert!(error.message.contains("\"host\""), "{}", error.message);
     assert!(
         error.message.contains("hosts, command"),

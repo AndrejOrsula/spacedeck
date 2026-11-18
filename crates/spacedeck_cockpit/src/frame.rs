@@ -7,9 +7,12 @@ use ratzilla::DomBackend;
 use ratzilla::ratatui::backend::Backend;
 use ratzilla::ratatui::layout::Rect;
 use ratzilla::ratatui::{Frame, Terminal};
-use spacedeck_tui::App;
+use spacedeck_tui::{App, view};
+use std::mem;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_futures::js_sys::Date;
 
 /// The terminal, the state it draws and the pacing of both.
 ///
@@ -54,7 +57,7 @@ impl Painter {
                 // The browser's clock, so the job table dates its rows exactly
                 // as the terminal cockpit does.
                 app.borrow_mut().now_ms = wall_clock_ms();
-                spacedeck_tui::view::draw(frame, &app.borrow());
+                view::draw(frame, &app.borrow());
             },
         );
         if dirty && !matches!(drawn, Ok(true)) {
@@ -211,7 +214,7 @@ pub(super) struct FrameSchedule {
 impl FrameSchedule {
     /// Whether to ask for an animation frame: not while one is outstanding.
     pub(super) fn want_frame(&mut self) -> bool {
-        !std::mem::replace(&mut self.frame_requested, true)
+        !mem::replace(&mut self.frame_requested, true)
     }
 
     /// The outstanding frame ran, or asking for it failed.
@@ -222,7 +225,7 @@ impl FrameSchedule {
     /// After an e-ink frame at `now`, the milliseconds to sleep before the
     /// next one, unless a timer is already set.
     pub(super) fn eink_timer(&mut self, now: f64, throttle: &EinkThrottle) -> Option<i32> {
-        (!std::mem::replace(&mut self.timer_pending, true)).then(|| throttle.wait_ms(now))
+        (!mem::replace(&mut self.timer_pending, true)).then(|| throttle.wait_ms(now))
     }
 
     /// The pending timer fired, or setting it failed.
@@ -281,7 +284,7 @@ pub(super) fn cells_in(size: (f64, f64), cell: (f64, f64)) -> Rect {
 /// clock step, so job ages drifted from the terminal's.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn wall_clock_ms() -> Option<u64> {
-    let epoch_ms = wasm_bindgen_futures::js_sys::Date::now();
+    let epoch_ms = Date::now();
     if epoch_ms.is_finite() && epoch_ms >= 0.0 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some(epoch_ms as u64)

@@ -5,17 +5,24 @@
 //! adapters. A permit stays counted until a caller supplies attributable
 //! quiescence and advances it to its retained released tombstone.
 
-use std::io::{self, Write};
+use std::io;
+use std::io::Write;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::job::JobObservation;
+use crate::job::{JobId, JobObservation};
 use crate::manifest::ManifestKind;
+use crate::token;
 use crate::token::{
     MAX_SUBMISSION_HOSTS, MAX_SUBMISSION_MEMBERS, SubmissionCandidateHost, SubmissionMember,
     SubmissionOptions, TokenIdentity,
 };
+use serde::de;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fmt::{Display, Formatter};
+use std::str::FromStr;
 
 /// Sidecar protocol version. This is separate from public result envelopes and
 /// existing token submission records.
@@ -53,7 +60,7 @@ impl RunId {
     /// # Errors
     ///
     /// Returns [`RunError::Invalid`] for a noncanonical ID.
-    pub fn new(value: impl Into<String>) -> Result<Self, RunError> {
+    pub fn try_new(value: impl Into<String>) -> Result<Self, RunError> {
         Self::parse(value)
     }
 
@@ -84,13 +91,13 @@ impl RunId {
     }
 }
 
-impl std::fmt::Display for RunId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for RunId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
 }
 
-impl std::str::FromStr for RunId {
+impl FromStr for RunId {
     type Err = RunError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -104,7 +111,7 @@ impl<'de> Deserialize<'de> for RunId {
         D: Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        Self::parse(value).map_err(serde::de::Error::custom)
+        Self::parse(value).map_err(de::Error::custom)
     }
 }
 
@@ -345,7 +352,7 @@ impl RunRecord {
         clippy::too_many_arguments,
         reason = "the constructor mirrors the immutable fields of the versioned sidecar"
     )]
-    pub fn new(
+    pub fn try_new(
         run_id: RunId,
         manifest_id: impl Into<String>,
         kind: ManifestKind,
@@ -399,7 +406,7 @@ impl RunRecord {
         validate_component("manifest id", &self.manifest_id)?;
         validate_digest("run fingerprint", &self.fingerprint)?;
         validate_digest("snapshot digest", &self.snapshot_digest)?;
-        if self.created_at_ms == 0 || self.created_at_ms > crate::token::MAX_ULID_TIMESTAMP_MS {
+        if self.created_at_ms == 0 || self.created_at_ms > token::MAX_ULID_TIMESTAMP_MS {
             return Err(RunError::Invalid {
                 reason: "creation timestamp is outside the supported range",
             });
@@ -420,7 +427,7 @@ impl RunRecord {
                 reason: "candidate list is empty or oversized",
             });
         }
-        let mut candidate_names = std::collections::BTreeSet::new();
+        let mut candidate_names = BTreeSet::new();
         for candidate in &self.candidates {
             candidate.validate().map_err(|_| RunError::Invalid {
                 reason: "candidate identity is invalid",
@@ -436,8 +443,8 @@ impl RunRecord {
                 reason: "member list is empty or oversized",
             });
         }
-        let mut member_ids = std::collections::BTreeSet::new();
-        let mut ordinals = std::collections::BTreeSet::new();
+        let mut member_ids = BTreeSet::new();
+        let mut ordinals = BTreeSet::new();
         for member in &self.members {
             validate_component("member id", &member.id)?;
             if member.host.as_ref().is_some_and(|host| {
@@ -464,13 +471,13 @@ impl RunRecord {
                 reason: "held permits exceed the persisted run cap",
             });
         }
-        let mut permitted_members = std::collections::BTreeSet::new();
-        let mut permitted_jobs = std::collections::BTreeSet::new();
+        let mut permitted_members = BTreeSet::new();
+        let mut permitted_jobs = BTreeSet::new();
         for permit in &self.permits {
             validate_component("permit member id", &permit.member_id)?;
             validate_component("permit job id", &permit.job_id)?;
             validate_component("permit host", &permit.host)?;
-            crate::job::JobId::parse(&permit.job_id).map_err(|_| RunError::Invalid {
+            JobId::parse(&permit.job_id).map_err(|_| RunError::Invalid {
                 reason: "permit job id is malformed",
             })?;
             let Some(member) = self
@@ -524,7 +531,7 @@ impl RunRecord {
         self.validate()?;
         validate_component("member id", member_id)?;
         validate_component("job id", job_id)?;
-        crate::job::JobId::parse(job_id).map_err(|_| RunError::Invalid {
+        JobId::parse(job_id).map_err(|_| RunError::Invalid {
             reason: "job id is malformed",
         })?;
         if caller_cap == 0 {
@@ -896,7 +903,7 @@ pub enum RunError {
 
 fn validate_component(label: &'static str, value: &str) -> Result<(), RunError> {
     if value.is_empty()
-        || value.len() > crate::token::MAX_AUTHORITY_COMPONENT_BYTES
+        || value.len() > token::MAX_AUTHORITY_COMPONENT_BYTES
         || value.bytes().any(|byte| {
             byte.is_ascii_control() || byte.is_ascii_whitespace() || b"/\\".contains(&byte)
         })
@@ -908,7 +915,7 @@ fn validate_component(label: &'static str, value: &str) -> Result<(), RunError> 
 
 fn validate_text(label: &'static str, value: &str) -> Result<(), RunError> {
     if value.is_empty()
-        || value.len() > crate::token::MAX_AUTHORITY_COMPONENT_BYTES * 4
+        || value.len() > token::MAX_AUTHORITY_COMPONENT_BYTES * 4
         || value.bytes().any(|byte| byte.is_ascii_control())
     {
         return Err(RunError::Invalid { reason: label });

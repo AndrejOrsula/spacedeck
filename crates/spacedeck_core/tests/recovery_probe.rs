@@ -10,11 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use base64::engine::general_purpose;
 use spacedeck_core::inventory::Host;
-use spacedeck_core::recovery::{CapacityPolicy, GpuRecovery, RecoveryCard, RecoveryState, probe};
+use spacedeck_core::recovery;
+use spacedeck_core::recovery::{CapacityPolicy, GpuRecovery, RecoveryCard, RecoveryState};
 use spacedeck_core::transport::{
     BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,
 };
+use std::process::Command;
+use std::time::Instant;
+use std::{fs, iter, process};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -35,17 +40,17 @@ impl Fixture {
             .as_nanos();
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-recovery-probe-{}-{stamp}-{}",
-            std::process::id(),
+            process::id(),
             NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
         let bin = root.join("bin");
         let home = root.join("home");
         let state = root.join("state");
-        std::fs::create_dir_all(&bin).expect("fixture bin");
-        std::fs::create_dir_all(&home).expect("fixture home");
-        std::fs::create_dir_all(&state).expect("fixture state");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        fs::create_dir_all(&home).expect("fixture home");
+        fs::create_dir_all(&state).expect("fixture state");
         // Composed reads capture frames in the target's private TMPDIR.
-        std::fs::create_dir_all(state.join("tmp")).expect("fixture tmp");
+        fs::create_dir_all(state.join("tmp")).expect("fixture tmp");
         if mode == "no_nvidia" {
             // Keep readiness deterministic even on a machine that has a real
             // timeout, while leaving nvidia-smi absent from this private PATH.
@@ -81,7 +86,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -160,10 +165,10 @@ impl Transport for FixtureTransport {
 fn write_executable(path: &Path, contents: &str) {
     let mut staging = path.as_os_str().to_owned();
     staging.push(".src");
-    let staging = std::path::PathBuf::from(staging);
-    std::fs::write(&staging, contents)
+    let staging = PathBuf::from(staging);
+    fs::write(&staging, contents)
         .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
-    let installed = std::process::Command::new("/usr/bin/install")
+    let installed = Command::new("/usr/bin/install")
         .args(["-m", "700"])
         .arg(&staging)
         .arg(path)
@@ -175,7 +180,7 @@ fn write_executable(path: &Path, contents: &str) {
         path.display(),
         String::from_utf8_lossy(&installed.stderr)
     );
-    std::fs::remove_file(&staging)
+    fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
@@ -190,9 +195,7 @@ fn decoded_script(command: &str) -> Option<String> {
     let encoded = command
         .split_whitespace()
         .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
+    let bytes = general_purpose::STANDARD.decode(encoded).ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -220,7 +223,7 @@ fn host(name: &str, gpus: u32, slots_explicit: bool) -> Host {
 #[tokio::test(flavor = "current_thread")]
 async fn probe_selects_supported_fields_and_preserves_multi_card_unhealthy_fact() {
     let fixture = Fixture::new("mixed");
-    let recovery = probe(&fixture.transport(), &host("gpu", 2, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 2, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unhealthy);
     assert_eq!(recovery.cards.len(), 2);
@@ -256,7 +259,7 @@ async fn probe_selects_supported_fields_and_preserves_multi_card_unhealthy_fact(
 #[tokio::test(flavor = "current_thread")]
 async fn na_recovery_fields_are_unsupported_and_do_not_gate_capacity() {
     let fixture = Fixture::new("na");
-    let recovery = probe(&fixture.transport(), &host("gpu", 1, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unsupported);
     assert_eq!(recovery.cards[0].state, RecoveryState::Unsupported);
@@ -267,7 +270,7 @@ async fn na_recovery_fields_are_unsupported_and_do_not_gate_capacity() {
 #[tokio::test(flavor = "current_thread")]
 async fn malformed_csv_is_unknown_but_never_healthy() {
     let fixture = Fixture::new("malformed");
-    let recovery = probe(&fixture.transport(), &host("gpu", 1, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unknown);
     assert!(recovery.error.is_some());
@@ -277,7 +280,7 @@ async fn malformed_csv_is_unknown_but_never_healthy() {
 #[tokio::test(flavor = "current_thread")]
 async fn an_unrecognized_recovery_action_is_unknown() {
     let fixture = Fixture::new("garbled_action");
-    let recovery = probe(&fixture.transport(), &host("gpu", 1, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unknown);
     assert_eq!(recovery.cards[0].state, RecoveryState::Unknown);
@@ -286,7 +289,7 @@ async fn an_unrecognized_recovery_action_is_unknown() {
 #[tokio::test(flavor = "current_thread")]
 async fn control_bytes_in_identity_are_unknown_and_sanitized() {
     let fixture = Fixture::new("control");
-    let recovery = probe(&fixture.transport(), &host("gpu", 1, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unknown);
     assert_eq!(recovery.cards[0].id, "gpu-0");
@@ -295,7 +298,7 @@ async fn control_bytes_in_identity_are_unknown_and_sanitized() {
         recovery
             .cards
             .iter()
-            .flat_map(|card| std::iter::once(&card.id).chain(card.reasons.iter()))
+            .flat_map(|card| iter::once(&card.id).chain(card.reasons.iter()))
             .all(|value| value.chars().all(|character| !character.is_control()))
     );
 }
@@ -303,7 +306,7 @@ async fn control_bytes_in_identity_are_unknown_and_sanitized() {
 #[tokio::test(flavor = "current_thread")]
 async fn old_query_syntax_uses_bounded_q_fallback() {
     let fixture = Fixture::new("fallback");
-    let recovery = probe(&fixture.transport(), &host("gpu", 1, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unhealthy);
     assert_eq!(recovery.cards[0].id, "GPU-fallback");
@@ -319,7 +322,7 @@ async fn old_query_syntax_uses_bounded_q_fallback() {
 #[tokio::test(flavor = "current_thread")]
 async fn duplicate_fallback_fields_without_an_unhealthy_fact_are_unknown() {
     let fixture = Fixture::new("duplicate_fallback_healthy");
-    let recovery = probe(&fixture.transport(), &host("gpu", 1, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unknown);
     assert!(recovery.error.is_some());
@@ -328,7 +331,7 @@ async fn duplicate_fallback_fields_without_an_unhealthy_fact_are_unknown() {
 #[tokio::test(flavor = "current_thread")]
 async fn duplicate_fallback_fields_preserve_a_positive_unhealthy_fact() {
     let fixture = Fixture::new("duplicate_fallback_unhealthy");
-    let recovery = probe(&fixture.transport(), &host("gpu", 1, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unhealthy);
     assert!(recovery.error.is_some());
@@ -337,7 +340,7 @@ async fn duplicate_fallback_fields_preserve_a_positive_unhealthy_fact() {
 #[tokio::test(flavor = "current_thread")]
 async fn no_nvidia_is_unsupported_without_a_query() {
     let fixture = Fixture::new("no_nvidia");
-    let recovery = probe(&fixture.transport(), &host("cpu", 0, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("cpu", 0, false)).await;
 
     assert_eq!(recovery, GpuRecovery::unsupported());
     assert!(
@@ -351,8 +354,8 @@ async fn no_nvidia_is_unsupported_without_a_query() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_timed_out_target_query_remains_unknown() {
     let fixture = Fixture::new("slow");
-    let started = std::time::Instant::now();
-    let recovery = probe(&fixture.transport(), &host("gpu", 1, false)).await;
+    let started = Instant::now();
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
     assert!(started.elapsed() < Duration::from_secs(9));
     assert_eq!(recovery.state, RecoveryState::Unknown);
@@ -362,7 +365,7 @@ async fn a_timed_out_target_query_remains_unknown() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_partial_csv_observation_is_unknown() {
     let fixture = Fixture::new("partial");
-    let recovery = probe(&fixture.transport(), &host("gpu", 2, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 2, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unknown);
     assert_eq!(recovery.cards.len(), 1);
@@ -372,7 +375,7 @@ async fn a_partial_csv_observation_is_unknown() {
 #[tokio::test(flavor = "current_thread")]
 async fn duplicate_csv_identity_is_unknown() {
     let fixture = Fixture::new("duplicate");
-    let recovery = probe(&fixture.transport(), &host("gpu", 2, false)).await;
+    let recovery = recovery::probe(&fixture.transport(), &host("gpu", 2, false)).await;
 
     assert_eq!(recovery.state, RecoveryState::Unknown);
     assert!(recovery.error.is_some());
@@ -381,7 +384,7 @@ async fn duplicate_csv_identity_is_unknown() {
 #[tokio::test(flavor = "current_thread")]
 async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
     use spacedeck_core::jobs::JobClient;
-    use spacedeck_core::schedule::read_placement;
+    use spacedeck_core::schedule;
     use spacedeck_core::telemetry::Sampler;
 
     // Both paths execute the same private vendor shim through /bin/sh.
@@ -409,11 +412,11 @@ async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
         }
         let transport = fixture.transport();
         let target = host("folded", if mode == "mixed" { 2 } else { 1 }, false);
-        let expected = probe(&transport, &target).await;
+        let expected = recovery::probe(&transport, &target).await;
         let client = JobClient::new(&transport);
         let sampler = Sampler::new(Duration::ZERO);
         let hosts = [target];
-        let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
+        let room = schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
         assert_eq!(room.len(), 1, "mode={mode}");
         let policy = room[0]
             .sample
@@ -430,7 +433,7 @@ async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
 #[tokio::test(flavor = "current_thread")]
 async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserved() {
     use spacedeck_core::jobs::JobClient;
-    use spacedeck_core::schedule::read_placement;
+    use spacedeck_core::schedule;
     use spacedeck_core::telemetry::Sampler;
 
     for numeric_timeout in [false, true] {
@@ -446,7 +449,7 @@ async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserv
         let client = JobClient::new(&transport);
         let hosts = [host("bounded", 1, false)];
         let sampler = Sampler::new(Duration::ZERO);
-        let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
+        let room = schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
         assert_eq!(room.len(), 1);
         let recovery = &room[0]
             .sample
@@ -471,7 +474,7 @@ async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserv
 #[tokio::test(flavor = "current_thread")]
 async fn folded_reads_probe_recovery_only_for_configured_or_measured_cards() {
     use spacedeck_core::jobs::JobClient;
-    use spacedeck_core::schedule::read_placement;
+    use spacedeck_core::schedule;
     use spacedeck_core::telemetry::Sampler;
 
     for discovered in [false, true] {
@@ -494,7 +497,7 @@ async fn folded_reads_probe_recovery_only_for_configured_or_measured_cards() {
         let client = JobClient::new(&transport);
         let hosts = [host("cpu", 0, true)];
         let sampler = Sampler::new(Duration::ZERO);
-        let room = read_placement(&client, &hosts, Some(&sampler), &[]).await;
+        let room = schedule::read_placement(&client, &hosts, Some(&sampler), &[]).await;
         assert_eq!(room.len(), 1);
         let sample = room[0].sample.as_ref().unwrap();
         let policy = sample.capacity_policy.as_ref().unwrap();
@@ -508,7 +511,7 @@ async fn folded_reads_probe_recovery_only_for_configured_or_measured_cards() {
             }
         );
         assert_eq!(policy.warning.is_some(), discovered);
-        let calls = std::fs::read_to_string(log).unwrap();
+        let calls = fs::read_to_string(log).unwrap();
         assert!(calls.contains("--query-gpu=index,name,"));
         assert_eq!(calls.contains("--help-query-gpu"), discovered);
         assert_eq!(calls.contains("--query-gpu=index,uuid,"), discovered);

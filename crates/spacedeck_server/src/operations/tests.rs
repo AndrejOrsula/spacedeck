@@ -1,13 +1,17 @@
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod coordinated_run_tests {
-    use super::super::{
-        DrainWarnings, coordinated_job_client_error, coordinated_resume_error,
-        coordinated_selection_error, parse_run_selector, resume_error, submit_error,
-    };
+    use super::super::DrainWarnings;
+    use crate::state;
+    use crate::state::FaceErrorKind;
+    use rmcp::model;
     use serde_json::json;
-    use spacedeck::job::JobId;
-    use spacedeck::schedule::{self, DrainObserver as _};
+    use spacedeck::job::{JobId, JobStatus};
+    use spacedeck::jobs::{GangRankAcknowledgement, JobClientError, SubmitOrigin};
+    use spacedeck::run::RunId;
+    use spacedeck::schedule::DrainObserver as _;
+    use spacedeck::{contract, schedule, transport};
+    use std::{sync, thread};
 
     #[test]
     fn drain_warnings_ride_on_the_answer_note_once() {
@@ -15,10 +19,10 @@ mod coordinated_run_tests {
         let warn = |message: &str| warnings.report(message);
         let lost = schedule::JobOutcome {
             index: 0,
-            id: spacedeck::job::JobId::mint(),
+            id: JobId::mint(),
             host: "edge".to_owned(),
             tag: None,
-            status: spacedeck::job::JobStatus::Lost,
+            status: JobStatus::Lost,
             slots: 1,
             placed_at_unix_ms: 0,
         };
@@ -26,12 +30,10 @@ mod coordinated_run_tests {
             .reporting_to(&warn)
             .reclaim_failed(
                 &lost,
-                &spacedeck::jobs::JobClientError::Transport(
-                    spacedeck::transport::TransportError::ExecFailed {
-                        host: "edge".to_owned(),
-                        message: "injected reclaim failure".to_owned(),
-                    },
-                ),
+                &JobClientError::Transport(transport::TransportError::ExecFailed {
+                    host: "edge".to_owned(),
+                    message: "injected reclaim failure".to_owned(),
+                }),
             );
         let note = warnings.onto_note("placed".to_owned());
         assert_eq!(
@@ -61,11 +63,11 @@ mod coordinated_run_tests {
 
     #[test]
     fn poisoned_warning_state_is_reported_without_reading_its_contents() {
-        let warnings = std::sync::Arc::new(DrainWarnings::default());
-        let poisoned = std::sync::Arc::clone(&warnings);
-        let joined = std::thread::spawn(move || {
+        let warnings = sync::Arc::new(DrainWarnings::default());
+        let poisoned = sync::Arc::clone(&warnings);
+        let joined = thread::spawn(move || {
             let mut kept = poisoned.0.lock().unwrap();
-            kept.0.push("must not leak".to_owned());
+            kept.warnings.push("must not leak".to_owned());
             panic!("poison the drain warning state");
         })
         .join();
@@ -82,14 +84,14 @@ mod coordinated_run_tests {
         assert!(!note.contains("must not leak"));
     }
 
-    fn acknowledged_progress_error() -> spacedeck::jobs::JobClientError {
-        spacedeck::jobs::JobClientError::AcknowledgedRunProgress {
-            run_id: spacedeck::run::RunId::parse("e".repeat(64)).unwrap(),
+    fn acknowledged_progress_error() -> JobClientError {
+        JobClientError::AcknowledgedRunProgress {
+            run_id: RunId::parse("e".repeat(64)).unwrap(),
             member_id: "member-0".to_owned(),
             job_id: "sd-job-acknowledged".to_owned(),
             host: "worker.example".to_owned(),
-            source: Box::new(spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
+            source: Box::new(JobClientError::Transport(
+                transport::TransportError::Unreachable {
                     host: "authority.example".to_owned(),
                     message: "run progress write failed".to_owned(),
                 },
@@ -97,17 +99,17 @@ mod coordinated_run_tests {
         }
     }
 
-    fn partial_gang_launch_error() -> spacedeck::jobs::JobClientError {
-        spacedeck::jobs::JobClientError::PartialGangLaunch {
+    fn partial_gang_launch_error() -> JobClientError {
+        JobClientError::PartialGangLaunch {
             submission_id: "submission-1".to_owned(),
-            acknowledged: vec![spacedeck::jobs::GangRankAcknowledgement {
+            acknowledged: vec![GangRankAcknowledgement {
                 rank: 0,
                 host: "worker.example".to_owned(),
                 job_id: JobId::parse("sd-01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
-                origin: spacedeck::jobs::SubmitOrigin::Created,
+                origin: SubmitOrigin::Created,
             }],
-            source: Box::new(spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
+            source: Box::new(JobClientError::Transport(
+                transport::TransportError::Unreachable {
                     host: "authority.example".to_owned(),
                     message: "gang progress write failed".to_owned(),
                 },
@@ -117,13 +119,14 @@ mod coordinated_run_tests {
 
     #[test]
     fn ambiguous_run_error_lists_selectable_ids() {
-        let first = spacedeck::run::RunId::parse("a".repeat(64)).unwrap();
-        let second = spacedeck::run::RunId::parse("b".repeat(64)).unwrap();
-        let error = coordinated_selection_error(&schedule::ResumeError::AmbiguousRuns {
-            name: "sweep".to_owned(),
-            run_ids: vec![first, second],
-        });
-        assert_eq!(error.code, spacedeck::contract::ErrorCode::InvalidArguments);
+        let first = RunId::parse("a".repeat(64)).unwrap();
+        let second = RunId::parse("b".repeat(64)).unwrap();
+        let error =
+            super::super::coordinated_selection_error(&schedule::ResumeError::AmbiguousRuns {
+                name: "sweep".to_owned(),
+                run_ids: vec![first, second],
+            });
+        assert_eq!(error.code, contract::ErrorCode::InvalidArguments);
         let data = error.data.expect("structured run-selection details");
         assert_eq!(data["run_error"]["schema"], "spacedeck/run-error-v1");
         assert_eq!(data["run_error"]["kind"], "ambiguous_run");
@@ -133,22 +136,19 @@ mod coordinated_run_tests {
 
     #[test]
     fn explicit_unknown_run_stays_not_found_and_invalid_selector_is_typed() {
-        let run_id = spacedeck::run::RunId::parse("c".repeat(64)).unwrap();
-        let error = coordinated_selection_error(&schedule::ResumeError::UnknownRun {
+        let run_id = RunId::parse("c".repeat(64)).unwrap();
+        let error = super::super::coordinated_selection_error(&schedule::ResumeError::UnknownRun {
             name: "sweep".to_owned(),
             run_id,
         });
-        assert_eq!(error.code, spacedeck::contract::ErrorCode::NotFound);
+        assert_eq!(error.code, contract::ErrorCode::NotFound);
         assert_eq!(
             error.data.expect("structured unknown run details")["run_error"]["kind"],
             "unknown_run"
         );
 
-        let invalid = parse_run_selector(Some("short")).unwrap_err();
-        assert_eq!(
-            invalid.code,
-            spacedeck::contract::ErrorCode::InvalidArguments
-        );
+        let invalid = super::super::parse_run_selector(Some("short")).unwrap_err();
+        assert_eq!(invalid.code, contract::ErrorCode::InvalidArguments);
         assert_eq!(
             invalid.data.expect("structured invalid selector details")["run_error"]["kind"],
             "invalid_run_id"
@@ -157,13 +157,13 @@ mod coordinated_run_tests {
 
     #[test]
     fn immutable_run_cap_refusal_is_versioned_and_typed() {
-        let run_id = spacedeck::run::RunId::parse("d".repeat(64)).unwrap();
-        let error = resume_error(&schedule::ResumeError::RunCapIncrease {
+        let run_id = RunId::parse("d".repeat(64)).unwrap();
+        let error = super::super::resume_error(&schedule::ResumeError::RunCapIncrease {
             run_id,
             persisted: 2,
             requested: 4,
         });
-        assert_eq!(error.code, spacedeck::contract::ErrorCode::InvalidArguments);
+        assert_eq!(error.code, contract::ErrorCode::InvalidArguments);
         let data = error.data.expect("structured run-cap details");
         assert_eq!(data["run_error"]["schema"], "spacedeck/run-error-v1");
         assert_eq!(data["run_error"]["kind"], "cap_increase_refused");
@@ -173,16 +173,15 @@ mod coordinated_run_tests {
 
     #[test]
     fn coordinated_resume_transport_error_retains_source_host_and_retryability() {
-        let error = coordinated_resume_error(schedule::CoordinatedResumeError::Client(
-            spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
+        let error =
+            super::super::coordinated_resume_error(schedule::CoordinatedResumeError::Client(
+                JobClientError::Transport(transport::TransportError::Unreachable {
                     host: "authority.example".to_owned(),
                     message: "run catalog is unavailable".to_owned(),
-                },
-            ),
-        ));
+                }),
+            ));
 
-        assert_eq!(error.code, spacedeck::contract::ErrorCode::Unreachable);
+        assert_eq!(error.code, contract::ErrorCode::Unreachable);
         let data = error.data.expect("host and retryability details");
         assert_eq!(data["host"], "authority.example");
         assert_eq!(data["retryable"], true);
@@ -190,11 +189,11 @@ mod coordinated_run_tests {
 
     #[test]
     fn coordinated_resume_acknowledgment_keeps_failure_and_target_context_separate() {
-        let error = coordinated_resume_error(schedule::CoordinatedResumeError::Client(
-            acknowledged_progress_error(),
-        ));
+        let error = super::super::coordinated_resume_error(
+            schedule::CoordinatedResumeError::Client(acknowledged_progress_error()),
+        );
 
-        assert_eq!(error.code, spacedeck::contract::ErrorCode::Unreachable);
+        assert_eq!(error.code, contract::ErrorCode::Unreachable);
         assert!(error.message.contains("target worker.example acknowledged"));
         assert!(error.message.contains("run progress write failed"));
         assert!(error.message.contains("reconcile before retrying"));
@@ -205,9 +204,11 @@ mod coordinated_run_tests {
 
     #[test]
     fn strict_submit_acknowledgment_retains_failure_and_target_context() {
-        let error = submit_error(schedule::SubmitError::Client(acknowledged_progress_error()));
+        let error = super::super::submit_error(schedule::SubmitError::Client(
+            acknowledged_progress_error(),
+        ));
 
-        assert_eq!(error.code, spacedeck::contract::ErrorCode::Unreachable);
+        assert_eq!(error.code, contract::ErrorCode::Unreachable);
         assert!(error.message.contains("target worker.example acknowledged"));
         assert!(error.message.contains("run progress write failed"));
         assert!(error.message.contains("reconcile before retrying"));
@@ -218,9 +219,10 @@ mod coordinated_run_tests {
 
     #[test]
     fn partial_gang_launch_keeps_source_classification_and_refuses_automatic_retry() {
-        let error = submit_error(schedule::SubmitError::Client(partial_gang_launch_error()));
+        let error =
+            super::super::submit_error(schedule::SubmitError::Client(partial_gang_launch_error()));
 
-        assert_eq!(error.code, spacedeck::contract::ErrorCode::Unreachable);
+        assert_eq!(error.code, contract::ErrorCode::Unreachable);
         assert!(error.message.contains("rank 0 on worker.example"));
         assert!(error.message.contains("gang progress write failed"));
         let data = error
@@ -231,12 +233,9 @@ mod coordinated_run_tests {
         assert_eq!(data["retryable"], false);
 
         let rpc = rmcp::ErrorData::from(error);
-        assert_eq!(rpc.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(rpc.code, model::ErrorCode::INTERNAL_ERROR);
         let rpc_data = rpc.data.expect("typed failure details in the RPC envelope");
-        assert_eq!(
-            rpc_data["code"],
-            json!(spacedeck::contract::ErrorCode::Unreachable)
-        );
+        assert_eq!(rpc_data["code"], json!(contract::ErrorCode::Unreachable));
         assert_eq!(rpc_data["host"], "authority.example");
         assert_eq!(rpc_data["retryable"], false);
         assert!(rpc.message.contains("rank 0 on worker.example"));
@@ -244,31 +243,27 @@ mod coordinated_run_tests {
 
     #[test]
     fn strict_submit_job_failures_are_rpc_internal_errors_with_details() {
-        let direct = rmcp::ErrorData::from(submit_error(schedule::SubmitError::Client(
-            spacedeck::jobs::JobClientError::Transport(
-                spacedeck::transport::TransportError::Unreachable {
+        let direct =
+            rmcp::ErrorData::from(super::super::submit_error(schedule::SubmitError::Client(
+                JobClientError::Transport(transport::TransportError::Unreachable {
                     host: "authority.example".to_owned(),
                     message: "run catalog is unavailable".to_owned(),
-                },
-            ),
-        )));
-        assert_eq!(direct.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+                }),
+            )));
+        assert_eq!(direct.code, model::ErrorCode::INTERNAL_ERROR);
         let direct_data = direct.data.expect("transport failure details");
-        assert_eq!(
-            direct_data["code"],
-            json!(spacedeck::contract::ErrorCode::Unreachable)
-        );
+        assert_eq!(direct_data["code"], json!(contract::ErrorCode::Unreachable));
         assert_eq!(direct_data["host"], "authority.example");
         assert_eq!(direct_data["retryable"], true);
 
-        let acknowledged = rmcp::ErrorData::from(submit_error(schedule::SubmitError::Client(
-            acknowledged_progress_error(),
-        )));
-        assert_eq!(acknowledged.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let acknowledged = rmcp::ErrorData::from(super::super::submit_error(
+            schedule::SubmitError::Client(acknowledged_progress_error()),
+        ));
+        assert_eq!(acknowledged.code, model::ErrorCode::INTERNAL_ERROR);
         let acknowledged_data = acknowledged.data.expect("acknowledged progress details");
         assert_eq!(
             acknowledged_data["code"],
-            json!(spacedeck::contract::ErrorCode::Unreachable)
+            json!(contract::ErrorCode::Unreachable)
         );
         assert_eq!(acknowledged_data["host"], "authority.example");
         assert_eq!(acknowledged_data["retryable"], false);
@@ -285,23 +280,20 @@ mod coordinated_run_tests {
     /// a different submission is the caller's to change, not a server fault.
     #[test]
     fn other_submit_failures_keep_their_shared_code() {
-        let pending = submit_error(schedule::SubmitError::TokenPending {
+        let pending = super::super::submit_error(schedule::SubmitError::TokenPending {
             token: "t".to_owned(),
         });
-        assert_eq!(pending.code, spacedeck::contract::ErrorCode::Internal);
+        assert_eq!(pending.code, contract::ErrorCode::Internal);
         assert_eq!(pending.data.as_ref().unwrap()["retryable"], true);
 
-        let conflict = submit_error(schedule::SubmitError::TokenConflict {
+        let conflict = super::super::submit_error(schedule::SubmitError::TokenConflict {
             token: "t".to_owned(),
             owner: "o".to_owned(),
         });
-        assert_eq!(
-            conflict.code,
-            spacedeck::contract::ErrorCode::InvalidArguments
-        );
-        assert_eq!(conflict.kind, crate::state::FaceErrorKind::Refused);
+        assert_eq!(conflict.code, contract::ErrorCode::InvalidArguments);
+        assert_eq!(conflict.kind, FaceErrorKind::Refused);
         let rpc = rmcp::ErrorData::from(conflict);
-        assert_eq!(rpc.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(rpc.code, model::ErrorCode::INVALID_PARAMS);
         assert!(rpc.data.unwrap().get("retryable").is_none());
     }
 
@@ -309,7 +301,7 @@ mod coordinated_run_tests {
     /// the projection says so, as the CLI does.
     #[test]
     fn a_remote_failure_is_not_retryable() {
-        let error = coordinated_job_client_error(spacedeck::jobs::JobClientError::RemoteFailed {
+        let error = state::coordinated_job_client_error(JobClientError::RemoteFailed {
             operation: "log read".to_owned(),
             host: "worker.example".to_owned(),
             exit: 1,
@@ -325,10 +317,13 @@ mod coordinated_run_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod filtered_job_status_deadline_tests {
     use super::super::{JobStatusArgs, Spacedeck, answers};
+    use spacedeck::plan::PlanStore;
     use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+    use std::{fs, future, process};
+    use tokio::time;
 
     /// Answers every host from this machine except `wedged`, whose exchanges
     /// never finish: a host that accepted the connection and then stalled.
@@ -344,7 +339,7 @@ mod filtered_job_status_deadline_tests {
             stdin: Option<&'a [u8]>,
         ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
             if host.name == "wedged" {
-                Box::pin(std::future::pending())
+                Box::pin(future::pending())
             } else {
                 self.local.exec(host, command, stdin)
             }
@@ -364,11 +359,11 @@ mod filtered_job_status_deadline_tests {
     fn deck(name: &str) -> (Spacedeck, PathBuf) {
         let base = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-job-status-deadline-{}-{name}",
-            std::process::id()
+            process::id()
         ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("near")).unwrap();
-        std::fs::create_dir_all(base.join("wedged")).unwrap();
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("near")).unwrap();
+        fs::create_dir_all(base.join("wedged")).unwrap();
         let text = format!(
             "[defaults]\nmax_concurrent = 4\ntelemetry_timeout = \"{}s\"\n\n\
              [hosts.near]\naddr = \"near.example\"\nstate_root = {:?}\n\n\
@@ -384,7 +379,7 @@ mod filtered_job_status_deadline_tests {
             Arc::new(WedgedTransport {
                 local: LocalTransport::new(),
             }),
-            spacedeck::plan::PlanStore::at(base.join("plans")),
+            PlanStore::at(base.join("plans")),
             None,
             None,
             None,
@@ -394,7 +389,7 @@ mod filtered_job_status_deadline_tests {
 
     async fn status(deck: &Spacedeck, args: JobStatusArgs) -> answers::JobStatus {
         let started = Instant::now();
-        let answer = tokio::time::timeout(GUARD, deck.job_status_operation(args))
+        let answer = time::timeout(GUARD, deck.job_status_operation(args))
             .await
             .expect("a wedged host held the filtered job-status request past its deadline")
             .expect("a filtered job status is an answer, not a refusal");
@@ -425,7 +420,7 @@ mod filtered_job_status_deadline_tests {
         assert_eq!(gang.unreachable_hosts, vec!["wedged".to_owned()]);
         assert_eq!(gang.unreachable, 1);
         assert!(gang.ranks.is_empty());
-        let _ = std::fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(base);
     }
 
     #[tokio::test]
@@ -448,7 +443,7 @@ mod filtered_job_status_deadline_tests {
         assert_eq!(manifest.unreachable, 1);
         assert!(manifest.jobs.is_empty());
         assert_eq!(manifest.unreadable, 0);
-        let _ = std::fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(base);
     }
 }
 
@@ -457,18 +452,20 @@ mod filtered_job_status_deadline_tests {
 mod plans_list_tests {
     use super::super::{NoArgs, Spacedeck};
     use crate::state::{GRANT, Grant};
+    use spacedeck::plan;
     use spacedeck::plan::PlanStore;
     use spacedeck::transport::LocalTransport;
     use std::collections::BTreeSet;
     use std::sync::Arc;
+    use std::{fs, process};
 
     #[tokio::test]
     async fn lists_every_pending_token_and_redacts_them_for_read_only_grant() {
         const PLAN_COUNT: usize = 40;
         let base = spacedeck_test_support::scratch_root()
-            .join(format!("spacedeck-plans-list-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+            .join(format!("spacedeck-plans-list-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
 
         let (config, inventory) =
             spacedeck::Inventory::from_toml("[defaults]\nmax_concurrent = 4\n").unwrap();
@@ -483,7 +480,7 @@ mod plans_list_tests {
             None,
         );
 
-        let now = spacedeck::plan::now_secs();
+        let now = plan::now_secs();
         let mut minted = BTreeSet::new();
         for index in 0..PLAN_COUNT {
             let plan = store
@@ -515,6 +512,6 @@ mod plans_list_tests {
                 .all(|plan| { plan.token == "(redacted: this token needs the full grant)" })
         );
 
-        let _ = std::fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(base);
     }
 }

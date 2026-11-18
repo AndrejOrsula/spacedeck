@@ -1,9 +1,14 @@
-use super::{MAX_PROCESS_SNAPSHOTS, Point, parse_utc_rfc3339_ms, summarize};
+use super::{MAX_PROCESS_SNAPSHOTS, Point};
 use crate::ring;
 use crate::telemetry::GpuProcess;
 
+use crate::ring::GpuPoint;
 #[cfg(feature = "system")]
-use super::from_ring;
+use crate::ring::Ring;
+#[cfg(feature = "system")]
+use std::fs;
+#[cfg(feature = "system")]
+use std::process;
 
 fn point(at: u64, reachable: bool, load: Option<f64>, mem: Option<u32>, util: u32) -> Point {
     Point {
@@ -11,7 +16,7 @@ fn point(at: u64, reachable: bool, load: Option<f64>, mem: Option<u32>, util: u3
         reachable,
         load,
         mem_pct: mem,
-        gpus: vec![crate::ring::GpuPoint {
+        gpus: vec![GpuPoint {
             index: 0,
             util,
             temp: 40,
@@ -33,7 +38,7 @@ fn summarizes_even_values_and_excludes_invalid_physical_values() {
     second.sampled_by = Some("cli".to_owned());
     let mut third = point(3_000, true, Some(f64::NAN), Some(101), 101);
     third.sampled_by = None;
-    let context = summarize(
+    let context = super::summarize(
         &[first, second, third],
         Some("1970-01-01T00:00:01Z"),
         Some("1970-01-01T00:00:03Z"),
@@ -50,14 +55,14 @@ fn summarizes_even_values_and_excludes_invalid_physical_values() {
 
 #[test]
 fn dates_validate_leaps_boundaries_and_missing_start() {
-    assert_eq!(parse_utc_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(super::parse_utc_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(
-        parse_utc_rfc3339_ms("2024-02-29T23:59:59.999Z"),
+        super::parse_utc_rfc3339_ms("2024-02-29T23:59:59.999Z"),
         Some(1_709_251_199_999)
     );
-    assert!(parse_utc_rfc3339_ms("2023-02-29T00:00:00Z").is_none());
-    assert!(parse_utc_rfc3339_ms("2024-01-01T00:00:00+00:00").is_none());
-    let missing = summarize(&[], None, None, 5, "server");
+    assert!(super::parse_utc_rfc3339_ms("2023-02-29T00:00:00Z").is_none());
+    assert!(super::parse_utc_rfc3339_ms("2024-01-01T00:00:00+00:00").is_none());
+    let missing = super::summarize(&[], None, None, 5, "server");
     assert!(missing.error.is_some());
     assert!(missing.load.is_none());
 }
@@ -71,7 +76,7 @@ fn windows_are_inclusive_sparse_and_explicit_about_now() {
         point(3_000, true, Some(3.0), Some(40), 90),
         point(3_001, true, Some(99.0), Some(99), 99),
     ];
-    let context = summarize(&points, Some("1970-01-01T00:00:01Z"), None, 3_000, "cli");
+    let context = super::summarize(&points, Some("1970-01-01T00:00:01Z"), None, 3_000, "cli");
     assert!(context.end_is_now);
     assert_eq!(context.window_end_ms, Some(3_000));
     assert_eq!(context.sample_count, 3);
@@ -85,7 +90,7 @@ fn windows_are_inclusive_sparse_and_explicit_about_now() {
             .any(|line| line.contains("caller now"))
     );
 
-    let empty = summarize(
+    let empty = super::summarize(
         &points,
         Some("1970-01-01T00:00:04Z"),
         Some("1970-01-01T00:00:05Z"),
@@ -101,7 +106,7 @@ fn windows_are_inclusive_sparse_and_explicit_about_now() {
         ("1970-01-01T00:00:01Z", "invalid"),
         ("1970-01-01T00:00:03Z", "1970-01-01T00:00:01Z"),
     ] {
-        let invalid = summarize(&points, Some(start), Some(end), 9_000, "server");
+        let invalid = super::summarize(&points, Some(start), Some(end), 9_000, "server");
         assert!(invalid.error.is_some());
         assert_eq!(invalid.sample_count, 0);
         assert!(invalid.load.is_none() && invalid.cards.is_empty());
@@ -111,13 +116,13 @@ fn windows_are_inclusive_sparse_and_explicit_about_now() {
 #[cfg(feature = "system")]
 #[test]
 fn selected_ring_reports_missing_and_unreadable_history() {
-    let absent = from_ring(None, "target", None, None, 3_000, "server");
+    let absent = super::from_ring(None, "target", None, None, 3_000, "server");
     assert_eq!(absent.read_by, "server");
     assert!(absent.error.as_deref().unwrap().contains("unavailable"));
     let root = spacedeck_test_support::scratch_root()
-        .join(format!("spacedeck-diagnostics-{}", std::process::id()));
-    let ring = crate::ring::Ring::at(&root, 8);
-    let empty = from_ring(
+        .join(format!("spacedeck-diagnostics-{}", process::id()));
+    let ring = Ring::at(&root, 8);
+    let empty = super::from_ring(
         Some(&ring),
         "target",
         Some("1970-01-01T00:00:01Z"),
@@ -127,9 +132,9 @@ fn selected_ring_reports_missing_and_unreadable_history() {
     );
     assert_eq!(empty.sample_count, 0);
     assert!(empty.error.is_none());
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::write(&root, b"not a directory").unwrap();
-    let unreadable = from_ring(
+    let _ = fs::remove_dir_all(&root);
+    fs::write(&root, b"not a directory").unwrap();
+    let unreadable = super::from_ring(
         Some(&ring),
         "target",
         Some("1970-01-01T00:00:01Z"),
@@ -139,7 +144,7 @@ fn selected_ring_reports_missing_and_unreadable_history() {
     );
     assert!(unreadable.error.is_some());
     assert!(unreadable.load.is_none());
-    std::fs::remove_file(&root).unwrap();
+    fs::remove_file(&root).unwrap();
 }
 
 #[test]
@@ -165,7 +170,7 @@ fn point_process_omissions_survive_ring_serialization() {
         decoded.processes.as_ref().unwrap().len(),
         ring::MAX_POINT_PROCESSES
     );
-    let context = summarize(
+    let context = super::summarize(
         &[decoded],
         Some("1970-01-01T00:00:01Z"),
         None,
@@ -193,7 +198,7 @@ fn process_output_is_bounded_to_newest_snapshots_and_lines_are_safe() {
         sample.processes = Some(processes);
         points.push(sample);
     }
-    let context = summarize(
+    let context = super::summarize(
         &points,
         Some("1970-01-01T00:00:00Z"),
         Some("1970-01-01T00:00:19Z"),
