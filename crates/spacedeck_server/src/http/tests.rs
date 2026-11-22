@@ -10,13 +10,14 @@ use crate::state::Spacedeck;
 use crate::watch;
 use crate::watch::WatchError;
 use axum::extract::ws::Message;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use futures::Sink;
 #[cfg(unix)]
 use rustix::process as rustix_process;
 #[cfg(unix)]
 use rustix::process::Resource;
 use serde::de::DeserializeOwned;
+use spacedeck::contract::ErrorCode;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
 use std::convert::Infallible;
@@ -143,6 +144,36 @@ fn mutating_request_bodies_reject_unknown_fields() {
     assert_unknown_field_is_rejected::<WakeBody>(serde_json::json!({
         "hosts": "@all"
     }));
+}
+
+#[test]
+fn free_query_keeps_the_minimum_memory_filter() {
+    let query: super::FreeQueryInput = serde_json::from_value(serde_json::json!({
+        "min_free_mem_mb": 4096
+    }))
+    .expect("minimum free memory is a declared query field");
+
+    assert_eq!(query.min_free_mem_mb, Some(4096));
+}
+
+#[test]
+fn method_refusal_names_the_allowed_methods() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ALLOW, "GET, HEAD".parse().unwrap());
+
+    let (code, text) = super::refusal_code_and_text(
+        StatusCode::METHOD_NOT_ALLOWED,
+        &Method::POST,
+        "/api/v1/free",
+        &headers,
+        "framework refusal".to_owned(),
+    );
+
+    assert_eq!(code, ErrorCode::InvalidArguments);
+    assert_eq!(
+        text,
+        "POST is not allowed on /api/v1/free; this path accepts GET, HEAD"
+    );
 }
 
 #[test]

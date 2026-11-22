@@ -423,6 +423,27 @@ fn local_delete_refuses_unresolvable_symlink_with_typed_error() {
     ));
 }
 
+#[test]
+fn local_delete_refuses_a_path_through_a_file_with_the_lookup_reason() {
+    let scratch = Scratch::new();
+    let file = scratch.source("plain.txt");
+    let through = file.join("below").join("source");
+    let destination = scratch.root.join("destination");
+    let mut profile = SyncProfile::copy(
+        "local",
+        vec![through.display().to_string()],
+        &destination.display().to_string(),
+    );
+    profile.delete = true;
+    let Err(SyncError::LocalPathResolution { path, reason, .. }) =
+        profile.transfer_for_host("local", &local_host(), false)
+    else {
+        panic!("a path below a regular file must not resolve");
+    };
+    assert_eq!(path, through.display().to_string());
+    assert!(reason.contains("Not a directory"), "{reason}");
+}
+
 #[tokio::test]
 async fn local_delete_rechecks_overlap_before_execution_effects() {
     let scratch = Scratch::new();

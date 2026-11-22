@@ -14,12 +14,13 @@ use std::collections::BTreeMap;
 use crate::ops;
 use crate::ops::{
     CancelAnswer, CancelRequest, CancelUnreachable, Cancelled, CapacityRow, CheckRow, Counted,
-    FleetOps, GangWatchMember, GangWatchSnapshot, Gated, HistoryRow, JobDetail, JobListing, JobRow,
-    LedgerRow, Listing, LogChunk, ManifestInput, OpsError, OpsErrorKind, OpsFuture, Plan, PlanRow,
-    ResumeAnswer, ResumeRequest, RunAnswer, RunRow, SessionListing, SessionRow, SubmitAnswer,
-    SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Trends, WakeAnswer, WakeRequest,
-    WatchControlRequest, WatchEvent, WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy,
-    WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStarted, WatchStatus, WatchStopped, Woken,
+    FleetOps, GangWatchMember, GangWatchSnapshot, GangWatchSpec, Gated, HistoryRow, JobDetail,
+    JobListing, JobRow, LedgerRow, Listing, LogChunk, ManifestInput, OpsError, OpsErrorKind,
+    OpsFuture, Plan, PlanRow, ResumeAnswer, ResumeRequest, RunAnswer, RunRow, SessionListing,
+    SessionRow, SubmitAnswer, SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Trends, WakeAnswer,
+    WakeRequest, WatchControlRequest, WatchEvent, WatchHeartbeat, WatchKind, WatchLifecycle,
+    WatchPolicy, WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStarted, WatchStatus,
+    WatchStopped, Woken,
 };
 use reqwest::{Client, IntoUrl, Url};
 use serde::de::DeserializeOwned;
@@ -202,7 +203,13 @@ fn now_secs() -> u64 {
 /// cockpit's Config tab stayed busy for as long as the page was open.
 #[cfg(target_arch = "wasm32")]
 fn now_secs() -> u64 {
-    let millis = js_sys::Date::now();
+    secs_from_millis(js_sys::Date::now())
+}
+
+/// Whole seconds in a JavaScript millisecond timestamp; zero for one that is
+/// not a time.
+#[cfg(any(target_arch = "wasm32", test))]
+fn secs_from_millis(millis: f64) -> u64 {
     if millis.is_finite() && millis >= 0.0 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let secs = (millis / 1_000.0) as u64;
@@ -699,6 +706,13 @@ impl HttpOps {
         let capabilities: Capabilities = serde_json::from_value(body).map_err(|error| {
             OpsError::transport(format!("invalid capabilities response: {error}"), false)
         })?;
+        Self::require_mutation_protocol(&capabilities)?;
+        Ok(capabilities)
+    }
+
+    /// Refuses a server whose advertised protocol or safety features are not
+    /// the ones every mutation here relies on.
+    fn require_mutation_protocol(capabilities: &Capabilities) -> Result<(), OpsError> {
         if capabilities.schema != contract::SCHEMA
             || capabilities.api_version != "spacedeck/http/v1"
             || capabilities.approval_version != "spacedeck/approval/v2"
@@ -717,7 +731,7 @@ impl HttpOps {
                 "the server does not advertise all required mutation safety features",
             ));
         }
-        Ok(capabilities)
+        Ok(())
     }
 
     /// Negotiates the additional capability required by the watch routes.
@@ -938,6 +952,18 @@ impl HttpOps {
                 false,
             ));
         }
+        Self::bind_watch_plan_run_id(plan, &snapshot, spec)?;
+        planned.snapshot = Some(snapshot);
+        Ok(planned)
+    }
+
+    /// Binds the gang spec to the run the plan and its snapshot both name,
+    /// refusing a plan whose run identities disagree.
+    fn bind_watch_plan_run_id(
+        plan: &Plan<()>,
+        snapshot: &GangWatchSnapshot,
+        spec: &mut GangWatchSpec,
+    ) -> Result<(), OpsError> {
         match (plan.run_id.as_deref(), snapshot.run_id.as_ref()) {
             (Some(plan_run_id), Some(snapshot_run_id)) => {
                 let run_id = required_coordinated_run_id(
@@ -961,8 +987,7 @@ impl HttpOps {
                 ));
             }
         }
-        planned.snapshot = Some(snapshot);
-        Ok(planned)
+        Ok(())
     }
 
     fn validate_started_gang_snapshot(
@@ -1512,6 +1537,43 @@ struct CheckEnvelope {
     detail: String,
 }
 
+/// The kind of a failed response and whether asking again may help, from the
+/// server's typed cause when it sent one and from the status otherwise.
+fn error_kind(
+    status: reqwest::StatusCode,
+    code: Option<ErrorCode>,
+    body: &serde_json::Value,
+) -> (OpsErrorKind, bool) {
+    // A 5xx is the server having failed rather than having refused, and a
+    // gateway status is one where the fleet was never asked at all — the same
+    // distinction the SSH side draws between unreachable and refused.
+    let status_retryable = matches!(
+        status,
+        reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    );
+    match code {
+        Some(ErrorCode::Internal) => (OpsErrorKind::Other, false),
+        Some(ErrorCode::Unreachable) => (
+            OpsErrorKind::Transport,
+            body.get("retryable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(status_retryable),
+        ),
+        Some(ErrorCode::NotFound) => (OpsErrorKind::NotFound, false),
+        Some(_) => (OpsErrorKind::Refused, false),
+        None => (
+            if status.is_server_error() {
+                OpsErrorKind::Transport
+            } else {
+                OpsErrorKind::Refused
+            },
+            status_retryable,
+        ),
+    }
+}
+
 /// Turns one response into a value or a message.
 ///
 /// Only a 401 used to be looked at, so every other failure was handed on as a
@@ -1550,34 +1612,7 @@ fn interpret(
         .get("host")
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned);
-    // A 5xx is the server having failed rather than having refused, and a
-    // gateway status is one where the fleet was never asked at all — the same
-    // distinction the SSH side draws between unreachable and refused.
-    let status_retryable = matches!(
-        status,
-        reqwest::StatusCode::BAD_GATEWAY
-            | reqwest::StatusCode::SERVICE_UNAVAILABLE
-            | reqwest::StatusCode::GATEWAY_TIMEOUT
-    );
-    let (kind, retryable) = match code {
-        Some(ErrorCode::Internal) => (OpsErrorKind::Other, false),
-        Some(ErrorCode::Unreachable) => (
-            OpsErrorKind::Transport,
-            body.get("retryable")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(status_retryable),
-        ),
-        Some(ErrorCode::NotFound) => (OpsErrorKind::NotFound, false),
-        Some(_) => (OpsErrorKind::Refused, false),
-        None => (
-            if status.is_server_error() {
-                OpsErrorKind::Transport
-            } else {
-                OpsErrorKind::Refused
-            },
-            status_retryable,
-        ),
-    };
+    let (kind, retryable) = error_kind(status, code, &body);
     let message = match body.get("error").and_then(serde_json::Value::as_str) {
         Some(message) => message.to_owned(),
         None => format!("the server answered {status}"),
@@ -2209,21 +2244,7 @@ impl FleetOps for HttpOps {
                     "HTTP submit accepts manifest text, not a server-side file path",
                 ));
             };
-            if request.plan_only && request.plan_token.is_some() {
-                return Err(OpsError::refused(
-                    "a plan-only request cannot also consume a plan token",
-                ));
-            }
-            if request.run_id.is_some() && request.plan_token.is_none() {
-                return Err(OpsError::refused(
-                    "a submit run ID is accepted only while confirming its plan",
-                ));
-            }
-            if request.plan_token.is_some() && request.run_id.is_none() {
-                return Err(OpsError::refused(
-                    "the coordinated run ID from the submit plan is required for confirmation",
-                ));
-            }
+            request.check_plan_fields("a plan-only request cannot also consume a plan token")?;
             if let Some(run_id) = request.run_id.as_deref() {
                 RunId::parse(run_id.to_owned())
                     .map_err(|error| OpsError::refused(error.to_string()))?;

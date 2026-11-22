@@ -3,11 +3,11 @@
 use std::fmt::Write as _;
 
 use crate::inventory::Host;
-use crate::job::{JobId, JobObservation, PollReport, StateRoot};
+use crate::job::{JobId, JobMeta, JobObservation, PollReport, StateRoot};
 
 use super::{
-    CancelOutcome, CancelResolution, CancelSelector, CancelTarget, ExistingJobState, JobClient,
-    JobClientError, UnreachableCancelHost, submit,
+    CancelOutcome, CancelResolution, CancelSelector, CancelTarget, ExistingJobState, HostContext,
+    JobClient, JobClientError, UnreachableCancelHost, submit,
 };
 use crate::launch::PollScope;
 use crate::ops::ReadBounds;
@@ -29,35 +29,7 @@ impl JobClient<'_> {
         grace_secs: u32,
     ) -> Result<CancelOutcome, JobClientError> {
         let context = self.context(host).await?;
-        let metadata = match self.meta(host, id).await {
-            Ok(metadata) => Some(metadata),
-            // The regular controller preserves the existing answer for a job
-            // whose directory is already gone. If the directory remains but
-            // its metadata cannot be read, do not guess that it is ordinary:
-            // an attributed workflow job must never reach numeric fallback.
-            Err(JobClientError::NoSuchJob { .. }) => {
-                match self.existing_job_state(host, &context, id).await {
-                    Ok(ExistingJobState::Absent) => None,
-                    Ok(ExistingJobState::Present) => {
-                        return Err(JobClientError::WorkflowFenceFailed {
-                            host: host.name.clone(),
-                            reason: "job metadata is unavailable while its directory remains"
-                                .to_owned(),
-                        });
-                    }
-                    Ok(ExistingJobState::Indeterminate { reason }) => {
-                        return Err(JobClientError::WorkflowFenceFailed {
-                            host: host.name.clone(),
-                            reason: format!(
-                                "job metadata is unavailable and directory ownership is uncertain: {reason}"
-                            ),
-                        });
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        };
+        let metadata = self.cancel_metadata(host, &context, id).await?;
         if let Some(metadata) = metadata
             && let Some(workflow) = metadata.workflow
         {
@@ -84,6 +56,52 @@ impl JobClient<'_> {
             )
             .await?;
         Ok(CancelOutcome::parse(&out))
+    }
+
+    /// Reads metadata before cancellation, checking the directory if metadata is absent.
+    async fn cancel_metadata(
+        &self,
+        host: &Host,
+        context: &HostContext,
+        id: &JobId,
+    ) -> Result<Option<JobMeta>, JobClientError> {
+        Ok(match self.meta(host, id).await {
+            Ok(metadata) => Some(metadata),
+            // The regular controller preserves the existing answer for a job
+            // whose directory is already gone. If the directory remains but
+            // its metadata cannot be read, do not guess that it is ordinary:
+            // an attributed workflow job must never reach numeric fallback.
+            Err(JobClientError::NoSuchJob { .. }) => {
+                self.confirm_missing_cancel_metadata(host, context, id)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        })
+    }
+
+    /// Permits ordinary cancellation without metadata only for an absent job directory.
+    async fn confirm_missing_cancel_metadata(
+        &self,
+        host: &Host,
+        context: &HostContext,
+        id: &JobId,
+    ) -> Result<Option<JobMeta>, JobClientError> {
+        match self.existing_job_state(host, context, id).await {
+            Ok(ExistingJobState::Absent) => Ok(None),
+            Ok(ExistingJobState::Present) => Err(JobClientError::WorkflowFenceFailed {
+                host: host.name.clone(),
+                reason: "job metadata is unavailable while its directory remains".to_owned(),
+            }),
+            Ok(ExistingJobState::Indeterminate { reason }) => {
+                Err(JobClientError::WorkflowFenceFailed {
+                    host: host.name.clone(),
+                    reason: format!(
+                        "job metadata is unavailable and directory ownership is uncertain: {reason}"
+                    ),
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

@@ -90,19 +90,7 @@ fn parse_axis_overrides(
             .split(',')
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(|value| {
-                if let Ok(number) = value.parse::<i64>() {
-                    return AxisValue::Int(number);
-                }
-                if let Ok(number) = value.parse::<f64>() {
-                    return AxisValue::Float(number);
-                }
-                match value {
-                    "true" => AxisValue::Bool(true),
-                    "false" => AxisValue::Bool(false),
-                    other => AxisValue::Str(other.to_owned()),
-                }
-            })
+            .map(axis_value)
             .collect();
         if parsed.is_empty() {
             return Err(format!(
@@ -112,6 +100,23 @@ fn parse_axis_overrides(
         overrides.push((axis.to_owned(), parsed));
     }
     Ok(overrides)
+}
+
+/// One `--set` value, typed the way TOML would have typed it.
+fn axis_value(value: &str) -> manifest::AxisValue {
+    use spacedeck::manifest::AxisValue;
+
+    if let Ok(number) = value.parse::<i64>() {
+        return AxisValue::Int(number);
+    }
+    if let Ok(number) = value.parse::<f64>() {
+        return AxisValue::Float(number);
+    }
+    match value {
+        "true" => AxisValue::Bool(true),
+        "false" => AxisValue::Bool(false),
+        other => AxisValue::Str(other.to_owned()),
+    }
 }
 
 /// Whether a shared submit error leaves target state unknown.
@@ -148,6 +153,47 @@ pub async fn submit(
     config: &spacedeck::Config,
     inventory: &[Host],
 ) -> Result<(ExitCode, Placement), CliError> {
+    let prepared = prepare(args, hosts_for, config)?;
+
+    let placement = Placement::of(prepared.manifest().manifest.on.as_str(), prepared.hosts());
+    let mut options = submit_options(config, args.token.clone(), args.allow_degraded, args.drain);
+    let run_id = schedule::submission_run_id(&prepared, &options)
+        .map_err(|error| classify::classify_submit(&error))?;
+    options.run_id = Some(run_id.clone());
+    if args.plan {
+        plan_submission(cli, &prepared, config, &run_id).await?;
+        return Ok((ExitCode::Success, placement));
+    }
+
+    let authority = config
+        .token_authority
+        .as_ref()
+        .ok_or_else(|| classify::classify_submit(&SubmitError::RunCoordinationRequired))?;
+
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::with_authority(&transport, authority.clone());
+    let context = SubmitContext {
+        cli,
+        args,
+        hosts_for,
+        config,
+        inventory,
+        ledger: Ledger::discover(),
+    };
+
+    Box::pin(submit_prepared(
+        &context, &prepared, &client, &options, authority, &run_id,
+    ))
+    .await
+}
+
+/// Reads the manifest, applies `--set`, expands it and resolves its hosts, all
+/// in core.
+fn prepare(
+    args: &SubmitArgs,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, CliError>,
+    config: &spacedeck::Config,
+) -> Result<PreparedSubmission, CliError> {
     let text = read_manifest(&args.manifest)?;
     let axes = parse_axis_overrides(&args.set)?;
 
@@ -188,45 +234,27 @@ pub async fn submit(
         }
         _ => classify::classify_prepare(&args.manifest, &e),
     })?;
+    Ok(prepared)
+}
 
-    let placement = Placement::of(prepared.manifest().manifest.on.as_str(), prepared.hosts());
-    let mut options = submit_options(config, args.token.clone(), args.allow_degraded, args.drain);
-    let run_id = schedule::submission_run_id(&prepared, &options)
-        .map_err(|error| classify::classify_submit(&error))?;
-    options.run_id = Some(run_id.clone());
-    if args.plan {
-        plan_submission(cli, &prepared, config, &run_id).await?;
-        return Ok((ExitCode::Success, placement));
-    }
-
-    let authority = config
-        .token_authority
-        .as_ref()
-        .ok_or_else(|| classify::classify_submit(&SubmitError::RunCoordinationRequired))?;
-
-    let transport = crate::transport_for(cli)?;
-    let client = JobClient::with_authority(&transport, authority.clone());
-    let context = SubmitContext {
-        cli,
-        args,
-        hosts_for,
-        config,
-        inventory,
-        ledger: Ledger::discover(),
-    };
-
-    match &prepared {
+/// Submits a prepared manifest by its kind.
+async fn submit_prepared(
+    context: &SubmitContext<'_>,
+    prepared: &PreparedSubmission,
+    client: &JobClient<'_>,
+    options: &SubmitOptions,
+    authority: &TokenAuthority,
+    run_id: &RunId,
+) -> Result<(ExitCode, Placement), CliError> {
+    match prepared {
         PreparedSubmission::Matrix(matrix) => {
             Box::pin(submit_matrix(
-                &context, matrix, &prepared, &client, &options, authority, &run_id,
+                context, matrix, prepared, client, options, authority, run_id,
             ))
             .await
         }
         PreparedSubmission::Gang(gang) => {
-            submit_gang_shared(
-                &context, gang, &prepared, &client, &options, authority, &run_id,
-            )
-            .await
+            submit_gang_shared(context, gang, prepared, client, options, authority, run_id).await
         }
     }
 }

@@ -8,11 +8,26 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_test::wasm_bindgen_test;
 
+use crate::{create_ops, execute};
+
 #[wasm_bindgen(inline_js = r#"
     export function installPendingFetch(mode) {
         const original = globalThis.fetch;
         const state = { calls: 0, aborts: 0, mode };
         globalThis.fetch = request => {
+            if (state.mode === "profiles") {
+                if (request.url !== "http://profiles.test/api/v1/sync") {
+                    return original.call(globalThis, request);
+                }
+                state.calls += 1;
+                const response = new Response(JSON.stringify({
+                    results: [{ name: "fixture-profile", direction: "push", host_set: "@all" }],
+                }), {
+                    headers: { "content-type": "application/json" },
+                });
+                Object.defineProperty(response, "url", { value: request.url });
+                return Promise.resolve(response);
+            }
             state.calls += 1;
             if (state.mode === "fetch") {
                 return new Promise((_resolve, reject) => {
@@ -156,6 +171,35 @@ async fn assert_http_ops_timeout(mode: &str) {
 async fn http_ops_request_timeout_aborts_fetch_and_streamed_response_body() {
     assert_http_ops_timeout("fetch").await;
     assert_http_ops_timeout("body").await;
+}
+
+#[wasm_bindgen_test]
+async fn loading_browser_profiles_applies_the_server_rows_and_releases_the_request() {
+    use spacedeck_tui::HttpOps;
+
+    let override_state = FetchOverride::install("profiles");
+    let (app, runtime) = super::tokenless_runtime();
+    let base = "http://profiles.test";
+    let token = "test-token";
+    let http = HttpOps::try_new(base, token).expect("fixture base URL");
+    runtime.replace_source(create_ops(base, token).expect("fixture data source"));
+    let completion = runtime.watch_test_completion();
+    runtime.load_profiles(http);
+    execute::browser_timeout(completion, 2_000)
+        .await
+        .expect("profiles request finishes before deadline")
+        .expect("profiles response was applied");
+
+    assert_eq!(fetch_calls(&override_state.0), 1);
+    let app = app.borrow();
+    let [profile] = app.profiles.as_slice() else {
+        panic!("expected one server profile, got {}", app.profiles.len());
+    };
+    assert_eq!(profile.name, "fixture-profile");
+    assert_eq!(profile.direction, "push");
+    assert_eq!(profile.host_set, "@all");
+    assert!(!app.requests_busy());
+    assert!(runtime.book.borrow().active.is_empty());
 }
 
 #[wasm_bindgen_test]

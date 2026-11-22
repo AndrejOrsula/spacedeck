@@ -1,7 +1,13 @@
 use crate::inventory::Host;
 use crate::placement_read::Sections;
+#[cfg(feature = "system")]
+use crate::recovery;
+#[cfg(feature = "system")]
+use crate::recovery::GpuRecovery;
 use crate::recovery::{CapacityPolicy, RecoveryState};
 use crate::transport::ExecOutcome;
+#[cfg(feature = "system")]
+use crate::transport::{BoxFuture, Transport, TransportError};
 
 fn target() -> Host {
     Host {
@@ -136,4 +142,38 @@ fn folded_partial_csv_keeps_an_unhealthy_card_actionable() {
     assert_eq!(recovery.state, RecoveryState::Unhealthy);
     assert!(recovery.error.is_some());
     assert_eq!(CapacityPolicy::for_host(&target(), recovery).effective, 0);
+}
+
+/// A target that answers every command with the same outcome.
+#[cfg(feature = "system")]
+struct Answering(ExecOutcome);
+
+#[cfg(feature = "system")]
+impl Transport for Answering {
+    fn exec<'a>(
+        &'a self,
+        _host: &'a Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn a_readiness_answer_counts_only_when_it_is_complete_and_exited_zero() {
+    let failed = observation("ready\n", 1);
+    let cut = ExecOutcome {
+        truncated: true,
+        ..observation("ready\n", 0)
+    };
+    for outcome in [failed, cut] {
+        let recovery = recovery::probe(&Answering(outcome.clone()), &target()).await;
+        assert_eq!(
+            recovery,
+            GpuRecovery::unknown("GPU recovery probe readiness failed"),
+            "{outcome:?}"
+        );
+    }
 }

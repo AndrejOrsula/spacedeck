@@ -46,6 +46,20 @@ pub(super) fn singleton_host(
     Ok(host.clone())
 }
 
+/// The configuration, the one host `on` names, and the lease context read from
+/// `lease`, refused unless the context is bound to that host.
+pub(super) fn leased_target(
+    cli: &crate::Cli,
+    on: &str,
+    lease: &Path,
+) -> Result<(spacedeck::Config, Host, Context), CliError> {
+    let (config, inventory) = crate::load(cli)?;
+    let host = singleton_host(cli, &inventory, on, true)?;
+    let context: Context = read_context(lease)?;
+    ensure_context_host(&host, &context)?;
+    Ok((config, host, context))
+}
+
 pub(super) fn ensure_context_host(host: &Host, context: &Context) -> Result<(), String> {
     context.validate().map_err(|error| error.to_string())?;
     if context.host != host.name || context.state_base != host.state_root {

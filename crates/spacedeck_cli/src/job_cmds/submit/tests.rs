@@ -1,9 +1,17 @@
 //! Tests for `submit`: drain failure codes, `--on` overrides and fixture-backed replays.
 
+#[cfg(unix)]
+use super::plan_gang_submission;
 use super::{GangObserver, Printer, SubmitArgs, SubmitContext, classify};
+#[cfg(unix)]
+use crate::Cli;
 use crate::error::CliError;
 use crate::job_cmds::test_support;
+#[cfg(unix)]
+use spacedeck::Config;
 use spacedeck::contract::{ErrorCode, ExitCode};
+#[cfg(unix)]
+use spacedeck::inventory::{ExpectedIdentity, Limits};
 use spacedeck::job::{JobId, JobStatus};
 #[cfg(unix)]
 use spacedeck::jobs::JobClient;
@@ -44,6 +52,8 @@ use spacedeck::token::TokenAuthority;
 #[cfg(unix)]
 use spacedeck::transport::Transport;
 use spacedeck::{Host, contract};
+#[cfg(unix)]
+use std::env;
 #[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
@@ -999,4 +1009,148 @@ async fn a_cli_gang_retry_with_one_token_launches_each_rank_once() {
     assert_private_fixture_dir(&state_root);
     fs::remove_dir_all(&root).expect("remove quiescent gang fixture root");
     assert!(!root.exists(), "gang fixture root remains after cleanup");
+}
+
+/// A refused host in a multi-host set is omitted from a JSON plan without
+/// contaminating stderr. Run the exercise in a child test process so stderr
+/// remains observable without redirecting this process's shared descriptors.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gang_json_plan_keeps_identity_exclusions_off_stderr() {
+    const CHILD: &str = "SPACEDK_GANG_JSON_PLAN_STDERR_CHILD";
+    if env::vars_os().any(|(key, _)| key == CHILD) {
+        let root = private_cli_fixture_root("gang-json-plan-stderr");
+        let bad_root = root.join("bad-state");
+        let good_root = root.join("good-state");
+        let config_path = root.join("config.toml");
+        fs::create_dir_all(&bad_root).expect("bad host state root");
+        fs::create_dir_all(&good_root).expect("good host state root");
+        fs::write(&config_path, "[hosts.local]\nlocal = true\nslots = 1\n")
+            .expect("private test inventory");
+
+        let mut bad = test_support::test_host("bad");
+        bad.local = true;
+        bad.state_root = Some(bad_root.to_string_lossy().into_owned());
+        bad.identity = Some(ExpectedIdentity {
+            machine_id: None,
+            hostname: Some("not-this-machine".to_owned()),
+        });
+        let mut good = test_support::test_host("good");
+        good.local = true;
+        good.peer_addr = Some("127.0.0.1".to_owned());
+        good.state_root = Some(good_root.to_string_lossy().into_owned());
+        let resolve = |expression: &str| -> Result<Vec<Host>, CliError> {
+            assert_eq!(expression, "bad,good");
+            Ok(vec![bad.clone(), good.clone()])
+        };
+        let text = "[manifest]\nname = \"json-plan\"\nkind = \"gang\"\non = \"bad,good\"\nworkers = 1\ncoord_port = 29519\n\n[job]\ncommand = [\"true\"]\n";
+        let prepared = match schedule::prepare_submission(
+            text,
+            None,
+            None,
+            &Limits::default(),
+            &super::core_resolver(&resolve),
+        )
+        .expect("prepared gang")
+        {
+            PreparedSubmission::Gang(prepared) => prepared,
+            PreparedSubmission::Matrix(_) => {
+                panic!("test manifest must prepare as a gang")
+            }
+        };
+        let cli = Cli {
+            config: Some(config_path),
+            json: true,
+            unsafe_any_host: false,
+            command: None,
+            implicit_tui: false,
+        };
+        let run_id = RunId::parse("a".repeat(64)).expect("run id");
+        plan_gang_submission(&cli, &prepared, &Config::default(), &run_id)
+            .await
+            .expect("the healthy host admits the gang plan");
+        fs::remove_dir_all(&root).expect("remove fixture root");
+        assert!(!root.exists(), "fixture root remains after cleanup");
+        return;
+    }
+
+    let output = Command::new(env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "job_cmds::submit::tests::a_gang_json_plan_keeps_identity_exclusions_off_stderr",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("run isolated stderr assertion child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("1 passed"),
+        "child did not pass one test: {stdout}"
+    );
+    assert!(
+        output.status.success(),
+        "child failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "JSON plan wrote diagnostics to stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn set_values_are_typed_as_toml_would_type_them() {
+    use spacedeck::manifest::AxisValue;
+
+    let parsed = super::parse_axis_overrides(&[
+        " seed = 3, 2.5 ,true,false, ppo,".to_owned(),
+        "lr=0.1".to_owned(),
+    ])
+    .expect("well-formed overrides");
+    assert_eq!(
+        parsed,
+        [
+            (
+                "seed".to_owned(),
+                vec![
+                    AxisValue::Int(3),
+                    AxisValue::Float(2.5),
+                    AxisValue::Bool(true),
+                    AxisValue::Bool(false),
+                    AxisValue::Str("ppo".to_owned()),
+                ]
+            ),
+            ("lr".to_owned(), vec![AxisValue::Float(0.1)]),
+        ]
+    );
+
+    for (raw, refusal) in [
+        ("seed", "is not `axis=value`"),
+        (" =1", "names no axis"),
+        ("seed=, ,", "has no values"),
+    ] {
+        let error = super::parse_axis_overrides(&[raw.to_owned()]).expect_err(raw);
+        assert!(error.contains(refusal), "{raw}: {error}");
+        assert!(error.contains(&format!("{raw:?}")), "{raw}: {error}");
+    }
+}
+
+#[test]
+fn a_result_core_should_never_return_is_a_total_failure_in_either_face() {
+    use clap::Parser as _;
+
+    for json in [false, true] {
+        let mut argv = vec!["spacedeck"];
+        if json {
+            argv.push("--json");
+        }
+        argv.extend(["submit", "sweep.toml"]);
+        let cli = Cli::try_parse_from(argv).expect("submit parses");
+        let mut printer = printer();
+        printer.run_id = Some("a".repeat(64));
+        let code = super::report_uninterpretable_result(&cli, &printer, "core said nonsense");
+        assert_eq!(code, ExitCode::TotalFailure, "json: {json}");
+    }
 }

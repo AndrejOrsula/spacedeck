@@ -1,11 +1,12 @@
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod coordinated_run_tests {
-    use super::super::DrainWarnings;
+    use super::super::{DrainWarnings, Spacedeck};
     use crate::state;
     use crate::state::FaceErrorKind;
     use rmcp::model;
     use serde_json::json;
+    use spacedeck::gang::{GangPlan, OnWorkerExit, Placement};
     use spacedeck::job::{JobId, JobStatus};
     use spacedeck::jobs::{GangRankAcknowledgement, JobClientError, SubmitOrigin};
     use spacedeck::run::RunId;
@@ -156,6 +157,27 @@ mod coordinated_run_tests {
     }
 
     #[test]
+    fn gang_resume_rejects_empty_retained_membership() {
+        let plan = GangPlan {
+            name: "empty-gang".to_owned(),
+            workers: 1,
+            min_workers: 1,
+            max_parallel: None,
+            placement: Placement::Spread,
+            coord_port: 5555,
+            worker_port_base: None,
+            on_worker_exit: OnWorkerExit::Kill,
+            ranks: Vec::new(),
+            on: "all".to_owned(),
+        };
+        let Err(error) = Spacedeck::validate_gang_resume("empty-gang", &plan, &[], &[]) else {
+            panic!("empty membership cannot be resumed");
+        };
+        assert_eq!(error.code, contract::ErrorCode::NotFound);
+        assert!(error.message.contains("no retained ranks to resume"));
+    }
+
+    #[test]
     fn immutable_run_cap_refusal_is_versioned_and_typed() {
         let run_id = RunId::parse("d".repeat(64)).unwrap();
         let error = super::super::resume_error(&schedule::ResumeError::RunCapIncrease {
@@ -297,6 +319,89 @@ mod coordinated_run_tests {
         assert!(rpc.data.unwrap().get("retryable").is_none());
     }
 
+    /// A submit refused over its run selection says which rule refused it,
+    /// as versioned run-error data an agent can branch on.
+    #[test]
+    fn run_selection_submit_refusals_are_typed() {
+        let kind_of = |error: schedule::SubmitError| {
+            let error = super::super::submit_error(error);
+            assert_eq!(error.kind, FaceErrorKind::Refused);
+            let data = error.data.expect("structured run-selection details");
+            assert_eq!(data["run_error"]["schema"], "spacedeck/run-error-v1");
+            (error.code, data["run_error"]["kind"].clone())
+        };
+        assert_eq!(
+            kind_of(schedule::SubmitError::RunCoordinationRequired),
+            (
+                contract::ErrorCode::InvalidArguments,
+                "coordination_required".into()
+            )
+        );
+        assert_eq!(
+            kind_of(schedule::SubmitError::RunIdNotSelectable),
+            (
+                contract::ErrorCode::InvalidArguments,
+                "run_id_not_selectable".into()
+            )
+        );
+        let run_id = RunId::parse("c".repeat(64)).unwrap();
+        assert_eq!(
+            kind_of(schedule::SubmitError::RunSelection(Box::new(
+                schedule::ResumeError::UnknownRun {
+                    name: "sweep".to_owned(),
+                    run_id,
+                }
+            ))),
+            (contract::ErrorCode::NotFound, "unknown_run".into())
+        );
+    }
+
+    /// A coordinated resume refused by the run's own record carries the run
+    /// and the values that disagree, not only a sentence.
+    #[test]
+    fn coordinated_resume_record_refusals_carry_the_run_and_the_disagreement() {
+        let run_id = RunId::parse("d".repeat(64)).unwrap();
+        let identity =
+            super::super::coordinated_resume_error(schedule::CoordinatedResumeError::Identity {
+                manifest_id: "sweep".to_owned(),
+                run_id: run_id.clone(),
+                detail: "manifest digest differs".to_owned(),
+            });
+        assert_eq!(identity.kind, FaceErrorKind::Refused);
+        assert_eq!(
+            identity.message,
+            format!(
+                "coordinated run {} for manifest \"sweep\" cannot resume: manifest digest differs",
+                run_id.as_str()
+            )
+        );
+        let data = identity.data.expect("identity details");
+        assert_eq!(data["code"], "invalid_arguments");
+        assert_eq!(data["run_error"]["kind"], "identity_mismatch");
+        assert_eq!(data["run_error"]["manifest_id"], "sweep");
+        assert_eq!(data["run_error"]["run_id"], run_id.as_str());
+        assert_eq!(data["run_error"]["detail"], "manifest digest differs");
+
+        let cap =
+            super::super::coordinated_resume_error(schedule::CoordinatedResumeError::CapIncrease {
+                run_id: run_id.clone(),
+                persisted: 2,
+                requested: 4,
+            });
+        assert_eq!(
+            cap.message,
+            format!(
+                "coordinated run {} has immutable max_parallel 2; requested 4",
+                run_id.as_str()
+            )
+        );
+        let data = cap.data.expect("cap details");
+        assert_eq!(data["run_error"]["kind"], "cap_increase_refused");
+        assert_eq!(data["run_error"]["run_id"], run_id.as_str());
+        assert_eq!(data["run_error"]["persisted_max_parallel"], 2);
+        assert_eq!(data["run_error"]["requested_max_parallel"], 4);
+    }
+
     /// A target that answered with a failed command is not worth a retry, and
     /// the projection says so, as the CLI does.
     #[test]
@@ -310,6 +415,158 @@ mod coordinated_run_tests {
         let data = error.data.expect("remote failure details");
         assert_eq!(data["host"], "worker.example");
         assert_eq!(data["retryable"], false);
+    }
+}
+
+#[cfg(test)]
+mod wake_went_out_tests {
+    use super::super::wake_went_out;
+    use spacedeck::contract::{HostResult, Summary};
+
+    #[test]
+    fn wake_success_requires_the_selected_delivery_route_to_succeed() {
+        let local_success = vec![("broadcast".to_owned(), None)];
+        let local_failure = vec![("broadcast".to_owned(), Some("send failed".to_owned()))];
+        assert!(wake_went_out(
+            false,
+            &local_success,
+            &[],
+            &Summary::default()
+        ));
+        assert!(!wake_went_out(
+            false,
+            &local_failure,
+            &[],
+            &Summary::default()
+        ));
+
+        let relays = vec![HostResult::ok("relay-a", 0, String::new(), 0)];
+        assert!(wake_went_out(true, &[], &[], &Summary::default()));
+        assert!(!wake_went_out(
+            true,
+            &[],
+            &relays,
+            &Summary {
+                total: 2,
+                failed: 2,
+                ..Summary::default()
+            }
+        ));
+        assert!(wake_went_out(
+            true,
+            &[],
+            &relays,
+            &Summary {
+                total: 2,
+                ok: 2,
+                ..Summary::default()
+            }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod history_filter_tests {
+    use super::super::HistoryFilter;
+    use spacedeck::audit::{AuditEntry, Face};
+
+    fn entry(id: &str, actor: &str, action: &str, host: &str, plan_only: bool) -> AuditEntry {
+        let mut entry = AuditEntry::new(Face::Cli, action).hosts([host]);
+        entry.id = id.to_owned();
+        entry.actor = actor.to_owned();
+        if plan_only {
+            entry = entry.plan_only();
+        }
+        entry
+    }
+
+    /// Every history filter dimension selects only the records requested.
+    #[test]
+    fn admits_filters_plans_actor_action_and_host_as_a_group() {
+        let records = [
+            entry("ordinary", "alice", "submit", "h1", false),
+            entry("planned", "alice", "submit", "h1", true),
+            entry("other-actor", "bob", "submit", "h1", false),
+            entry("other-action", "alice", "cancel", "h1", false),
+            entry("other-host", "alice", "submit", "h2", false),
+        ];
+        let cases = [
+            (
+                "defaults omit plans",
+                false,
+                "",
+                None,
+                None,
+                vec!["ordinary", "other-actor", "other-action", "other-host"],
+            ),
+            (
+                "plans includes plans",
+                true,
+                "",
+                None,
+                None,
+                vec![
+                    "ordinary",
+                    "planned",
+                    "other-actor",
+                    "other-action",
+                    "other-host",
+                ],
+            ),
+            (
+                "actor exact match",
+                true,
+                "alice",
+                None,
+                None,
+                vec!["ordinary", "planned", "other-action", "other-host"],
+            ),
+            (
+                "empty actor means all actors",
+                true,
+                "",
+                None,
+                None,
+                vec![
+                    "ordinary",
+                    "planned",
+                    "other-actor",
+                    "other-action",
+                    "other-host",
+                ],
+            ),
+            (
+                "action exact match",
+                true,
+                "",
+                Some("submit"),
+                None,
+                vec!["ordinary", "planned", "other-actor", "other-host"],
+            ),
+            (
+                "host membership",
+                true,
+                "",
+                None,
+                Some("h1"),
+                vec!["ordinary", "planned", "other-actor", "other-action"],
+            ),
+        ];
+
+        for (name, plans, actor, action, host, expected) in cases {
+            let filter = HistoryFilter {
+                plans,
+                actor: actor.to_owned(),
+                action: action.map(str::to_owned),
+                host: host.map(str::to_owned),
+            };
+            let admitted: Vec<_> = records
+                .iter()
+                .filter(|record| filter.admits(record))
+                .map(|record| record.id.as_str())
+                .collect();
+            assert_eq!(admitted, expected, "case: {name}");
+        }
     }
 }
 

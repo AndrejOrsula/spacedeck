@@ -89,6 +89,66 @@ pub fn lock_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Refuses a lock path that is a symlink or not a regular file.
+fn refuse_unusable_lock(sibling: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(sibling) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("state lock {} is a symlink", sibling.display()),
+        )),
+        Ok(metadata) if !metadata.is_file() => {
+            let kind = if metadata.is_dir() {
+                ErrorKind::IsADirectory
+            } else {
+                ErrorKind::InvalidInput
+            };
+            Err(io::Error::new(
+                kind,
+                format!("state lock {} is not a regular file", sibling.display()),
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens or creates the lock file, owner-only where the platform has modes.
+fn open_lock_file(sibling: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.mode(0o600);
+    }
+    options.open(sibling)
+}
+
+/// Takes the advisory lock, retrying until [`LOCK_TIMEOUT`] has passed.
+fn lock_within_timeout(file: &File, sibling: &Path) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_TIMEOUT => {
+                thread::sleep(LOCK_RETRY);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    ErrorKind::WouldBlock,
+                    format!(
+                        "state lock {} remained held for {LOCK_TIMEOUT:?}",
+                        sibling.display()
+                    ),
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
 /// An advisory lock for one state file.
 ///
 /// All cooperating readers and writers use the same sibling lock. The lock
@@ -118,62 +178,14 @@ impl StateLock {
         if let Some(parent) = sibling.parent() {
             create_private_dir(parent)?;
         }
-        match fs::symlink_metadata(&sibling) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("state lock {} is a symlink", sibling.display()),
-                ));
-            }
-            Ok(metadata) if !metadata.is_file() => {
-                let kind = if metadata.is_dir() {
-                    ErrorKind::IsADirectory
-                } else {
-                    ErrorKind::InvalidInput
-                };
-                return Err(io::Error::new(
-                    kind,
-                    format!("state lock {} is not a regular file", sibling.display()),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-
-            options.mode(0o600);
-        }
-        let file = options.open(&sibling)?;
-        let started = Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => {
-                    return Ok(Self {
-                        path: sibling,
-                        file,
-                        released: false,
-                    });
-                }
-                Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_TIMEOUT => {
-                    thread::sleep(LOCK_RETRY);
-                }
-                Err(TryLockError::WouldBlock) => {
-                    return Err(io::Error::new(
-                        ErrorKind::WouldBlock,
-                        format!(
-                            "state lock {} remained held for {LOCK_TIMEOUT:?}",
-                            sibling.display()
-                        ),
-                    ));
-                }
-                Err(TryLockError::Error(error)) => return Err(error),
-            }
-        }
+        refuse_unusable_lock(&sibling)?;
+        let file = open_lock_file(&sibling)?;
+        lock_within_timeout(&file, &sibling)?;
+        Ok(Self {
+            path: sibling,
+            file,
+            released: false,
+        })
     }
 
     /// The sibling lock path.
@@ -456,42 +468,9 @@ pub fn prune_lines(
     // the newer bytes instead of replacing them with the stale kept set.
     const MAX_RETRIES: usize = 4;
     for _ in 0..MAX_RETRIES {
-        let before = {
-            let _lock = StateLock::acquire(path)?;
-            match snapshot_identity(path) {
-                Ok(identity) => identity,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    return Ok(PruneReport::default());
-                }
-                Err(e) => return Err(e),
-            }
-        };
-        let mut staged = if dry_run {
-            None
-        } else {
-            Some(StagedReplacement::beside(path)?)
-        };
-        let Some((report, digest)) = classify_stream(path, &before, keep, staged.as_mut())? else {
-            continue;
-        };
-        let Some(staged) = staged else {
-            return Ok(report);
-        };
-        if report.removed == 0 {
+        if let Some(report) = prune_attempt(path, keep, dry_run)? {
             return Ok(report);
         }
-
-        let _lock = StateLock::acquire(path)?;
-        let now = match snapshot_identity(path) {
-            Ok(identity) => identity,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if now != before || digest_prefix(path, &before)? != Some(digest) {
-            continue;
-        }
-        staged.publish(path)?;
-        return Ok(report);
     }
     Err(io::Error::new(
         ErrorKind::WouldBlock,
@@ -500,6 +479,71 @@ pub fn prune_lines(
             path.display()
         ),
     ))
+}
+
+/// One snapshot, classify and publish pass of [`prune_lines`]; `None` when
+/// the file changed underneath it and the prune must retry.
+fn prune_attempt(
+    path: &Path,
+    keep: &dyn Fn(&str) -> Option<bool>,
+    dry_run: bool,
+) -> io::Result<Option<PruneReport>> {
+    let Some(before) = locked_snapshot(path)? else {
+        return Ok(Some(PruneReport::default()));
+    };
+    let mut staged = if dry_run {
+        None
+    } else {
+        Some(StagedReplacement::beside(path)?)
+    };
+    let Some((report, digest)) = classify_stream(path, &before, keep, staged.as_mut())? else {
+        return Ok(None);
+    };
+    let Some(staged) = staged else {
+        return Ok(Some(report));
+    };
+    if report.removed == 0 {
+        return Ok(Some(report));
+    }
+    if publish_if_unchanged(path, &before, digest, staged)? {
+        return Ok(Some(report));
+    }
+    Ok(None)
+}
+
+/// The state file's identity read under its lock, or `None` when there is
+/// no file.
+fn locked_snapshot(path: &Path) -> io::Result<Option<SnapshotIdentity>> {
+    let _lock = StateLock::acquire(path)?;
+    existing_snapshot(path)
+}
+
+/// [`snapshot_identity`], with a missing file as `None`.
+fn existing_snapshot(path: &Path) -> io::Result<Option<SnapshotIdentity>> {
+    match snapshot_identity(path) {
+        Ok(identity) => Ok(Some(identity)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Publishes the staged kept lines under the lock if the file still holds
+/// the classified snapshot; `false` when it changed and the prune must retry.
+fn publish_if_unchanged(
+    path: &Path,
+    before: &SnapshotIdentity,
+    digest: [u8; 32],
+    staged: StagedReplacement,
+) -> io::Result<bool> {
+    let _lock = StateLock::acquire(path)?;
+    let Some(now) = existing_snapshot(path)? else {
+        return Ok(false);
+    };
+    if now != *before || digest_prefix(path, before)? != Some(digest) {
+        return Ok(false);
+    }
+    staged.publish(path)?;
+    Ok(true)
 }
 
 /// Which file a prune read, and how much of it.
@@ -744,8 +788,6 @@ impl Drop for StagedReplacement {
     allow(clippy::unnecessary_lazy_evaluations, clippy::drop_non_drop)
 )]
 pub fn replace_atomically(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<()> {
-    use std::io::Write as _;
-
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let temp = temporary_path(path);
 
@@ -756,37 +798,51 @@ pub fn replace_atomically(path: &Path, contents: &[u8], mode: Option<u32>) -> io
     };
 
     let mut owns_temp = false;
-    let result = (|| -> io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-
-            options.mode(bits);
-        }
-        let mut file = options.open(&temp)?;
-        owns_temp = true;
-        file.write_all(contents)?;
-        // Before the rename, not after: a rename that lands while the data is
-        // still in the page cache can survive a power loss with the name in
-        // place and the bytes missing.
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        // And the directory after it. `sync_all` above makes the *bytes*
-        // durable; the rename that gives them their name is a directory
-        // modification, and until the directory entry is flushed a crash can
-        // leave neither the old name nor the new one. Propagate the error on
-        // platforms where directory sync is available instead of claiming a
-        // durability guarantee this call did not establish.
-        sync_parent_dir(dir)?;
-        Ok(())
-    })();
+    let result = write_temp_and_rename(path, dir, &temp, contents, bits, &mut owns_temp);
     if result.is_err() && owns_temp {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Writes and syncs `contents` to `temp`, renames it over `path` and syncs
+/// `dir`; sets `owns_temp` once this call created the temporary.
+#[cfg_attr(not(unix), allow(unused_variables, clippy::drop_non_drop))]
+fn write_temp_and_rename(
+    path: &Path,
+    dir: &Path,
+    temp: &Path,
+    contents: &[u8],
+    bits: u32,
+    owns_temp: &mut bool,
+) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.mode(bits);
+    }
+    let mut file = options.open(temp)?;
+    *owns_temp = true;
+    file.write_all(contents)?;
+    // Before the rename, not after: a rename that lands while the data is
+    // still in the page cache can survive a power loss with the name in
+    // place and the bytes missing.
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temp, path)?;
+    // And the directory after it. `sync_all` above makes the *bytes*
+    // durable; the rename that gives them their name is a directory
+    // modification, and until the directory entry is flushed a crash can
+    // leave neither the old name nor the new one. Propagate the error on
+    // platforms where directory sync is available instead of claiming a
+    // durability guarantee this call did not establish.
+    sync_parent_dir(dir)?;
+    Ok(())
 }
 
 /// [`replace_atomically`] with owner-only permissions, for the client's own

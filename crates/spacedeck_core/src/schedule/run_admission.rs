@@ -17,7 +17,7 @@ use super::{
 use crate::job::{JobMeta, JobObservation};
 use crate::manifest::ManifestKind;
 use crate::ring;
-use crate::run::{RunPermitState, RunRecord, RunReleaseEvidence, RunReserveResult};
+use crate::run::{RunPermit, RunPermitState, RunRecord, RunReleaseEvidence, RunReserveResult};
 use crate::token::{SubmissionRecord, TokenAuthority, TokenIdentity, TokenOwner};
 use crate::transport::BoxFuture;
 
@@ -167,37 +167,15 @@ impl RunMatrixAdmission<'_, '_, '_> {
                     return Ok(());
                 }
                 Err(JobClientError::SubmissionRecordConflict { .. }) => {
-                    let fresh = self
-                        .client
-                        .read_submission_record_with_identity(
-                            self.authority,
-                            self.inventory,
-                            identity,
-                            owner,
-                        )
-                        .await?
-                        .ok_or_else(|| JobClientError::SubmissionRecordProtocol {
-                            host: self.authority.locator.clone(),
-                            message: "submission record disappeared during admission CAS"
-                                .to_owned(),
-                        })?;
-                    record::validate_submission_record(&SubmissionRecordValidation {
-                        record: &fresh,
-                        submission_id: &self.record.run_id.to_string(),
-                        manifest_id: &self.record.manifest_id,
-                        kind: self.record.kind,
-                        fingerprint: &self.record.fingerprint,
-                        options: &self.record.options,
-                        members: &self.record.members,
-                        owner,
-                    })
-                    .map_err(|error| {
-                        JobClientError::SubmissionRecordProtocol {
-                            host: self.authority.locator.clone(),
-                            message: error.to_string(),
-                        }
-                    })?;
-                    *submission = fresh;
+                    *submission = reread_run_submission_record(
+                        self.client,
+                        self.authority,
+                        self.inventory,
+                        self.record,
+                        (identity, owner),
+                        "submission record disappeared during admission CAS",
+                    )
+                    .await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -353,6 +331,247 @@ impl RunMatrixAdmission<'_, '_, '_> {
     }
 }
 
+impl RunMatrixAdmission<'_, '_, '_> {
+    /// Rereads the authoritative run record once per admission after a
+    /// `Full` answer, returning whether a fresh record was adopted.
+    async fn refresh_once_after_full(
+        &mut self,
+        refreshed: &mut bool,
+        expected: &RunRecord,
+    ) -> bool {
+        if *refreshed {
+            return false;
+        }
+        *refreshed = true;
+        match self
+            .client
+            .read_run_with_authority(
+                Some(self.authority),
+                self.inventory,
+                &expected.manifest_id,
+                &expected.run_id,
+            )
+            .await
+        {
+            Ok(fresh) => {
+                *self.record = fresh.record;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Admits a member whose identical permit already exists, unless another
+    /// writer pinned it to a different host.
+    async fn admit_existing(
+        &mut self,
+        permit: RunPermit,
+        member_id: &str,
+        host: &str,
+    ) -> Result<bool, JobClientError> {
+        // Another writer may have won a different host while
+        // this round was probing. Defer so the next round
+        // observes the winning pin and rebuilds the request
+        // there; never submit the stale proposal.
+        if !run_reservation_matches_candidate(&RunReserveResult::ExistingIdentical { permit }, host)
+        {
+            return Ok(false);
+        }
+        self.persist_submission_admission(member_id, host).await?;
+        Ok(true)
+    }
+
+    /// Publishes `next` over `expected` by CAS, returning whether it was
+    /// stored; a conflict adopts the reread record instead.
+    async fn store_run_cas(
+        &mut self,
+        expected: &RunRecord,
+        next: RunRecord,
+    ) -> Result<bool, JobClientError> {
+        match self
+            .client
+            .compare_exchange_run_with_authority(
+                Some(self.authority),
+                self.inventory,
+                &expected.manifest_id,
+                &expected.run_id,
+                expected,
+                &next,
+            )
+            .await
+        {
+            Ok(()) => {
+                *self.record = next;
+                Ok(true)
+            }
+            Err(JobClientError::RunRecordConflict { .. }) => {
+                let fresh = self
+                    .client
+                    .read_run_with_authority(
+                        Some(self.authority),
+                        self.inventory,
+                        &expected.manifest_id,
+                        &expected.run_id,
+                    )
+                    .await?;
+                *self.record = fresh.record;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether `expected` already holds this member's permit released, after
+    /// requiring the permit to name the acknowledged host.
+    fn permit_already_released(
+        &self,
+        expected: &RunRecord,
+        member_id: &str,
+        job_id: &str,
+        host: &str,
+    ) -> Result<bool, JobClientError> {
+        let Some(permit) = expected
+            .permits
+            .iter()
+            .find(|permit| permit.member_id == member_id && permit.job_id == job_id)
+        else {
+            return Ok(false);
+        };
+        if permit.host != host {
+            return Err(JobClientError::RunSidecarProtocol {
+                host: self.authority.locator.clone(),
+                message: "run permit host differs from the acknowledged target".to_owned(),
+            });
+        }
+        Ok(permit.state == RunPermitState::Released)
+    }
+
+    /// One reservation round of [`MatrixAdmission::admit`]: the admission
+    /// answer, or `None` when the round must be retried on a fresher record.
+    async fn admit_round(
+        &mut self,
+        member_id: &str,
+        job_id: &str,
+        host: &str,
+        refreshed_after_full: &mut bool,
+    ) -> Result<Option<bool>, JobClientError> {
+        let expected = self.record.clone();
+        let mut next = expected.clone();
+        let reservation = next
+            .reserve_member(member_id, job_id, host, self.caller_cap)
+            .map_err(|error| JobClientError::RunSidecarProtocol {
+                host: self.authority.locator.clone(),
+                message: error.to_string(),
+            })?;
+        match reservation {
+            RunReserveResult::Full { .. } => {
+                // `Full` is computed from this client's snapshot, and
+                // only a CAS conflict used to refresh it. A refusal
+                // never writes, so a snapshot taken while a concurrent
+                // client held the cap stayed full for the rest of the
+                // drain: the loser never saw the winner release its
+                // permits or reserve this very member, and only the
+                // barren give-up ended it, reporting the member as
+                // never having had room. Reread the authoritative
+                // record once per admission so independent clients
+                // converge on the winning reservation. An unreadable
+                // sidecar keeps the safe answer, full, and the next
+                // round asks again.
+                let refreshed = self
+                    .refresh_once_after_full(refreshed_after_full, &expected)
+                    .await;
+                return Ok((!refreshed).then_some(false));
+            }
+            RunReserveResult::Conflict => {
+                return Err(JobClientError::RunSidecarProtocol {
+                    host: self.authority.locator.clone(),
+                    message: format!("member {member_id:?} has a conflicting run permit"),
+                });
+            }
+            RunReserveResult::ExistingIdentical { permit } => {
+                return self.admit_existing(permit, member_id, host).await.map(Some);
+            }
+            RunReserveResult::Acquired { .. } => {}
+        }
+        if self.store_run_cas(&expected, next).await? {
+            self.persist_submission_admission(member_id, host).await?;
+            return Ok(Some(true));
+        }
+        Ok(None)
+    }
+
+    /// One round of [`MatrixAdmission::submitted`], returning whether the
+    /// submission was recorded or the round must be retried.
+    async fn submitted_round(
+        &mut self,
+        member_id: &str,
+        job_id: &str,
+        host: &str,
+    ) -> Result<bool, JobClientError> {
+        let expected = self.record.clone();
+        if self.permit_already_released(&expected, member_id, job_id, host)? {
+            self.persist_submission_progress(member_id, host).await?;
+            return Ok(true);
+        }
+        let mut next = expected.clone();
+        next.mark_submitted(member_id, job_id).map_err(|error| {
+            JobClientError::RunSidecarProtocol {
+                host: self.authority.locator.clone(),
+                message: error.to_string(),
+            }
+        })?;
+        if next == expected || self.store_run_cas(&expected, next).await? {
+            self.persist_submission_progress(member_id, host).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Records the member's admission and then its launch in the submission
+    /// record.
+    async fn persist_submission_progress(
+        &mut self,
+        member_id: &str,
+        host: &str,
+    ) -> Result<(), JobClientError> {
+        self.persist_submission_admission(member_id, host).await?;
+        self.persist_submission_launch(member_id).await
+    }
+}
+
+/// Rereads and revalidates a run's submission record after a CAS conflict.
+async fn reread_run_submission_record(
+    client: &JobClient<'_>,
+    authority: &TokenAuthority,
+    inventory: &[Host],
+    run: &RunRecord,
+    (identity, owner): (&TokenIdentity, &TokenOwner),
+    vanished: &str,
+) -> Result<SubmissionRecord, JobClientError> {
+    let fresh = client
+        .read_submission_record_with_identity(authority, inventory, identity, owner)
+        .await?
+        .ok_or_else(|| JobClientError::SubmissionRecordProtocol {
+            host: authority.locator.clone(),
+            message: vanished.to_owned(),
+        })?;
+    record::validate_submission_record(&SubmissionRecordValidation {
+        record: &fresh,
+        submission_id: &run.run_id.to_string(),
+        manifest_id: &run.manifest_id,
+        kind: run.kind,
+        fingerprint: &run.fingerprint,
+        options: &run.options,
+        members: &run.members,
+        owner,
+    })
+    .map_err(|error| JobClientError::SubmissionRecordProtocol {
+        host: authority.locator.clone(),
+        message: error.to_string(),
+    })?;
+    Ok(fresh)
+}
+
 impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
     fn holds_permit(&self, job_id: &str) -> bool {
         self.record
@@ -381,101 +600,11 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
         Box::pin(async move {
             let mut refreshed_after_full = false;
             for _ in 0..5 {
-                let expected = self.record.clone();
-                let mut next = expected.clone();
-                let reservation = next
-                    .reserve_member(&member_id, &job_id, &host, self.caller_cap)
-                    .map_err(|error| JobClientError::RunSidecarProtocol {
-                        host: self.authority.locator.clone(),
-                        message: error.to_string(),
-                    })?;
-                match reservation {
-                    RunReserveResult::Full { .. } => {
-                        // `Full` is computed from this client's snapshot, and
-                        // only a CAS conflict used to refresh it. A refusal
-                        // never writes, so a snapshot taken while a concurrent
-                        // client held the cap stayed full for the rest of the
-                        // drain: the loser never saw the winner release its
-                        // permits or reserve this very member, and only the
-                        // barren give-up ended it, reporting the member as
-                        // never having had room. Reread the authoritative
-                        // record once per admission so independent clients
-                        // converge on the winning reservation. An unreadable
-                        // sidecar keeps the safe answer, full, and the next
-                        // round asks again.
-                        if refreshed_after_full {
-                            return Ok(false);
-                        }
-                        refreshed_after_full = true;
-                        match self
-                            .client
-                            .read_run_with_authority(
-                                Some(self.authority),
-                                self.inventory,
-                                &expected.manifest_id,
-                                &expected.run_id,
-                            )
-                            .await
-                        {
-                            Ok(fresh) => {
-                                *self.record = fresh.record;
-                                continue;
-                            }
-                            Err(_) => return Ok(false),
-                        }
-                    }
-                    RunReserveResult::Conflict => {
-                        return Err(JobClientError::RunSidecarProtocol {
-                            host: self.authority.locator.clone(),
-                            message: format!("member {member_id:?} has a conflicting run permit"),
-                        });
-                    }
-                    RunReserveResult::ExistingIdentical { permit } => {
-                        // Another writer may have won a different host while
-                        // this round was probing. Defer so the next round
-                        // observes the winning pin and rebuilds the request
-                        // there; never submit the stale proposal.
-                        if !run_reservation_matches_candidate(
-                            &RunReserveResult::ExistingIdentical { permit },
-                            &host,
-                        ) {
-                            return Ok(false);
-                        }
-                        self.persist_submission_admission(&member_id, &host).await?;
-                        return Ok(true);
-                    }
-                    RunReserveResult::Acquired { .. } => {}
-                }
-                match self
-                    .client
-                    .compare_exchange_run_with_authority(
-                        Some(self.authority),
-                        self.inventory,
-                        &expected.manifest_id,
-                        &expected.run_id,
-                        &expected,
-                        &next,
-                    )
-                    .await
+                if let Some(admitted) = self
+                    .admit_round(&member_id, &job_id, &host, &mut refreshed_after_full)
+                    .await?
                 {
-                    Ok(()) => {
-                        *self.record = next;
-                        self.persist_submission_admission(&member_id, &host).await?;
-                        return Ok(true);
-                    }
-                    Err(JobClientError::RunRecordConflict { .. }) => {
-                        let fresh = self
-                            .client
-                            .read_run_with_authority(
-                                Some(self.authority),
-                                self.inventory,
-                                &expected.manifest_id,
-                                &expected.run_id,
-                            )
-                            .await?;
-                        *self.record = fresh.record;
-                    }
-                    Err(error) => return Err(error),
+                    return Ok(admitted);
                 }
             }
             Err(JobClientError::RunSidecarUnavailable {
@@ -496,68 +625,8 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
         let host = host.to_owned();
         Box::pin(async move {
             for _ in 0..5 {
-                let expected = self.record.clone();
-                if let Some(permit) = expected
-                    .permits
-                    .iter()
-                    .find(|permit| permit.member_id == member_id && permit.job_id == job_id)
-                {
-                    if permit.host != host {
-                        return Err(JobClientError::RunSidecarProtocol {
-                            host: self.authority.locator.clone(),
-                            message: "run permit host differs from the acknowledged target"
-                                .to_owned(),
-                        });
-                    }
-                    if permit.state == RunPermitState::Released {
-                        self.persist_submission_admission(&member_id, &host).await?;
-                        self.persist_submission_launch(&member_id).await?;
-                        return Ok(());
-                    }
-                }
-                let mut next = expected.clone();
-                next.mark_submitted(&member_id, &job_id).map_err(|error| {
-                    JobClientError::RunSidecarProtocol {
-                        host: self.authority.locator.clone(),
-                        message: error.to_string(),
-                    }
-                })?;
-                if next == expected {
-                    self.persist_submission_admission(&member_id, &host).await?;
-                    self.persist_submission_launch(&member_id).await?;
+                if self.submitted_round(&member_id, &job_id, &host).await? {
                     return Ok(());
-                }
-                match self
-                    .client
-                    .compare_exchange_run_with_authority(
-                        Some(self.authority),
-                        self.inventory,
-                        &expected.manifest_id,
-                        &expected.run_id,
-                        &expected,
-                        &next,
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        *self.record = next;
-                        self.persist_submission_admission(&member_id, &host).await?;
-                        self.persist_submission_launch(&member_id).await?;
-                        return Ok(());
-                    }
-                    Err(JobClientError::RunRecordConflict { .. }) => {
-                        let fresh = self
-                            .client
-                            .read_run_with_authority(
-                                Some(self.authority),
-                                self.inventory,
-                                &expected.manifest_id,
-                                &expected.run_id,
-                            )
-                            .await?;
-                        *self.record = fresh.record;
-                    }
-                    Err(error) => return Err(error),
                 }
             }
             Err(JobClientError::RunSidecarUnavailable {

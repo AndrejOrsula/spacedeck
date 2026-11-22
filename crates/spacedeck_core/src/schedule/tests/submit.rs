@@ -53,6 +53,8 @@ use crate::token;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::token::AuthorityClaim;
 #[cfg(all(feature = "system", target_os = "linux"))]
+use crate::token::SubmissionRecord;
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::token::TokenAuthority;
 use crate::token::{SubmissionCandidateHost, SubmissionMember, SubmissionOptions};
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -2574,6 +2576,97 @@ async fn a_legacy_submission_record_refuses_before_any_run_sidecar() {
     assert_eq!(seen.hook_calls, 0, "the hook must not run");
     assert_eq!(seen.runs, [], "no run sidecar may be written");
     assert_eq!(seen.jobs, [], "no job may start");
+}
+
+/// Publishes a competing submission record immediately before the first
+/// store attempt reaches the authority's compare-and-swap.
+#[cfg(all(feature = "system", target_os = "linux"))]
+struct SubmissionRecordRace {
+    mismatched: bool,
+    armed: AtomicBool,
+}
+
+#[cfg(all(feature = "system", target_os = "linux"))]
+impl ExecHook for SubmissionRecordRace {
+    fn exec<'a>(
+        &'a self,
+        inner: &'a HostTransport,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, ExecResult> {
+        Box::pin(async move {
+            if let Some(frame) = stdin
+                && frame.starts_with(b"SPACDECK_SUBMISSION_V1 ")
+                && self.armed.swap(false, atomic::Ordering::SeqCst)
+            {
+                let header_end = frame.iter().position(|byte| *byte == b'\n').unwrap();
+                let length = str::from_utf8(&frame[b"SPACDECK_SUBMISSION_V1 ".len()..header_end])
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let body = &frame[header_end + 1..];
+                let mut winner = SubmissionRecord::decode(&body[..length]).unwrap();
+                // Keep the schema and token owner valid, but change a setting
+                // the submission must compare to its own immutable run.
+                winner.options.retention_days += u32::from(self.mismatched);
+                let record = winner.encode().unwrap();
+                let length = record.len();
+                let mut winning_frame = format!("SPACDECK_SUBMISSION_V1 {length}\n").into_bytes();
+                winning_frame.extend_from_slice(&record);
+                winning_frame
+                    .extend_from_slice(format!("SPACDECK_SUBMISSION_END {length}\n").as_bytes());
+                let published = inner.exec(host, command, Some(&winning_frame)).await?;
+                assert!(
+                    published.stdout.starts_with("result=stored\n"),
+                    "{published:?}"
+                );
+                let conflict = inner.exec(host, command, stdin).await?;
+                assert!(
+                    conflict.stdout.starts_with("result=cas_mismatch\n"),
+                    "{conflict:?}"
+                );
+                return Ok(conflict);
+            }
+            inner.exec(host, command, stdin).await
+        })
+    }
+}
+
+#[cfg(all(feature = "system", target_os = "linux"))]
+#[tokio::test]
+async fn a_submission_record_creation_race_adopts_only_a_matching_winner() {
+    for mismatched in [false, true] {
+        let run = LocalRun::new("submission-record-race", &["coordinator"], 1);
+        let prepared = run.prepare(&run.matrix("[\"true\"]", None), 1);
+        let token = format!("token-{}", run.manifest_id);
+        let options = local_options(Some(&token));
+        let transport = Intercepted::new(SubmissionRecordRace {
+            mismatched,
+            armed: AtomicBool::new(true),
+        });
+        let client = JobClient::new(&transport);
+        let seen = run.observe(&client, &prepared, &options).await;
+        run.remove(&client, &seen.jobs).await;
+
+        if mismatched {
+            let error = seen.result.expect_err("a mismatched winner must refuse");
+            assert!(
+                matches!(
+                    &error,
+                    SubmitError::TokenExecutionUnknown { detail, .. }
+                        if detail == "the durable submission record does not match the retry"
+                ),
+                "{error}"
+            );
+            assert_eq!(seen.hook_calls, 0);
+            assert!(seen.jobs.is_empty());
+        } else {
+            assert!(seen.result.is_ok(), "{:?}", seen.result);
+            assert_eq!(seen.hook_calls, 1);
+            assert_eq!(seen.jobs.len(), 1);
+        }
+    }
 }
 
 /// Fails the first command whose decoded script contains `script` as a

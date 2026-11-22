@@ -35,8 +35,6 @@ use crate::ops::Gated;
 #[cfg(feature = "native")]
 use crate::ops::HistoryRow;
 #[cfg(feature = "native")]
-use crate::ops::JobDetail;
-#[cfg(feature = "native")]
 use crate::ops::JobListing;
 #[cfg(feature = "native")]
 use crate::ops::LedgerRow;
@@ -163,6 +161,8 @@ use std::mem::ManuallyDrop;
 use std::panic;
 #[cfg(feature = "native")]
 use std::path::Path;
+#[cfg(feature = "native")]
+use std::path::PathBuf;
 #[cfg(feature = "native")]
 use std::process::ExitStatus;
 #[cfg(feature = "native")]
@@ -784,33 +784,96 @@ fn note_usage(ops: &dyn FleetOps, before: View, after: View, effect: &Effect) {
 ///
 /// Returns `None` for an effect that is over once this returns — a yank, a
 /// confirmation being raised, a run that the plan gate stopped at the door.
-#[allow(clippy::too_many_lines)]
 fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<AnswerFuture<'a>> {
     app.alarm = false;
-    let all = app.jobs_all;
-    Some(match effect {
-        Effect::None | Effect::Quit => return None,
+    match effect {
+        Effect::None
+        | Effect::Quit
+        | Effect::Exec { .. }
+        | Effect::Confirm { .. }
+        | Effect::Yank(_) => {
+            finish_local_effect(app, effect);
+            None
+        }
+        Effect::RefreshFleet
+        | Effect::RefreshJobs
+        | Effect::RefreshSessions
+        | Effect::FetchLogs => start_refresh(app, ops, &effect),
+        Effect::FreeSlots
+        | Effect::IdleGpus
+        | Effect::Ledger
+        | Effect::Checks
+        | Effect::History
+        | Effect::Plans => start_report(ops, &effect),
+        Effect::Ping { .. }
+        | Effect::HostDetail { .. }
+        | Effect::JobDetail { .. }
+        | Effect::Peek { .. }
+        | Effect::ProposeHost { .. }
+        | Effect::WriteHost { .. } => start_named(ops, effect),
+        Effect::Run {
+            host_set,
+            command,
+            cwd,
+            env,
+        } => start_run(app, ops, host_set, command, cwd, env),
+        Effect::ConfirmRun {
+            host_set,
+            command,
+            cwd,
+            env,
+            plan_token,
+        } => Some(start_confirmed_run(
+            app, ops, host_set, command, cwd, env, plan_token,
+        )),
+        Effect::Cancel { .. }
+        | Effect::Wake { .. }
+        | Effect::Sync { .. }
+        | Effect::Submit { .. }
+        | Effect::Resume { .. }
+        | Effect::RevokePlan { .. } => start_gated(app, ops, effect),
+        Effect::WatchStart { .. }
+        | Effect::WatchGangStart { .. }
+        | Effect::WatchHeartbeat
+        | Effect::WatchStatus
+        | Effect::WatchStop => start_watch(app, ops, effect),
+    }
+}
+
+#[cfg(feature = "native")]
+/// Finishes an effect that waits on nothing. `start` sends only those here;
+/// `None` and `Quit` have nothing left to do.
+fn finish_local_effect(app: &mut App, effect: Effect) {
+    match effect {
         // The event loop intercepts this one before `start` is reached,
         // because it needs the terminal. Handled rather than `unreachable!`:
         // a cockpit that panics because a match arm moved is worse than one
         // that says it could not do the thing.
         Effect::Exec { .. } => {
             "that can only be opened from the cockpit's own loop".clone_into(&mut app.status);
-            return None;
         }
         // Likewise: a confirmation is answered by a keystroke, not performed.
         // Reaching here means an effect was gated twice.
         Effect::Confirm { plan, then } => {
             app.overlay = Overlay::Confirm { plan, then };
-            return None;
         }
         Effect::Yank(text) => {
-            app.status = match yank(&text) {
-                Ok(()) => format!("copied: {text}"),
-                Err(message) => message,
-            };
-            return None;
+            app.status = yank(&text).map_or_else(|message| message, |()| format!("copied: {text}"));
         }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "native")]
+/// Starts the refresh of a view's own rows. `start` sends no other effect
+/// here.
+fn start_refresh<'a>(
+    app: &App,
+    ops: &'a dyn FleetOps,
+    effect: &Effect,
+) -> Option<AnswerFuture<'a>> {
+    let all = app.jobs_all;
+    Some(match effect {
         Effect::RefreshFleet => Box::pin(async move {
             let fleet = ops.fleet().await;
             Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
@@ -829,133 +892,30 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
                 Answer::Logs { job, result }
             })
         }
-        Effect::Run {
-            host_set,
-            command,
-            cwd,
-            env,
-        } => {
-            // The cockpit joining the safety rail the CLI and MCP
-            // already share: anything past `autoconfirm_max_hosts` shows its
-            // resolved hosts and waits for `y` before a byte is sent.
-            //
-            // `confirmed` is a one-shot the approval set, taken here. Raising
-            // the threshold to the approved count instead would have been one
-            // line and would have removed the rail for the rest of the session
-            // — the second wide run of the evening would go without asking.
-            let approved = mem::take(&mut app.confirmed);
-            if !approved
-                && let Some(hosts) = ops.resolve(&host_set)
-                && hosts.len() > app.autoconfirm_max_hosts
-            {
-                app.overlay = Overlay::Confirm {
-                    plan: format!(
-                        "run {} on {} host(s)\n\n{}",
-                        command.join(" "),
-                        hosts.len(),
-                        hosts.join(", ")
-                    ),
-                    then: Box::new(Effect::Run {
-                        host_set,
-                        command,
-                        cwd,
-                        env,
-                    }),
-                };
-                return None;
-            }
-            app.status = format!("running on {host_set}");
-            // Line by line where the source can, so the view folds as the
-            // answers grow (clush's `-bL`); the one-shot path otherwise.
-            match ops.run_live(&host_set, &command, cwd.as_deref(), &env) {
-                Ok(Some(events)) => {
-                    app.begin_live_run(events);
-                    app.live_hosts = ops.resolve(&host_set).map(|hosts| hosts.len());
-                    return None;
-                }
-                Ok(None) => {}
-                Err(message) => {
-                    app.fail(message);
-                    return None;
-                }
-            }
-            Box::pin(async move {
-                let result = ops.run(&host_set, &command, cwd.as_deref(), &env).await;
-                // Taken straight after the call it belongs to, so a later
-                // run's outcomes can never be read against these rows.
-                let outcomes = ops.take_run_outcomes();
-                Answer::Run {
-                    result,
-                    host_set,
-                    command,
-                    cwd,
-                    env,
-                    outcomes,
-                }
-            })
-        }
-        Effect::ConfirmRun {
-            host_set,
-            command,
-            cwd,
-            env,
-            plan_token,
-        } => {
-            app.status = format!("confirming on {host_set}");
-            Box::pin(async move {
-                let result = ops
-                    .confirm_run_with_context(
-                        &host_set,
-                        &command,
-                        cwd.as_deref(),
-                        &env,
-                        &plan_token,
-                    )
-                    .await;
-                let outcomes = ops.take_run_outcomes();
-                Answer::Run {
-                    result,
-                    host_set,
-                    command,
-                    cwd,
-                    env,
-                    outcomes,
-                }
-            })
-        }
-        Effect::Cancel { job } => {
-            let request = app
-                .take_pending_cancel()
-                .unwrap_or_else(|| CancelRequest::new(job));
-            Box::pin(async move {
-                let result = ops.cancel(&request).await;
-                let jobs = if matches!(&result, Ok(Gated::Completed(_))) {
-                    Some(ops.jobs_with_diagnostics(all).await)
-                } else {
-                    None
-                };
-                Answer::Cancel { result, jobs }
-            })
-        }
-        Effect::Ping { host } => Box::pin(async move { Answer::Ping(ops.ping(&host).await) }),
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "native")]
+/// Starts a read that takes no argument. `start` sends no other effect here.
+fn start_report<'a>(ops: &'a dyn FleetOps, effect: &Effect) -> Option<AnswerFuture<'a>> {
+    Some(match effect {
         Effect::FreeSlots => Box::pin(async move { Answer::FreeSlots(ops.free_slots().await) }),
         Effect::IdleGpus => Box::pin(async move { Answer::IdleGpus(ops.idle_gpus().await) }),
-        Effect::Wake { host } => {
-            // Without an approved plan this is the plan request: `W` asks the
-            // backend first, so the confirmation is its plan (and a host that
-            // cannot be woken is refused before anything asks "wake it?").
-            let request = app.take_pending_wake().unwrap_or_else(|| {
-                let mut request = WakeRequest::new(host);
-                request.plan_only = true;
-                request
-            });
-            Box::pin(async move {
-                let result = ops.wake(&request).await;
-                Answer::Wake { result }
-            })
-        }
         Effect::Ledger => Box::pin(async move { Answer::Ledger(ops.ledger().await) }),
         Effect::Checks => Box::pin(async move { Answer::Checks(ops.checks().await) }),
+        Effect::History => Box::pin(async move { Answer::History(ops.history().await) }),
+        Effect::Plans => Box::pin(async move { Answer::Plans(ops.plans().await) }),
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "native")]
+/// Starts an ungated request about one named host, job, session or alias.
+/// `start` sends no other effect here.
+fn start_named(ops: &dyn FleetOps, effect: Effect) -> Option<AnswerFuture<'_>> {
+    Some(match effect {
+        Effect::Ping { host } => Box::pin(async move { Answer::Ping(ops.ping(&host).await) }),
         Effect::HostDetail { host } => Box::pin(async move {
             let result = ops.host_detail(&host).await;
             Answer::HostDetail { host, result }
@@ -963,7 +923,6 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
         Effect::JobDetail { job } => {
             Box::pin(async move { Answer::JobDetail(Box::new(ops.job_detail(&job).await)) })
         }
-        Effect::History => Box::pin(async move { Answer::History(ops.history().await) }),
         Effect::Peek {
             host,
             session,
@@ -978,104 +937,159 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
                 result,
             }
         }),
+        Effect::ProposeHost { alias } => Box::pin(async move {
+            let result = ops.propose_host(&alias).await;
+            Answer::ProposeHost { alias, result }
+        }),
+        Effect::WriteHost { alias } => {
+            Box::pin(async move { Answer::WriteHost(ops.write_host(&alias).await) })
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "native")]
+/// Starts a run, unless the confirmation rail or a live stream takes it.
+fn start_run<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    host_set: String,
+    command: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<String>,
+) -> Option<AnswerFuture<'a>> {
+    // The cockpit joining the safety rail the CLI and MCP
+    // already share: anything past `autoconfirm_max_hosts` shows its
+    // resolved hosts and waits for `y` before a byte is sent.
+    //
+    // `confirmed` is a one-shot the approval set, taken here. Raising
+    // the threshold to the approved count instead would have been one
+    // line and would have removed the rail for the rest of the session
+    // — the second wide run of the evening would go without asking.
+    let approved = mem::take(&mut app.confirmed);
+    if !approved
+        && let Some(hosts) = ops.resolve(&host_set)
+        && hosts.len() > app.autoconfirm_max_hosts
+    {
+        app.overlay = Overlay::Confirm {
+            plan: format!(
+                "run {} on {} host(s)\n\n{}",
+                command.join(" "),
+                hosts.len(),
+                hosts.join(", ")
+            ),
+            then: Box::new(Effect::Run {
+                host_set,
+                command,
+                cwd,
+                env,
+            }),
+        };
+        return None;
+    }
+    app.status = format!("running on {host_set}");
+    // Line by line where the source can, so the view folds as the
+    // answers grow (clush's `-bL`); the one-shot path otherwise.
+    match ops.run_live(&host_set, &command, cwd.as_deref(), &env) {
+        Ok(Some(events)) => {
+            app.begin_live_run(events);
+            app.live_hosts = ops.resolve(&host_set).map(|hosts| hosts.len());
+            return None;
+        }
+        Ok(None) => {}
+        Err(message) => {
+            app.fail(message);
+            return None;
+        }
+    }
+    Some(Box::pin(async move {
+        let result = ops.run(&host_set, &command, cwd.as_deref(), &env).await;
+        // Taken straight after the call it belongs to, so a later
+        // run's outcomes can never be read against these rows.
+        let outcomes = ops.take_run_outcomes();
+        Answer::Run {
+            result,
+            host_set,
+            command,
+            cwd,
+            env,
+            outcomes,
+        }
+    }))
+}
+
+#[cfg(feature = "native")]
+/// Starts the run a remote plan token approved.
+fn start_confirmed_run<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    host_set: String,
+    command: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<String>,
+    plan_token: String,
+) -> AnswerFuture<'a> {
+    app.status = format!("confirming on {host_set}");
+    Box::pin(async move {
+        let result = ops
+            .confirm_run_with_context(&host_set, &command, cwd.as_deref(), &env, &plan_token)
+            .await;
+        let outcomes = ops.take_run_outcomes();
+        Answer::Run {
+            result,
+            host_set,
+            command,
+            cwd,
+            env,
+            outcomes,
+        }
+    })
+}
+
+#[cfg(feature = "native")]
+/// Starts a mutation that goes through a typed backend plan, or the
+/// revocation of one. `start` sends no other effect here.
+fn start_gated<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    effect: Effect,
+) -> Option<AnswerFuture<'a>> {
+    let all = app.jobs_all;
+    Some(match effect {
+        Effect::Cancel { job } => {
+            let request = app
+                .take_pending_cancel()
+                .unwrap_or_else(|| CancelRequest::new(job));
+            Box::pin(async move {
+                let result = ops.cancel(&request).await;
+                let jobs = if matches!(&result, Ok(Gated::Completed(_))) {
+                    Some(ops.jobs_with_diagnostics(all).await)
+                } else {
+                    None
+                };
+                Answer::Cancel { result, jobs }
+            })
+        }
+        Effect::Wake { host } => {
+            // Without an approved plan this is the plan request: `W` asks the
+            // backend first, so the confirmation is its plan (and a host that
+            // cannot be woken is refused before anything asks "wake it?").
+            let request = app.take_pending_wake().unwrap_or_else(|| {
+                let mut request = WakeRequest::new(host);
+                request.plan_only = true;
+                request
+            });
+            Box::pin(async move {
+                let result = ops.wake(&request).await;
+                Answer::Wake { result }
+            })
+        }
         Effect::Sync { profile, on, plan } => {
-            let mut request = SyncRequest::new(profile);
-            request.on = on;
-            request.plan_only = plan;
-            if plan {
-                app.pending_plan = None;
-            } else if let Some(pending) = app.take_pending_sync() {
-                request = pending;
-            }
+            let request = sync_request(app, profile, on, plan);
             Box::pin(async move {
                 let result = ops.sync(&request).await;
                 Answer::Sync { result }
             })
-        }
-        Effect::WatchStart { profile, on, plan } => watch_start_future(
-            app,
-            ops,
-            WatchSpec::Sync(SyncWatchSpec { profile, on }),
-            plan,
-        )?,
-        Effect::WatchGangStart {
-            gang_id,
-            run_id,
-            on,
-            plan,
-        } => {
-            let run_id = match run_id.map(RunId::parse).transpose() {
-                Ok(run_id) => run_id,
-                Err(error) => {
-                    app.fail(format!("invalid gang watch run identity: {error}"));
-                    return None;
-                }
-            };
-            watch_start_future(
-                app,
-                ops,
-                WatchSpec::Gang(GangWatchSpec {
-                    gang_id,
-                    run_id,
-                    on,
-                    interval_secs: 2,
-                    grace_secs: launch::DEFAULT_KILL_GRACE_SECS,
-                }),
-                plan,
-            )?
-        }
-        Effect::WatchHeartbeat => {
-            let operation_id = app.watch_operation.clone().or_else(|| {
-                app.fail("no backend watch is active");
-                None
-            })?;
-            let Some(control_id) = app.watch_control_id.clone() else {
-                app.fail("backend watch control identity is unavailable");
-                return None;
-            };
-            let request = WatchControlRequest::new(operation_id, control_id)
-                .map_err(|error| error.to_string())
-                .ok()?;
-            Box::pin(async move {
-                match ops.watch_heartbeat(&request).await {
-                    Ok(_) => Answer::WatchStatus(ops.watch_status(&request).await),
-                    Err(error) => {
-                        // Native expiry records the lifecycle before refusing
-                        // renewal. Read it back so a gang becomes visibly
-                        // unsupervised; a transport/refusal error remains an
-                        // error if no authoritative status can be read.
-                        match ops.watch_status(&request).await {
-                            Ok(status) => Answer::WatchStatus(Ok(status)),
-                            Err(_) => Answer::WatchHeartbeat(Err(error)),
-                        }
-                    }
-                }
-            })
-        }
-        Effect::WatchStatus => {
-            let operation_id = app.watch_operation.clone()?;
-            let Some(control_id) = app.watch_control_id.clone() else {
-                app.fail("backend watch control identity is unavailable");
-                return None;
-            };
-            let request = WatchControlRequest::new(operation_id, control_id)
-                .map_err(|error| error.to_string())
-                .ok()?;
-            Box::pin(async move { Answer::WatchStatus(ops.watch_status(&request).await) })
-        }
-        Effect::WatchStop => {
-            let operation_id = app.watch_operation.clone().or_else(|| {
-                app.fail("no backend watch is active");
-                None
-            })?;
-            let Some(control_id) = app.watch_control_id.clone() else {
-                app.fail("backend watch control identity is unavailable");
-                return None;
-            };
-            let request = WatchControlRequest::new(operation_id, control_id)
-                .map_err(|error| error.to_string())
-                .ok()?;
-            Box::pin(async move { Answer::WatchStop(ops.watch_stop(&request).await) })
         }
         Effect::Submit {
             manifest,
@@ -1083,32 +1097,7 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             on,
             plan,
         } => {
-            let input = if app.submit_text_mode || !ops.reads_inventory() {
-                ManifestInput::Text(manifest)
-            } else {
-                ManifestInput::File(manifest)
-            };
-            let has_pending_plan =
-                matches!(app.pending_plan.as_ref(), Some(PendingPlan::Submit(_)));
-            let mut request = SubmitRequest {
-                manifest: input,
-                idempotency_token: token,
-                on,
-                drain: app.submit_drain,
-                run_id: None,
-                // A modal's local confirmation is not the typed backend plan.
-                // If the operator pressed Enter without first asking for a
-                // preview, make this call the preview and keep the mutation
-                // behind the server's canonical token.
-                plan_only: plan || !has_pending_plan,
-                plan_token: None,
-                content_identity: None,
-            };
-            if plan || !has_pending_plan {
-                app.pending_plan = None;
-            } else if let Some(pending) = app.take_pending_submit() {
-                request = pending;
-            }
+            let request = submit_request(app, ops, manifest, token, on, plan);
             Box::pin(async move {
                 let result = ops.submit(&request).await;
                 Answer::Submit { result }
@@ -1119,36 +1108,221 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             run_id,
             on,
         } => {
-            let mut request = ResumeRequest::new(manifest);
-            request.run_id = run_id;
-            request.on = on;
-            if let Some(pending) = app.take_pending_resume() {
-                request = pending;
-            } else {
-                // The local Jobs confirmation only protects the keystroke. A
-                // resume still needs the backend's typed preview and one shot
-                // token before it can place anything.
-                request.plan_only = true;
-            }
+            let request = resume_request(app, manifest, run_id, on);
             Box::pin(async move {
                 let result = ops.resume(&request).await;
                 Answer::Resume { result }
             })
         }
-        Effect::Plans => Box::pin(async move { Answer::Plans(ops.plans().await) }),
         Effect::RevokePlan { token } => Box::pin(async move {
             let result = ops.revoke_plan(&token).await;
             let plans = ops.plans().await.ok();
             Answer::RevokePlan { result, plans }
         }),
-        Effect::ProposeHost { alias } => Box::pin(async move {
-            let result = ops.propose_host(&alias).await;
-            Answer::ProposeHost { alias, result }
-        }),
-        Effect::WriteHost { alias } => {
-            Box::pin(async move { Answer::WriteHost(ops.write_host(&alias).await) })
-        }
+        _ => return None,
     })
+}
+
+#[cfg(feature = "native")]
+/// The sync request an effect sends: a fresh plan request, or the approved one.
+fn sync_request(app: &mut App, profile: String, on: Option<String>, plan: bool) -> SyncRequest {
+    let mut request = SyncRequest::new(profile);
+    request.on = on;
+    request.plan_only = plan;
+    if plan {
+        app.pending_plan = None;
+    } else if let Some(pending) = app.take_pending_sync() {
+        request = pending;
+    }
+    request
+}
+
+#[cfg(feature = "native")]
+/// The submit request an effect sends: a preview, or the approved request.
+fn submit_request(
+    app: &mut App,
+    ops: &dyn FleetOps,
+    manifest: String,
+    token: String,
+    on: Option<String>,
+    plan: bool,
+) -> SubmitRequest {
+    let input = if app.submit_text_mode || !ops.reads_inventory() {
+        ManifestInput::Text(manifest)
+    } else {
+        ManifestInput::File(manifest)
+    };
+    let has_pending_plan = matches!(app.pending_plan.as_ref(), Some(PendingPlan::Submit(_)));
+    let mut request = SubmitRequest {
+        manifest: input,
+        idempotency_token: token,
+        on,
+        drain: app.submit_drain,
+        run_id: None,
+        // A modal's local confirmation is not the typed backend plan.
+        // If the operator pressed Enter without first asking for a
+        // preview, make this call the preview and keep the mutation
+        // behind the server's canonical token.
+        plan_only: plan || !has_pending_plan,
+        plan_token: None,
+        content_identity: None,
+    };
+    if plan || !has_pending_plan {
+        app.pending_plan = None;
+    } else if let Some(pending) = app.take_pending_submit() {
+        request = pending;
+    }
+    request
+}
+
+#[cfg(feature = "native")]
+/// The resume request an effect sends: the approved one, or a plan request.
+fn resume_request(
+    app: &mut App,
+    manifest: String,
+    run_id: Option<String>,
+    on: Option<String>,
+) -> ResumeRequest {
+    let mut request = ResumeRequest::new(manifest);
+    request.run_id = run_id;
+    request.on = on;
+    if let Some(pending) = app.take_pending_resume() {
+        request = pending;
+    } else {
+        // The local Jobs confirmation only protects the keystroke. A
+        // resume still needs the backend's typed preview and one shot
+        // token before it can place anything.
+        request.plan_only = true;
+    }
+    request
+}
+
+#[cfg(feature = "native")]
+/// Starts a backend-watch request. `start` sends no other effect here.
+fn start_watch<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    effect: Effect,
+) -> Option<AnswerFuture<'a>> {
+    match effect {
+        Effect::WatchStart { profile, on, plan } => watch_start_future(
+            app,
+            ops,
+            WatchSpec::Sync(SyncWatchSpec { profile, on }),
+            plan,
+        ),
+        Effect::WatchGangStart {
+            gang_id,
+            run_id,
+            on,
+            plan,
+        } => start_gang_watch(app, ops, gang_id, run_id, on, plan),
+        Effect::WatchHeartbeat => start_watch_heartbeat(app, ops),
+        Effect::WatchStatus => start_watch_status(app, ops),
+        Effect::WatchStop => start_watch_stop(app, ops),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "native")]
+/// Starts a gang watch, refusing a run identity that does not parse.
+fn start_gang_watch<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    gang_id: String,
+    run_id: Option<String>,
+    on: String,
+    plan: bool,
+) -> Option<AnswerFuture<'a>> {
+    let run_id = match run_id.map(RunId::parse).transpose() {
+        Ok(run_id) => run_id,
+        Err(error) => {
+            app.fail(format!("invalid gang watch run identity: {error}"));
+            return None;
+        }
+    };
+    watch_start_future(
+        app,
+        ops,
+        WatchSpec::Gang(GangWatchSpec {
+            gang_id,
+            run_id,
+            on,
+            interval_secs: 2,
+            grace_secs: launch::DEFAULT_KILL_GRACE_SECS,
+        }),
+        plan,
+    )
+}
+
+#[cfg(feature = "native")]
+/// Renews the active watch's lease, then reads its status back.
+fn start_watch_heartbeat<'a>(app: &mut App, ops: &'a dyn FleetOps) -> Option<AnswerFuture<'a>> {
+    let operation_id = app.watch_operation.clone().or_else(|| {
+        app.fail("no backend watch is active");
+        None
+    })?;
+    let Some(control_id) = app.watch_control_id.clone() else {
+        app.fail("backend watch control identity is unavailable");
+        return None;
+    };
+    let request = WatchControlRequest::new(operation_id, control_id)
+        .map_err(|error| error.to_string())
+        .ok()?;
+    Some(Box::pin(watch_heartbeat_answer(ops, request)))
+}
+
+#[cfg(feature = "native")]
+/// A heartbeat's answer: the watch's status wherever it can be read.
+async fn watch_heartbeat_answer(ops: &dyn FleetOps, request: WatchControlRequest) -> Answer {
+    match ops.watch_heartbeat(&request).await {
+        Ok(_) => Answer::WatchStatus(ops.watch_status(&request).await),
+        Err(error) => {
+            // Native expiry records the lifecycle before refusing
+            // renewal. Read it back so a gang becomes visibly
+            // unsupervised; a transport/refusal error remains an
+            // error if no authoritative status can be read.
+            match ops.watch_status(&request).await {
+                Ok(status) => Answer::WatchStatus(Ok(status)),
+                Err(_) => Answer::WatchHeartbeat(Err(error)),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+/// Reads the active watch's status; with no watch there is nothing to ask.
+fn start_watch_status<'a>(app: &mut App, ops: &'a dyn FleetOps) -> Option<AnswerFuture<'a>> {
+    let operation_id = app.watch_operation.clone()?;
+    let Some(control_id) = app.watch_control_id.clone() else {
+        app.fail("backend watch control identity is unavailable");
+        return None;
+    };
+    let request = WatchControlRequest::new(operation_id, control_id)
+        .map_err(|error| error.to_string())
+        .ok()?;
+    Some(Box::pin(async move {
+        Answer::WatchStatus(ops.watch_status(&request).await)
+    }))
+}
+
+#[cfg(feature = "native")]
+/// Stops the active watch.
+fn start_watch_stop<'a>(app: &mut App, ops: &'a dyn FleetOps) -> Option<AnswerFuture<'a>> {
+    let operation_id = app.watch_operation.clone().or_else(|| {
+        app.fail("no backend watch is active");
+        None
+    })?;
+    let Some(control_id) = app.watch_control_id.clone() else {
+        app.fail("backend watch control identity is unavailable");
+        return None;
+    };
+    let request = WatchControlRequest::new(operation_id, control_id)
+        .map_err(|error| error.to_string())
+        .ok()?;
+    Some(Box::pin(async move {
+        Answer::WatchStop(ops.watch_stop(&request).await)
+    }))
 }
 
 #[cfg(feature = "native")]
@@ -1223,7 +1397,7 @@ fn revocation_tokens(first: Option<String>, second: Option<String>) -> Vec<Strin
 
 #[cfg(feature = "native")]
 fn answer_plan_token(answer: &Answer) -> Option<String> {
-    let token = match answer {
+    match answer {
         Answer::Run {
             result: Ok(RunAnswer::NeedsConfirmation { token, .. }),
             ..
@@ -1248,8 +1422,8 @@ fn answer_plan_token(answer: &Answer) -> Option<String> {
             result: Ok(WatchStartAnswer::Planned { plan_token, .. }),
         } => Some(plan_token.clone()),
         _ => None,
-    }?;
-    (!token.is_empty()).then_some(token)
+    }
+    .filter(|token| !token.is_empty())
 }
 
 #[cfg(feature = "native")]
@@ -1285,6 +1459,20 @@ fn mutation_completed(ticket: &RequestTicket, answer: &Answer) -> bool {
     }
     match answer {
         Answer::Run { result, .. } => matches!(result, Ok(RunAnswer::Rows(_))),
+        Answer::WatchStart { result } => {
+            matches!(result, Ok(WatchStartAnswer::Started(_)))
+        }
+        Answer::WatchStop(result) => result.is_ok(),
+        Answer::RevokePlan { result, .. } | Answer::WriteHost(result) => result.is_ok(),
+        other => gated_mutation_completed(other),
+    }
+}
+
+#[cfg(feature = "native")]
+/// Whether a plan-gated answer is the completed mutation rather than its plan
+/// or a failure; any other answer counts as completed.
+fn gated_mutation_completed(answer: &Answer) -> bool {
+    match answer {
         Answer::Sync { result, .. } => {
             matches!(result, Ok(Gated::Completed(_)))
         }
@@ -1294,17 +1482,12 @@ fn mutation_completed(ticket: &RequestTicket, answer: &Answer) -> bool {
         Answer::Resume { result, .. } => {
             matches!(result, Ok(Gated::Completed(_)))
         }
-        Answer::WatchStart { result } => {
-            matches!(result, Ok(WatchStartAnswer::Started(_)))
-        }
-        Answer::WatchStop(result) => result.is_ok(),
         Answer::Cancel { result, .. } => {
             matches!(result, Ok(Gated::Completed(_)))
         }
         Answer::Wake { result, .. } => {
             matches!(result, Ok(Gated::Completed(_)))
         }
-        Answer::RevokePlan { result, .. } | Answer::WriteHost(result) => result.is_ok(),
         _ => true,
     }
 }
@@ -1398,13 +1581,8 @@ fn recent_manifests(history: &[ops::HistoryRow], available: Vec<String>) -> Vec<
 fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answer) {
     app.alarm = false;
     match answer {
-        Answer::Fleet(Ok(hosts), trends) => self::absorb_fleet_refresh(app, fresh, hosts, trends),
-        Answer::Fleet(Err(error), _) => self::absorb_load_failure(app, fresh, View::Fleet, error),
-        Answer::Jobs(Ok(result)) => self::absorb_jobs_refresh(app, fresh, result),
-        Answer::Jobs(Err(error)) => self::absorb_load_failure(app, fresh, View::Jobs, error),
-        Answer::Sessions(Ok(result)) => self::absorb_sessions_refresh(app, fresh, result),
-        Answer::Sessions(Err(error)) => {
-            self::absorb_load_failure(app, fresh, View::Sessions, error);
+        Answer::Fleet(..) | Answer::Jobs(_) | Answer::Sessions(_) => {
+            self::absorb_listing(app, fresh, answer);
         }
         Answer::Logs { job, result } => self::absorb_logs(app, fresh, &job, result),
         Answer::Peek {
@@ -1415,26 +1593,75 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             result,
         } => self::absorb_peek(app, host, session, backend, refresh, result),
         Answer::Run {
-            result: Ok(RunAnswer::Rows(results)),
-            outcomes,
-            ..
-        } => app.absorb_run_rows(results, &outcomes),
-        // The remote face's gate held it. The summary is what the rail exists
-        // for, so it is read here and confirmed here — the reply used to be a
-        // refusal telling a phone to go and find a shell.
-        Answer::Run {
-            result:
-                Ok(RunAnswer::NeedsConfirmation {
-                    token,
-                    expires_at,
-                    summary,
-                }),
+            result,
             host_set,
             command,
             cwd,
             env,
-            ..
-        } => self::absorb_run_confirmation(
+            outcomes,
+        } => self::absorb_run(app, result, host_set, command, cwd, env, &outcomes),
+        Answer::Cancel { .. }
+        | Answer::Wake { .. }
+        | Answer::Submit { .. }
+        | Answer::Resume { .. }
+        | Answer::Sync { .. }
+        | Answer::RevokePlan { .. }
+        | Answer::WriteHost(_) => self::absorb_mutation(app, fresh, ops, answer),
+        Answer::WatchStart { .. }
+        | Answer::WatchHeartbeat(_)
+        | Answer::WatchStatus(_)
+        | Answer::WatchStop(_) => self::absorb_watch(app, answer),
+        Answer::IdleGpus(_)
+        | Answer::Ledger(_)
+        | Answer::Checks(_)
+        | Answer::FreeSlots(_)
+        | Answer::History(_) => self::absorb_report(app, ops, answer),
+        Answer::Ping(_)
+        | Answer::HostDetail { .. }
+        | Answer::JobDetail(_)
+        | Answer::Plans(_)
+        | Answer::ProposeHost { .. } => self::absorb_detail(app, ops, answer),
+    }
+}
+
+#[cfg(feature = "native")]
+/// Applies the refresh of a view's own rows. `absorb` sends no other answer
+/// here.
+fn absorb_listing(app: &mut App, fresh: &mut Freshness, answer: Answer) {
+    match answer {
+        Answer::Fleet(Ok(hosts), trends) => self::absorb_fleet_refresh(app, fresh, hosts, trends),
+        Answer::Fleet(Err(error), _) => self::absorb_load_failure(app, fresh, View::Fleet, error),
+        Answer::Jobs(Ok(result)) => self::absorb_jobs_refresh(app, fresh, result),
+        Answer::Jobs(Err(error)) => self::absorb_load_failure(app, fresh, View::Jobs, error),
+        Answer::Sessions(Ok(result)) => self::absorb_sessions_refresh(app, fresh, result),
+        Answer::Sessions(Err(error)) => {
+            self::absorb_load_failure(app, fresh, View::Sessions, error);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "native")]
+/// Applies a run's answer: its rows, the remote gate's plan, or its failure.
+fn absorb_run(
+    app: &mut App,
+    result: Result<RunAnswer, OpsError>,
+    host_set: String,
+    command: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<String>,
+    outcomes: &[HostResult],
+) {
+    match result {
+        Ok(RunAnswer::Rows(results)) => app.absorb_run_rows(results, outcomes),
+        // The remote face's gate held it. The summary is what the rail exists
+        // for, so it is read here and confirmed here — the reply used to be a
+        // refusal telling a phone to go and find a shell.
+        Ok(RunAnswer::NeedsConfirmation {
+            token,
+            expires_at,
+            summary,
+        }) => self::absorb_run_confirmation(
             app,
             host_set,
             command,
@@ -1446,36 +1673,69 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 summary,
             },
         ),
+        Err(error) => app.fail(error),
+    }
+}
+
+#[cfg(feature = "native")]
+/// Applies the answer to a mutation other than a run or a watch. `absorb`
+/// sends no other answer here.
+fn absorb_mutation(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answer) {
+    match answer {
         Answer::Cancel { result, jobs } => self::absorb_cancel(app, fresh, result, jobs),
         Answer::Wake { result } => self::absorb_wake(app, result),
+        Answer::Submit { result, .. } => self::absorb_submit(app, result),
+        Answer::Resume { result, .. } => self::absorb_resume(app, result),
+        Answer::WriteHost(result) => self::absorb_write_host(app, ops, result),
+        Answer::Sync { result, .. } => self::absorb_sync(app, result),
+        Answer::RevokePlan { result, plans } => self::absorb_revoke_plan(app, result, plans),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "native")]
+/// Applies a backend-watch answer. `absorb` sends no other answer here.
+fn absorb_watch(app: &mut App, answer: Answer) {
+    match answer {
         Answer::WatchStart { result } => self::absorb_watch_start(app, result),
         Answer::WatchHeartbeat(result) => self::absorb_watch_heartbeat(app, result),
         Answer::WatchStatus(result) => self::absorb_watch_status(app, result),
         Answer::WatchStop(result) => self::absorb_watch_stop(app, result),
-        Answer::Ping(Ok(message)) => self::absorb_ping(app, message),
-        Answer::Ping(Err(error)) => app.fail(error.message),
-        Answer::Submit { result, .. } => self::absorb_submit(app, result),
-        Answer::Resume { result, .. } => self::absorb_resume(app, result),
-        Answer::WriteHost(result) => self::absorb_write_host(app, ops, result),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "native")]
+/// Applies a read that took no argument, or says why it failed. `absorb`
+/// sends no other answer here.
+fn absorb_report(app: &mut App, ops: &dyn FleetOps, answer: Answer) {
+    match answer {
         Answer::IdleGpus(Ok(idle)) => self::absorb_idle_gpus(app, idle),
         Answer::Ledger(Ok(read)) => self::absorb_ledger(app, read),
         Answer::Checks(Ok(rows)) => self::absorb_checks(app, rows),
         Answer::FreeSlots(Ok(slots)) => self::absorb_free_slots(app, slots),
-        Answer::HostDetail { host, result } => self::absorb_host_detail(app, host, result),
-        Answer::JobDetail(result) => self::absorb_job_detail(app, *result),
         Answer::History(Ok(read)) => self::absorb_history(app, ops, read),
-        Answer::Sync { result, .. } => self::absorb_sync(app, result),
-        Answer::Plans(result) => self::absorb_plans(app, ops, result),
-        Answer::RevokePlan { result, plans } => self::absorb_revoke_plan(app, result, plans),
-        Answer::Run {
-            result: Err(error), ..
-        }
-        | Answer::FreeSlots(Err(error))
+        Answer::FreeSlots(Err(error))
         | Answer::IdleGpus(Err(error))
         | Answer::Ledger(Err(error))
         | Answer::Checks(Err(error))
         | Answer::History(Err(error)) => app.fail(error),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "native")]
+/// Applies a ping, a detail read, the plans listing or a host proposal.
+/// `absorb` sends no other answer here.
+fn absorb_detail(app: &mut App, ops: &dyn FleetOps, answer: Answer) {
+    match answer {
+        Answer::Ping(Ok(message)) => self::absorb_ping(app, message),
+        Answer::Ping(Err(error)) => app.fail(error.message),
+        Answer::HostDetail { host, result } => app.apply_host_detail(host, result),
+        Answer::JobDetail(result) => app.apply_job_detail(*result),
+        Answer::Plans(result) => self::absorb_plans(app, ops, result),
         Answer::ProposeHost { alias, result } => self::absorb_propose_host(app, alias, result),
+        _ => {}
     }
 }
 
@@ -2054,28 +2314,6 @@ fn absorb_free_slots(app: &mut App, slots: BTreeMap<String, CapacityRow>) {
     let free: u32 = slots.values().map(|row| row.free).sum();
     app.free_slots = slots;
     app.status = format!("{free} slot(s) free across the fleet");
-}
-
-#[cfg(feature = "native")]
-/// Applies a host detail answer.
-fn absorb_host_detail(
-    app: &mut App,
-    host: String,
-    result: Result<Vec<(String, String)>, OpsError>,
-) {
-    match result {
-        Ok(facts) => app.show_host_detail(host, facts),
-        Err(error) => app.fail(error),
-    }
-}
-
-#[cfg(feature = "native")]
-/// Applies a job detail answer.
-fn absorb_job_detail(app: &mut App, result: Result<JobDetail, OpsError>) {
-    match result {
-        Ok(detail) => app.show_job_detail(&detail),
-        Err(error) => app.fail(error),
-    }
 }
 
 #[cfg(feature = "native")]
@@ -2834,13 +3072,29 @@ fn apply_key<'a>(
     if let Effect::Exec { what, how } = effect {
         return KeyOutcome::Exec { what, how };
     }
-    if busy && !matches!(effect, Effect::None) && request_spec(&effect).0 != RequestKind::Action {
+    place_effect(app, ops, action, sweep, revoke_queue, busy, &effect);
+    KeyOutcome::Done
+}
+
+#[cfg(feature = "native")]
+/// Starts a key's effect in the slot it belongs to, queues its revocation, or
+/// refuses it while an action is out.
+fn place_effect<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    action: &mut Option<InFlight<'a>>,
+    sweep: &mut Option<InFlight<'a>>,
+    revoke_queue: &mut VecDeque<String>,
+    busy: bool,
+    effect: &Effect,
+) {
+    if busy && !matches!(effect, Effect::None) && request_spec(effect).0 != RequestKind::Action {
         // A read asked for while an action is out — the refresh of a view
         // just switched to — goes to the sweep slot instead of being
         // refused. Refusing it left the new view unread until the next
         // timer, with "still waiting on the last action" as its only text.
-        *sweep = start_fenced(app, ops, &effect);
-    } else if let (true, Effect::RevokePlan { token }) = (busy, &effect) {
+        *sweep = start_fenced(app, ops, effect);
+    } else if let (true, Effect::RevokePlan { token }) = (busy, effect) {
         // A declined or expired plan is withdrawn after the action, never
         // dropped: the plan stays spendable until revoked or expired.
         revoke_queue.push_back(token.clone());
@@ -2849,7 +3103,7 @@ fn apply_key<'a>(
         // would land on a screen the operator is no longer looking at.
         app.fail("still waiting on the last action; ctrl-c abandons it");
     } else {
-        let started = start_fenced(app, ops, &effect);
+        let started = start_fenced(app, ops, effect);
         // A manual refresh of the same view supersedes an automatic sweep
         // already waiting in the other slot. Dropping that future lets
         // later automatic refreshes start.
@@ -2862,7 +3116,6 @@ fn apply_key<'a>(
         }
         *action = started;
     }
-    KeyOutcome::Done
 }
 
 /// Whether Ctrl-C quits: yes, unless a mutation or a live run is out.
@@ -3048,111 +3301,163 @@ async fn resolve_exec(
     ops: &dyn FleetOps,
     what: &ExecTarget,
 ) -> Result<(Vec<String>, String), String> {
-    let editor = || {
-        env::var("VISUAL")
-            .or_else(|_| env::var("EDITOR"))
-            .unwrap_or_else(|_| "vi".to_owned())
-    };
     match what {
-        ExecTarget::Shell { host } => {
-            let target = ops
-                .ssh_target(host)
-                .ok_or_else(|| format!("cannot open a shell on {host} from this backend"))?;
-            Ok((vec!["ssh".to_owned(), target], host.clone()))
-        }
+        ExecTarget::Shell { host } => shell_command(ops, host),
         ExecTarget::Attach {
             host,
             session,
             backend,
-        } => {
-            let argv = ops
-                .attach_argv_async(host, session, backend)
-                .await
-                .map_err(|error| error.message)?
-                .ok_or_else(|| {
-                    format!("cannot attach to {backend} session {host}/{session} from this backend")
-                })?;
-            Ok((argv, format!("{host}/{session}")))
-        }
-        ExecTarget::EditConfig => {
-            let path = ops
-                .config_path()
-                .ok_or_else(|| "this backend has no configuration file to edit".to_owned())?;
-            Ok((vec![editor(), path], "config.toml".to_owned()))
-        }
+        } => attach_command(ops, host, session, backend).await,
+        ExecTarget::EditConfig => edit_config_command(ops),
         ExecTarget::EditManifest { path } => Ok((vec![editor(), path.clone()], path.clone())),
         ExecTarget::EditLog { job, text } => {
-            // Written out rather than piped: an editor wants a file it can
-            // search, page and copy from, and a temporary one is cheaper than a
-            // pager nobody asked for.
-            //
-            // Into a mode-0700 directory of this user's own, not straight into
-            // a world-writable `/tmp`. The path would otherwise be predictable
-            // — one per job id — so another user on a shared host could plant a
-            // symlink there and have the cockpit write a job's output wherever
-            // that link pointed. The same `statedir` helper the job engine uses
-            // for its own state, for the same reason.
-            let dir = AuditLog::default_path()
-                .and_then(|path| path.parent().map(Path::to_path_buf))
-                .ok_or_else(|| "no state directory to write the log into".to_owned())?
-                .join("logs");
-            statedir::create_private_dir(&dir)
-                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-            let safe_job = job
-                .chars()
-                .map(|character| {
-                    if character.is_ascii_alphanumeric() {
-                        character
-                    } else {
-                        '_'
-                    }
-                })
-                .collect::<String>();
-            let safe_job = if safe_job.is_empty() {
-                "job"
-            } else {
-                safe_job.as_str()
-            };
-            let path = dir.join(format!("{safe_job}.log"));
-            {
-                use std::io::Write as _;
-                let mut file = statedir::open_private(&path, false)
-                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-                file.write_all(text.as_bytes())
-                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-            }
             let _ = app;
-            Ok((
-                vec![editor(), path.display().to_string()],
-                format!("log {job}"),
-            ))
+            edit_log_command(job, text)
         }
         ExecTarget::EditOutput { hosts, text } => {
-            let dir = AuditLog::default_path()
-                .and_then(|path| path.parent().map(Path::to_path_buf))
-                .ok_or_else(|| "no state directory to write the output into".to_owned())?
-                .join("outputs");
-            statedir::create_private_dir(&dir)
-                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-            let safe_hosts = hosts
-                .chars()
-                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-                .collect::<String>();
-            let path = dir.join(format!("run-{safe_hosts}.out"));
-            {
-                use std::io::Write as _;
-                let mut file = statedir::open_private(&path, false)
-                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-                file.write_all(text.as_bytes())
-                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-            }
             let _ = app;
-            Ok((
-                vec![editor(), path.display().to_string()],
-                format!("run output {hosts}"),
-            ))
+            edit_output_command(hosts, text)
         }
     }
+}
+
+#[cfg(feature = "native")]
+/// The argv and label that open a shell on `host`.
+fn shell_command(ops: &dyn FleetOps, host: &str) -> Result<(Vec<String>, String), String> {
+    let target = ops
+        .ssh_target(host)
+        .ok_or_else(|| format!("cannot open a shell on {host} from this backend"))?;
+    Ok((vec!["ssh".to_owned(), target], host.to_owned()))
+}
+
+#[cfg(feature = "native")]
+/// The argv and label that open the editor on the configuration file.
+fn edit_config_command(ops: &dyn FleetOps) -> Result<(Vec<String>, String), String> {
+    let path = ops
+        .config_path()
+        .ok_or_else(|| "this backend has no configuration file to edit".to_owned())?;
+    Ok((vec![editor(), path], "config.toml".to_owned()))
+}
+
+#[cfg(feature = "native")]
+/// The editor a hand-over opens: `$VISUAL`, then `$EDITOR`, then `vi`.
+fn editor() -> String {
+    env::var("VISUAL")
+        .or_else(|_| env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_owned())
+}
+
+#[cfg(feature = "native")]
+/// The argv and label that attach a terminal to a remote session.
+async fn attach_command(
+    ops: &dyn FleetOps,
+    host: &str,
+    session: &str,
+    backend: &str,
+) -> Result<(Vec<String>, String), String> {
+    let argv = ops
+        .attach_argv_async(host, session, backend)
+        .await
+        .map_err(|error| error.message)?
+        .ok_or_else(|| {
+            format!("cannot attach to {backend} session {host}/{session} from this backend")
+        })?;
+    Ok((argv, format!("{host}/{session}")))
+}
+
+#[cfg(feature = "native")]
+/// Writes a job's log text to a private file and names the editor on it.
+fn edit_log_command(job: &str, text: &str) -> Result<(Vec<String>, String), String> {
+    // Written out rather than piped: an editor wants a file it can
+    // search, page and copy from, and a temporary one is cheaper than a
+    // pager nobody asked for.
+    //
+    // Into a mode-0700 directory of this user's own, not straight into
+    // a world-writable `/tmp`. The path would otherwise be predictable
+    // — one per job id — so another user on a shared host could plant a
+    // symlink there and have the cockpit write a job's output wherever
+    // that link pointed. The same `statedir` helper the job engine uses
+    // for its own state, for the same reason.
+    edit_state_file_command(
+        "log",
+        "logs",
+        &format!("{}.log", log_file_stem(job)),
+        text,
+        format!("log {job}"),
+    )
+}
+
+#[cfg(feature = "native")]
+/// The file name stem for a job's log: the job id with every character that
+/// is not ASCII alphanumeric replaced, or `job` when nothing is left.
+fn log_file_stem(job: &str) -> String {
+    let safe_job = safe_file_stem(job);
+    if safe_job.is_empty() {
+        "job".to_owned()
+    } else {
+        safe_job
+    }
+}
+
+#[cfg(feature = "native")]
+/// `text` with every character that is not ASCII alphanumeric replaced by `_`,
+/// so it can name a file.
+fn safe_file_stem(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+}
+
+#[cfg(feature = "native")]
+/// Writes a folded run answer to a private file and names the editor on it.
+fn edit_output_command(hosts: &str, text: &str) -> Result<(Vec<String>, String), String> {
+    let safe_hosts = safe_file_stem(hosts);
+    edit_state_file_command(
+        "output",
+        "outputs",
+        &format!("run-{safe_hosts}.out"),
+        text,
+        format!("run output {hosts}"),
+    )
+}
+
+#[cfg(feature = "native")]
+/// Writes `text` to the file `name` in the private state subdirectory
+/// `subdir` and names the editor on it under `label`; `what` names the text
+/// when there is no state directory to write it into.
+fn edit_state_file_command(
+    what: &str,
+    subdir: &str,
+    name: &str,
+    text: &str,
+    label: String,
+) -> Result<(Vec<String>, String), String> {
+    let dir = AuditLog::default_path()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .ok_or_else(|| format!("no state directory to write the {what} into"))?
+        .join(subdir);
+    write_editor_file(&dir, name, text)
+        .map(|path| (vec![editor(), path.display().to_string()], label))
+}
+
+#[cfg(feature = "native")]
+/// Creates the private directory `dir` and writes `text` to `name` inside it.
+fn write_editor_file(dir: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    statedir::create_private_dir(dir)
+        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let path = dir.join(name);
+    let mut file = statedir::open_private(&path, false)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 #[cfg(feature = "native")]
@@ -3164,15 +3469,19 @@ async fn resolve_exec(
 /// whatever that letter does. The chords the cockpit does bind (Ctrl-C,
 /// Ctrl-T) are matched before this is reached.
 fn map_key(key: &KeyEvent) -> Option<Key> {
-    if matches!(key.code, KeyCode::Char(_))
-        && key
+    match key.code {
+        KeyCode::Char(c) => (!key
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-    {
-        return None;
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER))
+        .then_some(Key::Char(c)),
+        code => map_named_key(code),
     }
-    Some(match key.code {
-        KeyCode::Char(c) => Key::Char(c),
+}
+
+#[cfg(feature = "native")]
+/// Maps a key that is not a character onto the cockpit's vocabulary.
+fn map_named_key(code: KeyCode) -> Option<Key> {
+    Some(match code {
         KeyCode::Enter => Key::Enter,
         KeyCode::Esc => Key::Esc,
         KeyCode::Tab => Key::Tab,

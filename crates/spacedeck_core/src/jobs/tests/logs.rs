@@ -746,3 +746,58 @@ fn log_follow_script_reads_real_sizes_and_cleans_its_scratch_files() {
     );
     assert!(output.stderr.is_empty(), "{output:?}");
 }
+
+/// A first frame may start below the cursor only when it is empty and sits
+/// at the end of the log the target clamped to; any other earlier start is
+/// refused.
+#[test]
+fn log_follow_refuses_a_first_data_frame_before_the_cursor() {
+    let data = general_purpose::STANDARD.encode("ab");
+    let mut decoder = LogFollowDecoder::new(5, usize::try_from(LOG_FOLLOW_CHUNK_BYTES).unwrap());
+    let error = decoder
+        .parse_frame(&format!("slice\t1\t10\t3\trunning\t{data}"))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("first frame starts at 3, expected 5"),
+        "{error}"
+    );
+    assert_eq!(decoder.next_offset(), 5);
+}
+
+/// A frame whose six fields do not begin with `slice` is not a slice frame.
+#[test]
+fn log_follow_refuses_a_six_field_frame_that_is_not_a_slice() {
+    let mut decoder = LogFollowDecoder::new(0, usize::try_from(LOG_FOLLOW_CHUNK_BYTES).unwrap());
+    let error = decoder.parse_frame("slab\t1\t0\t0\trunning\t").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected six fields in a slice frame, got 6"),
+        "{error}"
+    );
+}
+
+/// A frame may carry exactly the decoder's byte ceiling; one byte more is
+/// refused.
+#[test]
+fn log_follow_frames_may_fill_the_byte_ceiling_exactly() {
+    let mut decoder = LogFollowDecoder::new(0, 4);
+    let full = general_purpose::STANDARD.encode("abcd");
+    let record = decoder
+        .parse_frame(&format!("slice\t1\t9\t0\trunning\t{full}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.slice.data, b"abcd");
+    let over = general_purpose::STANDARD.encode("efghi");
+    let error = decoder
+        .parse_frame(&format!("slice\t1\t9\t4\trunning\t{over}"))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("slice carries 5 bytes, above the 4 byte frame ceiling"),
+        "{error}"
+    );
+}

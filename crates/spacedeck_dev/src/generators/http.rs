@@ -111,16 +111,7 @@ impl GeneratedDoc for HttpReference {
         let _ = writeln!(out, "{CATALOG_SCOPE}\n");
         let _ = writeln!(out, "| Method | Path | Handler | What it is for |");
         let _ = writeln!(out, "|--------|------|---------|----------------|");
-        for route in &routes {
-            let summary = summary_of(&parsed, &route.handler)?;
-            let _ = writeln!(
-                out,
-                "| `{}` | `{}` | `{}` | {summary} |",
-                route.method.to_uppercase(),
-                route.path,
-                route.handler
-            );
-        }
+        write_route_rows(&mut out, &parsed, &routes)?;
 
         let _ = writeln!(out, "\n{AUTH_AND_SHELL}");
         let _ = writeln!(out, "\n### Query parameters\n");
@@ -134,25 +125,46 @@ impl GeneratedDoc for HttpReference {
         );
         let _ = writeln!(out, "| Method | Path | Key | Required | Meaning |");
         let _ = writeln!(out, "|--------|------|-----|----------|---------|");
-        for route in &routes {
-            for key in query_keys(&parsed, &route.handler)? {
-                let name = match &key.alias {
-                    Some(alias) => format!("`{}` (or `{alias}`)", key.name),
-                    None => format!("`{}`", key.name),
-                };
-                let _ = writeln!(
-                    out,
-                    "| `{}` | `{}` | {name} | {} | {} |",
-                    route.method.to_uppercase(),
-                    route.path,
-                    if key.required { "yes" } else { "no" },
-                    key.meaning
-                );
-            }
-        }
+        write_query_rows(&mut out, &parsed, &routes)?;
         let _ = writeln!(out, "\n{ERRORS}\n\n{EVENTS}");
         Ok(out)
     }
+}
+
+/// One row per route: its method, path, handler and what it is for.
+fn write_route_rows(out: &mut String, parsed: &syn::File, routes: &[Route]) -> Result<()> {
+    for route in routes {
+        let summary = summary_of(parsed, &route.handler)?;
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | `{}` | {summary} |",
+            route.method.to_uppercase(),
+            route.path,
+            route.handler
+        );
+    }
+    Ok(())
+}
+
+/// One row per query key each route reads.
+fn write_query_rows(out: &mut String, parsed: &syn::File, routes: &[Route]) -> Result<()> {
+    for route in routes {
+        for key in query_keys(parsed, &route.handler)? {
+            let name = match &key.alias {
+                Some(alias) => format!("`{}` (or `{alias}`)", key.name),
+                None => format!("`{}`", key.name),
+            };
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | {name} | {} | {} |",
+                route.method.to_uppercase(),
+                route.path,
+                if key.required { "yes" } else { "no" },
+                key.meaning
+            );
+        }
+    }
+    Ok(())
 }
 
 /// One query-string key a route reads.

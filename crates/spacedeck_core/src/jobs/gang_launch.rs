@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::inventory::Host;
 use crate::job::JobId;
 use crate::render::Script;
-use crate::transport::{BoxFuture, TransportError};
+use crate::transport::{BoxFuture, ExecOutcome, TransportError};
 
 use super::{
     CancelOutcome, GangAcknowledgementSink, GangLaunchOptions, GangLaunchRequest,
@@ -588,36 +588,7 @@ impl JobClient<'_> {
         submission_id: &str,
     ) -> Result<(), JobClientError> {
         let context = self.context(host).await?;
-        let directory = path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-        let gang_root = directory
-            .rsplit_once('/')
-            .map_or_else(|| directory.clone(), |(root, _)| root.to_owned());
-        let script = Script::new([
-            "sh",
-            "-c",
-            // The hostfile is an immutable submission artifact. An exclusive
-            // temporary plus `ln` prevents a retry with a changed admission
-            // from replacing the file a running rank already consumes.
-            &format!(
-                "set -e; umask 077; \
-                 if [ -L {root} ] || {{ [ -e {root} ] && [ ! -d {root} ]; }}; then exit 3; fi; \
-                 mkdir -p {root}; chmod 700 {root}; \
-                 if [ -L {dir} ] || {{ [ -e {dir} ] && [ ! -d {dir} ]; }}; then exit 3; fi; \
-                 mkdir -p {dir}; chmod 700 {dir}; \
-                 tmp={file}.tmp.$$; (set -C; : >\"$tmp\"); \
-                 cat >\"$tmp\"; chmod 600 \"$tmp\"; \
-                 if [ -L {file} ]; then rm -f \"$tmp\"; exit 3; fi; \
-                 if [ -e {file} ]; then \
-                   cmp -s \"$tmp\" {file} || {{ rm -f \"$tmp\"; exit 3; }}; \
-                 else \
-                   if ln \"$tmp\" {file} 2>/dev/null; then :; \
-                   else cmp -s \"$tmp\" {file} || {{ rm -f \"$tmp\"; exit 3; }}; fi; \
-                 fi; rm -f \"$tmp\"",
-                root = render::sh_quote(&gang_root),
-                dir = render::sh_quote(&directory),
-                file = render::sh_quote(path)
-            ),
-        ]);
+        let script = hostfile_script(path);
         let command = context
             .wire
             .render_script(&script)
@@ -628,61 +599,113 @@ impl JobClient<'_> {
             .await
         {
             Ok(outcome) => outcome,
-            Err(error @ TransportError::TimedOut { .. }) => {
-                return Err(JobClientError::LaunchIndeterminate {
-                    id: submission_id.to_owned(),
-                    host: host.name.clone(),
-                    reason: format!("hostfile publication timed out: {error}"),
-                });
-            }
-            // The command started, so the hostfile may be published.
-            Err(error @ TransportError::PostSpawnFailed { .. }) => {
-                return Err(JobClientError::LaunchIndeterminate {
-                    id: submission_id.to_owned(),
-                    host: host.name.clone(),
-                    reason: format!("hostfile publication was not confirmed: {error}"),
-                });
-            }
-            Err(error) => return Err(JobClientError::Transport(error)),
+            Err(error) => return Err(hostfile_transport_error(error, host, submission_id)),
         };
-        // A transport that delivered the command is not a command that worked:
-        // a full disk, a read-only state root or a conflicting retry all come
-        // back as a clean exec with a non-zero status.
-        if outcome.truncated {
-            return Err(JobClientError::LaunchIndeterminate {
+        check_hostfile_outcome(&outcome, host, path, submission_id)
+    }
+}
+
+/// The target script that publishes an immutable hostfile at `path` from
+/// stdin.
+fn hostfile_script(path: &str) -> Script {
+    let directory = path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+    let gang_root = directory
+        .rsplit_once('/')
+        .map_or_else(|| directory.clone(), |(root, _)| root.to_owned());
+    Script::new([
+        "sh",
+        "-c",
+        // The hostfile is an immutable submission artifact. An exclusive
+        // temporary plus `ln` prevents a retry with a changed admission
+        // from replacing the file a running rank already consumes.
+        &format!(
+            "set -e; umask 077; \
+             if [ -L {root} ] || {{ [ -e {root} ] && [ ! -d {root} ]; }}; then exit 3; fi; \
+             mkdir -p {root}; chmod 700 {root}; \
+             if [ -L {dir} ] || {{ [ -e {dir} ] && [ ! -d {dir} ]; }}; then exit 3; fi; \
+             mkdir -p {dir}; chmod 700 {dir}; \
+             tmp={file}.tmp.$$; (set -C; : >\"$tmp\"); \
+             cat >\"$tmp\"; chmod 600 \"$tmp\"; \
+             if [ -L {file} ]; then rm -f \"$tmp\"; exit 3; fi; \
+             if [ -e {file} ]; then \
+               cmp -s \"$tmp\" {file} || {{ rm -f \"$tmp\"; exit 3; }}; \
+             else \
+               if ln \"$tmp\" {file} 2>/dev/null; then :; \
+               else cmp -s \"$tmp\" {file} || {{ rm -f \"$tmp\"; exit 3; }}; fi; \
+             fi; rm -f \"$tmp\"",
+            root = render::sh_quote(&gang_root),
+            dir = render::sh_quote(&directory),
+            file = render::sh_quote(path)
+        ),
+    ])
+}
+
+/// Classifies a failed hostfile exec: a timeout or post-spawn failure may
+/// have published it, anything else is a plain transport failure.
+fn hostfile_transport_error(
+    error: TransportError,
+    host: &Host,
+    submission_id: &str,
+) -> JobClientError {
+    match error {
+        error @ TransportError::TimedOut { .. } => JobClientError::LaunchIndeterminate {
+            id: submission_id.to_owned(),
+            host: host.name.clone(),
+            reason: format!("hostfile publication timed out: {error}"),
+        },
+        // The command started, so the hostfile may be published.
+        error @ TransportError::PostSpawnFailed { .. } => JobClientError::LaunchIndeterminate {
+            id: submission_id.to_owned(),
+            host: host.name.clone(),
+            reason: format!("hostfile publication was not confirmed: {error}"),
+        },
+        error => JobClientError::Transport(error),
+    }
+}
+
+/// Requires a hostfile publication to have exited zero with its whole
+/// response, mapping each other outcome to its typed error.
+fn check_hostfile_outcome(
+    outcome: &ExecOutcome,
+    host: &Host,
+    path: &str,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
+    // A transport that delivered the command is not a command that worked:
+    // a full disk, a read-only state root or a conflicting retry all come
+    // back as a clean exec with a non-zero status.
+    if outcome.truncated {
+        return Err(JobClientError::LaunchIndeterminate {
+            id: submission_id.to_owned(),
+            host: host.name.clone(),
+            reason: format!("hostfile publication response exceeded the output ceiling at {path}"),
+        });
+    }
+    if outcome.exit.is_none() {
+        return Err(JobClientError::LaunchIndeterminate {
+            id: submission_id.to_owned(),
+            host: host.name.clone(),
+            reason: format!("hostfile publication ended without an exit status at {path}"),
+        });
+    }
+    if outcome.exit != Some(0) {
+        if outcome.exit == Some(3) {
+            return Err(JobClientError::IdempotencyConflict {
                 id: submission_id.to_owned(),
                 host: host.name.clone(),
                 reason: format!(
-                    "hostfile publication response exceeded the output ceiling at {path}"
+                    "hostfile at {path} is not compatible: the target already has a different immutable hostfile"
                 ),
             });
         }
-        if outcome.exit.is_none() {
-            return Err(JobClientError::LaunchIndeterminate {
-                id: submission_id.to_owned(),
-                host: host.name.clone(),
-                reason: format!("hostfile publication ended without an exit status at {path}"),
-            });
-        }
-        if outcome.exit != Some(0) {
-            if outcome.exit == Some(3) {
-                return Err(JobClientError::IdempotencyConflict {
-                    id: submission_id.to_owned(),
-                    host: host.name.clone(),
-                    reason: format!(
-                        "hostfile at {path} is not compatible: the target already has a different immutable hostfile"
-                    ),
-                });
-            }
-            return Err(JobClientError::RemoteFailed {
-                operation: "gang hostfile".to_owned(),
-                host: host.name.clone(),
-                exit: outcome.exit.unwrap_or(-1),
-                stderr: outcome.stderr.trim().to_owned(),
-            });
-        }
-        Ok(())
+        return Err(JobClientError::RemoteFailed {
+            operation: "gang hostfile".to_owned(),
+            host: host.name.clone(),
+            exit: outcome.exit.unwrap_or(-1),
+            stderr: outcome.stderr.trim().to_owned(),
+        });
     }
+    Ok(())
 }
 
 /// Derives the submission identity retained by the compatibility gang API.
@@ -937,27 +960,8 @@ fn validate_gang_hosts(hosts: &[Host], submission_id: &str) -> Result<(), JobCli
 }
 
 fn validate_gang_plan(plan: &GangPlan, submission_id: &str) -> Result<usize, JobClientError> {
-    if plan.workers == 0 {
-        return Err(gang_invalid(submission_id, "plan declares zero workers"));
-    }
-    if plan.min_workers > plan.workers {
-        return Err(gang_invalid(
-            submission_id,
-            format!(
-                "plan quorum {} exceeds worker count {}",
-                plan.min_workers, plan.workers
-            ),
-        ));
-    }
-    if plan.name.is_empty()
-        || plan.name.len() > token::MAX_OWNER_BYTES
-        || plan.name.chars().any(char::is_control)
-    {
-        return Err(gang_invalid(
-            submission_id,
-            "plan name is empty, oversized or contains control characters",
-        ));
-    }
+    validate_gang_plan_quorum(plan, submission_id)?;
+    validate_gang_plan_name(plan, submission_id)?;
     let worker_count = usize::try_from(plan.workers).map_err(|_| {
         gang_invalid(
             submission_id,
@@ -974,6 +978,46 @@ fn validate_gang_plan(plan: &GangPlan, submission_id: &str) -> Result<usize, Job
             ),
         ));
     }
+    validate_gang_rank_requirements(plan, submission_id)?;
+    Ok(worker_count)
+}
+
+/// Requires at least one worker and a quorum that fits the worker count.
+fn validate_gang_plan_quorum(plan: &GangPlan, submission_id: &str) -> Result<(), JobClientError> {
+    if plan.workers == 0 {
+        return Err(gang_invalid(submission_id, "plan declares zero workers"));
+    }
+    if plan.min_workers > plan.workers {
+        return Err(gang_invalid(
+            submission_id,
+            format!(
+                "plan quorum {} exceeds worker count {}",
+                plan.min_workers, plan.workers
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates the name used to identify the gang across targets.
+fn validate_gang_plan_name(plan: &GangPlan, submission_id: &str) -> Result<(), JobClientError> {
+    if plan.name.is_empty()
+        || plan.name.len() > token::MAX_OWNER_BYTES
+        || plan.name.chars().any(char::is_control)
+    {
+        return Err(gang_invalid(
+            submission_id,
+            "plan name is empty, oversized or contains control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Requires ranks in order and reserves the coordinator role for rank zero.
+fn validate_gang_rank_requirements(
+    plan: &GangPlan,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
     for (index, requirement) in plan.ranks.iter().enumerate() {
         let expected_rank = u32::try_from(index).unwrap_or(u32::MAX);
         if requirement.rank != expected_rank {
@@ -1000,7 +1044,7 @@ fn validate_gang_plan(plan: &GangPlan, submission_id: &str) -> Result<usize, Job
             ));
         }
     }
-    Ok(worker_count)
+    Ok(())
 }
 
 fn validate_gang_admission_shape(
@@ -1010,6 +1054,19 @@ fn validate_gang_admission_shape(
     submission_id: &str,
 ) -> Result<usize, JobClientError> {
     let assignment_count = admission.assignments.len();
+    validate_gang_admission_world_size(admission, assignment_count, submission_id)?;
+    validate_gang_admission_rank_limits(plan, worker_count, assignment_count, submission_id)?;
+    validate_gang_admission_peer_count(admission, assignment_count, submission_id)?;
+    validate_gang_admission_endpoints(plan, admission, submission_id)?;
+    Ok(assignment_count)
+}
+
+/// Checks the advertised world size against the number of assignments.
+fn validate_gang_admission_world_size(
+    admission: &Admission,
+    assignment_count: usize,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
     let expected_world_size = u32::try_from(assignment_count).map_err(|_| {
         gang_invalid(
             submission_id,
@@ -1025,6 +1082,16 @@ fn validate_gang_admission_shape(
             ),
         ));
     }
+    Ok(())
+}
+
+/// Checks the admitted rank count against quorum, plan size, and the parallel cap.
+fn validate_gang_admission_rank_limits(
+    plan: &GangPlan,
+    worker_count: usize,
+    assignment_count: usize,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
     if assignment_count < usize::try_from(plan.min_workers).unwrap_or(usize::MAX) {
         return Err(gang_invalid(
             submission_id,
@@ -1051,6 +1118,15 @@ fn validate_gang_admission_shape(
             format!("admission has {assignment_count} ranks, above plan max_parallel {limit}"),
         ));
     }
+    Ok(())
+}
+
+/// Requires a coordinator assignment and a peer entry per assignment.
+fn validate_gang_admission_peer_count(
+    admission: &Admission,
+    assignment_count: usize,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
     if admission.assignments.is_empty()
         || !admission
             .assignments
@@ -1072,12 +1148,16 @@ fn validate_gang_admission_shape(
             ),
         ));
     }
-    if admission.coord_addr.trim().is_empty()
-        || admission
-            .coord_addr
-            .chars()
-            .any(|character| character.is_control() || character.is_whitespace())
-    {
+    Ok(())
+}
+
+/// Validates the coordinator address and port and each advertised peer address.
+fn validate_gang_admission_endpoints(
+    plan: &GangPlan,
+    admission: &Admission,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
+    if unsafe_gang_address(&admission.coord_addr) {
         return Err(gang_invalid(
             submission_id,
             "admission coordinator address is empty or unsafe",
@@ -1092,18 +1172,21 @@ fn validate_gang_admission_shape(
             ),
         ));
     }
-    if admission.peers.iter().any(|peer| {
-        peer.trim().is_empty()
-            || peer
-                .chars()
-                .any(|character| character.is_control() || character.is_whitespace())
-    }) {
+    if admission.peers.iter().any(|peer| unsafe_gang_address(peer)) {
         return Err(gang_invalid(
             submission_id,
             "admission contains an empty or unsafe peer endpoint",
         ));
     }
-    Ok(assignment_count)
+    Ok(())
+}
+
+/// Rejects an empty address or one containing whitespace or control characters.
+fn unsafe_gang_address(address: &str) -> bool {
+    address.trim().is_empty()
+        || address
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
 }
 
 fn validate_gang_assignments(
@@ -1119,67 +1202,116 @@ fn validate_gang_assignments(
     let mut expected_peers = Vec::with_capacity(assignment_count);
     let mut expected_coord_addr = None;
     for (position, assignment) in admission.assignments.iter().enumerate() {
-        if usize::try_from(assignment.rank).ok() != Some(position) {
-            return Err(gang_invalid(
-                submission_id,
-                format!(
-                    "admission rank {} is not contiguous: expected rank {position} in world_size {}",
-                    assignment.rank, admission.world_size
-                ),
-            ));
-        }
-        if position > 0 && admission.assignments[position - 1].rank >= assignment.rank {
-            return Err(gang_invalid(
-                submission_id,
-                "admission assignments are not in rank order",
-            ));
-        }
-        if !ranks.insert(assignment.rank) || assignment.rank >= plan.workers {
-            return Err(gang_invalid(
-                submission_id,
-                format!(
-                    "admission rank {} is duplicated or outside the plan",
-                    assignment.rank
-                ),
-            ));
-        }
+        validate_gang_assignment_rank(
+            admission,
+            plan,
+            position,
+            assignment.rank,
+            &mut ranks,
+            submission_id,
+        )?;
         let (host, _requirement, peer, port) =
             gang_assignment_facts(hosts, plan, assignment, submission_id)?;
-        let slots = host_slots.entry(host.name.as_str()).or_default();
-        let Some(total) = slots.checked_add(assignment.slots) else {
-            return Err(gang_invalid(
-                submission_id,
-                format!("slot total for host {:?} overflowed u32", host.name),
-            ));
-        };
-        *slots = total;
-        if total > host.slots {
-            return Err(gang_invalid(
-                submission_id,
-                format!(
-                    "admission assigns {} slot(s) to host {:?}, above capacity {}",
-                    total, host.name, host.slots
-                ),
-            ));
-        }
-        if !local_ranks
-            .entry(host.name.as_str())
-            .or_default()
-            .insert(assignment.local_rank)
-        {
-            return Err(gang_invalid(
-                submission_id,
-                format!(
-                    "host {:?} has duplicate local rank {}",
-                    host.name, assignment.local_rank
-                ),
-            ));
-        }
+        record_gang_assignment_load(
+            host,
+            assignment,
+            &mut host_slots,
+            &mut local_ranks,
+            submission_id,
+        )?;
         if assignment.rank == 0 {
             expected_coord_addr = Some(peer.clone());
         }
         expected_peers.push(gang_endpoint(&peer, port));
     }
+    validate_contiguous_gang_local_ranks(local_ranks, submission_id)?;
+    validate_gang_assignment_endpoints(
+        admission,
+        expected_coord_addr,
+        &expected_peers,
+        submission_id,
+    )
+}
+
+/// Validates rank contiguity, ordering, and uniqueness in the admission.
+fn validate_gang_assignment_rank(
+    admission: &Admission,
+    plan: &GangPlan,
+    position: usize,
+    rank: u32,
+    ranks: &mut BTreeSet<u32>,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
+    if usize::try_from(rank).ok() != Some(position) {
+        return Err(gang_invalid(
+            submission_id,
+            format!(
+                "admission rank {} is not contiguous: expected rank {position} in world_size {}",
+                rank, admission.world_size
+            ),
+        ));
+    }
+    if position > 0 && admission.assignments[position - 1].rank >= rank {
+        return Err(gang_invalid(
+            submission_id,
+            "admission assignments are not in rank order",
+        ));
+    }
+    if !ranks.insert(rank) || rank >= plan.workers {
+        return Err(gang_invalid(
+            submission_id,
+            format!("admission rank {rank} is duplicated or outside the plan"),
+        ));
+    }
+    Ok(())
+}
+
+/// Accounts for the slots and host-local rank reserved by this assignment.
+fn record_gang_assignment_load<'a>(
+    host: &'a Host,
+    assignment: &Assignment,
+    host_slots: &mut HashMap<&'a str, u32>,
+    local_ranks: &mut HashMap<&'a str, BTreeSet<u32>>,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
+    let slots = host_slots.entry(host.name.as_str()).or_default();
+    let Some(total) = slots.checked_add(assignment.slots) else {
+        return Err(gang_invalid(
+            submission_id,
+            format!("slot total for host {:?} overflowed u32", host.name),
+        ));
+    };
+    *slots = total;
+    if total > host.slots {
+        return Err(gang_invalid(
+            submission_id,
+            format!(
+                "admission assigns {} slot(s) to host {:?}, above capacity {}",
+                total, host.name, host.slots
+            ),
+        ));
+    }
+    if !local_ranks
+        .entry(host.name.as_str())
+        .or_default()
+        .insert(assignment.local_rank)
+    {
+        return Err(gang_invalid(
+            submission_id,
+            format!(
+                "host {:?} has duplicate local rank {}",
+                host.name, assignment.local_rank
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Requires each host's local ranks to form a contiguous range starting at zero.
+fn validate_contiguous_gang_local_ranks(
+    local_ranks: HashMap<&str, BTreeSet<u32>>,
+    submission_id: &str,
+) -> Result<(), JobClientError> {
     for (host_name, ranks) in local_ranks {
         for (expected, actual) in ranks.iter().enumerate() {
             let Some(expected) = u32::try_from(expected).ok() else {
@@ -1196,13 +1328,23 @@ fn validate_gang_assignments(
             }
         }
     }
+    Ok(())
+}
+
+/// Compares the coordinator and peer list with the derived assignment endpoints.
+fn validate_gang_assignment_endpoints(
+    admission: &Admission,
+    expected_coord_addr: Option<String>,
+    expected_peers: &[String],
+    submission_id: &str,
+) -> Result<(), JobClientError> {
     if admission.coord_addr != expected_coord_addr.unwrap_or_default() {
         return Err(gang_invalid(
             submission_id,
             "admission coordinator address does not match rank 0's host",
         ));
     }
-    if admission.peers != expected_peers {
+    if admission.peers.as_slice() != expected_peers {
         return Err(gang_invalid(
             submission_id,
             "admission peer endpoints do not match its assignments",

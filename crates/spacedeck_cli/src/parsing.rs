@@ -41,37 +41,48 @@ where
     let refusal = unseparated_dash_after_on(&raw, args);
     let separated_on = args.on.is_some() && word_before_command(&raw, args) == Some("--");
     let mut cli = match hoisted_run_line(&raw, args) {
-        Some(Hoisted {
-            line,
-            value_took_command,
-        }) => {
-            let mut cli = Cli::try_parse_from(line)?;
-            if let Some(Command::Run(args)) = &cli.command {
-                // Only a refusal when that value left nothing to run: `run nas
-                // --timeout uptime` read `uptime` as the timeout.
-                let empty = args.argv.len() <= 1 && args.script.is_none();
-                if let (true, Some((flag, value))) = (empty, value_took_command) {
-                    let refusal = format!(
-                        "{flag} took {value:?} as its value, so nothing is left to run; give \
-                         {flag} its value first, as in `spacedeck run {} {flag} 30s {value}`",
-                        args.argv.first().map_or("<set>", String::as_str)
-                    );
-                    if let Some(Command::Run(args)) = &mut cli.command {
-                        args.line_refusal = Some(refusal);
-                    }
-                }
-            }
-            cli
-        }
+        Some(hoisted) => reparse_hoisted(hoisted)?,
         None => cli,
     };
+    mark_run_line(&mut cli, refusal, separated_on);
+    Ok(cli)
+}
+
+/// Parses the hoisted line, refusing it when a lifted flag took the only
+/// word there was to run as its value.
+fn reparse_hoisted(hoisted: Hoisted) -> Result<Cli, clap::Error> {
+    let Hoisted {
+        line,
+        value_took_command,
+    } = hoisted;
+    let mut cli = Cli::try_parse_from(line)?;
+    if let Some(Command::Run(args)) = &cli.command {
+        // Only a refusal when that value left nothing to run: `run nas
+        // --timeout uptime` read `uptime` as the timeout.
+        let empty = args.argv.len() <= 1 && args.script.is_none();
+        if let (true, Some((flag, value))) = (empty, value_took_command) {
+            let refusal = format!(
+                "{flag} took {value:?} as its value, so nothing is left to run; give \
+                 {flag} its value first, as in `spacedeck run {} {flag} 30s {value}`",
+                args.argv.first().map_or("<set>", String::as_str)
+            );
+            if let Some(Command::Run(args)) = &mut cli.command {
+                args.line_refusal = Some(refusal);
+            }
+        }
+    }
+    Ok(cli)
+}
+
+/// Records on a parsed `run` the raw line's refusal, and whether its command
+/// was separated by `--`.
+fn mark_run_line(cli: &mut Cli, refusal: Option<String>, separated_on: bool) {
     if let Some(Command::Run(args)) = &mut cli.command {
         if let Some(refusal) = refusal {
             args.line_refusal = Some(refusal);
         }
         args.separated |= separated_on;
     }
-    Ok(cli)
 }
 
 /// For a `run` line, the command it would send, or why it is refused.
@@ -162,13 +173,24 @@ fn hoisted_run_line(raw: &[OsString], args: &RunArgs) -> Option<Hoisted> {
     {
         return None;
     }
+    let mut line = lifted_prefix(prefix, rest, &flags);
+    line.push(set.into());
+    line.extend(rest[taken..].iter().map(Into::into));
+    Some(Hoisted {
+        line,
+        value_took_command: value_took_command(&flags, rest),
+    })
+}
+
+/// The words before the set, followed by the flags lifted from after it.
+fn lifted_prefix(prefix: &[OsString], rest: &[String], flags: &[FlagWords]) -> Vec<OsString> {
     let mut line = prefix.to_vec();
     // `run -- nas --json uptime`: clap swallowed the `--` before the set, and
     // the lifted flags must not land after it.
     if line.last().is_some_and(|word| word == "--") {
         line.pop();
     }
-    for flag in &flags {
+    for flag in flags {
         let words = &rest[flag.start..flag.end];
         // A switch given on both sides (`run --json nas --json uptime`) is
         // one request, and clap would refuse the second copy.
@@ -177,16 +199,16 @@ fn hoisted_run_line(raw: &[OsString], args: &RunArgs) -> Option<Hoisted> {
         }
         line.extend(words.iter().map(Into::into));
     }
-    line.push(set.into());
-    line.extend(rest[taken..].iter().map(Into::into));
-    let value_took_command = flags
+    line
+}
+
+/// The last lifted flag and its value, when that value was the line's last
+/// word.
+fn value_took_command(flags: &[FlagWords], rest: &[String]) -> Option<(String, String)> {
+    flags
         .last()
         .filter(|flag| flag.takes_value && flag.end - flag.start == 2 && flag.end == rest.len())
-        .map(|flag| (rest[flag.start].clone(), rest[flag.start + 1].clone()));
-    Some(Hoisted {
-        line,
-        value_took_command,
-    })
+        .map(|flag| (rest[flag.start].clone(), rest[flag.start + 1].clone()))
 }
 
 /// One `run` flag found after the set: the words it spans in the slice.

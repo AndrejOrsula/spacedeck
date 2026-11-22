@@ -23,6 +23,8 @@ use crate::capability::Capabilities;
 use crate::job;
 use crate::ops::ReadBounds;
 use crate::render::Script;
+use crate::run::RunId;
+use crate::session::SessionError;
 use crate::transport::{BoxFuture, ExecOutcome};
 use crate::workflow::{Lease, Response};
 use crate::{contract, launch, render, workflow};
@@ -45,8 +47,59 @@ use std::thread;
 use std::time::Duration;
 use std::{fs, process, slice};
 
+mod error_host;
+mod gang_hostfile;
+mod gang_validation;
 mod logs;
 mod meta;
+mod scripted;
+
+#[test]
+fn error_host_identifies_where_the_failure_occurred() {
+    let unreachable = || TransportError::Unreachable {
+        host: "authority".to_owned(),
+        message: "timed out".to_owned(),
+    };
+    let cases = [
+        (JobClientError::from(unreachable()), Some("authority")),
+        (
+            JobClientError::from(SessionError::NoSuchSession {
+                host: "target".to_owned(),
+                name: "worker".to_owned(),
+            }),
+            Some("target"),
+        ),
+        (
+            JobClientError::from(SessionError::Transport {
+                host: "target".to_owned(),
+                name: "worker".to_owned(),
+                source: unreachable(),
+            }),
+            Some("authority"),
+        ),
+        (JobClientError::from(SessionError::EmptyName), None),
+        (
+            JobClientError::AcknowledgedRunProgress {
+                run_id: RunId::parse("a".repeat(64)).unwrap(),
+                member_id: "member".to_owned(),
+                job_id: "job".to_owned(),
+                host: "target".to_owned(),
+                source: Box::new(JobClientError::from(unreachable())),
+            },
+            Some("authority"),
+        ),
+        (
+            JobClientError::MemoryLimitUnavailable {
+                host: "target".to_owned(),
+            },
+            Some("target"),
+        ),
+        (JobClientError::RunAuthorityRequired, None),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(error.host(), expected, "{error}");
+    }
+}
 
 /// Exactly one selector, on every face. Two is as much a mistake as none:
 /// a call naming both a manifest and a gang has no answer that is not a
@@ -110,15 +163,17 @@ fn a_selector_describes_itself() {
 async fn cancel_manifest_and_gang_selectors_match_normalized_poll_labels() {
     let live = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
     let terminal = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEF").unwrap();
+    let unrelated = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEG").unwrap();
     let transport = NormalizedSelectorTransport {
         calls: AtomicUsize::new(0),
         live: live.clone(),
         terminal: terminal.clone(),
+        unrelated: unrelated.clone(),
     };
     let client = JobClient::new(&transport);
     let host = follow_host();
     let parsed = PollReport::parse(&format!(
-        "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\njob\t{live}\tlaunching\t\tyes,yes\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365 1\tmanifest \tgang \tno\t\tliveness=ok\njob\t{terminal}\texited:0\t\tno,no\t\tmanifest \tgang \tno\t\tliveness=ok\npoll_complete\t2\n"
+        "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\njob\t{live}\tlaunching\t\tyes,yes\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365 1\tmanifest \tgang \tno\t\tliveness=ok\njob\t{terminal}\texited:0\t\tno,no\t\tmanifest \tgang \tno\t\tliveness=ok\njob\t{unrelated}\trunning\t42\tyes,yes\t\telsewhere\telsewhere\tno\t\tliveness=ok\npoll_complete\t3\n"
     ))
     .unwrap();
     assert_eq!(parsed.jobs[0].manifest.as_deref(), Some("manifest"));
@@ -149,6 +204,24 @@ async fn cancel_manifest_and_gang_selectors_match_normalized_poll_labels() {
     assert!(resolution.unreachable.is_empty());
     assert_eq!(resolution.targets.len(), 1);
     assert_eq!(resolution.targets[0].job_id, live);
+
+    let resolution = super::resolve_cancel(
+        &client,
+        slice::from_ref(&host),
+        &CancelSelector::AllMine,
+        ReadBounds::new(1, Duration::ZERO),
+    )
+    .await;
+    let job_ids: Vec<_> = resolution
+        .targets
+        .into_iter()
+        .map(|target| target.job_id)
+        .collect();
+    assert_eq!(
+        job_ids,
+        vec![unrelated, live],
+        "cancel targets have stable job order"
+    );
 }
 
 /// Answers a probe, one poll naming three jobs — this manifest's, one
@@ -377,6 +450,7 @@ struct NormalizedSelectorTransport {
     calls: AtomicUsize,
     live: JobId,
     terminal: JobId,
+    unrelated: JobId,
 }
 
 struct UnknownBootMissingMetaTransport {
@@ -465,6 +539,7 @@ impl Transport for NormalizedSelectorTransport {
         let call = self.calls.fetch_add(1, atomic::Ordering::Relaxed);
         let live = self.live.clone();
         let terminal = self.terminal.clone();
+        let unrelated = self.unrelated.clone();
         Box::pin(async move {
             if call == 0 {
                 return Ok(follow_probe());
@@ -472,7 +547,7 @@ impl Transport for NormalizedSelectorTransport {
             Ok(ExecOutcome {
                 exit: Some(0),
                 stdout: format!(
-                    "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\njob\t{live}\tlaunching\t\tyes,yes\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365 1\tmanifest \tgang \tno\t\tliveness=ok\njob\t{terminal}\texited:0\t\tno,no\t\tmanifest \tgang \tno\t\tliveness=ok\npoll_complete\t2\n"
+                    "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\njob\t{live}\tlaunching\t\tyes,yes\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365 1\tmanifest \tgang \tno\t\tliveness=ok\njob\t{terminal}\texited:0\t\tno,no\t\tmanifest \tgang \tno\t\tliveness=ok\njob\t{unrelated}\trunning\t42\tyes,yes\t\telsewhere\telsewhere\tno\t\tliveness=ok\npoll_complete\t3\n"
                 ),
                 stderr: String::new(),
                 truncated: false,
@@ -1726,4 +1801,87 @@ fn a_manifest_jobs_liveness_diagnostic_is_found_by_host_and_job_id() {
     // different jobs.
     assert_eq!(jobs.liveness_error("beta", &id), None);
     assert_eq!(jobs.liveness_error("alpha", &other), None);
+}
+
+/// Answers the capability probe, then finishes every later exec with
+/// `outcome`.
+struct ProbeThen {
+    calls: AtomicUsize,
+    outcome: ExecOutcome,
+}
+
+impl Transport for ProbeThen {
+    fn exec<'a>(
+        &'a self,
+        _host: &'a Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let call = self.calls.fetch_add(1, atomic::Ordering::SeqCst);
+        let outcome = if call == 0 {
+            follow_probe()
+        } else {
+            self.outcome.clone()
+        };
+        Box::pin(async move { Ok(outcome) })
+    }
+}
+
+/// A poll that ended without an exit status, cut short or not, is a failed
+/// poll whose exit is reported as -1, never as a status the target sent.
+#[tokio::test]
+async fn a_poll_without_an_exit_status_fails_with_exit_minus_one() {
+    for truncated in [true, false] {
+        let transport = ProbeThen {
+            calls: AtomicUsize::new(0),
+            outcome: ExecOutcome {
+                exit: None,
+                stdout: "boot_id\tboot\npoll_complete\t0\n".to_owned(),
+                stderr: String::new(),
+                truncated,
+            },
+        };
+        let error = JobClient::new(&transport)
+            .poll(&follow_host(), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, JobClientError::RemoteFailed { operation, exit: -1, .. }
+                if operation == "poll"),
+            "truncated={truncated}: {error:?}"
+        );
+        assert_eq!(transport.calls.load(atomic::Ordering::SeqCst), 2);
+    }
+}
+
+/// `existing` carries no slot and no held count, and `claimed` carries no held
+/// count and exactly the wanted slots; any other shape cannot name a release
+/// path.
+#[test]
+fn a_slot_claim_answer_must_have_its_exact_shape() {
+    let root = StateRoot::under("/state", "machine-a");
+    let parse = |stdout: &str, wanted| submit::parse_slot_claim(stdout, &root, wanted, 2);
+    for (stdout, wanted, expected) in [
+        ("result=existing\nheld=1\n", 1, "unknown slot-claim result"),
+        (
+            "result=existing\nslot=/state/machine-a/slots/1\n",
+            1,
+            "unknown slot-claim result",
+        ),
+        (
+            "result=claimed\nslot=/state/machine-a/slots/1\nheld=1\n",
+            1,
+            "claimed response has the wrong slot count",
+        ),
+        (
+            "result=claimed\nslot=/state/machine-a/slots/1\n",
+            2,
+            "claimed response has the wrong slot count",
+        ),
+    ] {
+        assert!(
+            matches!(parse(stdout, wanted), Err(reason) if reason == expected),
+            "{stdout:?}"
+        );
+    }
 }

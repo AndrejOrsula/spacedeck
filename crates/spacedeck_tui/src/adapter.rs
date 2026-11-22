@@ -293,4 +293,24 @@ mod tests {
         };
         assert_eq!(wake_status(&answer), "wake: 2/2 packet(s) sent");
     }
+
+    /// Each watch lifecycle has its own word, the one both cockpits print on
+    /// the status line and in the sync list.
+    #[test]
+    fn every_watch_lifecycle_has_its_own_word() {
+        let words = [
+            (WatchLifecycle::Starting, "starting"),
+            (WatchLifecycle::Running, "running"),
+            (WatchLifecycle::Detached, "detached"),
+            (WatchLifecycle::Unsupervised, "unsupervised"),
+            (WatchLifecycle::Stopping, "stopping"),
+            (WatchLifecycle::Completed, "completed"),
+            (WatchLifecycle::Failed, "failed"),
+            (WatchLifecycle::Cancelled, "cancelled"),
+            (WatchLifecycle::Expired, "expired"),
+        ];
+        for (lifecycle, word) in words {
+            assert_eq!(watch_lifecycle_text(lifecycle), word);
+        }
+    }
 }

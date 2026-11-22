@@ -199,6 +199,15 @@ impl Ledger {
         let mut line = serde_json::to_string(entry).map_err(io::Error::other)?;
         line.push('\n');
         let _lock = StateLock::acquire(&self.path)?;
+        self.append_synced(&line)?;
+        if let Some(parent) = self.path.parent() {
+            statedir::sync_parent_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    /// Appends one line and syncs the file before returning.
+    fn append_synced(&self, line: &str) -> io::Result<()> {
         // One `write_all` of one line, as the audit log's append does: with
         // `O_APPEND` a single write is one atomic append, while the two-write
         // form let a second client's record land between this record and its
@@ -210,9 +219,6 @@ impl Ledger {
         // accounting does not silently accept the same crash-loss window.
         file.sync_all()?;
         drop(file);
-        if let Some(parent) = self.path.parent() {
-            statedir::sync_parent_dir(parent)?;
-        }
         Ok(())
     }
 
@@ -273,28 +279,34 @@ impl Ledger {
                 Err(e) => return Err(e),
             };
         let floor = now_unix_ms.saturating_sub(u64::from(days) * 86_400_000);
-        let mut read = LedgerRead::default();
-        for line in text.lines() {
-            // A blank line is not a malformed record: a file that ends in a
-            // newline has one, and every file this writes does.
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<LedgerEntry>(line)
-                .ok()
-                .filter(|entry: &LedgerEntry| entry.schema == contract::SCHEMA)
-            {
-                Some(entry) => {
-                    if entry.at_unix_ms >= floor {
-                        read.entries.push(entry);
-                    }
-                }
-                None => read.skipped += 1,
-            }
-        }
-        read.entries.sort_by_key(|entry| entry.at_unix_ms);
-        Ok(read)
+        Ok(entries_since(&text, floor))
     }
+}
+
+/// The ledger text's records at or after `floor`, oldest first, and how many
+/// lines did not parse.
+fn entries_since(text: &str, floor: u64) -> LedgerRead {
+    let mut read = LedgerRead::default();
+    for line in text.lines() {
+        // A blank line is not a malformed record: a file that ends in a
+        // newline has one, and every file this writes does.
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<LedgerEntry>(line)
+            .ok()
+            .filter(|entry: &LedgerEntry| entry.schema == contract::SCHEMA)
+        {
+            Some(entry) => {
+                if entry.at_unix_ms >= floor {
+                    read.entries.push(entry);
+                }
+            }
+            None => read.skipped += 1,
+        }
+    }
+    read.entries.sort_by_key(|entry| entry.at_unix_ms);
+    read
 }
 
 /// What one read of the ledger found.

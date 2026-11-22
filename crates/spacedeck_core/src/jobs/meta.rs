@@ -651,73 +651,113 @@ pub(super) fn parse_meta_batch(stdout: &str, ids: &[JobId]) -> Result<Vec<MetaRe
         if complete {
             return Err("meta batch frame continued after completion".to_owned());
         }
-        if let Some(n) = line.strip_prefix("count\t") {
-            if count.is_some() {
-                return Err("duplicate meta batch count".to_owned());
-            }
-            count = Some(
-                n.parse::<usize>()
-                    .map_err(|_| "invalid meta batch count".to_owned())?,
-            );
-            continue;
-        }
-        if line == "complete" {
-            if count.is_none() {
-                return Err("meta batch completed without a count".to_owned());
-            }
-            complete = true;
+        if meta_batch_control_line(line, &mut count, &mut complete)? {
             continue;
         }
         if count.is_some() {
             return Err("meta batch record after the count".to_owned());
         }
-        let mut fields = line.split('\t');
-        if fields.next() != Some("record") {
-            return Err("invalid meta batch record".to_owned());
-        }
-        let expected = ids
-            .get(records.len())
-            .ok_or_else(|| "meta batch returned more records than requested".to_owned())?;
-        if fields.next() != Some(expected.as_str()) {
-            return Err(format!(
-                "meta batch record out of order; expected {expected}"
-            ));
-        }
-        let record = match (fields.next(), fields.next()) {
-            (Some("present"), Some(data)) => {
-                let raw = general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(|_| format!("meta batch record for {expected} is not base64"))?;
-                // Lossy, as the transport decodes a single read's stdout, so a
-                // record reads the same either way.
-                MetaRecord::Present(String::from_utf8_lossy(&raw).into_owned())
-            }
-            (Some("large"), None) => MetaRecord::Large,
-            (Some("absent"), None) => MetaRecord::Absent,
-            (Some("unreadable"), Some("read")) => {
-                MetaRecord::Unreadable("meta.json could not be read")
-            }
-            (Some("unreadable"), Some("search")) => {
-                MetaRecord::Unreadable("a directory on its path cannot be searched")
-            }
-            (Some("unreadable"), Some("notdir")) => {
-                MetaRecord::Unreadable("a component of its path is not a directory")
-            }
-            (Some("unreadable"), Some("type")) => {
-                MetaRecord::Unreadable("meta.json is not a regular file")
-            }
-            _ => return Err(format!("invalid meta batch record for {expected}")),
-        };
-        if fields.next().is_some() {
-            return Err(format!("meta batch record for {expected} had extra fields"));
-        }
-        records.push(record);
+        records.push(parse_meta_batch_record(line, ids, records.len())?);
     }
+    check_meta_batch_end(complete, count, records.len())?;
+    Ok(records)
+}
+
+/// Requires a completed frame whose count matches its nonzero record total.
+fn check_meta_batch_end(
+    complete: bool,
+    count: Option<usize>,
+    records: usize,
+) -> Result<(), String> {
     if !complete {
         return Err("meta batch frame is incomplete".to_owned());
     }
-    if records.is_empty() || count != Some(records.len()) {
+    if records == 0 || count != Some(records) {
         return Err("meta batch count does not match its records".to_owned());
     }
-    Ok(records)
+    Ok(())
+}
+
+/// Consumes a `count` or `complete` line of a meta batch frame, returning
+/// whether `line` was one.
+fn meta_batch_control_line(
+    line: &str,
+    count: &mut Option<usize>,
+    complete: &mut bool,
+) -> Result<bool, String> {
+    if let Some(n) = line.strip_prefix("count\t") {
+        if count.is_some() {
+            return Err("duplicate meta batch count".to_owned());
+        }
+        *count = Some(
+            n.parse::<usize>()
+                .map_err(|_| "invalid meta batch count".to_owned())?,
+        );
+        return Ok(true);
+    }
+    if line == "complete" {
+        if count.is_none() {
+            return Err("meta batch completed without a count".to_owned());
+        }
+        *complete = true;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Parses the `record` line answering `ids[index]`.
+fn parse_meta_batch_record(line: &str, ids: &[JobId], index: usize) -> Result<MetaRecord, String> {
+    let mut fields = line.split('\t');
+    if fields.next() != Some("record") {
+        return Err("invalid meta batch record".to_owned());
+    }
+    let expected = ids
+        .get(index)
+        .ok_or_else(|| "meta batch returned more records than requested".to_owned())?;
+    if fields.next() != Some(expected.as_str()) {
+        return Err(format!(
+            "meta batch record out of order; expected {expected}"
+        ));
+    }
+    let record = meta_batch_record_value(expected, fields.next(), fields.next())?;
+    if fields.next().is_some() {
+        return Err(format!("meta batch record for {expected} had extra fields"));
+    }
+    Ok(record)
+}
+
+/// Maps a record's state and data fields to what the target found.
+fn meta_batch_record_value(
+    expected: &JobId,
+    state: Option<&str>,
+    data: Option<&str>,
+) -> Result<MetaRecord, String> {
+    Ok(match (state, data) {
+        (Some("present"), Some(data)) => {
+            let raw = general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| format!("meta batch record for {expected} is not base64"))?;
+            // Lossy, as the transport decodes a single read's stdout, so a
+            // record reads the same either way.
+            MetaRecord::Present(String::from_utf8_lossy(&raw).into_owned())
+        }
+        (Some("large"), None) => MetaRecord::Large,
+        (Some("absent"), None) => MetaRecord::Absent,
+        (Some("unreadable"), Some(kind)) => MetaRecord::Unreadable(
+            unreadable_meta_reason(kind)
+                .ok_or_else(|| format!("invalid meta batch record for {expected}"))?,
+        ),
+        _ => return Err(format!("invalid meta batch record for {expected}")),
+    })
+}
+
+/// Why an `unreadable` record's `kind` kept the target from reading it.
+fn unreadable_meta_reason(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "read" => "meta.json could not be read",
+        "search" => "a directory on its path cannot be searched",
+        "notdir" => "a component of its path is not a directory",
+        "type" => "meta.json is not a regular file",
+        _ => return None,
+    })
 }

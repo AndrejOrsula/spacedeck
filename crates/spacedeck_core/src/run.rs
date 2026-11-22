@@ -392,11 +392,17 @@ impl RunRecord {
     /// Returns [`RunError::Invalid`] for unsupported versions, malformed
     /// identities, oversized or duplicate sets, invalid pins, or impossible
     /// permit/member relationships.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "durable sidecar invariants are validated together"
-    )]
     pub fn validate(&self) -> Result<(), RunError> {
+        self.validate_header()?;
+        self.validate_authority_identity()?;
+        let candidate_names = self.validate_candidate_snapshot()?;
+        self.validate_members(&candidate_names)?;
+        self.validate_permit_limits()?;
+        self.validate_permits(&candidate_names)
+    }
+
+    /// Validates the run version, identifiers, creation time, and effective options.
+    fn validate_header(&self) -> Result<(), RunError> {
         if self.schema != RUN_RECORD_VERSION {
             return Err(RunError::Invalid {
                 reason: "unsupported run record version",
@@ -406,6 +412,11 @@ impl RunRecord {
         validate_component("manifest id", &self.manifest_id)?;
         validate_digest("run fingerprint", &self.fingerprint)?;
         validate_digest("snapshot digest", &self.snapshot_digest)?;
+        self.validate_creation_options()
+    }
+
+    /// Checks the creation timestamp and persisted submission options.
+    fn validate_creation_options(&self) -> Result<(), RunError> {
         if self.created_at_ms == 0 || self.created_at_ms > token::MAX_ULID_TIMESTAMP_MS {
             return Err(RunError::Invalid {
                 reason: "creation timestamp is outside the supported range",
@@ -414,6 +425,11 @@ impl RunRecord {
         self.options.validate().map_err(|_| RunError::Invalid {
             reason: "submission options are invalid",
         })?;
+        Ok(())
+    }
+
+    /// Validates the authority pin and the namespace of any token identity.
+    fn validate_authority_identity(&self) -> Result<(), RunError> {
         self.authority.validate()?;
         if self.token_identity.as_ref().is_some_and(|identity| {
             identity.validate().is_err() || identity.namespace != self.authority.namespace
@@ -422,6 +438,11 @@ impl RunRecord {
                 reason: "token identity is invalid or belongs to another namespace",
             });
         }
+        Ok(())
+    }
+
+    /// Validates candidate identities and returns the unique candidate names.
+    fn validate_candidate_snapshot(&self) -> Result<BTreeSet<&str>, RunError> {
         if self.candidates.is_empty() || self.candidates.len() > MAX_SUBMISSION_HOSTS {
             return Err(RunError::Invalid {
                 reason: "candidate list is empty or oversized",
@@ -438,6 +459,11 @@ impl RunRecord {
                 });
             }
         }
+        Ok(candidate_names)
+    }
+
+    /// Validates member identities, ordinals, and pins against the candidates.
+    fn validate_members(&self, candidate_names: &BTreeSet<&str>) -> Result<(), RunError> {
         if self.members.is_empty() || self.members.len() > MAX_SUBMISSION_MEMBERS {
             return Err(RunError::Invalid {
                 reason: "member list is empty or oversized",
@@ -447,20 +473,34 @@ impl RunRecord {
         let mut ordinals = BTreeSet::new();
         for member in &self.members {
             validate_component("member id", &member.id)?;
-            if member.host.as_ref().is_some_and(|host| {
-                validate_component("member host", host).is_err()
-                    || !candidate_names.contains(host.as_str())
-            }) {
-                return Err(RunError::Invalid {
-                    reason: "member host is invalid or outside the candidates",
-                });
-            }
+            Self::validate_member_pin(member, candidate_names)?;
             if !member_ids.insert(member.id.as_str()) || !ordinals.insert(member.ordinal) {
                 return Err(RunError::Invalid {
                     reason: "member IDs or ordinals are duplicated",
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Checks a pinned member host against the original candidate names.
+    fn validate_member_pin(
+        member: &SubmissionMember,
+        candidate_names: &BTreeSet<&str>,
+    ) -> Result<(), RunError> {
+        if member.host.as_ref().is_some_and(|host| {
+            validate_component("member host", host).is_err()
+                || !candidate_names.contains(host.as_str())
+        }) {
+            return Err(RunError::Invalid {
+                reason: "member host is invalid or outside the candidates",
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks the permit count and run-wide capacity.
+    fn validate_permit_limits(&self) -> Result<(), RunError> {
         if self.permits.len() > self.members.len() {
             return Err(RunError::Invalid {
                 reason: "permit set exceeds the member count",
@@ -471,24 +511,15 @@ impl RunRecord {
                 reason: "held permits exceed the persisted run cap",
             });
         }
+        Ok(())
+    }
+
+    /// Validates each permit's reference, pin, and uniqueness.
+    fn validate_permits(&self, candidate_names: &BTreeSet<&str>) -> Result<(), RunError> {
         let mut permitted_members = BTreeSet::new();
         let mut permitted_jobs = BTreeSet::new();
         for permit in &self.permits {
-            validate_component("permit member id", &permit.member_id)?;
-            validate_component("permit job id", &permit.job_id)?;
-            validate_component("permit host", &permit.host)?;
-            JobId::parse(&permit.job_id).map_err(|_| RunError::Invalid {
-                reason: "permit job id is malformed",
-            })?;
-            let Some(member) = self
-                .members
-                .iter()
-                .find(|member| member.id == permit.member_id)
-            else {
-                return Err(RunError::Invalid {
-                    reason: "permit references an unknown member",
-                });
-            };
+            let member = self.validate_permit_reference(permit)?;
             if !candidate_names.contains(permit.host.as_str())
                 || member.host.as_deref() != Some(permit.host.as_str())
                 || !permitted_members.insert(permit.member_id.as_str())
@@ -500,6 +531,26 @@ impl RunRecord {
             }
         }
         Ok(())
+    }
+
+    /// Validates a permit's identity fields and finds its corresponding member.
+    fn validate_permit_reference(&self, permit: &RunPermit) -> Result<&SubmissionMember, RunError> {
+        validate_component("permit member id", &permit.member_id)?;
+        validate_component("permit job id", &permit.job_id)?;
+        validate_component("permit host", &permit.host)?;
+        JobId::parse(&permit.job_id).map_err(|_| RunError::Invalid {
+            reason: "permit job id is malformed",
+        })?;
+        let Some(member) = self
+            .members
+            .iter()
+            .find(|member| member.id == permit.member_id)
+        else {
+            return Err(RunError::Invalid {
+                reason: "permit references an unknown member",
+            });
+        };
+        Ok(member)
     }
 
     /// Returns the number of permits that still consume run-wide capacity.
@@ -528,23 +579,7 @@ impl RunRecord {
         proposed_host: &str,
         caller_cap: usize,
     ) -> Result<RunReserveResult, RunError> {
-        self.validate()?;
-        validate_component("member id", member_id)?;
-        validate_component("job id", job_id)?;
-        JobId::parse(job_id).map_err(|_| RunError::Invalid {
-            reason: "job id is malformed",
-        })?;
-        if caller_cap == 0 {
-            return Err(RunError::Invalid {
-                reason: "caller cap must be positive",
-            });
-        }
-        if caller_cap > self.options.max_parallel {
-            return Err(RunError::CapIncrease {
-                requested: caller_cap,
-                persisted: self.options.max_parallel,
-            });
-        }
+        self.validate_reservation_request(member_id, job_id, caller_cap)?;
         let Some(member_index) = self
             .members
             .iter()
@@ -566,21 +601,7 @@ impl RunRecord {
                 permit: existing.clone(),
             });
         }
-        validate_component("proposed host", proposed_host)?;
-        if !self
-            .candidates
-            .iter()
-            .any(|candidate| candidate.name == proposed_host)
-        {
-            return Err(RunError::Invalid {
-                reason: "proposed host is outside the original candidates",
-            });
-        }
-        if self.members[member_index]
-            .host
-            .as_deref()
-            .is_some_and(|host| host != proposed_host)
-        {
+        if self.proposed_host_conflicts(member_index, proposed_host)? {
             return Ok(RunReserveResult::Conflict);
         }
         if self.held_permits() >= caller_cap {
@@ -598,6 +619,56 @@ impl RunRecord {
         self.revision = revision;
         self.validate()?;
         Ok(RunReserveResult::Acquired { permit })
+    }
+
+    /// Validates the record and a reservation's member, job and caller cap.
+    fn validate_reservation_request(
+        &self,
+        member_id: &str,
+        job_id: &str,
+        caller_cap: usize,
+    ) -> Result<(), RunError> {
+        self.validate()?;
+        validate_component("member id", member_id)?;
+        validate_component("job id", job_id)?;
+        JobId::parse(job_id).map_err(|_| RunError::Invalid {
+            reason: "job id is malformed",
+        })?;
+        if caller_cap == 0 {
+            return Err(RunError::Invalid {
+                reason: "caller cap must be positive",
+            });
+        }
+        if caller_cap > self.options.max_parallel {
+            return Err(RunError::CapIncrease {
+                requested: caller_cap,
+                persisted: self.options.max_parallel,
+            });
+        }
+        Ok(())
+    }
+
+    /// Requires the proposed host to be an original candidate and reports
+    /// whether the member is already pinned to another host.
+    fn proposed_host_conflicts(
+        &self,
+        member_index: usize,
+        proposed_host: &str,
+    ) -> Result<bool, RunError> {
+        validate_component("proposed host", proposed_host)?;
+        if !self
+            .candidates
+            .iter()
+            .any(|candidate| candidate.name == proposed_host)
+        {
+            return Err(RunError::Invalid {
+                reason: "proposed host is outside the original candidates",
+            });
+        }
+        Ok(self.members[member_index]
+            .host
+            .as_deref()
+            .is_some_and(|host| host != proposed_host))
     }
 
     /// Marks a reserved member as submitted. Repeating the same transition is

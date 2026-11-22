@@ -1,3 +1,4 @@
+use std::fmt::Debug;
 use std::str::FromStr;
 
 use crate::job::{JobObservation, JobStatus};
@@ -288,4 +289,81 @@ fn run_sidecar_encoding_and_decoding_enforce_byte_ceilings() {
         );
     }
     assert!(large.encode().is_err());
+}
+
+fn invalid_reason(result: Result<impl Debug, super::RunError>) -> &'static str {
+    match result {
+        Err(super::RunError::Invalid { reason }) => reason,
+        other => panic!("expected an invalid run, got {other:?}"),
+    }
+}
+
+#[test]
+fn validation_rejects_a_malformed_header() {
+    let mut version = record(2);
+    version.schema = "spacedeck.run.v0".to_owned();
+    assert_eq!(
+        invalid_reason(version.validate()),
+        "unsupported run record version"
+    );
+    let mut created = record(2);
+    created.created_at_ms = 0;
+    assert_eq!(
+        invalid_reason(created.validate()),
+        "creation timestamp is outside the supported range"
+    );
+}
+
+#[test]
+fn validation_rejects_a_member_pinned_outside_the_candidates() {
+    let mut pinned = record(2);
+    pinned.members[0].host = Some("host-z".to_owned());
+    assert_eq!(
+        invalid_reason(pinned.validate()),
+        "member host is invalid or outside the candidates"
+    );
+    pinned.members[0].host = Some("host-b".to_owned());
+    assert!(pinned.validate().is_ok());
+}
+
+#[test]
+fn validation_rejects_a_permit_off_its_member_pin_or_for_no_member() {
+    let mut run = record(2);
+    run.reserve_member("member-0", &job_id(0), "host-a", 2)
+        .unwrap();
+    let mut moved = run.clone();
+    moved.permits[0].host = "host-b".to_owned();
+    assert_eq!(
+        invalid_reason(moved.validate()),
+        "permit identity, host pin, or uniqueness is invalid"
+    );
+    let mut orphan = run;
+    orphan.permits[0].member_id = "member-9".to_owned();
+    assert_eq!(
+        invalid_reason(orphan.validate()),
+        "permit references an unknown member"
+    );
+}
+
+#[test]
+fn a_reservation_request_is_checked_before_it_is_admitted() {
+    let mut run = record(1);
+    let job0 = job_id(0);
+    assert!(matches!(
+        run.reserve_member("member-0", &job0, "host-a", 2),
+        Err(super::RunError::CapIncrease {
+            requested: 2,
+            persisted: 1
+        })
+    ));
+    assert_eq!(
+        invalid_reason(run.reserve_member("member-0", &job0, "host-a", 0)),
+        "caller cap must be positive"
+    );
+    assert_eq!(
+        invalid_reason(run.reserve_member("member-0", "not-a-job", "host-a", 1)),
+        "job id is malformed"
+    );
+    assert!(run.permits.is_empty());
+    assert_eq!(run.revision, 0);
 }

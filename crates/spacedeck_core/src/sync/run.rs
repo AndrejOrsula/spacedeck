@@ -14,6 +14,7 @@ use std::{fs, io};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio::time::error::Elapsed;
 
 /// Maximum output retained for either stream of one local process.
 pub const OUTPUT_CEILING_BYTES: usize = transport::OUTPUT_CEILING_BYTES;
@@ -448,52 +449,15 @@ async fn run_process(
     let mut stdout_reader = tokio::spawn(transport::read_bounded(stdout, output_ceiling));
     let mut stderr_reader = tokio::spawn(transport::read_bounded(stderr, output_ceiling));
 
-    let status = loop {
-        if cancellation.is_cancelled() {
-            // `start_kill` is synchronous; the bounded wait below keeps
-            // this path finite even when a kill races with natural exit
-            // or the operating system refuses the signal.
-            let kill_error = child.start_kill().err();
-            let wait = time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
-            let drained = drain_readers(&mut stdout_reader, &mut stderr_reader, command).await;
-            let wait_error = match wait {
-                Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(format!("could not reap cancelled {command}: {error}")),
-                Err(_) => Some(format!(
-                    "could not reap cancelled {command} within {} second(s)",
-                    CHILD_REAP_TIMEOUT.as_secs()
-                )),
-            };
-            if let Some(message) = wait_error {
-                let message = match kill_error {
-                    Some(error) => format!("{message}; could not request kill: {error}"),
-                    None => message,
-                };
-                return Err(SyncError::NotRunnable { message });
-            }
-            drained?;
-            return Err(SyncError::Cancelled {
-                remote_state_unknown,
-            });
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                tokio::select! {
-                    () = cancellation.cancelled() => {}
-                    () = time::sleep(CHILD_POLL_INTERVAL) => {}
-                }
-            }
-            Err(error) => {
-                let _ = child.start_kill();
-                let _ = time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
-                let _ = drain_readers(&mut stdout_reader, &mut stderr_reader, command).await;
-                return Err(SyncError::NotRunnable {
-                    message: format!("could not poll {command}: {error}"),
-                });
-            }
-        }
-    };
+    let status = wait_for_exit(
+        &mut child,
+        &mut stdout_reader,
+        &mut stderr_reader,
+        cancellation,
+        remote_state_unknown,
+        command,
+    )
+    .await?;
 
     let (stdout, stderr, truncated) =
         drain_readers(&mut stdout_reader, &mut stderr_reader, command).await?;
@@ -506,6 +470,94 @@ async fn run_process(
         stdout,
         stderr,
         truncated,
+    })
+}
+
+/// Polls the owned child until it exits, or kills and reaps it when
+/// cancellation arrives or polling fails.
+async fn wait_for_exit(
+    child: &mut Child,
+    stdout_reader: &mut JoinHandle<Result<(Vec<u8>, bool), io::Error>>,
+    stderr_reader: &mut JoinHandle<Result<(Vec<u8>, bool), io::Error>>,
+    cancellation: &SyncCancellation,
+    remote_state_unknown: bool,
+    command: &'static str,
+) -> Result<ExitStatus, SyncError> {
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(cancel_child(
+                child,
+                stdout_reader,
+                stderr_reader,
+                remote_state_unknown,
+                command,
+            )
+            .await);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                tokio::select! {
+                    () = cancellation.cancelled() => {}
+                    () = time::sleep(CHILD_POLL_INTERVAL) => {}
+                }
+            }
+            Err(error) => {
+                let _ = child.start_kill();
+                let _ = time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+                let _ = drain_readers(stdout_reader, stderr_reader, command).await;
+                return Err(SyncError::NotRunnable {
+                    message: format!("could not poll {command}: {error}"),
+                });
+            }
+        }
+    }
+}
+
+/// Kills, reaps and drains a cancelled child, returning the error that
+/// cancellation reports.
+async fn cancel_child(
+    child: &mut Child,
+    stdout_reader: &mut JoinHandle<Result<(Vec<u8>, bool), io::Error>>,
+    stderr_reader: &mut JoinHandle<Result<(Vec<u8>, bool), io::Error>>,
+    remote_state_unknown: bool,
+    command: &'static str,
+) -> SyncError {
+    // `start_kill` is synchronous; the bounded wait below keeps
+    // this path finite even when a kill races with natural exit
+    // or the operating system refuses the signal.
+    let kill_error = child.start_kill().err();
+    let wait = time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+    let drained = drain_readers(stdout_reader, stderr_reader, command).await;
+    if let Some(message) = reap_failure(wait, kill_error, command) {
+        return SyncError::NotRunnable { message };
+    }
+    if let Err(error) = drained {
+        return error;
+    }
+    SyncError::Cancelled {
+        remote_state_unknown,
+    }
+}
+
+/// Why a cancelled child could not be reaped, with any kill failure; `None`
+/// when it was.
+fn reap_failure(
+    wait: Result<io::Result<ExitStatus>, Elapsed>,
+    kill_error: Option<io::Error>,
+    command: &'static str,
+) -> Option<String> {
+    let message = match wait {
+        Ok(Ok(_)) => return None,
+        Ok(Err(error)) => format!("could not reap cancelled {command}: {error}"),
+        Err(_) => format!(
+            "could not reap cancelled {command} within {} second(s)",
+            CHILD_REAP_TIMEOUT.as_secs()
+        ),
+    };
+    Some(match kill_error {
+        Some(error) => format!("{message}; could not request kill: {error}"),
+        None => message,
     })
 }
 
@@ -586,17 +638,36 @@ pub async fn execute_all_with_cancel(
         });
     }
     if !can_run_concurrently(transfers) {
-        let mut outcomes = Vec::with_capacity(transfers.len());
-        let mut remaining = contract::AGGREGATE_OUTPUT_CEILING_BYTES;
-        let output_ceiling = aggregate_stream_ceiling(transfers.len(), !verify.is_empty());
-        for transfer in transfers {
-            let mut outcome =
-                execute_with_cancel_limited(transfer, verify, cancellation, output_ceiling).await?;
-            cap_one_output(&mut outcome, &mut remaining);
-            outcomes.push(outcome);
-        }
-        return Ok(outcomes);
+        return execute_serially(transfers, verify, cancellation).await;
     }
+    execute_buffered(transfers, verify, concurrency, cancellation).await
+}
+
+/// Runs transfers one after another, stopping at the first error.
+async fn execute_serially(
+    transfers: &[Transfer],
+    verify: &[String],
+    cancellation: &SyncCancellation,
+) -> Result<Vec<TransferOutcome>, SyncError> {
+    let mut outcomes = Vec::with_capacity(transfers.len());
+    let mut remaining = contract::AGGREGATE_OUTPUT_CEILING_BYTES;
+    let output_ceiling = aggregate_stream_ceiling(transfers.len(), !verify.is_empty());
+    for transfer in transfers {
+        let mut outcome =
+            execute_with_cancel_limited(transfer, verify, cancellation, output_ceiling).await?;
+        cap_one_output(&mut outcome, &mut remaining);
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+/// Runs transfers concurrently, bounded by `concurrency`, in transfer order.
+async fn execute_buffered(
+    transfers: &[Transfer],
+    verify: &[String],
+    concurrency: usize,
+    cancellation: &SyncCancellation,
+) -> Result<Vec<TransferOutcome>, SyncError> {
     // `buffered` starts at most `concurrency` processes and yields in
     // transfer order. Consuming it incrementally applies the aggregate
     // budget before the next result is retained, instead of collecting an
@@ -683,16 +754,7 @@ fn prepare_local_destination(
             local.delete,
         )?;
     }
-    let local_parent_guarded = transfer
-        .local
-        .as_ref()
-        .is_some_and(|local| local.parent_guarded);
-    if !dry_run
-        && !transfer.destination_is_remote
-        && !transfer.destination.is_empty()
-        && (!local_push || transfer.mkpath)
-        && !local_parent_guarded
-    {
+    if needs_local_destination(transfer, dry_run, local_push) {
         // `std::fs` rather than `tokio::fs`: one `mkdir -p` before spawning a
         // process is not worth a filesystem feature on the tokio dependency.
         let destination_path = if local_push {
@@ -708,6 +770,20 @@ fn prepare_local_destination(
         )?));
     }
     Ok(None)
+}
+
+/// Whether this transfer's local destination must be created before rsync
+/// starts.
+fn needs_local_destination(transfer: &Transfer, dry_run: bool, local_push: bool) -> bool {
+    let local_parent_guarded = transfer
+        .local
+        .as_ref()
+        .is_some_and(|local| local.parent_guarded);
+    !dry_run
+        && !transfer.destination_is_remote
+        && !transfer.destination.is_empty()
+        && (!local_push || transfer.mkpath)
+        && !local_parent_guarded
 }
 
 async fn execute_with_cancel_limited(
@@ -753,40 +829,8 @@ async fn execute_with_cancel_limited(
 
     // A verify hook on a failed transfer would check a tree that is
     // knowingly incomplete, and report a second failure for the same cause.
-    if !dry_run
-        && !verify.is_empty()
-        && outcome.exit == 0
-        && !transfer.destination_is_remote
-        && !local_push
-    {
-        if cancellation.is_cancelled() {
-            return Err(SyncError::Cancelled {
-                remote_state_unknown: false,
-            });
-        }
-        match run_process(
-            verify,
-            Some(Path::new(&transfer.destination)),
-            cancellation,
-            false,
-            "verify",
-            output_ceiling,
-        )
-        .await
-        {
-            Ok(verified) => {
-                outcome.verify_exit = Some(verified.status.code().unwrap_or(-1));
-                outcome.truncated |= verified.truncated;
-            }
-            Err(SyncError::Cancelled {
-                remote_state_unknown,
-            }) => {
-                return Err(SyncError::Cancelled {
-                    remote_state_unknown,
-                });
-            }
-            Err(_) => outcome.verify_exit = Some(-1),
-        }
+    if should_verify(transfer, verify, &outcome, dry_run, local_push) {
+        run_verify_hook(transfer, verify, cancellation, output_ceiling, &mut outcome).await?;
     }
     if outcome.ok()
         && let Some(destination) = destination.as_mut()
@@ -795,3 +839,61 @@ async fn execute_with_cancel_limited(
     }
     Ok(outcome)
 }
+
+/// Whether the verify hook runs after this transfer.
+fn should_verify(
+    transfer: &Transfer,
+    verify: &[String],
+    outcome: &TransferOutcome,
+    dry_run: bool,
+    local_push: bool,
+) -> bool {
+    !dry_run
+        && !verify.is_empty()
+        && outcome.exit == 0
+        && !transfer.destination_is_remote
+        && !local_push
+}
+
+/// Runs the verify hook in a pulled destination and records its exit code.
+async fn run_verify_hook(
+    transfer: &Transfer,
+    verify: &[String],
+    cancellation: &SyncCancellation,
+    output_ceiling: usize,
+    outcome: &mut TransferOutcome,
+) -> Result<(), SyncError> {
+    if cancellation.is_cancelled() {
+        return Err(SyncError::Cancelled {
+            remote_state_unknown: false,
+        });
+    }
+    match run_process(
+        verify,
+        Some(Path::new(&transfer.destination)),
+        cancellation,
+        false,
+        "verify",
+        output_ceiling,
+    )
+    .await
+    {
+        Ok(verified) => {
+            outcome.verify_exit = Some(verified.status.code().unwrap_or(-1));
+            outcome.truncated |= verified.truncated;
+        }
+        Err(SyncError::Cancelled {
+            remote_state_unknown,
+        }) => {
+            return Err(SyncError::Cancelled {
+                remote_state_unknown,
+            });
+        }
+        Err(_) => outcome.verify_exit = Some(-1),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

@@ -26,7 +26,7 @@ use crate::state::{FaceError, Spacedeck};
 // ownership); they must not grow a second semantic model.
 use crate::state;
 use spacedeck::contract::ErrorCode;
-use spacedeck::jobs::JobClientError;
+use spacedeck::jobs::{JobClient, JobClientError};
 use spacedeck::ops::{
     GangWatchError, GangWatchSpec, ReadBounds, WatchControlId, WatchPolicy,
     WatchSurvivorCancellation, WatchWorkerExit,
@@ -34,9 +34,10 @@ use spacedeck::ops::{
 pub use spacedeck::ops::{
     GangWatchMember, GangWatchSnapshot, WatchEvent, WatchKind, WatchLifecycle,
 };
-use spacedeck::run::{RunAuthorityPin, RunId, RunPermitState, RunRecord};
+use spacedeck::run::{RunAuthorityPin, RunId, RunPermit, RunPermitState, RunRecord};
 use spacedeck::schedule::ResumeError;
 use spacedeck::sync::{Direction, SyncCancellation, Transfer};
+use spacedeck::token::{SubmissionMember, TokenAuthority};
 use spacedeck::{contract, launch, ops, paths, schedule, sync, transport};
 use std::fmt;
 use std::fmt::{Debug, Formatter};
@@ -1385,15 +1386,49 @@ pub async fn start(
     }
     let prepared = prepare(deck, &request).await?;
     revalidate_coordinated_binding(deck, prepared.run_binding.as_ref()).await?;
-    if !request.plan
-        && request.plan_token.is_none()
-        && let Some(existing) = deck
-            .watch_registry()
-            .existing(&request.control_id, prepared.kind, &prepared.fingerprint)
-            .map_err(registry_error)?
-    {
-        return Ok(WatchStartAnswer::Started(existing.started));
+    if let Some(existing) = existing_watch_start(deck, &request, &prepared)? {
+        return Ok(WatchStartAnswer::Started(existing));
     }
+    if let Some(plan) = gate_watch_start(deck, &request, &prepared)? {
+        return Ok(WatchStartAnswer::Plan(plan));
+    }
+    deck.watch_registry()
+        .start(
+            request.control_id,
+            prepared.kind,
+            prepared.fingerprint,
+            prepared.summary,
+            prepared.snapshot,
+            Some(prepared.runner),
+        )
+        .map(|admission| WatchStartAnswer::Started(admission.started))
+        .map_err(registry_error)
+}
+
+fn existing_watch_start(
+    deck: &Spacedeck,
+    request: &WatchStartRequest,
+    prepared: &PreparedWatch,
+) -> Result<Option<WatchStarted>, FaceError> {
+    if request.plan || request.plan_token.is_some() {
+        return Ok(None);
+    }
+    deck.watch_registry()
+        .existing(&request.control_id, prepared.kind, &prepared.fingerprint)
+        .map(|existing| existing.map(|admission| admission.started))
+        .map_err(registry_error)
+}
+
+fn gate_watch_start(
+    deck: &Spacedeck,
+    request: &WatchStartRequest,
+    prepared: &PreparedWatch,
+) -> Result<Option<PlanRequired>, FaceError> {
+    let run_id = prepared
+        .run_binding
+        .as_ref()
+        .and_then(|binding| binding.run_id.as_ref())
+        .map(RunId::as_str);
     let names: Vec<String> = prepared
         .hosts
         .iter()
@@ -1415,37 +1450,17 @@ pub async fn start(
                 "watch".to_owned(),
                 "gang".to_owned(),
                 request.gang_id.clone().unwrap_or_default(),
-                prepared
-                    .run_binding
-                    .as_ref()
-                    .and_then(|binding| binding.run_id.as_ref())
-                    .map_or_else(String::new, |run_id| run_id.as_str().to_owned()),
+                run_id.unwrap_or_default().to_owned(),
             ],
         },
         hosts: &names,
         payload: prepared.fingerprint.clone(),
         plan_only: false,
     };
-    if let Some(mut plan) = deck.gate_with_plan(&gate, request.plan)? {
-        plan.run_id = prepared
-            .run_binding
-            .as_ref()
-            .and_then(|binding| binding.run_id.as_ref())
-            .map(|run_id| run_id.as_str().to_owned());
-        return Ok(WatchStartAnswer::Plan(plan));
-    }
-    let started = deck
-        .watch_registry()
-        .start(
-            request.control_id,
-            prepared.kind,
-            prepared.fingerprint,
-            prepared.summary,
-            prepared.snapshot,
-            Some(prepared.runner),
-        )
-        .map_err(registry_error)?;
-    Ok(WatchStartAnswer::Started(started.started))
+    Ok(deck.gate_with_plan(&gate, request.plan)?.map(|mut plan| {
+        plan.run_id = run_id.map(ToOwned::to_owned);
+        plan
+    }))
 }
 
 /// Translates a registry failure into the common server error shape.
@@ -1710,10 +1725,6 @@ fn sync_watch_runner(
     })
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "coordinated and v1-only fallback selection must remain one ordered admission boundary"
-)]
 async fn prepare_gang(
     deck: &Spacedeck,
     request: &WatchStartRequest,
@@ -1754,168 +1765,204 @@ async fn prepare_gang(
     // Every read before approval — the snapshot, the run selection that
     // re-reads it, the authority pin — is one read under the deadline;
     // a host that stalls is an unavailable host.
-    let bounds = ReadBounds::of(deck.config());
-    let snapshot = if deck.token_authority().is_some() {
-        let (authority, _) = deck.require_run_authority()?;
-        match ops::snapshot_gang_watch_with_authority(
-            &client,
-            &authority,
-            deck.inventory().hosts(),
-            &hosts,
-            &spec,
-            bounds,
-        )
-        .await
-        {
-            Ok(snapshot) => {
-                let selected_run_id = snapshot.run_id.as_ref().ok_or_else(|| {
-                    FaceError::internal_with_data(
-                        "coordinated gang watch returned no run identity",
-                        Some(serde_json::json!({
-                            "code": ErrorCode::Internal,
-                            "run_error": {
-                                "schema": "spacedeck/run-error-v1",
-                                "kind": "run_identity_missing",
-                            },
-                        })),
-                    )
-                })?;
-                let selected = transport::within(
-                    &authority.locator,
-                    bounds.deadline,
-                    schedule::select_coordinated_run(
-                        &client,
-                        &authority,
-                        deck.inventory().hosts(),
-                        gang_id,
-                        Some(selected_run_id),
-                    ),
-                )
-                .await
-                .map_err(|error| state::coordinated_selection_error(&error))?;
-                if !snapshot_matches_run_record(&snapshot, &selected.record) {
-                    return Err(FaceError::refused_with_data(
-                        "gang membership changed while preparing watch approval; request a fresh plan",
-                        Some(serde_json::json!({
-                            "code": ErrorCode::InvalidArguments,
-                            "run_error": {
-                                "schema": "spacedeck/run-error-v1",
-                                "kind": "selection_changed",
-                                "run_id": selected_run_id.as_str(),
-                                "membership_changed": true,
-                            },
-                        })),
-                    ));
-                }
-                spec.run_id = Some(selected.record.run_id.clone());
-                let binding = CoordinatedWatchBinding {
-                    manifest_id: gang_id.to_owned(),
-                    run_id: Some(selected.record.run_id),
-                    authority_pin: selected.record.authority,
-                    catalog_run_ids: selected.run_ids,
-                };
-                if let Some(expected) = &request.snapshot
-                    && expected != &snapshot
-                {
-                    return Err(FaceError::refused(
-                        "gang snapshot changed since the request was prepared",
-                    ));
-                }
-                if let Some(policy) = request.on_worker_exit
-                    && policy != snapshot.policy
-                {
-                    return Err(FaceError::refused(
-                        "on_worker_exit does not match the stored gang policy",
-                    ));
-                }
-                let summary = format!(
-                    "watch gang {:?} run {} across {} member(s), policy {}",
-                    gang_id,
-                    selected_run_id.as_str(),
-                    snapshot.members.len(),
-                    snapshot.policy
-                );
-                let interval = Duration::from_secs(spec.interval_secs.max(1));
-                let runner =
-                    gang_watch_runner(deck.clone(), hosts.clone(), snapshot.clone(), interval);
-                return Ok(PreparedWatchParts {
-                    kind: WatchKind::Gang,
-                    on,
-                    hosts,
-                    snapshot: Some(snapshot),
-                    run_binding: Some(binding),
-                    transfer_bindings: Vec::new(),
-                    mkpath: None,
-                    runner,
-                    summary,
-                });
-            }
-            Err(GangWatchError::NoCoordinatedRun { .. }) if run_id.is_none() => {
-                // A name-only legacy watch is permitted only after the
-                // authority catalog proves there is no coordinated run.
-                let pin = transport::within(
-                    &authority.locator,
-                    bounds.deadline,
-                    client.measure_run_authority_pin(Some(&authority), deck.inventory().hosts()),
-                )
-                .await
-                .map_err(state::coordinated_job_client_error)?;
-                let binding = CoordinatedWatchBinding {
-                    manifest_id: gang_id.to_owned(),
-                    run_id: None,
-                    authority_pin: pin,
-                    catalog_run_ids: Vec::new(),
-                };
-                let snapshot = ops::snapshot_gang_watch(&client, &hosts, &spec, bounds)
-                    .await
-                    .map_err(core_gang_error)?;
-                if let Some(expected) = &request.snapshot
-                    && expected != &snapshot
-                {
-                    return Err(FaceError::refused(
-                        "gang snapshot changed since the request was prepared",
-                    ));
-                }
-                if let Some(policy) = request.on_worker_exit
-                    && policy != snapshot.policy
-                {
-                    return Err(FaceError::refused(
-                        "on_worker_exit does not match the stored gang policy",
-                    ));
-                }
-                let summary = format!(
-                    "watch legacy gang {:?} across {} member(s), policy {}",
-                    gang_id,
-                    snapshot.members.len(),
-                    snapshot.policy
-                );
-                let interval = Duration::from_secs(spec.interval_secs.max(1));
-                let runner =
-                    gang_watch_runner(deck.clone(), hosts.clone(), snapshot.clone(), interval);
-                return Ok(PreparedWatchParts {
-                    kind: WatchKind::Gang,
-                    on,
-                    hosts,
-                    snapshot: Some(snapshot),
-                    run_binding: Some(binding),
-                    transfer_bindings: Vec::new(),
-                    mkpath: None,
-                    runner,
-                    summary,
-                });
-            }
-            Err(error) => return Err(core_gang_error(error)),
-        }
-    } else {
-        if run_id.is_some() {
-            let _ = deck.require_run_authority()?;
-        }
-        ops::snapshot_gang_watch(&client, &hosts, &spec, bounds)
-            .await
-            .map_err(core_gang_error)?
+    let reads = GangWatchReads {
+        deck,
+        request,
+        client: &client,
+        hosts: &hosts,
+        gang_id,
+        bounds: ReadBounds::of(deck.config()),
     };
+    let (snapshot, run_binding, summary) = if deck.token_authority().is_some() {
+        gang_parts_under_authority(&reads, run_id.is_none(), &mut spec).await?
+    } else {
+        gang_parts_without_authority(&reads, run_id.is_some(), &spec).await?
+    };
+    let interval = Duration::from_secs(spec.interval_secs.max(1));
+    let runner = gang_watch_runner(deck.clone(), hosts.clone(), snapshot.clone(), interval);
+    Ok(PreparedWatchParts {
+        kind: WatchKind::Gang,
+        on,
+        hosts,
+        snapshot: Some(snapshot),
+        run_binding,
+        transfer_bindings: Vec::new(),
+        mkpath: None,
+        runner,
+        summary,
+    })
+}
+
+/// What every gang-watch preparation path reads from.
+struct GangWatchReads<'a> {
+    deck: &'a Spacedeck,
+    request: &'a WatchStartRequest,
+    client: &'a JobClient<'a>,
+    hosts: &'a [spacedeck::Host],
+    gang_id: &'a str,
+    bounds: ReadBounds,
+}
+
+/// The approval snapshot, its run binding when an authority vouches for it,
+/// and the plan summary of one prepared gang watch.
+type GangWatchParts = (GangWatchSnapshot, Option<CoordinatedWatchBinding>, String);
+
+/// A gang watch under a configured run authority: the coordinated run when
+/// the catalog has one, else the name-only legacy watch the catalog permits.
+async fn gang_parts_under_authority(
+    reads: &GangWatchReads<'_>,
+    name_only: bool,
+    spec: &mut GangWatchSpec,
+) -> Result<GangWatchParts, FaceError> {
+    let (authority, _) = reads.deck.require_run_authority()?;
+    match ops::snapshot_gang_watch_with_authority(
+        reads.client,
+        &authority,
+        reads.deck.inventory().hosts(),
+        reads.hosts,
+        spec,
+        reads.bounds,
+    )
+    .await
+    {
+        Ok(snapshot) => coordinated_gang_parts(reads, &authority, snapshot, spec).await,
+        Err(GangWatchError::NoCoordinatedRun { .. }) if name_only => {
+            legacy_gang_parts_under_authority(reads, &authority, spec).await
+        }
+        Err(error) => Err(core_gang_error(error)),
+    }
+}
+
+/// A name-only legacy gang watch, bound to the authority whose empty catalog
+/// permits it.
+async fn legacy_gang_parts_under_authority(
+    reads: &GangWatchReads<'_>,
+    authority: &TokenAuthority,
+    spec: &GangWatchSpec,
+) -> Result<GangWatchParts, FaceError> {
+    // A name-only legacy watch is permitted only after the
+    // authority catalog proves there is no coordinated run.
+    let pin = transport::within(
+        &authority.locator,
+        reads.bounds.deadline,
+        reads
+            .client
+            .measure_run_authority_pin(Some(authority), reads.deck.inventory().hosts()),
+    )
+    .await
+    .map_err(state::coordinated_job_client_error)?;
+    let binding = CoordinatedWatchBinding {
+        manifest_id: reads.gang_id.to_owned(),
+        run_id: None,
+        authority_pin: pin,
+        catalog_run_ids: Vec::new(),
+    };
+    let (snapshot, summary) = legacy_gang_parts(reads, spec).await?;
+    Ok((snapshot, Some(binding), summary))
+}
+
+/// The coordinated run a snapshot belongs to, bound to its authority pin.
+async fn coordinated_gang_parts(
+    reads: &GangWatchReads<'_>,
+    authority: &TokenAuthority,
+    snapshot: GangWatchSnapshot,
+    spec: &mut GangWatchSpec,
+) -> Result<GangWatchParts, FaceError> {
+    let selected_run_id = snapshot.run_id.as_ref().ok_or_else(|| {
+        FaceError::internal_with_data(
+            "coordinated gang watch returned no run identity",
+            Some(serde_json::json!({
+                "code": ErrorCode::Internal,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "run_identity_missing",
+                },
+            })),
+        )
+    })?;
+    let selected = transport::within(
+        &authority.locator,
+        reads.bounds.deadline,
+        schedule::select_coordinated_run(
+            reads.client,
+            authority,
+            reads.deck.inventory().hosts(),
+            reads.gang_id,
+            Some(selected_run_id),
+        ),
+    )
+    .await
+    .map_err(|error| state::coordinated_selection_error(&error))?;
+    if !snapshot_matches_run_record(&snapshot, &selected.record) {
+        return Err(FaceError::refused_with_data(
+            "gang membership changed while preparing watch approval; request a fresh plan",
+            Some(serde_json::json!({
+                "code": ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "selection_changed",
+                    "run_id": selected_run_id.as_str(),
+                    "membership_changed": true,
+                },
+            })),
+        ));
+    }
+    spec.run_id = Some(selected.record.run_id.clone());
+    let binding = CoordinatedWatchBinding {
+        manifest_id: reads.gang_id.to_owned(),
+        run_id: Some(selected.record.run_id),
+        authority_pin: selected.record.authority,
+        catalog_run_ids: selected.run_ids,
+    };
+    refuse_changed_gang_request(reads.request, &snapshot)?;
+    let summary = format!(
+        "watch gang {:?} run {} across {} member(s), policy {}",
+        reads.gang_id,
+        selected_run_id.as_str(),
+        snapshot.members.len(),
+        snapshot.policy
+    );
+    Ok((snapshot, Some(binding), summary))
+}
+
+/// A gang watch on a server with no run authority, which can only be legacy.
+async fn gang_parts_without_authority(
+    reads: &GangWatchReads<'_>,
+    run_selected: bool,
+    spec: &GangWatchSpec,
+) -> Result<GangWatchParts, FaceError> {
+    if run_selected {
+        let _ = reads.deck.require_run_authority()?;
+    }
+    let (snapshot, summary) = legacy_gang_parts(reads, spec).await?;
+    Ok((snapshot, None, summary))
+}
+
+/// The name-path snapshot of a legacy gang and its plan summary.
+async fn legacy_gang_parts(
+    reads: &GangWatchReads<'_>,
+    spec: &GangWatchSpec,
+) -> Result<(GangWatchSnapshot, String), FaceError> {
+    let snapshot = ops::snapshot_gang_watch(reads.client, reads.hosts, spec, reads.bounds)
+        .await
+        .map_err(core_gang_error)?;
+    refuse_changed_gang_request(reads.request, &snapshot)?;
+    let summary = format!(
+        "watch legacy gang {:?} across {} member(s), policy {}",
+        reads.gang_id,
+        snapshot.members.len(),
+        snapshot.policy
+    );
+    Ok((snapshot, summary))
+}
+
+/// Refuses a request whose prepared snapshot or exit policy no longer matches.
+fn refuse_changed_gang_request(
+    request: &WatchStartRequest,
+    snapshot: &GangWatchSnapshot,
+) -> Result<(), FaceError> {
     if let Some(expected) = &request.snapshot
-        && expected != &snapshot
+        && expected != snapshot
     {
         return Err(FaceError::refused(
             "gang snapshot changed since the request was prepared",
@@ -1928,25 +1975,7 @@ async fn prepare_gang(
             "on_worker_exit does not match the stored gang policy",
         ));
     }
-    let summary = format!(
-        "watch legacy gang {:?} across {} member(s), policy {}",
-        gang_id,
-        snapshot.members.len(),
-        snapshot.policy
-    );
-    let interval = Duration::from_secs(spec.interval_secs.max(1));
-    let runner = gang_watch_runner(deck.clone(), hosts.clone(), snapshot.clone(), interval);
-    Ok(PreparedWatchParts {
-        kind: WatchKind::Gang,
-        on,
-        hosts,
-        snapshot: Some(snapshot),
-        run_binding: None,
-        transfer_bindings: Vec::new(),
-        mkpath: None,
-        runner,
-        summary,
-    })
+    Ok(())
 }
 
 fn snapshot_matches_run_record(snapshot: &GangWatchSnapshot, record: &RunRecord) -> bool {
@@ -1960,31 +1989,50 @@ fn snapshot_matches_run_record(snapshot: &GangWatchSnapshot, record: &RunRecord)
     // elasticity has not placed yet. The approval snapshot contains exactly
     // the admitted permits; requiring one snapshot member for every run member
     // incorrectly rejects valid partially placed gangs.
-    record.members.iter().all(|member| {
-        member.id == format!("gang-rank:{}", member.ordinal)
-            && match record
-                .permits
-                .iter()
-                .find(|permit| permit.member_id == member.id)
-            {
-                Some(permit) => member.host.as_deref() == Some(permit.host.as_str()),
-                None => member.host.is_none(),
-            }
-    }) && record.permits.iter().all(|permit| {
-        let Some(member) = record
-            .members
+    record
+        .members
+        .iter()
+        .all(|member| member_matches_its_permit(record, member))
+        && record
+            .permits
             .iter()
-            .find(|member| member.id == permit.member_id)
-        else {
-            return false;
-        };
-        permit.state != RunPermitState::Reserved
-            && snapshot.members.iter().any(|observed| {
-                observed.rank == Some(member.ordinal)
-                    && observed.host == permit.host
-                    && observed.job_id == permit.job_id
-            })
-    })
+            .all(|permit| permit_is_observed(snapshot, record, permit))
+}
+
+/// Whether a run member is the gang rank it claims and sits where its permit
+/// placed it, or nowhere when it has no permit.
+fn member_matches_its_permit(record: &RunRecord, member: &SubmissionMember) -> bool {
+    member.id == format!("gang-rank:{}", member.ordinal)
+        && match record
+            .permits
+            .iter()
+            .find(|permit| permit.member_id == member.id)
+        {
+            Some(permit) => member.host.as_deref() == Some(permit.host.as_str()),
+            None => member.host.is_none(),
+        }
+}
+
+/// Whether an admitted permit belongs to a run member the snapshot observed
+/// on the permit's host under the permit's job.
+fn permit_is_observed(
+    snapshot: &GangWatchSnapshot,
+    record: &RunRecord,
+    permit: &RunPermit,
+) -> bool {
+    let Some(member) = record
+        .members
+        .iter()
+        .find(|member| member.id == permit.member_id)
+    else {
+        return false;
+    };
+    permit.state != RunPermitState::Reserved
+        && snapshot.members.iter().any(|observed| {
+            observed.rank == Some(member.ordinal)
+                && observed.host == permit.host
+                && observed.job_id == permit.job_id
+        })
 }
 
 async fn revalidate_coordinated_binding(
@@ -1994,6 +2042,24 @@ async fn revalidate_coordinated_binding(
     let Some(binding) = binding else {
         return Ok(());
     };
+    let (authority_changed, catalog_changed, identity_changed) =
+        coordinated_binding_changes(deck, binding).await?;
+    if authority_changed || catalog_changed || identity_changed {
+        return Err(selection_changed_refusal(
+            binding,
+            authority_changed,
+            catalog_changed,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the authority pin, the run catalog or the run identity a binding
+/// was approved against has changed since, in that order.
+async fn coordinated_binding_changes(
+    deck: &Spacedeck,
+    binding: &CoordinatedWatchBinding,
+) -> Result<(bool, bool, bool), FaceError> {
     let (authority, _) = deck.require_run_authority()?;
     let client = deck.job_client();
     // The same deadline as preparation: approval must not wait on a host
@@ -2011,17 +2077,17 @@ async fn revalidate_coordinated_binding(
         ),
     )
     .await;
-    let (authority_changed, catalog_changed, identity_changed) = match selected {
+    match selected {
         Ok(selected) => {
             let identity_changed = binding
                 .run_id
                 .as_ref()
                 .is_none_or(|run_id| selected.record.run_id.as_str() != run_id.as_str());
-            (
+            Ok((
                 selected.record.authority != binding.authority_pin,
                 selected.run_ids != binding.catalog_run_ids,
                 identity_changed,
-            )
+            ))
         }
         Err(ResumeError::LegacyPlacementRefused { .. }) if binding.run_id.is_none() => {
             let latest_pin = transport::within(
@@ -2031,30 +2097,35 @@ async fn revalidate_coordinated_binding(
             )
             .await
             .map_err(state::coordinated_job_client_error)?;
-            (
+            Ok((
                 latest_pin != binding.authority_pin,
                 !binding.catalog_run_ids.is_empty(),
                 false,
-            )
+            ))
         }
-        Err(error) => return Err(state::coordinated_selection_error(&error)),
-    };
-    if authority_changed || catalog_changed || identity_changed {
-        return Err(FaceError::refused_with_data(
-            "the coordinated gang run authority or catalog changed while preparing watch approval",
-            Some(serde_json::json!({
-                "code": ErrorCode::InvalidArguments,
-                "run_error": {
-                    "schema": "spacedeck/run-error-v1",
-                    "kind": "selection_changed",
-                    "run_id": binding.run_id.as_ref().map(RunId::as_str),
-                    "authority_changed": authority_changed,
-                    "catalog_changed": catalog_changed,
-                },
-            })),
-        ));
+        Err(error) => Err(state::coordinated_selection_error(&error)),
     }
-    Ok(())
+}
+
+/// The refusal for a binding whose authority, catalog or identity changed.
+fn selection_changed_refusal(
+    binding: &CoordinatedWatchBinding,
+    authority_changed: bool,
+    catalog_changed: bool,
+) -> FaceError {
+    FaceError::refused_with_data(
+        "the coordinated gang run authority or catalog changed while preparing watch approval",
+        Some(serde_json::json!({
+            "code": ErrorCode::InvalidArguments,
+            "run_error": {
+                "schema": "spacedeck/run-error-v1",
+                "kind": "selection_changed",
+                "run_id": binding.run_id.as_ref().map(RunId::as_str),
+                "authority_changed": authority_changed,
+                "catalog_changed": catalog_changed,
+            },
+        })),
+    )
 }
 
 fn gang_watch_runner(
@@ -2170,16 +2241,290 @@ mod tests {
     use super::*;
     use spacedeck::manifest::ManifestKind;
     use spacedeck::ops::{GangWatchError, WatchPolicy, WatchWorkerExit};
-    use spacedeck::run;
+    use spacedeck::plan::PlanStore;
     use spacedeck::run::{
         RunAuthorityPin, RunBackend, RunId, RunPermit, RunPermitState, RunRecord,
     };
-    use spacedeck::token::{SubmissionMember, SubmissionOptions};
-    use std::{str, thread};
+    use spacedeck::ssh::{SshConfigFile, SshTransport};
+    use spacedeck::token::{SubmissionMember, SubmissionOptions, TokenAuthority};
+    use spacedeck::{HostTransport, Inventory, run};
+    use spacedeck_test_support::ScratchDir;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::{fs, str, thread};
     use tokio::time;
 
     fn fingerprint(name: &str) -> serde_json::Value {
         serde_json::json!({"name": name})
+    }
+
+    fn watch_request(kind: WatchKind, control_id: &str) -> WatchStartRequest {
+        WatchStartRequest {
+            control_id: control_id.to_owned(),
+            kind,
+            profile: None,
+            gang_id: None,
+            run_id: None,
+            hosts: None,
+            grace_secs: None,
+            interval_secs: None,
+            on_worker_exit: None,
+            plan: false,
+            plan_token: None,
+            snapshot: None,
+        }
+    }
+
+    fn local_authority_watch_deck(label: &str) -> (ScratchDir, Spacedeck) {
+        let scratch = ScratchDir::new(label);
+        let machine_id = fs::read_to_string("/etc/machine-id")
+            .expect("local authority fixture needs /etc/machine-id")
+            .trim()
+            .to_owned();
+        let authority_root = scratch.join("authority-state");
+        let physical_root = authority_root.join(&machine_id);
+        fs::create_dir_all(&physical_root).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&authority_root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&physical_root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let inventory_text = format!(
+            "[hosts.authority]\nlocal = true\npeer_addr = \"127.0.0.1\"\nstate_root = {:?}\n",
+            authority_root.to_string_lossy()
+        );
+        let (mut config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
+        config.token_authority = Some(
+            TokenAuthority::try_new("authority", machine_id, format!("watch-{label}")).unwrap(),
+        );
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(HostTransport::from_ssh(SshTransport::new(
+                SshConfigFile::default(),
+                "spacedeck-fixture".to_owned(),
+            ))),
+            PlanStore::at(scratch.join("plans")),
+            None,
+            None,
+            None,
+        );
+        (scratch, deck)
+    }
+
+    async fn start_confirmed_sync_watch(
+        scratch: &ScratchDir,
+    ) -> (Spacedeck, WatchStartRequest, WatchStarted) {
+        let source = scratch.join("absent-source");
+        let text = format!(
+            r#"
+[limits]
+autoconfirm_max_hosts = 0
+
+[hosts.fixture]
+addr = "watch-fixture.invalid"
+
+[sync.fixture]
+direction = "push"
+sources = [{source:?}]
+to = "@all:/tmp/watch-fixture"
+"#
+        );
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        let deck = Spacedeck::new(
+            config,
+            inventory,
+            SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+            PlanStore::at(scratch.join("plans")),
+            None,
+            None,
+        );
+        let mut request = self::watch_request(WatchKind::Sync, "control-id-00000001");
+        request.profile = Some("fixture".to_owned());
+        let WatchStartAnswer::Plan(plan) = super::start(&deck, request.clone()).await.unwrap()
+        else {
+            panic!("a new watch above the automatic confirmation limit must require a plan");
+        };
+        request.plan_token = Some(plan.plan_token);
+        let WatchStartAnswer::Started(started) =
+            super::start(&deck, request.clone()).await.unwrap()
+        else {
+            panic!("a confirmed watch must start");
+        };
+        assert!(!started.idempotent);
+        (deck, request, started)
+    }
+
+    #[tokio::test]
+    async fn watch_start_retries_the_existing_operation_without_a_plan_token() {
+        let scratch = ScratchDir::new("watch-start-retry");
+        let (deck, mut request, first) = self::start_confirmed_sync_watch(&scratch).await;
+        request.plan_token = None;
+
+        let WatchStartAnswer::Started(retry) = super::start(&deck, request).await.unwrap() else {
+            panic!("a tokenless retry must return the existing operation without a new plan");
+        };
+        assert_eq!(retry.operation_id, first.operation_id);
+        assert!(retry.idempotent);
+    }
+
+    #[tokio::test]
+    async fn watch_start_rejects_a_spent_plan_token_for_an_existing_operation() {
+        let scratch = ScratchDir::new("watch-start-spent-token");
+        let (deck, request, _) = self::start_confirmed_sync_watch(&scratch).await;
+
+        let error = super::start(&deck, request)
+            .await
+            .expect_err("a spent token must be refused even when the same watch already exists");
+        assert_eq!(error.code, ErrorCode::PlanRefused);
+    }
+
+    #[test]
+    fn existing_start_returns_none_for_unseen_control_id() {
+        let state = RegistryState {
+            active: HashMap::new(),
+            by_control: HashMap::new(),
+            terminal: VecDeque::new(),
+        };
+        assert!(
+            existing_start(
+                &state,
+                "control-id-00000001",
+                WatchKind::Sync,
+                &fingerprint("x")
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn existing_start_reuses_matching_request_and_rejects_fingerprint_mismatch() {
+        let operation = Arc::new(Operation::new(
+            "operation-1".to_owned(),
+            WatchKind::Sync,
+            "control-id-00000001".to_owned(),
+            fingerprint("same"),
+            "sync summary".to_owned(),
+            None,
+        ));
+        let state = RegistryState {
+            active: HashMap::new(),
+            by_control: HashMap::from([(
+                "control-id-00000001".to_owned(),
+                "operation-1".to_owned(),
+            )]),
+            terminal: VecDeque::from([operation]),
+        };
+        let reused = existing_start(
+            &state,
+            "control-id-00000001",
+            WatchKind::Sync,
+            &fingerprint("same"),
+        )
+        .unwrap()
+        .expect("same start should be idempotent");
+        assert!(!reused.newly_admitted);
+        assert_eq!(reused.started.operation_id, "operation-1");
+        assert!(matches!(
+            existing_start(
+                &state,
+                "control-id-00000001",
+                WatchKind::Sync,
+                &fingerprint("different"),
+            ),
+            Err(WatchError::ControlConflict)
+        ));
+    }
+
+    #[test]
+    fn watch_request_validation_rejects_sync_run_selector_and_bad_control() {
+        let mut request = watch_request(WatchKind::Sync, "control-id-00000001");
+        request.run_id = Some("a".repeat(64));
+        assert!(validate_watch_request(&request).is_err());
+
+        request.run_id = None;
+        request.control_id = "bad".to_owned();
+        assert!(validate_watch_request(&request).is_err());
+    }
+
+    #[test]
+    fn prepared_fingerprint_keeps_request_and_run_binding_authority() {
+        let request = watch_request(WatchKind::Gang, "control-id-00000001");
+        let run_id = RunId::parse("a".repeat(64)).unwrap();
+        let authority_pin = RunAuthorityPin {
+            namespace: "test".to_owned(),
+            locator: "locator".to_owned(),
+            endpoint: "endpoint".to_owned(),
+            backend: RunBackend::Local,
+            machine_id: "machine".to_owned(),
+            physical_state_root: "/state".to_owned(),
+            execution_uid: 1,
+            transport_identity_digest: "0".repeat(64),
+        };
+        let parts = PreparedWatchParts {
+            kind: WatchKind::Gang,
+            on: "all".to_owned(),
+            hosts: Vec::new(),
+            snapshot: None,
+            run_binding: Some(CoordinatedWatchBinding {
+                manifest_id: "gang".to_owned(),
+                run_id: Some(run_id.clone()),
+                authority_pin: authority_pin.clone(),
+                catalog_run_ids: vec![run_id.clone()],
+            }),
+            transfer_bindings: Vec::new(),
+            mkpath: None,
+            runner: Box::new(|_| {
+                Box::pin(async {
+                    WatchRunOutcome::Completed {
+                        summary: "done".to_owned(),
+                    }
+                })
+            }),
+            summary: "gang".to_owned(),
+        };
+        let value = prepared_fingerprint(&request, &parts).unwrap();
+        assert_eq!(value["control_id"], "control-id-00000001");
+        assert_eq!(value["run_id"], run_id.as_str());
+        assert_eq!(
+            value["authority"],
+            serde_json::to_value(authority_pin).unwrap()
+        );
+        assert_eq!(
+            value["catalog_run_ids"],
+            serde_json::json!([run_id.as_str()])
+        );
+    }
+
+    #[test]
+    fn add_run_binding_fingerprint_records_authority_and_catalog_ids() {
+        let run_id = RunId::parse("b".repeat(64)).unwrap();
+        let binding = CoordinatedWatchBinding {
+            manifest_id: "gang".to_owned(),
+            run_id: Some(run_id.clone()),
+            authority_pin: RunAuthorityPin {
+                namespace: "test".to_owned(),
+                locator: "locator".to_owned(),
+                endpoint: "endpoint".to_owned(),
+                backend: RunBackend::Local,
+                machine_id: "machine".to_owned(),
+                physical_state_root: "/state".to_owned(),
+                execution_uid: 1,
+                transport_identity_digest: "0".repeat(64),
+            },
+            catalog_run_ids: vec![run_id.clone()],
+        };
+        let mut value = serde_json::Map::new();
+        add_run_binding_fingerprint(&mut value, &binding);
+        assert_eq!(
+            value["authority"],
+            serde_json::to_value(binding.authority_pin).unwrap()
+        );
+        assert_eq!(
+            value["catalog_run_ids"],
+            serde_json::json!([run_id.as_str()])
+        );
     }
 
     #[test]
@@ -2205,9 +2550,261 @@ mod tests {
     }
 
     #[test]
+    fn gang_watch_errors_keep_their_code_and_run_context() {
+        let missing = core_gang_error(GangWatchError::NotFound {
+            gang_id: "sweep".to_owned(),
+        });
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        assert_eq!(
+            missing.message,
+            "no stored gang manifest \"sweep\" on the requested hosts"
+        );
+
+        let run_id = RunId::parse("e".repeat(64)).unwrap();
+        let unknown = core_gang_error(GangWatchError::Polling(JobClientError::RunNotFound {
+            manifest_id: "sweep".to_owned(),
+            run_id: run_id.to_string(),
+        }));
+        assert_eq!(unknown.kind, state::FaceErrorKind::Refused);
+        let data = unknown.data.expect("typed unknown-run data");
+        assert_eq!(data["code"], "not_found");
+        assert_eq!(data["run_error"]["kind"], "unknown_run");
+        assert_eq!(data["run_error"]["run_id"], run_id.as_str());
+
+        let empty = core_gang_error(GangWatchError::EmptyMembership {
+            gang_id: "sweep".to_owned(),
+        });
+        assert_eq!(empty.kind, state::FaceErrorKind::Refused);
+        assert_eq!(
+            empty.message,
+            "gang \"sweep\" has no retained member records"
+        );
+    }
+
+    fn gang_snapshot(policy: WatchPolicy) -> GangWatchSnapshot {
+        GangWatchSnapshot {
+            manifest_id: "sweep".to_owned(),
+            run_id: None,
+            found_on: "h1".to_owned(),
+            members: vec![GangWatchMember {
+                job_id: "sd-01JTESTTESTTESTTESTTESTTAB".to_owned(),
+                host: "h1".to_owned(),
+                rank: Some(0),
+            }],
+            policy,
+            grace_secs: 10,
+        }
+    }
+
+    /// A confirmation is for the gang the plan showed: a member set or exit
+    /// policy that differs from the stored one is refused, not adopted.
+    #[test]
+    fn a_gang_request_that_no_longer_matches_the_stored_gang_is_refused() {
+        let stored = gang_snapshot(WatchPolicy::Kill);
+        let mut request = watch_request(WatchKind::Gang, "control-id-00000001");
+        assert!(refuse_changed_gang_request(&request, &stored).is_ok());
+
+        request.snapshot = Some(stored.clone());
+        request.on_worker_exit = Some(WatchPolicy::Kill);
+        assert!(refuse_changed_gang_request(&request, &stored).is_ok());
+
+        request.on_worker_exit = Some(WatchPolicy::Notify);
+        let policy = refuse_changed_gang_request(&request, &stored).unwrap_err();
+        assert_eq!(
+            policy.message,
+            "on_worker_exit does not match the stored gang policy"
+        );
+
+        let mut shrunk = stored.clone();
+        shrunk.members.clear();
+        request.snapshot = Some(shrunk);
+        let changed = refuse_changed_gang_request(&request, &stored).unwrap_err();
+        assert_eq!(
+            changed.message,
+            "gang snapshot changed since the request was prepared"
+        );
+    }
+
+    /// A gang watch that names a run is refused before any host is read when
+    /// the selector is malformed or this server has no run authority.
+    #[tokio::test]
+    async fn a_gang_watch_run_selector_is_refused_before_any_read() {
+        let scratch = ScratchDir::new("watch-gang-selector");
+        let (config, inventory) =
+            Inventory::from_toml("[hosts.fixture]\naddr = \"watch-fixture.invalid\"\n").unwrap();
+        let deck = Spacedeck::new(
+            config,
+            inventory,
+            SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+            PlanStore::at(scratch.join("plans")),
+            None,
+            None,
+        );
+        let mut request = self::watch_request(WatchKind::Gang, "control-id-00000001");
+        request.gang_id = Some("sweep".to_owned());
+
+        request.run_id = Some("not-a-run-id".to_owned());
+        let Err(malformed) = super::start(&deck, request.clone()).await else {
+            panic!("a malformed run selector started a watch");
+        };
+        assert!(
+            malformed
+                .message
+                .starts_with("invalid coordinated run_id: "),
+            "{}",
+            malformed.message
+        );
+        let data = malformed.data.expect("typed selector refusal");
+        assert_eq!(data["code"], "invalid_arguments");
+        assert_eq!(data["run_error"]["kind"], "invalid_run_id");
+
+        request.run_id = Some("e".repeat(64));
+        let Err(unowned) = super::start(&deck, request).await else {
+            panic!("a run was selected without a run authority");
+        };
+        assert_eq!(unowned.kind, state::FaceErrorKind::Refused);
+        let data = unowned.data.expect("typed authority refusal");
+        assert_eq!(data["run_error"]["schema"], "spacedeck/run-error-v1");
+    }
+
+    #[tokio::test]
+    async fn a_coordinated_watch_binding_cannot_be_revalidated_without_authority() {
+        let scratch = ScratchDir::new("watch-binding-without-authority");
+        let (config, inventory) =
+            Inventory::from_toml("[hosts.fixture]\naddr = \"watch-fixture.invalid\"\n").unwrap();
+        let deck = Spacedeck::new(
+            config,
+            inventory,
+            SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+            PlanStore::at(scratch.join("plans")),
+            None,
+            None,
+        );
+        let binding = CoordinatedWatchBinding {
+            manifest_id: "sweep".to_owned(),
+            run_id: Some(RunId::parse("a".repeat(64)).unwrap()),
+            authority_pin: RunAuthorityPin {
+                namespace: "test".to_owned(),
+                locator: "locator".to_owned(),
+                endpoint: "endpoint".to_owned(),
+                backend: RunBackend::Local,
+                machine_id: "machine".to_owned(),
+                physical_state_root: "/state".to_owned(),
+                execution_uid: 1,
+                transport_identity_digest: "0".repeat(64),
+            },
+            catalog_run_ids: Vec::new(),
+        };
+
+        let error = revalidate_coordinated_binding(&deck, Some(&binding))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, state::FaceErrorKind::Refused);
+        assert!(
+            error.message.contains("token_authority"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinated_watch_revalidation_detects_authority_or_catalog_changes() {
+        let (_scratch, deck) = local_authority_watch_deck("watch-binding-changes");
+        let authority = deck.token_authority().unwrap();
+        let client = deck.job_client();
+        let pin = client
+            .measure_run_authority_pin(Some(&authority), deck.inventory().hosts())
+            .await
+            .unwrap();
+        let run_id = RunId::parse("b".repeat(64)).unwrap();
+
+        let mut stale_authority = CoordinatedWatchBinding {
+            manifest_id: "sweep".to_owned(),
+            run_id: None,
+            authority_pin: pin.clone(),
+            catalog_run_ids: Vec::new(),
+        };
+        stale_authority.authority_pin.namespace.push_str("-stale");
+        let authority_error = revalidate_coordinated_binding(&deck, Some(&stale_authority))
+            .await
+            .unwrap_err();
+        let authority_data = authority_error.data.unwrap();
+        assert_eq!(authority_data["run_error"]["authority_changed"], true);
+        assert_eq!(authority_data["run_error"]["catalog_changed"], false);
+
+        let stale_catalog = CoordinatedWatchBinding {
+            manifest_id: "sweep".to_owned(),
+            run_id: None,
+            authority_pin: pin,
+            catalog_run_ids: vec![run_id],
+        };
+        let catalog_error = revalidate_coordinated_binding(&deck, Some(&stale_catalog))
+            .await
+            .unwrap_err();
+        let catalog_data = catalog_error.data.unwrap();
+        assert_eq!(catalog_data["run_error"]["authority_changed"], false);
+        assert_eq!(catalog_data["run_error"]["catalog_changed"], true);
+    }
+
+    /// What a runner reports when it ends is what its owner reads back: a
+    /// completion with its summary as an event, a failure with its error.
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_outcome_becomes_the_operations_terminal_state() {
+        let registry = WatchRegistry::new(2);
+        let ending = |outcome: WatchRunOutcome| -> WatchRunner {
+            Box::new(move |_context| Box::pin(async move { outcome }))
+        };
+        let start = |control: &str, outcome: WatchRunOutcome| {
+            registry
+                .start(
+                    control.to_owned(),
+                    WatchKind::Sync,
+                    fingerprint(control),
+                    "sync".to_owned(),
+                    None,
+                    Some(ending(outcome)),
+                )
+                .unwrap()
+                .started
+        };
+        let done = start(
+            "caller-one-000000",
+            WatchRunOutcome::Completed {
+                summary: "copied 3 files".to_owned(),
+            },
+        );
+        let failed = start(
+            "caller-two-000000",
+            WatchRunOutcome::Failed {
+                error: "rsync died".to_owned(),
+            },
+        );
+        time::sleep(Duration::from_millis(1)).await;
+
+        let status = registry
+            .status(&done.operation_id, "caller-one-000000", 0)
+            .unwrap();
+        assert_eq!(status.state, WatchState::Completed);
+        assert_eq!(status.error, None);
+        assert!(
+            status
+                .events
+                .iter()
+                .any(|event| event.kind == "completed" && event.text == "copied 3 files"),
+            "{:?}",
+            status.events
+        );
+        let status = registry
+            .status(&failed.operation_id, "caller-two-000000", 0)
+            .unwrap();
+        assert_eq!(status.state, WatchState::Failed);
+        assert_eq!(status.error.as_deref(), Some("rsync died"));
+    }
+
+    #[test]
     fn coordinated_snapshot_matches_admitted_permits_with_unplaced_ranks() {
         let run_id = RunId::parse("a".repeat(64)).unwrap();
-        let record = RunRecord {
+        let mut record = RunRecord {
             schema: run::RUN_RECORD_VERSION.to_owned(),
             run_id: run_id.clone(),
             revision: 1,
@@ -2260,7 +2857,7 @@ mod tests {
                 state: RunPermitState::Submitted,
             }],
         };
-        let snapshot = GangWatchSnapshot {
+        let mut snapshot = GangWatchSnapshot {
             manifest_id: "elastic-gang".to_owned(),
             run_id: Some(run_id),
             found_on: "authority".to_owned(),
@@ -2275,7 +2872,30 @@ mod tests {
 
         assert!(snapshot_matches_run_record(&snapshot, &record));
 
-        let mut omitted_permit = snapshot;
+        // The unplaced rank still has to be a real gang rank with no host.
+        // The admitted permit remains valid, isolating this from observation.
+        record.members[1].id = "not-a-gang-rank".to_owned();
+        assert!(!snapshot_matches_run_record(&snapshot, &record));
+        record.members[1].id = "gang-rank:1".to_owned();
+
+        // A member's host must agree with its permit even when the snapshot
+        // correctly observes that permit.
+        record.members[0].host = Some("h2".to_owned());
+        assert!(!snapshot_matches_run_record(&snapshot, &record));
+        record.members[0].host = Some("h1".to_owned());
+
+        // The observed worker must match all three permit facts independently.
+        snapshot.members[0].rank = Some(1);
+        assert!(!snapshot_matches_run_record(&snapshot, &record));
+        snapshot.members[0].rank = Some(0);
+        snapshot.members[0].host = "h2".to_owned();
+        assert!(!snapshot_matches_run_record(&snapshot, &record));
+        snapshot.members[0].host = "h1".to_owned();
+        snapshot.members[0].job_id = "other-job".to_owned();
+        assert!(!snapshot_matches_run_record(&snapshot, &record));
+        snapshot.members[0].job_id = "job-0".to_owned();
+
+        let mut omitted_permit = snapshot.clone();
         omitted_permit.members.clear();
         assert!(!snapshot_matches_run_record(&omitted_permit, &record));
     }

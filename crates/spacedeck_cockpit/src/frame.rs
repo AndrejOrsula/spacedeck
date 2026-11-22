@@ -60,9 +60,7 @@ impl Painter {
                 view::draw(frame, &app.borrow());
             },
         );
-        if dirty && !matches!(drawn, Ok(true)) {
-            self.dirty.set(true);
-        }
+        retain_undrawn_change(&self.dirty, dirty, matches!(drawn, Ok(true)));
     }
 
     /// Follows the grid box when the page's layout changes it.
@@ -94,6 +92,13 @@ impl Painter {
         // every cell into it.
         let _ = self.terminal.resize(self.area);
         true
+    }
+}
+
+/// Keeps a pending change after a deferred or failed draw.
+pub(super) fn retain_undrawn_change(dirty: &Cell<bool>, was_dirty: bool, drawn: bool) {
+    if was_dirty && !drawn {
+        dirty.set(true);
     }
 }
 
@@ -284,7 +289,12 @@ pub(super) fn cells_in(size: (f64, f64), cell: (f64, f64)) -> Rect {
 /// clock step, so job ages drifted from the terminal's.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn wall_clock_ms() -> Option<u64> {
-    let epoch_ms = Date::now();
+    wall_clock_value(Date::now())
+}
+
+/// Converts a valid browser timestamp to whole epoch milliseconds.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) fn wall_clock_value(epoch_ms: f64) -> Option<u64> {
     if epoch_ms.is_finite() && epoch_ms >= 0.0 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some(epoch_ms as u64)

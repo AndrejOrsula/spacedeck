@@ -1139,73 +1139,17 @@ impl Inventory {
 
         validate_tags(config)?;
         for (pattern, spec) in &config.hosts {
-            let names = hostset::expand_rangeset(pattern)?;
-            validate_host_names(pattern, &names)?;
-            if spec.local && spec.addr.is_some() {
-                return Err(InventoryError::LocalWithAddress {
-                    pattern: pattern.clone(),
-                });
-            }
-            if spec.mac.is_some() && names.len() > 1 {
-                return Err(InventoryError::MacOnPattern {
-                    pattern: pattern.clone(),
-                    count: names.len(),
-                });
-            }
-            if let Some(mac) = &spec.mac {
-                wake::parse_mac(mac).map_err(|reason| InventoryError::BadMac {
-                    pattern: pattern.clone(),
-                    reason,
-                })?;
-            }
-            validate_schedule(pattern, spec)?;
-            let identity = expected_identity(pattern, spec, names.len())?;
-            let addrs = expand_field(pattern, "addr", spec.addr.as_deref(), &names)?;
-            let peers = match spec.peer_addr.as_deref() {
-                Some(p) => expand_field(pattern, "peer_addr", Some(p), &names)?
-                    .into_iter()
-                    .map(Some)
-                    .collect(),
-                None => vec![None; names.len()],
-            };
-            refuse_option_like_addresses(pattern, &addrs, &peers)?;
-
-            for ((name, addr), peer) in names.into_iter().zip(addrs).zip(peers) {
-                if let Some(first) = origin.get(&name) {
+            for host in pattern_hosts(config, pattern, spec)? {
+                if let Some(first) = origin.get(&host.name) {
                     return Err(InventoryError::DuplicateHost {
-                        name,
+                        name: host.name,
                         first: first.clone(),
                         second: pattern.clone(),
                     });
                 }
-                origin.insert(name.clone(), pattern.clone());
-                let gpus = spec.gpus.unwrap_or(0);
-                // One key everywhere: GPUs feed slots, they are not a
-                // parallel concept. A GPU-less host is a first-class host with
-                // plain concurrency slots.
-                let slots = spec.slots.unwrap_or(if gpus > 0 { gpus } else { 1 });
-                index.insert(name.clone(), hosts.len());
-                hosts.push(Host {
-                    name,
-                    addr,
-                    local: spec.local,
-                    peer_addr: peer,
-                    tags: spec.tags.clone(),
-                    gpus,
-                    slots,
-                    slots_explicit: spec.slots.is_some(),
-                    strict_gpu: spec.strict_gpu,
-                    strict_runner: spec.strict_runner,
-                    path: spec.path.clone(),
-                    state_root: spec
-                        .state_root
-                        .clone()
-                        .or_else(|| config.defaults.state_root.clone()),
-                    mac: spec.mac.clone(),
-                    reserve: spec.reserve.clone(),
-                    window: spec.window.clone(),
-                    identity: identity.clone(),
-                });
+                origin.insert(host.name.clone(), pattern.clone());
+                index.insert(host.name.clone(), hosts.len());
+                hosts.push(host);
             }
         }
 
@@ -1217,21 +1161,7 @@ impl Inventory {
         };
         inventory.validate_groups()?;
         if let Some(authority) = &config.token_authority {
-            authority
-                .validate()
-                .map_err(|error| InventoryError::InvalidTokenAuthority {
-                    message: error.to_string(),
-                })?;
-            let host = authority.host(&inventory.hosts).map_err(|error| {
-                InventoryError::InvalidTokenAuthority {
-                    message: error.to_string(),
-                }
-            })?;
-            if host.tags.iter().any(|tag| tag == NO_EXEC_TAG) {
-                return Err(InventoryError::InvalidTokenAuthority {
-                    message: format!("host {:?} is tagged no-exec", host.name),
-                });
-            }
+            validate_token_authority(authority, &inventory.hosts)?;
         }
         Ok(inventory)
     }
@@ -1308,6 +1238,125 @@ fn selectable_name(name: &str) -> bool {
 /// At load, so that `config check` says it and every face inherits the
 /// refusal — the addresses reach `ssh` and `rsync` argv, where a leading dash
 /// is an option and not a host.
+/// Checks the configured token authority and that its host may run work.
+fn validate_token_authority(
+    authority: &TokenAuthority,
+    hosts: &[Host],
+) -> Result<(), InventoryError> {
+    authority
+        .validate()
+        .map_err(|error| InventoryError::InvalidTokenAuthority {
+            message: error.to_string(),
+        })?;
+    let host = authority
+        .host(hosts)
+        .map_err(|error| InventoryError::InvalidTokenAuthority {
+            message: error.to_string(),
+        })?;
+    if host.tags.iter().any(|tag| tag == NO_EXEC_TAG) {
+        return Err(InventoryError::InvalidTokenAuthority {
+            message: format!("host {:?} is tagged no-exec", host.name),
+        });
+    }
+    Ok(())
+}
+
+/// Validates one host pattern and expands it into its hosts.
+fn pattern_hosts(
+    config: &Config,
+    pattern: &str,
+    spec: &HostSpec,
+) -> Result<Vec<Host>, InventoryError> {
+    let names = hostset::expand_rangeset(pattern)?;
+    validate_host_names(pattern, &names)?;
+    validate_host_spec(pattern, spec, names.len())?;
+    let identity = expected_identity(pattern, spec, names.len())?;
+    let (addrs, peers) = expand_addresses(pattern, spec, &names)?;
+    Ok(names
+        .into_iter()
+        .zip(addrs)
+        .zip(peers)
+        .map(|((name, addr), peer)| expanded_host(config, spec, name, addr, peer, identity.clone()))
+        .collect())
+}
+
+/// Checks one host pattern's address, wake and schedule settings.
+fn validate_host_spec(pattern: &str, spec: &HostSpec, count: usize) -> Result<(), InventoryError> {
+    if spec.local && spec.addr.is_some() {
+        return Err(InventoryError::LocalWithAddress {
+            pattern: pattern.to_owned(),
+        });
+    }
+    if spec.mac.is_some() && count > 1 {
+        return Err(InventoryError::MacOnPattern {
+            pattern: pattern.to_owned(),
+            count,
+        });
+    }
+    if let Some(mac) = &spec.mac {
+        wake::parse_mac(mac).map_err(|reason| InventoryError::BadMac {
+            pattern: pattern.to_owned(),
+            reason,
+        })?;
+    }
+    validate_schedule(pattern, spec)
+}
+
+/// Expands a pattern's `addr` and `peer_addr` to one value per host name.
+fn expand_addresses(
+    pattern: &str,
+    spec: &HostSpec,
+    names: &[String],
+) -> Result<(Vec<String>, Vec<Option<String>>), InventoryError> {
+    let addrs = expand_field(pattern, "addr", spec.addr.as_deref(), names)?;
+    let peers = match spec.peer_addr.as_deref() {
+        Some(p) => expand_field(pattern, "peer_addr", Some(p), names)?
+            .into_iter()
+            .map(Some)
+            .collect(),
+        None => vec![None; names.len()],
+    };
+    refuse_option_like_addresses(pattern, &addrs, &peers)?;
+    Ok((addrs, peers))
+}
+
+/// Builds one inventory host from its pattern's settings.
+fn expanded_host(
+    config: &Config,
+    spec: &HostSpec,
+    name: String,
+    addr: String,
+    peer: Option<String>,
+    identity: Option<ExpectedIdentity>,
+) -> Host {
+    let gpus = spec.gpus.unwrap_or(0);
+    // One key everywhere: GPUs feed slots, they are not a
+    // parallel concept. A GPU-less host is a first-class host with
+    // plain concurrency slots.
+    let slots = spec.slots.unwrap_or(if gpus > 0 { gpus } else { 1 });
+    Host {
+        name,
+        addr,
+        local: spec.local,
+        peer_addr: peer,
+        tags: spec.tags.clone(),
+        gpus,
+        slots,
+        slots_explicit: spec.slots.is_some(),
+        strict_gpu: spec.strict_gpu,
+        strict_runner: spec.strict_runner,
+        path: spec.path.clone(),
+        state_root: spec
+            .state_root
+            .clone()
+            .or_else(|| config.defaults.state_root.clone()),
+        mac: spec.mac.clone(),
+        reserve: spec.reserve.clone(),
+        window: spec.window.clone(),
+        identity,
+    }
+}
+
 fn refuse_option_like_addresses(
     pattern: &str,
     addrs: &[String],
@@ -1554,6 +1603,14 @@ pub fn parse_duration(raw: &str) -> Option<time::Duration> {
     }
     let (digits, unit) = raw.split_at(raw.find(|c: char| !c.is_ascii_digit())?);
     let value: u64 = digits.parse().ok()?;
+    duration_in_unit(value, unit)
+}
+
+/// `value` of `unit` (`ms`, `s`, `m` or `h`), or `None` for another unit or
+/// an overflow.
+fn duration_in_unit(value: u64, unit: &str) -> Option<time::Duration> {
+    use std::time::Duration;
+
     match unit {
         "ms" => Some(Duration::from_millis(value)),
         "s" => Some(Duration::from_secs(value)),

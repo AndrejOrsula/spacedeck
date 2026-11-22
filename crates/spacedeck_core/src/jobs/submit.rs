@@ -14,7 +14,7 @@ use crate::transport::TransportError;
 use super::{
     ExistingJobState, HostContext, JobClient, JobClientError, SubmitOrigin, SubmitRequest,
 };
-use crate::workflow::Response;
+use crate::workflow::{Context, Response};
 use crate::{capability, contract, render, workflow};
 use std::collections::BTreeSet;
 use std::env;
@@ -39,67 +39,7 @@ pub(super) fn prepare_workflow_command(
     match (&request.workflow, &request.workflow_stage) {
         (None, None) => Ok(None),
         (Some(context), Some(stage)) => {
-            context
-                .validate()
-                .map_err(|error| JobClientError::WorkflowInvalid {
-                    host: host.name.clone(),
-                    reason: error.to_string(),
-                })?;
-            if context.host != host.name {
-                return Err(JobClientError::WorkflowInvalid {
-                    host: host.name.clone(),
-                    reason: format!(
-                        "context names host {:?}, selected inventory host is {:?}",
-                        context.host, host.name
-                    ),
-                });
-            }
-            if context.state_base != host.state_root {
-                return Err(JobClientError::WorkflowInvalid {
-                    host: host.name.clone(),
-                    reason: format!(
-                        "context state_base {:?} does not match the selected host state base {:?}",
-                        context.state_base, host.state_root
-                    ),
-                });
-            }
-            if request.slots != 0 {
-                return Err(JobClientError::WorkflowInvalid {
-                    host: host.name.clone(),
-                    reason: "workflow jobs must request zero slots".to_owned(),
-                });
-            }
-            let argv = match &request.command {
-                RenderedCommand::Argv(argv) => {
-                    if argv.is_empty() {
-                        return Err(JobClientError::WorkflowInvalid {
-                            host: host.name.clone(),
-                            reason: "workflow command is empty".to_owned(),
-                        });
-                    }
-                    argv.clone()
-                }
-                RenderedCommand::Shell(text) => {
-                    if text.trim().is_empty() {
-                        return Err(JobClientError::WorkflowInvalid {
-                            host: host.name.clone(),
-                            reason: "workflow command is empty".to_owned(),
-                        });
-                    }
-                    vec!["sh".to_owned(), "-c".to_owned(), text.clone()]
-                }
-            };
-            let guarded = workflow::guarded_argv_with_external_work(
-                context,
-                stage,
-                &argv,
-                request.workflow_external_work,
-            )
-            .map_err(|error| JobClientError::WorkflowInvalid {
-                host: host.name.clone(),
-                reason: error.to_string(),
-            })?;
-            Ok(Some(RenderedCommand::Argv(guarded)))
+            wrap_workflow_submission(host, request, context, stage).map(Some)
         }
         (Some(_), None) => Err(JobClientError::WorkflowInvalid {
             host: host.name.clone(),
@@ -109,6 +49,94 @@ pub(super) fn prepare_workflow_command(
             host: host.name.clone(),
             reason: "workflow context is required when workflow_stage is set".to_owned(),
         }),
+    }
+}
+
+/// Validates and wraps a command for a named workflow stage.
+fn wrap_workflow_submission(
+    host: &Host,
+    request: &SubmitRequest,
+    context: &Context,
+    stage: &str,
+) -> Result<RenderedCommand, JobClientError> {
+    validate_workflow_submission(host, request, context)?;
+    let argv = workflow_submission_argv(host, &request.command)?;
+    let guarded = workflow::guarded_argv_with_external_work(
+        context,
+        stage,
+        &argv,
+        request.workflow_external_work,
+    )
+    .map_err(|error| JobClientError::WorkflowInvalid {
+        host: host.name.clone(),
+        reason: error.to_string(),
+    })?;
+    Ok(RenderedCommand::Argv(guarded))
+}
+
+/// Checks that the workflow context matches the host and requests no slots.
+fn validate_workflow_submission(
+    host: &Host,
+    request: &SubmitRequest,
+    context: &Context,
+) -> Result<(), JobClientError> {
+    context
+        .validate()
+        .map_err(|error| JobClientError::WorkflowInvalid {
+            host: host.name.clone(),
+            reason: error.to_string(),
+        })?;
+    if context.host != host.name {
+        return Err(JobClientError::WorkflowInvalid {
+            host: host.name.clone(),
+            reason: format!(
+                "context names host {:?}, selected inventory host is {:?}",
+                context.host, host.name
+            ),
+        });
+    }
+    if context.state_base != host.state_root {
+        return Err(JobClientError::WorkflowInvalid {
+            host: host.name.clone(),
+            reason: format!(
+                "context state_base {:?} does not match the selected host state base {:?}",
+                context.state_base, host.state_root
+            ),
+        });
+    }
+    if request.slots != 0 {
+        return Err(JobClientError::WorkflowInvalid {
+            host: host.name.clone(),
+            reason: "workflow jobs must request zero slots".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Converts a nonempty job command to argv for the workflow supervisor.
+fn workflow_submission_argv(
+    host: &Host,
+    command: &RenderedCommand,
+) -> Result<Vec<String>, JobClientError> {
+    match command {
+        RenderedCommand::Argv(argv) => {
+            if argv.is_empty() {
+                return Err(JobClientError::WorkflowInvalid {
+                    host: host.name.clone(),
+                    reason: "workflow command is empty".to_owned(),
+                });
+            }
+            Ok(argv.clone())
+        }
+        RenderedCommand::Shell(text) => {
+            if text.trim().is_empty() {
+                return Err(JobClientError::WorkflowInvalid {
+                    host: host.name.clone(),
+                    reason: "workflow command is empty".to_owned(),
+                });
+            }
+            Ok(vec!["sh".to_owned(), "-c".to_owned(), text.clone()])
+        }
     }
 }
 
@@ -1033,6 +1061,77 @@ pub(super) fn parse_slot_claim(
     wanted: u32,
     capacity: u32,
 ) -> Result<Option<SlotClaim>, &'static str> {
+    let SlotClaimFields {
+        result,
+        slots,
+        held,
+    } = read_slot_claim_fields(stdout)?;
+    match result {
+        Some("insufficient") => insufficient_slots(&slots, held, capacity),
+        Some("claimed") => claimed_slots(slots, held, wanted, state_root, capacity),
+        Some("existing") if slots.is_empty() && held.is_none() => Ok(Some(SlotClaim::Existing)),
+        Some(_) => Err("unknown slot-claim result"),
+        None => Err("slot-claim response has no result"),
+    }
+}
+
+/// Accepts an `insufficient` answer carrying no slots and a valid held count.
+fn insufficient_slots(
+    slots: &[String],
+    held: Option<&str>,
+    capacity: u32,
+) -> Result<Option<SlotClaim>, &'static str> {
+    if !slots.is_empty() {
+        return Err("insufficient response contains slot fields");
+    }
+    validate_held_count(held, capacity)?;
+    Ok(None)
+}
+
+/// Accepts a `claimed` answer carrying exactly `wanted` valid slots and no
+/// held count.
+fn claimed_slots(
+    slots: Vec<String>,
+    held: Option<&str>,
+    wanted: u32,
+    state_root: &StateRoot,
+    capacity: u32,
+) -> Result<Option<SlotClaim>, &'static str> {
+    if held.is_some() || slots.len() != usize::try_from(wanted).unwrap_or(usize::MAX) {
+        return Err("claimed response has the wrong slot count");
+    }
+    validate_claimed_slots(&slots, state_root, capacity)?;
+    Ok(Some(SlotClaim::Claimed(slots)))
+}
+
+/// Requires an insufficient-capacity answer to carry a held count within
+/// `capacity`.
+fn validate_held_count(held: Option<&str>, capacity: u32) -> Result<(), &'static str> {
+    let Some(value) = held else {
+        return Err("insufficient response has no held count");
+    };
+    let count = value
+        .parse::<u32>()
+        .map_err(|_| "insufficient response has an invalid held count")?;
+    if count > capacity {
+        return Err("insufficient response has an out-of-range held count");
+    }
+    Ok(())
+}
+
+/// The raw fields of a slot-claim response.
+struct SlotClaimFields<'a> {
+    /// The single `result=` value, if any.
+    result: Option<&'a str>,
+    /// Every `slot=` value, in order.
+    slots: Vec<String>,
+    /// The single `held=` value, if any.
+    held: Option<&'a str>,
+}
+
+/// Splits a slot-claim response into its fields, refusing duplicate and
+/// unknown ones.
+fn read_slot_claim_fields(stdout: &str) -> Result<SlotClaimFields<'_>, &'static str> {
     let mut result = None;
     let mut slots = Vec::new();
     let mut held = None;
@@ -1052,43 +1151,34 @@ pub(super) fn parse_slot_claim(
             return Err("unknown slot-claim field");
         }
     }
-    match result {
-        Some("insufficient") if slots.is_empty() => {
-            let Some(value) = held else {
-                return Err("insufficient response has no held count");
-            };
-            let count = value
-                .parse::<u32>()
-                .map_err(|_| "insufficient response has an invalid held count")?;
-            if count > capacity {
-                return Err("insufficient response has an out-of-range held count");
-            }
-            Ok(None)
+    Ok(SlotClaimFields {
+        result,
+        slots,
+        held,
+    })
+}
+
+/// Requires every claimed slot to be a distinct, canonical, in-range index
+/// below this state root.
+fn validate_claimed_slots(
+    slots: &[String],
+    state_root: &StateRoot,
+    capacity: u32,
+) -> Result<(), &'static str> {
+    let prefix = format!("{}/slots/", state_root.path());
+    let mut seen = BTreeSet::new();
+    for slot in slots {
+        let Some(index) = slot.strip_prefix(&prefix) else {
+            return Err("claimed response contains an invalid or duplicate slot");
+        };
+        let Ok(parsed) = index.parse::<u32>() else {
+            return Err("claimed response contains an invalid or duplicate slot");
+        };
+        if parsed.to_string() != index || parsed >= capacity || !seen.insert(slot) {
+            return Err("claimed response contains an invalid or duplicate slot");
         }
-        Some("claimed") => {
-            if held.is_some() || slots.len() != usize::try_from(wanted).unwrap_or(usize::MAX) {
-                return Err("claimed response has the wrong slot count");
-            }
-            let prefix = format!("{}/slots/", state_root.path());
-            let mut seen = BTreeSet::new();
-            for slot in &slots {
-                let Some(index) = slot.strip_prefix(&prefix) else {
-                    return Err("claimed response contains an invalid or duplicate slot");
-                };
-                let Ok(parsed) = index.parse::<u32>() else {
-                    return Err("claimed response contains an invalid or duplicate slot");
-                };
-                if parsed.to_string() != index || parsed >= capacity || !seen.insert(slot) {
-                    return Err("claimed response contains an invalid or duplicate slot");
-                }
-            }
-            Ok(Some(SlotClaim::Claimed(slots)))
-        }
-        Some("existing") if slots.is_empty() && held.is_none() => Ok(Some(SlotClaim::Existing)),
-        Some("insufficient") => Err("insufficient response contains slot fields"),
-        Some(_) => Err("unknown slot-claim result"),
-        None => Err("slot-claim response has no result"),
     }
+    Ok(())
 }
 
 /// The shared parent for zero-slot tenant reservations.

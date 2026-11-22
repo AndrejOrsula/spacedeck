@@ -561,11 +561,7 @@ fn valid_peer_address(value: &str) -> bool {
         value
     };
     if let Some((ip, zone)) = address.split_once('%') {
-        return ip.parse::<Ipv6Addr>().is_ok()
-            && !zone.is_empty()
-            && zone
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+        return valid_scoped_ipv6(ip, zone);
     }
     if address.parse::<Ipv6Addr>().is_ok() {
         return true;
@@ -576,6 +572,20 @@ fn valid_peer_address(value: &str) -> bool {
     if address.parse::<Ipv4Addr>().is_ok() {
         return true;
     }
+    valid_dns_name(address)
+}
+
+/// Whether `ip%zone` is an IPv6 literal with a nonempty, plain zone id.
+fn valid_scoped_ipv6(ip: &str, zone: &str) -> bool {
+    ip.parse::<Ipv6Addr>().is_ok()
+        && !zone.is_empty()
+        && zone
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+/// Whether `address` is a bounded DNS name that cannot be read as a number.
+fn valid_dns_name(address: &str) -> bool {
     let name = address.strip_suffix('.').unwrap_or(address);
     if name.len() > 253
         || name
@@ -584,21 +594,102 @@ fn valid_peer_address(value: &str) -> bool {
     {
         return false;
     }
-    name.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && label
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            && label
-                .as_bytes()
-                .last()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    })
+    name.split('.').all(valid_dns_label)
+}
+
+/// Whether one DNS label is 1 to 63 alphanumerics or inner hyphens.
+fn valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && label
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// The manifest's `placement`, defaulting to spread.
+fn gang_placement(manifest: &Manifest, name: &str) -> Result<Placement, GangError> {
+    match &manifest.manifest.placement {
+        Some(text) => Placement::parse(text).ok_or_else(|| GangError::BadValue {
+            name: name.to_owned(),
+            key: "placement",
+            value: text.clone(),
+            accepted: "\"spread\" or \"pack\"",
+        }),
+        None => Ok(Placement::default()),
+    }
+}
+
+/// The manifest's `on_worker_exit` policy, with its default.
+fn gang_on_worker_exit(manifest: &Manifest, name: &str) -> Result<OnWorkerExit, GangError> {
+    match &manifest.manifest.on_worker_exit {
+        Some(text) => OnWorkerExit::parse(text).ok_or_else(|| GangError::BadValue {
+            name: name.to_owned(),
+            key: "on_worker_exit",
+            value: text.clone(),
+            accepted: "\"kill\", \"notify\" or \"ignore\"",
+        }),
+        None => Ok(OnWorkerExit::default()),
+    }
+}
+
+/// The `[rank.*]` blocks, narrowest first.
+fn rank_overrides(
+    manifest: &Manifest,
+    name: &str,
+) -> Result<Vec<(RankMatcher, JobSpec)>, GangError> {
+    let mut overrides = Vec::new();
+    for (key, spec) in &manifest.rank {
+        let matcher = RankMatcher::parse(key).ok_or_else(|| GangError::BadRankKey {
+            name: name.to_owned(),
+            key: key.clone(),
+        })?;
+        overrides.push((matcher, spec.clone()));
+    }
+    // Narrower blocks win, so `[rank.0]` beats `[rank."0.."]` however the
+    // file ordered them.
+    overrides.sort_by_key(|(matcher, _)| Reverse(matcher.width()));
+    Ok(overrides)
+}
+
+/// Every rank's merged job and requirements.
+fn rank_requirements(
+    manifest: &Manifest,
+    workers: u32,
+    overrides: &[(RankMatcher, JobSpec)],
+) -> Vec<RankRequirement> {
+    (0..workers)
+        .map(|rank| {
+            let mut job = manifest.job.clone();
+            for (matcher, spec) in overrides {
+                if matcher.matches(rank) {
+                    job = merge(&job, spec);
+                }
+            }
+            RankRequirement {
+                rank,
+                slots: job.slots_per_job.unwrap_or(manifest.manifest.slots_per_job),
+                require: job
+                    .require
+                    .clone()
+                    .unwrap_or_else(|| manifest.manifest.require.clone()),
+                on: job.on.clone(),
+                role: if rank == 0 {
+                    Role::Coordinator
+                } else {
+                    Role::Worker
+                },
+                job,
+            }
+        })
+        .collect()
 }
 
 impl GangPlan {
@@ -625,62 +716,10 @@ impl GangPlan {
             });
         }
 
-        let placement = match &manifest.manifest.placement {
-            Some(text) => Placement::parse(text).ok_or_else(|| GangError::BadValue {
-                name: name.clone(),
-                key: "placement",
-                value: text.clone(),
-                accepted: "\"spread\" or \"pack\"",
-            })?,
-            None => Placement::default(),
-        };
-        let on_worker_exit = match &manifest.manifest.on_worker_exit {
-            Some(text) => OnWorkerExit::parse(text).ok_or_else(|| GangError::BadValue {
-                name: name.clone(),
-                key: "on_worker_exit",
-                value: text.clone(),
-                accepted: "\"kill\", \"notify\" or \"ignore\"",
-            })?,
-            None => OnWorkerExit::default(),
-        };
-
-        let mut overrides = Vec::new();
-        for (key, spec) in &manifest.rank {
-            let matcher = RankMatcher::parse(key).ok_or_else(|| GangError::BadRankKey {
-                name: name.clone(),
-                key: key.clone(),
-            })?;
-            overrides.push((matcher, spec.clone()));
-        }
-        // Narrower blocks win, so `[rank.0]` beats `[rank."0.."]` however the
-        // file ordered them.
-        overrides.sort_by_key(|(matcher, _)| Reverse(matcher.width()));
-
-        let ranks = (0..workers)
-            .map(|rank| {
-                let mut job = manifest.job.clone();
-                for (matcher, spec) in &overrides {
-                    if matcher.matches(rank) {
-                        job = merge(&job, spec);
-                    }
-                }
-                RankRequirement {
-                    rank,
-                    slots: job.slots_per_job.unwrap_or(manifest.manifest.slots_per_job),
-                    require: job
-                        .require
-                        .clone()
-                        .unwrap_or_else(|| manifest.manifest.require.clone()),
-                    on: job.on.clone(),
-                    role: if rank == 0 {
-                        Role::Coordinator
-                    } else {
-                        Role::Worker
-                    },
-                    job,
-                }
-            })
-            .collect();
+        let placement = gang_placement(manifest, &name)?;
+        let on_worker_exit = gang_on_worker_exit(manifest, &name)?;
+        let overrides = rank_overrides(manifest, &name)?;
+        let ranks = rank_requirements(manifest, workers, &overrides);
 
         Ok(Self {
             name,

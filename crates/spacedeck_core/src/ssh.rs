@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 
 use crate::sync::{bracket_ipv6, strip_brackets};
 
-use russh::client::Handler;
+use russh::client::{Handle, Handler, Msg};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, Disconnect, client};
+use russh::{Channel, ChannelMsg, Disconnect, client};
 
 use crate::capability::Capabilities;
 use crate::contract::Stream;
@@ -49,8 +49,9 @@ use russh::keys::agent::AgentIdentity;
 #[cfg(unix)]
 use russh::keys::agent::client::AgentClient;
 use russh::keys::known_hosts;
+use std::ffi::OsStr;
 use std::fmt::{Debug, Formatter};
-use std::fs::File;
+use std::fs::{File, ReadDir};
 use std::io::ErrorKind;
 use std::sync::PoisonError;
 use std::{env, fmt, fs, mem, path, str, sync as std_sync};
@@ -449,6 +450,50 @@ fn scope_id(zone: &str) -> Option<u32> {
     }
 }
 
+/// Records an unsupported `Match` block that may change this target's
+/// connection settings.
+fn note_unsupported_match(block: &MatchBlock, match_name: &str, unresolved: &mut Vec<String>) {
+    if block.affects_connection && match_may_apply(block, match_name) {
+        unresolved.extend(block.unresolved.iter().cloned());
+        unresolved.push(format!(
+            "unsupported Match condition at {}:{} ({}) affects connection settings",
+            block.source.path.display(),
+            block.source.line,
+            block.description
+        ));
+    }
+}
+
+/// Records a `ProxyCommand` or chained `ProxyJump` that control traffic
+/// cannot follow.
+fn note_unsupported_routes(
+    proxy_command: Option<&ProxyCommand>,
+    proxy_jump: Option<&str>,
+    unresolved: &mut Vec<String>,
+) {
+    // Connecting directly would silently bypass whatever the command
+    // tunnels through (a Cloudflare Access or IAP proxy, a SOCKS hop).
+    // `ssh` and rsync would still honour it; control traffic cannot.
+    if let Some(command) = proxy_command.filter(|command| !command.none) {
+        unresolved.push(format!(
+            "ProxyCommand at {}:{} is not supported for spacedeck control traffic; \
+             use ProxyJump for this host instead",
+            command.source.path.display(),
+            command.source.line
+        ));
+    }
+    // Only one bastion hop is supported. Taking the first hop of a chain
+    // alone would reach the target by a different route than the one the
+    // configuration names, or reach it from somewhere it was not meant to
+    // be reached from.
+    if let Some(spec) = proxy_jump.filter(|spec| spec.contains(',')) {
+        unresolved.push(format!(
+            "chained ProxyJump {spec:?} is not supported for spacedeck control traffic; \
+             only one bastion hop"
+        ));
+    }
+}
+
 impl SshConfigFile {
     /// Parses SSH configuration text.
     ///
@@ -609,15 +654,7 @@ impl SshConfigFile {
         let mut proxy_command: Option<&ProxyCommand> = None;
         let mut identity_files: Vec<String> = Vec::new();
         let mut unresolved: Vec<String> = self.global_unresolved.clone();
-        unresolved.extend(
-            self.diagnostics
-                .iter()
-                .filter_map(|diagnostic| match diagnostic {
-                    SshConfigDiagnostic::Include(error) => Some(error.to_string()),
-                    SshConfigDiagnostic::Malformed { .. }
-                    | SshConfigDiagnostic::UnsupportedMatch { .. } => None,
-                }),
-        );
+        unresolved.extend(self.include_failures());
 
         apply_entry(
             &self.global,
@@ -652,15 +689,7 @@ impl SshConfigFile {
                     // silently be skipped for `alias`.
                     let match_name = hostname.as_deref().unwrap_or(alias);
                     if block.unsupported.is_some() {
-                        if block.affects_connection && match_may_apply(block, match_name) {
-                            unresolved.extend(block.unresolved.iter().cloned());
-                            unresolved.push(format!(
-                                "unsupported Match condition at {}:{} ({}) affects connection settings",
-                                block.source.path.display(),
-                                block.source.line,
-                                block.description
-                            ));
-                        }
+                        note_unsupported_match(block, match_name, &mut unresolved);
                     } else if match_applies(block, match_name) {
                         unresolved.extend(block.unresolved.iter().cloned());
                         apply_entry(
@@ -678,27 +707,7 @@ impl SshConfigFile {
                 ConfigBlock::Host(_) => {}
             }
         }
-        // Connecting directly would silently bypass whatever the command
-        // tunnels through (a Cloudflare Access or IAP proxy, a SOCKS hop).
-        // `ssh` and rsync would still honour it; control traffic cannot.
-        if let Some(command) = proxy_command.filter(|command| !command.none) {
-            unresolved.push(format!(
-                "ProxyCommand at {}:{} is not supported for spacedeck control traffic; \
-                 use ProxyJump for this host instead",
-                command.source.path.display(),
-                command.source.line
-            ));
-        }
-        // Only one bastion hop is supported. Taking the first hop of a chain
-        // alone would reach the target by a different route than the one the
-        // configuration names, or reach it from somewhere it was not meant to
-        // be reached from.
-        if let Some(spec) = proxy_jump.as_deref().filter(|spec| spec.contains(',')) {
-            unresolved.push(format!(
-                "chained ProxyJump {spec:?} is not supported for spacedeck control traffic; \
-                 only one bastion hop"
-            ));
-        }
+        note_unsupported_routes(proxy_command, proxy_jump.as_deref(), &mut unresolved);
 
         ResolvedTarget {
             hostname: hostname.unwrap_or_else(|| alias.to_owned()),
@@ -708,6 +717,18 @@ impl SshConfigFile {
             proxy_jump: proxy_jump.as_deref().and_then(JumpSpec::parse),
             unresolved,
         }
+    }
+
+    /// The include failures among the retained diagnostics, as unresolved
+    /// conditions.
+    fn include_failures(&self) -> impl Iterator<Item = String> + '_ {
+        self.diagnostics
+            .iter()
+            .filter_map(|diagnostic| match diagnostic {
+                SshConfigDiagnostic::Include(error) => Some(error.to_string()),
+                SshConfigDiagnostic::Malformed { .. }
+                | SshConfigDiagnostic::UnsupportedMatch { .. } => None,
+            })
     }
 
     /// Resolves an alias and refuses any unresolved configuration condition.
@@ -1458,63 +1479,94 @@ fn apply_entry<'a>(
 }
 
 fn tokenize_line(raw: &str) -> Result<Vec<String>, String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut escaped = false;
+    let mut tokenizer = LineTokenizer::default();
+    for character in raw.chars() {
+        if !tokenizer.push(character) {
+            break;
+        }
+    }
+    tokenizer.finish()
+}
+
+/// Word-splitting state for one `ssh_config` line.
+#[derive(Default)]
+struct LineTokenizer {
+    tokens: Vec<String>,
+    current: String,
+    quote: Option<char>,
+    escaped: bool,
     // Keep token presence separate from its byte content. An empty quoted
     // value (`User ""`) is still an argument and must not turn into a
     // missing-value diagnostic.
-    let mut token_started = false;
-    for character in raw.chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-            token_started = true;
-            continue;
+    token_started: bool,
+}
+
+impl LineTokenizer {
+    /// Consumes one character; `false` when the rest of the line is a comment.
+    fn push(&mut self, character: char) -> bool {
+        if self.escaped {
+            self.current.push(character);
+            self.escaped = false;
+            self.token_started = true;
+            return true;
         }
-        if let Some(delimiter) = quote {
-            match character {
-                '\\' => escaped = true,
-                c if c == delimiter => quote = None,
-                c => current.push(c),
-            }
-            token_started = true;
-            continue;
+        if let Some(delimiter) = self.quote {
+            self.push_quoted(character, delimiter);
+            return true;
         }
+        self.push_unquoted(character)
+    }
+
+    /// Consumes one character inside a quoted span.
+    fn push_quoted(&mut self, character: char, delimiter: char) {
+        match character {
+            '\\' => self.escaped = true,
+            c if c == delimiter => self.quote = None,
+            c => self.current.push(c),
+        }
+        self.token_started = true;
+    }
+
+    /// Consumes one character outside quotes; `false` at a comment.
+    fn push_unquoted(&mut self, character: char) -> bool {
         match character {
             '\\' => {
-                escaped = true;
-                token_started = true;
+                self.escaped = true;
+                self.token_started = true;
             }
             '\'' | '"' => {
-                quote = Some(character);
-                token_started = true;
+                self.quote = Some(character);
+                self.token_started = true;
             }
-            '#' if !token_started => break,
-            '#' if current.is_empty() => break,
+            '#' if !self.token_started => return false,
+            '#' if self.current.is_empty() => return false,
             c if c.is_whitespace() || c == '=' => {
-                if token_started {
-                    tokens.push(mem::take(&mut current));
+                if self.token_started {
+                    self.tokens.push(mem::take(&mut self.current));
                 }
-                token_started = false;
+                self.token_started = false;
             }
             c => {
-                current.push(c);
-                token_started = true;
+                self.current.push(c);
+                self.token_started = true;
             }
         }
+        true
     }
-    if escaped {
-        return Err("a trailing backslash has no escaped character".to_owned());
+
+    /// The line's tokens, or why its quoting is incomplete.
+    fn finish(mut self) -> Result<Vec<String>, String> {
+        if self.escaped {
+            return Err("a trailing backslash has no escaped character".to_owned());
+        }
+        if let Some(delimiter) = self.quote {
+            return Err(format!("unterminated {delimiter:?} quote"));
+        }
+        if self.token_started {
+            self.tokens.push(self.current);
+        }
+        Ok(self.tokens)
     }
-    if let Some(delimiter) = quote {
-        return Err(format!("unterminated {delimiter:?} quote"));
-    }
-    if token_started {
-        tokens.push(current);
-    }
-    Ok(tokens)
 }
 
 fn expand_include_pattern(
@@ -1590,71 +1642,7 @@ fn expand_path_glob(path: &Path, max_matches: usize) -> Result<Vec<PathBuf>, Ssh
                 }
             }
             Component::Normal(part) => {
-                let part = part.to_string_lossy();
-                if part
-                    .chars()
-                    .any(|character| matches!(character, '*' | '?' | '['))
-                {
-                    let mut next = Vec::new();
-                    for candidate in candidates {
-                        let directory = if candidate.as_os_str().is_empty() {
-                            Path::new(".").to_owned()
-                        } else {
-                            candidate.clone()
-                        };
-                        let entries = match fs::read_dir(&directory) {
-                            Ok(entries) => entries,
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    ErrorKind::NotFound | ErrorKind::NotADirectory
-                                ) =>
-                            {
-                                // A missing wildcard directory has no
-                                // matches. Permission and other I/O errors
-                                // remain visible below.
-                                continue;
-                            }
-                            Err(error) => {
-                                return Err(SshConfigError::Io {
-                                    path: directory,
-                                    message: error.to_string(),
-                                });
-                            }
-                        };
-                        for entry in entries {
-                            let entry = entry.map_err(|error| SshConfigError::Io {
-                                path: directory.clone(),
-                                message: error.to_string(),
-                            })?;
-                            let name = entry.file_name();
-                            let name = name.to_string_lossy();
-                            // Match libc glob's ordinary dot-file rule: a
-                            // wildcard component must begin with `.` to select
-                            // a hidden entry. This keeps Include `*` aligned
-                            // with OpenSSH and avoids unexpectedly loading
-                            // editor swap/config fragments.
-                            if name.starts_with('.') && !part.starts_with('.') {
-                                continue;
-                            }
-                            if glob_matches(&part, &name) {
-                                if next.len() >= max_matches {
-                                    return Err(SshConfigError::IncludeFileLimit {
-                                        path: path.to_owned(),
-                                        limit: SSH_INCLUDE_MAX_FILES,
-                                    });
-                                }
-                                next.push(entry.path());
-                            }
-                        }
-                    }
-                    next.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
-                    candidates = next;
-                } else {
-                    for candidate in &mut candidates {
-                        candidate.push(part.as_ref());
-                    }
-                }
+                candidates = expand_glob_normal(candidates, part, path, max_matches)?;
             }
         }
         if candidates.is_empty() {
@@ -1663,6 +1651,109 @@ fn expand_path_glob(path: &Path, max_matches: usize) -> Result<Vec<PathBuf>, Ssh
     }
     candidates.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
     Ok(candidates)
+}
+
+/// Expands a wildcard component or appends its literal spelling to each path.
+fn expand_glob_normal(
+    mut candidates: Vec<PathBuf>,
+    part: &OsStr,
+    path: &Path,
+    max_matches: usize,
+) -> Result<Vec<PathBuf>, SshConfigError> {
+    let part = part.to_string_lossy();
+    if part
+        .chars()
+        .any(|character| matches!(character, '*' | '?' | '['))
+    {
+        candidates = expand_glob_component(candidates, &part, path, max_matches)?;
+    } else {
+        for candidate in &mut candidates {
+            candidate.push(part.as_ref());
+        }
+    }
+    Ok(candidates)
+}
+
+/// Expands one wildcard component across the current directory candidates.
+fn expand_glob_component(
+    candidates: Vec<PathBuf>,
+    part: &str,
+    path: &Path,
+    max_matches: usize,
+) -> Result<Vec<PathBuf>, SshConfigError> {
+    let mut next = Vec::new();
+    for candidate in candidates {
+        let Some((directory, entries)) = glob_read_directory(&candidate)? else {
+            continue;
+        };
+        append_glob_matches(&mut next, entries, &directory, part, path, max_matches)?;
+    }
+    next.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    Ok(next)
+}
+
+/// Appends matching names from one directory within the shared expansion limit.
+fn append_glob_matches(
+    next: &mut Vec<PathBuf>,
+    entries: ReadDir,
+    directory: &Path,
+    part: &str,
+    path: &Path,
+    max_matches: usize,
+) -> Result<(), SshConfigError> {
+    for entry in entries {
+        let entry = entry.map_err(|error| SshConfigError::Io {
+            path: directory.to_owned(),
+            message: error.to_string(),
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Match libc glob's ordinary dot-file rule: a
+        // wildcard component must begin with `.` to select
+        // a hidden entry. This keeps Include `*` aligned
+        // with OpenSSH and avoids unexpectedly loading
+        // editor swap/config fragments.
+        if name.starts_with('.') && !part.starts_with('.') {
+            continue;
+        }
+        if glob_matches(part, &name) {
+            if next.len() >= max_matches {
+                return Err(SshConfigError::IncludeFileLimit {
+                    path: path.to_owned(),
+                    limit: SSH_INCLUDE_MAX_FILES,
+                });
+            }
+            next.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Reads a glob directory, treating a vanished or non-directory path as empty.
+fn glob_read_directory(candidate: &Path) -> Result<Option<(PathBuf, ReadDir)>, SshConfigError> {
+    let directory = glob_directory(candidate);
+    match fs::read_dir(&directory) {
+        Ok(entries) => Ok(Some((directory, entries))),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            // A missing wildcard directory has no
+            // matches. Permission and other I/O errors
+            // remain visible below.
+            Ok(None)
+        }
+        Err(error) => Err(SshConfigError::Io {
+            path: directory,
+            message: error.to_string(),
+        }),
+    }
+}
+
+/// Interprets an empty relative candidate as the current working directory.
+fn glob_directory(candidate: &Path) -> PathBuf {
+    if candidate.as_os_str().is_empty() {
+        Path::new(".").to_owned()
+    } else {
+        candidate.to_owned()
+    }
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -2248,10 +2339,53 @@ impl SshTransport {
         // than ten.
         let bastion = self.jump_session(jump).await?;
 
+        let channel = self
+            .open_bastion_channel(&bastion, target, label, jump)
+            .await?;
+        let mut session = self
+            .handshake_through_bastion(channel, target, label, jump)
+            .await?;
+
+        self.authenticate_through_bastion(&mut session, target, label, jump)
+            .await?;
+        self.connections_opened.fetch_add(1, Ordering::Relaxed);
+        Ok(session)
+    }
+
+    /// Authenticates to the tunnelled target under the handshake timeout.
+    async fn authenticate_through_bastion(
+        &self,
+        session: &mut Handle<KeyVerifier>,
+        target: &ResolvedTarget,
+        label: &str,
+        jump: &JumpSpec,
+    ) -> Result<(), ConnectFailure> {
+        match time::timeout(self.handshake_timeout, authenticate(session, target, label)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err(ConnectFailure::timed_out(TransportError::Unreachable {
+                host: label.to_owned(),
+                message: format!(
+                    "through bastion {}, then authentication did not finish within {} ms",
+                    jump.host,
+                    self.handshake_timeout.as_millis()
+                ),
+            })),
+        }
+    }
+
+    /// Opens the direct TCP channel to the resolved target on the shared bastion.
+    async fn open_bastion_channel(
+        &self,
+        bastion: &Session,
+        target: &ResolvedTarget,
+        label: &str,
+        jump: &JumpSpec,
+    ) -> Result<Channel<Msg>, ConnectFailure> {
         // A direct-tcpip channel on the bastion is the transport for the real
         // session: the target's SSH handshake happens inside it, so the bastion
         // never sees the credentials used on the far side.
-        let channel = match time::timeout(
+        match time::timeout(
             self.connect_timeout,
             bastion.channel_open_direct_tcpip(
                 strip_brackets(&target.hostname).to_owned(),
@@ -2262,27 +2396,32 @@ impl SshTransport {
         )
         .await
         {
-            Ok(Ok(channel)) => channel,
-            Ok(Err(error)) => {
-                return Err(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message: format!("bastion {} could not reach it: {error}", jump.host),
-                }
-                .into());
+            Ok(Ok(channel)) => Ok(channel),
+            Ok(Err(error)) => Err(TransportError::Unreachable {
+                host: label.to_owned(),
+                message: format!("bastion {} could not reach it: {error}", jump.host),
             }
-            Err(_) => {
-                return Err(ConnectFailure::timed_out(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message: format!(
-                        "bastion {} did not open {} within {} ms",
-                        jump.host,
-                        host_port(&target.hostname, target.port),
-                        self.connect_timeout.as_millis()
-                    ),
-                }));
-            }
-        };
+            .into()),
+            Err(_) => Err(ConnectFailure::timed_out(TransportError::Unreachable {
+                host: label.to_owned(),
+                message: format!(
+                    "bastion {} did not open {} within {} ms",
+                    jump.host,
+                    host_port(&target.hostname, target.port),
+                    self.connect_timeout.as_millis()
+                ),
+            })),
+        }
+    }
 
+    /// Negotiates SSH to the target inside the established bastion channel.
+    async fn handshake_through_bastion(
+        &self,
+        channel: Channel<Msg>,
+        target: &ResolvedTarget,
+        label: &str,
+        jump: &JumpSpec,
+    ) -> Result<Handle<KeyVerifier>, ConnectFailure> {
         let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
         let verifier = KeyVerifier {
             host: strip_brackets(&target.hostname).to_owned(),
@@ -2295,60 +2434,34 @@ impl SshTransport {
         // The dial itself was the bastion's `direct-tcpip` open above, which
         // has its own error. What is left here is the handshake, so it takes
         // the handshake's bound.
-        let mut session = match time::timeout(self.handshake_timeout, connecting).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                return Err(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message: format!(
-                        "through bastion {}: {}",
-                        jump.host,
-                        describe_failure(
-                            &e,
-                            &verdict,
-                            label,
-                            strip_brackets(&target.hostname),
-                            target.port,
-                            Some(&jump.host),
-                        )
-                    ),
-                }
-                .into());
+        match time::timeout(self.handshake_timeout, connecting).await {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(e)) => Err(TransportError::Unreachable {
+                host: label.to_owned(),
+                message: format!(
+                    "through bastion {}: {}",
+                    jump.host,
+                    describe_failure(
+                        &e,
+                        &verdict,
+                        label,
+                        strip_brackets(&target.hostname),
+                        target.port,
+                        Some(&jump.host),
+                    )
+                ),
             }
-            Err(_) => {
-                return Err(ConnectFailure::timed_out(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message: format!(
-                        "reached through bastion {}, then did not finish the SSH \
+            .into()),
+            Err(_) => Err(ConnectFailure::timed_out(TransportError::Unreachable {
+                host: label.to_owned(),
+                message: format!(
+                    "reached through bastion {}, then did not finish the SSH \
                          handshake within {} ms",
-                        jump.host,
-                        self.handshake_timeout.as_millis()
-                    ),
-                }));
-            }
-        };
-
-        match time::timeout(
-            self.handshake_timeout,
-            authenticate(&mut session, target, label),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error.into()),
-            Err(_) => {
-                return Err(ConnectFailure::timed_out(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message: format!(
-                        "through bastion {}, then authentication did not finish within {} ms",
-                        jump.host,
-                        self.handshake_timeout.as_millis()
-                    ),
-                }));
-            }
+                    jump.host,
+                    self.handshake_timeout.as_millis()
+                ),
+            })),
         }
-        self.connections_opened.fetch_add(1, Ordering::Relaxed);
-        Ok(session)
     }
 
     /// Returns a live session to a bastion, connecting if there is not one.
@@ -2430,7 +2543,7 @@ impl SshTransport {
         &self,
         target: &ResolvedTarget,
         label: &str,
-    ) -> Result<client::Handle<KeyVerifier>, ConnectFailure> {
+    ) -> Result<Handle<KeyVerifier>, ConnectFailure> {
         let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
         let verifier = KeyVerifier {
             host: strip_brackets(&target.hostname).to_owned(),
@@ -2446,20 +2559,31 @@ impl SshTransport {
         // talk yet", which is neither. Sharing one bound made the second wear
         // the first one's sentence — "no answer within 1000 ms" about a host
         // that answered in one.
-        //
+        let stream = self.dial_direct(target, label).await?;
+        let mut session = self
+            .handshake_direct(target, label, stream, verifier, &verdict)
+            .await?;
+        self.authenticate_within_timeout(&mut session, target, label)
+            .await?;
+        self.connections_opened.fetch_add(1, Ordering::Relaxed);
+        Ok(session)
+    }
+
+    /// Dials the target's TCP port under the connect timeout.
+    async fn dial_direct(
+        &self,
+        target: &ResolvedTarget,
+        label: &str,
+    ) -> Result<TcpStream, ConnectFailure> {
         // An IPv6 literal is dialled as the socket address it already is:
         // the resolver does not understand a `%zone`, and a link-local
         // address without its scope id is unroutable.
-        let literal = match literal_socket_address(&target.hostname, target.port) {
-            Ok(literal) => literal,
-            Err(message) => {
-                return Err(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message,
-                }
-                .into());
-            }
-        };
+        let literal = literal_socket_address(&target.hostname, target.port).map_err(|message| {
+            ConnectFailure::from(TransportError::Unreachable {
+                host: label.to_owned(),
+                message,
+            })
+        })?;
         let dial = async {
             match literal {
                 Some(address) => TcpStream::connect(address).await,
@@ -2482,60 +2606,71 @@ impl SshTransport {
                 }));
             }
         };
+        self.apply_nodelay(&stream, label);
+        Ok(stream)
+    }
+
+    /// Disables Nagle on a dialled stream when the client config asks for it.
+    fn apply_nodelay(&self, stream: &TcpStream, label: &str) {
         if self.config.nodelay
             && let Err(e) = stream.set_nodelay(true)
         {
             tracing::warn!("{label}: set_nodelay failed: {e}");
         }
+    }
 
+    /// Runs the SSH handshake on a dialled stream under the handshake timeout.
+    async fn handshake_direct(
+        &self,
+        target: &ResolvedTarget,
+        label: &str,
+        stream: TcpStream,
+        verifier: KeyVerifier,
+        verdict: &AtomicU8,
+    ) -> Result<Handle<KeyVerifier>, ConnectFailure> {
         let connecting = client::connect_stream(Arc::clone(&self.config), stream, verifier);
-        let mut session = match time::timeout(self.handshake_timeout, connecting).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                return Err(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message: describe_failure(
-                        &e,
-                        &verdict,
-                        label,
-                        strip_brackets(&target.hostname),
-                        target.port,
-                        None,
-                    ),
-                }
-                .into());
+        match time::timeout(self.handshake_timeout, connecting).await {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(e)) => Err(TransportError::Unreachable {
+                host: label.to_owned(),
+                message: describe_failure(
+                    &e,
+                    verdict,
+                    label,
+                    strip_brackets(&target.hostname),
+                    target.port,
+                    None,
+                ),
             }
-            Err(_) => {
-                return Err(ConnectFailure::timed_out(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message: format!(
-                        "answered, then did not finish the SSH handshake within {} ms",
-                        self.handshake_timeout.as_millis()
-                    ),
-                }));
-            }
-        };
-
-        match time::timeout(
-            self.handshake_timeout,
-            authenticate(&mut session, target, label),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error.into()),
-            Err(_) => {
-                return Err(ConnectFailure::timed_out(TransportError::Unreachable {
-                    host: label.to_owned(),
-                    message: format!(
-                        "SSH authentication did not finish within {} ms",
-                        self.handshake_timeout.as_millis()
-                    ),
-                }));
-            }
+            .into()),
+            Err(_) => Err(ConnectFailure::timed_out(TransportError::Unreachable {
+                host: label.to_owned(),
+                message: format!(
+                    "answered, then did not finish the SSH handshake within {} ms",
+                    self.handshake_timeout.as_millis()
+                ),
+            })),
         }
-        self.connections_opened.fetch_add(1, Ordering::Relaxed);
-        Ok(session)
+    }
+
+    /// Authenticates a handshaken session under the handshake timeout.
+    async fn authenticate_within_timeout(
+        &self,
+        session: &mut Handle<KeyVerifier>,
+        target: &ResolvedTarget,
+        label: &str,
+    ) -> Result<(), ConnectFailure> {
+        match time::timeout(self.handshake_timeout, authenticate(session, target, label)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => Err(ConnectFailure::timed_out(TransportError::Unreachable {
+                host: label.to_owned(),
+                message: format!(
+                    "SSH authentication did not finish within {} ms",
+                    self.handshake_timeout.as_millis()
+                ),
+            })),
+        }
     }
 
     /// Closes every pooled connection.
@@ -3026,20 +3161,7 @@ impl SshTransport {
     ) -> Result<ExecOutcome, TransportError> {
         let session = self.session(host).await?;
 
-        let mut channel = match session.channel_open_session().await {
-            Ok(channel) => channel,
-            Err(e) => {
-                // Drop this session so the caller's one retry reconnects, but
-                // only while the pool still holds it: concurrent failures on
-                // one stale session must not each evict the session the first
-                // retry has just reconnected.
-                self.forget_session(&host.name, &session).await;
-                return Err(TransportError::ChannelOpenFailed {
-                    host: host.name.clone(),
-                    message: e.to_string(),
-                });
-            }
-        };
+        let mut channel = self.open_exec_channel(host, &session).await?;
         channel
             .exec(true, command)
             .await
@@ -3048,6 +3170,38 @@ impl SshTransport {
                 message: e.to_string(),
             })?;
 
+        Self::send_exec_stdin(host, &channel, stdin).await?;
+        Ok(Self::read_exec_output(&mut channel, chunks, max_bytes).await)
+    }
+
+    /// Opens an exec channel, evicting the failed session before a retry.
+    async fn open_exec_channel(
+        &self,
+        host: &Host,
+        session: &Session,
+    ) -> Result<Channel<Msg>, TransportError> {
+        match session.channel_open_session().await {
+            Ok(channel) => Ok(channel),
+            Err(e) => {
+                // Drop this session so the caller's one retry reconnects, but
+                // only while the pool still holds it: concurrent failures on
+                // one stale session must not each evict the session the first
+                // retry has just reconnected.
+                self.forget_session(&host.name, session).await;
+                Err(TransportError::ChannelOpenFailed {
+                    host: host.name.clone(),
+                    message: e.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Sends the payload on stdin and closes the command's input.
+    async fn send_exec_stdin(
+        host: &Host,
+        channel: &Channel<Msg>,
+        stdin: Option<&[u8]>,
+    ) -> Result<(), TransportError> {
         // The exec request has been handed to the session. From here on the
         // remote command may exist, so every failure is `PostSpawnFailed`,
         // never `ExecFailed`: a launch path must not read it as a
@@ -3073,8 +3227,15 @@ impl SshTransport {
             .map_err(|e| TransportError::PostSpawnFailed {
                 host: host.name.clone(),
                 message: format!("could not close the input stream: {e}"),
-            })?;
+            })
+    }
 
+    /// Reads command output and forwards each stream while retaining a bounded result.
+    async fn read_exec_output(
+        channel: &mut Channel<Msg>,
+        chunks: Option<&mpsc::Sender<Chunk>>,
+        max_bytes: usize,
+    ) -> ExecOutcome {
         // Capped, and capped whether or not anyone is streaming. A streaming
         // reader sees every byte as it arrives; this copy is what the result
         // envelope carries, and it is the one an unbounded command grows until
@@ -3113,18 +3274,20 @@ impl SshTransport {
         // Keep the raw cap occupied until EOF. Below the cap SSH retains its
         // existing lossy decoding policy; at the cap no replacement character
         // may stand in for a scalar whose remaining bytes were discarded.
-        for output in [&mut stdout, &mut stderr] {
-            if output.len() == max_bytes {
-                truncated |= transport::finalize_bounded_bytes(output);
-            }
-        }
-        Ok(ExecOutcome {
+        truncated |= finalize_exec_output(&mut stdout, max_bytes);
+        truncated |= finalize_exec_output(&mut stderr, max_bytes);
+        ExecOutcome {
             exit,
             stdout: transport::utf8_lossy_owned(stdout),
             stderr: transport::utf8_lossy_owned(stderr),
             truncated,
-        })
+        }
     }
+}
+
+/// Finalizes retained output only when it reached the raw byte limit.
+fn finalize_exec_output(output: &mut Vec<u8>, max_bytes: usize) -> bool {
+    output.len() == max_bytes && transport::finalize_bounded_bytes(output)
 }
 
 /// Appends what fits under the ceiling, and reports whether anything did not.
@@ -3238,25 +3401,8 @@ async fn authenticate(
     // `SSH_AUTH_SOCK` is a Unix socket; elsewhere (a compile surface only,
     // native Windows being a non-goal) authentication goes to key files.
     #[cfg(unix)]
-    if let Ok(mut agent) = AgentClient::connect_env().await
-        && let Ok(identities) = agent.request_identities().await
-    {
-        for identity in identities {
-            let AgentIdentity::PublicKey { key, .. } = &identity else {
-                // Certificates need a configured authority; skip them
-                // rather than pretending to evaluate one.
-                continue;
-            };
-            let key = key.clone();
-            match session
-                .authenticate_publickey_with(target.user.clone(), key, None, &mut agent)
-                .await
-            {
-                Ok(res) if res.success() => return Ok(()),
-                Ok(_) => attempts.push("agent key rejected".to_owned()),
-                Err(e) => attempts.push(format!("agent: {e}")),
-            }
-        }
+    if authenticate_with_agent(session, target, &mut attempts).await {
+        return Ok(());
     }
 
     let candidates: Vec<PathBuf> = if target.identity_files.is_empty() {
@@ -3265,29 +3411,8 @@ async fn authenticate(
         target.identity_files.clone()
     };
     for path in candidates {
-        if !path.exists() {
-            continue;
-        }
-        let Ok(key) = keys::load_secret_key(&path, None) else {
-            attempts.push(format!("{}: could not be loaded", path.display()));
-            continue;
-        };
-        let hash_alg = session
-            .best_supported_rsa_hash()
-            .await
-            .ok()
-            .flatten()
-            .flatten();
-        match session
-            .authenticate_publickey(
-                target.user.clone(),
-                PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-            )
-            .await
-        {
-            Ok(res) if res.success() => return Ok(()),
-            Ok(_) => attempts.push(format!("{}: rejected", path.display())),
-            Err(e) => attempts.push(format!("{}: {e}", path.display())),
+        if authenticate_with_key_file(session, target, &path, &mut attempts).await {
+            return Ok(());
         }
     }
 
@@ -3299,6 +3424,77 @@ async fn authenticate(
             attempts.join("; ")
         },
     })
+}
+
+/// Tries every public key the agent holds; `true` once one is accepted.
+#[cfg(unix)]
+async fn authenticate_with_agent(
+    session: &mut client::Handle<KeyVerifier>,
+    target: &ResolvedTarget,
+    attempts: &mut Vec<String>,
+) -> bool {
+    let Ok(mut agent) = AgentClient::connect_env().await else {
+        return false;
+    };
+    let Ok(identities) = agent.request_identities().await else {
+        return false;
+    };
+    for identity in identities {
+        let AgentIdentity::PublicKey { key, .. } = &identity else {
+            // Certificates need a configured authority; skip them
+            // rather than pretending to evaluate one.
+            continue;
+        };
+        let key = key.clone();
+        match session
+            .authenticate_publickey_with(target.user.clone(), key, None, &mut agent)
+            .await
+        {
+            Ok(res) if res.success() => return true,
+            Ok(_) => attempts.push("agent key rejected".to_owned()),
+            Err(e) => attempts.push(format!("agent: {e}")),
+        }
+    }
+    false
+}
+
+/// Tries one key file, when it exists; `true` once it is accepted.
+async fn authenticate_with_key_file(
+    session: &mut client::Handle<KeyVerifier>,
+    target: &ResolvedTarget,
+    path: &Path,
+    attempts: &mut Vec<String>,
+) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let Ok(key) = keys::load_secret_key(path, None) else {
+        attempts.push(format!("{}: could not be loaded", path.display()));
+        return false;
+    };
+    let hash_alg = session
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    match session
+        .authenticate_publickey(
+            target.user.clone(),
+            PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+        )
+        .await
+    {
+        Ok(res) if res.success() => true,
+        Ok(_) => {
+            attempts.push(format!("{}: rejected", path.display()));
+            false
+        }
+        Err(e) => {
+            attempts.push(format!("{}: {e}", path.display()));
+            false
+        }
+    }
 }
 
 fn default_identity_files() -> Vec<PathBuf> {

@@ -265,12 +265,7 @@ pub async fn control(
         payload,
     } = control_inputs(&args, &host)?;
     let names = vec![host.name.clone()];
-    let summary = match args.action {
-        Action::Acquire => format!("workflow acquire on {}", host.name),
-        Action::Renew => format!("workflow renew on {}", host.name),
-        Action::Fence => format!("workflow fence on {}", host.name),
-        Action::Release => format!("workflow release on {}", host.name),
-    };
+    let summary = format!("workflow {action} on {}", host.name);
     if let Some(plan) = deck.gate_with_plan(
         &Gate {
             face: deck.face(),
@@ -288,58 +283,12 @@ pub async fn control(
         return Ok(Json(answers::Gated::Plan(plan)));
     }
 
-    let response = match args.action {
-        Action::Acquire => {
-            let Some(acquire) = acquire.as_ref() else {
-                return Err(ErrorData::invalid_params(
-                    "workflow acquire requires acquire",
-                    None,
-                ));
-            };
-            workflow::acquire(deck.transport(), &host, acquire)
-                .await
-                .map_err(workflow_error)?
-        }
-        Action::Renew => {
-            let Some(context) = context.as_ref() else {
-                return Err(ErrorData::invalid_params(
-                    "workflow renew requires context",
-                    None,
-                ));
-            };
-            let Some(ttl_seconds) = ttl_seconds else {
-                return Err(ErrorData::invalid_params(
-                    "workflow renew requires ttl_seconds",
-                    None,
-                ));
-            };
-            workflow::renew(deck.transport(), &host, context, ttl_seconds)
-                .await
-                .map_err(workflow_error)?
-        }
-        Action::Fence => {
-            let Some(context) = context.as_ref() else {
-                return Err(ErrorData::invalid_params(
-                    "workflow fence requires context",
-                    None,
-                ));
-            };
-            workflow::fence(deck.transport(), &host, context)
-                .await
-                .map_err(workflow_error)?
-        }
-        Action::Release => {
-            let Some(context) = context.as_ref() else {
-                return Err(ErrorData::invalid_params(
-                    "workflow release requires context",
-                    None,
-                ));
-            };
-            workflow::release(deck.transport(), &host, context)
-                .await
-                .map_err(workflow_error)?
-        }
+    let lifecycle = LifecycleInputs {
+        context: context.as_ref(),
+        acquire: acquire.as_ref(),
+        ttl_seconds,
     };
+    let response = apply_control(deck, &host, args.action, &lifecycle).await?;
     deck.record(
         &AuditEntry::new(deck.face(), "workflow_control")
             .on(&args.host)
@@ -351,6 +300,54 @@ pub async fn control(
         action: action.to_owned(),
         response,
     })))
+}
+
+/// The validated lifecycle inputs one control action runs with.
+struct LifecycleInputs<'a> {
+    context: Option<&'a Context>,
+    acquire: Option<&'a Acquire>,
+    ttl_seconds: Option<u32>,
+}
+
+/// Runs one confirmed lifecycle action on the target.
+async fn apply_control(
+    deck: &Spacedeck,
+    host: &spacedeck::Host,
+    action: Action,
+    inputs: &LifecycleInputs<'_>,
+) -> Result<Response, ErrorData> {
+    let transport = deck.transport();
+    let applied = match action {
+        Action::Acquire => {
+            let acquire = required(inputs.acquire, "workflow acquire requires acquire")?;
+            workflow::acquire(transport, host, acquire).await
+        }
+        Action::Renew => {
+            let (context, ttl_seconds) = renewal_inputs(inputs)?;
+            workflow::renew(transport, host, context, ttl_seconds).await
+        }
+        Action::Fence => {
+            let context = required(inputs.context, "workflow fence requires context")?;
+            workflow::fence(transport, host, context).await
+        }
+        Action::Release => {
+            let context = required(inputs.context, "workflow release requires context")?;
+            workflow::release(transport, host, context).await
+        }
+    };
+    applied.map_err(workflow_error)
+}
+
+/// The lease context and lifetime a renewal cannot run without.
+fn renewal_inputs<'a>(inputs: &LifecycleInputs<'a>) -> Result<(&'a Context, u32), ErrorData> {
+    let context = required(inputs.context, "workflow renew requires context")?;
+    let ttl_seconds = required(inputs.ttl_seconds, "workflow renew requires ttl_seconds")?;
+    Ok((context, ttl_seconds))
+}
+
+/// The lifecycle input an action cannot run without, else the named refusal.
+fn required<T>(input: Option<T>, refusal: &'static str) -> Result<T, ErrorData> {
+    input.ok_or_else(|| ErrorData::invalid_params(refusal, None))
 }
 
 /// Submit one guarded workflow stage through the ordinary detached-job path.
@@ -625,8 +622,25 @@ fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, Error
     let host = deck.workflow_context_host(&args.context)?;
     let configured = sync::lookup(&deck.config().sync, &args.profile)
         .map_err(|error| mcp::profile_lookup_error(&error))?;
+    require_copy_profile(configured, &args.profile)?;
+    require_copy_destination(deck, configured, args, &host)?;
+    require_prepared_source(&args.source, &configured.sources)?;
+    let mut profile = configured.clone();
+    profile.sources = vec![args.source.clone()];
+    let transfer = guarded_copy_transfer(&profile, &host, args)?;
+    Ok(PreparedCopy {
+        host,
+        profile,
+        transfer,
+    })
+}
+
+/// Refuses a profile a workflow copy cannot use: anything but a plain,
+/// non-deleting push without verify hooks, daemon destinations or unsafe
+/// rsync arguments.
+fn require_copy_profile(configured: &SyncProfile, name: &str) -> Result<(), ErrorData> {
     configured
-        .validate(&args.profile)
+        .validate(name)
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
     if configured.direction != Direction::Push {
         return Err(ErrorData::invalid_params(
@@ -650,7 +664,17 @@ fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, Error
             None,
         ));
     }
-    reject_unsafe_rsync_args(&configured.rsync_args)?;
+    reject_unsafe_rsync_args(&configured.rsync_args)
+}
+
+/// Refuses a copy whose context host is outside the profile's host set or
+/// whose destination is not the profile's configured one.
+fn require_copy_destination(
+    deck: &Spacedeck,
+    configured: &SyncProfile,
+    args: &CopyArgs,
+    host: &spacedeck::Host,
+) -> Result<(), ErrorData> {
     let profile_hosts = configured
         .host_set(&args.profile)
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
@@ -680,11 +704,18 @@ fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, Error
             None,
         ));
     }
-    require_prepared_source(&args.source, &configured.sources)?;
-    let mut profile = configured.clone();
-    profile.sources = vec![args.source.clone()];
+    Ok(())
+}
+
+/// The profile's transfer to the context host, with the stage's workflow
+/// guard bound into its argv.
+fn guarded_copy_transfer(
+    profile: &SyncProfile,
+    host: &spacedeck::Host,
+    args: &CopyArgs,
+) -> Result<Transfer, ErrorData> {
     let mut transfer = profile
-        .transfer_for_host(&args.profile, &host, false)
+        .transfer_for_host(&args.profile, host, false)
         .map_err(|error| match error {
             SyncError::HostWindowClosed { .. } => state::transfer_error(&error).into(),
             _ => ErrorData::invalid_params(error.to_string(), None),
@@ -716,11 +747,7 @@ fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, Error
             .argv
             .insert(1, format!("--rsync-path={guarded_path}"));
     }
-    Ok(PreparedCopy {
-        host,
-        profile,
-        transfer,
-    })
+    Ok(transfer)
 }
 
 const DEFAULT_COPY_TIMEOUT: Duration = Duration::from_secs(45 * 60);

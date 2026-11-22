@@ -39,6 +39,7 @@ use spacedeck::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::string::FromUtf8Error;
 use std::sync::Mutex;
 use std::{mem, slice};
 
@@ -66,6 +67,37 @@ struct SelectedGangResumeJobs {
 struct GangResumeValidation {
     world_size: u32,
     remaining: Vec<RankRequirement>,
+}
+
+/// Which audit records a history request asks for.
+struct HistoryFilter {
+    plans: bool,
+    actor: String,
+    action: Option<String>,
+    host: Option<String>,
+}
+
+impl HistoryFilter {
+    /// Whether a record is one the request asked for.
+    fn admits(&self, entry: &AuditEntry) -> bool {
+        if !self.plans && entry.plan_only {
+            return false;
+        }
+        if !self.actor.is_empty() && entry.actor != self.actor {
+            return false;
+        }
+        if let Some(action) = &self.action
+            && &entry.action != action
+        {
+            return false;
+        }
+        if let Some(host) = &self.host
+            && !entry.hosts.iter().any(|h| h == host)
+        {
+            return false;
+        }
+        true
+    }
 }
 
 struct TransferRequest<'a> {
@@ -901,15 +933,7 @@ impl Spacedeck {
         let hosts = self.hosts(&args.hosts)?;
         let packets = wake::packets_for(&hosts).map_err(|e| wake_error(&e))?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-        let relays = match &args.via {
-            Some(via) => self.exec_hosts(via)?,
-            None => Vec::new(),
-        };
-        // Before the plan as well as the send: a relay outside its window
-        // would refuse the confirmed wake anyway.
-        if let Some(refusal) = schedule::window_refusal_now(&relays) {
-            return Err(FaceError::coded(ErrorCode::NoEligibleHost, refusal));
-        }
+        let relays = self.wake_relays(args.via.as_deref())?;
         let relay_options = RunOptions::for_contact(&self.config().defaults);
 
         let summary = format!(
@@ -947,17 +971,47 @@ impl Spacedeck {
             return Ok(answers::Gated::Plan(plan));
         }
 
+        self.send_wake(&args, &packets, &relays, &relay_options, &names)
+            .await
+            .map(answers::Gated::Done)
+    }
+
+    /// The relay hosts a wake goes through, refused when one is outside its
+    /// window.
+    fn wake_relays(&self, via: Option<&str>) -> Result<Vec<spacedeck::Host>, FaceError> {
+        let relays = match via {
+            Some(via) => self.exec_hosts(via)?,
+            None => Vec::new(),
+        };
+        // Before the plan as well as the send: a relay outside its window
+        // would refuse the confirmed wake anyway.
+        if let Some(refusal) = schedule::window_refusal_now(&relays) {
+            return Err(FaceError::coded(ErrorCode::NoEligibleHost, refusal));
+        }
+        Ok(relays)
+    }
+
+    /// Sends a confirmed wake: the relays checked, the local broadcast, the
+    /// audit record, then the relays asked to send.
+    async fn send_wake(
+        &self,
+        args: &WakeArgs,
+        packets: &[wake::Packet],
+        relays: &[spacedeck::Host],
+        relay_options: &RunOptions,
+        names: &[String],
+    ) -> Result<answers::Wake, FaceError> {
         // Every relay is asked what it can run before anything is sent, the
         // local broadcast included: an unusable relay sends nothing at all.
         let checked = match &args.via {
             Some(_via) => Some(
-                wake::check_relays(self.transport(), &relays, &relay_options)
+                wake::check_relays(self.transport(), relays, relay_options)
                     .await
                     .map_err(|e| wake_error(&e))?,
             ),
             None => None,
         };
-        let local = wake::send_locally(&packets);
+        let local = wake::send_locally(packets);
 
         // Packets have left this machine whatever the relays do, so the trail
         // records the wake before the relays are asked: a request dropped
@@ -965,7 +1019,7 @@ impl Spacedeck {
         self.record(
             &AuditEntry::new(self.face(), "wake")
                 .on(&args.hosts)
-                .hosts(names.clone())
+                .hosts(names.to_vec())
                 .argv(
                     args.via
                         .iter()
@@ -974,22 +1028,15 @@ impl Spacedeck {
         );
         let relayed = match &checked {
             Some(checked) => checked
-                .send(self.transport(), &packets, &relay_options)
+                .send(self.transport(), packets, relay_options)
                 .await
                 .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?,
             None => Vec::new(),
         };
         let relayed_summary = Summary::of(&relayed);
-        Ok(answers::Gated::Done(answers::Wake {
+        Ok(answers::Wake {
             schema: answers::schema(),
-            // A packet sent is not a host awake: the answer says what was sent
-            // and from where, and `fleet_status` says who came back.
-            // Without a relay the local broadcast is the only route, and
-            // every packet must have left for the wake to have gone out.
-            ok: match &args.via {
-                None => wake::local_summary(&local).failed == 0,
-                Some(_) => relayed.is_empty() || relayed_summary.ok > 0,
-            },
+            ok: wake_went_out(args.via.is_some(), &local, &relayed, &relayed_summary),
             sent: local
                 .iter()
                 .map(|(host, error)| answers::WakeSent {
@@ -1000,7 +1047,7 @@ impl Spacedeck {
                 .collect(),
             relayed,
             summary: relayed_summary,
-        }))
+        })
     }
 
     /// The half `copy` and `fetch` share: check, gate, transfer, record.
@@ -1021,28 +1068,15 @@ impl Spacedeck {
             argv,
             payload: request_payload,
         } = request;
-        profile
-            .validate(verb)
-            .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
-        let hosts = self.hosts(expression)?;
+        let hosts = self.one_off_transfer_hosts(profile, verb, expression)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-        profile
-            .check_one_destination_per_host(hosts.len())
-            .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
 
         // Construct the exact transfers before the approval gate. Besides
         // making the later execution reuse one construction, this binds the
         // local/SSH route and the canonical local paths into the private
         // approval payload. A host alias or backend change cannot confirm a
         // token for a different rsync invocation.
-        let mut transfers = Vec::with_capacity(hosts.len());
-        for host in &hosts {
-            transfers.push(
-                profile
-                    .transfer_for_host(verb, host, false)
-                    .map_err(|e| state::transfer_error(&e))?,
-            );
-        }
+        let transfers = planned_transfers(profile, verb, &hosts)?;
         let mut summary = profile.plan_summary(verb, &transfers);
         if profile.mkpath {
             // Preserve the established one-off plan wording alongside the
@@ -1096,21 +1130,7 @@ impl Spacedeck {
         .await
         .map_err(|e| FaceError::internal_with_data(e.to_string(), None))?;
 
-        let mut results = Vec::with_capacity(outcomes.len());
-        for ((host, transfer), outcome) in hosts.iter().zip(&transfers).zip(&outcomes) {
-            let (status, error, retryable) = transfer_verdict(outcome);
-            results.push(answers::TransferResult {
-                host: host.name.clone(),
-                ok: outcome.ok(),
-                status,
-                error,
-                retryable,
-                exit: outcome.exit,
-                files: outcome.files_transferred(),
-                truncated: outcome.truncated,
-                destination: transfer.destination.clone(),
-            });
-        }
+        let results = transfer_results(&hosts, &transfers, &outcomes);
         self.record(
             &AuditEntry::new(self.face(), verb)
                 .on(expression)
@@ -1124,6 +1144,24 @@ impl Spacedeck {
             direction: profile.direction.to_string(),
             transfers: results,
         }))
+    }
+
+    /// The hosts a valid one-off transfer goes to, refused when the profile
+    /// cannot give each of them its own destination.
+    fn one_off_transfer_hosts(
+        &self,
+        profile: &SyncProfile,
+        verb: &str,
+        expression: &str,
+    ) -> Result<Vec<spacedeck::Host>, FaceError> {
+        profile
+            .validate(verb)
+            .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
+        let hosts = self.hosts(expression)?;
+        profile
+            .check_one_destination_per_host(hosts.len())
+            .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
+        Ok(hosts)
     }
 
     /// Queue a manifest's jobs onto the fleet.
@@ -1154,36 +1192,7 @@ impl Spacedeck {
         &self,
         args: &SubmitArgs,
     ) -> Result<PreparedServerSubmission, FaceError> {
-        if args.plan_token.is_none() && args.run_id.is_some() {
-            return Err(FaceError::refused_with_data(
-                "run_id is server-minted on an initial submit; only echo a planned run_id with plan_token",
-                Some(json!({
-                    "code": ErrorCode::InvalidArguments,
-                    "run_error": {
-                        "schema": "spacedeck/run-error-v1",
-                        "kind": "run_id_not_selectable",
-                    },
-                })),
-            ));
-        }
-        if args.plan_token.is_some() && args.run_id.is_none() {
-            return Err(FaceError::refused_with_data(
-                "confirming a coordinated submit requires the run_id returned by its plan",
-                Some(json!({
-                    "code": ErrorCode::InvalidArguments,
-                    "run_error": {
-                        "schema": "spacedeck/run-error-v1",
-                        "kind": "planned_run_id_required",
-                    },
-                })),
-            ));
-        }
-        if args.idempotency_token.is_empty() {
-            return Err(FaceError::refused_with_data(
-                "idempotency_token is required and may not be empty",
-                None,
-            ));
-        }
+        refuse_unbound_submit(args)?;
         // Resolve the configured authority before parsing or resolving the
         // requested manifest. A planned or submitted operation must never
         // exist without the explicit absolute root that owns its run catalog.
@@ -1202,10 +1211,7 @@ impl Spacedeck {
         .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
         let names: Vec<String> = prepared.hosts().iter().map(|h| h.name.clone()).collect();
         let expression = prepared.manifest().manifest.on.clone();
-        let total = match &prepared {
-            schedule::PreparedSubmission::Matrix(matrix) => matrix.planned.len(),
-            schedule::PreparedSubmission::Gang(gang) => gang.plan.workers as usize,
-        };
+        let total = submission_total(&prepared);
         let command_previews = submission_command_previews(&prepared)
             .map_err(|error| FaceError::refused_with_data(error.to_string(), None))?;
         let drain_all = args.drain.unwrap_or(false);
@@ -1216,12 +1222,7 @@ impl Spacedeck {
         // identity. A confirmation already carries the identity bound by its
         // plan; let the approval gate consume or refuse that request before the
         // coordinated submit path validates it against the idempotency token.
-        let run_id = match &submit_options.run_id {
-            Some(run_id) => run_id.clone(),
-            None => {
-                schedule::submission_run_id(&prepared, &submit_options).map_err(submit_error)?
-            }
-        };
+        let run_id = planned_run_id(&prepared, &submit_options)?;
         submit_options.run_id = Some(run_id.clone());
         let effective_manifest_fingerprint = prepared
             .manifest()
@@ -1484,30 +1485,14 @@ impl Spacedeck {
         } else {
             audit::current_actor()
         };
-        let action = args.action;
-        let host = args.host;
+        let filter = HistoryFilter {
+            plans,
+            actor,
+            action: args.action,
+            host: args.host,
+        };
         let read = self
-            .run_blocking(move || {
-                log.read_counted(limit, &|entry| {
-                    if !plans && entry.plan_only {
-                        return false;
-                    }
-                    if !actor.is_empty() && entry.actor != actor {
-                        return false;
-                    }
-                    if let Some(action) = &action
-                        && &entry.action != action
-                    {
-                        return false;
-                    }
-                    if let Some(host) = &host
-                        && !entry.hosts.iter().any(|h| h == host)
-                    {
-                        return false;
-                    }
-                    true
-                })
-            })
+            .run_blocking(move || log.read_counted(limit, &|entry| filter.admits(entry)))
             .await
             .map_err(|error| FaceError::internal_with_data(error, None))?
             .map_err(|error| FaceError::internal_with_data(error.to_string(), None))?;
@@ -1636,22 +1621,8 @@ impl Spacedeck {
 
         // The run-scoped immutable snapshot, rather than a mutable name-path
         // copy on a worker, is the manifest authority for both kinds.
-        let stored_text = String::from_utf8(selected.snapshot).map_err(|error| {
-            FaceError::internal_with_data(
-                format!(
-                    "coordinated run {} has a non-UTF-8 manifest snapshot: {error}",
-                    run_id.as_str()
-                ),
-                Some(json!({
-                    "code": ErrorCode::Internal,
-                    "run_error": {
-                        "schema": "spacedeck/run-error-v1",
-                        "kind": "invalid_snapshot",
-                        "run_id": run_id.as_str(),
-                    }
-                })),
-            )
-        })?;
+        let stored_text = String::from_utf8(selected.snapshot)
+            .map_err(|error| invalid_snapshot_error(&run_id, &error))?;
 
         if selected.record.kind == ManifestKind::Gang {
             let search = vec![authority_host];
@@ -1686,17 +1657,7 @@ impl Spacedeck {
         .map_err(|error| resume_error(&error))?;
 
         if found.record.authority != selected_authority_pin {
-            return Err(FaceError::refused_with_data(
-                "the coordinated run authority changed while preparing resume approval; request a fresh plan",
-                Some(json!({
-                    "code": ErrorCode::InvalidArguments,
-                    "run_error": {
-                        "schema": "spacedeck/run-error-v1",
-                        "kind": "authority_changed",
-                        "run_id": run_id.as_str(),
-                    },
-                })),
-            ));
+            return Err(resume_authority_changed(&run_id));
         }
 
         self.resume_matrix(MatrixResumeContext {
@@ -1741,22 +1702,8 @@ impl Spacedeck {
         // Gated like `submit`, because it is a submit: this places work on
         // machines, and an agent that had a gated `submit` refused must not
         // find the same placement ungated one verb over.
-        let mut summary = format!(
-            "resume manifest {:?} run {}: {} of {} job(s) left, placed among {} candidate host(s) ({}). \
-             Placement is chosen at drain time, so this approves the job set rather \
-             than a host assignment.",
-            args.manifest_id,
-            run_id.as_str(),
-            inner.remaining.len(),
-            inner.planned.len(),
-            names.len(),
-            names.join(", ")
-        );
-        manifest::append_command_previews(&mut summary, &command_previews);
-        if !inner.unread_excluded.is_empty() {
-            summary.push_str(&unread_excluded_note(&inner.unread_excluded));
-        }
-        append_resume_liveness_summary(&mut summary, &inner.liveness_errors);
+        let summary =
+            matrix_resume_summary(&args.manifest_id, &run_id, inner, &names, &command_previews);
         let mut resume_options = self.submit_options(None, false);
         // Preserve the caller's selector for core's confirmation-time check;
         // the resolved run identity is bound separately in the approval payload.
@@ -2418,14 +2365,7 @@ impl Spacedeck {
             .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
         let (expression, hosts) = self.sync_hosts(&profile_expression, args.on.as_deref())?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-        let mut transfers = Vec::with_capacity(hosts.len());
-        for host in &hosts {
-            transfers.push(
-                profile
-                    .transfer_for_host(&args.profile, host, false)
-                    .map_err(|e| state::transfer_error(&e))?,
-            );
-        }
+        let transfers = planned_transfers(profile, &args.profile, &hosts)?;
 
         let summary = profile.plan_summary(&args.profile, &transfers);
         if let Some(plan) = self.gate_with_plan(
@@ -2477,20 +2417,7 @@ impl Spacedeck {
         .map_err(|e| FaceError::internal_with_data(e.to_string(), None))?;
 
         let summary = sync_counts(&outcomes);
-        let mut results = Vec::with_capacity(outcomes.len());
-        for (host, outcome) in hosts.iter().zip(outcomes) {
-            let (status, error, retryable) = transfer_verdict(&outcome);
-            results.push(answers::SyncResult {
-                host: host.name.clone(),
-                ok: outcome.ok(),
-                status,
-                error,
-                retryable,
-                exit: outcome.exit,
-                files: outcome.files_transferred(),
-                truncated: outcome.truncated,
-            });
-        }
+        let results = sync_results(&hosts, outcomes);
         self.record(
             &AuditEntry::new(self.face(), "sync")
                 .on(&expression)
@@ -2562,67 +2489,81 @@ impl Spacedeck {
                         script,
                     })
                     .await?;
-                Ok(match answer {
-                    answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
-                    answers::Gated::Done(run) => answers::Gated::Done(answers::Replay::Run(run)),
-                })
+                Ok(gated_as(answer, answers::Replay::Run))
             }
             Replay::Submit {
                 on,
                 manifest,
                 digest,
             } => {
-                let token = args.idempotency_token.clone().ok_or_else(|| {
-                    FaceError::refused(format!(
-                        "record {} is a submit, and replaying it needs an \
-                             `idempotency_token`: without one a retry after a timeout places the \
-                             work twice",
-                        entry.id
-                    ))
-                })?;
-                let manifest_path = manifest.clone();
-                let text = self
-                    .run_blocking(move || {
-                        statedir::read_to_string_bounded(
-                            &manifest_path,
-                            statedir::MAX_STATE_READ_BYTES,
-                        )
-                    })
+                self.replay_submit(&args, &entry, on, manifest, &digest)
                     .await
-                    .map_err(FaceError::internal)?
-                    .map_err(|error| {
-                        FaceError::refused(format!(
-                            "could not read {}: {error}",
-                            manifest.display()
-                        ))
-                    })?;
-                if token::digest(&text) != digest {
-                    return Err(FaceError::refused(format!(
-                        "{} has changed since record {} submitted it; submit it afresh \
-                             rather than replaying a record of a different file",
-                        manifest.display(),
-                        entry.id
-                    )));
-                }
-                let answer = self
-                    .submit_operation(SubmitArgs {
-                        manifest: text,
-                        drain: Some(false),
-                        idempotency_token: token,
-                        run_id: args.run_id.clone(),
-                        hosts: args.hosts.clone().or(on),
-                        plan: args.plan,
-                        plan_token: args.plan_token.clone(),
-                    })
-                    .await?;
-                Ok(match answer {
-                    answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
-                    answers::Gated::Done(submitted) => {
-                        answers::Gated::Done(answers::Replay::Submit(Box::new(submitted)))
-                    }
-                })
             }
         }
+    }
+
+    /// The `submit` half of a replay: the recorded manifest, unchanged since,
+    /// submitted again under the caller's idempotency token.
+    async fn replay_submit(
+        &self,
+        args: &ReplayArgs,
+        entry: &AuditEntry,
+        on: Option<String>,
+        manifest: PathBuf,
+        digest: &str,
+    ) -> Result<answers::Gated<answers::Replay>, FaceError> {
+        let token = args.idempotency_token.clone().ok_or_else(|| {
+            FaceError::refused(format!(
+                "record {} is a submit, and replaying it needs an \
+                             `idempotency_token`: without one a retry after a timeout places the \
+                             work twice",
+                entry.id
+            ))
+        })?;
+        let text = self.recorded_manifest_text(entry, manifest, digest).await?;
+        let answer = self
+            .submit_operation(SubmitArgs {
+                manifest: text,
+                drain: Some(false),
+                idempotency_token: token,
+                run_id: args.run_id.clone(),
+                hosts: args.hosts.clone().or(on),
+                plan: args.plan,
+                plan_token: args.plan_token.clone(),
+            })
+            .await?;
+        Ok(gated_as(answer, |submitted| {
+            answers::Replay::Submit(Box::new(submitted))
+        }))
+    }
+
+    /// The text of the manifest a submit record names, refused when the file
+    /// cannot be read or is no longer the one the record submitted.
+    async fn recorded_manifest_text(
+        &self,
+        entry: &AuditEntry,
+        manifest: PathBuf,
+        digest: &str,
+    ) -> Result<String, FaceError> {
+        let manifest_path = manifest.clone();
+        let text = self
+            .run_blocking(move || {
+                statedir::read_to_string_bounded(&manifest_path, statedir::MAX_STATE_READ_BYTES)
+            })
+            .await
+            .map_err(FaceError::internal)?
+            .map_err(|error| {
+                FaceError::refused(format!("could not read {}: {error}", manifest.display()))
+            })?;
+        if token::digest(&text) != digest {
+            return Err(FaceError::refused(format!(
+                "{} has changed since record {} submitted it; submit it afresh \
+                             rather than replaying a record of a different file",
+                manifest.display(),
+                entry.id
+            )));
+        }
+        Ok(text)
     }
 
     async fn prepare_replay_run(
@@ -3044,6 +2985,214 @@ fn coordinated_resume_error(error: schedule::CoordinatedResumeError) -> FaceErro
             })),
         ),
     }
+}
+
+/// Whether a wake went out: through at least one relay when relays were
+/// named, else as every local broadcast.
+fn wake_went_out(
+    via_relays: bool,
+    local: &[(String, Option<String>)],
+    relayed: &[HostResult],
+    relayed_summary: &Summary,
+) -> bool {
+    // A packet sent is not a host awake: the answer says what was sent
+    // and from where, and `fleet_status` says who came back.
+    // Without a relay the local broadcast is the only route, and
+    // every packet must have left for the wake to have gone out.
+    if via_relays {
+        relayed.is_empty() || relayed_summary.ok > 0
+    } else {
+        wake::local_summary(local).failed == 0
+    }
+}
+
+/// The exact transfer for every host, built once before the approval gate.
+fn planned_transfers(
+    profile: &SyncProfile,
+    name: &str,
+    hosts: &[spacedeck::Host],
+) -> Result<Vec<Transfer>, FaceError> {
+    let mut transfers = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        transfers.push(
+            profile
+                .transfer_for_host(name, host, false)
+                .map_err(|e| state::transfer_error(&e))?,
+        );
+    }
+    Ok(transfers)
+}
+
+/// One answer row per host of a finished one-off transfer.
+fn transfer_results(
+    hosts: &[spacedeck::Host],
+    transfers: &[Transfer],
+    outcomes: &[TransferOutcome],
+) -> Vec<answers::TransferResult> {
+    let mut results = Vec::with_capacity(outcomes.len());
+    for ((host, transfer), outcome) in hosts.iter().zip(transfers).zip(outcomes) {
+        let (status, error, retryable) = transfer_verdict(outcome);
+        results.push(answers::TransferResult {
+            host: host.name.clone(),
+            ok: outcome.ok(),
+            status,
+            error,
+            retryable,
+            exit: outcome.exit,
+            files: outcome.files_transferred(),
+            truncated: outcome.truncated,
+            destination: transfer.destination.clone(),
+        });
+    }
+    results
+}
+
+/// Refuses a submit whose run selector, plan token or idempotency token do
+/// not belong together.
+fn refuse_unbound_submit(args: &SubmitArgs) -> Result<(), FaceError> {
+    if args.plan_token.is_none() && args.run_id.is_some() {
+        return Err(FaceError::refused_with_data(
+            "run_id is server-minted on an initial submit; only echo a planned run_id with plan_token",
+            Some(json!({
+                "code": ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "run_id_not_selectable",
+                },
+            })),
+        ));
+    }
+    if args.plan_token.is_some() && args.run_id.is_none() {
+        return Err(FaceError::refused_with_data(
+            "confirming a coordinated submit requires the run_id returned by its plan",
+            Some(json!({
+                "code": ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "planned_run_id_required",
+                },
+            })),
+        ));
+    }
+    if args.idempotency_token.is_empty() {
+        return Err(FaceError::refused_with_data(
+            "idempotency_token is required and may not be empty",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// A gated answer with its performed half mapped; a plan passes through.
+fn gated_as<T, U>(answer: answers::Gated<T>, done: impl FnOnce(T) -> U) -> answers::Gated<U> {
+    match answer {
+        answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
+        answers::Gated::Done(performed) => answers::Gated::Done(done(performed)),
+    }
+}
+
+/// How many jobs a prepared submission places.
+fn submission_total(prepared: &schedule::PreparedSubmission) -> usize {
+    match prepared {
+        schedule::PreparedSubmission::Matrix(matrix) => matrix.planned.len(),
+        schedule::PreparedSubmission::Gang(gang) => gang.plan.workers as usize,
+    }
+}
+
+/// The run identity a submission is planned under: the one its confirmation
+/// echoes, else the one its idempotency token derives.
+fn planned_run_id(
+    prepared: &schedule::PreparedSubmission,
+    submit_options: &schedule::SubmitOptions,
+) -> Result<RunId, FaceError> {
+    match &submit_options.run_id {
+        Some(run_id) => Ok(run_id.clone()),
+        None => schedule::submission_run_id(prepared, submit_options).map_err(submit_error),
+    }
+}
+
+/// The internal error for a coordinated run whose manifest snapshot is not
+/// UTF-8.
+fn invalid_snapshot_error(run_id: &RunId, error: &FromUtf8Error) -> FaceError {
+    FaceError::internal_with_data(
+        format!(
+            "coordinated run {} has a non-UTF-8 manifest snapshot: {error}",
+            run_id.as_str()
+        ),
+        Some(json!({
+            "code": ErrorCode::Internal,
+            "run_error": {
+                "schema": "spacedeck/run-error-v1",
+                "kind": "invalid_snapshot",
+                "run_id": run_id.as_str(),
+            }
+        })),
+    )
+}
+
+/// The refusal for a run whose authority changed between selection and
+/// resumption.
+fn resume_authority_changed(run_id: &RunId) -> FaceError {
+    FaceError::refused_with_data(
+        "the coordinated run authority changed while preparing resume approval; request a fresh plan",
+        Some(json!({
+            "code": ErrorCode::InvalidArguments,
+            "run_error": {
+                "schema": "spacedeck/run-error-v1",
+                "kind": "authority_changed",
+                "run_id": run_id.as_str(),
+            },
+        })),
+    )
+}
+
+/// What a matrix resume asks approval for, in the plan's words.
+fn matrix_resume_summary(
+    manifest_id: &str,
+    run_id: &RunId,
+    inner: &schedule::Resumption,
+    names: &[String],
+    command_previews: &[JobPreview],
+) -> String {
+    let mut summary = format!(
+        "resume manifest {:?} run {}: {} of {} job(s) left, placed among {} candidate host(s) ({}). \
+         Placement is chosen at drain time, so this approves the job set rather \
+         than a host assignment.",
+        manifest_id,
+        run_id.as_str(),
+        inner.remaining.len(),
+        inner.planned.len(),
+        names.len(),
+        names.join(", ")
+    );
+    manifest::append_command_previews(&mut summary, command_previews);
+    if !inner.unread_excluded.is_empty() {
+        summary.push_str(&unread_excluded_note(&inner.unread_excluded));
+    }
+    append_resume_liveness_summary(&mut summary, &inner.liveness_errors);
+    summary
+}
+
+/// One answer row per host of a finished profile sync.
+fn sync_results(
+    hosts: &[spacedeck::Host],
+    outcomes: Vec<TransferOutcome>,
+) -> Vec<answers::SyncResult> {
+    let mut results = Vec::with_capacity(outcomes.len());
+    for (host, outcome) in hosts.iter().zip(outcomes) {
+        let (status, error, retryable) = transfer_verdict(&outcome);
+        results.push(answers::SyncResult {
+            host: host.name.clone(),
+            ok: outcome.ok(),
+            status,
+            error,
+            retryable,
+            exit: outcome.exit,
+            files: outcome.files_transferred(),
+            truncated: outcome.truncated,
+        });
+    }
+    results
 }
 
 fn submit_error(error: schedule::SubmitError) -> FaceError {

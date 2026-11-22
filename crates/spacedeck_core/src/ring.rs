@@ -41,9 +41,9 @@ use std::collections::VecDeque;
 #[cfg(feature = "system")]
 use std::ffi::OsStr;
 #[cfg(feature = "system")]
-use std::fs;
-#[cfg(feature = "system")]
 use std::fs::File;
+#[cfg(feature = "system")]
+use std::fs::{self, ReadDir};
 #[cfg(feature = "system")]
 use std::io;
 #[cfg(feature = "system")]
@@ -818,51 +818,48 @@ impl Ring {
     fn record_path_locked(&self, host: &str) -> io::Result<PathBuf> {
         let current = self.file(host);
         let identity = self.identity_file(host);
-        let current_exists = path_exists(&current)?;
-        let identity_exists = path_exists(&identity)?;
-        if current_exists || identity_exists {
-            if !identity_exists {
-                return Err(unverified_file_error(&current, host));
-            }
-            verify_identity(&identity, host)?;
+        if verified_current_state(&current, &identity, host)?.is_some() {
             return Ok(current);
         }
 
-        let v1 = self.v1_file(host);
-        if path_name_fits(&v1) && path_exists(&v1)? {
-            if path_name_fits(&self.legacy_file(host)) && path_exists(&self.legacy_file(host))? {
-                let legacy = self.legacy_file(host);
-                verify_existing_legacy_owner(&self.legacy_owner_file(host), &legacy, host)?;
-            }
+        if let Some(v1) = self.existing_v1_for_append(host)? {
             return Ok(v1);
         }
 
+        self.refuse_unmigrated_legacy(host)?;
+
+        publish_identity(&identity, host)?;
+        Ok(current)
+    }
+
+    /// The existing v1 file an append continues, after checking that a
+    /// legacy file beside it is owned by this host.
+    fn existing_v1_for_append(&self, host: &str) -> io::Result<Option<PathBuf>> {
+        let v1 = self.v1_file(host);
+        if !(path_name_fits(&v1) && path_exists(&v1)?) {
+            return Ok(None);
+        }
+        if path_name_fits(&self.legacy_file(host)) && path_exists(&self.legacy_file(host))? {
+            let legacy = self.legacy_file(host);
+            verify_existing_legacy_owner(&self.legacy_owner_file(host), &legacy, host)?;
+        }
+        Ok(Some(v1))
+    }
+
+    /// Refuses a host whose only history is an unmigrated legacy file.
+    fn refuse_unmigrated_legacy(&self, host: &str) -> io::Result<()> {
         let legacy = self.legacy_file(host);
         if path_name_fits(&legacy) && path_exists(&legacy)? {
             return Err(legacy_requires_migration(&legacy));
         }
-
-        match statedir::publish_private_noclobber(&identity, host.as_bytes()) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                verify_identity(&identity, host)?;
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(current)
+        Ok(())
     }
 
     /// Selects the source for a read while all candidate locks are held.
     fn read_path_locked(&self, host: &str) -> io::Result<Option<PathBuf>> {
         let current = self.file(host);
         let identity = self.identity_file(host);
-        let current_exists = path_exists(&current)?;
-        let identity_exists = path_exists(&identity)?;
-        if current_exists || identity_exists {
-            if !identity_exists {
-                return Err(unverified_file_error(&current, host));
-            }
-            verify_identity(&identity, host)?;
+        if let Some(current_exists) = verified_current_state(&current, &identity, host)? {
             if !current_exists {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
@@ -877,10 +874,7 @@ impl Ring {
             return Ok(Some(v1));
         }
 
-        let legacy = self.legacy_file(host);
-        if path_name_fits(&legacy) && path_exists(&legacy)? {
-            return Err(legacy_requires_migration(&legacy));
-        }
+        self.refuse_unmigrated_legacy(host)?;
         Ok(None)
     }
 
@@ -897,6 +891,26 @@ impl Ring {
             ));
         }
 
+        self.compact_before_append(path, line, ceiling)?;
+        {
+            // One `write_all` of one line into an `O_APPEND` file, as the audit
+            // log and the usage counter already do: two syscalls let a second
+            // writer land its record between the point and its newline, and
+            // `serve`, the cockpit and `status --watch` sample the same hosts
+            // from three processes.
+            let mut file = statedir::open_private(path, true)?;
+            file.write_all(line)?;
+        }
+        // Telemetry is a best-effort trend. It accepts a crash-loss window so
+        // a high-frequency sampler does not turn every sample into a durable
+        // filesystem flush; audit and accounting records use the stronger
+        // policy in their append paths.
+        self.compact_if_due(path)
+    }
+
+    /// Compacts before the append whenever the new complete line would cross
+    /// the state-file ceiling.
+    fn compact_before_append(&self, path: &Path, line: &[u8], ceiling: usize) -> io::Result<()> {
         // Compact before the append whenever the new complete line would
         // cross the existing 8 MiB state-file ceiling. This preserves a
         // suffix of complete newline-terminated rows and keeps the file
@@ -915,19 +929,12 @@ impl Ring {
             )?;
             statedir::replace_private(path, &kept)?;
         }
-        {
-            // One `write_all` of one line into an `O_APPEND` file, as the audit
-            // log and the usage counter already do: two syscalls let a second
-            // writer land its record between the point and its newline, and
-            // `serve`, the cockpit and `status --watch` sample the same hosts
-            // from three processes.
-            let mut file = statedir::open_private(path, true)?;
-            file.write_all(line)?;
-        }
-        // Telemetry is a best-effort trend. It accepts a crash-loss window so
-        // a high-frequency sampler does not turn every sample into a durable
-        // filesystem flush; audit and accounting records use the stronger
-        // policy in their append paths.
+        Ok(())
+    }
+
+    /// Rewrites the file to its last `keep` lines once it holds more than
+    /// twice that many.
+    fn compact_if_due(&self, path: &Path) -> io::Result<()> {
         // Compaction, once per `keep` appends on average. It stays here in the
         // append rather than moving into `read`, so that a read-only verb —
         // `status`, `gpus --idle`, every `serve` handler — stays a reader.
@@ -959,6 +966,12 @@ impl Ring {
             tallies.full_counts += 1;
         }
         let text = statedir::read_to_string_bounded(path, statedir::MAX_STATE_READ_BYTES)?;
+        self.compact_counted(path, &text, due)
+    }
+
+    /// Keeps the last `keep` of `text`'s lines when it has more than `due`,
+    /// and records the file's new tally either way.
+    fn compact_counted(&self, path: &Path, text: &str, due: usize) -> io::Result<()> {
         let lines = text.lines().count();
         if lines > due {
             let mut kept: String =
@@ -994,8 +1007,6 @@ impl Ring {
     /// detected, and only shifts when compaction runs: reads still keep the
     /// last `keep` rows, and the byte ceiling still bounds the file.
     fn tallied_lines(&self, path: &Path) -> io::Result<Option<usize>> {
-        use std::io::{Read as _, Seek as _};
-
         let tally = match self.tallies.lock() {
             Ok(tallies) => tallies.files.get(path).cloned(),
             Err(_) => return Ok(None),
@@ -1003,25 +1014,10 @@ impl Ring {
         let Some(tally) = tally else {
             return Ok(None);
         };
-        let mut file = File::open(path)?;
-        let metadata = file.metadata()?;
-        let len = metadata.len();
-        if !metadata.is_file()
-            || file_identity(&metadata) != Some(tally.identity)
-            || len < tally.len
-            || len > statedir::MAX_STATE_READ_BYTES
-        {
+        let Some(bytes) = read_since_tally(path, &tally)? else {
             self.forget_lines(path);
             return Ok(None);
-        }
-        let start = tally.len.saturating_sub(tally.tail.len() as u64);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.take(len - start).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != len - start || !bytes.starts_with(&tally.tail) {
-            self.forget_lines(path);
-            return Ok(None);
-        }
+        };
         let next = tally.extended(&bytes[tally.tail.len()..]);
         let lines = next.lines();
         if let Ok(mut tallies) = self.tallies.lock() {
@@ -1147,6 +1143,24 @@ impl Ring {
     /// `AlreadyExists` when a new file was created by another migration.
     pub fn migrate_legacy(&self, host: &str) -> io::Result<()> {
         statedir::create_private_dir(&self.dir)?;
+        let (legacy, owner) = self.migration_legacy_paths(host)?;
+        let mut paths = self.candidate_paths(host);
+        paths.push(owner.clone());
+        let locks = acquire_locks(paths)?;
+        let bytes = match statedir::read_bytes_bounded(&legacy, statedir::MAX_STATE_READ_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        verify_or_publish_owner(&owner, &legacy, host)?;
+
+        self.publish_legacy_samples(host, &bytes)?;
+        let _locks = locks;
+        Ok(())
+    }
+
+    /// Resolves legacy migration paths and rejects filenames the filesystem cannot hold.
+    fn migration_legacy_paths(&self, host: &str) -> io::Result<(PathBuf, PathBuf)> {
         let legacy = self.legacy_file(host);
         if !path_name_fits(&legacy) {
             return Err(io::Error::new(
@@ -1161,61 +1175,93 @@ impl Ring {
                 format!("legacy ring owner filename for host {host:?} is too long"),
             ));
         }
-        let mut paths = self.candidate_paths(host);
-        paths.push(owner.clone());
-        let locks = acquire_locks(paths)?;
-        let bytes = match statedir::read_bytes_bounded(&legacy, statedir::MAX_STATE_READ_BYTES) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        verify_or_publish_owner(&owner, &legacy, host)?;
+        Ok((legacy, owner))
+    }
 
+    /// Migrates the samples into the current or compatible v1 destination.
+    fn publish_legacy_samples(&self, host: &str, bytes: &[u8]) -> io::Result<()> {
         let current = self.file(host);
         let identity = self.identity_file(host);
         let v1 = self.v1_file(host);
         let current_exists = path_exists(&current)?;
         let identity_exists = path_exists(&identity)?;
         if current_exists || identity_exists {
-            verify_identity_state(&current, &identity, host, current_exists)?;
-            if !current_exists {
-                statedir::publish_private_noclobber(&current, &bytes)?;
-            }
-        } else if path_name_fits(&v1) && path_exists(&v1)? {
-            // A v1 file may already hold samples written by the previous
-            // unreleased format. Keep that file as the active compatibility
-            // destination so migration does not hide its history. The owner
-            // marker makes the operation repeatable after a crash or an
-            // operator retry: the same legacy bytes are not appended twice.
-            let existing = statedir::read_bytes_bounded(&v1, statedir::MAX_STATE_READ_BYTES)?;
-            if !existing.ends_with(&bytes) {
-                use std::io::Write as _;
-
-                let mut file = statedir::open_private(&v1, true)?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-            }
-        } else {
-            // Publish the identity first. If the process dies before the data
-            // publication, a later writer can safely finish the empty file;
-            // data without an identity is never accepted.
-            match statedir::publish_private_noclobber(&identity, host.as_bytes()) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    verify_identity(&identity, host)?;
-                }
-                Err(error) => return Err(error),
-            }
-            match statedir::publish_private_noclobber(&current, &bytes) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    verify_identity(&identity, host)?;
-                }
-                Err(error) => return Err(error),
-            }
+            return Self::publish_legacy_with_identity(
+                &current,
+                &identity,
+                host,
+                current_exists,
+                bytes,
+            );
         }
-        let _locks = locks;
+        if path_name_fits(&v1) && path_exists(&v1)? {
+            Self::append_legacy_to_v1(&v1, bytes)
+        } else {
+            Self::publish_legacy_as_current(&current, &identity, host, bytes)
+        }
+    }
+
+    /// Verifies the current ring identity and finishes a pending data publication.
+    fn publish_legacy_with_identity(
+        current: &Path,
+        identity: &Path,
+        host: &str,
+        current_exists: bool,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        verify_identity_state(current, identity, host, current_exists)?;
+        if !current_exists {
+            statedir::publish_private_noclobber(current, bytes)?;
+        }
         Ok(())
+    }
+
+    /// Retains any existing v1 data and appends legacy samples once.
+    fn append_legacy_to_v1(v1: &Path, bytes: &[u8]) -> io::Result<()> {
+        // A v1 file may already hold samples written by the previous
+        // unreleased format. Keep that file as the active compatibility
+        // destination so migration does not hide its history. The owner
+        // marker makes the operation repeatable after a crash or an
+        // operator retry: the same legacy bytes are not appended twice.
+        let existing = statedir::read_bytes_bounded(v1, statedir::MAX_STATE_READ_BYTES)?;
+        if !existing.ends_with(bytes) {
+            use std::io::Write as _;
+
+            let mut file = statedir::open_private(v1, true)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Publishes a new current ring, verifying identity if another writer already published it.
+    fn publish_legacy_as_current(
+        current: &Path,
+        identity: &Path,
+        host: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        // Publish the identity first. If the process dies before the data
+        // publication, a later writer can safely finish the empty file;
+        // data without an identity is never accepted.
+        Self::publish_migration_file(identity, host.as_bytes(), identity, host)?;
+        Self::publish_migration_file(current, bytes, identity, host)
+    }
+
+    /// Publishes without replacing a file, checking the owner if it already exists.
+    fn publish_migration_file(
+        path: &Path,
+        bytes: &[u8],
+        identity: &Path,
+        host: &str,
+    ) -> io::Result<()> {
+        match statedir::publish_private_noclobber(path, bytes) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                verify_identity(identity, host)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Scans ring files for diagnostics without treating a damaged line,
@@ -1234,6 +1280,24 @@ impl Ring {
             Err(error) => return Err(error),
         };
         let mut diagnostics = RingDiagnostics::default();
+        let (data, mut identities) = Self::scan_diagnostic_ring_files(entries, &mut diagnostics)?;
+        Self::read_diagnostic_ring_files(data, &mut identities, &mut diagnostics)?;
+
+        // An identity without a data file is an interrupted publication. It
+        // is safe to recover on the next write, but diagnostics must expose it
+        // instead of presenting a silently empty host history.
+        for identity in identities {
+            let _locks = acquire_locks(vec![identity])?;
+            diagnostics.skipped += 1;
+        }
+        Ok(diagnostics)
+    }
+
+    /// Finds ring files and counts ambiguous legacy data under its file lock.
+    fn scan_diagnostic_ring_files(
+        entries: ReadDir,
+        diagnostics: &mut RingDiagnostics,
+    ) -> io::Result<(Vec<PathBuf>, BTreeSet<PathBuf>)> {
         let mut data = Vec::new();
         let mut identities = BTreeSet::new();
         for entry in entries {
@@ -1256,7 +1320,15 @@ impl Ring {
                 diagnostics.skipped += 1;
             }
         }
+        Ok((data, identities))
+    }
 
+    /// Locks each data file with its identity and counts valid and damaged samples.
+    fn read_diagnostic_ring_files(
+        data: Vec<PathBuf>,
+        identities: &mut BTreeSet<PathBuf>,
+        diagnostics: &mut RingDiagnostics,
+    ) -> io::Result<()> {
         for path in data {
             let Some(name) = path.file_name().and_then(OsStr::to_str) else {
                 continue;
@@ -1269,49 +1341,36 @@ impl Ring {
             }
             let _locks = acquire_locks(lock_paths)?;
             if let Some(identity) = &identity {
-                let valid = match statedir::read_to_string_bounded(
-                    identity,
-                    statedir::MAX_STATE_READ_BYTES,
-                ) {
-                    Ok(host) => identity_matches_path(name, &host),
-                    Err(error)
-                        if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) =>
-                    {
-                        false
-                    }
-                    Err(error) => return Err(error),
-                };
+                let valid = diagnostic_ring_identity_matches(identity, name)?;
                 identities.remove(identity);
                 if !valid {
                     diagnostics.skipped += 1;
                     continue;
                 }
             }
-            let text = match statedir::read_to_string_bounded(&path, statedir::MAX_STATE_READ_BYTES)
-            {
-                Ok(text) => text,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            for line in text.lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<Point>(line) {
-                    Ok(_) => diagnostics.samples += 1,
-                    Err(_) => diagnostics.skipped += 1,
-                }
-            }
+            Self::tally_diagnostic_ring(&path, diagnostics)?;
         }
 
-        // An identity without a data file is an interrupted publication. It
-        // is safe to recover on the next write, but diagnostics must expose it
-        // instead of presenting a silently empty host history.
-        for identity in identities {
-            let _locks = acquire_locks(vec![identity])?;
-            diagnostics.skipped += 1;
+        Ok(())
+    }
+
+    /// Tallies parseable and damaged rows in an already locked ring file.
+    fn tally_diagnostic_ring(path: &Path, diagnostics: &mut RingDiagnostics) -> io::Result<()> {
+        let text = match statedir::read_to_string_bounded(path, statedir::MAX_STATE_READ_BYTES) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Point>(line) {
+                Ok(_) => diagnostics.samples += 1,
+                Err(_) => diagnostics.skipped += 1,
+            }
         }
-        Ok(diagnostics)
+        Ok(())
     }
 
     /// The points for `host` no older than `window_ms` before `now`, and none
@@ -1390,19 +1449,9 @@ fn compact_suffix(bytes: &[u8], max_bytes: usize, max_rows: usize) -> io::Result
         if selected.len() >= max_rows {
             break;
         }
-        if row.iter().all(u8::is_ascii_whitespace) {
+        let Some(unterminated) = compactable_row(row)? else {
             continue;
-        }
-        let unterminated = !row.ends_with(b"\n");
-        if serde_json::from_slice::<Point>(row).is_err() {
-            if unterminated {
-                continue;
-            }
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "ring byte compaction refused: malformed row would hide damaged history",
-            ));
-        }
+        };
         let row_bytes = row.len().saturating_add(usize::from(unterminated));
         if row_bytes > max_bytes.saturating_sub(used) {
             break;
@@ -1419,6 +1468,27 @@ fn compact_suffix(bytes: &[u8], max_bytes: usize, max_rows: usize) -> io::Result
         }
     }
     Ok(output)
+}
+
+/// Whether a compaction row is unterminated, `None` for a row compaction
+/// skips (blank, or a torn final fragment), or an error for a malformed
+/// complete row.
+#[cfg(feature = "system")]
+fn compactable_row(row: &[u8]) -> io::Result<Option<bool>> {
+    if row.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let unterminated = !row.ends_with(b"\n");
+    if serde_json::from_slice::<Point>(row).is_err() {
+        if unterminated {
+            return Ok(None);
+        }
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "ring byte compaction refused: malformed row would hide damaged history",
+        ));
+    }
+    Ok(Some(unterminated))
 }
 
 #[cfg(feature = "system")]
@@ -1438,6 +1508,66 @@ fn acquire_locks(mut paths: Vec<PathBuf>) -> io::Result<Vec<StateLock>> {
         .into_iter()
         .map(|path| StateLock::acquire(&path))
         .collect()
+}
+
+/// Publishes a new v2 identity sidecar, accepting one a concurrent writer
+/// published for the same host.
+#[cfg(feature = "system")]
+fn publish_identity(identity: &Path, host: &str) -> io::Result<()> {
+    match statedir::publish_private_noclobber(identity, host.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => verify_identity(identity, host),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the bounded v2 data file exists, once either it or its identity
+/// sidecar does and the sidecar names `host`; `None` when neither exists.
+#[cfg(feature = "system")]
+fn verified_current_state(current: &Path, identity: &Path, host: &str) -> io::Result<Option<bool>> {
+    let current_exists = path_exists(current)?;
+    let identity_exists = path_exists(identity)?;
+    if !(current_exists || identity_exists) {
+        return Ok(None);
+    }
+    if !identity_exists {
+        return Err(unverified_file_error(current, host));
+    }
+    verify_identity(identity, host)?;
+    Ok(Some(current_exists))
+}
+
+/// Whether an open file is still the one `tally` counted, unshrunk and
+/// within the read budget.
+#[cfg(feature = "system")]
+fn tally_describes(metadata: &fs::Metadata, tally: &LineTally) -> bool {
+    let len = metadata.len();
+    metadata.is_file()
+        && file_identity(metadata) == Some(tally.identity)
+        && len >= tally.len
+        && len <= statedir::MAX_STATE_READ_BYTES
+}
+
+/// The file's bytes from the start of `tally`'s tail, or `None` when the
+/// tally no longer describes the file.
+#[cfg(feature = "system")]
+fn read_since_tally(path: &Path, tally: &LineTally) -> io::Result<Option<Vec<u8>>> {
+    use std::io::{Read as _, Seek as _};
+
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
+    let len = metadata.len();
+    if !tally_describes(&metadata, tally) {
+        return Ok(None);
+    }
+    let start = tally.len.saturating_sub(tally.tail.len() as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(len - start).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len - start || !bytes.starts_with(&tally.tail) {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(feature = "system")]
@@ -1495,6 +1625,18 @@ fn verify_identity(path: &Path, host: &str) -> io::Result<()> {
             ),
         )),
         Err(error) if error.kind() == ErrorKind::NotFound => Err(unverified_file_error(path, host)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Checks the persisted identity for a diagnostic scan without hiding I/O errors.
+#[cfg(feature = "system")]
+fn diagnostic_ring_identity_matches(identity: &Path, name: &str) -> io::Result<bool> {
+    match statedir::read_to_string_bounded(identity, statedir::MAX_STATE_READ_BYTES) {
+        Ok(host) => Ok(identity_matches_path(name, &host)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
 }
@@ -1560,6 +1702,13 @@ fn read_points(path: &Path, keep: usize) -> io::Result<RingRead> {
         }
         Err(error) => return Err(error),
     };
+    Ok(parse_points(&text, keep))
+}
+
+/// The last `keep` points of a ring file's text, counting rows that do not
+/// parse.
+#[cfg(feature = "system")]
+fn parse_points(text: &str, keep: usize) -> RingRead {
     let mut read = RingRead::default();
     let mut points = VecDeque::new();
     for text in text.lines() {
@@ -1579,7 +1728,7 @@ fn read_points(path: &Path, keep: usize) -> io::Result<RingRead> {
         }
     }
     read.points = points.into_iter().collect();
-    Ok(read)
+    read
 }
 
 #[cfg(feature = "system")]
@@ -1669,11 +1818,15 @@ mod tests {
     use crate::statedir;
     use crate::telemetry::GpuSample;
     #[cfg(feature = "system")]
+    use spacedeck_test_support::ScratchDir;
+    #[cfg(feature = "system")]
     use std::fs;
     #[cfg(feature = "system")]
     use std::fs::OpenOptions;
     #[cfg(feature = "system")]
     use std::io::Write;
+    #[cfg(feature = "system")]
+    use std::os::unix::fs as unix_fs;
     #[cfg(feature = "system")]
     use std::path::Path;
     #[cfg(feature = "system")]
@@ -2260,5 +2413,140 @@ mod tests {
     #[test]
     fn a_zero_cap_is_no_ring() {
         assert!(Ring::discover(0).is_none());
+    }
+
+    #[cfg(feature = "system")]
+    fn diagnostics_of(ring: &Ring) -> (usize, usize, usize) {
+        let found = ring.diagnostics().unwrap();
+        (found.files, found.samples, found.skipped)
+    }
+
+    #[cfg(feature = "system")]
+    fn write_legacy_point(dir: &Path, host: &str) {
+        let point = Point::of(&sample(host, true, 1.0, Vec::new()), 7);
+        fs::write(
+            dir.join(format!("{host}.jsonl")),
+            format!("{}\n", serde_json::to_string(&point).unwrap()),
+        )
+        .unwrap();
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn diagnostics_count_every_sample_and_damaged_line_of_a_healthy_ring() {
+        let dir = ScratchDir::new("ring-diagnostics-healthy");
+        let ring = Ring::at(dir.path(), 8);
+        for at in [1, 2] {
+            ring.record_at(&sample("queue1", true, 1.0, Vec::new()), at)
+                .unwrap();
+        }
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(ring.file("queue1"))
+            .unwrap();
+        file.write_all(b"{\"at\":\n").unwrap();
+        drop(file);
+        assert_eq!(diagnostics_of(&ring), (1, 2, 1));
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn diagnostics_refuse_a_ring_file_they_cannot_read() {
+        let dir = ScratchDir::new("ring-diagnostics-unreadable");
+        fs::create_dir_all(dir.path().join("host-v1~68.jsonl")).unwrap();
+        let error = Ring::at(dir.path(), 8).diagnostics().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::IsADirectory, "{error}");
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn diagnostics_refuse_an_identity_sidecar_they_cannot_read() {
+        let dir = ScratchDir::new("ring-diagnostics-identity-dir");
+        let ring = Ring::at(dir.path(), 8);
+        ring.record_at(&sample("queue1", true, 1.0, Vec::new()), 1)
+            .unwrap();
+        let identity = ring.identity_file("queue1");
+        fs::remove_file(&identity).unwrap();
+        fs::create_dir(&identity).unwrap();
+        let error = ring.diagnostics().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::IsADirectory, "{error}");
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn diagnostics_count_a_ring_with_a_missing_or_undecodable_identity_as_damage() {
+        let dir = ScratchDir::new("ring-diagnostics-identity-gone");
+        let ring = Ring::at(dir.path(), 8);
+        for host in ["queue1", "queue2"] {
+            ring.record_at(&sample(host, true, 1.0, Vec::new()), 1)
+                .unwrap();
+        }
+        fs::remove_file(ring.identity_file("queue1")).unwrap();
+        fs::write(ring.identity_file("queue2"), [0xff, 0xfe]).unwrap();
+        assert_eq!(diagnostics_of(&ring), (2, 0, 2));
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn migrating_an_absent_legacy_file_does_nothing() {
+        let dir = ScratchDir::new("ring-migrate-absent");
+        let ring = Ring::at(dir.path(), 8);
+        ring.migrate_legacy("ghost").unwrap();
+        assert!(!ring.legacy_owner_file("ghost").exists());
+        assert!(!ring.identity_file("ghost").exists());
+        assert!(!ring.file("ghost").exists());
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn migrating_an_unreadable_legacy_file_is_an_error() {
+        let dir = ScratchDir::new("ring-migrate-unreadable");
+        fs::create_dir_all(dir.path().join("ghost.jsonl")).unwrap();
+        let error = Ring::at(dir.path(), 8).migrate_legacy("ghost").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::IsADirectory, "{error}");
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn migration_refuses_a_current_ring_without_its_identity() {
+        let dir = ScratchDir::new("ring-migrate-unverified");
+        let ring = Ring::at(dir.path(), 8);
+        ring.record_at(&sample("queue1", true, 1.0, Vec::new()), 1)
+            .unwrap();
+        fs::remove_file(ring.identity_file("queue1")).unwrap();
+        write_legacy_point(dir.path(), "queue1");
+        let error = ring.migrate_legacy("queue1").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+        assert!(
+            error.to_string().contains("no verifiable identity"),
+            "{error}"
+        );
+        assert!(!ring.identity_file("queue1").exists());
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn migration_examines_a_planted_identity_instead_of_reporting_a_race() {
+        let dir = ScratchDir::new("ring-migrate-planted");
+        let ring = Ring::at(dir.path(), 8);
+        write_legacy_point(dir.path(), "queue1");
+        unix_fs::symlink(dir.path().join("elsewhere"), ring.identity_file("queue1")).unwrap();
+        let error = ring.migrate_legacy("queue1").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+        assert!(!ring.file("queue1").exists());
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn recording_examines_a_planted_identity_instead_of_reporting_a_race() {
+        let dir = ScratchDir::new("ring-record-planted");
+        let ring = Ring::at(dir.path(), 8);
+        fs::create_dir_all(dir.path()).unwrap();
+        unix_fs::symlink(dir.path().join("elsewhere"), ring.identity_file("queue1")).unwrap();
+        let error = ring
+            .record_at(&sample("queue1", true, 1.0, Vec::new()), 1)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+        assert!(!ring.file("queue1").exists());
     }
 }

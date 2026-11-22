@@ -462,3 +462,33 @@ async fn the_same_verb_through_three_faces_differs_only_in_the_face() {
         .await;
     assert_eq!(named.token.as_deref(), Some("full"));
 }
+
+#[cfg(feature = "system")]
+#[test]
+fn finding_a_record_requires_its_schema_its_actor_and_its_id_prefix() {
+    use std::io::Write as _;
+
+    let log = temp_log();
+    let entry = |id: &str, actor: &str| {
+        let mut entry = model_entry(Face::Cli, "run");
+        id.clone_into(&mut entry.id);
+        actor.clone_into(&mut entry.actor);
+        entry
+    };
+    log.append(&entry("wanted-1", "fixture-user")).unwrap();
+    log.append(&entry("wanted-2", "someone-else")).unwrap();
+    log.append(&entry("other-3", "fixture-user")).unwrap();
+    let mut foreign = entry("wanted-4", "fixture-user");
+    foreign.schema = "spacedeck/v0".to_owned();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(log.path())
+        .unwrap();
+    writeln!(file, "{}", serde_json::to_string(&foreign).unwrap()).unwrap();
+    drop(file);
+
+    let found = super::find_record(&log, "wanted", "fixture-user").unwrap();
+    assert_eq!(found.id, "wanted-1");
+    assert_eq!(found.actor, "fixture-user");
+    let _ = fs::remove_dir_all(log.path().parent().unwrap());
+}

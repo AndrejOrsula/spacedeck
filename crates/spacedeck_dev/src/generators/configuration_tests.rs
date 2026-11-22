@@ -1,5 +1,6 @@
 use super::{ConfigurationReference, SCANNED, SECTIONS};
 use crate::generated_doc::GeneratedDoc;
+use std::collections::BTreeSet;
 use syn::ItemStruct;
 
 #[test]
@@ -176,4 +177,19 @@ fn the_completeness_scan_reads_every_file_a_section_comes_from() {
             "{name} is documented from {file}, which the completeness scan does not read"
         );
     }
+}
+
+#[test]
+fn a_reachable_struct_missing_from_the_sections_is_named() {
+    let declared = super::declared_structs().unwrap();
+    let documented = BTreeSet::from(["Config", "Limits"]);
+    let missing = super::undocumented_reachable(&declared, &documented).unwrap();
+    assert!(
+        missing.contains(&"crates/spacedeck_core/src/inventory.rs::Defaults".to_owned()),
+        "{missing:?}"
+    );
+    assert!(
+        !missing.iter().any(|name| name.ends_with("::Limits")),
+        "a documented struct was reported: {missing:?}"
+    );
 }

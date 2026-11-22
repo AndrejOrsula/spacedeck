@@ -6,7 +6,7 @@ use crate::error::CliError;
 use spacedeck::contract::ErrorCode;
 use spacedeck::gang::{Admission, GangPlan};
 use spacedeck::jobs::{JobClient, JobClientError};
-use spacedeck::manifest::Manifest;
+use spacedeck::manifest::{JobPreview, Manifest};
 use spacedeck::recovery::CapacityPolicy;
 use spacedeck::{Host, contract, manifest};
 
@@ -67,31 +67,11 @@ pub(super) fn show_admission(
             "sync_before": manifest.manifest.sync_before,
             "sync_after": manifest.manifest.sync_after,
         });
-        if is_plan {
-            body["plan"] = serde_json::json!(true);
-            body["run_id_status"] = serde_json::json!("proposed");
-        }
-        if let Some(policies) = capacity_policies {
-            body["capacity_policies"] = serde_json::json!(
-                policies
-                    .iter()
-                    .map(|observation| serde_json::json!({
-                        "host": &observation.host,
-                        "policy": &observation.policy,
-                    }))
-                    .collect::<Vec<_>>()
-            );
-        }
+        annotate_admission_json(&mut body, is_plan, capacity_policies);
         println!("{body}");
         return Ok(());
     }
-    if let Some(run_id) = run_id {
-        if is_plan {
-            println!("proposed run {run_id}");
-        } else {
-            println!("run {run_id}");
-        }
-    }
+    print_admission_run(run_id, is_plan);
     println!(
         "gang {} — {} rank(s) admitted of {} asked for",
         manifest.manifest.name, admission.world_size, plan.workers
@@ -109,10 +89,51 @@ pub(super) fn show_admission(
     }
     println!("  coord {coord}");
     println!("  peers {}", admission.peers.join(", "));
+    print_admission_work(manifest, &previews);
+    Ok(())
+}
+
+/// Marks a `--plan` answer as such and adds the capacity each host was
+/// sampled at, when that was sampled.
+fn annotate_admission_json(
+    body: &mut serde_json::Value,
+    is_plan: bool,
+    capacity_policies: Option<&[CapacityObservation]>,
+) {
+    if is_plan {
+        body["plan"] = serde_json::json!(true);
+        body["run_id_status"] = serde_json::json!("proposed");
+    }
+    if let Some(policies) = capacity_policies {
+        body["capacity_policies"] = serde_json::json!(
+            policies
+                .iter()
+                .map(|observation| serde_json::json!({
+                    "host": &observation.host,
+                    "policy": &observation.policy,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// The run line heading a human admission, proposed under `--plan`.
+fn print_admission_run(run_id: Option<&str>, is_plan: bool) {
+    if let Some(run_id) = run_id {
+        if is_plan {
+            println!("proposed run {run_id}");
+        } else {
+            println!("run {run_id}");
+        }
+    }
+}
+
+/// The commands the ranks would run and the syncs around them.
+fn print_admission_work(manifest: &Manifest, previews: &[JobPreview]) {
     if !previews.is_empty() {
         println!("  commands:");
         let mut commands = String::new();
-        manifest::append_command_previews(&mut commands, &previews);
+        manifest::append_command_previews(&mut commands, previews);
         print!("{commands}");
     }
     // The matrix plan has always named these, and `--plan` promises "exactly
@@ -130,7 +151,6 @@ pub(super) fn show_admission(
             manifest.manifest.sync_after.join(", ")
         );
     }
-    Ok(())
 }
 
 /// Formats one plan-time capacity observation without classifying it in the

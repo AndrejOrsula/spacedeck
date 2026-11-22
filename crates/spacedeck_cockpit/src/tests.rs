@@ -2,8 +2,8 @@
 
 use super::executor::RefreshMode;
 use super::{
-    EffectContext, MAX_QUEUED_REVOKES, NO_TOKEN_STATUS, PENDING_TOKEN_ATTRIBUTE,
-    REVOKE_QUEUE_DROPPED, RequestSlot, TOKEN_KEY, WATCH_CONTROL_ATTRIBUTE,
+    BROWSER_MANIFEST, EffectContext, MAX_QUEUED_REVOKES, NO_TOKEN_STATUS, PENDING_TOKEN_ATTRIBUTE,
+    REVOKE_QUEUE_DROPPED, RequestSlot, TOKEN_KEY, WATCH_CLEANUP_PENDING, WATCH_CONTROL_ATTRIBUTE,
 };
 use crate::execute::BrowserAnswer;
 use crate::executor::EffectExecutor;
@@ -13,25 +13,26 @@ use crate::plans::{
     PendingPlan, PendingPlans, answer_plan_token, held_plan_tokens, pending_has_token,
 };
 use crate::requests::{RequestTicket, SelectionSnapshot, shared_request_kind};
-use crate::{absorb, execute, frame, keys, page};
+use crate::{absorb, execute, executor_tests, frame, keys, page};
 use futures::channel::oneshot;
 use ratzilla::event::{KeyCode, KeyEvent};
 use ratzilla::ratatui::Terminal;
 use ratzilla::ratatui::backend::TestBackend;
 use spacedeck::contract::Summary;
+use spacedeck::inventory::Theme;
 use spacedeck::job::JobStatus;
 use spacedeck::session::Backend;
 use spacedeck::telemetry::{GpuSample, HostSample};
 use spacedeck_tui::adapter::Freshness;
 use spacedeck_tui::app::{Face, Overlay};
 use spacedeck_tui::ops::{
-    CancelAnswer, CancelRequest, CannedOps, GangWatchSnapshot, Gated, JobListing, JobRow, Listing,
-    LogChunk, OpsError, OpsFuture, Plan, ResumeAnswer, ResumeLivenessError, ResumePreview,
-    ResumeRequest, RunAnswer, RunRow, SyncRow, Trends, WakeAnswer, WakeRequest,
-    WatchControlRequest, WatchLifecycle, WatchStartAnswer, WatchStartRequest, WatchStarted,
-    WatchStopped,
+    AlreadySubmitted, CancelAnswer, CancelRequest, CannedOps, GangWatchSnapshot, Gated, JobListing,
+    JobRow, Listing, LogChunk, OpsError, OpsFuture, Plan, ResumeAnswer, ResumeLivenessError,
+    ResumePreview, ResumeRequest, RunAnswer, RunRow, SubmitAnswer, SubmitRequest, SyncRow, Trends,
+    WakeAnswer, WakeRequest, WatchControlId, WatchControlRequest, WatchLifecycle, WatchStartAnswer,
+    WatchStartRequest, WatchStarted, WatchStopped,
 };
-use spacedeck_tui::{App, Effect, FleetOps, Key, View, app, ops, view};
+use spacedeck_tui::{App, Effect, FleetOps, Key, RequestAccess, View, app, ops, view};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::JsCast as _;
@@ -441,35 +442,15 @@ impl FleetOps for RecordingOps {
         })
     }
 
-    fn logs<'a>(
-        &'a self,
-        job: &'a str,
-        offset: u64,
-        stderr: bool,
-    ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
-        self.canned.logs(job, offset, stderr)
-    }
+    forward_to_canned!(logs);
 
     fn sync_profiles(&self) -> Vec<SyncRow> {
         self.canned.sync_profiles()
     }
 
-    fn run<'a>(
-        &'a self,
-        host_set: &'a str,
-        command: &'a [String],
-        cwd: Option<&'a str>,
-        env: &'a [String],
-    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
-        self.canned.run(host_set, command, cwd, env)
-    }
+    forward_to_canned!(run);
 
-    fn cancel<'a>(
-        &'a self,
-        request: &'a CancelRequest,
-    ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
-        self.canned.cancel(request)
-    }
+    forward_to_canned!(cancel);
 
     fn ssh_target(&self, host: &str) -> Option<String> {
         self.canned.ssh_target(host)
@@ -2025,4 +2006,529 @@ fn a_tab_that_becomes_visible_refreshes_at_once() {
         !book.active.is_empty(),
         "becoming visible refreshes without waiting for the interval"
     );
+}
+
+fn start_shared_ticket(
+    app: &Rc<RefCell<App>>,
+    runtime: &EffectExecutor,
+    slot: RequestSlot,
+    access: RequestAccess,
+    watch_start: bool,
+) -> RequestTicket {
+    runtime.book.borrow_mut().enabled = true;
+    let mut ticket = runtime
+        .book
+        .borrow_mut()
+        .begin(&app.borrow(), slot, access)
+        .expect("ticket starts");
+    ticket.watch_start = watch_start;
+    let shared = app
+        .borrow_mut()
+        .begin_request(shared_request_kind(slot), access);
+    assert!(
+        runtime
+            .book
+            .borrow_mut()
+            .attach_shared(&ticket, shared.clone())
+    );
+    ticket.shared = Some(shared);
+    ticket
+}
+
+#[wasm_bindgen_test]
+async fn failed_private_run_keeps_its_error_when_approval_cleanup_fails() {
+    let (source, revoked) = RecordingOps::new(Some("cleanup failed"));
+    let mut initial = App::new(Vec::new());
+    initial.face = Face::Browser;
+    initial.view = View::Run;
+    "true".clone_into(&mut initial.run_command);
+    "/private/work".clone_into(&mut initial.run_cwd);
+    let app = Rc::new(RefCell::new(initial));
+    let ops = source as Rc<dyn FleetOps>;
+    let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+    let ticket = start_shared_ticket(
+        &app,
+        &runtime,
+        RequestSlot::Action,
+        RequestAccess::Mutating,
+        false,
+    );
+    runtime.finish(
+        &ticket,
+        BrowserAnswer::Run {
+            result: Ok(RunAnswer::NeedsConfirmation {
+                token: "run-approval".to_owned(),
+                expires_at: u64::MAX,
+                summary: "run true".to_owned(),
+            }),
+            outcomes: Vec::new(),
+            host_set: "@all".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: Some("/private/work".to_owned()),
+            env: Vec::new(),
+        },
+    );
+    assert!(matches!(app.borrow().overlay, Overlay::Confirm { .. }));
+    runtime.key(Key::Char('y'));
+    settle().await;
+
+    assert_eq!(&*revoked.borrow(), &["run-approval"]);
+    let app = app.borrow();
+    assert!(!app.requests_busy());
+    assert!(app.run_cwd.is_empty());
+    assert_eq!(
+        app.failure.as_deref(),
+        Some("this backend does not support run confirmation with context")
+    );
+}
+
+#[wasm_bindgen_test]
+fn completed_private_run_and_submit_clear_private_inputs() {
+    let document = web_sys::window()
+        .expect("a window")
+        .document()
+        .expect("a document");
+    let wiped = Rc::new(Cell::new(false));
+    let observed = Rc::clone(&wiped);
+    let listener = Closure::wrap(Box::new(move |_event: Event| {
+        observed.set(true);
+    }) as Box<dyn FnMut(_)>);
+    document
+        .add_event_listener_with_callback(
+            "spacedeck-clear-private",
+            listener.as_ref().unchecked_ref(),
+        )
+        .expect("wipe listener attaches");
+
+    let mut initial_run = App::new(Vec::new());
+    initial_run.face = Face::Browser;
+    initial_run.view = View::Run;
+    "true".clone_into(&mut initial_run.run_command);
+    "/private/work".clone_into(&mut initial_run.run_cwd);
+    "TOKEN=secret".clone_into(&mut initial_run.run_env);
+    assert!(matches!(initial_run.on_key(Key::Enter), Effect::Run { .. }));
+    let run_app = Rc::new(RefCell::new(initial_run));
+    let run_runtime = EffectExecutor::new(Rc::clone(&run_app), Rc::new(RefCell::new(None)));
+    let run_ticket = start_shared_ticket(
+        &run_app,
+        &run_runtime,
+        RequestSlot::Action,
+        RequestAccess::Mutating,
+        false,
+    );
+    run_runtime.finish(
+        &run_ticket,
+        BrowserAnswer::Run {
+            result: Err(OpsError::refused("run failed")),
+            outcomes: Vec::new(),
+            host_set: "@all".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: Some("/private/work".to_owned()),
+            env: vec!["TOKEN=secret".to_owned()],
+        },
+    );
+    assert!(wiped.get(), "finished run emits private wipe event");
+    {
+        let mut app = run_app.borrow_mut();
+        assert!(app.run_cwd.is_empty());
+        assert!(app.run_env.is_empty());
+        match app.on_key(Key::Char('!')) {
+            Effect::Run { cwd, env, .. } => {
+                assert!(cwd.is_none());
+                assert!(env.is_empty());
+            }
+            effect => panic!("expected replay effect, got {effect:?}"),
+        }
+    }
+
+    wiped.set(false);
+    let mut initial_submit = App::new(Vec::new());
+    initial_submit.face = Face::Browser;
+    initial_submit.view = View::Jobs;
+    "[job]\ncommand = [\"true\"]\n".clone_into(&mut initial_submit.submit_text);
+    "submit-secret".clone_into(&mut initial_submit.submit_token);
+    let submit_app = Rc::new(RefCell::new(initial_submit));
+    let submit_runtime = EffectExecutor::new(Rc::clone(&submit_app), Rc::new(RefCell::new(None)));
+    let submit_ticket = start_shared_ticket(
+        &submit_app,
+        &submit_runtime,
+        RequestSlot::Action,
+        RequestAccess::Mutating,
+        false,
+    );
+    submit_app.borrow_mut().view = View::Config;
+    submit_runtime.finish(
+        &submit_ticket,
+        BrowserAnswer::Submit {
+            request: SubmitRequest::text("[job]\ncommand = [\"true\"]\n", "submit-secret"),
+            result: Ok(Gated::Completed(SubmitAnswer::Already(AlreadySubmitted {
+                schema: "1".to_owned(),
+                ok: true,
+                idempotent: true,
+                manifest_id: "manifest-1".to_owned(),
+                run_id: None,
+                note: "already submitted".to_owned(),
+            }))),
+        },
+    );
+    assert!(wiped.get(), "completed submit emits private wipe event");
+    assert!(submit_app.borrow().submit_text.is_empty());
+    assert!(submit_app.borrow().submit_token.is_empty());
+
+    document
+        .remove_event_listener_with_callback(
+            "spacedeck-clear-private",
+            listener.as_ref().unchecked_ref(),
+        )
+        .expect("wipe listener removes");
+}
+
+#[wasm_bindgen_test]
+fn forget_token_summarizes_cancelled_requests_and_clears_shared_busy() {
+    let _storage = fresh_storage();
+
+    // Pending watch start alone: count = 0, watch cleanup pending reported, shared ticket finished.
+    let (app, runtime) = tokenless_runtime();
+    let _ = start_shared_ticket(
+        &app,
+        &runtime,
+        RequestSlot::Action,
+        RequestAccess::Mutating,
+        true,
+    );
+    runtime.forget_token();
+    {
+        let app = app.borrow();
+        assert!(!app.status.contains("cancelled"), "{}", app.status);
+        assert!(app.status.contains(WATCH_CLEANUP_PENDING), "{}", app.status);
+        assert!(!app.requests_busy());
+        assert!(!app.mutation_in_flight());
+    }
+
+    // One in-flight read: count = 1, mutation = false, shared ticket finished.
+    let (app, runtime) = tokenless_runtime();
+    let _ = start_shared_ticket(
+        &app,
+        &runtime,
+        RequestSlot::Fleet,
+        RequestAccess::ReadOnly,
+        false,
+    );
+    runtime.forget_token();
+    {
+        let app = app.borrow();
+        assert!(
+            app.status.contains("; cancelled 1 active request(s)"),
+            "{}",
+            app.status
+        );
+        assert!(
+            !app.status.contains("server-side effect is unknown"),
+            "{}",
+            app.status
+        );
+        assert!(!app.requests_busy());
+    }
+
+    // One in-flight non-watch-start mutation: count = 1, mutation = true, shared ticket finished.
+    let (app, runtime) = tokenless_runtime();
+    let _ = start_shared_ticket(
+        &app,
+        &runtime,
+        RequestSlot::Action,
+        RequestAccess::Mutating,
+        false,
+    );
+    runtime.forget_token();
+    {
+        let app = app.borrow();
+        assert!(
+            app.status.contains("; cancelled 1 active request(s)"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status.contains("server-side effect is unknown"),
+            "{}",
+            app.status
+        );
+        assert!(!app.requests_busy());
+        assert!(!app.mutation_in_flight());
+    }
+
+    // Active watch without a pending watch_start ticket still notes watch cleanup.
+    let (source, _) = RecordingOps::new(None);
+    let mut initial = App::new(Vec::new());
+    initial.face = Face::Browser;
+    initial.watch_operation = Some("watch-op".to_owned());
+    initial.watch_control_id =
+        Some(WatchControlId::try_new("browser-watch-control").expect("valid control id"));
+    let watch_app = Rc::new(RefCell::new(initial));
+    let ops = Rc::clone(&source) as Rc<dyn FleetOps>;
+    let watch_runtime =
+        EffectExecutor::new(Rc::clone(&watch_app), Rc::new(RefCell::new(Some(ops))));
+    watch_runtime.forget_token();
+    assert!(
+        watch_app.borrow().status.contains(WATCH_CLEANUP_PENDING),
+        "{}",
+        watch_app.borrow().status
+    );
+}
+
+#[wasm_bindgen_test]
+fn initial_app_configures_browser_face_theme_and_status() {
+    let _storage = fresh_storage();
+    set_query("");
+    let root = web_sys::window()
+        .expect("a window")
+        .document()
+        .expect("a document")
+        .document_element()
+        .expect("a root element");
+    let previous = root.get_attribute(WATCH_CONTROL_ATTRIBUTE);
+    root.set_attribute(WATCH_CONTROL_ATTRIBUTE, "browser-watch-control")
+        .expect("valid watch control attribute");
+
+    let (app, eink) = super::create_initial_app("");
+    assert!(!eink);
+    {
+        let app = app.borrow();
+        assert_eq!(app.face, Face::Browser);
+        assert_eq!(app.session_nonce, "browser-watch-control");
+        assert_ne!(app.theme, Theme::Mono);
+        assert_eq!(app.manifests, vec![BROWSER_MANIFEST.to_owned()]);
+        assert_eq!(app.status, NO_TOKEN_STATUS);
+        assert!(!app.inventory_is_readable);
+    }
+
+    set_query("?theme=eink");
+    let (eink_app, eink) = super::create_initial_app("valid-token");
+    assert!(eink);
+    {
+        let app = eink_app.borrow();
+        assert_eq!(app.theme, Theme::Mono);
+        assert_eq!(app.status, "loading");
+    }
+
+    let _ = fresh_storage();
+    set_query("");
+    match previous {
+        Some(value) => root
+            .set_attribute(WATCH_CONTROL_ATTRIBUTE, &value)
+            .expect("restore watch control attribute"),
+        None => root
+            .remove_attribute(WATCH_CONTROL_ATTRIBUTE)
+            .expect("remove watch control attribute"),
+    }
+}
+
+#[wasm_bindgen_test]
+fn create_ops_requires_a_non_empty_token() {
+    assert!(
+        super::create_ops("http://127.0.0.1:9", "")
+            .expect("empty token succeeds")
+            .is_none()
+    );
+    assert!(
+        super::create_ops("http://127.0.0.1:9", "valid-token")
+            .expect("valid token builds ops")
+            .is_some()
+    );
+}
+
+#[wasm_bindgen_test]
+fn eink_theme_sets_root_data_theme_attribute() {
+    let root = web_sys::window()
+        .expect("a window")
+        .document()
+        .expect("a document")
+        .document_element()
+        .expect("a root element");
+    let previous = root.get_attribute("data-theme");
+    root.remove_attribute("data-theme")
+        .expect("clear data-theme");
+
+    super::set_eink_theme();
+    assert_eq!(root.get_attribute("data-theme").as_deref(), Some("eink"));
+
+    match previous {
+        Some(value) => root
+            .set_attribute("data-theme", &value)
+            .expect("restore data-theme"),
+        None => root
+            .remove_attribute("data-theme")
+            .expect("remove data-theme"),
+    }
+}
+
+#[wasm_bindgen_test]
+fn initialize_page_opens_controls_without_token_and_starts_requests_with_token() {
+    let document = web_sys::window()
+        .expect("a window")
+        .document()
+        .expect("a document");
+    let controls = document
+        .create_element("details")
+        .expect("a details element");
+    controls.set_id("browser-controls");
+    document
+        .body()
+        .expect("a body")
+        .append_child(&controls)
+        .expect("controls mounted");
+
+    let (_, tokenless) = tokenless_runtime();
+    super::initialize_page(&tokenless, "http://127.0.0.1:9", "")
+        .expect("tokenless initialization succeeds");
+    assert!(controls.has_attribute("open"));
+    controls.remove();
+
+    let mut initial = App::new(Vec::new());
+    initial.face = Face::Browser;
+    let app = Rc::new(RefCell::new(initial));
+    let ops = super::create_ops("http://127.0.0.1:9", "valid-token").expect("ops build");
+    let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(ops)));
+    super::initialize_page(&runtime, "http://127.0.0.1:9", "valid-token")
+        .expect("authenticated initialization succeeds");
+    assert!(app.borrow().refresh_deadline_ms.is_some());
+    let book = runtime.book.borrow();
+    assert!(book.active.contains_key(&RequestSlot::Profiles));
+    assert!(book.active.contains_key(&RequestSlot::Fleet));
+}
+
+#[wasm_bindgen_test]
+fn keyboard_handlers_forward_keys_to_executor() {
+    let document = web_sys::window()
+        .expect("a window")
+        .document()
+        .expect("a document");
+    let cockpit = document.create_element("div").expect("a cockpit div");
+    cockpit.set_id("cockpit");
+    let body = document.body().expect("a body");
+    body.append_child(&cockpit).expect("cockpit mounted");
+
+    let (mut terminal, _) = super::create_terminal().expect("terminal attaches");
+    let (app, runtime) = tokenless_runtime();
+    super::install_keyboard_handlers(&mut terminal, runtime).expect("keyboard handlers install");
+
+    let init = KeyboardEventInit::new();
+    init.set_key("?");
+    init.set_bubbles(true);
+    init.set_cancelable(true);
+    let event = KeyboardEvent::new_with_keyboard_event_init_dict("keydown", &init)
+        .expect("a keyboard event");
+    body.dispatch_event(&event).expect("keydown dispatches");
+
+    assert!(matches!(app.borrow().overlay, Overlay::Help));
+    cockpit.remove();
+}
+
+#[wasm_bindgen_test]
+fn keyboard_grid_handles_a_key_once_and_the_document_handles_replacement() {
+    let document = web_sys::window()
+        .expect("browser window")
+        .document()
+        .expect("browser document");
+    let cockpit = document.create_element("div").expect("cockpit");
+    cockpit.set_id("cockpit");
+    cockpit
+        .set_attribute("style", "width: 640px; height: 240px;")
+        .expect("cockpit size");
+    document
+        .body()
+        .expect("body")
+        .append_child(&cockpit)
+        .expect("mount cockpit");
+    let (mut terminal, _) = super::create_terminal().expect("terminal attaches");
+    let (app, runtime) = tokenless_runtime();
+    terminal.draw(|_| {}).expect("mount terminal grid");
+    super::install_keyboard_handlers(&mut terminal, runtime).expect("keyboard handlers install");
+    let grid = cockpit
+        .query_selector("[tabindex='0']")
+        .expect("grid selector")
+        .expect("mounted focusable grid");
+
+    assert_eq!(app.borrow().view, View::Fleet);
+    let (tab, _) = press(&grid, "Tab", false, false);
+    assert!(tab.default_prevented());
+    assert_eq!(app.borrow().view, View::Jobs, "grid key processed once");
+
+    grid.remove();
+    let replacement = document.create_element("div").expect("replacement grid");
+    cockpit
+        .append_child(&replacement)
+        .expect("mount replacement");
+    press(&replacement, "Delete", false, false);
+    assert_eq!(app.borrow().view, View::Jobs, "unmapped key is ignored");
+    press(&replacement, "Tab", false, false);
+    assert_eq!(app.borrow().view, View::Logs, "document receives the key");
+    cockpit.remove();
+}
+
+#[wasm_bindgen_test]
+async fn start_mounts_cockpit_opens_controls_and_applies_eink_theme() {
+    let _storage = fresh_storage();
+    set_query("?theme=eink");
+    let document = web_sys::window()
+        .expect("a window")
+        .document()
+        .expect("a document");
+    let root = document.document_element().expect("a root element");
+    let previous_theme = root.get_attribute("data-theme");
+    root.remove_attribute("data-theme")
+        .expect("clear data-theme");
+
+    let cockpit = document.create_element("div").expect("a cockpit div");
+    cockpit.set_id("cockpit");
+    cockpit
+        .set_attribute("style", "width: 640px; height: 240px;")
+        .expect("cockpit style");
+    let controls = document
+        .create_element("details")
+        .expect("a details element");
+    controls.set_id("browser-controls");
+    let body = document.body().expect("a body");
+    body.append_child(&cockpit).expect("cockpit mounted");
+    body.append_child(&controls).expect("controls mounted");
+
+    super::start().expect("start initializes the cockpit");
+
+    assert!(controls.has_attribute("open"));
+    assert_eq!(root.get_attribute("data-theme").as_deref(), Some("eink"));
+    for _ in 0..5 {
+        settle().await;
+        if !cockpit.text_content().unwrap_or_default().trim().is_empty() {
+            break;
+        }
+    }
+    assert!(
+        !cockpit.text_content().unwrap_or_default().trim().is_empty(),
+        "start renders the initial frame into #cockpit"
+    );
+
+    cockpit.remove();
+    controls.remove();
+    match previous_theme {
+        Some(value) => root
+            .set_attribute("data-theme", &value)
+            .expect("restore data-theme"),
+        None => root
+            .remove_attribute("data-theme")
+            .expect("remove data-theme"),
+    }
+    let _ = fresh_storage();
+    set_query("");
+}
+
+#[wasm_bindgen_test]
+fn browser_manifest_inline_requires_non_empty_text() {
+    assert!(execute::browser_manifest("   ", true).is_err());
+    executor_tests::assert_inline_manifest_sent_verbatim();
+}
+
+#[wasm_bindgen_test]
+fn yank_effect_updates_status_with_copied_text() {
+    let (app, runtime) = tokenless_runtime();
+    runtime.dispatch(Effect::Yank("sd-job-1".to_owned()));
+    assert_eq!(app.borrow().status, "copied: sd-job-1");
 }

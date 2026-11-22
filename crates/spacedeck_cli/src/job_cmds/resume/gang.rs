@@ -479,3 +479,224 @@ pub(super) fn unanswered_resume(
         .with_code(ErrorCode::Unreachable),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    #[cfg(unix)]
+    use super::read_gang_ranks;
+    use super::selected_run_contains_job;
+    #[cfg(unix)]
+    use crate::job_cmds::test_support;
+    #[cfg(unix)]
+    use spacedeck::gang::GangPlan;
+    use spacedeck::job::{JobId, JobMeta, JobStatus};
+    use spacedeck::jobs::ManifestJob;
+    #[cfg(unix)]
+    use spacedeck::jobs::{JobClient, SubmitRequest};
+    #[cfg(unix)]
+    use spacedeck::launch::PollScope;
+    use spacedeck::manifest::ManifestKind;
+    #[cfg(unix)]
+    use spacedeck::manifest::{Manifest, RenderedCommand};
+    use spacedeck::run::{
+        RUN_RECORD_VERSION, RunAuthorityPin, RunBackend, RunId, RunPermit, RunPermitState,
+        RunRecord,
+    };
+    use spacedeck::token::{SubmissionMember, SubmissionOptions};
+    #[cfg(unix)]
+    use spacedeck::transport::LocalTransport;
+    #[cfg(unix)]
+    use spacedeck_test_support as fixtures;
+    use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::{fs, slice};
+    #[cfg(unix)]
+    use tokio::time;
+
+    fn run_record(job_id: &str) -> RunRecord {
+        RunRecord {
+            schema: RUN_RECORD_VERSION.to_owned(),
+            run_id: RunId::parse("a".repeat(64)).expect("run id"),
+            revision: 1,
+            manifest_id: "gang".to_owned(),
+            kind: ManifestKind::Gang,
+            fingerprint: "fingerprint".to_owned(),
+            created_at_ms: 1,
+            options: SubmissionOptions {
+                allow_degraded: false,
+                drain_to_completion: false,
+                max_parallel: 1,
+                max_tenants: None,
+                retention_days: 1,
+                log_cap_bytes: 1024,
+                env_passthrough: Vec::new(),
+            },
+            snapshot_digest: "digest".to_owned(),
+            authority: RunAuthorityPin {
+                namespace: "test".to_owned(),
+                locator: "authority".to_owned(),
+                endpoint: "authority".to_owned(),
+                backend: RunBackend::Local,
+                machine_id: "machine".to_owned(),
+                physical_state_root: "/state".to_owned(),
+                execution_uid: 1,
+                transport_identity_digest: "0".repeat(64),
+            },
+            candidates: Vec::new(),
+            members: vec![SubmissionMember {
+                id: "gang-rank:0".to_owned(),
+                ordinal: 0,
+                host: Some("alpha".to_owned()),
+                local_rank: 0,
+                slots: 1,
+            }],
+            token_identity: None,
+            permits: vec![RunPermit {
+                member_id: "gang-rank:0".to_owned(),
+                job_id: job_id.to_owned(),
+                host: "alpha".to_owned(),
+                state: RunPermitState::Submitted,
+            }],
+        }
+    }
+
+    fn job(job_id: &str, run_id: Option<RunId>, rank: u32) -> ManifestJob {
+        ManifestJob {
+            host: "alpha".to_owned(),
+            meta: JobMeta {
+                schema: "spacedeck.job/1".to_owned(),
+                run_id,
+                job_id: JobId::parse(job_id).expect("job id"),
+                manifest_id: Some("gang".to_owned()),
+                workflow: None,
+                workflow_stage: None,
+                workflow_external_work: None,
+                gang_id: Some("gang".to_owned()),
+                rank: Some(rank),
+                tag: None,
+                host: "alpha".to_owned(),
+                owner: "test".to_owned(),
+                submitted_at: "2026-01-01T00:00:00Z".to_owned(),
+                slots: Vec::new(),
+                log_cap_bytes: 1024,
+                axes: BTreeMap::new(),
+            },
+            status: JobStatus::Running,
+        }
+    }
+
+    #[test]
+    fn selected_run_membership_requires_exact_member_permit_and_run_identity() {
+        let matching_job_id = JobId::mint().to_string();
+        let other_job_id = JobId::mint().to_string();
+        let record = run_record(&matching_job_id);
+        assert!(selected_run_contains_job(
+            &record,
+            &job(&matching_job_id, Some(record.run_id.clone()), 0)
+        ));
+
+        assert!(
+            !selected_run_contains_job(&record, &job(&matching_job_id, None, 0)),
+            "matching rank and permit without the selected run id is excluded"
+        );
+        assert!(
+            !selected_run_contains_job(
+                &record,
+                &job(&other_job_id, Some(record.run_id.clone()), 0)
+            ),
+            "matching rank and run id without the exact permit job id is excluded"
+        );
+
+        let mut no_member = record.clone();
+        no_member.members.clear();
+        assert!(
+            !selected_run_contains_job(
+                &no_member,
+                &job(&matching_job_id, Some(record.run_id.clone()), 0)
+            ),
+            "a permit cannot make a job a member of a run by itself"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_gang_resume_reads_only_ranks_permitted_by_the_selected_run() {
+        let mut host = test_support::test_host("alpha");
+        host.slots = 2;
+        host.slots_explicit = true;
+        let job_id = JobId::mint();
+        let root = fixtures::scratch_root().join(format!("gang-resume-{job_id}"));
+        host.state_root = Some(root.to_string_lossy().into_owned());
+        let record = run_record(job_id.as_str());
+        let transport = LocalTransport::new();
+        let client = JobClient::new(&transport);
+        let request = SubmitRequest {
+            command: RenderedCommand::Argv(vec!["true".to_owned()]),
+            manifest_id: Some("gang".to_owned()),
+            gang_id: Some("gang".to_owned()),
+            rank: Some(0),
+            ..SubmitRequest::default()
+        };
+        let legacy = client.submit(&host, &request).await.unwrap();
+        let selected = client
+            .submit(
+                &host,
+                &SubmitRequest {
+                    run_id: Some(record.run_id.clone()),
+                    id: Some(job_id.clone()),
+                    ..request
+                },
+            )
+            .await
+            .unwrap();
+        let manifest = Manifest::from_toml(
+            "[manifest]\nname = \"gang\"\nkind = \"gang\"\non = \"alpha\"\nworkers = 1\n\
+             coord_port = 29512\n\n[job]\ncommand = [\"true\"]\n",
+        )
+        .unwrap();
+        let plan = GangPlan::from_manifest(&manifest).unwrap();
+        let read = read_gang_ranks(
+            &client,
+            "gang",
+            &manifest,
+            &plan,
+            slice::from_ref(&host),
+            None,
+            &|_| Ok(vec![host.clone()]),
+            1,
+            Some(&record),
+        )
+        .await;
+        // The launcher can still be writing after the read has its rows.
+        time::timeout(Duration::from_secs(10), async {
+            loop {
+                let poll = client
+                    .poll_scoped(&host, &[], PollScope::All)
+                    .await
+                    .unwrap();
+                if [&legacy, &selected].into_iter().all(|id| {
+                    poll.jobs.iter().any(|job| {
+                        &job.id == id
+                            && job.status.is_terminal()
+                            && !job.group_alive
+                            && !job.supervisor_alive
+                            && job.liveness_error.is_none()
+                    })
+                }) {
+                    break;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both fixture jobs must be quiescent before cleanup");
+        fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists());
+        let read = read.unwrap();
+        assert_eq!(read.ranks.len(), 1, "legacy rank {legacy} must be excluded");
+        assert_eq!(read.ranks[0].meta.job_id, selected);
+    }
+}

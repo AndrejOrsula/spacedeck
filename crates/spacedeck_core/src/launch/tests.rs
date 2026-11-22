@@ -2383,3 +2383,19 @@ fn the_log_watcher_moves_the_generation_before_it_moves_the_bytes() {
         "{script}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_launch_script_too_large_for_the_wire_is_refused() {
+    let mut oversized = spec();
+    oversized.command = RenderedCommand::Argv(vec!["printf".to_owned(), "x".repeat(70 * 1024)]);
+    let error = launch(&oversized).expect_err("an oversized launch is refused");
+    assert!(
+        matches!(
+            error,
+            LaunchError::ScriptTooLarge { bytes, ceiling: render::SCRIPT_CEILING }
+                if bytes > render::SCRIPT_CEILING
+        ),
+        "{error:?}"
+    );
+}

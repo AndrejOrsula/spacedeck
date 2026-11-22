@@ -8,7 +8,7 @@ use crate::ops::{
 use crate::{app, ops};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use ratatui::text::Span;
 use spacedeck::capability::JobSupport;
 use spacedeck::contract::{HostStatus, StreamEvent};
@@ -2333,4 +2333,346 @@ fn a_narrow_terminal_still_renders() {
     let backend = TestBackend::new(40, 10);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| draw(frame, &app)).unwrap();
+}
+
+/// Whether the row of the rendered screen that contains `needle` is drawn
+/// reversed, the way a table marks its cursor.
+fn row_is_reversed(app: &App, needle: &str) -> Option<bool> {
+    let backend = TestBackend::new(110, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| draw(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    for y in 0..buffer.area.height {
+        let line: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        if let Some(byte) = line.find(needle) {
+            let column = u16::try_from(line[..byte].chars().count()).unwrap();
+            return Some(
+                buffer[(column, y)]
+                    .style()
+                    .add_modifier
+                    .contains(Modifier::REVERSED),
+            );
+        }
+    }
+    None
+}
+
+/// With no manifest files the picker says where they are looked for and how
+/// to go on without one. With files it lists them, marks the ones submitted
+/// before, and puts the cursor on the selected one.
+#[test]
+fn the_submit_picker_lists_manifests_or_says_where_none_were_found() {
+    let mut app = App::new(Vec::new());
+    app.view = View::Jobs;
+    app.overlay = Overlay::Submit;
+    let empty = screen_sized(&app, 110, 24);
+    assert!(empty.contains("no manifest files found"), "{empty}");
+    assert!(empty.contains("m: inline TOML"), "{empty}");
+    assert!(empty.contains("idempotency token"), "{empty}");
+    assert!(!empty.contains("plan preview"), "{empty}");
+
+    app.manifests = vec!["sweep.toml".to_owned(), "nightly.toml".to_owned()];
+    app.manifest_cursor = 1;
+    app.history = vec![ops::HistoryRow {
+        at: "2026-01-01T00:00:00Z".to_owned(),
+        action: "submit".to_owned(),
+        on: "edge".to_owned(),
+        argv: vec!["sweep.toml".to_owned()],
+        plan_only: false,
+    }];
+    let listed = screen_sized(&app, 110, 24);
+    assert!(listed.contains("recent  sweep.toml"), "{listed}");
+    assert!(listed.contains("nightly.toml"), "{listed}");
+    assert!(!listed.contains("recent  nightly.toml"), "{listed}");
+    assert!(listed.contains("drain off (d)"), "{listed}");
+    assert!(!listed.contains("no manifest files found"), "{listed}");
+    assert_eq!(row_is_reversed(&app, "nightly.toml"), Some(true));
+    assert_eq!(row_is_reversed(&app, "sweep.toml"), Some(false));
+}
+
+/// A returned plan is shown under the picker with the token it must be
+/// confirmed with and when that token stops being accepted; a plan that
+/// carries neither says so rather than leaving the line out.
+#[test]
+fn the_submit_plan_preview_shows_its_token_expiry_and_lines() {
+    let mut app = App::new(Vec::new());
+    app.view = View::Jobs;
+    app.overlay = Overlay::Submit;
+    app.manifests = vec!["sweep.toml".to_owned()];
+    app.submit_plan_lines = vec!["gang matrix: 2 job(s)".to_owned(), "hosts: edge".to_owned()];
+    let bare = screen_sized(&app, 110, 30);
+    assert!(bare.contains("plan preview"), "{bare}");
+    assert!(bare.contains("token: -  expiry: -"), "{bare}");
+    assert!(bare.contains("gang matrix: 2 job(s)"), "{bare}");
+    assert!(bare.contains("hosts: edge"), "{bare}");
+
+    app.submit_plan_token = Some("plan-1".to_owned());
+    app.submit_plan_expires_at = Some(1_700_000_000);
+    let held = screen_sized(&app, 110, 30);
+    assert!(
+        held.contains("token: plan-1  expires: 1700000000"),
+        "{held}"
+    );
+}
+
+/// While inline TOML is being typed the picker shows the text in the field,
+/// not the text last kept, and the status line names how to leave it.
+#[test]
+fn inline_toml_being_typed_is_shown_in_place_of_the_kept_text() {
+    let mut app = App::new(Vec::new());
+    app.view = View::Jobs;
+    app.overlay = Overlay::Submit;
+    app.submit_text_mode = true;
+    app.submit_text = "name = 'kept'".to_owned();
+    app.input = Some(Input {
+        kind: InputKind::SubmitText,
+        buffer: "name = 'typed'".to_owned(),
+    });
+    let screen = screen_sized(&app, 110, 24);
+    assert!(screen.contains("name = 'typed'"), "{screen}");
+    assert!(!screen.contains("name = 'kept'"), "{screen}");
+    assert!(screen.contains("manifest:name = 'typed'▏"), "{screen}");
+    assert!(screen.contains("enter: new line  esc: done"), "{screen}");
+}
+
+/// The status line names the field being typed into, so the same letters
+/// read as a filter, a command, a search or a token.
+#[test]
+fn the_status_line_names_the_field_being_typed_into() {
+    let fields = [
+        (InputKind::Filter, "/"),
+        (InputKind::Command, ":"),
+        (InputKind::LogSearch, "search:"),
+        (InputKind::Run(RunField::Command), "field:"),
+        (InputKind::SyncOn, "--on:"),
+        (InputKind::SubmitToken, "token:"),
+        (InputKind::SubmitText, "manifest:"),
+    ];
+    for (kind, prefix) in fields {
+        let mut app = App::new(Vec::new());
+        app.input = Some(Input {
+            kind: kind.clone(),
+            buffer: "typed".to_owned(),
+        });
+        let screen = screen_sized(&app, 100, 20);
+        let line = screen
+            .lines()
+            .find(|line| line.contains("typed▏"))
+            .unwrap_or_default();
+        assert!(
+            line.trim_start().starts_with(&format!("{prefix}typed▏")),
+            "{kind:?}: {screen}"
+        );
+        assert!(!line.contains("?: keys"), "{kind:?}: {line}");
+    }
+}
+
+/// The width of the host cell the Fleet table drew for `prefix`'s row,
+/// ellipsis included.
+fn fleet_label_cells(app: &App, width: u16, prefix: &str) -> usize {
+    let rendered = screen_sized(app, width, 12);
+    let row = rendered
+        .lines()
+        .find(|line| line.contains(prefix) && line.split_whitespace().any(|cell| cell == "up"))
+        .unwrap_or_else(|| panic!("no fleet row for {prefix}:\n{rendered}"));
+    let start = row.find(prefix).unwrap();
+    let cell = row[start..].split_whitespace().next().unwrap();
+    assert!(cell.ends_with('…'), "the host cell was not cut: {cell:?}");
+    cell.chars().count()
+}
+
+/// The host column gets what the other columns leave, and each optional
+/// column, once shown, takes its share from it: a long host name is cut
+/// exactly where the remaining room ends at every width tier.
+#[test]
+fn a_long_host_name_gets_only_the_room_the_other_fleet_columns_leave() {
+    let name = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    let mut app = App::new(Vec::new());
+    app.absorb_fleet(vec![sample(name, true)]);
+    // Inner width, then the columns beside the host: state, load and padding
+    // (18), memory and disk (26), GPU (11), trend (21), jobs (12) and free (17).
+    for (inner, free, room) in [
+        (70_u16, false, 70_usize - 18 - 26 - 11),
+        (90, false, 90 - 18 - 26 - 11 - 21),
+        (100, false, 100 - 18 - 26 - 11 - 21 - 12),
+        (87, true, 87 - 18 - 26 - 11 - 17),
+    ] {
+        app.show_free = free;
+        assert_eq!(
+            fleet_label_cells(&app, inner + 2, "abcdefgh"),
+            room,
+            "inner {inner}, free {free}"
+        );
+    }
+}
+
+/// Whether the Fleet table row of `host` is drawn reversed.
+fn fleet_row_is_reversed(app: &App, host: &str) -> bool {
+    let backend = TestBackend::new(110, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| draw(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    (0..buffer.area.height)
+        .find_map(|y| {
+            let line: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            let mut cells = line.split(|c: char| c == '│' || c.is_whitespace());
+            let first = cells.find(|cell| !cell.is_empty())?;
+            let state = |cell: &str| matches!(cell, "up" | "unreachable");
+            (first == host && line.split_whitespace().any(state)).then(|| {
+                let column =
+                    u16::try_from(line[..line.find(host).unwrap()].chars().count()).unwrap();
+                buffer[(column, y)]
+                    .style()
+                    .add_modifier
+                    .contains(Modifier::REVERSED)
+            })
+        })
+        .unwrap_or_else(|| panic!("no fleet row for {host}:\n{}", screen_sized(app, 110, 24)))
+}
+
+/// The cursor row of the Fleet table is reversed, and only that row.
+#[test]
+fn only_the_selected_fleet_row_is_reversed() {
+    let mut app = App::new(Vec::new());
+    app.absorb_fleet(vec![sample("alpha", true), sample("bravo", false)]);
+    app.host_cursor = 0;
+    assert!(fleet_row_is_reversed(&app, "alpha"));
+    assert!(!fleet_row_is_reversed(&app, "bravo"));
+    app.host_cursor = 1;
+    assert!(!fleet_row_is_reversed(&app, "alpha"));
+    assert!(fleet_row_is_reversed(&app, "bravo"));
+}
+
+/// The foreground of the first cell of `needle` on the rendered screen.
+fn cell_colour(app: &App, needle: &str) -> Option<Color> {
+    let backend = TestBackend::new(110, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| draw(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    (0..buffer.area.height).find_map(|y| {
+        let line: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        let byte = line.find(needle)?;
+        let column = u16::try_from(line[..byte].chars().count()).unwrap();
+        Some(buffer[(column, y)].style().fg.unwrap_or(Color::Reset))
+    })
+}
+
+/// A Run row that exited zero reads as good and any other as bad; the cursor
+/// row alone is reversed.
+#[test]
+fn run_rows_are_coloured_by_exit_and_reversed_only_at_the_cursor() {
+    let mut app = App::new(Vec::new());
+    app.view = View::Run;
+    app.run_results = vec![
+        RunRow {
+            hosts: "zeroexit".to_owned(),
+            exit: Some(0),
+            output: "fine\n".to_owned(),
+        },
+        RunRow {
+            hosts: "oneexit".to_owned(),
+            exit: Some(1),
+            output: "broke\n".to_owned(),
+        },
+    ];
+    let palette = super::Palette::of(&app);
+    assert_ne!(palette.good, palette.bad);
+    assert_eq!(cell_colour(&app, "zeroexit"), Some(palette.good));
+    assert_eq!(cell_colour(&app, "oneexit"), Some(palette.bad));
+
+    app.result_cursor = 0;
+    assert_eq!(row_is_reversed(&app, "zeroexit"), Some(true));
+    assert_eq!(row_is_reversed(&app, "oneexit"), Some(false));
+    app.result_cursor = 1;
+    assert_eq!(row_is_reversed(&app, "zeroexit"), Some(false));
+    assert_eq!(row_is_reversed(&app, "oneexit"), Some(true));
+}
+
+/// A host that printed something before it failed shows that output; its
+/// reason takes the output cell only when there was no output at all.
+#[test]
+fn a_failed_host_with_output_shows_the_output_not_the_reason() {
+    use spacedeck::contract::Stream;
+    let mut app = App::new(Vec::new());
+    app.view = View::Run;
+    for (host, line) in [("talker", Some("partial-answer")), ("silent", None)] {
+        if let Some(line) = line {
+            app.absorb_stream_event(&StreamEvent::line(host, Stream::Stdout, line));
+        }
+        app.absorb_stream_event(&StreamEvent::HostDone {
+            schema: "spacedeck/v1".to_owned(),
+            host: host.to_owned(),
+            exit: None,
+            status: HostStatus::Failed,
+            duration_ms: 1,
+            error: Some(format!("{host}-reason")),
+            retryable: None,
+        });
+    }
+    let rendered = screen_sized(&app, 110, 24);
+    assert!(rendered.contains("partial-answer"), "{rendered}");
+    assert!(!rendered.contains("talker-reason"), "{rendered}");
+    assert!(rendered.contains("silent-reason"), "{rendered}");
+}
+
+/// The refresh countdown is hidden while a field has focus or an overlay is
+/// up, except a peek that is being re-read on the Sessions view.
+#[test]
+fn the_countdown_hides_while_the_refresh_is_paused() {
+    let detail = || Overlay::Detail {
+        title: "peek".to_owned(),
+        body: vec!["pane text".to_owned()],
+    };
+    let mut app = App::new(Vec::new());
+    app.schedule_refresh(1_000, Duration::from_secs(5));
+    assert!(screen_sized(&app, 110, 24).contains("refresh in 5s"));
+
+    app.input = Some(Input {
+        kind: InputKind::Filter,
+        buffer: String::new(),
+    });
+    assert!(!screen_sized(&app, 110, 24).contains("refresh in"));
+    app.input = None;
+
+    // A detail overlay pauses the refresh on any view but a re-read peek.
+    for (view, repeek, paused) in [
+        (View::Fleet, false, true),
+        (View::Fleet, true, true),
+        (View::Sessions, false, true),
+        (View::Sessions, true, false),
+    ] {
+        app.view = view;
+        app.repeek = repeek;
+        app.overlay = detail();
+        let rendered = screen_sized(&app, 110, 24);
+        assert_eq!(
+            !rendered.contains("refresh in 5s"),
+            paused,
+            "{view:?} repeek {repeek}: {rendered}"
+        );
+    }
+}
+
+/// The footer gives the whole key reminder when it fits beside the status,
+/// and only the two keys that lead to the rest when it does not.
+#[test]
+fn the_full_key_reminder_is_shown_exactly_when_it_fits() {
+    let mut app = App::new(Vec::new());
+    app.status = "ready".to_owned();
+    let wide = screen_sized(&app, 110, 24);
+    assert!(
+        wide.contains("/: filter  :: command  tab: view  q: quit"),
+        "{wide}"
+    );
+
+    app.status = "s".repeat(50);
+    let narrow = screen_sized(&app, 80, 24);
+    assert!(!narrow.contains("tab: view"), "{narrow}");
+    assert!(narrow.contains("?: keys  q: quit"), "{narrow}");
 }

@@ -510,3 +510,59 @@ fn a_gang_resume_carries_the_manifest_liveness_sidecar_to_its_rows() {
         Some("supervisor_liveness_unknown")
     );
 }
+
+#[test]
+fn a_resume_whose_manifest_search_went_unanswered_is_a_fleet_failure() {
+    let unreachable = |host: &str| UnreachableManifestHost {
+        host: host.to_owned(),
+        error: JobClientError::Transport(TransportError::Unreachable {
+            host: host.to_owned(),
+            message: "connection refused".to_owned(),
+        }),
+    };
+    let one = gang::unanswered_resume("sweep", "@queues", vec![unreachable("queue3")]);
+    assert_eq!(one.exit, ExitCode::TotalFailure);
+    assert_eq!(one.code, Some(ErrorCode::Unreachable));
+    assert_eq!(one.host.as_deref(), Some("queue3"), "{}", one.message);
+
+    // No caller builds this for an empty list; it still refuses.
+    let none = gang::unanswered_resume("sweep", "@queues", Vec::new());
+    assert_eq!(none.exit, ExitCode::TotalFailure);
+    assert_eq!(none.code, Some(ErrorCode::Unreachable));
+    assert_eq!(
+        none.message,
+        "cannot resume manifest \"sweep\": the hosts matching @queues could not be read"
+    );
+}
+
+/// A coordinated run's snapshot answers only as the gang its selector named.
+#[test]
+fn a_gang_snapshot_is_refused_unless_it_is_the_named_gang() {
+    let gang = "[manifest]\nname = \"trainer\"\nkind = \"gang\"\nworkers = 1\nmin_workers = 1\n\
+                on = \"local\"\non_worker_exit = \"ignore\"\n\n[job]\ncommand = [\"true\"]\n";
+    let manifest = super::implementation::gang_snapshot(gang.as_bytes(), "trainer")
+        .expect("the named gang's snapshot");
+    assert_eq!(manifest.manifest.name, "trainer");
+
+    let matrix = "[manifest]\nname = \"trainer\"\non = \"local\"\n\n[job]\ncommand = [\"true\"]\n";
+    for (snapshot, selector, expected) in [
+        (&[0xff_u8][..], "trainer", "snapshot is not UTF-8 TOML"),
+        (b"not toml".as_slice(), "trainer", "snapshot is invalid"),
+        (
+            matrix.as_bytes(),
+            "trainer",
+            "does not match its manifest selector",
+        ),
+        (
+            gang.as_bytes(),
+            "other",
+            "does not match its manifest selector",
+        ),
+    ] {
+        let error = super::implementation::gang_snapshot(snapshot, selector)
+            .expect_err("a snapshot that is not the named gang");
+        assert_eq!(error.code, Some(ErrorCode::InvalidManifest), "{error}");
+        assert_eq!(error.exit, ExitCode::Usage, "{error}");
+        assert!(error.message.contains(expected), "{expected}: {error}");
+    }
+}

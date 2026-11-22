@@ -313,72 +313,84 @@ pub fn store_checks(config: Option<&crate::Config>) -> Vec<Check> {
 fn store_checks_from(config: Option<&crate::Config>, stores: &LocalStores) -> Vec<Check> {
     let mut checks = Vec::new();
     if let Some(log) = stores.audit.as_ref() {
-        let path = log.path().display().to_string();
-        checks.push(match log.count(&|_| true) {
-            Ok(read) if read.records == 0 && read.skipped == 0 => {
-                Check::ok("audit", format!("{path}: no record yet"))
-            }
-            Ok(read) if read.skipped > 0 => Check::warn(
-                "audit",
-                format!(
-                    "{path}: {} record(s), {} malformed or unsupported line(s)",
-                    read.records, read.skipped
-                ),
-            ),
-            Ok(read) => Check::ok("audit", format!("{path}: {} record(s)", read.records)),
-            Err(e) => Check::warn("audit", format!("{path}: {e}")),
-        });
+        checks.push(audit_check(log));
     }
     if let Some(config) = config {
         checks.push(usage_check(config, stores.usage.as_ref()));
         checks.push(ring_check(config, stores.ring.as_ref()));
     }
     if let Some(ledger) = stores.ledger.as_ref() {
-        let path = ledger.path().display().to_string();
-        checks.push(match ledger.read_counted(
-            ring::now_unix_ms(),
-            ledger::DEFAULT_DAYS,
-        ) {
-            Ok(read) if read.skipped > 0 => Check::warn(
-                "ledger",
-                format!(
-                    "{path}: {} job(s) seen ending in the last {} days; {} malformed or unsupported line(s)",
-                    read.entries.len(),
-                    ledger::DEFAULT_DAYS,
-                    read.skipped
-                ),
-            ),
-            Ok(read) => Check::ok(
-                "ledger",
-                format!(
-                    "{path}: {} job(s) seen ending in the last {} days",
-                    read.entries.len(),
-                    ledger::DEFAULT_DAYS
-                ),
-            ),
-            Err(error) => Check::warn("ledger", format!("{path}: {error}")),
-        });
+        checks.push(ledger_check(ledger));
     }
     if let Some(store) = stores.plans.as_ref() {
-        checks.push(match store.pending(plan::now_secs()) {
-            Ok(pending) => Check::ok(
-                "plans",
-                format!(
-                    "{}: {} token(s) waiting to be confirmed",
-                    store.path().display(),
-                    pending.len()
-                ),
-            ),
-            Err(error) => Check::warn(
-                "plans",
-                format!(
-                    "{}: cannot inspect plan store: {error}",
-                    store.path().display()
-                ),
-            ),
-        });
+        checks.push(plans_check(store));
     }
     checks
+}
+
+/// The audit trail's record and malformed-line counts.
+fn audit_check(log: &AuditLog) -> Check {
+    let path = log.path().display().to_string();
+    match log.count(&|_| true) {
+        Ok(read) if read.records == 0 && read.skipped == 0 => {
+            Check::ok("audit", format!("{path}: no record yet"))
+        }
+        Ok(read) if read.skipped > 0 => Check::warn(
+            "audit",
+            format!(
+                "{path}: {} record(s), {} malformed or unsupported line(s)",
+                read.records, read.skipped
+            ),
+        ),
+        Ok(read) => Check::ok("audit", format!("{path}: {} record(s)", read.records)),
+        Err(e) => Check::warn("audit", format!("{path}: {e}")),
+    }
+}
+
+/// The ledger's recent job count and malformed-line count.
+fn ledger_check(ledger: &Ledger) -> Check {
+    let path = ledger.path().display().to_string();
+    match ledger.read_counted(ring::now_unix_ms(), ledger::DEFAULT_DAYS) {
+        Ok(read) if read.skipped > 0 => Check::warn(
+            "ledger",
+            format!(
+                "{path}: {} job(s) seen ending in the last {} days; {} malformed or unsupported line(s)",
+                read.entries.len(),
+                ledger::DEFAULT_DAYS,
+                read.skipped
+            ),
+        ),
+        Ok(read) => Check::ok(
+            "ledger",
+            format!(
+                "{path}: {} job(s) seen ending in the last {} days",
+                read.entries.len(),
+                ledger::DEFAULT_DAYS
+            ),
+        ),
+        Err(error) => Check::warn("ledger", format!("{path}: {error}")),
+    }
+}
+
+/// How many plan tokens wait to be confirmed.
+fn plans_check(store: &PlanStore) -> Check {
+    match store.pending(plan::now_secs()) {
+        Ok(pending) => Check::ok(
+            "plans",
+            format!(
+                "{}: {} token(s) waiting to be confirmed",
+                store.path().display(),
+                pending.len()
+            ),
+        ),
+        Err(error) => Check::warn(
+            "plans",
+            format!(
+                "{}: cannot inspect plan store: {error}",
+                store.path().display()
+            ),
+        ),
+    }
 }
 
 fn usage_check(config: &crate::Config, counter: Option<&UsageCounter>) -> Check {

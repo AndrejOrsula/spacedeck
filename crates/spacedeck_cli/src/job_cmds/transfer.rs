@@ -523,48 +523,73 @@ pub(super) async fn run_sync_hooks(
     when: &str,
     fatal: bool,
 ) -> Result<(), CliError> {
+    for name in names {
+        run_sync_hook(cli, config, hosts_for, name, when, fatal).await?;
+    }
+    Ok(())
+}
+
+/// Runs one `sync_before` or `sync_after` profile; see [`run_sync_hooks`].
+async fn run_sync_hook(
+    cli: &crate::Cli,
+    config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, CliError>,
+    name: &str,
+    when: &str,
+    fatal: bool,
+) -> Result<(), CliError> {
+    let (profile, expression, hosts) = hook_profile(config, hosts_for, name, when)?;
+    if hosts.is_empty() {
+        let message = format!("{when}: profile {name:?} matched no hosts ({expression})");
+        if fatal {
+            return Err(CliError::usage(message).with_code(ErrorCode::MatchedNothing));
+        }
+        eprintln!("spacedeck: {message}");
+        return Ok(());
+    }
+    if !cli.json {
+        eprintln!("{when}: sync {name} on {} host(s)", hosts.len());
+    }
+    let code = run_profile(
+        cli,
+        "sync",
+        name,
+        profile,
+        &hosts,
+        false,
+        config.defaults.max_concurrent,
+    )
+    .await?;
+    if code != ExitCode::Success {
+        let message = format!("{when}: profile {name:?} did not complete");
+        if fatal {
+            // The transfers ran and some or all of them failed, which is
+            // the exit `run_profile` already chose; it is never 2.
+            return Err(CliError::total_failure(message).with_exit(code));
+        }
+        eprintln!("spacedeck: {message}");
+    }
+    Ok(())
+}
+
+/// A hook's profile, validated, with its host-set expression and the hosts it
+/// matches.
+fn hook_profile<'a>(
+    config: &'a spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, CliError>,
+    name: &str,
+    when: &str,
+) -> Result<(&'a SyncProfile, String, Vec<Host>), CliError> {
     let hook_error = |error: SyncError| {
         let mut classified = classify_sync(&error);
         classified.message = format!("{when}: {error}");
         classified
     };
-    for name in names {
-        let profile = sync::lookup(&config.sync, name).map_err(hook_error)?;
-        profile.validate(name).map_err(hook_error)?;
-        let expression = profile.host_set(name).map_err(hook_error)?;
-        let hosts = hosts_for(&expression)?;
-        if hosts.is_empty() {
-            let message = format!("{when}: profile {name:?} matched no hosts ({expression})");
-            if fatal {
-                return Err(CliError::usage(message).with_code(ErrorCode::MatchedNothing));
-            }
-            eprintln!("spacedeck: {message}");
-            continue;
-        }
-        if !cli.json {
-            eprintln!("{when}: sync {name} on {} host(s)", hosts.len());
-        }
-        let code = run_profile(
-            cli,
-            "sync",
-            name,
-            profile,
-            &hosts,
-            false,
-            config.defaults.max_concurrent,
-        )
-        .await?;
-        if code != ExitCode::Success {
-            let message = format!("{when}: profile {name:?} did not complete");
-            if fatal {
-                // The transfers ran and some or all of them failed, which is
-                // the exit `run_profile` already chose; it is never 2.
-                return Err(CliError::total_failure(message).with_exit(code));
-            }
-            eprintln!("spacedeck: {message}");
-        }
-    }
-    Ok(())
+    let profile = sync::lookup(&config.sync, name).map_err(hook_error)?;
+    profile.validate(name).map_err(hook_error)?;
+    let expression = profile.host_set(name).map_err(hook_error)?;
+    let hosts = hosts_for(&expression)?;
+    Ok((profile, expression, hosts))
 }
 
 async fn run_profile(
@@ -673,21 +698,7 @@ fn safe_transfer_argv(
     dry_run: bool,
 ) -> (Vec<String>, bool) {
     let mut argv = transfer.argv.clone();
-    let path_count = match profile.direction {
-        Direction::Push => profile.sources.len().checked_add(1),
-        Direction::Pull => Some(2),
-    };
-    let Some(path_count) = path_count else {
-        return (vec!["<redacted-transfer-argv>".to_owned()], true);
-    };
-    let Some(suffix_count) = path_count.checked_add(1) else {
-        return (vec!["<redacted-transfer-argv>".to_owned()], true);
-    };
-    let Some(separator) = argv
-        .len()
-        .checked_sub(suffix_count)
-        .filter(|index| argv.get(*index).is_some_and(|argument| argument == "--"))
-    else {
+    let Some(separator) = path_separator(profile, &argv) else {
         // A malformed transfer must never fall back to its opaque argv: the
         // caller may have put a secret in an option or a path-like argument.
         return (vec!["<redacted-transfer-argv>".to_owned()], true);
@@ -700,17 +711,11 @@ fn safe_transfer_argv(
     // cannot escape through the plan's compatibility `argv` field.
     let wrapper_expected = profile.mkpath && profile.direction == Direction::Push && !dry_run;
     if wrapper_expected {
-        if option_end > 0
-            && argv
-                .get(option_end.saturating_sub(1))
-                .is_some_and(|argument| argument.starts_with("--rsync-path="))
-        {
-            "<redacted-rsync-path>".clone_into(&mut argv[option_end - 1]);
-            option_end -= 1;
-            redacted = true;
-        } else {
+        let Some(end) = redact_rsync_path(&mut argv, option_end) else {
             return (vec!["<redacted-transfer-argv>".to_owned()], true);
-        }
+        };
+        option_end = end;
+        redacted = true;
     }
 
     // `rsync_args` are appended as an opaque escape hatch immediately before
@@ -718,18 +723,55 @@ fn safe_transfer_argv(
     // every configured token, including split option values.
     let private_count = profile.rsync_args.len();
     if private_count > 0 {
-        let Some(private_start) = option_end.checked_sub(private_count) else {
+        if !redact_rsync_args(&mut argv, &profile.rsync_args, option_end) {
             return (vec!["<redacted-transfer-argv>".to_owned()], true);
-        };
-        if argv[private_start..option_end] != profile.rsync_args {
-            return (vec!["<redacted-transfer-argv>".to_owned()], true);
-        }
-        for argument in &mut argv[private_start..option_end] {
-            "<redacted-rsync-arg>".clone_into(argument);
         }
         redacted = true;
     }
     (argv, redacted)
+}
+
+/// The index of the `--` that separates a transfer's options from its paths,
+/// when the argv has the shape the profile's direction implies.
+fn path_separator(profile: &SyncProfile, argv: &[String]) -> Option<usize> {
+    let path_count = match profile.direction {
+        Direction::Push => profile.sources.len().checked_add(1),
+        Direction::Pull => Some(2),
+    }?;
+    let suffix_count = path_count.checked_add(1)?;
+    argv.len()
+        .checked_sub(suffix_count)
+        .filter(|index| argv.get(*index).is_some_and(|argument| argument == "--"))
+}
+
+/// Replaces the `--rsync-path=` wrapper just before `option_end`, answering the
+/// new end of the options, or `None` when the wrapper is not there.
+fn redact_rsync_path(argv: &mut [String], option_end: usize) -> Option<usize> {
+    if option_end > 0
+        && argv
+            .get(option_end.saturating_sub(1))
+            .is_some_and(|argument| argument.starts_with("--rsync-path="))
+    {
+        "<redacted-rsync-path>".clone_into(&mut argv[option_end - 1]);
+        Some(option_end - 1)
+    } else {
+        None
+    }
+}
+
+/// Hides the profile's `rsync_args`, which end at `option_end`; `false` when
+/// they are not where they should be.
+fn redact_rsync_args(argv: &mut [String], rsync_args: &[String], option_end: usize) -> bool {
+    let Some(private_start) = option_end.checked_sub(rsync_args.len()) else {
+        return false;
+    };
+    if argv[private_start..option_end] != *rsync_args {
+        return false;
+    }
+    for argument in &mut argv[private_start..option_end] {
+        "<redacted-rsync-arg>".clone_into(argument);
+    }
+    true
 }
 
 /// Runs a profile while sharing the watch cancellation token with every
@@ -823,48 +865,8 @@ fn report_transfers(outcomes: &[TransferOutcome], all_absent: bool) {
     // hint that depends on none of them.
     let mut ssh_config: Option<(PathBuf, SshConfigFile)> = None;
     for outcome in outcomes {
-        let truncated = if outcome.output_truncated() {
-            " [output truncated]"
-        } else {
-            ""
-        };
-        if outcome.ok() {
-            let files = outcome
-                .files_transferred()
-                .map_or_else(|| "?".to_owned(), |n| n.to_string());
-            println!("{}: {files} file(s){truncated}", outcome.host);
-        } else if outcome.source_absent() && !all_absent {
-            println!("{}: nothing there yet{truncated}", outcome.host);
-        } else if outcome.unreachable() {
-            // One line, like every other verb gives for a machine that is off.
-            println!(
-                "{}: {}{truncated}",
-                outcome.host,
-                outcome.unreachable_reason()
-            );
-            // Except when the failure was a name, not a machine. Then the fact
-            // worth printing is that spacedeck's own host table has an answer
-            // and rsync's does not, which is otherwise invisible: `run` reaches
-            // the host, `sync` does not, and ssh's message blames the name.
-            if let Some(alias) = outcome.alias_unresolved()
-                && let Some(path) = ssh::user_config_path()
-            {
-                let (path, ssh) = ssh_config.get_or_insert_with(|| {
-                    let parsed = SshConfigFile::load(&path);
-                    (path, parsed)
-                });
-                if let Some(hint) = sync::alias_resolution_hint(alias, ssh, path) {
-                    println!("{}: {hint}", outcome.host);
-                }
-            }
-        } else {
-            println!(
-                "{}: rsync exited {} {}{}",
-                outcome.host,
-                outcome.exit,
-                outcome.stderr.trim(),
-                truncated
-            );
+        for line in transfer_lines(outcome, all_absent, &mut ssh_config) {
+            println!("{line}");
         }
     }
     if all_absent {
@@ -873,6 +875,68 @@ fn report_transfers(outcomes: &[TransferOutcome], all_absent: bool) {
              profile looks like rather than an idle fleet"
         );
     }
+}
+
+/// One transfer's human lines: what it moved, or why it moved nothing.
+fn transfer_lines(
+    outcome: &TransferOutcome,
+    all_absent: bool,
+    ssh_config: &mut Option<(PathBuf, SshConfigFile)>,
+) -> Vec<String> {
+    let truncated = if outcome.output_truncated() {
+        " [output truncated]"
+    } else {
+        ""
+    };
+    if outcome.ok() {
+        let files = outcome
+            .files_transferred()
+            .map_or_else(|| "?".to_owned(), |n| n.to_string());
+        vec![format!("{}: {files} file(s){truncated}", outcome.host)]
+    } else if outcome.source_absent() && !all_absent {
+        vec![format!("{}: nothing there yet{truncated}", outcome.host)]
+    } else if outcome.unreachable() {
+        // One line, like every other verb gives for a machine that is off.
+        let mut lines = vec![format!(
+            "{}: {}{truncated}",
+            outcome.host,
+            outcome.unreachable_reason()
+        )];
+        lines.extend(alias_hint(outcome, ssh_config));
+        lines
+    } else {
+        vec![format!(
+            "{}: rsync exited {} {}{}",
+            outcome.host,
+            outcome.exit,
+            outcome.stderr.trim(),
+            truncated
+        )]
+    }
+}
+
+/// The hint for an unreachable transfer whose failure was a name, not a
+/// machine, when spacedeck's own host table can answer it.
+fn alias_hint(
+    outcome: &TransferOutcome,
+    ssh_config: &mut Option<(PathBuf, SshConfigFile)>,
+) -> Option<String> {
+    // Except when the failure was a name, not a machine. Then the fact
+    // worth printing is that spacedeck's own host table has an answer
+    // and rsync's does not, which is otherwise invisible: `run` reaches
+    // the host, `sync` does not, and ssh's message blames the name.
+    if let Some(alias) = outcome.alias_unresolved()
+        && let Some(path) = ssh::user_config_path()
+    {
+        let (path, ssh) = ssh_config.get_or_insert_with(|| {
+            let parsed = SshConfigFile::load(&path);
+            (path, parsed)
+        });
+        if let Some(hint) = sync::alias_resolution_hint(alias, ssh, path) {
+            return Some(format!("{}: {hint}", outcome.host));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

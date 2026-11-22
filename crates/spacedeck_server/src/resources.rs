@@ -1264,7 +1264,13 @@ impl Spacedeck {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::thread;
+    use spacedeck::Inventory;
+    use spacedeck::capability::PROBE_SCRIPT;
+    use spacedeck::plan::PlanStore;
+    use spacedeck::transport::{BoxFuture, ExecOutcome, Transport};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{process, thread};
 
     fn poison<T: Send>(lock: &Mutex<T>) {
         let joined = thread::scope(|scope| {
@@ -1471,6 +1477,92 @@ mod tests {
         }
     }
 
+    struct WatchTransport;
+
+    const WATCH_JOB_ID: &str = "sd-00000000000000000000000000";
+
+    fn decoded_wire_script(command: &str) -> String {
+        let Some(encoded) = command
+            .split_once("SPACEDECK_SCRIPT_B64=")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+        else {
+            return String::new();
+        };
+        let mut value = 0_u32;
+        let mut bits = 0_u8;
+        let mut bytes = Vec::new();
+        for byte in encoded.bytes() {
+            let digit = match byte {
+                b'A'..=b'Z' => u32::from(byte - b'A'),
+                b'a'..=b'z' => u32::from(byte - b'a' + 26),
+                b'0'..=b'9' => u32::from(byte - b'0' + 52),
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ => return String::new(),
+            };
+            value = (value << 6) | digit;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push(u8::try_from(value >> bits).expect("masked to one byte"));
+                value &= (1_u32 << bits) - 1;
+            }
+        }
+        String::from_utf8(bytes).unwrap_or_default()
+    }
+
+    impl Transport for WatchTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            let script = decoded_wire_script(command);
+            let stdout = if script.contains("poll_complete") {
+                format!(
+                    "boot_id\tboot\njob\t{WATCH_JOB_ID}\texited:0\t\tno,no\t\t\t\tno\t\tliveness=ok\tlegacy\npoll_complete\t1\n"
+                )
+            } else if script == PROBE_SCRIPT {
+                "uname=Linux x86_64\nhost=host\nbase64=-d\nmachine_id=fixture-machine\nboot_id=boot\nhome=/tmp\n"
+                    .to_owned()
+            } else if script.contains("uptime=$(cut") {
+                "uptime=1\nload=0 0 0\n".to_owned()
+            } else {
+                panic!("unexpected resource watch script: {script:?}");
+            };
+            Box::pin(async move {
+                Ok(ExecOutcome {
+                    exit: Some(0),
+                    stdout,
+                    ..ExecOutcome::default()
+                })
+            })
+        }
+    }
+
+    fn watch_deck() -> Spacedeck {
+        let (config, inventory) = Inventory::from_toml("[hosts.host]\naddr = \"host.example\"\n")
+            .expect("watch fixture inventory");
+        let root = spacedeck_test_support::scratch_root().join(format!(
+            "spacedeck-watch-resource-{}-{}",
+            process::id(),
+            WATCH_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(WatchTransport),
+            PlanStore::at(root),
+            None,
+            None,
+            None,
+        )
+    }
+
+    static WATCH_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
     #[test]
     fn liveness_diagnostic_changes_update_jobs_without_ending_a_log() {
         for (before, after) in [
@@ -1647,5 +1739,129 @@ mod tests {
             }
         }
         assert_eq!(changed, vec![JOBS_URI.to_owned(), log_uri("a")]);
+    }
+
+    #[test]
+    fn job_changes_notify_only_a_subscribed_jobs_uri_for_a_real_change() {
+        let mut watch = Watch::over(vec![JOBS_URI.to_owned()]);
+        let previous = BTreeMap::from([("job".to_owned(), watched_job(JobStatus::Running, None))]);
+        watch.jobs = Some(previous.clone());
+        let mut unchanged = previous.clone();
+        assert!(
+            watch
+                .job_changes(&mut unchanged, &BTreeSet::new())
+                .is_empty()
+        );
+
+        let mut ended =
+            BTreeMap::from([("job".to_owned(), watched_job(JobStatus::Exited(0), None))]);
+        assert_eq!(
+            watch.job_changes(&mut ended, &BTreeSet::new()),
+            vec![JOBS_URI.to_owned()]
+        );
+    }
+
+    #[test]
+    fn job_changes_notify_a_subscribed_log_when_its_job_ends() {
+        let uri = log_uri("job");
+        let mut watch = Watch::over(vec![uri.clone()]);
+        watch.jobs = Some(BTreeMap::from([(
+            "job".to_owned(),
+            watched_job(JobStatus::Running, None),
+        )]));
+        let mut ended =
+            BTreeMap::from([("job".to_owned(), watched_job(JobStatus::Exited(0), None))]);
+        assert_eq!(watch.job_changes(&mut ended, &BTreeSet::new()), vec![uri]);
+    }
+
+    #[test]
+    fn log_requests_include_only_valid_subscribed_logs_with_a_known_host() {
+        let id = "sd-00000000000000000000000000";
+        let watch = Watch::over(vec![
+            log_uri(id),
+            log_uri("bad id"),
+            "spacedeck://jobs/sd-00000000000000000000000111/log".to_owned(),
+        ]);
+        let requests = watch.log_requests(&BTreeMap::from([(
+            "sd-00000000000000000000000000".to_owned(),
+            host("host"),
+        )]));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].host.name, "host");
+        assert_eq!(requests[0].id.to_string(), id);
+        assert!(!requests[0].stderr);
+    }
+
+    #[test]
+    fn log_metadata_notifies_once_when_size_or_generation_changes() {
+        let id = JobId::parse("sd-00000000000000000000000000").expect("valid fixture id");
+        let request = LogRequest {
+            host: host("host"),
+            id,
+            stderr: false,
+        };
+        let mut watch = Watch::over(vec![log_uri("sd-00000000000000000000000000")]);
+        let sample = |size, generation| LogSample {
+            request: request.clone(),
+            result: Ok(LogMetadata { size, generation }),
+        };
+        let uri = log_uri("sd-00000000000000000000000000");
+        let mut changed = Vec::new();
+        watch.append_log_changes(vec![sample(1, 1)], &mut changed);
+        assert!(
+            changed.is_empty(),
+            "first metadata sample establishes baseline"
+        );
+        watch.append_log_changes(vec![sample(1, 1)], &mut changed);
+        assert!(changed.is_empty(), "unchanged metadata does not notify");
+        watch.append_log_changes(vec![sample(2, 1)], &mut changed);
+        assert_eq!(changed, vec![uri.clone()]);
+        watch.append_log_changes(vec![sample(2, 2)], &mut changed);
+        assert_eq!(changed, vec![uri], "one URI is reported once per tick");
+    }
+
+    #[tokio::test]
+    async fn tick_jobs_reports_the_jobs_uri_when_a_watched_job_ends() {
+        let deck = watch_deck();
+        let mut watch = Watch::over(vec![JOBS_URI.to_owned()]);
+        watch.jobs = Some(BTreeMap::from([(
+            WATCH_JOB_ID.to_owned(),
+            watched_job(JobStatus::Running, None),
+        )]));
+        let changed = watch
+            .tick_jobs(&deck, &deck.hosts("@all").expect("fixture hosts"))
+            .await;
+        assert_eq!(changed, vec![JOBS_URI.to_owned()]);
+        assert_eq!(
+            watch.jobs,
+            Some(BTreeMap::from([(
+                WATCH_JOB_ID.to_owned(),
+                watched_job(JobStatus::Exited(0), None),
+            )]))
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_fleet_reports_reachability_changes() {
+        let deck = watch_deck();
+        let mut watch = Watch::over(vec![FLEET_URI.to_owned()]);
+        watch.reach = Some(BTreeMap::from([("host".to_owned(), false)]));
+        let changed = watch
+            .tick_fleet(&deck, &deck.hosts("@all").expect("fixture hosts"))
+            .await;
+        assert_eq!(changed, vec![FLEET_URI.to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn tick_dispatches_changed_resource_uris() {
+        let deck = watch_deck();
+        let mut watch = Watch::over(vec![JOBS_URI.to_owned(), FLEET_URI.to_owned()]);
+        watch.jobs = Some(BTreeMap::from([(
+            WATCH_JOB_ID.to_owned(),
+            watched_job(JobStatus::Running, None),
+        )]));
+        watch.reach = Some(BTreeMap::from([("host".to_owned(), false)]));
+        let changed = watch.tick(&deck).await;
+        assert_eq!(changed, vec![JOBS_URI.to_owned(), FLEET_URI.to_owned()]);
     }
 }

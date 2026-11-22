@@ -114,3 +114,44 @@ fn module_and_parent_function_markers_do_not_exempt_sibling_or_nested_functions(
         );
     }
 }
+
+/// A `set` entry declared by `declared_by`, as a one-variable catalog.
+fn set_catalog(declared_by: Option<&str>) -> Catalog {
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "SPACEDECK_SET_BY_THE_CLI".to_owned(),
+        Entry {
+            scope: Scope::User,
+            origin: Origin::Set,
+            summary: "set for a child".to_owned(),
+            declared_by: declared_by.map(ToOwned::to_owned),
+        },
+    );
+    Catalog { vars }
+}
+
+#[test]
+fn a_set_variable_without_a_declaring_const_stops_the_run() {
+    let cases = [
+        (None, "has no `declared_by` file"),
+        (
+            Some("crates/spacedeck_dev/src/main.rs"),
+            "crates/spacedeck_dev/src/main.rs declares no `const` whose value is \"SPACEDECK_SET_BY_THE_CLI\"",
+        ),
+        (
+            Some("crates/spacedeck_dev/environment.toml"),
+            "crates/spacedeck_dev/environment.toml does not parse",
+        ),
+        (
+            Some("crates/spacedeck_dev/src/no-such-file.rs"),
+            "crates/spacedeck_dev/src/no-such-file.rs",
+        ),
+    ];
+    for (declared_by, expected) in cases {
+        let error = super::reconcile(&set_catalog(declared_by), &BTreeMap::new()).unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{declared_by:?}: expected {expected:?} in {error}"
+        );
+    }
+}

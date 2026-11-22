@@ -144,16 +144,39 @@ const SCANNED: [&str; 5] = [
 /// same guard, before the same thing happens here.
 fn refuse_undocumented_sections() -> Result<()> {
     let documented: BTreeSet<&str> = SECTIONS.iter().map(|(_, name, _)| *name).collect();
+    let mut missing = undocumented_reachable(&declared_structs()?, &documented)?;
 
-    // Every struct declared in the files a section can come from, so a field's
-    // type can be told apart from `String` or `u32`.
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort();
+    Err(Error::unclassifiable(
+        GENERATOR,
+        format!(
+            "these structs are reachable from Config and this page does not document them: {}",
+            missing.join(", ")
+        ),
+    ))
+}
+
+/// Every struct declared in the files a section can come from, so a field's
+/// type can be told apart from `String` or `u32`.
+fn declared_structs() -> Result<BTreeMap<String, &'static str>> {
     let mut declared: BTreeMap<String, &str> = BTreeMap::new();
     for file in SCANNED {
         for name in structs_in(file)? {
             declared.insert(name, file);
         }
     }
+    Ok(declared)
+}
 
+/// The declared structs reachable from `Config` that are not `documented`, as
+/// `file::name`, in the order the walk meets them.
+fn undocumented_reachable(
+    declared: &BTreeMap<String, &str>,
+    documented: &BTreeSet<&str>,
+) -> Result<Vec<String>> {
     let mut queue = vec!["Config".to_owned()];
     let mut seen = BTreeSet::new();
     let mut missing = Vec::new();
@@ -174,18 +197,7 @@ fn refuse_undocumented_sections() -> Result<()> {
             }
         }
     }
-
-    if missing.is_empty() {
-        return Ok(());
-    }
-    missing.sort();
-    Err(Error::unclassifiable(
-        GENERATOR,
-        format!(
-            "these structs are reachable from Config and this page does not document them: {}",
-            missing.join(", ")
-        ),
-    ))
+    Ok(missing)
 }
 
 /// Every `pub struct` declared in one file.
@@ -376,6 +388,18 @@ fn render_type(ty: &syn::Type) -> String {
 
 /// The doc comment on an item, as one string.
 fn doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
+    let lines = doc_lines(attrs);
+    if lines.is_empty() {
+        return None;
+    }
+    // Paragraphs, not lines: a doc comment is wrapped for source width and
+    // rewrapping it into a table cell should not preserve those breaks. Fenced
+    // examples are the exception: their line breaks are part of the syntax.
+    Some(paragraphs(lines).join("\n\n").trim().to_owned())
+}
+
+/// Every `///` line of `attrs`, trimmed, in order.
+fn doc_lines(attrs: &[syn::Attribute]) -> Vec<String> {
     let mut lines = Vec::new();
     for attr in attrs {
         if !attr.path().is_ident("doc") {
@@ -393,12 +417,11 @@ fn doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
         };
         lines.push(text.value().trim().to_owned());
     }
-    if lines.is_empty() {
-        return None;
-    }
-    // Paragraphs, not lines: a doc comment is wrapped for source width and
-    // rewrapping it into a table cell should not preserve those breaks. Fenced
-    // examples are the exception: their line breaks are part of the syntax.
+    lines
+}
+
+/// Joins doc lines into paragraphs, keeping each fenced example's lines whole.
+fn paragraphs(lines: Vec<String>) -> Vec<String> {
     let mut paragraphs = Vec::new();
     let mut prose = String::new();
     let mut fence = Vec::new();
@@ -413,15 +436,11 @@ fn doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
                 in_fence = false;
             }
         } else if is_fence(&line) {
-            if !prose.is_empty() {
-                paragraphs.push(mem::take(&mut prose));
-            }
+            flush_prose(&mut paragraphs, &mut prose);
             fence.push(line);
             in_fence = true;
         } else if line.is_empty() {
-            if !prose.is_empty() {
-                paragraphs.push(mem::take(&mut prose));
-            }
+            flush_prose(&mut paragraphs, &mut prose);
         } else {
             if !prose.is_empty() {
                 prose.push(' ');
@@ -432,10 +451,15 @@ fn doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
     if !fence.is_empty() {
         paragraphs.push(fence.join("\n"));
     }
+    flush_prose(&mut paragraphs, &mut prose);
+    paragraphs
+}
+
+/// Ends the paragraph of prose gathered so far, if there is one.
+fn flush_prose(paragraphs: &mut Vec<String>, prose: &mut String) {
     if !prose.is_empty() {
-        paragraphs.push(prose);
+        paragraphs.push(mem::take(prose));
     }
-    Some(paragraphs.join("\n\n").trim().to_owned())
 }
 
 /// Removes fenced examples from prose that must fit in one table cell.

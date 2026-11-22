@@ -59,10 +59,13 @@ use crate::plan::PlanStore;
 use crate::ring::Ring;
 #[cfg(unix)]
 use rustix::process as rustix_process;
+use std::ffi::OsStr;
 #[cfg(unix)]
 use std::fs::Permissions;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
-use std::{fs, process};
+use std::{env, fs, process};
 
 fn probed(jobs: Option<JobSupport>, tools: &[(&str, bool)], warnings: &[&str]) -> HostCapabilities {
     let mut capabilities = Capabilities {
@@ -322,4 +325,186 @@ fn the_serve_line_says_a_different_token_flag_is_refused() {
     assert!(set.detail.contains("refused"), "{set:?}");
     let unset = super::faces_check_for(false);
     assert!(unset.detail.contains("is not set"), "{unset:?}");
+}
+
+/// A fresh scratch directory for one doctor test.
+fn doctor_scratch(label: &str) -> PathBuf {
+    let dir = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-doctor-{label}-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The named check among `checks`.
+fn named<'a>(checks: &'a [super::Check], name: &str) -> &'a super::Check {
+    checks
+        .iter()
+        .find(|check| check.name == name)
+        .unwrap_or_else(|| panic!("no {name} check in {checks:?}"))
+}
+
+#[test]
+fn malformed_trail_and_ledger_lines_are_warnings_that_count_them() {
+    let dir = doctor_scratch("malformed-stores");
+    fs::write(dir.join("audit.jsonl"), "not a record\n").unwrap();
+    fs::write(dir.join("ledger.jsonl"), "not an entry\n").unwrap();
+    let stores = LocalStores {
+        audit: Some(AuditLog::at(dir.join("audit.jsonl"))),
+        ledger: Some(Ledger::at(dir.join("ledger.jsonl"))),
+        ..LocalStores::default()
+    };
+    let checks = super::store_checks_from(None, &stores);
+    let audit = named(&checks, "audit");
+    assert_eq!(audit.verdict, Verdict::Warn, "{audit:?}");
+    assert!(
+        audit
+            .detail
+            .ends_with(": 0 record(s), 1 malformed or unsupported line(s)"),
+        "{audit:?}"
+    );
+    let ledger = named(&checks, "ledger");
+    assert_eq!(ledger.verdict, Verdict::Warn, "{ledger:?}");
+    assert!(
+        ledger
+            .detail
+            .ends_with("; 1 malformed or unsupported line(s)"),
+        "{ledger:?}"
+    );
+    assert_eq!(checks.len(), 2, "no config means no usage or ring line");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_telemetry_line_reports_off_missing_damaged_and_unreadable_rings() {
+    let dir = doctor_scratch("ring-check");
+    let mut config = crate::Config::default();
+    config.defaults.ring_samples = 0;
+    let off = super::ring_check(&config, None);
+    assert_eq!(off.verdict, Verdict::Ok, "{off:?}");
+    assert!(off.detail.starts_with("ring off"), "{off:?}");
+
+    config.defaults.ring_samples = 4;
+    let unselected = super::ring_check(&config, None);
+    assert_eq!(unselected.verdict, Verdict::Warn, "{unselected:?}");
+    assert!(
+        unselected.detail.contains("no selected state path"),
+        "{unselected:?}"
+    );
+
+    let ring_dir = dir.join("telemetry");
+    fs::create_dir_all(&ring_dir).unwrap();
+    fs::write(ring_dir.join("old_name.jsonl"), "{}\n").unwrap();
+    let ring = Ring::at(&ring_dir, 4);
+    let damaged = super::ring_check(&config, Some(&ring));
+    assert_eq!(damaged.verdict, Verdict::Warn, "{damaged:?}");
+    assert!(
+        damaged.detail.ends_with(
+            "0 host file(s), 0 sample(s), 4 sample(s) kept each; no sweep recorded; \
+             1 malformed or ambiguous legacy item(s)"
+        ),
+        "{damaged:?}"
+    );
+
+    fs::write(ring_dir.join("summary.json"), "not a summary").unwrap();
+    let summary = super::ring_check(&config, Some(&ring));
+    assert_eq!(summary.verdict, Verdict::Warn, "{summary:?}");
+    assert!(
+        summary.detail.contains(": invalid sweep summary: "),
+        "{summary:?}"
+    );
+
+    let not_a_dir = dir.join("file");
+    fs::write(&not_a_dir, "").unwrap();
+    let unreadable = super::ring_check(&config, Some(&Ring::at(&not_a_dir, 4)));
+    assert_eq!(unreadable.verdict, Verdict::Warn, "{unreadable:?}");
+    assert!(
+        unreadable.detail.contains(": cannot inspect ring: "),
+        "{unreadable:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Prints this process's `ssh-agent` line; run in a child process by
+/// `the_ssh_agent_line_follows_ssh_auth_sock` under a chosen environment.
+#[test]
+#[ignore = "run in a child process by the_ssh_agent_line_follows_ssh_auth_sock"]
+fn ssh_agent_line_of_this_process() {
+    let check = super::ssh_agent();
+    println!("AGENT-CHECK {:?} {}", check.verdict, check.detail);
+}
+
+/// The `ssh-agent` line of a child process with `HOME` and `SSH_AUTH_SOCK`.
+fn agent_line_in(home: &Path, sock: Option<&OsStr>) -> String {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "doctor::tests::ssh_agent_line_of_this_process",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("HOME", home)
+        .env_remove("SSH_AUTH_SOCK");
+    if let Some(sock) = sock {
+        command.env("SSH_AUTH_SOCK", sock);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find_map(|line| line.split_once("AGENT-CHECK ").map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("child printed no agent line: {stdout}"))
+        .to_owned()
+}
+
+#[test]
+fn the_ssh_agent_line_follows_ssh_auth_sock() {
+    let home = doctor_scratch("agent-home");
+    let unset = agent_line_in(&home, None);
+    assert!(
+        unset.starts_with("Warn SSH_AUTH_SOCK is not set, and no ~/.ssh/id_ed25519"),
+        "{unset}"
+    );
+    let empty = agent_line_in(&home, Some(OsStr::new("")));
+    assert_eq!(empty, unset, "an empty SSH_AUTH_SOCK is an unset one");
+
+    let missing = home.join("no-agent.sock");
+    let absent = agent_line_in(&home, Some(missing.as_os_str()));
+    assert_eq!(
+        absent,
+        format!(
+            "Warn SSH_AUTH_SOCK names {} and nothing listens there",
+            missing.display()
+        )
+    );
+
+    // A path that exists but is no agent: `ssh-add -l` runs and fails, and
+    // its own complaint is the line.
+    let not_an_agent = home.join("plain-file");
+    fs::write(&not_an_agent, "").unwrap();
+    let refused = agent_line_in(&home, Some(not_an_agent.as_os_str()));
+    assert!(refused.starts_with("Warn "), "{refused}");
+    assert!(!refused.contains("nothing listens there"), "{refused}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn an_audit_trail_reports_no_record_yet_or_its_record_count() {
+    use crate::audit::{AuditEntry, Face};
+
+    let dir = doctor_scratch("audit-counts");
+    let log = AuditLog::at(dir.join("audit.jsonl"));
+    let check = super::audit_check(&log);
+    assert_eq!(check.verdict, Verdict::Ok, "{check:?}");
+    assert!(check.detail.ends_with(": no record yet"), "{check:?}");
+
+    for _ in 0..2 {
+        log.append(&AuditEntry::new(Face::Cli, "run")).unwrap();
+    }
+    let check = super::audit_check(&log);
+    assert_eq!(check.verdict, Verdict::Ok, "{check:?}");
+    assert!(check.detail.ends_with(": 2 record(s)"), "{check:?}");
+    let _ = fs::remove_dir_all(&dir);
 }

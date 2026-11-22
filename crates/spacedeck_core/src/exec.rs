@@ -602,71 +602,41 @@ pub async fn run_streamed_with_stats(
     let start = |index: usize, running: &mut FuturesUnordered<_>, budget: &Arc<OutputBudget>| {
         let host = &hosts[index];
         let lease = budget.reserve(index);
-        let prepared = Arc::clone(&prepared);
-        let wire = wire.clone();
-        let stdin = stdin.clone();
-        let events = event_sink.clone();
-        running.push(async move {
-            let prepared = supervised_for_host(&prepared, options, host);
-            // Output is turned into line events *while* the command runs, by a
-            // pump reading whatever the transport hands over. This used to
-            // split a finished command's collected output instead, so
-            // `--stream` produced nothing for an hour and then an hour of lines
-            // at once — a rendering of a buffered result rather than a stream.
-            //
-            // A supervised row's stdout passes through `forward_chunks`, which
-            // holds it back only while it could still be the wrapper's refusal
-            // line, so a launch that was refused does not show that line
-            // to a stream reader as output from a command that never ran.
-            let (chunks, raw) = mpsc::channel(64);
-            let (forward, sink) = mpsc::channel(64);
-            let pump = pump_lines_with_sink(sink, &host.name, events.clone());
-            let limit = lease.reserved;
-            let run_and_forward = async {
-                let (host_run, (held, forward)) = tokio::join!(
-                    run_one_for_host(
-                        transport,
-                        host,
-                        &prepared,
-                        &wire,
-                        options,
-                        Some(chunks),
-                        stdin.as_deref(),
-                        limit,
-                    ),
-                    forward_chunks(raw, forward, row_supervision_token(options, host))
-                );
-                if !host_run.supervision_refused {
-                    for chunk in held {
-                        let _ = forward.send(chunk).await;
-                    }
-                }
-                drop(forward);
-                host_run
-            };
-            let (host_run, ()) = tokio::join!(run_and_forward, pump);
-            events.send(StreamEvent::host_done(&host_run.result));
-            let retained = host_run.result.stdout.len() + host_run.result.stderr.len();
-            let output_truncated = host_run.output_truncated;
-            lease.finish(retained);
-            (index, host_run, output_truncated)
-        });
+        running.push(run_streamed_host(
+            transport,
+            host,
+            index,
+            lease,
+            Arc::clone(&prepared),
+            wire.clone(),
+            stdin.clone(),
+            event_sink.clone(),
+            options,
+        ));
     };
 
-    while next < hosts.len()
-        && running.len() < concurrency
-        && (budget.has_remaining() || running.is_empty() || options.aggregate_output_bytes == 0)
-    {
+    while can_start_next(
+        next,
+        hosts.len(),
+        running.len(),
+        concurrency,
+        &budget,
+        options,
+    ) {
         start(next, &mut running, &budget);
         next += 1;
     }
     while let Some((index, host_run, truncated)) = running.next().await {
         results[index] = Some(host_run.result);
         output_truncated |= truncated;
-        while next < hosts.len()
-            && running.len() < concurrency
-            && (budget.has_remaining() || running.is_empty() || options.aggregate_output_bytes == 0)
-        {
+        while can_start_next(
+            next,
+            hosts.len(),
+            running.len(),
+            concurrency,
+            &budget,
+            options,
+        ) {
             start(next, &mut running, &budget);
             next += 1;
         }
@@ -676,17 +646,100 @@ pub async fn run_streamed_with_stats(
         hosts.len()
     );
     let results: Vec<_> = results.into_iter().flatten().collect();
+    let stats = finish_stream(&event_sink, &results, output_truncated);
+    Ok((results, stats))
+}
+
+/// Whether a streamed fan-out may start its next host now.
+fn can_start_next(
+    next: usize,
+    host_count: usize,
+    running: usize,
+    concurrency: usize,
+    budget: &OutputBudget,
+    options: &RunOptions,
+) -> bool {
+    next < host_count
+        && running < concurrency
+        && (budget.has_remaining() || running == 0 || options.aggregate_output_bytes == 0)
+}
+
+/// Sends the terminal summary of a streamed fan-out and returns its stats.
+fn finish_stream(
+    event_sink: &EventSink,
+    results: &[HostResult],
+    output_truncated: bool,
+) -> StreamStats {
     let mut stats = event_sink.stats();
     stats.output_truncated = output_truncated;
     event_sink.send_terminal(StreamEvent::summary_with_details(
-        Summary::of(&results),
+        Summary::of(results),
         stats.output_truncated,
         stats.observer_lost,
         stats.events_dropped,
     ));
     stats = event_sink.stats();
     stats.output_truncated = output_truncated;
-    Ok((results, stats))
+    stats
+}
+
+/// Runs one host of a streamed fan-out, turning its output into line events
+/// while it runs.
+#[allow(clippy::too_many_arguments)]
+async fn run_streamed_host(
+    transport: &dyn Transport,
+    host: &Host,
+    index: usize,
+    lease: OutputLease,
+    prepared: Arc<Script>,
+    wire: WireCommand,
+    stdin: Option<Vec<u8>>,
+    events: EventSink,
+    options: &RunOptions,
+) -> (usize, HostRun, bool) {
+    let prepared = supervised_for_host(&prepared, options, host);
+    // Output is turned into line events *while* the command runs, by a
+    // pump reading whatever the transport hands over. This used to
+    // split a finished command's collected output instead, so
+    // `--stream` produced nothing for an hour and then an hour of lines
+    // at once — a rendering of a buffered result rather than a stream.
+    //
+    // A supervised row's stdout passes through `forward_chunks`, which
+    // holds it back only while it could still be the wrapper's refusal
+    // line, so a launch that was refused does not show that line
+    // to a stream reader as output from a command that never ran.
+    let (chunks, raw) = mpsc::channel(64);
+    let (forward, sink) = mpsc::channel(64);
+    let pump = pump_lines_with_sink(sink, &host.name, events.clone());
+    let limit = lease.reserved;
+    let run_and_forward = async {
+        let (host_run, (held, forward)) = tokio::join!(
+            run_one_for_host(
+                transport,
+                host,
+                &prepared,
+                &wire,
+                options,
+                Some(chunks),
+                stdin.as_deref(),
+                limit,
+            ),
+            forward_chunks(raw, forward, row_supervision_token(options, host))
+        );
+        if !host_run.supervision_refused {
+            for chunk in held {
+                let _ = forward.send(chunk).await;
+            }
+        }
+        drop(forward);
+        host_run
+    };
+    let (host_run, ()) = tokio::join!(run_and_forward, pump);
+    events.send(StreamEvent::host_done(&host_run.result));
+    let retained = host_run.result.stdout.len() + host_run.result.stderr.len();
+    let output_truncated = host_run.output_truncated;
+    lease.finish(retained);
+    (index, host_run, output_truncated)
 }
 
 /// Turns chunks into line events until the command is done.
@@ -867,35 +920,8 @@ async fn run_one_for_host(
     output_limit: usize,
 ) -> HostRun {
     let started = Instant::now();
-    let probe_timed_out = || TransportError::Unreachable {
-        host: host.name.clone(),
-        message: format!(
-            "the capability probe did not finish within the {} ms run timeout; \
-             the command was not started",
-            options.timeout.as_millis()
-        ),
-    };
-    let lookup = transport.wire_command_for(host, wire);
-    let looked_up = if options.timeout.is_zero() {
-        lookup.await
-    } else {
-        time::timeout(options.timeout, lookup)
-            .await
-            .unwrap_or_else(|_| Err(probe_timed_out()))
-    };
-    // What the first attempt may still spend. Zero would read as "no bound"
-    // to `attempt_once`, so a probe that used the whole timeout without
-    // tripping it is reported as the probe timing out: the command was not
-    // started either way.
-    let first_limit = if options.timeout.is_zero() {
-        Duration::ZERO
-    } else {
-        options.timeout.saturating_sub(started.elapsed())
-    };
-    let looked_up = match looked_up {
-        Ok(_) if !options.timeout.is_zero() && first_limit.is_zero() => Err(probe_timed_out()),
-        other => other,
-    };
+    let (looked_up, first_limit) =
+        lookup_wire_command(transport, host, wire, options, started).await;
     let wire = match looked_up {
         Ok(wire) => wire,
         Err(error) => {
@@ -933,6 +959,47 @@ async fn run_one_for_host(
     .await
 }
 
+/// Resolves the host's wire command under the run timeout and returns it
+/// with what the first attempt may still spend.
+async fn lookup_wire_command(
+    transport: &dyn Transport,
+    host: &Host,
+    wire: &WireCommand,
+    options: &RunOptions,
+    started: Instant,
+) -> (Result<WireCommand, TransportError>, Duration) {
+    let probe_timed_out = || TransportError::Unreachable {
+        host: host.name.clone(),
+        message: format!(
+            "the capability probe did not finish within the {} ms run timeout; \
+             the command was not started",
+            options.timeout.as_millis()
+        ),
+    };
+    let lookup = transport.wire_command_for(host, wire);
+    let looked_up = if options.timeout.is_zero() {
+        lookup.await
+    } else {
+        time::timeout(options.timeout, lookup)
+            .await
+            .unwrap_or_else(|_| Err(probe_timed_out()))
+    };
+    // What the first attempt may still spend. Zero would read as "no bound"
+    // to `attempt_once`, so a probe that used the whole timeout without
+    // tripping it is reported as the probe timing out: the command was not
+    // started either way.
+    let first_limit = if options.timeout.is_zero() {
+        Duration::ZERO
+    } else {
+        options.timeout.saturating_sub(started.elapsed())
+    };
+    let looked_up = match looked_up {
+        Ok(_) if !options.timeout.is_zero() && first_limit.is_zero() => Err(probe_timed_out()),
+        other => other,
+    };
+    (looked_up, first_limit)
+}
+
 fn transport_error_result(host: &Host, error: &TransportError, started: Instant) -> HostResult {
     let mut result = HostResult::unreachable(&host.name, error.to_string(), elapsed_ms(started));
     // The row carries the transport's own verdict on a retry, so every
@@ -956,7 +1023,7 @@ fn transport_error_result(host: &Host, error: &TransportError, started: Instant)
 /// `first_limit` is what the first attempt may spend: the share of
 /// `options.timeout` the capability lookup left (`run_one_for_host`). Zero
 /// means no bound, and is passed only when `options.timeout` is zero.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn run_one(
     transport: &dyn Transport,
     host: &Host,
@@ -988,116 +1055,7 @@ async fn run_one(
         )
         .await;
         match outcome {
-            Ok(mut out) => {
-                // Find the wrapper's refusal before any cap below can
-                // cut the last line off. A refusal is removed from stdout here,
-                // so whatever preceded it (a login banner, a `cd` echo) stays
-                // in the row as the output it is.
-                let refusal = match row_supervision_token(options, host) {
-                    Some(token) if out.exit == Some(125) => {
-                        supervision_refusal(&out.stdout, &token)
-                            .map(|(start, reason)| (start, reason.to_owned()))
-                    }
-                    _ => None,
-                };
-                if let Some((start, _)) = &refusal {
-                    out.stdout.truncate(*start);
-                }
-                // The transport normally enforces this while reading. Keep a
-                // second boundary here for custom implementations and for old
-                // backends that still return an oversized outcome.
-                let output_truncated = out.cap_output(output_limit / 2);
-                let mut result = HostResult::ok(
-                    &host.name,
-                    out.exit.unwrap_or(-1),
-                    out.stdout,
-                    elapsed_ms(started),
-                );
-                result.stderr = out.stderr;
-                let mut truncation_error = None;
-                if out.truncated || output_truncated {
-                    // Said in the stream a person reads, not only in a flag a
-                    // caller may not look at. Output that stops at a round
-                    // number with nothing said reads as a command that stopped.
-                    let marker = format!(
-                        "{}{} bytes and was truncated",
-                        contract::OUTPUT_TRUNCATION_MARKER,
-                        output_limit / 2
-                    );
-                    // The marker is part of the retained output, so reserve
-                    // its bytes before appending. Otherwise a full stderr
-                    // prefix would quietly exceed the transport ceiling just
-                    // because it was made human-readable.
-                    if output_limit < marker.len().saturating_add(1) {
-                        // A tiny share cannot carry the full explanatory
-                        // marker without evicting the command's useful prefix.
-                        // Keep the prefix and put the typed explanation in the
-                        // result metadata; envelopes recognize this note too.
-                        truncation_error = Some(marker.clone());
-                        result.error.clone_from(&truncation_error);
-                    } else {
-                        let reserve = marker
-                            .len()
-                            .saturating_add(1)
-                            .saturating_add(usize::from(!result.stderr.is_empty()));
-                        let allowed = output_limit.saturating_sub(reserve);
-                        contract::truncate_utf8(&mut result.stderr, allowed);
-                        if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
-                            result.stderr.push('\n');
-                        }
-                        result.stderr.push_str(&marker);
-                        result.stderr.push('\n');
-                    }
-                }
-                let host_truncated = result.stdout.len() + result.stderr.len() > output_limit;
-                if host_truncated {
-                    // A very small aggregate share cannot carry the normal
-                    // explanatory marker. The scheduler still records the
-                    // typed truncation in its stream summary, while this
-                    // bounded result keeps its declared host allowance.
-                    contract::truncate_utf8(&mut result.stdout, output_limit);
-                    let remaining = output_limit.saturating_sub(result.stdout.len());
-                    contract::truncate_utf8(&mut result.stderr, remaining);
-                }
-                if out.exit.is_none() {
-                    // No status usually means the process was signalled. Say so
-                    // rather than inventing a code.
-                    result.status = HostStatus::Failed;
-                    result.exit = None;
-                    let status_error = "remote command exited without a status";
-                    result.error = match truncation_error.take() {
-                        Some(marker) => Some(format!("{marker}; {status_error}")),
-                        None => Some(status_error.to_owned()),
-                    };
-                }
-                let mut supervision_refused = false;
-                if let Some((_, reason)) = refusal {
-                    // The wrapper refused before the payload started,
-                    // so this is a command that was not started —
-                    // `failed` with no exit and no retry, the same row
-                    // `ExecFailed` produces — and not a payload that exited
-                    // 125. The refusal line was taken out of stdout above; it
-                    // is restated in `error`, where every face shows it.
-                    let refused = format!(
-                        "supervision refused on {} (reason={reason}): {}; the command was not started",
-                        host.name,
-                        refusal_explanation(&reason)
-                    );
-                    result.error = Some(match truncation_error {
-                        Some(marker) => format!("{marker}; {refused}"),
-                        None => refused,
-                    });
-                    result.status = HostStatus::Failed;
-                    result.exit = None;
-                    result.retryable = Some(false);
-                    supervision_refused = true;
-                }
-                return HostRun {
-                    result,
-                    output_truncated: out.truncated || output_truncated || host_truncated,
-                    supervision_refused,
-                };
-            }
+            Ok(out) => return completed_host_run(out, host, options, started, output_limit),
             Err(err) => {
                 if err.is_retryable() && attempt < options.retries {
                     attempt += 1;
@@ -1105,54 +1063,225 @@ async fn run_one(
                     backoff = backoff.saturating_mul(2);
                     continue;
                 }
-                // A timeout used to end here and nowhere else: the future was
-                // dropped, the channel closed, and the remote process carried
-                // on to completion while this said the host had timed out.
-                // Dropping a channel signals nothing.
-                let mut note = None;
-                if matches!(err, TransportError::TimedOut { .. })
-                    && let Some(token) = &options.supervision
-                {
-                    let killed = cancel_supervised(
-                        transport,
-                        slice::from_ref(host),
-                        token,
-                        DEFAULT_KILL_GRACE,
-                    )
-                    .await;
-                    note = Some(if killed.is_empty() {
-                        // Said, rather than assumed either way. The payload
-                        // may have finished in the meantime, or the host may
-                        // be too far gone to answer a second connection.
-                        "; the remote process could not be confirmed killed"
-                    } else {
-                        "; the remote process group was killed"
-                    });
-                }
-                let mut result = HostResult::unreachable(
-                    &host.name,
-                    format!("{err}{}", note.unwrap_or_default()),
-                    elapsed_ms(started),
-                );
-                // Retryability is data on the row, from the transport.
-                result.retryable = Some(err.is_retryable());
-                if matches!(
-                    err,
-                    TransportError::ExecFailed { .. } | TransportError::PostSpawnFailed { .. }
-                ) {
-                    // The host answered; the command is what failed to start,
-                    // or it started and the transport failed after —
-                    // reported as `failed`, never replayed.
-                    result.status = HostStatus::Failed;
-                }
-                return HostRun {
-                    result,
-                    output_truncated: false,
-                    supervision_refused: false,
-                };
+                return failed_host_run(transport, host, options, &err, started).await;
             }
         }
     }
+}
+
+/// Builds the row of a command that ran to an outcome.
+fn completed_host_run(
+    mut out: ExecOutcome,
+    host: &Host,
+    options: &RunOptions,
+    started: Instant,
+    output_limit: usize,
+) -> HostRun {
+    // Find the wrapper's refusal before any cap below can
+    // cut the last line off. A refusal is removed from stdout here,
+    // so whatever preceded it (a login banner, a `cd` echo) stays
+    // in the row as the output it is.
+    let refusal = find_supervision_refusal(options, host, &out);
+    if let Some((start, _)) = &refusal {
+        out.stdout.truncate(*start);
+    }
+    // The transport normally enforces this while reading. Keep a
+    // second boundary here for custom implementations and for old
+    // backends that still return an oversized outcome.
+    let output_truncated = out.cap_output(output_limit / 2);
+    let mut result = HostResult::ok(
+        &host.name,
+        out.exit.unwrap_or(-1),
+        out.stdout,
+        elapsed_ms(started),
+    );
+    result.stderr = out.stderr;
+    let mut truncation_error = None;
+    if out.truncated || output_truncated {
+        truncation_error = append_truncation_marker(&mut result, output_limit);
+    }
+    let host_truncated = cap_host_output(&mut result, output_limit);
+    if out.exit.is_none() {
+        mark_missing_status(&mut result, truncation_error.take());
+    }
+    let mut supervision_refused = false;
+    if let Some((_, reason)) = refusal {
+        mark_supervision_refused(&mut result, host, &reason, truncation_error);
+        supervision_refused = true;
+    }
+    HostRun {
+        result,
+        output_truncated: out.truncated || output_truncated || host_truncated,
+        supervision_refused,
+    }
+}
+
+/// The wrapper's refusal line in a supervised row's stdout, with its start
+/// offset and reason.
+fn find_supervision_refusal(
+    options: &RunOptions,
+    host: &Host,
+    out: &ExecOutcome,
+) -> Option<(usize, String)> {
+    match row_supervision_token(options, host) {
+        Some(token) if out.exit == Some(125) => supervision_refusal(&out.stdout, &token)
+            .map(|(start, reason)| (start, reason.to_owned())),
+        _ => None,
+    }
+}
+
+/// Appends the truncation marker to stderr, or returns it as the row's
+/// error note when the share is too small to carry it.
+fn append_truncation_marker(result: &mut HostResult, output_limit: usize) -> Option<String> {
+    // Said in the stream a person reads, not only in a flag a
+    // caller may not look at. Output that stops at a round
+    // number with nothing said reads as a command that stopped.
+    let marker = format!(
+        "{}{} bytes and was truncated",
+        contract::OUTPUT_TRUNCATION_MARKER,
+        output_limit / 2
+    );
+    // The marker is part of the retained output, so reserve
+    // its bytes before appending. Otherwise a full stderr
+    // prefix would quietly exceed the transport ceiling just
+    // because it was made human-readable.
+    if output_limit < marker.len().saturating_add(1) {
+        // A tiny share cannot carry the full explanatory
+        // marker without evicting the command's useful prefix.
+        // Keep the prefix and put the typed explanation in the
+        // result metadata; envelopes recognize this note too.
+        let truncation_error = Some(marker.clone());
+        result.error.clone_from(&truncation_error);
+        return truncation_error;
+    }
+    let reserve = marker
+        .len()
+        .saturating_add(1)
+        .saturating_add(usize::from(!result.stderr.is_empty()));
+    let allowed = output_limit.saturating_sub(reserve);
+    contract::truncate_utf8(&mut result.stderr, allowed);
+    if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
+        result.stderr.push('\n');
+    }
+    result.stderr.push_str(&marker);
+    result.stderr.push('\n');
+    None
+}
+
+/// Cuts the row's combined output to the host allowance; true when it did.
+fn cap_host_output(result: &mut HostResult, output_limit: usize) -> bool {
+    let host_truncated = result.stdout.len() + result.stderr.len() > output_limit;
+    if host_truncated {
+        // A very small aggregate share cannot carry the normal
+        // explanatory marker. The scheduler still records the
+        // typed truncation in its stream summary, while this
+        // bounded result keeps its declared host allowance.
+        contract::truncate_utf8(&mut result.stdout, output_limit);
+        let remaining = output_limit.saturating_sub(result.stdout.len());
+        contract::truncate_utf8(&mut result.stderr, remaining);
+    }
+    host_truncated
+}
+
+/// Marks a row whose command exited without a status.
+fn mark_missing_status(result: &mut HostResult, truncation_error: Option<String>) {
+    // No status usually means the process was signalled. Say so
+    // rather than inventing a code.
+    result.status = HostStatus::Failed;
+    result.exit = None;
+    let status_error = "remote command exited without a status";
+    result.error = match truncation_error {
+        Some(marker) => Some(format!("{marker}; {status_error}")),
+        None => Some(status_error.to_owned()),
+    };
+}
+
+/// Marks a row whose supervision wrapper refused to start the payload.
+fn mark_supervision_refused(
+    result: &mut HostResult,
+    host: &Host,
+    reason: &str,
+    truncation_error: Option<String>,
+) {
+    // The wrapper refused before the payload started,
+    // so this is a command that was not started —
+    // `failed` with no exit and no retry, the same row
+    // `ExecFailed` produces — and not a payload that exited
+    // 125. The refusal line was taken out of stdout above; it
+    // is restated in `error`, where every face shows it.
+    let refused = format!(
+        "supervision refused on {} (reason={reason}): {}; the command was not started",
+        host.name,
+        refusal_explanation(reason)
+    );
+    result.error = Some(match truncation_error {
+        Some(marker) => format!("{marker}; {refused}"),
+        None => refused,
+    });
+    result.status = HostStatus::Failed;
+    result.exit = None;
+    result.retryable = Some(false);
+}
+
+/// Builds the row of a command whose last attempt failed in the transport.
+async fn failed_host_run(
+    transport: &dyn Transport,
+    host: &Host,
+    options: &RunOptions,
+    err: &TransportError,
+    started: Instant,
+) -> HostRun {
+    // A timeout used to end here and nowhere else: the future was
+    // dropped, the channel closed, and the remote process carried
+    // on to completion while this said the host had timed out.
+    // Dropping a channel signals nothing.
+    let note = timeout_kill_note(transport, host, options, err).await;
+    let mut result = HostResult::unreachable(
+        &host.name,
+        format!("{err}{}", note.unwrap_or_default()),
+        elapsed_ms(started),
+    );
+    // Retryability is data on the row, from the transport.
+    result.retryable = Some(err.is_retryable());
+    if matches!(
+        err,
+        TransportError::ExecFailed { .. } | TransportError::PostSpawnFailed { .. }
+    ) {
+        // The host answered; the command is what failed to start,
+        // or it started and the transport failed after —
+        // reported as `failed`, never replayed.
+        result.status = HostStatus::Failed;
+    }
+    HostRun {
+        result,
+        output_truncated: false,
+        supervision_refused: false,
+    }
+}
+
+/// Kills a timed-out supervised command's process group and says whether
+/// that was confirmed.
+async fn timeout_kill_note(
+    transport: &dyn Transport,
+    host: &Host,
+    options: &RunOptions,
+    err: &TransportError,
+) -> Option<&'static str> {
+    if matches!(err, TransportError::TimedOut { .. })
+        && let Some(token) = &options.supervision
+    {
+        let killed =
+            cancel_supervised(transport, slice::from_ref(host), token, DEFAULT_KILL_GRACE).await;
+        return Some(if killed.is_empty() {
+            // Said, rather than assumed either way. The payload
+            // may have finished in the meantime, or the host may
+            // be too far gone to answer a second connection.
+            "; the remote process could not be confirmed killed"
+        } else {
+            "; the remote process group was killed"
+        });
+    }
+    None
 }
 
 /// One exec under `limit`, reported as having exceeded `timeout`.
@@ -2542,5 +2671,338 @@ mod tests {
             results[0].stderr
         );
         assert_eq!(results[0].exit, Some(0));
+    }
+
+    /// An old backend that ignores the output limit it is handed and returns
+    /// a fixed outcome after `delay`, counting how many commands overlap.
+    struct Unbounded {
+        outcome: ExecOutcome,
+        delay: Duration,
+        running: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl Unbounded {
+        fn new(stdout: &str, stderr: &str, truncated: bool) -> Self {
+            Self {
+                outcome: ExecOutcome {
+                    exit: Some(0),
+                    stdout: stdout.to_owned(),
+                    stderr: stderr.to_owned(),
+                    truncated,
+                },
+                delay: Duration::ZERO,
+                running: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            }
+        }
+
+        fn delayed(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Transport for Unbounded {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            Box::pin(async move {
+                let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                time::sleep(self.delay).await;
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                Ok(self.outcome.clone())
+            })
+        }
+
+        fn exec_with_limit<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+            _max_bytes: usize,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            self.exec(host, command, stdin)
+        }
+
+        fn exec_streaming_with_limit<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+            _chunks: mpsc::Sender<Chunk>,
+            _max_bytes: usize,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            self.exec(host, command, stdin)
+        }
+    }
+
+    fn bounded_options(aggregate: usize, concurrency: usize) -> RunOptions {
+        RunOptions {
+            aggregate_output_bytes: aggregate,
+            max_concurrent: concurrency,
+            supervision: None,
+            ..RunOptions::default()
+        }
+    }
+
+    /// Runs `transport` on one host under an aggregate allowance of `limit`.
+    async fn unbounded_row(transport: &Unbounded, limit: usize) -> HostResult {
+        let results = run(
+            transport,
+            &hosts(&["one"]),
+            &Script::new(["true"]),
+            &WireCommand::default(),
+            &bounded_options(limit, 1),
+        )
+        .await
+        .unwrap();
+        results.into_iter().next().unwrap()
+    }
+
+    /// Streams `transport` on `count` hosts and returns the rows and stats.
+    async fn unbounded_stream(
+        transport: &Unbounded,
+        count: usize,
+        options: &RunOptions,
+    ) -> (Vec<HostResult>, StreamStats) {
+        let names: Vec<String> = (0..count).map(|n| format!("h{n}")).collect();
+        let hs = hosts(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (events, mut sink) = mpsc::channel(256);
+        let outcome = run_streamed_with_stats(
+            transport,
+            &hs,
+            &Script::new(["true"]),
+            &WireCommand::default(),
+            options,
+            events,
+        )
+        .await
+        .unwrap();
+        while sink.try_recv().is_ok() {}
+        outcome
+    }
+
+    /// The marker a row whose host allowance is `limit` carries.
+    fn truncation_marker(limit: usize) -> String {
+        format!(
+            "{}{} bytes and was truncated",
+            contract::OUTPUT_TRUNCATION_MARKER,
+            limit / 2
+        )
+    }
+
+    #[tokio::test]
+    async fn a_streamed_fan_out_runs_no_more_hosts_at_once_than_its_limit() {
+        let transport = Unbounded::new("x", "", false).delayed(Duration::from_millis(30));
+        let (rows, _) = unbounded_stream(
+            &transport,
+            3,
+            &bounded_options(DEFAULT_AGGREGATE_OUTPUT_BYTES, 1),
+        )
+        .await;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(transport.peak(), 1, "one host at a time was configured");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_fan_out_fills_its_concurrency_limit_while_budget_remains() {
+        let transport = Unbounded::new("x", "", false).delayed(Duration::from_millis(100));
+        let (rows, _) = unbounded_stream(
+            &transport,
+            3,
+            &bounded_options(DEFAULT_AGGREGATE_OUTPUT_BYTES, 3),
+        )
+        .await;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(transport.peak(), 3, "three hosts may run at once");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_host_waits_until_the_output_budget_has_room_again() {
+        // The first host's reservation takes the whole 16-byte budget, so the
+        // second may start only once the first is done, and must still run.
+        let transport = Unbounded::new(&"x".repeat(8), &"y".repeat(8), false)
+            .delayed(Duration::from_millis(30));
+        let (rows, _) = unbounded_stream(&transport, 2, &bounded_options(16, 2)).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].stdout, "x".repeat(8), "{rows:?}");
+        assert_eq!(
+            transport.peak(),
+            1,
+            "the exhausted budget admits no second host"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streamed_host_leaves_its_unused_allowance_to_the_next() {
+        // Host 0 keeps 8 of its 16 bytes, so host 1 is allowed exactly the
+        // 8 left: 4 per stream.
+        let transport = Unbounded::new(&"x".repeat(8), "", false);
+        let (rows, _) = unbounded_stream(&transport, 2, &bounded_options(16, 1)).await;
+        assert_eq!(rows[0].stdout, "x".repeat(8), "{rows:?}");
+        assert_eq!(rows[1].stdout, "x".repeat(4), "{rows:?}");
+    }
+
+    /// A transport whose capability lookup blocks past the run timeout and
+    /// still answers, and which counts the commands it is asked to run.
+    struct OverlongProbe {
+        probe: Duration,
+        execs: AtomicUsize,
+    }
+
+    impl Transport for OverlongProbe {
+        fn wire_command_for<'a>(
+            &'a self,
+            _host: &'a Host,
+            wire: &'a WireCommand,
+        ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+            Box::pin(async move {
+                // Blocking, so the timeout around it cannot fire first.
+                thread::sleep(self.probe);
+                Ok(wire.clone())
+            })
+        }
+
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            self.execs.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ExecOutcome {
+                    exit: Some(0),
+                    stdout: "ran".to_owned(),
+                    ..ExecOutcome::default()
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_answers_after_the_whole_timeout_does_not_start_the_command() {
+        let transport = OverlongProbe {
+            probe: Duration::from_millis(60),
+            execs: AtomicUsize::new(0),
+        };
+        let options = RunOptions {
+            timeout: Duration::from_millis(20),
+            supervision: None,
+            ..RunOptions::default()
+        };
+        let results = run(
+            &transport,
+            &hosts(&["cold"]),
+            &Script::new(["true"]),
+            &WireCommand::default(),
+            &options,
+        )
+        .await
+        .unwrap();
+        let row = &results[0];
+        assert_eq!(row.status, HostStatus::Unreachable, "{row:?}");
+        let error = row.error.clone().unwrap_or_default();
+        assert!(error.contains("capability probe"), "{error}");
+        assert!(error.contains("not started"), "{error}");
+        assert_eq!(transport.execs.load(Ordering::SeqCst), 0, "{row:?}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_outcome_is_cut_to_half_the_allowance_per_stream() {
+        let row = unbounded_row(&Unbounded::new(&"x".repeat(300), "", false), 400).await;
+        assert_eq!(row.stdout, "x".repeat(200), "{row:?}");
+        assert_eq!(
+            row.stderr,
+            format!("{}\n", truncation_marker(400)),
+            "{row:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_truncation_marker_starts_its_own_line_and_fits_the_allowance() {
+        let big = "x".repeat(300);
+        // (stdout, stderr, transport-truncated, allowance, expected stderr)
+        let cases = [
+            (
+                big.as_str(),
+                "",
+                false,
+                400,
+                format!("{}\n", truncation_marker(400)),
+            ),
+            (
+                big.as_str(),
+                "warn",
+                false,
+                400,
+                format!("warn\n{}\n", truncation_marker(400)),
+            ),
+            (
+                big.as_str(),
+                "warn\n",
+                false,
+                400,
+                format!("warn\n{}\n", truncation_marker(400)),
+            ),
+            // The marker (51 bytes) and its newlines take what the 100-byte
+            // allowance leaves stderr: 47 bytes, its newline, then the marker.
+            (
+                "",
+                &"y".repeat(100),
+                true,
+                100,
+                format!("{}\n{}\n", "y".repeat(47), truncation_marker(100)),
+            ),
+            // 52 bytes carry the 51-byte marker and its newline exactly.
+            ("", "", true, 52, format!("{}\n", truncation_marker(52))),
+        ];
+        for (stdout, stderr, truncated, limit, expected) in cases {
+            let row = unbounded_row(&Unbounded::new(stdout, stderr, truncated), limit).await;
+            assert_eq!(row.stderr, expected, "{limit}: {row:?}");
+            assert_eq!(row.error, None, "{limit}: {row:?}");
+            assert!(row.stdout.len() + row.stderr.len() <= limit, "{row:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_never_retains_more_than_its_allowance() {
+        // stdout keeps its byte; stderr's marker brings the row to 101 of 100.
+        let row = unbounded_row(&Unbounded::new("x", &"y".repeat(200), true), 100).await;
+        assert_eq!(row.stdout, "x", "{row:?}");
+        assert_eq!(row.stdout.len() + row.stderr.len(), 100, "{row:?}");
+        assert!(row.stderr.contains(&truncation_marker(100)), "{row:?}");
+    }
+
+    #[tokio::test]
+    async fn a_row_that_exactly_fills_its_allowance_is_not_reported_truncated() {
+        let transport = Unbounded::new(&"x".repeat(50), &"y".repeat(50), false);
+        let (rows, stats) = unbounded_stream(&transport, 1, &bounded_options(100, 1)).await;
+        assert_eq!(rows[0].stdout.len() + rows[0].stderr.len(), 100, "{rows:?}");
+        assert!(!stats.output_truncated, "{stats:?}");
+    }
+
+    #[tokio::test]
+    async fn a_command_without_an_exit_status_is_a_failure_with_a_reason() {
+        let mut transport = Unbounded::new("partial", "", false);
+        transport.outcome.exit = None;
+        let row = unbounded_row(&transport, DEFAULT_AGGREGATE_OUTPUT_BYTES).await;
+        assert_eq!(row.status, HostStatus::Failed, "{row:?}");
+        assert_eq!(row.exit, None, "{row:?}");
+        assert_eq!(
+            row.error.as_deref(),
+            Some("remote command exited without a status"),
+            "{row:?}"
+        );
+        assert_eq!(row.stdout, "partial");
     }
 }

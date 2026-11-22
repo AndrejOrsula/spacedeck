@@ -65,7 +65,7 @@ use std::io::ErrorKind;
 #[cfg(feature = "system")]
 use std::time::Duration;
 use std::time::SystemTime;
-use std::{fmt, fs, time};
+use std::{fmt, fs, io, time};
 
 /// How long a minted plan stays valid.
 ///
@@ -845,6 +845,17 @@ impl PlanStore {
         self.read_stored_with_budget(token, &mut remaining)
     }
 
+    /// A missing record as [`PlanError::Unknown`], any other failure as I/O.
+    fn missing_as_unknown(&self, token: &str, error: io::Error) -> PlanError {
+        if error.kind() == ErrorKind::NotFound {
+            PlanError::Unknown {
+                token: token.to_owned(),
+            }
+        } else {
+            self.io_error(error)
+        }
+    }
+
     fn read_stored_with_budget(
         &self,
         token: &str,
@@ -853,15 +864,8 @@ impl PlanStore {
         use std::io::Read as _;
 
         let path = self.file(token)?;
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                PlanError::Unknown {
-                    token: token.to_owned(),
-                }
-            } else {
-                self.io_error(error)
-            }
-        })?;
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| self.missing_as_unknown(token, error))?;
         if metadata.file_type().is_symlink() {
             return Err(Self::unsupported(token, "symlinked record"));
         }
@@ -872,15 +876,7 @@ impl PlanStore {
         if metadata.len() > read_limit {
             return Err(self.io_error("plan record exceeds the remaining input budget"));
         }
-        let file = File::open(&path).map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                PlanError::Unknown {
-                    token: token.to_owned(),
-                }
-            } else {
-                self.io_error(error)
-            }
-        })?;
+        let file = File::open(&path).map_err(|error| self.missing_as_unknown(token, error))?;
         // Bound the read as well as the metadata check: a cooperating writer
         // is locked out, but growth by an older writer must not defeat the cap.
         let mut body = String::new();
@@ -1118,48 +1114,63 @@ impl PlanStore {
         if !self.directory_exists()? {
             return Ok(Vec::new());
         }
-        self.with_lock(|| {
-            let entries = fs::read_dir(&self.dir).map_err(|error| self.io_error(error))?;
-            let mut out = Vec::new();
-            let mut remaining = MAX_PENDING_PLAN_BYTES;
-            for (index, entry) in entries.enumerate() {
-                if index >= MAX_PENDING_PLAN_ENTRIES {
-                    return Err(self.io_error("pending-plan directory entry budget exhausted"));
-                }
-                let path = entry.map_err(|error| self.io_error(error))?.path();
-                if path.extension().and_then(OsStr::to_str) != Some("json") {
-                    continue;
-                }
-                let Some(token) = path.file_stem().and_then(OsStr::to_str) else {
-                    continue;
-                };
-                let stored = match self.read_stored_with_budget(token, &mut remaining) {
-                    Ok(stored) => stored,
-                    Err(PlanError::Unknown { .. } | PlanError::Unsupported { .. }) => {
-                        // A concurrent consume may remove a record, while
-                        // legacy, malformed and unsupported records are never
-                        // returned as executable/public plans. They remain on
-                        // disk for an operator to inspect or revoke explicitly.
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                if stored.is_expired(now) {
-                    match self.remove_locked(token) {
-                        Ok(()) | Err(PlanError::Unknown { .. }) => {}
-                        Err(error) => return Err(error),
-                    }
-                    continue;
-                }
-                out.push(stored.public());
+        self.with_lock(|| self.pending_locked(now))
+    }
+
+    /// The pending plans, read under the store lock.
+    fn pending_locked(&self, now: u64) -> Result<Vec<Plan>, PlanError> {
+        let entries = fs::read_dir(&self.dir).map_err(|error| self.io_error(error))?;
+        let mut out = Vec::new();
+        let mut remaining = MAX_PENDING_PLAN_BYTES;
+        for (index, entry) in entries.enumerate() {
+            if index >= MAX_PENDING_PLAN_ENTRIES {
+                return Err(self.io_error("pending-plan directory entry budget exhausted"));
             }
-            out.sort_by(|left, right| {
-                left.minted_at
-                    .cmp(&right.minted_at)
-                    .then_with(|| left.token.cmp(&right.token))
-            });
-            Ok(out)
-        })
+            let path = entry.map_err(|error| self.io_error(error))?.path();
+            if let Some(plan) = self.pending_record(&path, now, &mut remaining)? {
+                out.push(plan);
+            }
+        }
+        out.sort_by(|left, right| {
+            left.minted_at
+                .cmp(&right.minted_at)
+                .then_with(|| left.token.cmp(&right.token))
+        });
+        Ok(out)
+    }
+
+    /// One directory entry's pending plan, removing it when it has expired.
+    fn pending_record(
+        &self,
+        path: &Path,
+        now: u64,
+        remaining: &mut u64,
+    ) -> Result<Option<Plan>, PlanError> {
+        if path.extension().and_then(OsStr::to_str) != Some("json") {
+            return Ok(None);
+        }
+        let Some(token) = path.file_stem().and_then(OsStr::to_str) else {
+            return Ok(None);
+        };
+        let stored = match self.read_stored_with_budget(token, remaining) {
+            Ok(stored) => stored,
+            Err(PlanError::Unknown { .. } | PlanError::Unsupported { .. }) => {
+                // A concurrent consume may remove a record, while
+                // legacy, malformed and unsupported records are never
+                // returned as executable/public plans. They remain on
+                // disk for an operator to inspect or revoke explicitly.
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if stored.is_expired(now) {
+            match self.remove_locked(token) {
+                Ok(()) | Err(PlanError::Unknown { .. }) => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(None);
+        }
+        Ok(Some(stored.public()))
     }
 }
 
@@ -1313,49 +1324,11 @@ pub fn check(
     now: u64,
 ) -> Result<Gated, GateError> {
     if request.plan_only {
-        if let Some(token) = request.token {
-            return Err(GateError::PlanOnlyToken {
-                token: token.to_owned(),
-            });
-        }
-        let plan = store.mint_for_gate(request, autoconfirm_max_hosts, now)?;
-        let entry = AuditEntry::new(request.face, request.action)
-            .on(request.on)
-            .hosts(request.hosts.to_vec())
-            .argv(request.argv.clone())
-            .plan_only();
-        return Ok(Gated::Confirm {
-            entry: Box::new(entry),
-            plan: Box::new(plan),
-        });
+        return plan_only_gate(store, request, autoconfirm_max_hosts, now);
     }
 
     if request.token.is_some() {
-        let plan = store
-            .consume_for_gate(request, autoconfirm_max_hosts, now)
-            .map_err(|error| match error {
-                PlanError::BindingMismatch {
-                    token,
-                    approved,
-                    asked,
-                    difference,
-                } => GateError::WrongCall {
-                    token,
-                    action: request.action.to_owned(),
-                    approved,
-                    asked,
-                    difference,
-                },
-                other => GateError::Token(other),
-            })?;
-        return Ok(Gated::Proceed {
-            entry: Some(Box::new(
-                AuditEntry::new(request.face, request.action)
-                    .on(request.on)
-                    .hosts(plan.hosts)
-                    .argv(request.argv.clone()),
-            )),
-        });
+        return confirmed_gate(store, request, autoconfirm_max_hosts, now);
     }
 
     // Host count alone, never command content: "this looks read-only" is not
@@ -1377,6 +1350,66 @@ pub fn check(
     Ok(Gated::Confirm {
         entry: Box::new(entry),
         plan: Box::new(plan),
+    })
+}
+
+/// A `--plan-only` call: mints a plan and never runs, refusing a token.
+#[cfg(feature = "system")]
+fn plan_only_gate(
+    store: &PlanStore,
+    request: &Gate<'_>,
+    autoconfirm_max_hosts: usize,
+    now: u64,
+) -> Result<Gated, GateError> {
+    if let Some(token) = request.token {
+        return Err(GateError::PlanOnlyToken {
+            token: token.to_owned(),
+        });
+    }
+    let plan = store.mint_for_gate(request, autoconfirm_max_hosts, now)?;
+    let entry = AuditEntry::new(request.face, request.action)
+        .on(request.on)
+        .hosts(request.hosts.to_vec())
+        .argv(request.argv.clone())
+        .plan_only();
+    Ok(Gated::Confirm {
+        entry: Box::new(entry),
+        plan: Box::new(plan),
+    })
+}
+
+/// A confirming call: spends the token and proceeds on its approved hosts.
+#[cfg(feature = "system")]
+fn confirmed_gate(
+    store: &PlanStore,
+    request: &Gate<'_>,
+    autoconfirm_max_hosts: usize,
+    now: u64,
+) -> Result<Gated, GateError> {
+    let plan = store
+        .consume_for_gate(request, autoconfirm_max_hosts, now)
+        .map_err(|error| match error {
+            PlanError::BindingMismatch {
+                token,
+                approved,
+                asked,
+                difference,
+            } => GateError::WrongCall {
+                token,
+                action: request.action.to_owned(),
+                approved,
+                asked,
+                difference,
+            },
+            other => GateError::Token(other),
+        })?;
+    Ok(Gated::Proceed {
+        entry: Some(Box::new(
+            AuditEntry::new(request.face, request.action)
+                .on(request.on)
+                .hosts(plan.hosts)
+                .argv(request.argv.clone()),
+        )),
     })
 }
 

@@ -381,6 +381,8 @@ mod tests {
     #[cfg(feature = "system")]
     use std::slice;
     #[cfg(feature = "system")]
+    use std::sync::Mutex;
+    #[cfg(feature = "system")]
     use std::time::Duration;
     #[cfg(feature = "system")]
     use tokio::time;
@@ -470,6 +472,60 @@ mod tests {
             }
             other => panic!("expected an unreachable relay, got {other:?}"),
         }
+    }
+
+    /// A relay that answers every command at once and counts what it ran.
+    #[cfg(feature = "system")]
+    #[derive(Default)]
+    struct CountingRelay {
+        runs: Mutex<Vec<String>>,
+    }
+
+    #[cfg(feature = "system")]
+    impl Transport for CountingRelay {
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            self.runs.lock().unwrap().push(host.name.clone());
+            Box::pin(future::ready(Ok(ExecOutcome {
+                exit: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            })))
+        }
+    }
+
+    /// Every packet goes through every checked relay, packet by packet, and a
+    /// run that cannot start at all is a relay error rather than no results.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn checked_relays_send_each_packet_through_every_relay() {
+        let relays = [host("r1", false, None), host("r2", false, None)];
+        let packets = packets_for(&[
+            host("a", false, Some("02:aa:bb:12:34:56")),
+            host("b", false, Some("02:aa:bb:12:34:57")),
+        ])
+        .unwrap();
+        let transport = CountingRelay::default();
+        let checked = CheckedRelays { peers: &relays };
+        let results = checked
+            .send(&transport, &packets, &RunOptions::default())
+            .await
+            .unwrap();
+        let names: Vec<&str> = results.iter().map(|r| r.host.as_str()).collect();
+        assert_eq!(names, ["r1", "r2", "r1", "r2"]);
+        assert_eq!(transport.runs.lock().unwrap().len(), 4);
+
+        let none = CheckedRelays { peers: &[] };
+        let error = none
+            .send(&transport, &packets, &RunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WakeError::Relay(_)), "{error}");
     }
 
     #[test]

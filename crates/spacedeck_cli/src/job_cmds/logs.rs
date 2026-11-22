@@ -348,19 +348,7 @@ async fn follow_logs_polling(
     loop {
         let slice = match view.read_slice(client, cursor.offset).await {
             Ok(slice) => slice,
-            Err(error) => {
-                if cursor.emitted {
-                    view.close(
-                        &status,
-                        &cursor,
-                        false,
-                        Some("error".to_owned()),
-                        Some(&CliError::from(error)),
-                    );
-                    return Ok(ExitCode::TotalFailure);
-                }
-                return Err(error.into());
-            }
+            Err(error) => return polling_read_failed(view, &status, &cursor, error),
         };
 
         let polled = render_polled_slice(view, &slice, &mut cursor);
@@ -368,31 +356,76 @@ async fn follow_logs_polling(
             continue;
         }
 
-        if status.is_terminal() && !polled.progressed() {
-            view.close(
-                &status,
-                &cursor,
-                polled.at_end(),
-                Some(status.to_string()),
-                None,
-            );
-            return Ok(ExitCode::Success);
+        if let Some(code) = close_if_finished(view, &status, &cursor, polled) {
+            return Ok(code);
         }
         if polled.behind() {
             continue;
         }
-        tokio::select! {
-            () = time::sleep(Duration::from_millis(500)) => {}
-            _ = signal::ctrl_c() => {
-                view.close(&status, &cursor, false, Some("cancelled".to_owned()), None);
-                return Ok(ExitCode::Cancelled);
-            }
+        if let Some(code) = pause_or_cancel(view, &status, &cursor).await {
+            return Ok(code);
         }
         if status_worth_reading(polled.progressed()) {
             status = view
                 .read_status(client)
                 .await
                 .unwrap_or_else(|_| status.clone());
+        }
+    }
+}
+
+/// A polling read that failed: an error before any log byte was emitted, and
+/// a closed stream after.
+fn polling_read_failed(
+    view: &LogView<'_>,
+    status: &JobStatus,
+    cursor: &LogCursor,
+    error: JobClientError,
+) -> Result<ExitCode, CliError> {
+    if cursor.emitted {
+        view.close(
+            status,
+            cursor,
+            false,
+            Some("error".to_owned()),
+            Some(&CliError::from(error)),
+        );
+        return Ok(ExitCode::TotalFailure);
+    }
+    Err(error.into())
+}
+
+/// Closes the follow once the job has ended and its log has nothing more.
+fn close_if_finished(
+    view: &LogView<'_>,
+    status: &JobStatus,
+    cursor: &LogCursor,
+    polled: PolledSlice,
+) -> Option<ExitCode> {
+    if status.is_terminal() && !polled.progressed() {
+        view.close(
+            status,
+            cursor,
+            polled.at_end(),
+            Some(status.to_string()),
+            None,
+        );
+        return Some(ExitCode::Success);
+    }
+    None
+}
+
+/// Waits before the next poll, closing the follow when the user cancels it.
+async fn pause_or_cancel(
+    view: &LogView<'_>,
+    status: &JobStatus,
+    cursor: &LogCursor,
+) -> Option<ExitCode> {
+    tokio::select! {
+        () = time::sleep(Duration::from_millis(500)) => None,
+        _ = signal::ctrl_c() => {
+            view.close(status, cursor, false, Some("cancelled".to_owned()), None);
+            Some(ExitCode::Cancelled)
         }
     }
 }

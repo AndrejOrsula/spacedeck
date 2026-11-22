@@ -1413,3 +1413,28 @@ fn contains_job_record(path: &Path) -> bool {
             || (entry.file_type().unwrap().is_dir() && contains_job_record(&entry.path()))
     })
 }
+
+/// as it is and does not claim to have redacted anything.
+#[test]
+fn a_copy_plan_without_private_arguments_is_not_marked_redacted() {
+    let source = fixture_dir("unredacted-source");
+    fs::write(&source, "payload").unwrap();
+    let plan = transfer_plan(
+        &["--json", "copy", "--plan"],
+        &[
+            "edge".to_owned(),
+            source.to_string_lossy().into_owned(),
+            "~/destination".to_owned(),
+        ],
+    );
+    fs::remove_file(&source).unwrap();
+    let transfer = &plan["transfers"][0];
+    assert_eq!(transfer["host"], "edge", "{plan}");
+    assert!(transfer.get("argv_redacted").is_none(), "{plan}");
+    assert!(
+        transfer["argv"]
+            .to_string()
+            .contains(&*source.to_string_lossy()),
+        "{plan}"
+    );
+}

@@ -1,15 +1,21 @@
 //! Tests for failure classification.
 
+use crate::Cli;
 use crate::error::CliError;
+use crate::job_cmds::Printer;
 use crate::job_cmds::test_support::FOLLOW_JOB_ID;
+use clap::Parser as _;
 use spacedeck::contract;
 use spacedeck::contract::{ErrorCode, ExitCode};
+use spacedeck::job::JobId;
 use spacedeck::jobs::JobClientError;
+use spacedeck::manifest::Manifest;
 use spacedeck::ops::{FleetError, GangWatchError};
 use spacedeck::run::RunId;
-use spacedeck::schedule::{PrepareError, ResumeError, SubmitError};
+use spacedeck::schedule::{CoordinatedResumeError, PrepareError, ResumeError, SubmitError};
 use spacedeck::transport::TransportError;
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
 
 #[test]
 fn coordinated_resume_selector_failures_keep_typed_cli_classes() {
@@ -263,4 +269,239 @@ fn a_manifest_that_cannot_be_prepared_is_a_usage_error_with_its_code() {
     let hosts = super::classify_prepare(path, &PrepareError::Hosts("unknown host".to_owned()));
     assert_eq!(hosts.exit, ExitCode::Usage);
     assert_eq!(hosts.code, Some(ErrorCode::InvalidHostSet));
+}
+
+/// Asserts one classified failure's exit, code, host and retryability.
+fn assert_class(
+    error: &CliError,
+    exit: ExitCode,
+    code: ErrorCode,
+    host: Option<&str>,
+    retryable: Option<bool>,
+) {
+    assert_eq!(error.exit, exit, "{}", error.message);
+    assert_eq!(error.code, Some(code), "{}", error.message);
+    assert_eq!(error.host.as_deref(), host, "{}", error.message);
+    assert_eq!(error.retryable, retryable, "{}", error.message);
+}
+
+#[test]
+fn resume_refusals_over_stored_state_keep_their_classes() {
+    let name = || "sweep".to_owned();
+    let run_id = RunId::parse("d".repeat(64)).expect("canonical run id");
+    let cap = super::classify_resume(
+        ResumeError::RunCapIncrease {
+            run_id,
+            persisted: 2,
+            requested: 4,
+        },
+        "@all",
+    );
+    assert_class(
+        &cap,
+        ExitCode::Usage,
+        ErrorCode::InvalidArguments,
+        None,
+        None,
+    );
+    assert!(
+        cap.message
+            .contains("immutable max_parallel 2; requested 4")
+    );
+
+    let missing = super::classify_resume(ResumeError::NotStored { name: name() }, "%gpu");
+    assert_class(&missing, ExitCode::Usage, ErrorCode::NotFound, None, None);
+    assert!(
+        missing.message.contains("on any host matching %gpu"),
+        "{}",
+        missing.message
+    );
+
+    let stored = super::classify_resume(
+        ResumeError::Stored {
+            host: "edge".to_owned(),
+            detail: "bad".to_owned(),
+        },
+        "@all",
+    );
+    assert_class(
+        &stored,
+        ExitCode::Usage,
+        ErrorCode::InvalidManifest,
+        None,
+        None,
+    );
+    let hosts = super::classify_resume(ResumeError::Hosts("no such group".to_owned()), "@all");
+    assert_class(
+        &hosts,
+        ExitCode::Usage,
+        ErrorCode::InvalidHostSet,
+        None,
+        None,
+    );
+    assert_eq!(hosts.message, "no such group");
+    let narrowed = super::classify_resume(
+        ResumeError::NarrowedAway {
+            name: name(),
+            on: "@a".to_owned(),
+            narrowing: "@b".to_owned(),
+        },
+        "@b",
+    );
+    assert_class(
+        &narrowed,
+        ExitCode::Usage,
+        ErrorCode::MatchedNothing,
+        None,
+        None,
+    );
+    let client = super::classify_resume(ResumeError::Client(unreachable_edge()), "@all");
+    assert_eq!(client.exit, ExitCode::TotalFailure);
+    assert_eq!(client.host.as_deref(), Some("edge"));
+}
+
+#[test]
+fn resume_refusals_over_an_unread_fleet_are_fleet_failures() {
+    let unreachable = super::classify_resume(
+        ResumeError::Unreachable {
+            name: "sweep".to_owned(),
+            hosts: vec!["edge".to_owned()],
+            source: unreachable_edge(),
+            retryable: Some(true),
+        },
+        "@all",
+    );
+    let (exit, code) = (ExitCode::TotalFailure, ErrorCode::Unreachable);
+    assert_class(&unreachable, exit, code, Some("edge"), Some(true));
+    let several = super::classify_resume(
+        ResumeError::Unreachable {
+            name: "sweep".to_owned(),
+            hosts: vec!["a".to_owned(), "b".to_owned()],
+            source: unreachable_edge(),
+            retryable: None,
+        },
+        "@all",
+    );
+    assert_class(&several, exit, code, None, Some(false));
+
+    let unreadable = super::classify_resume(
+        ResumeError::UnreadableRecord {
+            name: "sweep".to_owned(),
+            host: "edge".to_owned(),
+            job_id: JobId::parse(FOLLOW_JOB_ID).expect("test job id"),
+            path: "/state/jobs/x".to_owned(),
+            detail: "truncated".to_owned(),
+            records: Vec::new(),
+        },
+        "@all",
+    );
+    assert_class(&unreadable, exit, ErrorCode::Internal, None, Some(false));
+    assert!(
+        unreadable.message.contains("/state/jobs/x"),
+        "{}",
+        unreadable.message
+    );
+}
+
+#[test]
+fn coordinated_resume_refusals_keep_their_classes() {
+    let run_id = || RunId::parse("e".repeat(64)).expect("canonical run id");
+    let identity = super::classify_coordinated_resume(CoordinatedResumeError::Identity {
+        manifest_id: "sweep".to_owned(),
+        run_id: run_id(),
+        detail: "snapshot differs".to_owned(),
+    });
+    assert_class(
+        &identity,
+        ExitCode::Usage,
+        ErrorCode::InvalidManifest,
+        None,
+        None,
+    );
+    assert!(identity.message.contains("snapshot differs"));
+    let cap = super::classify_coordinated_resume(CoordinatedResumeError::CapIncrease {
+        run_id: run_id(),
+        persisted: 1,
+        requested: 3,
+    });
+    assert_class(
+        &cap,
+        ExitCode::Usage,
+        ErrorCode::InvalidArguments,
+        None,
+        None,
+    );
+    let client =
+        super::classify_coordinated_resume(CoordinatedResumeError::Client(unreachable_edge()));
+    assert_eq!(client.exit, ExitCode::TotalFailure);
+    assert_eq!(client.host.as_deref(), Some("edge"));
+}
+
+#[test]
+fn gang_watch_refusals_keep_their_classes() {
+    let gang = || "trainer".to_owned();
+    let usage = ExitCode::Usage;
+    let none = super::classify_gang_watch(GangWatchError::NoCoordinatedRun { gang_id: gang() });
+    assert_class(&none, usage, ErrorCode::InvalidManifest, None, None);
+    assert!(none.message.contains("legacy state is inspection-only"));
+    let ambiguous = super::classify_gang_watch(GangWatchError::AmbiguousRuns {
+        gang_id: gang(),
+        run_ids: vec![RunId::parse("a".repeat(64)).expect("canonical run id")],
+    });
+    assert_class(&ambiguous, usage, ErrorCode::InvalidArguments, None, None);
+    assert!(ambiguous.message.contains(&"a".repeat(64)));
+    for missing in [
+        GangWatchError::NotFound { gang_id: gang() },
+        GangWatchError::EmptyMembership { gang_id: gang() },
+    ] {
+        let missing = super::classify_gang_watch(missing);
+        assert_class(&missing, usage, ErrorCode::NotFound, None, None);
+    }
+    let manifest = Manifest::from_toml("[manifest").expect_err("not TOML");
+    let manifest = super::classify_gang_watch(GangWatchError::Manifest(manifest));
+    assert_class(&manifest, usage, ErrorCode::InvalidManifest, None, None);
+    let uncertain = super::classify_gang_watch(GangWatchError::MembershipUncertain {
+        gang_id: gang(),
+        reason: "world size unproven".to_owned(),
+    });
+    let total = ExitCode::TotalFailure;
+    assert_class(&uncertain, total, ErrorCode::Unreachable, None, None);
+    let observer = super::classify_gang_watch(GangWatchError::Observer("closed".to_owned()));
+    assert_eq!(observer.exit, total);
+    let polling = super::classify_gang_watch(GangWatchError::Polling(unreachable_edge()));
+    assert_eq!(polling.exit, total);
+    assert_eq!(polling.host.as_deref(), Some("edge"));
+}
+
+#[test]
+fn a_drain_failure_exits_by_what_had_already_happened() {
+    let refusal = CliError::usage("refused".to_owned()).with_code(ErrorCode::InvalidArguments);
+    for json in [false, true] {
+        let cli = if json {
+            Cli::parse_from(["spacedeck", "--json", "status"])
+        } else {
+            Cli::parse_from(["spacedeck", "status"])
+        };
+        let printer = |placed: usize| Printer {
+            json,
+            run_id: Some("f".repeat(64)),
+            placed: AtomicUsize::new(placed),
+        };
+        let code = |placed, indeterminate, claimed| {
+            super::drain_failure_classified(
+                &cli,
+                "submit",
+                &printer(placed),
+                &refusal,
+                "refused",
+                indeterminate,
+                claimed,
+            )
+        };
+        assert_eq!(code(0, false, false), ExitCode::Usage);
+        assert_eq!(code(0, false, true), ExitCode::TotalFailure);
+        assert_eq!(code(0, true, false), ExitCode::TotalFailure);
+        assert_eq!(code(2, false, false), ExitCode::PartialFailure);
+        assert_eq!(code(2, true, true), ExitCode::TotalFailure);
+    }
 }

@@ -2,6 +2,7 @@
 
 use super::McpReference;
 use crate::generated_doc::GeneratedDoc;
+use rmcp::model::Tool;
 use spacedeck::manifest::Prefer;
 use spacedeck_server::mcp;
 use std::sync::Arc;
@@ -203,4 +204,68 @@ fn answer_fields_without_descriptions_stop_generation() {
     let mut page = String::new();
     super::render_tool(&mut page, &tool).unwrap();
     assert!(page.contains("| `answer` | `string` | The operation result. |"));
+}
+
+/// The `run` tool, answering with `schema`.
+fn run_tool_answering(schema: Option<serde_json::Value>) -> Tool {
+    let mut tool = mcp::tool_manifest()
+        .into_iter()
+        .find(|tool| tool.name == "run")
+        .unwrap();
+    tool.output_schema = schema.map(|schema| Arc::new(schema.as_object().unwrap().clone()));
+    tool
+}
+
+#[test]
+fn a_tool_whose_answer_constrains_nothing_stops_generation() {
+    let cases = [
+        (None, "publishes no output schema"),
+        (
+            Some(serde_json::json!({"type": "object", "properties": {}})),
+            "output schema names no fields",
+        ),
+        (
+            Some(serde_json::json!({"anyOf": [{"type": "null"}]})),
+            "output schema names no fields",
+        ),
+    ];
+    for (schema, expected) in cases {
+        let error = super::render_tool(&mut String::new(), &run_tool_answering(schema))
+            .expect_err("an answer without fields must stop generation");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn answer_shapes_are_followed_through_their_definitions() {
+    let defs = serde_json::json!({
+        "Plan": {"properties": {"token": {"type": "string", "description": "The plan token."}}},
+        "Done": {"properties": {"ok": {"type": "boolean", "description": "Whether it ran."}}},
+    });
+    let single = run_tool_answering(Some(serde_json::json!({
+        "$ref": "#/$defs/Plan", "$defs": defs.clone()
+    })));
+    let mut page = String::new();
+    super::render_tool(&mut page, &single).unwrap();
+    assert!(page.contains("Answers:\n"), "{page}");
+    assert!(
+        page.contains("| `token` | `string` | The plan token. |"),
+        "{page}"
+    );
+
+    let either = run_tool_answering(Some(serde_json::json!({
+        "anyOf": [{"$ref": "#/$defs/Plan"}, {"type": "null"}, {"$ref": "#/$defs/Done"}],
+        "$defs": defs,
+    })));
+    let mut page = String::new();
+    super::render_tool(&mut page, &either).unwrap();
+    assert!(page.contains("Answers one of these shapes:\n"), "{page}");
+    assert!(
+        page.contains("| `token` | `string` | The plan token. |"),
+        "{page}"
+    );
+    assert!(
+        page.contains("| `ok` | `boolean` | Whether it ran. |"),
+        "{page}"
+    );
 }

@@ -30,9 +30,15 @@ use std::{fs, process, slice, thread};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use tokio::time;
 
+#[cfg(all(feature = "system", target_os = "linux"))]
+mod coordinated;
 mod drain_loop;
+mod identities;
 mod pick;
+mod prepared;
 mod resume;
+#[cfg(feature = "system")]
+mod retry_preflight;
 mod submit;
 
 fn sampled(host: &Host, free: u32, load: f64, temp: Option<u32>) -> Candidate<'_> {

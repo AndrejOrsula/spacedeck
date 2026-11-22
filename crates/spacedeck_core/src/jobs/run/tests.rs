@@ -1,14 +1,22 @@
 use super::{
     MAX_RUN_CATALOG_BYTES, MAX_RUN_PRUNE_READ_BYTES, MAX_RUN_SNAPSHOT_BYTES, MAX_RUNS_PER_MANIFEST,
-    PRUNE_POLL_CHUNK, PruneObservations, RUN_MANIFEST_DIRECTORY_DOMAIN, RUN_RECORD_DIGEST_DOMAIN,
-    RUN_TARGET_HELPER, RunPinPolicy, RunPruneReadBudget, StagedPruneMember, run_cas_outcome,
+    PRUNE_POLL_CHUNK, PruneObservations, PrunePoll, RUN_MANIFEST_DIRECTORY_DOMAIN,
+    RUN_RECORD_DIGEST_DOMAIN, RUN_TARGET_HELPER, RunPinPolicy, RunPruneReadBudget,
+    StagedPruneMember, run_cas_outcome,
 };
 use crate::inventory::Host;
 use crate::job::{JobId, JobObservation, JobStatus, PollReport};
+use crate::jobs::{JobClient, JobClientError};
+use crate::launch::{PruneCandidate, PruneIdentity};
 use crate::manifest::ManifestKind;
 use crate::run::{RunAuthorityPin, RunBackend, RunId, RunPermitState, RunRecord};
+use crate::token;
 use crate::token::{SubmissionCandidateHost, SubmissionMember, SubmissionOptions};
+use crate::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+use base64::Engine as _;
+use base64::engine::general_purpose;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::io::Write as _;
 use std::os::unix;
@@ -1396,6 +1404,204 @@ fn run_cas_outcome_maps_every_target_answer() {
             matches!(&answer, Err(JobClientError::RunSidecarUnavailable { host, message })
                 if host == "authority" && message == reason),
             "{answer:?}"
+        );
+    }
+}
+
+/// Refuses every request: the checks below must decide without a target.
+struct NoTarget;
+
+impl Transport for NoTarget {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let host = host.name.clone();
+        Box::pin(async move {
+            Err(TransportError::Unreachable {
+                host,
+                message: "no target is expected".to_owned(),
+            })
+        })
+    }
+}
+
+/// The retained reason of a prune refusal.
+fn prune_refusal(error: &JobClientError) -> &str {
+    let JobClientError::RemoteFailed { stderr, .. } = error else {
+        panic!("expected a prune refusal, got {error:?}");
+    };
+    stderr
+}
+
+/// A coordinated prune accepts exactly the member ceiling of candidates and
+/// refuses one more, or a repeated identity, before any target read.
+#[tokio::test]
+async fn prune_candidate_validation_is_bounded_at_the_member_ceiling() {
+    let host = chunk_test_host();
+    let client = JobClient::new(&NoTarget);
+    let run_id = RunId::parse("b".repeat(64)).unwrap();
+    let candidate = || PruneCandidate {
+        job_id: JobId::mint(),
+        identity: PruneIdentity::Coordinated(run_id.clone()),
+    };
+    let mut candidates: Vec<_> = iter::repeat_with(candidate)
+        .take(token::MAX_SUBMISSION_MEMBERS)
+        .collect();
+    client
+        .validate_all_prune_candidates(&host, &candidates)
+        .await
+        .expect("a candidate list at the ceiling is accepted");
+    candidates.push(candidate());
+    let error = client
+        .validate_all_prune_candidates(&host, &candidates)
+        .await
+        .unwrap_err();
+    assert!(
+        prune_refusal(&error).contains("exceeds the bounded coordinated-member ceiling"),
+        "{error:?}"
+    );
+    let repeated = [candidates[0].clone(), candidates[0].clone()];
+    let error = client
+        .validate_all_prune_candidates(&host, &repeated)
+        .await
+        .unwrap_err();
+    assert!(
+        prune_refusal(&error).contains("duplicate job identity"),
+        "{error:?}"
+    );
+}
+
+/// A coordinated candidate joins its run group only when its fresh
+/// observation names that run and reports no run-identity error.
+#[test]
+fn prune_grouping_requires_the_exact_fresh_run_identity() {
+    let host = chunk_test_host();
+    let run_id = RunId::parse("b".repeat(64)).unwrap();
+    let other = RunId::parse("c".repeat(64)).unwrap();
+    let job_id = JobId::mint();
+    let candidates = [PruneCandidate {
+        job_id: job_id.clone(),
+        identity: PruneIdentity::Coordinated(run_id.clone()),
+    }];
+    let poll = |run_id: &RunId, run_id_error: Option<&str>| PrunePoll {
+        boot_id: "boot-a".to_owned(),
+        jobs: BTreeMap::from([(
+            job_id.clone(),
+            JobObservation {
+                run_id: Some(run_id.clone()),
+                run_id_error: run_id_error.map(str::to_owned),
+                manifest: Some("sweep".to_owned()),
+                ..polled_running(&job_id)
+            },
+        )]),
+    };
+    let groups = super::group_prune_candidates(&host, &candidates, &poll(&run_id, None)).unwrap();
+    assert_eq!(
+        groups.keys().collect::<Vec<_>>(),
+        [&("sweep".to_owned(), run_id.clone())]
+    );
+    for observed in [poll(&run_id, Some("unreadable run id")), poll(&other, None)] {
+        let error = super::group_prune_candidates(&host, &candidates, &observed).unwrap_err();
+        assert!(
+            prune_refusal(&error).contains("does not match the candidate run identity"),
+            "{error:?}"
+        );
+    }
+}
+
+/// A run read or catalog read maps `ok`, `unavailable` and anything else to
+/// success, a typed outage carrying the target's reason, and a protocol error.
+#[test]
+fn run_read_and_catalog_results_map_each_outcome_to_its_type() {
+    let run_id = RunId::parse("b".repeat(64)).unwrap();
+    let response = |result: &str| serde_json::json!({ "result": result, "reason": "disk gone" });
+    let read = |result| super::run_read_result(&response(result), "authority", "sweep", &run_id);
+    let catalog = |result| super::run_catalog_result(&response(result), "authority");
+    assert!(read("ok").is_ok() && catalog("ok").is_ok());
+    assert!(matches!(
+        read("absent"),
+        Err(JobClientError::RunNotFound { .. })
+    ));
+    for outcome in [read("unavailable"), catalog("unavailable")] {
+        assert!(
+            matches!(&outcome, Err(JobClientError::RunSidecarUnavailable { host, message })
+                if host == "authority" && message == "disk gone"),
+            "{outcome:?}"
+        );
+    }
+    for outcome in [read("later"), catalog("later"), catalog("absent")] {
+        assert!(
+            matches!(&outcome, Err(JobClientError::RunSidecarProtocol { .. })),
+            "{outcome:?}"
+        );
+    }
+}
+
+/// A run snapshot may reach the protocol ceiling exactly; one byte more is
+/// refused as oversized before its digest is compared.
+#[test]
+fn run_snapshot_decoding_is_bounded_at_the_protocol_ceiling() {
+    let (mut record, _) = releasable_prune_run(&chunk_test_host(), 1);
+    let snapshot =
+        |len| serde_json::json!({ "snapshot": general_purpose::STANDARD.encode(vec![b'x'; len]) });
+    record.snapshot_digest = super::run_snapshot_digest(&vec![b'x'; MAX_RUN_SNAPSHOT_BYTES]);
+    let decoded =
+        super::decode_run_snapshot(&snapshot(MAX_RUN_SNAPSHOT_BYTES), "authority", &record)
+            .unwrap();
+    assert_eq!(decoded.len(), MAX_RUN_SNAPSHOT_BYTES);
+    let error =
+        super::decode_run_snapshot(&snapshot(MAX_RUN_SNAPSHOT_BYTES + 1), "authority", &record)
+            .unwrap_err();
+    assert!(
+        matches!(&error, JobClientError::RunSidecarProtocol { message, .. }
+            if message.contains("16 MiB protocol ceiling")),
+        "{error:?}"
+    );
+}
+
+/// A catalog entry that brings the aggregate exactly to its ceiling is
+/// decoded; one byte past it is refused.
+#[test]
+fn run_catalog_entries_may_fill_the_aggregate_ceiling_exactly() {
+    let (record, _) = releasable_prune_run(&chunk_test_host(), 1);
+    let bytes = record.encode().unwrap();
+    let encoded = Value::String(general_purpose::STANDARD.encode(&bytes));
+    let mut total = MAX_RUN_CATALOG_BYTES - bytes.len();
+    let decoded =
+        super::decode_run_catalog_entry(&encoded, "authority", "sweep", &mut total).unwrap();
+    assert_eq!((decoded, total), (record, MAX_RUN_CATALOG_BYTES));
+    let mut total = MAX_RUN_CATALOG_BYTES - bytes.len() + 1;
+    let error =
+        super::decode_run_catalog_entry(&encoded, "authority", "sweep", &mut total).unwrap_err();
+    assert!(
+        matches!(&error, JobClientError::RunSidecarProtocol { message, .. }
+            if message.contains("aggregate sidecar ceiling")),
+        "{error:?}"
+    );
+}
+
+/// A same-store read tolerates only a transport change in the stored pin; a
+/// pin naming another store is refused, as an exact read refuses any change.
+#[test]
+fn a_same_store_run_read_accepts_only_a_transport_change() {
+    let pin = releasable_prune_run(&chunk_test_host(), 1).0.authority;
+    let mut retransported = pin.clone();
+    retransported.transport_identity_digest = "e".repeat(64);
+    let mut moved = pin.clone();
+    moved.physical_state_root = "/var/lib/elsewhere".to_owned();
+    let check = |policy, stored| super::check_read_pin(policy, &pin, stored, "authority");
+    assert!(check(RunPinPolicy::SameStore, &retransported).is_ok());
+    for (policy, stored) in [
+        (RunPinPolicy::Exact, &retransported),
+        (RunPinPolicy::SameStore, &moved),
+    ] {
+        let outcome = check(policy, stored);
+        assert!(
+            matches!(&outcome, Err(JobClientError::RunSidecarUnavailable { .. })),
+            "{outcome:?}"
         );
     }
 }

@@ -8,6 +8,8 @@ use super::Transfer;
 use super::TransferOutcome;
 use super::{SyncError, SyncProfile};
 #[cfg(feature = "system")]
+use crate::contract;
+#[cfg(feature = "system")]
 use crate::manifest::Window;
 #[cfg(feature = "system")]
 use crate::ssh::SshConfigFile;
@@ -1425,4 +1427,81 @@ rsync_args = ["--out-format=%n", "--delete-excluded"]
     let mut without = preview.argv;
     without.remove(separator - 1);
     assert_eq!(without, planned.argv, "otherwise the argv `--plan` prints");
+}
+
+/// A transfer whose stand-in for `rsync` runs `body` and pulls into the
+/// existing local directory `destination`.
+#[cfg(feature = "system")]
+fn shell_pull(destination: &Path, body: &str) -> Transfer {
+    Transfer {
+        host: "edge".to_owned(),
+        argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), body.to_owned()],
+        destination: destination.display().to_string(),
+        destination_is_remote: false,
+        mkpath: false,
+        local: None,
+    }
+}
+
+/// Serial transfers share the aggregate output ceiling by the number of
+/// live streams: two per transfer, four while a verify hook runs too.
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn serial_transfers_share_the_output_ceiling_by_their_live_streams() {
+    const TRANSFERS: usize = 16;
+    let dir = scratch("serial-share");
+    // One destination for every transfer, so they must run one by one.
+    let transfers = vec![shell_pull(&dir, "head -c 3000000 /dev/zero"); TRANSFERS];
+    assert!(!super::can_run_concurrently(&transfers));
+    let verify = stub_rsync(0, false);
+    for (hook, streams) in [(&[][..], 2), (&verify[..], 4)] {
+        let outcomes = super::execute_all(&transfers, hook, 4).await.unwrap();
+        let share = contract::AGGREGATE_OUTPUT_CEILING_BYTES / TRANSFERS / streams;
+        let kept: Vec<usize> = outcomes.iter().map(|o| o.stdout.len()).collect();
+        assert_eq!(
+            kept,
+            vec![share; TRANSFERS],
+            "{streams} streams per transfer"
+        );
+        assert!(outcomes.iter().all(|o| o.truncated));
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// A verify hook ended by a signal has no exit code and is recorded as -1,
+/// which no real exit status can be.
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn a_verify_hook_killed_by_a_signal_is_recorded_as_minus_one() {
+    let dir = scratch("verify-signal");
+    let transfer = shell_pull(&dir, "exit 0");
+    let verify = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "kill -KILL $$".to_owned(),
+    ];
+    let outcome = super::execute(&transfer, &verify).await.unwrap();
+    assert_eq!((outcome.exit, outcome.verify_exit), (0, Some(-1)));
+    assert!(!outcome.ok());
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Output the verify hook could not keep marks the outcome truncated even
+/// when the transfer's own output was complete.
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn a_truncated_verify_hook_marks_a_complete_transfer_truncated() {
+    let dir = scratch("verify-truncated");
+    let transfer = shell_pull(&dir, "printf done");
+    let verify = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "head -c 9000000 /dev/zero".to_owned(),
+    ];
+    let quiet = super::execute(&transfer, &[]).await.unwrap();
+    assert_eq!((quiet.stdout.as_str(), quiet.truncated), ("done", false));
+    let verified = super::execute(&transfer, &verify).await.unwrap();
+    assert_eq!(verified.stdout, "done");
+    assert_eq!((verified.verify_exit, verified.truncated), (Some(0), true));
+    fs::remove_dir_all(&dir).ok();
 }

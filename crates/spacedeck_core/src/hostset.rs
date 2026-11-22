@@ -628,19 +628,7 @@ pub fn resolve_hosts(
     }
     let mut hosts = Vec::with_capacity(set.len());
     for name in set.hosts() {
-        match inventory.get(name) {
-            Some(host) => hosts.push(host.clone()),
-            // Under `Allowlist::Enforced` this is unreachable, because the
-            // resolution above already refused every unknown name; under
-            // `Bypassed` it is the whole point.
-            None if allowlist == Allowlist::Bypassed => hosts.push(fabricated(name)?),
-            None => {
-                return Err(HostSetError::UnknownHost {
-                    host: name.clone(),
-                    hint: String::new(),
-                });
-            }
-        }
+        hosts.push(resolved_host(name, inventory, allowlist)?);
     }
     if usage == Usage::Exec
         && let Some(refusal) = inventory::no_exec_refusal(&hosts)
@@ -648,6 +636,26 @@ pub fn resolve_hosts(
         return Err(HostSetError::NoExec { refusal });
     }
     Ok(hosts)
+}
+
+/// The inventory host for a resolved name, fabricated when the allowlist is
+/// bypassed.
+fn resolved_host(
+    name: &str,
+    inventory: &Inventory,
+    allowlist: Allowlist,
+) -> Result<Host, HostSetError> {
+    match inventory.get(name) {
+        Some(host) => Ok(host.clone()),
+        // Under `Allowlist::Enforced` this is unreachable, because the
+        // resolution above already refused every unknown name; under
+        // `Bypassed` it is the whole point.
+        None if allowlist == Allowlist::Bypassed => fabricated(name),
+        None => Err(HostSetError::UnknownHost {
+            host: name.to_owned(),
+            hint: String::new(),
+        }),
+    }
 }
 
 impl IntoIterator for HostSet {

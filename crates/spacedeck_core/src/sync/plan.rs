@@ -15,7 +15,11 @@ use crate::{hostset, workflow};
 #[cfg(feature = "system")]
 use std::env;
 #[cfg(feature = "system")]
+use std::ffi::OsString;
+#[cfg(feature = "system")]
 use std::fs;
+#[cfg(feature = "system")]
+use std::io;
 #[cfg(feature = "system")]
 use std::io::ErrorKind;
 #[cfg(feature = "system")]
@@ -454,14 +458,7 @@ impl SyncProfile {
     ) -> Result<Transfer, SyncError> {
         let mut argv = self.rsync_argv(dry_run, compress);
         if self.mkpath && self.direction == Direction::Push && !is_dry_run(&argv) {
-            let rsync_path =
-                workflow::rsync_path_for_directory_command(&endpoint.path).map_err(|error| {
-                    SyncError::MkpathInvalidDestination {
-                        name: name.to_owned(),
-                        path: endpoint.path.clone(),
-                        reason: error.to_string(),
-                    }
-                })?;
+            let rsync_path = mkpath_rsync_path(name, endpoint)?;
             // Keep the generated guard after profile options. The conflicting
             // option is refused above, and placing the effective value last
             // makes that invariant obvious in the argv consumed by rsync.
@@ -475,24 +472,8 @@ impl SyncProfile {
         argv.push("--".to_owned());
 
         let remote = format!("{}:{}", bracket_ipv6(addr), endpoint.path);
-        let (destination, destination_is_remote) = match self.direction {
-            Direction::Push => {
-                for source in &self.sources {
-                    argv.push(expanded_local(name, source)?);
-                }
-                argv.push(remote);
-                (endpoint.path.clone(), true)
-            }
-            Direction::Pull => {
-                argv.push(remote);
-                let into = match &self.into {
-                    Some(template) => expanded_local(name, &template.replace("{host}", host))?,
-                    None => String::new(),
-                };
-                argv.push(into.clone());
-                (into, false)
-            }
-        };
+        let (destination, destination_is_remote) =
+            self.push_remote_operands(name, host, endpoint, remote, &mut argv)?;
 
         Ok(Transfer {
             host: host.to_owned(),
@@ -504,14 +485,44 @@ impl SyncProfile {
         })
     }
 
-    fn local_transfer(
+    /// Appends a remote transfer's source and destination operands and returns
+    /// the destination and whether it is remote.
+    fn push_remote_operands(
+        &self,
+        name: &str,
+        host: &str,
+        endpoint: &Endpoint,
+        remote: String,
+        argv: &mut Vec<String>,
+    ) -> Result<(String, bool), SyncError> {
+        match self.direction {
+            Direction::Push => {
+                for source in &self.sources {
+                    argv.push(expanded_local(name, source)?);
+                }
+                argv.push(remote);
+                Ok((endpoint.path.clone(), true))
+            }
+            Direction::Pull => {
+                argv.push(remote);
+                let into = match &self.into {
+                    Some(template) => expanded_local(name, &template.replace("{host}", host))?,
+                    None => String::new(),
+                };
+                argv.push(into.clone());
+                Ok((into, false))
+            }
+        }
+    }
+
+    /// A local transfer's source paths and destination path.
+    fn local_endpoints(
         &self,
         name: &str,
         host: &Host,
         endpoint: &Endpoint,
-        dry_run: bool,
-    ) -> Result<Transfer, SyncError> {
-        let (sources, destination) = match self.direction {
+    ) -> Result<(Vec<String>, String), SyncError> {
+        match self.direction {
             Direction::Push => {
                 let sources: Vec<_> = self
                     .sources
@@ -519,7 +530,7 @@ impl SyncProfile {
                     .map(|source| local_path(name, source))
                     .collect::<Result<_, _>>()?;
                 let destination = local_path(name, &endpoint.path)?;
-                (sources, destination)
+                Ok((sources, destination))
             }
             Direction::Pull => {
                 let source = local_path(name, &endpoint.path)?;
@@ -529,9 +540,19 @@ impl SyncProfile {
                     .map(|template| template.replace("{host}", &host.name))
                     .unwrap_or_default();
                 let destination = local_path(name, &into)?;
-                (vec![source], destination)
+                Ok((vec![source], destination))
             }
-        };
+        }
+    }
+
+    fn local_transfer(
+        &self,
+        name: &str,
+        host: &Host,
+        endpoint: &Endpoint,
+        dry_run: bool,
+    ) -> Result<Transfer, SyncError> {
+        let (sources, destination) = self.local_endpoints(name, host, endpoint)?;
         validate_local_transfer(name, &sources, &destination, self.effective_delete())?;
 
         let mut argv = self.rsync_argv(dry_run, !host.tags.iter().any(|tag| tag == "lan"));
@@ -955,6 +976,29 @@ pub(super) fn validate_local_transfer(
 
 #[cfg(feature = "system")]
 fn canonicalize_local_path(name: &str, path: &str) -> Result<PathBuf, SyncError> {
+    let (probe, missing) =
+        existing_ancestor(path).map_err(|error| SyncError::LocalPathResolution {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            reason: error.to_string(),
+        })?;
+    let mut canonical = probe
+        .canonicalize()
+        .map_err(|error| SyncError::LocalPathResolution {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            reason: error.to_string(),
+        })?;
+    for component in missing.iter().rev() {
+        canonical.push(component);
+    }
+    Ok(normalize_lexical_path(&canonical))
+}
+
+/// The nearest existing ancestor of `path`, and the missing components below
+/// it, innermost first.
+#[cfg(feature = "system")]
+fn existing_ancestor(path: &str) -> io::Result<(PathBuf, Vec<OsString>)> {
     let mut probe = PathBuf::from(path);
     let mut missing = Vec::new();
     loop {
@@ -972,26 +1016,10 @@ fn canonicalize_local_path(name: &str, path: &str) -> Result<PathBuf, SyncError>
                     break;
                 }
             }
-            Err(error) => {
-                return Err(SyncError::LocalPathResolution {
-                    name: name.to_owned(),
-                    path: path.to_owned(),
-                    reason: error.to_string(),
-                });
-            }
+            Err(error) => return Err(error),
         }
     }
-    let mut canonical = probe
-        .canonicalize()
-        .map_err(|error| SyncError::LocalPathResolution {
-            name: name.to_owned(),
-            path: path.to_owned(),
-            reason: error.to_string(),
-        })?;
-    for component in missing.iter().rev() {
-        canonical.push(component);
-    }
-    Ok(normalize_lexical_path(&canonical))
+    Ok((probe, missing))
 }
 
 #[cfg(not(feature = "system"))]
@@ -1000,6 +1028,17 @@ fn canonicalize_local_path(name: &str, path: &str) -> Result<PathBuf, SyncError>
         name: name.to_owned(),
         path: path.to_owned(),
         reason: "local filesystem resolution requires system support".to_owned(),
+    })
+}
+
+/// The `--rsync-path` guard that creates a push destination's directory.
+fn mkpath_rsync_path(name: &str, endpoint: &Endpoint) -> Result<String, SyncError> {
+    workflow::rsync_path_for_directory_command(&endpoint.path).map_err(|error| {
+        SyncError::MkpathInvalidDestination {
+            name: name.to_owned(),
+            path: endpoint.path.clone(),
+            reason: error.to_string(),
+        }
     })
 }
 

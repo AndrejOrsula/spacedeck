@@ -8,6 +8,7 @@ use super::args::{
 };
 use super::error::CliError;
 use super::output::{SetAside, Sweep};
+use super::session_cmds::{AttachArgs, PeekArgs, SessionsArgs, ShellArgs, WatchSessionArgs};
 use super::{
     completions, config_file, doctor, job_cmds, migration_cmds, output, qr, schema, session_cmds,
     workflow_cmds,
@@ -29,14 +30,16 @@ use spacedeck::plan::{Gated, PlanError, PlanStore};
 use spacedeck::ring::Ring;
 use spacedeck::schedule::{PickOptions, ReservationSplit};
 use spacedeck::ssh::{HostKeyPolicy, SshTransport};
-use spacedeck::statedir::StateLock;
+use spacedeck::statedir::{PruneReport, StateLock};
 use spacedeck::telemetry::{BlockingAdmission, HostSample, Sampler};
 use spacedeck::transport::Transport;
 use spacedeck::usage::{UsageCounter, VerbCount};
+use spacedeck::wake::{CheckedRelays, Packet};
 use spacedeck::{
     Inventory, Script, WireCommand, audit, capability, contract, env as spacedeck_env, exec,
     hostset, ops, plan, propose, render, ring, schedule, ssh, statedir, telemetry, token, wake,
 };
+use spacedeck_server::{ServeOptions, Spacedeck};
 use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -129,69 +132,21 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, CliError> {
         Command::Run(args) => cmd_run(cli, args).await,
         Command::Ping(args) => cmd_ping(cli, args).await,
         Command::Submit(args) => Box::pin(cmd_submit(cli, args)).await,
-        Command::Jobs(args) => {
-            let (config, inventory) = load(cli)?;
-            let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
-            cmd_jobs(cli, args, &hosts, &config, inventory.hosts()).await
-        }
+        Command::Jobs(args) => run_jobs_command(cli, args).await,
         Command::Job(args) => cmd_job(cli, args).await,
-        Command::Logs(args) => {
-            let (config, _) = load(cli)?;
-            let hosts = hosts_matching(cli, &args.on)?;
-            job_cmds::logs(cli, args, &hosts, ReadBounds::of(&config)).await
-        }
+        Command::Logs(args) => run_logs_command(cli, args).await,
         Command::Tail(args) => cmd_tail(cli, args).await,
-        Command::Cancel(args) => {
-            let (config, _) = load(cli)?;
-            let hosts = hosts_matching(cli, &args.on)?;
-            let code = job_cmds::cancel(cli, args, &hosts, ReadBounds::of(&config)).await?;
-            record_action(
-                "cancel",
-                &args.on,
-                &hosts,
-                vec![cancel_selector(args)],
-                args.plan,
-            );
-            Ok(code)
-        }
+        Command::Cancel(args) => run_cancel_command(cli, args).await,
         Command::Resume(args) => run_resume_command(cli, args).await,
         Command::Mcp(args) => cmd_mcp(cli, args).await,
         Command::Tui(args) => cmd_tui(cli, args).await,
         Command::Serve(args) => cmd_serve(cli, args).await,
-        Command::Watch(args) => {
-            let (config, inventory) = load(cli)?;
-            let hosts = resolved_hosts(cli, &args.on, &inventory, &config, Usage::ReadOnly)?;
-            let code = job_cmds::watch(cli, args, &hosts, &config, inventory.hosts()).await?;
-            record_action("watch", &args.on, &hosts, vec![args.gang_id.clone()], false);
-            Ok(code)
-        }
+        Command::Watch(args) => run_watch_command(cli, args).await,
         Command::Workflow(command) => workflow_cmds::run(cli, command).await,
         Command::Sessions(_) | Command::Peek(_) | Command::WatchSession(_) | Command::Attach(_) => {
             run_session_command(cli).await
         }
-        Command::Sync(args) => {
-            let (config, _) = load(cli)?;
-            let resolve = read_resolver(cli);
-            let (code, placement) = job_cmds::sync(cli, args, &config, &resolve).await?;
-            // The profile's own endpoint when no `--on` narrowed it, which is
-            // what actually received the transfer. Recording `<profile>` and no
-            // hosts made a `sync` indistinguishable in the trail from one that
-            // matched nothing.
-            record_names(
-                "sync",
-                &placement.on,
-                &placement.hosts,
-                // A preview contacted the hosts, so it is not a plan; its flag
-                // keeps the record from reading as a transfer.
-                if args.preview {
-                    vec![args.profile.clone(), "--preview".to_owned()]
-                } else {
-                    vec![args.profile.clone()]
-                },
-                args.plan,
-            );
-            Ok(code)
-        }
+        Command::Sync(args) => run_sync_command(cli, args).await,
         Command::Copy(args) => cmd_copy(cli, args).await,
         Command::Fetch(args) => cmd_fetch(cli, args).await,
         Command::Shell(_) => run_session_command(cli).await,
@@ -211,6 +166,69 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::Success)
         }
     }
+}
+
+/// `jobs`, over the read-only resolution of its `--on`.
+async fn run_jobs_command(cli: &Cli, args: &job_cmds::JobsArgs) -> Result<ExitCode, CliError> {
+    let (config, inventory) = load(cli)?;
+    let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
+    cmd_jobs(cli, args, &hosts, &config, inventory.hosts()).await
+}
+
+/// `logs`, over the hosts its `--on` matches.
+async fn run_logs_command(cli: &Cli, args: &job_cmds::LogArgs) -> Result<ExitCode, CliError> {
+    let (config, _) = load(cli)?;
+    let hosts = hosts_matching(cli, &args.on)?;
+    job_cmds::logs(cli, args, &hosts, ReadBounds::of(&config)).await
+}
+
+/// `cancel`, recorded in the trail once it has answered.
+async fn run_cancel_command(cli: &Cli, args: &job_cmds::CancelArgs) -> Result<ExitCode, CliError> {
+    let (config, _) = load(cli)?;
+    let hosts = hosts_matching(cli, &args.on)?;
+    let code = job_cmds::cancel(cli, args, &hosts, ReadBounds::of(&config)).await?;
+    record_action(
+        "cancel",
+        &args.on,
+        &hosts,
+        vec![cancel_selector(args)],
+        args.plan,
+    );
+    Ok(code)
+}
+
+/// `watch`, recorded in the trail once it has answered.
+async fn run_watch_command(cli: &Cli, args: &job_cmds::WatchArgs) -> Result<ExitCode, CliError> {
+    let (config, inventory) = load(cli)?;
+    let hosts = resolved_hosts(cli, &args.on, &inventory, &config, Usage::ReadOnly)?;
+    let code = job_cmds::watch(cli, args, &hosts, &config, inventory.hosts()).await?;
+    record_action("watch", &args.on, &hosts, vec![args.gang_id.clone()], false);
+    Ok(code)
+}
+
+/// `sync`, recorded in the trail with the placement it actually used.
+async fn run_sync_command(cli: &Cli, args: &job_cmds::SyncArgs) -> Result<ExitCode, CliError> {
+    let (config, _) = load(cli)?;
+    let resolve = read_resolver(cli);
+    let (code, placement) = job_cmds::sync(cli, args, &config, &resolve).await?;
+    // The profile's own endpoint when no `--on` narrowed it, which is
+    // what actually received the transfer. Recording `<profile>` and no
+    // hosts made a `sync` indistinguishable in the trail from one that
+    // matched nothing.
+    record_names(
+        "sync",
+        &placement.on,
+        &placement.hosts,
+        // A preview contacted the hosts, so it is not a plan; its flag
+        // keeps the record from reading as a transfer.
+        if args.preview {
+            vec![args.profile.clone(), "--preview".to_owned()]
+        } else {
+            vec![args.profile.clone()]
+        },
+        args.plan,
+    );
+    Ok(code)
 }
 
 /// Dispatches resume with its resolved scope and records the completed action.
@@ -419,6 +437,62 @@ fn local_tui_runtime(
 
 async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
     refuse_unsafe_any_host(cli, "serve")?;
+    let options = serve_options(args)?;
+    let addr = options.addr;
+    // Checked before the configuration loads and before the banner: a
+    // missing or doubled token and a public bind all stop the listener, and
+    // they used to be reported underneath a line saying it was serving.
+    spacedeck_server::check_servable(&options).map_err(|e| e.to_string())?;
+    let deck = serving_deck(cli)?;
+
+    if !cli.json {
+        print_serve_banner(addr, &options);
+    }
+    // Every `ServeError` is refused before the listener is up — no token, a
+    // public bind, a port that cannot be bound — so this stays a usage error:
+    // nothing was served.
+    spacedeck_server::serve_http(deck, options)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ExitCode::Success)
+}
+
+/// Prints the banner on standard error, with the address as a QR code when
+/// standard error is a terminal.
+fn print_serve_banner(addr: SocketAddr, options: &ServeOptions) {
+    for line in serve_banner(addr, options) {
+        eprintln!("{line}");
+    }
+    // The phone's way in: scan, open, install. Only on a terminal, where
+    // the blocks render; in a log they would be noise.
+    if IsTerminal::is_terminal(&io::stderr())
+        && let Some(code) = qr::render(&format!("http://{addr}/"))
+    {
+        eprintln!("{code}");
+    }
+}
+
+/// The deck `serve` answers from: the configuration, its plan store and the
+/// schema it publishes.
+fn serving_deck(cli: &Cli) -> Result<Spacedeck, CliError> {
+    let (config, inventory) = load(cli)?;
+    let transport = transport(&config, false);
+    let plans = PlanStore::discover()
+        .ok_or_else(|| "no home directory, so there is nowhere to keep plan tokens".to_owned())?;
+    let usage = UsageCounter::if_enabled(&config.usage);
+    Ok(Spacedeck::new(
+        config,
+        inventory,
+        transport,
+        plans,
+        audit::AuditLog::discover(),
+        usage,
+    )
+    .with_schema(schema_value()?))
+}
+
+/// The listener's options, from the flags and the token variables.
+fn serve_options(args: &ServeArgs) -> Result<ServeOptions, CliError> {
     let addr: SocketAddr = args
         .addr
         .parse()
@@ -443,88 +517,66 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
         args.readonly_token.as_deref(),
     )?
     .filter(|t| !t.is_empty());
-    let options = spacedeck_server::ServeOptions {
+    Ok(ServeOptions {
         addr,
         token,
         readonly_token,
         allow_public_bind: args.allow_public_bind,
         cockpit_dir: args.cockpit.clone(),
         mcp_origins: args.mcp_origins.clone(),
-    };
-    // Checked before the configuration loads and before the banner: a
-    // missing or doubled token and a public bind all stop the listener, and
-    // they used to be reported underneath a line saying it was serving.
-    spacedeck_server::check_servable(&options).map_err(|e| e.to_string())?;
-    let (config, inventory) = load(cli)?;
-    let transport = transport(&config, false);
-    let plans = PlanStore::discover()
-        .ok_or_else(|| "no home directory, so there is nowhere to keep plan tokens".to_owned())?;
-    let usage = UsageCounter::if_enabled(&config.usage);
-    let deck = spacedeck_server::Spacedeck::new(
-        config,
-        inventory,
-        transport,
-        plans,
-        audit::AuditLog::discover(),
-        usage,
-    )
-    .with_schema(schema_value()?);
+    })
+}
 
-    if !cli.json {
-        eprintln!("spacedeck: serving on http://{addr}");
+/// The lines `serve` prints on standard error before it listens.
+fn serve_banner(addr: SocketAddr, options: &ServeOptions) -> Vec<String> {
+    let mut lines = vec![
+        format!("spacedeck: serving on http://{addr}"),
         // Precise about which requests. The cockpit bundle and `/health` are
         // deliberately open — a browser has to load the bundle before it can
         // send anything — and somebody putting this behind a proxy needs to
         // know that rather than infer it from "every request".
-        eprintln!("           every API request needs `Authorization: Bearer <token>`");
-        eprintln!("           the cockpit bundle and /health are served without one");
-        // Where the browser cockpit is and how a token gets into it, without
-        // the token: this banner lands in terminal scrollback and unit logs.
-        // Nothing else said the page takes `?token=` or has a token field.
-        //
-        // Only a URL that opens the cockpit: a directory without `cockpit.js`
-        // serves the fallback page, and a wildcard address is not one a phone
-        // can open — both used to be printed as the cockpit's address.
-        if let Some(dir) = &options.cockpit_dir {
-            if !dir.join("cockpit.js").is_file() {
-                eprintln!(
-                    "           no cockpit.js in {}: the page will say the bundle did not load",
-                    dir.display()
-                );
-            } else if addr.ip().is_unspecified() {
-                eprintln!(
-                    "           cockpit: http://<this machine's address>:{}/ (paste the token \
-                     under Browser controls, or add ?token=<token> once)",
-                    addr.port()
-                );
-            } else {
-                eprintln!(
-                    "           cockpit: http://{addr}/ (paste the token under Browser controls, \
-                     or open http://{addr}/?token=<token> once)"
-                );
-            }
-        }
-        if options.readonly_token.is_some() {
-            eprintln!(
-                "           a second token is configured: it reads the fleet and cannot run \
-                 on it"
-            );
-        }
-        // The phone's way in: scan, open, install. Only on a terminal, where
-        // the blocks render; in a log they would be noise.
-        if IsTerminal::is_terminal(&io::stderr())
-            && let Some(code) = qr::render(&format!("http://{addr}/"))
-        {
-            eprintln!("{code}");
-        }
+        "           every API request needs `Authorization: Bearer <token>`".to_owned(),
+        "           the cockpit bundle and /health are served without one".to_owned(),
+    ];
+    // Where the browser cockpit is and how a token gets into it, without
+    // the token: this banner lands in terminal scrollback and unit logs.
+    // Nothing else said the page takes `?token=` or has a token field.
+    if let Some(dir) = &options.cockpit_dir {
+        lines.push(cockpit_banner_line(addr, dir));
     }
-    // Every `ServeError` is refused before the listener is up — no token, a
-    // public bind, a port that cannot be bound — so this stays a usage error:
-    // nothing was served.
-    spacedeck_server::serve_http(deck, options)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(ExitCode::Success)
+    if options.readonly_token.is_some() {
+        lines.push(
+            "           a second token is configured: it reads the fleet and cannot run \
+             on it"
+                .to_owned(),
+        );
+    }
+    lines
+}
+
+/// Where the banner says the cockpit is.
+///
+/// Only a URL that opens the cockpit: a directory without `cockpit.js`
+/// serves the fallback page, and a wildcard address is not one a phone
+/// can open — both used to be printed as the cockpit's address.
+fn cockpit_banner_line(addr: SocketAddr, dir: &Path) -> String {
+    if !dir.join("cockpit.js").is_file() {
+        format!(
+            "           no cockpit.js in {}: the page will say the bundle did not load",
+            dir.display()
+        )
+    } else if addr.ip().is_unspecified() {
+        format!(
+            "           cockpit: http://<this machine's address>:{}/ (paste the token \
+             under Browser controls, or add ?token=<token> once)",
+            addr.port()
+        )
+    } else {
+        format!(
+            "           cockpit: http://{addr}/ (paste the token under Browser controls, \
+             or open http://{addr}/?token=<token> once)"
+        )
+    }
 }
 
 /// Resolves a secret that can come from an environment variable or a flag.
@@ -1122,14 +1174,7 @@ pub(super) fn parse_window(raw: &str) -> Result<Window, String> {
 
 #[allow(clippy::too_many_lines)]
 async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
-    // Before the inventory: a misplaced flag is a mistake in the line, and
-    // it should be named even where no inventory exists yet.
-    let (expression, command) = args
-        .target()
-        .map_err(|message| CliError::usage(message).with_code(ErrorCode::InvalidArguments))?;
-    if !args.is_separated() {
-        note_trailing_spacedeck_flags(command);
-    }
+    let (expression, command) = run_target(args)?;
     let (config, inventory) = load(cli)?;
     let hosts = resolved_hosts(cli, expression, &inventory, &config, Usage::Exec)?;
     // Read before `--plan` returns, so a plan does not approve a timeout the
@@ -1174,17 +1219,39 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
         retries: args.retries,
         ..RunOptions::for_commands(&config.defaults)
     };
+    let run = RunLine {
+        args,
+        expression,
+        script: &script,
+        wire: &wire,
+        options: &options,
+        transport: &transport,
+        recorded: &recorded,
+    };
 
-    if let Some(token) = &args.plan_token {
+    execute_run(cli, &run, hosts, &aside, &config, pick.as_ref()).await
+}
+
+/// Spends `--plan-token` when one was given, then runs the line streamed or
+/// collected.
+async fn execute_run(
+    cli: &Cli,
+    run: &RunLine<'_>,
+    hosts: Vec<Host>,
+    aside: &SetAside,
+    config: &spacedeck::Config,
+    pick: Option<&PickOptions>,
+) -> Result<ExitCode, CliError> {
+    if let Some(token) = &run.args.plan_token {
         spend_plan_token(
             token,
-            expression,
+            run.expression,
             &hosts,
-            &config,
-            &script,
-            &options,
-            pick.as_ref(),
-            &transport,
+            config,
+            run.script,
+            run.options,
+            pick,
+            run.transport,
         )
         .await?;
     }
@@ -1192,110 +1259,181 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
     // `--stream` is defined as the NDJSON shape: a single envelope
     // cannot express a stream without buffering until completion, which is the
     // one thing stream mode exists to avoid.
-    let results = if args.stream {
-        // A pick's choice is the stream's first object, written before the
-        // printer starts, so no line event can precede it.
-        let placed = aside
-            .placement_event()
-            .inspect(output::stream_event)
-            .is_some();
-        let (tx, mut rx) = mpsc::channel(256);
-        let printer = tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                output::stream_event(&event);
-            }
-        });
-        // Ctrl-C closes the stream rather than killing the process mid-line.
-        // Without this the signal's default disposition applied: a reader saw
-        // the output stop with no closing `summary` — indistinguishable from a
-        // broken pipe — and the shell reported 130 where the CLI spec's table says 4.
-        let streamed = tokio::select! {
-            result = exec::run_streamed(&transport, &hosts, &script, &wire, &options, tx) => Some(result),
-            _ = signal::ctrl_c() => None,
-        };
-        // Either way the sender is gone by now, so the printer has drained.
-        // Awaiting it before writing anything else keeps the closing line last.
-        let _ = printer.await;
-
-        // Ctrl-C now stops the fleet as well as the stream. Closing the channel
-        // signals nothing to the far side, so for a long time this printed a
-        // `cancelled` summary over commands that ran on to completion.
-        if streamed.is_none() {
-            cancel_remote_payloads(&transport, &hosts, &options).await;
-        }
-
-        let (summary, code) = if let Some(result) = streamed {
-            let results = match result {
-                Ok(results) => results,
-                // A preflight refusal (the render, the stdin payload) stops the
-                // fan-out before any host starts. Without a pick nothing has been
-                // written yet and the refusal answers as everywhere else; after a
-                // pick's `placement` the stream has begun, so it closes as every
-                // stream does, with one failed `summary` that carries the
-                // refusal's sentence and class, and the sentence also
-                // goes to stderr for a person.
-                Err(error) if placed => {
-                    let error = CliError::from(error);
-                    let summary = Summary {
-                        total: hosts.len(),
-                        ..Summary::default()
-                    };
-                    let refusal = StreamRefusal {
-                        error: error.message.clone(),
-                        code: error.code,
-                        host: error.host.clone(),
-                        retryable: error.retryable,
-                    };
-                    output::stream_event(&StreamEvent::refused_summary(summary, refusal));
-                    eprintln!("spacedeck: {}", error.message);
-                    return Ok(error.exit);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let summary = Summary::of(&results);
-            (summary, summary.exit_code())
-        } else {
-            let summary = Summary {
-                total: hosts.len(),
-                cancelled: hosts.len(),
-                ..Summary::default()
-            };
-            output::stream_event(&StreamEvent::summary(summary));
-            (summary, ExitCode::Cancelled)
-        };
-        // This branch returned before reaching the audit call below, so a
-        // `run --stream` left no record while the same command without the flag
-        // left one — a hole of exactly the shape 03 forbids.
-        record(&run_entry(args, expression, &hosts, &recorded).summary(summary));
-        return Ok(code);
+    if run.args.stream {
+        run_streamed(run, &hosts, aside).await
     } else {
-        // The same rail as `--stream`, which had it and this did not: without a
-        // handler the signal's default disposition killed the client where the CLI spec's
-        // table says 4, and left the fleet running whatever it had started.
-        let finished = tokio::select! {
-            result = exec::run(&transport, &hosts, &script, &wire, &options) => Some(result),
-            _ = signal::ctrl_c() => None,
-        };
-        let Some(result) = finished else {
-            cancel_remote_payloads(&transport, &hosts, &options).await;
-            let summary = Summary {
-                total: hosts.len(),
-                cancelled: hosts.len(),
-                ..Summary::default()
-            };
-            record(&run_entry(args, expression, &hosts, &recorded).summary(summary));
-            return Ok(ExitCode::Cancelled);
-        };
-        result?
+        run_collected(cli, run, hosts, aside).await
+    }
+}
+
+/// What one `run` sends, and where its record comes from, once it is past
+/// `--plan`.
+struct RunLine<'a> {
+    /// The parsed command line.
+    args: &'a RunArgs,
+    /// The host expression the command line named.
+    expression: &'a str,
+    /// The payload.
+    script: &'a Script,
+    /// How the payload is rendered for the wire.
+    wire: &'a WireCommand,
+    /// The fan-out options.
+    options: &'a RunOptions,
+    /// The transport the fan-out uses.
+    transport: &'a HostTransport,
+    /// The argv the audit record keeps.
+    recorded: &'a [String],
+}
+
+/// The target expression and command of `run`, with a trailing spacedeck flag
+/// noted when the command was not separated by `--`.
+fn run_target(args: &RunArgs) -> Result<(&str, &[String]), CliError> {
+    // Before the inventory: a misplaced flag is a mistake in the line, and
+    // it should be named even where no inventory exists yet.
+    let (expression, command) = args
+        .target()
+        .map_err(|message| CliError::usage(message).with_code(ErrorCode::InvalidArguments))?;
+    if !args.is_separated() {
+        note_trailing_spacedeck_flags(command);
+    }
+    Ok((expression, command))
+}
+
+/// `run --stream`: one NDJSON event per line, closed by one `summary`.
+async fn run_streamed(
+    run: &RunLine<'_>,
+    hosts: &[Host],
+    aside: &SetAside,
+) -> Result<ExitCode, CliError> {
+    let RunLine {
+        args,
+        expression,
+        script,
+        wire,
+        options,
+        transport,
+        recorded,
+    } = *run;
+    // A pick's choice is the stream's first object, written before the
+    // printer starts, so no line event can precede it.
+    let placed = aside
+        .placement_event()
+        .inspect(output::stream_event)
+        .is_some();
+    let (tx, mut rx) = mpsc::channel(256);
+    let printer = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            output::stream_event(&event);
+        }
+    });
+    // Ctrl-C closes the stream rather than killing the process mid-line.
+    // Without this the signal's default disposition applied: a reader saw
+    // the output stop with no closing `summary` — indistinguishable from a
+    // broken pipe — and the shell reported 130 where the CLI spec's table says 4.
+    let streamed = tokio::select! {
+        result = exec::run_streamed(transport, hosts, script, wire, options, tx) => Some(result),
+        _ = signal::ctrl_c() => None,
     };
+    // Either way the sender is gone by now, so the printer has drained.
+    // Awaiting it before writing anything else keeps the closing line last.
+    let _ = printer.await;
+
+    // Ctrl-C now stops the fleet as well as the stream. Closing the channel
+    // signals nothing to the far side, so for a long time this printed a
+    // `cancelled` summary over commands that ran on to completion.
+    if streamed.is_none() {
+        cancel_remote_payloads(transport, hosts, options).await;
+    }
+
+    let (summary, code) = if let Some(result) = streamed {
+        let results = match result {
+            Ok(results) => results,
+            // A preflight refusal (the render, the stdin payload) stops the
+            // fan-out before any host starts. Without a pick nothing has been
+            // written yet and the refusal answers as everywhere else; after a
+            // pick's `placement` the stream has begun, so it closes as every
+            // stream does, with one failed `summary` that carries the
+            // refusal's sentence and class, and the sentence also
+            // goes to stderr for a person.
+            Err(error) if placed => {
+                let error = CliError::from(error);
+                let summary = Summary {
+                    total: hosts.len(),
+                    ..Summary::default()
+                };
+                let refusal = StreamRefusal {
+                    error: error.message.clone(),
+                    code: error.code,
+                    host: error.host.clone(),
+                    retryable: error.retryable,
+                };
+                output::stream_event(&StreamEvent::refused_summary(summary, refusal));
+                eprintln!("spacedeck: {}", error.message);
+                return Ok(error.exit);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let summary = Summary::of(&results);
+        (summary, summary.exit_code())
+    } else {
+        let summary = Summary {
+            total: hosts.len(),
+            cancelled: hosts.len(),
+            ..Summary::default()
+        };
+        output::stream_event(&StreamEvent::summary(summary));
+        (summary, ExitCode::Cancelled)
+    };
+    // This branch returned before reaching the audit call below, so a
+    // `run --stream` left no record while the same command without the flag
+    // left one — a hole of exactly the shape 03 forbids.
+    record(&run_entry(args, expression, hosts, recorded).summary(summary));
+    Ok(code)
+}
+
+/// `run` without `--stream`: one envelope, or the folded human table, once
+/// every host has answered.
+async fn run_collected(
+    cli: &Cli,
+    run: &RunLine<'_>,
+    hosts: Vec<Host>,
+    aside: &SetAside,
+) -> Result<ExitCode, CliError> {
+    let RunLine {
+        args,
+        expression,
+        script,
+        wire,
+        options,
+        transport,
+        recorded,
+    } = *run;
+    // The same rail as `--stream`, which had it and this did not: without a
+    // handler the signal's default disposition killed the client where the CLI spec's
+    // table says 4, and left the fleet running whatever it had started.
+    let finished = tokio::select! {
+        result = exec::run(transport, &hosts, script, wire, options) => Some(result),
+        _ = signal::ctrl_c() => None,
+    };
+    let Some(result) = finished else {
+        cancel_remote_payloads(transport, &hosts, options).await;
+        let summary = Summary {
+            total: hosts.len(),
+            cancelled: hosts.len(),
+            ..Summary::default()
+        };
+        record(&run_entry(args, expression, &hosts, recorded).summary(summary));
+        return Ok(ExitCode::Cancelled);
+    };
+    let results = result?;
 
     let summary = Summary::of(&results);
-    record(&run_entry(args, expression, &hosts, &recorded).summary(summary));
+    record(&run_entry(args, expression, &hosts, recorded).summary(summary));
     let code = summary.exit_code();
     if args.diff {
         output::diff(cli.json, &results);
     } else {
-        report(cli, "run", results, args.no_fold, &aside);
+        report(cli, "run", results, args.no_fold, aside);
     }
     Ok(code)
 }
@@ -1392,25 +1530,11 @@ pub(super) fn blocking_reads() -> &'static BlockingAdmission {
 async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<ExitCode, CliError> {
     let (config, inventory) = load(cli)?;
     if args.last {
-        if gpus_only {
-            return Err(
-                "--last belongs to `status`; `gpus --idle` is the ring's other reader"
-                    .to_owned()
-                    .into(),
-            );
-        }
-        return status_last(cli, &config).await;
+        return status_last_of(cli, &config, gpus_only).await;
     }
     let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
     if let Some(window) = &args.idle {
-        if !gpus_only {
-            return Err(
-                "--idle belongs to `gpus`; `status --last` is the ring's other reader"
-                    .to_owned()
-                    .into(),
-            );
-        }
-        return gpus_idle(cli, args, &hosts, &config, window).await;
+        return gpus_idle_of(cli, args, &hosts, &config, window, gpus_only).await;
     }
 
     let transport = transport(&config, false);
@@ -1439,6 +1563,54 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
                 .into(),
         );
     }
+    sweep_status(cli, args, gpus_only, &sampler, &transport, &hosts, &config).await
+}
+
+/// `status --last`, refused under `gpus`.
+async fn status_last_of(
+    cli: &Cli,
+    config: &spacedeck::Config,
+    gpus_only: bool,
+) -> Result<ExitCode, CliError> {
+    if gpus_only {
+        return Err(
+            "--last belongs to `status`; `gpus --idle` is the ring's other reader"
+                .to_owned()
+                .into(),
+        );
+    }
+    status_last(cli, config).await
+}
+
+/// `gpus --idle`, refused under `status`.
+async fn gpus_idle_of(
+    cli: &Cli,
+    args: &StatusArgs,
+    hosts: &[spacedeck::Host],
+    config: &spacedeck::Config,
+    window: &str,
+    gpus_only: bool,
+) -> Result<ExitCode, CliError> {
+    if !gpus_only {
+        return Err(
+            "--idle belongs to `gpus`; `status --last` is the ring's other reader"
+                .to_owned()
+                .into(),
+        );
+    }
+    gpus_idle(cli, args, hosts, config, window).await
+}
+
+/// One `status` or `gpus` sweep, printed as it arrives or once it is whole.
+async fn sweep_status(
+    cli: &Cli,
+    args: &StatusArgs,
+    gpus_only: bool,
+    sampler: &Sampler,
+    transport: &HostTransport,
+    hosts: &[spacedeck::Host],
+    config: &spacedeck::Config,
+) -> Result<ExitCode, CliError> {
     let view = output::View {
         gpus_only,
         procs: args.procs,
@@ -1448,19 +1620,14 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         output::print_header(gpus_only);
     }
     let mut taken = sampler
-        .sample_each(
-            &transport,
-            &hosts,
-            config.defaults.max_concurrent,
-            |sample| {
-                // The same rule the buffered path applies below: in the GPU
-                // view a host with no cards is absent, but an unreachable one
-                // established nothing and stays.
-                if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
-                    output::print_row(sample, view);
-                }
-            },
-        )
+        .sample_each(transport, hosts, config.defaults.max_concurrent, |sample| {
+            // The same rule the buffered path applies below: in the GPU
+            // view a host with no cards is absent, but an unreachable one
+            // established nothing and stays.
+            if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
+                output::print_row(sample, view);
+            }
+        })
         .await;
 
     // Reachability is a fact about the sweep, not about the rows a filter kept.
@@ -1469,22 +1636,7 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
     // answer a healthy fleet of CPU boxes gives — and how `--free` would score
     // a sweep with one host down and two merely busy as a total failure.
     let swept = Sweep::of(&taken);
-
-    if gpus_only {
-        // A host without GPUs is absent rather than an error, but the
-        // probe has to have established that much. An unreachable host
-        // established nothing, so it stays and says so.
-        taken.retain(|s| !s.reachable || !s.gpus.is_empty());
-    }
-    if args.free {
-        retain_placement_candidates(
-            &transport,
-            &hosts,
-            &mut taken,
-            config.defaults.max_concurrent,
-        )
-        .await;
-    }
+    filter_swept(args, gpus_only, transport, hosts, &mut taken, config).await;
 
     if streaming {
         // The rows are already on screen; only the "no hosts matched" line,
@@ -1496,6 +1648,27 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         output::status(cli.json, &taken, view, swept);
     }
     Ok(swept.exit_code())
+}
+
+/// Drops the sampled rows the view does not show: hosts without cards under
+/// `gpus`, and hosts that cannot take a placement under `--free`.
+async fn filter_swept(
+    args: &StatusArgs,
+    gpus_only: bool,
+    transport: &dyn Transport,
+    hosts: &[spacedeck::Host],
+    taken: &mut Vec<HostSample>,
+    config: &spacedeck::Config,
+) {
+    if gpus_only {
+        // A host without GPUs is absent rather than an error, but the
+        // probe has to have established that much. An unreachable host
+        // established nothing, so it stays and says so.
+        taken.retain(|s| !s.reachable || !s.gpus.is_empty());
+    }
+    if args.free {
+        retain_placement_candidates(transport, hosts, taken, config.defaults.max_concurrent).await;
+    }
 }
 
 /// `status --last`: the last sweep's summary, when it is fresh.
@@ -1743,32 +1916,9 @@ async fn watch_status(
         // took the signal's default disposition: the process died without the
         // closing summary and without exit 4, and a script could not tell that
         // from a crash.
-        let tick = async {
-            let mut taken = sampler
-                .sample_each(transport, hosts, config.defaults.max_concurrent, |sample| {
-                    if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
-                        output::stream_event(&StreamEvent::sample(sample.clone()));
-                    }
-                })
-                .await;
-            let swept = Sweep::of(&taken);
-            if gpus_only {
-                taken.retain(|s| !s.reachable || !s.gpus.is_empty());
-            }
-            if args.free {
-                retain_placement_candidates(
-                    transport,
-                    hosts,
-                    &mut taken,
-                    config.defaults.max_concurrent,
-                )
-                .await;
-                for sample in &taken {
-                    output::stream_event(&StreamEvent::sample(sample.clone()));
-                }
-            }
-            swept
-        };
+        let tick = watch_tick(
+            sampler, transport, hosts, config, args, gpus_only, streaming,
+        );
         let swept = tokio::select! {
             swept = tick => swept,
             _ = &mut interrupted => break,
@@ -1812,21 +1962,40 @@ async fn watch_status(
     Ok(ExitCode::Cancelled)
 }
 
+/// One tick of a status watch: a sweep streamed as it arrives, or, under
+/// `--free`, once the placement filter has seen all of it.
+async fn watch_tick(
+    sampler: &Sampler,
+    transport: &dyn Transport,
+    hosts: &[spacedeck::Host],
+    config: &spacedeck::Config,
+    args: &StatusArgs,
+    gpus_only: bool,
+    streaming: bool,
+) -> Sweep {
+    let mut taken = sampler
+        .sample_each(transport, hosts, config.defaults.max_concurrent, |sample| {
+            if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
+                output::stream_event(&StreamEvent::sample(sample.clone()));
+            }
+        })
+        .await;
+    let swept = Sweep::of(&taken);
+    filter_swept(args, gpus_only, transport, hosts, &mut taken, config).await;
+    if args.free {
+        for sample in &taken {
+            output::stream_event(&StreamEvent::sample(sample.clone()));
+        }
+    }
+    swept
+}
+
 async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, CliError> {
     let (config, inventory) = load(cli)?;
     let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
 
     let transport = transport(&config, args.accept_new);
-    let deadline = match &args.wait {
-        Some(raw) => Some(
-            std_time::Instant::now()
-                .checked_add(parse_duration(raw).map_err(invalid_arguments)?)
-                .ok_or_else(|| {
-                    format!("wait duration {raw:?} exceeds the supported deadline range")
-                })?,
-        ),
-        None => None,
-    };
+    let deadline = ping_deadline(args)?;
     // One handler for the whole wait, pinned before the first probe, as
     // `watch_status` does. `tokio::signal::ctrl_c` registers a fresh stream
     // each time it is called, and a signal delivered while no stream is being
@@ -1836,14 +2005,7 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, CliError> {
     // later rounds the earlier-installed handler swallowed it and the wait
     // ran on. Only `--wait` listens: a one-shot `ping` keeps the default
     // disposition like every other one-shot verb.
-    let interrupted = async {
-        // A handler that could not be installed leaves the default
-        // disposition in place rather than cancelling the wait at once.
-        if deadline.is_some() && signal::ctrl_c().await.is_ok() {
-            return;
-        }
-        future::pending::<()>().await;
-    };
+    let interrupted = ping_interrupted(deadline.is_some());
     tokio::pin!(interrupted);
     // What the last completed round saw, for an interrupt during a probe:
     // empty when the first round never finished.
@@ -1883,14 +2045,7 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, CliError> {
             break results;
         }
         let pause = until.saturating_duration_since(now).min(PING_WAIT_ROUND);
-        if !cli.json {
-            let down: Vec<&str> = results
-                .iter()
-                .filter(|r| r.status != HostStatus::Ok)
-                .map(|r| r.host.as_str())
-                .collect();
-            eprintln!("waiting for {}", down.join(", "));
-        }
+        note_waiting(cli, &results);
         tokio::select! {
             () = time::sleep(pause) => {}
             () = &mut interrupted => {
@@ -1911,6 +2066,42 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, CliError> {
     let code = Summary::of(&results).exit_code();
     output::ping(cli.json, &results);
     Ok(code)
+}
+
+/// When `ping --wait` gives up, or `None` for a one-shot `ping`.
+fn ping_deadline(args: &PingArgs) -> Result<Option<std_time::Instant>, CliError> {
+    Ok(match &args.wait {
+        Some(raw) => Some(
+            std_time::Instant::now()
+                .checked_add(parse_duration(raw).map_err(invalid_arguments)?)
+                .ok_or_else(|| {
+                    format!("wait duration {raw:?} exceeds the supported deadline range")
+                })?,
+        ),
+        None => None,
+    })
+}
+
+/// Completes on Ctrl-C while `waiting`, and never otherwise.
+async fn ping_interrupted(waiting: bool) {
+    // A handler that could not be installed leaves the default
+    // disposition in place rather than cancelling the wait at once.
+    if waiting && signal::ctrl_c().await.is_ok() {
+        return;
+    }
+    future::pending::<()>().await;
+}
+
+/// Names the hosts a `ping --wait` round is still waiting for, for a person.
+fn note_waiting(cli: &Cli, results: &[HostResult]) {
+    if !cli.json {
+        let down: Vec<&str> = results
+            .iter()
+            .filter(|r| r.status != HostStatus::Ok)
+            .map(|r| r.host.as_str())
+            .collect();
+        eprintln!("waiting for {}", down.join(", "));
+    }
 }
 
 /// How long `ping --wait` pauses between rounds, at most.
@@ -1970,10 +2161,7 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
     // woken is a surprise, not a result, so refusal names the hosts it could
     // not use. A local target is refused even with `--via`; a local relay may
     // deliver a packet for a different target.
-    let peers = match &args.via {
-        Some(via) => Some(exec_hosts_matching(cli, via)?),
-        None => None,
-    };
+    let peers = wake_relays(cli, args)?;
     // Core packet construction rejects local inventory targets before MAC
     // validation, regardless of whether a relay was named. Local hosts remain
     // valid in the relay set because they are not included in `hosts`.
@@ -1985,12 +2173,7 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
     // never exit 2; `WakeError` classifies those variants.
     let transport = peers.as_ref().map(|_| transport(&config, false));
     let options = RunOptions::for_contact(&config.defaults);
-    let relays = match (&transport, &peers) {
-        (Some(transport), Some(peers)) => {
-            Some(wake::check_relays(transport, peers, &options).await?)
-        }
-        _ => None,
-    };
+    let relays = checked_relays(transport.as_ref(), peers.as_ref(), &options).await?;
 
     // Keep the ordinary local broadcast in the report even when a relay is
     // also named. It is harmless when this machine is off the target LAN, and
@@ -2012,10 +2195,7 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
     );
 
     // And through the relays, when named.
-    let relayed = match (&transport, &relays) {
-        (Some(transport), Some(relays)) => relays.send(transport, &packets, &options).await?,
-        _ => Vec::new(),
-    };
+    let relayed = relay_packets(transport.as_ref(), relays.as_ref(), &packets, &options).await?;
 
     // The relays are a fan-out and score like one: 3 when none could relay,
     // 1 when some could not, 0 otherwise. Without `--via` the local broadcast
@@ -2030,11 +2210,45 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
     Ok(code)
 }
 
+/// The relays `wake --via` names, resolved for execution.
+fn wake_relays(cli: &Cli, args: &WakeArgs) -> Result<Option<Vec<Host>>, CliError> {
+    Ok(match &args.via {
+        Some(via) => Some(exec_hosts_matching(cli, via)?),
+        None => None,
+    })
+}
+
+/// The relays, once each has been asked whether it can send a packet.
+async fn checked_relays<'a>(
+    transport: Option<&HostTransport>,
+    peers: Option<&'a Vec<Host>>,
+    options: &RunOptions,
+) -> Result<Option<CheckedRelays<'a>>, CliError> {
+    Ok(match (transport, peers) {
+        (Some(transport), Some(peers)) => {
+            Some(wake::check_relays(transport, peers, options).await?)
+        }
+        _ => None,
+    })
+}
+
+/// The packets sent through the relays, when any were named.
+async fn relay_packets(
+    transport: Option<&HostTransport>,
+    relays: Option<&CheckedRelays<'_>>,
+    packets: &[Packet],
+    options: &RunOptions,
+) -> Result<Vec<HostResult>, CliError> {
+    Ok(match (transport, relays) {
+        (Some(transport), Some(relays)) => relays.send(transport, packets, options).await?,
+        _ => Vec::new(),
+    })
+}
+
 /// `spacedeck plans`.
 ///
 /// Local plan scans use the same bounded blocking gate as other state reads.
 async fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, CliError> {
-    use spacedeck::plan;
     use spacedeck::plan::PlanStore;
 
     let store = PlanStore::discover().ok_or_else(|| {
@@ -2043,138 +2257,163 @@ async fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, CliError> 
     })?;
 
     match sub {
-        PlansCommand::List => {
-            // `pending` drops expired tokens as it reads, so listing is also
-            // the garbage collection — there is no daemon to run a timer in.
-            let (store, plans) = blocking_reads()
-                .run(move || {
-                    let plans = store.pending(plan::now_secs())?;
-                    Ok::<_, PlanError>((store, plans))
-                })
-                .await??;
-            output::plans(cli.json, &plans, store.path());
-            Ok(ExitCode::Success)
-        }
-        PlansCommand::Revoke { token } => {
-            let revoked_token = token.clone();
-            blocking_reads()
-                .run(move || store.revoke(&revoked_token))
-                .await??;
-            // Revoking is a mutating action — it changes what an agent holding
-            // that token is able to do — and the architecture says every one of those leaves
-            // a record. It touches no host, so there is no host set to name.
-            record(&AuditEntry::new(Face::Cli, "plans revoke").argv(["revoke"]));
-            if cli.json {
-                output::envelope(&serde_json::json!({
-                    "schema": contract::SCHEMA,
-                    "ok": true,
-                    "command": "plans revoke",
-                    "token": token,
-                    "revoked": true,
-                }));
-            } else {
-                println!("revoked {token}");
-            }
-            Ok(ExitCode::Success)
-        }
+        PlansCommand::List => plans_list(cli, store).await,
+        PlansCommand::Revoke { token } => plans_revoke(cli, store, token).await,
     }
+}
+
+/// `spacedeck plans list`.
+async fn plans_list(cli: &Cli, store: PlanStore) -> Result<ExitCode, CliError> {
+    use spacedeck::plan;
+
+    // `pending` drops expired tokens as it reads, so listing is also
+    // the garbage collection — there is no daemon to run a timer in.
+    let (store, plans) = blocking_reads()
+        .run(move || {
+            let plans = store.pending(plan::now_secs())?;
+            Ok::<_, PlanError>((store, plans))
+        })
+        .await??;
+    output::plans(cli.json, &plans, store.path());
+    Ok(ExitCode::Success)
+}
+
+/// `spacedeck plans revoke`.
+async fn plans_revoke(cli: &Cli, store: PlanStore, token: &str) -> Result<ExitCode, CliError> {
+    let revoked_token = token.to_owned();
+    blocking_reads()
+        .run(move || store.revoke(&revoked_token))
+        .await??;
+    // Revoking is a mutating action — it changes what an agent holding
+    // that token is able to do — and the architecture says every one of those leaves
+    // a record. It touches no host, so there is no host set to name.
+    record(&AuditEntry::new(Face::Cli, "plans revoke").argv(["revoke"]));
+    if cli.json {
+        output::envelope(&serde_json::json!({
+            "schema": contract::SCHEMA,
+            "ok": true,
+            "command": "plans revoke",
+            "token": token,
+            "revoked": true,
+        }));
+    } else {
+        println!("revoked {token}");
+    }
+    Ok(ExitCode::Success)
 }
 
 async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, CliError> {
     match sub {
         ConfigCommand::TokenMigrationPlan(args) => migration_cmds::run(cli, args).await,
-        ConfigCommand::Check { no_probe } => {
-            let (config, inventory) = load(cli)?;
-            let probed = if *no_probe {
-                Vec::new()
-            } else {
-                let hosts: Vec<spacedeck::Host> = inventory
-                    .hosts()
-                    .iter()
-                    .filter(|h| !h.is_no_exec())
-                    .cloned()
-                    .collect();
-                let transport = transport(&config, false);
-                capability::probe_all(&transport, &hosts, config.defaults.max_concurrent).await
-            };
-            // The worst finding is the exit code, as `doctor` does: a check
-            // that exits 0 over an unreachable fleet is a listing, not a check.
-            let verdict = output::check(cli.json, &config, &inventory, &probed, *no_probe);
-            Ok(verdict.exit_code())
-        }
-        ConfigCommand::Sets => {
-            let (_, inventory) = load(cli)?;
-            output::host_sets(cli.json, &inventory);
-            Ok(ExitCode::Success)
-        }
+        ConfigCommand::Check { no_probe } => config_check(cli, *no_probe).await,
+        ConfigCommand::Sets => config_sets(cli),
         ConfigCommand::Profiles => config_profiles(cli),
-        ConfigCommand::Hosts { on, set } => {
-            let (config, inventory) = load(cli)?;
-            let on = set.as_deref().unwrap_or(on);
-            let hosts = resolved_hosts(cli, on, &inventory, &config, Usage::ReadOnly)?;
-            output::hosts(cli.json, &hosts);
-            Ok(ExitCode::Success)
-        }
+        ConfigCommand::Hosts { on, set } => config_hosts(cli, on, set.as_deref()),
         ConfigCommand::Print => config_print(cli),
         ConfigCommand::Init { ssh_config, write } => {
-            let Some(path) = ssh_config.clone().or_else(ssh::user_config_path) else {
-                return Err(CliError::not_found(
-                    "no ~/.ssh/config to import from: HOME is not set to an absolute path\n\n\
-                     To import from an ssh config kept somewhere else:\n\
-                     \x20   spacedeck config init --ssh-config <PATH>"
-                        .to_owned(),
-                ));
-            };
-            // Read once for the friendly missing-file message, then loaded as
-            // the transport loads it, so `Include` is followed.
-            read_ssh_config(cli, &path)?;
-            let loaded = config_file::load_ssh_config(&path).unwrap_or_default();
-            let proposal = propose::propose_from_config(&loaded);
-
-            let written = if *write {
-                Some(write_proposal(cli, &proposal.rendered)?)
-            } else {
-                None
-            };
-
-            if cli.json {
-                // `--json` returns the envelope every other command returns.
-                // This one used to print raw TOML under the flag, so an agent
-                // following the first paragraph of `docs/automation.md` — "every
-                // command takes `--json`, and there are exactly two shapes" —
-                // got a parse error from the one command it would run first.
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "schema": contract::SCHEMA,
-                        "ok": true,
-                        "command": "config init",
-                        "source": path.display().to_string(),
-                        "written_to": written.as_ref().map(|p: &PathBuf| p.display().to_string()),
-                        "proposal": proposal.rendered,
-                        "summary": {
-                            "accepted": proposal.accepted,
-                            "skipped": proposal.skipped,
-                        },
-                    })
-                );
-                return Ok(ExitCode::Success);
-            }
-
-            match &written {
-                // The path is the completed write's answer; the import counts
-                // below are advisory narration.
-                Some(path) => println!("spacedeck: wrote {}", path.display()),
-                None => print!("{}", proposal.rendered),
-            }
-            eprintln!(
-                "spacedeck: proposed {} host(s); {} entry/entries were left commented out \
-                 because an uncurated import would put them inside @all",
-                proposal.accepted, proposal.skipped
-            );
-            Ok(ExitCode::Success)
+            config_init(cli, ssh_config.as_deref(), *write)
         }
     }
+}
+
+/// `spacedeck config check`.
+async fn config_check(cli: &Cli, no_probe: bool) -> Result<ExitCode, CliError> {
+    let (config, inventory) = load(cli)?;
+    let probed = if no_probe {
+        Vec::new()
+    } else {
+        let hosts: Vec<spacedeck::Host> = inventory
+            .hosts()
+            .iter()
+            .filter(|h| !h.is_no_exec())
+            .cloned()
+            .collect();
+        let transport = transport(&config, false);
+        capability::probe_all(&transport, &hosts, config.defaults.max_concurrent).await
+    };
+    // The worst finding is the exit code, as `doctor` does: a check
+    // that exits 0 over an unreachable fleet is a listing, not a check.
+    let verdict = output::check(cli.json, &config, &inventory, &probed, no_probe);
+    Ok(verdict.exit_code())
+}
+
+/// `spacedeck config sets`.
+fn config_sets(cli: &Cli) -> Result<ExitCode, CliError> {
+    let (_, inventory) = load(cli)?;
+    output::host_sets(cli.json, &inventory);
+    Ok(ExitCode::Success)
+}
+
+/// `spacedeck config hosts`.
+fn config_hosts(cli: &Cli, on: &str, set: Option<&str>) -> Result<ExitCode, CliError> {
+    let (config, inventory) = load(cli)?;
+    let on = set.unwrap_or(on);
+    let hosts = resolved_hosts(cli, on, &inventory, &config, Usage::ReadOnly)?;
+    output::hosts(cli.json, &hosts);
+    Ok(ExitCode::Success)
+}
+
+/// `spacedeck config init`.
+fn config_init(cli: &Cli, ssh_config: Option<&Path>, write: bool) -> Result<ExitCode, CliError> {
+    let Some(path) = ssh_config
+        .map(Path::to_path_buf)
+        .or_else(ssh::user_config_path)
+    else {
+        return Err(CliError::not_found(
+            "no ~/.ssh/config to import from: HOME is not set to an absolute path\n\n\
+             To import from an ssh config kept somewhere else:\n\
+             \x20   spacedeck config init --ssh-config <PATH>"
+                .to_owned(),
+        ));
+    };
+    // Read once for the friendly missing-file message, then loaded as
+    // the transport loads it, so `Include` is followed.
+    read_ssh_config(cli, &path)?;
+    let loaded = config_file::load_ssh_config(&path).unwrap_or_default();
+    let proposal = propose::propose_from_config(&loaded);
+
+    let written = if write {
+        Some(write_proposal(cli, &proposal.rendered)?)
+    } else {
+        None
+    };
+
+    if cli.json {
+        // `--json` returns the envelope every other command returns.
+        // This one used to print raw TOML under the flag, so an agent
+        // following the first paragraph of `docs/automation.md` — "every
+        // command takes `--json`, and there are exactly two shapes" —
+        // got a parse error from the one command it would run first.
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": contract::SCHEMA,
+                "ok": true,
+                "command": "config init",
+                "source": path.display().to_string(),
+                "written_to": written.as_ref().map(|p: &PathBuf| p.display().to_string()),
+                "proposal": proposal.rendered,
+                "summary": {
+                    "accepted": proposal.accepted,
+                    "skipped": proposal.skipped,
+                },
+            })
+        );
+        return Ok(ExitCode::Success);
+    }
+
+    match &written {
+        // The path is the completed write's answer; the import counts
+        // below are advisory narration.
+        Some(path) => println!("spacedeck: wrote {}", path.display()),
+        None => print!("{}", proposal.rendered),
+    }
+    eprintln!(
+        "spacedeck: proposed {} host(s); {} entry/entries were left commented out \
+         because an uncurated import would put them inside @all",
+        proposal.accepted, proposal.skipped
+    );
+    Ok(ExitCode::Success)
 }
 
 /// `spacedeck config profiles`.
@@ -2268,34 +2507,11 @@ async fn run_session_command(cli: &Cli) -> Result<ExitCode, CliError> {
         return Err("no command".to_owned().into());
     };
     match command {
-        Command::Sessions(args) => {
-            let hosts = hosts_matching(cli, args.on())?;
-            session_cmds::list(cli, args, &hosts).await
-        }
-        Command::Peek(args) => {
-            let hosts = hosts_matching(cli, "@all")?;
-            session_cmds::peek(cli, args, &hosts).await
-        }
-        Command::WatchSession(args) => {
-            let hosts = hosts_matching(cli, "@all")?;
-            session_cmds::watch_session(cli, args, &hosts).await
-        }
-        Command::Shell(args) => {
-            // The host by name, not `@all` searched for it: `@all` excludes
-            // `no-exec` hosts by construction, and that tag marks a host as
-            // somewhere not to *fan a command out to*, which is a statement
-            // about automation. A person deliberately opening a login on a
-            // shared node is the case the tag is not about, and refusing it
-            // would be the tag meaning something it does not say. Naming the
-            // host resolves it whatever its tags, through the ordinary
-            // (non-exec) resolver.
-            let hosts = hosts_matching(cli, &args.host)?;
-            session_cmds::shell(cli, args, &hosts)
-        }
-        Command::Attach(args) => {
-            let hosts = hosts_matching(cli, "@all")?;
-            session_cmds::attach(cli, args, &hosts).await
-        }
+        Command::Sessions(args) => sessions_list(cli, args).await,
+        Command::Peek(args) => session_peek(cli, args).await,
+        Command::WatchSession(args) => session_watch(cli, args).await,
+        Command::Shell(args) => session_shell(cli, args),
+        Command::Attach(args) => session_attach(cli, args).await,
         // Total rather than `unreachable!`: the dispatch above is the only
         // caller today, and a panic reached by editing one match arm is a
         // worse way to find that out than a message.
@@ -2304,6 +2520,44 @@ async fn run_session_command(cli: &Cli) -> Result<ExitCode, CliError> {
             ErrorCode::Internal,
         )),
     }
+}
+
+/// `spacedeck sessions`.
+async fn sessions_list(cli: &Cli, args: &SessionsArgs) -> Result<ExitCode, CliError> {
+    let hosts = hosts_matching(cli, args.on())?;
+    session_cmds::list(cli, args, &hosts).await
+}
+
+/// `spacedeck peek`.
+async fn session_peek(cli: &Cli, args: &PeekArgs) -> Result<ExitCode, CliError> {
+    let hosts = hosts_matching(cli, "@all")?;
+    session_cmds::peek(cli, args, &hosts).await
+}
+
+/// `spacedeck watch-session`.
+async fn session_watch(cli: &Cli, args: &WatchSessionArgs) -> Result<ExitCode, CliError> {
+    let hosts = hosts_matching(cli, "@all")?;
+    session_cmds::watch_session(cli, args, &hosts).await
+}
+
+/// `spacedeck shell`.
+fn session_shell(cli: &Cli, args: &ShellArgs) -> Result<ExitCode, CliError> {
+    // The host by name, not `@all` searched for it: `@all` excludes
+    // `no-exec` hosts by construction, and that tag marks a host as
+    // somewhere not to *fan a command out to*, which is a statement
+    // about automation. A person deliberately opening a login on a
+    // shared node is the case the tag is not about, and refusing it
+    // would be the tag meaning something it does not say. Naming the
+    // host resolves it whatever its tags, through the ordinary
+    // (non-exec) resolver.
+    let hosts = hosts_matching(cli, &args.host)?;
+    session_cmds::shell(cli, args, &hosts)
+}
+
+/// `spacedeck attach`.
+async fn session_attach(cli: &Cli, args: &AttachArgs) -> Result<ExitCode, CliError> {
+    let hosts = hosts_matching(cli, "@all")?;
+    session_cmds::attach(cli, args, &hosts).await
 }
 
 /// Records one mutating action on the CLI face.
@@ -2426,32 +2680,7 @@ async fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> 
     let dry_run = !args.yes;
 
     let files = blocking_reads()
-        .run(move || {
-            let mut files = Vec::new();
-            if let Some(log) = AuditLog::discover() {
-                let report = log
-                    .prune(older_than_ms, now_ms, dry_run)
-                    .map_err(|e| format!("could not prune {}: {e}", log.path().display()))?;
-                files.push(("audit", log.path().to_path_buf(), report));
-            }
-            if let Some(ledger) = Ledger::discover() {
-                let report = ledger
-                    .prune(older_than_ms, now_ms, dry_run)
-                    .map_err(|e| format!("could not prune {}: {e}", ledger.path().display()))?;
-                files.push(("ledger", ledger.path().to_path_buf(), report));
-            }
-            if let Some(counter) = UsageCounter::discover() {
-                // Dated to the day, so the window is a date rather than an instant.
-                let since = audit::rfc3339_utc(now_ms.saturating_sub(older_than_ms) / 1000)[..10]
-                    .to_owned();
-                let report = counter
-                    .prune(&since, dry_run)
-                    .map_err(|e| format!("could not prune {}: {e}", counter.path().display()))?;
-                files.push(("usage", counter.path().to_path_buf(), report));
-            }
-
-            Ok::<_, String>(files)
-        })
+        .run(move || prune_stores(older_than_ms, now_ms, dry_run))
         .await??;
     let removed: usize = files.iter().map(|(_, _, r)| r.removed).sum();
     if cli.json {
@@ -2476,7 +2705,46 @@ async fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> 
         );
         return Ok(ExitCode::Success);
     }
-    for (name, path, report) in &files {
+    print_prune(args, window, &files, removed);
+    Ok(ExitCode::Success)
+}
+
+/// One pruned (or, on a dry run, measured) local store: its name, its path and
+/// what the prune found.
+type PrunedFile = (&'static str, PathBuf, PruneReport);
+
+/// Prunes the audit trail, the ledger and the usage counts, each when present.
+fn prune_stores(older_than_ms: u64, now_ms: u64, dry_run: bool) -> Result<Vec<PrunedFile>, String> {
+    let mut files = Vec::new();
+    if let Some(log) = AuditLog::discover() {
+        let report = log
+            .prune(older_than_ms, now_ms, dry_run)
+            .map_err(|e| format!("could not prune {}: {e}", log.path().display()))?;
+        files.push(("audit", log.path().to_path_buf(), report));
+    }
+    if let Some(ledger) = Ledger::discover() {
+        let report = ledger
+            .prune(older_than_ms, now_ms, dry_run)
+            .map_err(|e| format!("could not prune {}: {e}", ledger.path().display()))?;
+        files.push(("ledger", ledger.path().to_path_buf(), report));
+    }
+    if let Some(counter) = UsageCounter::discover() {
+        // Dated to the day, so the window is a date rather than an instant.
+        let since =
+            audit::rfc3339_utc(now_ms.saturating_sub(older_than_ms) / 1000)[..10].to_owned();
+        let report = counter
+            .prune(&since, dry_run)
+            .map_err(|e| format!("could not prune {}: {e}", counter.path().display()))?;
+        files.push(("usage", counter.path().to_path_buf(), report));
+    }
+
+    Ok(files)
+}
+
+/// The human answer to `history --prune`: a row per store, then what was or
+/// would be removed.
+fn print_prune(args: &HistoryArgs, window: Duration, files: &[PrunedFile], removed: usize) {
+    for (name, path, report) in files {
         println!(
             "{name:<7} {:>6} to remove, {:>6} kept  {}",
             report.removed,
@@ -2500,7 +2768,6 @@ async fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> 
     } else {
         println!("nothing was deleted: {removed} record(s) older than {span} would be. Add --yes.");
     }
-    Ok(ExitCode::Success)
 }
 
 /// Why the trail or the ledger could not be read, and the way back when it
@@ -2541,32 +2808,7 @@ pub(super) fn parse_prune_window(raw: &str) -> Result<Duration, String> {
 
 /// `history --replay <id>`: the record, through the same verb it came from.
 async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode, CliError> {
-    let Some(log) = AuditLog::discover() else {
-        return Err("no home directory, so there is no audit log to read"
-            .to_owned()
-            .into());
-    };
-    let actor = if args.all_actors {
-        String::new()
-    } else {
-        audit::current_actor()
-    };
-    let record_id = id.to_owned();
-    let entry = &blocking_reads()
-        .run(move || audit::find_record(&log, &record_id, &actor))
-        .await?
-        .map_err(|error| {
-            // A record that is not there is `not_found` (exit 2),
-            // while an ambiguous prefix or an unreadable log stay usage
-            // errors with the `invalid_arguments` code.
-            let message = error.to_string();
-            match error {
-                AuditLookupError::NotFound { .. } => CliError::not_found(message),
-                AuditLookupError::Ambiguous { .. } | AuditLookupError::Read { .. } => {
-                    CliError::usage(message).with_code(ErrorCode::InvalidArguments)
-                }
-            }
-        })?;
+    let entry = &replay_record(args, id).await?;
     match audit::replay_of(entry)? {
         Replay::Run {
             on,
@@ -2612,34 +2854,75 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
             on,
             manifest,
             digest,
-        } => {
-            let text = fs::read_to_string(&manifest)
-                .map_err(|e| format!("could not read {}: {e}", manifest.display()))?;
-            if token::digest(&text) != digest {
-                return Err(format!(
-                    "{} has changed since record {} submitted it; submit it afresh rather than \
-                     replaying a record of a different file",
-                    manifest.display(),
-                    entry.id
-                )
-                .into());
-            }
-            let submit = job_cmds::SubmitArgs {
-                manifest,
-                // A replay repeats what ran, and what ran is the manifest the
-                // record names: narrowing it here would replay something else.
-                set: Vec::new(),
-                drain: false,
-                plan: args.plan,
-                allow_degraded: false,
-                max_parallel: None,
-                on: args.on.clone().or(on),
-                token: None,
-                replay_of: Some(entry.id.clone()),
-            };
-            Box::pin(cmd_submit(cli, &submit)).await
-        }
+        } => Box::pin(replay_submit(cli, args, entry, on, manifest, &digest)).await,
     }
+}
+
+/// The audit record `history <id>` names, looked up among this actor's
+/// records unless `--all-actors` widens the search.
+async fn replay_record(args: &HistoryArgs, id: &str) -> Result<AuditEntry, CliError> {
+    let Some(log) = AuditLog::discover() else {
+        return Err("no home directory, so there is no audit log to read"
+            .to_owned()
+            .into());
+    };
+    let actor = if args.all_actors {
+        String::new()
+    } else {
+        audit::current_actor()
+    };
+    let record_id = id.to_owned();
+    blocking_reads()
+        .run(move || audit::find_record(&log, &record_id, &actor))
+        .await?
+        .map_err(|error| {
+            // A record that is not there is `not_found` (exit 2),
+            // while an ambiguous prefix or an unreadable log stay usage
+            // errors with the `invalid_arguments` code.
+            let message = error.to_string();
+            match error {
+                AuditLookupError::NotFound { .. } => CliError::not_found(message),
+                AuditLookupError::Ambiguous { .. } | AuditLookupError::Read { .. } => {
+                    CliError::usage(message).with_code(ErrorCode::InvalidArguments)
+                }
+            }
+        })
+}
+
+/// Replays a recorded `submit`, refusing a manifest that has changed since.
+async fn replay_submit(
+    cli: &Cli,
+    args: &HistoryArgs,
+    entry: &AuditEntry,
+    on: Option<String>,
+    manifest: PathBuf,
+    digest: &str,
+) -> Result<ExitCode, CliError> {
+    let text = fs::read_to_string(&manifest)
+        .map_err(|e| format!("could not read {}: {e}", manifest.display()))?;
+    if token::digest(&text) != digest {
+        return Err(format!(
+            "{} has changed since record {} submitted it; submit it afresh rather than \
+             replaying a record of a different file",
+            manifest.display(),
+            entry.id
+        )
+        .into());
+    }
+    let submit = job_cmds::SubmitArgs {
+        manifest,
+        // A replay repeats what ran, and what ran is the manifest the
+        // record names: narrowing it here would replay something else.
+        set: Vec::new(),
+        drain: false,
+        plan: args.plan,
+        allow_degraded: false,
+        max_parallel: None,
+        on: args.on.clone().or(on),
+        token: None,
+        replay_of: Some(entry.id.clone()),
+    };
+    Box::pin(cmd_submit(cli, &submit)).await
 }
 
 async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> {
@@ -2658,23 +2941,8 @@ async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError
         .run(move || {
             let read = log
                 .read_counted(limit, &|entry| {
-                    if !plans && entry.plan_only {
-                        return false;
-                    }
-                    if !all_actors && !actor.is_empty() && entry.actor != actor {
-                        return false;
-                    }
-                    if let Some(action) = &action
-                        && &entry.action != action
-                    {
-                        return false;
-                    }
-                    if let Some(host) = &host
-                        && !entry.hosts.iter().any(|h| h == host)
-                    {
-                        return false;
-                    }
-                    true
+                    history_shows(entry, plans, all_actors, &actor)
+                        && history_matches(entry, action.as_deref(), host.as_deref())
                 })
                 .map_err(|e| trail_read_error(log.path(), &e))?;
             Ok::<_, String>((log, read))
@@ -2697,13 +2965,46 @@ async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError
         return Ok(ExitCode::Success);
     }
 
+    print_history(log.path(), &entries);
+    Ok(ExitCode::Success)
+}
+
+/// Whether `history` shows `entry` at all: plans only with `--plans`, and
+/// other actors' records only with `--all-actors`.
+fn history_shows(entry: &AuditEntry, plans: bool, all_actors: bool, actor: &str) -> bool {
+    if !plans && entry.plan_only {
+        return false;
+    }
+    if !all_actors && !actor.is_empty() && entry.actor != actor {
+        return false;
+    }
+    true
+}
+
+/// Whether `entry` passes `history --action` and `--host`, when given.
+fn history_matches(entry: &AuditEntry, action: Option<&str>, host: Option<&str>) -> bool {
+    if let Some(action) = action
+        && entry.action != action
+    {
+        return false;
+    }
+    if let Some(host) = host
+        && !entry.hosts.iter().any(|h| h == host)
+    {
+        return false;
+    }
+    true
+}
+
+/// The human `history` table, or the sentence that says it is empty.
+fn print_history(log: &Path, entries: &[AuditEntry]) {
     if entries.is_empty() {
         // A sentence rather than silence: an empty table and a filter that
         // matched nothing look identical, and the second is the likely one.
-        println!("no matching history in {}", log.path().display());
-        return Ok(ExitCode::Success);
+        println!("no matching history in {}", log.display());
+        return;
     }
-    for entry in &entries {
+    for entry in entries {
         let plan = if entry.plan_only { " (plan)" } else { "" };
         let replay = entry
             .replay_of
@@ -2718,7 +3019,6 @@ async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError
             render::sh_display(&entry.argv),
         );
     }
-    Ok(ExitCode::Success)
 }
 
 /// Counts this invocation's verb, when the configuration asks for it.
@@ -2854,5 +3154,122 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool, asi
         }
     } else {
         output::human(&results, no_fold);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::{ServeOptions, serve_banner, tui_runtime};
+    use crate::{Cli, Command};
+    use clap::Parser as _;
+    use spacedeck::inventory::Theme;
+    use spacedeck_test_support as fixtures;
+    use spacedeck_tui::Placement;
+    use std::fs;
+
+    /// The banner names the address, which requests need the token, where
+    /// the cockpit opens, and that a second token only reads.
+    #[test]
+    fn the_serve_banner_says_where_the_cockpit_is_and_what_each_token_may_do() {
+        let root = fixtures::scratch("serve-banner");
+        let built = root.join("built");
+        fs::create_dir_all(&built).expect("create the built cockpit directory");
+        fs::write(built.join("cockpit.js"), "").expect("write the cockpit bundle");
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).expect("create the empty cockpit directory");
+        let options = |cockpit_dir, readonly_token| ServeOptions {
+            addr: "127.0.0.1:7878".parse().expect("loopback address"),
+            token: "mutating".to_owned(),
+            readonly_token,
+            allow_public_bind: false,
+            cockpit_dir,
+            mcp_origins: Vec::new(),
+        };
+
+        let plain = options(None, None);
+        let lines = serve_banner(plain.addr, &plain);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], "spacedeck: serving on http://127.0.0.1:7878");
+        assert!(
+            lines.iter().all(|line| !line.contains("mutating")),
+            "{lines:?}"
+        );
+
+        let served = options(Some(built.clone()), Some("reader".to_owned()));
+        let lines = serve_banner(served.addr, &served);
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(
+            lines[3].contains("cockpit: http://127.0.0.1:7878/ (paste"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[4].contains("it reads the fleet and cannot run"),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("reader")),
+            "{lines:?}"
+        );
+
+        let wildcard = "0.0.0.0:7878".parse().expect("wildcard address");
+        let lines = serve_banner(wildcard, &options(Some(built), None));
+        assert!(
+            lines[3].contains("cockpit: http://<this machine's address>:7878/"),
+            "{lines:?}"
+        );
+
+        let missing = options(Some(empty.clone()), None);
+        let lines = serve_banner(missing.addr, &missing);
+        assert_eq!(
+            lines[3],
+            format!(
+                "           no cockpit.js in {}: the page will say the bundle did not load",
+                empty.display()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn tui_startup_builds_the_local_cockpit_from_its_configuration() {
+        let root = fixtures::scratch("tui-runtime");
+        let config = root.join("spacedeck.toml");
+        fs::write(
+            &config,
+            r#"
+[hosts.alpha]
+local = true
+
+[tui]
+open_in = "suspend"
+theme = "mono"
+
+[sync.private]
+direction = "push"
+sources = ["/unused-source"]
+to = "alpha:/unused-destination"
+"#,
+        )
+        .expect("write the cockpit's fixture config");
+        let cli = Cli::parse_from([
+            "spacedeck",
+            "--config",
+            config.to_str().expect("config path"),
+            "tui",
+        ]);
+        let Some(Command::Tui(args)) = &cli.command else {
+            panic!("expected parsed tui arguments");
+        };
+        let (ops, placement, theme) = tui_runtime(&cli, args, None)
+            .await
+            .expect("start a local cockpit with these arguments");
+        let profiles = ops.sync_profiles();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "private");
+        assert_eq!(profiles[0].host_set, "alpha");
+        assert_eq!(placement, Placement::Suspend);
+        assert_eq!(theme, Theme::Mono);
+        fs::remove_dir_all(&root).expect("remove the cockpit fixture");
+        assert!(!root.exists());
     }
 }

@@ -360,44 +360,13 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let workflow_guard = workflow_guard_args(&spec.command).is_some();
     let env_len = env_payload(&spec.env)?.len();
 
-    if !spec.meta.is_supported_version() {
-        return Err(LaunchError::Metadata {
-            message: "unsupported metadata schema/run_id pairing".to_owned(),
-        });
-    }
-    let run_identity = match (spec.meta.schema.as_str(), spec.meta.run_id.as_ref()) {
-        (contract::SCHEMA, None) => "legacy".to_owned(),
-        (job::JOB_META_V2_SCHEMA, Some(run_id)) => {
-            format!("v2:{}", run_id.as_str())
-        }
-        _ => {
-            return Err(LaunchError::Metadata {
-                message: "unsupported metadata schema/run_id pairing".to_owned(),
-            });
-        }
-    };
+    let run_identity = run_identity(spec)?;
 
     let payload = payload_script(spec)?;
     let supervisor = supervisor_script(spec);
-    for text in [
-        payload.as_str(),
-        supervisor.as_str(),
-        WORKFLOW_TARGET_SOURCE,
-    ] {
-        if text.lines().any(|line| line == terminator) {
-            return Err(LaunchError::TerminatorCollision { terminator });
-        }
-        if text.contains('\0') {
-            return Err(LaunchError::ContainsNul);
-        }
-    }
+    check_heredoc_bodies(&terminator, &payload, &supervisor)?;
 
-    let meta = serde_json::to_string(&spec.meta).map_err(|e| LaunchError::Metadata {
-        message: e.to_string(),
-    })?;
-    let cmd_json = command_record(&spec.command).map_err(|e| LaunchError::Metadata {
-        message: e.to_string(),
-    })?;
+    let (meta, cmd_json) = job_records(spec)?;
 
     let mut s = String::new();
     let _ = writeln!(s, "set -e");
@@ -408,18 +377,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "SD_JOB={}", render::sh_quote(spec.job_id.as_str()));
     let _ = writeln!(s, "SD_DIR={}", render::sh_quote(&dir));
     if spec.memory_max_bytes.is_some() {
-        // Refuse synchronously, before creating the job directory or handing
-        // the process to the detached supervisor, so the caller can release
-        // its slot lease on a definite prelaunch failure. The tools are looked
-        // up on the inventory PATH, which is where the payload looks for them
-        // too (`memory_backend_selection`).
-        let path = spec.path.as_deref().map_or_else(String::new, |path| {
-            format!("export PATH={}; ", render::sh_quote(path))
-        });
-        let _ = writeln!(
-            s,
-            "if ({path}{SYSTEMD_SCOPE_PROBE} || command -v prlimit >/dev/null 2>&1); then :; else {MEMORY_LIMIT_REFUSAL}; fi"
-        );
+        append_memory_limit_probe(&mut s, spec);
     }
     let _ = writeln!(
         s,
@@ -489,47 +447,7 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     // Read the env payload before anything else. The channel is drained even
     // when it is empty, which is what lets the client always send EOF and never
     // have to decide whether this command reads stdin.
-    if workflow_guard {
-        let source_len = WORKFLOW_TARGET_SOURCE.len();
-        if env_len == 0 {
-            let _ = writeln!(s, ": >\"$SD_DIR/env\"");
-        } else {
-            let _ = writeln!(
-                s,
-                "dd bs=1 count={env_len} 2>/dev/null >\"$SD_DIR/env\" || exit 1"
-            );
-            let _ = writeln!(
-                s,
-                "[ \"$(wc -c <\"$SD_DIR/env\" | tr -d '[:space:]')\" = {} ] || exit 1",
-                render::sh_quote(&env_len.to_string())
-            );
-        }
-        let _ = writeln!(s, "IFS= read -r SD_WORKFLOW_HEADER || exit 1");
-        let _ = writeln!(
-            s,
-            "[ \"$SD_WORKFLOW_HEADER\" = '{WORKFLOW_TARGET_FRAME} {source_len}' ] || exit 1"
-        );
-        let _ = writeln!(
-            s,
-            "dd bs=1 count={source_len} 2>/dev/null >\"$SD_DIR/workflow_target.py.tmp\" || exit 1"
-        );
-        let _ = writeln!(
-            s,
-            "[ \"$(wc -c <\"$SD_DIR/workflow_target.py.tmp\" | tr -d '[:space:]')\" = {} ] || exit 1",
-            render::sh_quote(&source_len.to_string())
-        );
-        let _ = writeln!(s, "IFS= read -r SD_WORKFLOW_END || exit 1");
-        let _ = writeln!(
-            s,
-            "[ \"$SD_WORKFLOW_END\" = '{WORKFLOW_TARGET_FRAME_END} {source_len}' ] || exit 1"
-        );
-        let _ = writeln!(
-            s,
-            "chmod 700 \"$SD_DIR/workflow_target.py.tmp\" && mv \"$SD_DIR/workflow_target.py.tmp\" \"$SD_DIR/workflow_target.py\""
-        );
-    } else {
-        let _ = writeln!(s, "cat >\"$SD_DIR/env\"");
-    }
+    append_stdin_reads(&mut s, workflow_guard, env_len);
     let _ = writeln!(s, "chmod 600 \"$SD_DIR/env\" 2>/dev/null || true");
     write_heredoc(&mut s, "$SD_DIR/payload.sh", &terminator, &payload);
     write_heredoc(&mut s, "$SD_DIR/supervisor.sh", &terminator, &supervisor);
@@ -711,25 +629,136 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "esac");
     let _ = writeln!(s, "printf 'job_id=%s\\n' \"$SD_JOB\"");
 
-    let wire_script = Script::from_body(s.clone()).render()?;
-    let encoded_len = wire_script.len().div_ceil(3) * 4;
+    check_wire_size(&s)?;
+
+    Ok(Launch {
+        script: s,
+        stdin: launch_stdin(spec)?,
+    })
+}
+
+/// The `run_identity` record for the job's metadata version.
+fn run_identity(spec: &LaunchSpec) -> Result<String, LaunchError> {
+    if !spec.meta.is_supported_version() {
+        return Err(LaunchError::Metadata {
+            message: "unsupported metadata schema/run_id pairing".to_owned(),
+        });
+    }
+    match (spec.meta.schema.as_str(), spec.meta.run_id.as_ref()) {
+        (contract::SCHEMA, None) => Ok("legacy".to_owned()),
+        (job::JOB_META_V2_SCHEMA, Some(run_id)) => Ok(format!("v2:{}", run_id.as_str())),
+        _ => Err(LaunchError::Metadata {
+            message: "unsupported metadata schema/run_id pairing".to_owned(),
+        }),
+    }
+}
+
+/// The job's `meta.json` and `cmd` records.
+fn job_records(spec: &LaunchSpec) -> Result<(String, String), LaunchError> {
+    let meta = serde_json::to_string(&spec.meta).map_err(|e| LaunchError::Metadata {
+        message: e.to_string(),
+    })?;
+    let cmd_json = command_record(&spec.command).map_err(|e| LaunchError::Metadata {
+        message: e.to_string(),
+    })?;
+    Ok((meta, cmd_json))
+}
+
+/// Refuses a heredoc body that contains its terminator line or a NUL.
+fn check_heredoc_bodies(
+    terminator: &str,
+    payload: &str,
+    supervisor: &str,
+) -> Result<(), LaunchError> {
+    for text in [payload, supervisor, WORKFLOW_TARGET_SOURCE] {
+        if text.lines().any(|line| line == terminator) {
+            return Err(LaunchError::TerminatorCollision {
+                terminator: terminator.to_owned(),
+            });
+        }
+        if text.contains('\0') {
+            return Err(LaunchError::ContainsNul);
+        }
+    }
+    Ok(())
+}
+
+/// Appends the synchronous refusal of a memory bound no tool can enforce.
+fn append_memory_limit_probe(s: &mut String, spec: &LaunchSpec) {
+    // Refuse synchronously, before creating the job directory or handing
+    // the process to the detached supervisor, so the caller can release
+    // its slot lease on a definite prelaunch failure. The tools are looked
+    // up on the inventory PATH, which is where the payload looks for them
+    // too (`memory_backend_selection`).
+    let path = spec.path.as_deref().map_or_else(String::new, |path| {
+        format!("export PATH={}; ", render::sh_quote(path))
+    });
+    let _ = writeln!(
+        s,
+        "if ({path}{SYSTEMD_SCOPE_PROBE} || command -v prlimit >/dev/null 2>&1); then :; else {MEMORY_LIMIT_REFUSAL}; fi"
+    );
+}
+
+/// Appends the reads of the env frame and, for a workflow job, the framed
+/// target helper from stdin.
+fn append_stdin_reads(s: &mut String, workflow_guard: bool, env_len: usize) {
+    if workflow_guard {
+        let source_len = WORKFLOW_TARGET_SOURCE.len();
+        if env_len == 0 {
+            let _ = writeln!(s, ": >\"$SD_DIR/env\"");
+        } else {
+            let _ = writeln!(
+                s,
+                "dd bs=1 count={env_len} 2>/dev/null >\"$SD_DIR/env\" || exit 1"
+            );
+            let _ = writeln!(
+                s,
+                "[ \"$(wc -c <\"$SD_DIR/env\" | tr -d '[:space:]')\" = {} ] || exit 1",
+                render::sh_quote(&env_len.to_string())
+            );
+        }
+        let _ = writeln!(s, "IFS= read -r SD_WORKFLOW_HEADER || exit 1");
+        let _ = writeln!(
+            s,
+            "[ \"$SD_WORKFLOW_HEADER\" = '{WORKFLOW_TARGET_FRAME} {source_len}' ] || exit 1"
+        );
+        let _ = writeln!(
+            s,
+            "dd bs=1 count={source_len} 2>/dev/null >\"$SD_DIR/workflow_target.py.tmp\" || exit 1"
+        );
+        let _ = writeln!(
+            s,
+            "[ \"$(wc -c <\"$SD_DIR/workflow_target.py.tmp\" | tr -d '[:space:]')\" = {} ] || exit 1",
+            render::sh_quote(&source_len.to_string())
+        );
+        let _ = writeln!(s, "IFS= read -r SD_WORKFLOW_END || exit 1");
+        let _ = writeln!(
+            s,
+            "[ \"$SD_WORKFLOW_END\" = '{WORKFLOW_TARGET_FRAME_END} {source_len}' ] || exit 1"
+        );
+        let _ = writeln!(
+            s,
+            "chmod 700 \"$SD_DIR/workflow_target.py.tmp\" && mv \"$SD_DIR/workflow_target.py.tmp\" \"$SD_DIR/workflow_target.py\""
+        );
+    } else {
+        let _ = writeln!(s, "cat >\"$SD_DIR/env\"");
+    }
+}
+
+// A script within `SCRIPT_CEILING` always base64-encodes within
+// `WIRE_ARG_CEILING`, so `check_wire_size` needs only the first bound.
+const _: () = assert!(render::SCRIPT_CEILING.div_ceil(3) * 4 <= render::WIRE_ARG_CEILING);
+
+/// Refuses a launch script too large for the wire.
+fn check_wire_size(s: &str) -> Result<(), LaunchError> {
+    let wire_script = Script::from_body(s.to_owned()).render()?;
     if wire_script.len() > render::SCRIPT_CEILING {
         return Err(LaunchError::ScriptTooLarge {
             bytes: wire_script.len(),
             ceiling: render::SCRIPT_CEILING,
         });
     }
-    if encoded_len > render::WIRE_ARG_CEILING {
-        return Err(LaunchError::ScriptTooLarge {
-            bytes: encoded_len,
-            ceiling: render::WIRE_ARG_CEILING,
-        });
-    }
-
-    Ok(Launch {
-        script: s,
-        stdin: launch_stdin(spec)?,
-    })
+    Ok(())
 }
 
 /// Builds launch stdin. Ordinary jobs carry only the environment frame;
@@ -978,7 +1007,17 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     // covers HUP, which reload-on-HUP servers rely on.
     let _ = writeln!(s, "trap - HUP INT QUIT");
 
-    let command = match &spec.command {
+    let command = payload_command(spec)?;
+
+    let command = render_payload_command(spec.memory_max_bytes, &command);
+
+    append_payload_run(&mut s, spec, &command);
+    Ok(s)
+}
+
+/// The payload's command line, refusing an empty one.
+fn payload_command(spec: &LaunchSpec) -> Result<String, LaunchError> {
+    Ok(match &spec.command {
         RenderedCommand::Argv(argv) => {
             if argv.is_empty() {
                 return Err(LaunchError::EmptyCommand);
@@ -999,10 +1038,11 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
             }
             text.clone()
         }
-    };
+    })
+}
 
-    let command = render_payload_command(spec.memory_max_bytes, &command);
-
+/// Appends the subshell that runs `command` and records how it ended.
+fn append_payload_run(s: &mut String, spec: &LaunchSpec, command: &str) {
     if spec.setsid_wait {
         match &spec.command {
             // Keep the session leader alive through the command so its marker
@@ -1043,7 +1083,6 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
         );
         let _ = writeln!(s, "exit \"$SD_CODE\"");
     }
-    Ok(s)
 }
 
 /// A job's `cwd` as a `cd` operand on the target.
@@ -2030,17 +2069,22 @@ pub fn parse_token_claim(stdout: &str) -> TokenClaim {
         if let Some(v) = line.strip_prefix("owner=") {
             owner = Some(v.to_owned());
         } else if let Some(v) = line.strip_prefix("result=") {
-            result = match v {
-                "won" => "won",
-                "lost" => "lost",
-                _ => "pending",
-            };
+            result = claim_result(v);
         }
     }
     match (result, owner) {
         ("won", _) => TokenClaim::Won,
         ("lost", Some(owner)) => TokenClaim::Lost { owner },
         _ => TokenClaim::Pending,
+    }
+}
+
+/// A claim script's `result=` value, with anything unknown read as pending.
+fn claim_result(value: &str) -> &'static str {
+    match value {
+        "won" => "won",
+        "lost" => "lost",
+        _ => "pending",
     }
 }
 

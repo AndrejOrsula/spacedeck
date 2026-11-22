@@ -5,9 +5,75 @@ use crate::plans::PendingPlans;
 use crate::requests::SelectionSnapshot;
 use crate::{execute, frame, page};
 use ratzilla::ratatui::Terminal;
+use spacedeck::inventory::Theme;
+use spacedeck_tui::App;
+use spacedeck_tui::app::Face;
 use spacedeck_tui::ops::{Plan, WakeRequest};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn browser_source_is_created_only_for_a_token() {
+    assert!(
+        super::create_ops("", "")
+            .expect("no connection needed")
+            .is_none()
+    );
+    let source = super::create_ops("http://127.0.0.1:9", "test-token")
+        .expect("authenticated cockpit can use the HTTP source")
+        .expect("the source exists with a token");
+    assert!(source.ssh_target("alpha").is_none());
+}
+
+#[test]
+fn browser_app_applies_page_values_and_keeps_unset_defaults() {
+    let mut app = App::new(Vec::new());
+    "existing-nonce".clone_into(&mut app.session_nonce);
+    let default_theme = app.theme;
+    super::configure_initial_app(&mut app, None, false, None);
+    assert_eq!(app.face, Face::Browser);
+    assert_eq!(app.theme, default_theme);
+    assert_eq!(app.status, "loading");
+    assert_eq!(app.session_nonce, "existing-nonce");
+    assert_eq!(app.manifests, [super::BROWSER_MANIFEST]);
+    assert!(!app.inventory_is_readable);
+
+    super::configure_initial_app(
+        &mut app,
+        Some("browser-test-control"),
+        true,
+        Some("storage unavailable".to_owned()),
+    );
+    assert_eq!(app.theme, Theme::Mono);
+    assert_eq!(app.session_nonce, "browser-test-control");
+    assert_eq!(app.status, "storage unavailable");
+}
+
+#[test]
+fn the_browser_clock_rejects_invalid_times_and_truncates_fractional_milliseconds() {
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        assert_eq!(frame::wall_clock_value(invalid), None, "{invalid}");
+    }
+    assert_eq!(frame::wall_clock_value(0.0), Some(0));
+    assert_eq!(
+        frame::wall_clock_value(1_767_225_600_000.75),
+        Some(1_767_225_600_000)
+    );
+}
+
+#[test]
+fn a_frame_keeps_changes_that_did_not_reach_the_terminal() {
+    let dirty = Cell::new(false);
+    frame::retain_undrawn_change(&dirty, false, false);
+    assert!(!dirty.get());
+    frame::retain_undrawn_change(&dirty, true, true);
+    assert!(!dirty.get());
+    frame::retain_undrawn_change(&dirty, true, false);
+    assert!(dirty.get());
+    frame::retain_undrawn_change(&dirty, false, true);
+    assert!(dirty.get(), "a newer dirty flag survives a completed draw");
+}
 
 /// The e-ink loop sleeps until its next permitted paint, and asks
 /// for one frame and one timer at a time.

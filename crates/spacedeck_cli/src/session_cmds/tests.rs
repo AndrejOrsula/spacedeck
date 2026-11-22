@@ -5,7 +5,7 @@ use crate::error::CliError;
 use spacedeck::contract;
 use spacedeck::contract::ExitCode;
 use spacedeck::jobs::JobClientError;
-use spacedeck::session::Backend;
+use spacedeck::session::{Backend, Session};
 use spacedeck::transport::TransportError;
 
 /// And the `jobs` rule: only a listing that reached no host failed.
@@ -174,4 +174,41 @@ fn cancellation_summary_preserves_the_existing_counts_object() {
         serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
         event
     );
+}
+
+/// A row says which sessions are live: an exited one is never read as busy.
+#[test]
+fn a_session_row_names_its_state_and_windows() {
+    let session = |attached: bool, exited: bool, windows: Option<u32>| Session {
+        backend: Backend::Tmux,
+        name: "train".to_owned(),
+        created_unix: None,
+        attached,
+        windows,
+        exited,
+    };
+    assert_eq!(
+        list::session_row("queue3", &session(true, false, Some(2))),
+        format!("{:<32}  tmux     attached    2 window(s)", "queue3/train")
+    );
+    assert_eq!(
+        list::session_row("queue3", &session(false, false, None)),
+        format!("{:<32}  tmux     detached    - window(s)", "queue3/train")
+    );
+    assert!(
+        list::session_row("queue3", &session(true, true, Some(1))).contains("  exited  "),
+        "an exited session is exited even with a client"
+    );
+}
+
+/// An empty listing names the exited sessions it hid, and the flag that
+/// shows them, unless `--all` already did.
+#[test]
+fn an_empty_listing_names_what_it_hid() {
+    assert_eq!(
+        list::no_sessions_line(2, false),
+        "no live sessions (2 exited; --all shows them)"
+    );
+    assert_eq!(list::no_sessions_line(2, true), "no sessions");
+    assert_eq!(list::no_sessions_line(0, false), "no sessions");
 }

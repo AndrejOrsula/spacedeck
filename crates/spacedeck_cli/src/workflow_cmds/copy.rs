@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use spacedeck::contract::ExitCode;
 use spacedeck::inventory::Host;
@@ -23,24 +23,8 @@ pub const DEFAULT_COPY_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
 /// Copies an immutable source directory through the guarded rsync path.
 pub(super) async fn copy(cli: &crate::Cli, args: &WorkflowCopyArgs) -> Result<ExitCode, CliError> {
-    guard::ensure_stage_id(&args.stage)?;
-    let source_path = expand_home(&args.source);
-    ensure_snapshot_dir(&source_path)?;
-    if args.destination.is_empty() || args.destination.contains('\0') {
-        return Err(
-            "workflow copy destination must be non-empty and contain no NUL"
-                .to_owned()
-                .into(),
-        );
-    }
-    let (config, inventory) = crate::load(cli)?;
-    let host = guard::singleton_host(cli, &inventory, &args.on, true)?;
-    let context: Context = guard::read_context(&args.lease)?;
-    guard::ensure_context_host(&host, &context)?;
-    // The transfer itself refuses too; this keeps the refusal's code.
-    if let Some(refusal) = schedule::window_refusal_now(slice::from_ref(&host)) {
-        return Err(CliError::classified(refusal, ErrorCode::NoEligibleHost));
-    }
+    let source_path = checked_copy_source(args)?;
+    let (config, host, context) = copy_target(cli, args)?;
     let transfer = prepare_workflow_copy(
         &host,
         &context,
@@ -57,66 +41,106 @@ pub(super) async fn copy(cli: &crate::Cli, args: &WorkflowCopyArgs) -> Result<Ex
         &host,
         action,
         "copy one immutable workflow source directory",
-        output::safe_argv([
-            "--lease",
-            "<public-context>",
-            "--stage",
-            &args.stage,
-            "--source",
-            "<snapshot>",
-            "--destination",
-            &args.destination,
-        ]),
-        json!({
-            "kind": "workflow",
-            "operation": "copy",
-            "context": context.clone(),
-            "stage": args.stage.clone(),
-            "source": args.source.clone(),
-            "destination": args.destination.clone(),
-            "transfer_argv": transfer.argv.clone(),
-            "transfer": {
-                "argv": transfer.argv.clone(),
-                "destination": transfer.destination.clone(),
-                "destination_is_remote": transfer.destination_is_remote,
-                "mkpath": transfer.mkpath,
-                "parent_guarded": transfer
-                    .local
-                    .as_ref()
-                    .is_some_and(|local| local.parent_guarded),
-            },
-        }),
+        copy_argv(args),
+        copy_payload(args, &context, &transfer),
         args.plan,
         args.plan_token.as_deref(),
     )? {
         return Ok(ExitCode::Success);
     }
     let timeout = workflow_copy_timeout(&config);
-    let outcome = match execute_workflow_copy(&transfer, timeout).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            output::record_copy_outcome(
-                action,
-                &host,
-                output::safe_argv([
-                    "--lease",
-                    "<public-context>",
-                    "--stage",
-                    &args.stage,
-                    "--source",
-                    "<snapshot>",
-                    "--destination",
-                    &args.destination,
-                ]),
-                false,
-            );
-            // The transfer had started; a failure here is never exit 2.
-            return Err(CliError::total_failure(error));
-        }
-    };
+    let outcome = run_workflow_copy(action, &host, args, &transfer, timeout).await?;
     Ok(finish_workflow_copy(
         cli, action, &host, args, &context, &outcome,
     ))
+}
+
+/// The copy's source snapshot, home-expanded, once the stage, source and
+/// destination have been checked.
+fn checked_copy_source(args: &WorkflowCopyArgs) -> Result<String, CliError> {
+    guard::ensure_stage_id(&args.stage)?;
+    let source_path = expand_home(&args.source);
+    ensure_snapshot_dir(&source_path)?;
+    if args.destination.is_empty() || args.destination.contains('\0') {
+        return Err(
+            "workflow copy destination must be non-empty and contain no NUL"
+                .to_owned()
+                .into(),
+        );
+    }
+    Ok(source_path)
+}
+
+/// The configuration, the one host the copy targets, and the lease context
+/// bound to it, refused outside the host's window.
+fn copy_target(
+    cli: &crate::Cli,
+    args: &WorkflowCopyArgs,
+) -> Result<(spacedeck::Config, Host, Context), CliError> {
+    let (config, host, context) = guard::leased_target(cli, &args.on, &args.lease)?;
+    // The transfer itself refuses too; this keeps the refusal's code.
+    if let Some(refusal) = schedule::window_refusal_now(slice::from_ref(&host)) {
+        return Err(CliError::classified(refusal, ErrorCode::NoEligibleHost));
+    }
+    Ok((config, host, context))
+}
+
+/// The copy's argv as the plan and the trail show it, with the lease and the
+/// source redacted.
+fn copy_argv(args: &WorkflowCopyArgs) -> Vec<String> {
+    output::safe_argv([
+        "--lease",
+        "<public-context>",
+        "--stage",
+        &args.stage,
+        "--source",
+        "<snapshot>",
+        "--destination",
+        &args.destination,
+    ])
+}
+
+/// What the copy's approval binds: the context, the stage, both paths and the
+/// transfer it would run.
+fn copy_payload(args: &WorkflowCopyArgs, context: &Context, transfer: &Transfer) -> Value {
+    json!({
+        "kind": "workflow",
+        "operation": "copy",
+        "context": context.clone(),
+        "stage": args.stage.clone(),
+        "source": args.source.clone(),
+        "destination": args.destination.clone(),
+        "transfer_argv": transfer.argv.clone(),
+        "transfer": {
+            "argv": transfer.argv.clone(),
+            "destination": transfer.destination.clone(),
+            "destination_is_remote": transfer.destination_is_remote,
+            "mkpath": transfer.mkpath,
+            "parent_guarded": transfer
+                .local
+                .as_ref()
+                .is_some_and(|local| local.parent_guarded),
+        },
+    })
+}
+
+/// Runs the approved transfer, recording a failed outcome when it could not
+/// finish.
+async fn run_workflow_copy(
+    action: &str,
+    host: &Host,
+    args: &WorkflowCopyArgs,
+    transfer: &Transfer,
+    timeout: Duration,
+) -> Result<TransferOutcome, CliError> {
+    match execute_workflow_copy(transfer, timeout).await {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            output::record_copy_outcome(action, host, copy_argv(args), false);
+            // The transfer had started; a failure here is never exit 2.
+            Err(CliError::total_failure(error))
+        }
+    }
 }
 
 fn prepare_workflow_copy(

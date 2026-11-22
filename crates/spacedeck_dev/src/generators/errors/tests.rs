@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::{ERROR_ENUMS, EXIT_CODES, Error, ErrorCatalog};
+use spacedeck_test_support::ScratchDir;
+use std::fs;
 use std::path::Path;
 use syn::ItemEnum;
 
@@ -243,4 +245,35 @@ fn no_intra_doc_link_survives_onto_the_page() {
         !rendered.contains("[`"),
         "an intra-doc link reached the page, where it renders as a broken link"
     );
+}
+
+#[test]
+fn an_error_enum_missing_from_the_page_is_named_and_a_listed_one_is_not() {
+    let scratch = ScratchDir::new("dev-unlisted-enums");
+    let root = scratch.path();
+    for directory in [
+        "crates/spacedeck_core/src",
+        "crates/spacedeck_server/src",
+        "crates/spacedeck_cli/src/nested",
+    ] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    let listed = "#[derive(Debug, thiserror::Error)]\npub enum JobClientError {}\n";
+    fs::write(root.join("crates/spacedeck_core/src/listed.rs"), listed).unwrap();
+    super::refuse_unlisted_enums_at(root).expect("only listed enums are present");
+
+    let unlisted = "#[derive(Debug, thiserror::Error)]\npub enum FixtureOnlyError {}\n";
+    fs::write(
+        root.join("crates/spacedeck_cli/src/nested/extra.rs"),
+        unlisted,
+    )
+    .unwrap();
+    let message = super::refuse_unlisted_enums_at(root)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("crates/spacedeck_cli/src/nested/extra.rs::FixtureOnlyError"),
+        "{message}"
+    );
+    assert!(!message.contains("JobClientError"), "{message}");
 }

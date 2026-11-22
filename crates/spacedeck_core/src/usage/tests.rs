@@ -165,3 +165,18 @@ fn a_row_with_an_extra_field_is_skipped_and_kept_by_prune() {
         "2020-01-01\tcli\tstatus\textra\n2026-09-04\tcli\tstatus\n"
     );
 }
+
+#[cfg(feature = "system")]
+#[test]
+fn a_date_needs_its_dashes_and_its_digits_in_place() {
+    assert!(usage::valid_date("2026-09-04"));
+    for bad in [
+        "2026x09-04",
+        "2026-09x04",
+        "20x6-09-04",
+        "2026-09-0x",
+        "2026-09-041",
+    ] {
+        assert!(!usage::valid_date(bad), "{bad}");
+    }
+}

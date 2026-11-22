@@ -1,6 +1,8 @@
 //! Recovery and coordinated rediscovery tests.
 
 #[cfg(all(feature = "system", target_os = "linux"))]
+use crate::inventory::Host;
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::inventory::Limits;
 use crate::jobs::JobClient;
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -8,11 +10,15 @@ use crate::launch::PollScope;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::local::HostTransport;
 #[cfg(all(feature = "system", target_os = "linux"))]
+use crate::render::WireCommand;
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::ring;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::run::RunPermitState;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::run::RunReleaseEvidence;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::schedule::ResumeError;
 use crate::schedule::model::{JobOutcome, PreparedSubmission, SubmitOptions, SubmittedSubmission};
 use crate::schedule::observer::{DrainObserver, SilentObserver};
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -37,6 +43,8 @@ use crate::token::TokenAuthority;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::token::TokenOwner;
 #[cfg(all(feature = "system", target_os = "linux"))]
+use crate::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+#[cfg(all(feature = "system", target_os = "linux"))]
 use std::collections::BTreeSet;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use std::fs;
@@ -52,6 +60,8 @@ use std::path::PathBuf;
 use std::process;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use std::slice;
+#[cfg(all(feature = "system", target_os = "linux"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use std::time::Duration;
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -707,5 +717,160 @@ async fn coordinated_rediscovery_keeps_configured_limits_above_defaults() {
     assert!(
         !root.exists(),
         "owned wide-limits root remained after cleanup"
+    );
+}
+
+/// Delegates to a local host transport, except that the first approval
+/// identity asked for after arming names a different transport.
+#[cfg(all(feature = "system", target_os = "linux"))]
+struct SkewOnce {
+    inner: HostTransport,
+    armed: AtomicBool,
+}
+
+#[cfg(all(feature = "system", target_os = "linux"))]
+impl Transport for SkewOnce {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        let mut identity = self.inner.approval_identity(host)?;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            // Still the same backend, but a different transport identity.
+            identity["skew"] = serde_json::json!(true);
+        }
+        Ok(identity)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a WireCommand,
+    ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
+        self.inner.wire_command_for(host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.inner.exec(host, command, stdin)
+    }
+}
+
+/// A private state root and the local authority host that keeps its state
+/// there, for the skewed-pin selection test.
+#[cfg(all(feature = "system", target_os = "linux"))]
+fn skewed_pin_authority() -> (PathBuf, Host) {
+    let root = spacedeck_test_support::scratch_root().join(format!(
+        "spacedeck-skewed-pin-{}-{}",
+        process::id(),
+        ring::now_unix_ms()
+    ));
+    fs::create_dir(&root).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut target = super::host("authority", &[], 1);
+    target.local = true;
+    target.state_root = Some(root.to_string_lossy().into_owned());
+    (root, target)
+}
+
+/// Coordinated rediscovery observes the authority host once even when it
+/// is the run's only candidate, and a run selection refuses a run whose
+/// authority pin differs from the one it measured first, even when its own
+/// sidecar read measured the stored pin again.
+#[cfg(all(feature = "system", target_os = "linux"))]
+#[tokio::test]
+async fn coordinated_selection_observes_the_authority_once_and_keeps_its_first_pin() {
+    let (root, target) = skewed_pin_authority();
+    let inventory = vec![target.clone()];
+    let machine_id = fs::read_to_string("/etc/machine-id")
+        .unwrap()
+        .trim()
+        .to_owned();
+    let authority = TokenAuthority::try_new("authority", machine_id, "skewed-pin").unwrap();
+    let transport = SkewOnce {
+        inner: HostTransport::from_ssh(SshTransport::new(
+            SshConfigFile::default(),
+            "fixture-user".to_owned(),
+        )),
+        armed: AtomicBool::new(false),
+    };
+    let client = JobClient::new(&transport);
+    let manifest_text = "[manifest]\nname = \"skewed-pin\"\non = \"authority\"\n\n[job]\ncommand = [\"true\"]\n\n[matrix]\nseed = [\"zero\"]\n";
+    let hosts_for = |_: &str| Ok(inventory.clone());
+    let prepared =
+        prepare::prepare_submit(manifest_text, None, Some(1), &Limits::default(), &hosts_for)
+            .unwrap();
+    let options = SubmitOptions {
+        token: Some("skewed-pin-token".to_owned()),
+        drain_to_completion: false,
+        concurrency: 1,
+        ..SubmitOptions::default()
+    };
+    let submitted = submit::submit_prepared_with_run_authority_and_hook(
+        &client,
+        &PreparedSubmission::Matrix(prepared),
+        &options,
+        &authority,
+        &inventory,
+        &SilentObserver,
+        || async { Ok(()) },
+    )
+    .await
+    .unwrap();
+    let run_id = submitted.run_id;
+    let SubmittedSubmission::Matrix(report) = submitted.outcome else {
+        panic!("skewed-pin submit did not return a matrix report");
+    };
+    for outcome in report.report.running.iter().chain(&report.report.finished) {
+        super::await_quiescent_job(&client, &target, &outcome.id).await;
+    }
+
+    let coordinated = resume::find_coordinated_resumption(
+        &client,
+        &authority,
+        &inventory,
+        "skewed-pin",
+        Some(&run_id),
+        None,
+        &Limits::default(),
+        &hosts_for,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    let observed: Vec<&str> = coordinated
+        .inner
+        .observation_hosts
+        .iter()
+        .map(|host| host.name.as_str())
+        .collect();
+    assert_eq!(observed, ["authority"]);
+
+    transport.armed.store(true, Ordering::SeqCst);
+    let refused = resume::select_coordinated_run(
+        &client,
+        &authority,
+        &inventory,
+        "skewed-pin",
+        Some(&run_id),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(ResumeError::Stored { detail, .. })
+            if detail.contains("pin changed since the run was created")),
+        "{:?}",
+        refused.as_ref().map(|selected| &selected.record.run_id)
+    );
+    assert!(!transport.armed.load(Ordering::SeqCst));
+
+    fs::remove_dir_all(&root).unwrap();
+    assert!(
+        !root.exists(),
+        "owned skewed-pin root remained after cleanup"
     );
 }

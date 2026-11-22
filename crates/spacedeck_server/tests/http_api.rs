@@ -17,7 +17,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use log_bounds_fixture::StoredLogJob;
-use spacedeck::audit::{AuditLog, Face};
+use spacedeck::audit::{AuditEntry, AuditLog, Face};
 use spacedeck::contract::ErrorCode;
 use spacedeck::exec::RunOptions;
 use spacedeck::job::{JobId, JobStatus, StateRoot};
@@ -29,7 +29,7 @@ use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::token::TokenAuthority;
 use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
 use spacedeck::usage::UsageCounter;
-use spacedeck::{HostTransport, Inventory, contract, jobs, plan, transport};
+use spacedeck::{HostTransport, Inventory, contract, jobs, plan, token, transport};
 #[cfg(feature = "mcp-http")]
 use spacedeck_server::http::McpOrigin;
 use spacedeck_server::state::Gate;
@@ -1201,6 +1201,98 @@ to = "@work:/tmp/spacedeck-watch-route"
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
+}
+
+/// `POST /api/v1/watch/{id}/heartbeat` is the lease renewal of an owned
+/// watch: inside the renewal floor it is refused with when to retry, an
+/// operation nobody started is `not_found`, and a stopped watch answers its
+/// final status rather than an error.
+#[tokio::test]
+async fn a_watch_heartbeat_keeps_the_floor_and_answers_a_stopped_watch_its_status() {
+    let text = r#"
+[limits]
+autoconfirm_max_hosts = 0
+
+[hosts.h1]
+addr = "h1.example"
+
+[sync.private]
+direction = "push"
+sources = ["/path/that/does/not/exist"]
+to = "@all:/tmp/spacedeck-watch-heartbeat"
+"#;
+    let (config, inventory) = Inventory::from_toml(text).unwrap();
+    let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = spacedeck_test_support::scratch_root().join(format!(
+        "spacedeck-http-watch-heartbeat-{}-{serial}",
+        process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(CountingTransport {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        PlanStore::at(dir),
+        None,
+        None,
+        None,
+    );
+    let control = serde_json::json!({"control_id": "http-watch-heartbeat-control"});
+    let mut request = serde_json::json!({
+        "control_id": "http-watch-heartbeat-control",
+        "kind": "sync",
+        "profile": "private",
+    });
+    let (status, plan) = call(deck.clone(), post("/api/v1/watch", &request)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{plan}");
+    request["plan_token"] = plan["plan_token"].clone();
+    let (status, started) = call(deck.clone(), post("/api/v1/watch", &request)).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let operation_id = started["operation_id"].as_str().unwrap().to_owned();
+    let heartbeat = format!("/api/v1/watch/{operation_id}/heartbeat");
+
+    let (status, early) = call(deck.clone(), post(&heartbeat, &control)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{early}");
+    assert!(
+        early["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("heartbeat arrived too soon; retry in ")),
+        "{early}"
+    );
+
+    let (status, unknown) = call(
+        deck.clone(),
+        post("/api/v1/watch/no-such-operation/heartbeat", &control),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown["code"], "not_found", "{unknown}");
+
+    let (status, stopped) = call(
+        deck.clone(),
+        post(&format!("/api/v1/watch/{operation_id}/stop"), &control),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    // The stop takes effect when the runner ends; from then on the watch is
+    // no longer attached and a heartbeat answers its status, floor or not.
+    let (status, after) = time::timeout(Duration::from_secs(4), async {
+        loop {
+            let answer = call(deck.clone(), post(&heartbeat, &control)).await;
+            if answer.0 != StatusCode::BAD_REQUEST {
+                return answer;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the stopped watch kept refusing heartbeats inside the floor");
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["operation_id"], operation_id.as_str(), "{after}");
+    assert_eq!(after["kind"], "sync", "{after}");
+    assert_eq!(after["attached"], false, "{after}");
 }
 
 #[tokio::test]
@@ -3605,4 +3697,329 @@ async fn an_http_pick_refuses_bad_keys_and_a_closed_window_without_contacting_a_
         "a refused pick left a plan"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+async fn replay(deck: &Spacedeck, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    call(deck.clone(), post("/api/v1/replay", &body)).await
+}
+
+/// A run recorded with a script file, a working directory and environment
+/// names replays as that script: the file is read again, a name this server
+/// does not have set refuses the replay by name, and nothing runs meanwhile.
+#[tokio::test]
+async fn a_recorded_script_run_replays_from_its_file_and_needs_its_environment() {
+    let (deck, audit, calls) = recording_counting_deck("replay-script");
+    let script = audit.with_file_name("job.sh").display().to_string();
+    let recorded = |names: &[&str]| {
+        let entry = AuditEntry::new(Face::Cli, "run")
+            .on("h1")
+            .hosts(["h1"])
+            .script(Some(script.clone()))
+            .cwd(Some("/srv/work".to_owned()))
+            .env(names.iter().copied());
+        deck.record(&entry);
+        entry.id
+    };
+    let with_path = recorded(&["PATH"]);
+    let unset = recorded(&["SPACEDECK_Q2_UNSET_ONE", "SPACEDECK_Q2_UNSET_TWO"]);
+
+    let (status, body) = replay(&deck, serde_json::json!({"record_id": with_path})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().expect("refusal text");
+    assert!(
+        error.starts_with(&format!("could not read {script}: ")),
+        "{body}"
+    );
+
+    fs::write(&script, "echo replayed\n").unwrap();
+    let (status, body) = replay(&deck, serde_json::json!({"record_id": unset})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        format!(
+            "record {unset} carried SPACEDECK_Q2_UNSET_ONE, SPACEDECK_Q2_UNSET_TWO, which are \
+             not set for this server, so a replay would run without them"
+        ),
+        "{body}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused replay ran");
+
+    let (status, body) = replay(&deck, serde_json::json!({"record_id": with_path})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["replay_of"], with_path.as_str(), "{body}");
+    assert!(calls.load(Ordering::SeqCst) > 0, "the replay ran nothing");
+    let records = audit_records(audit.parent().expect("audit directory"));
+    let replayed = records.last().expect("the replay's own record");
+    assert_eq!(replayed["replay_of"], with_path.as_str(), "{replayed}");
+    assert_eq!(
+        replayed["argv"],
+        serde_json::json!(["--script", script]),
+        "{replayed}"
+    );
+    assert_eq!(replayed["script"], script.as_str(), "{replayed}");
+    assert_eq!(replayed["cwd"], "/srv/work", "{replayed}");
+    assert_eq!(replayed["env"], serde_json::json!(["PATH"]), "{replayed}");
+}
+
+const REPLAYED_MANIFEST: &str =
+    "[manifest]\nname = \"m\"\non = \"@work\"\n\n[job]\ncommand = [\"true\"]\n";
+
+/// A submit record replays the manifest file it names, and only while that
+/// file is still the one it submitted, under a fresh idempotency token.
+#[tokio::test]
+async fn a_recorded_submit_replays_only_its_unchanged_manifest_under_a_token() {
+    let (deck, audit, calls) = recording_counting_deck("replay-submit");
+    let manifest = audit.with_file_name("sweep.toml");
+    let path = manifest.display().to_string();
+    let entry = AuditEntry::new(Face::Server, "submit")
+        .on("@work")
+        .argv([path.clone()])
+        .digest(Some(token::digest(REPLAYED_MANIFEST)));
+    deck.record(&entry);
+    let id = entry.id;
+    let refusal = |body: serde_json::Value| body["error"].as_str().unwrap_or_default().to_owned();
+
+    let (status, body) = replay(&deck, serde_json::json!({"record_id": id})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        refusal(body).starts_with(&format!(
+            "record {id} is a submit, and replaying it needs an `idempotency_token`"
+        )),
+        "the token refusal changed"
+    );
+
+    let tokened = serde_json::json!({"record_id": id, "idempotency_token": "again-1"});
+    let (status, body) = replay(&deck, tokened.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(refusal(body).starts_with(&format!("could not read {path}: ")));
+
+    fs::write(&manifest, format!("{REPLAYED_MANIFEST}# edited\n")).unwrap();
+    let (status, body) = replay(&deck, tokened.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        refusal(body).starts_with(&format!(
+            "{path} has changed since record {id} submitted it"
+        )),
+        "the changed-manifest refusal changed"
+    );
+
+    // The unchanged file reaches the submit itself, which this fixture
+    // refuses for want of a run authority: the replay adds no path around it.
+    fs::write(&manifest, REPLAYED_MANIFEST).unwrap();
+    let (status, body) = replay(&deck, tokened).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["run_error"]["kind"], "authority_required", "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a refused replay ran");
+}
+
+/// With a run authority the replayed submit is the ordinary coordinated
+/// submit: it answers the submit's own plan, for the record's hosts.
+#[tokio::test]
+async fn a_replayed_submit_answers_the_submit_plan() {
+    let deck = deck_with_authority("replay-submit-plan");
+    let dir = private_fixture_dir("replay-submit-manifest");
+    let manifest = dir.join("sweep.toml");
+    fs::write(&manifest, REPLAYED_MANIFEST).unwrap();
+    let entry = AuditEntry::new(Face::Server, "submit")
+        .on("@work")
+        .argv([manifest.display().to_string()])
+        .digest(Some(token::digest(REPLAYED_MANIFEST)));
+    deck.record(&entry);
+
+    let (status, body) = replay(
+        &deck,
+        serde_json::json!({"record_id": entry.id, "idempotency_token": "again-2", "plan": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body["plan_token"].as_str().is_some(), "{body}");
+    assert!(body["run_id"].as_str().is_some(), "{body}");
+    assert_eq!(body["hosts"].as_array().map(Vec::len), Some(6), "{body}");
+}
+
+/// A submit's run selector, plan token and idempotency token belong
+/// together; a call that separates them is refused before any authority or
+/// manifest is read.
+#[tokio::test]
+async fn a_submit_with_an_unbound_run_selector_or_token_is_refused() {
+    let submit = |extra: serde_json::Value| {
+        let mut body = serde_json::json!({"hosts": "@work", "manifest": REPLAYED_MANIFEST});
+        for (key, value) in extra.as_object().expect("extra fields") {
+            body[key] = value.clone();
+        }
+        call(
+            deck_with_authority("unbound-submit"),
+            post("/api/v1/submit", &body),
+        )
+    };
+    let run_id = "e".repeat(64);
+
+    let (status, body) =
+        submit(serde_json::json!({"idempotency_token": "t", "run_id": run_id})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["run_error"]["kind"], "run_id_not_selectable", "{body}");
+
+    let (status, body) =
+        submit(serde_json::json!({"idempotency_token": "t", "plan_token": "abc"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["run_error"]["kind"], "planned_run_id_required",
+        "{body}"
+    );
+
+    let (status, body) = submit(serde_json::json!({"idempotency_token": ""})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"], "idempotency_token is required and may not be empty",
+        "{body}"
+    );
+}
+
+/// One local host with an audit trail: a one-off transfer here is a real
+/// local rsync, in this process.
+fn local_recording_deck(name: &str) -> (Spacedeck, PathBuf) {
+    let dir = private_fixture_dir(name);
+    let (config, inventory) = Inventory::from_toml("[hosts.local]\nlocal = true\n").unwrap();
+    let deck = Spacedeck::new(
+        config,
+        inventory,
+        SshTransport::new(SshConfigFile::default(), "spacedeck-fixture".to_owned()),
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+    );
+    (deck, dir)
+}
+
+/// `copy` and `fetch` move the named path once the gate lets them through,
+/// answer one row per host, and leave a record each.
+#[tokio::test]
+async fn an_http_copy_and_fetch_move_the_named_path_and_record_it() {
+    let (deck, dir) = local_recording_deck("one-off-transfer");
+    let source = dir.join("payload.txt");
+    fs::write(&source, "one-off payload\n").unwrap();
+    let copied = private_fixture_subdir(&dir, "copied");
+    let fetched = private_fixture_subdir(&dir, "fetched");
+
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/copy",
+            &serde_json::json!({
+                "hosts": "local",
+                "sources": [source.display().to_string()],
+                "destination": format!("{}/", copied.display()),
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["direction"], "push", "{body}");
+    assert_eq!(
+        body["transfers"].as_array().map(Vec::len),
+        Some(1),
+        "{body}"
+    );
+    assert_eq!(body["transfers"][0]["host"], "local", "{body}");
+    assert_eq!(body["transfers"][0]["ok"], true, "{body}");
+    assert_eq!(body["transfers"][0]["exit"], 0, "{body}");
+    assert_eq!(
+        fs::read_to_string(copied.join("payload.txt")).expect("copied payload"),
+        "one-off payload\n"
+    );
+
+    let (status, body) = call(
+        deck,
+        post(
+            "/api/v1/fetch",
+            &serde_json::json!({
+                "hosts": "local",
+                "remote": copied.join("payload.txt").display().to_string(),
+                "into": format!("{}/", fetched.display()),
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["direction"], "pull", "{body}");
+    assert_eq!(body["transfers"][0]["host"], "local", "{body}");
+    assert_eq!(
+        fs::read_to_string(fetched.join("payload.txt")).expect("fetched payload"),
+        "one-off payload\n"
+    );
+
+    let actions: Vec<serde_json::Value> = audit_records(&dir)
+        .into_iter()
+        .map(|record| record["action"].clone())
+        .collect();
+    assert_eq!(actions, ["copy", "fetch"]);
+}
+
+/// A confirmed wake broadcasts from this machine and records itself; a relay
+/// that cannot send refuses the whole wake with nothing sent or recorded.
+///
+/// The address is locally administered and belongs to no machine: the packet
+/// is a UDP broadcast that nothing answers.
+#[tokio::test]
+async fn an_http_wake_broadcasts_from_here_and_refuses_an_unusable_relay() {
+    let dir = private_fixture_dir("wake-send");
+    let audit = dir.join("audit.jsonl");
+    let (config, inventory) = Inventory::from_toml(
+        "[hosts.sleeper]\naddr = \"sleeper.example\"\nmac = \"02:00:00:00:00:01\"\n\n\
+         [hosts.relay]\naddr = \"relay.example\"\n",
+    )
+    .unwrap();
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(CountingTransport {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(audit.clone())),
+        None,
+        None,
+    );
+
+    // The relay answers its capability probe with nothing it can send with.
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/wake",
+            &serde_json::json!({"hosts": "sleeper", "via": "relay"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().is_some_and(|e| e.contains("relay")),
+        "{body}"
+    );
+    assert!(
+        audit_records(&dir).is_empty(),
+        "a refused wake was recorded"
+    );
+
+    let (status, body) = call(
+        deck,
+        post("/api/v1/wake", &serde_json::json!({"hosts": "sleeper"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sent"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(body["sent"][0]["host"], "sleeper", "{body}");
+    assert_eq!(body["relayed"], serde_json::json!([]), "{body}");
+    // Without a relay the wake went out exactly when the local packet did.
+    assert_eq!(body["ok"], body["sent"][0]["sent"], "{body}");
+    assert_eq!(
+        body["sent"][0]["sent"],
+        body["sent"][0]["error"].is_null(),
+        "{body}"
+    );
+    let records = audit_records(&dir);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["action"], "wake", "{}", records[0]);
+    assert_eq!(records[0]["hosts"], serde_json::json!(["sleeper"]));
 }

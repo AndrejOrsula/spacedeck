@@ -10,11 +10,12 @@ use crate::contract::Stream;
 use crate::inventory::Host;
 use crate::jobs::{HostContext, Occupancy};
 use crate::recovery::{CapacityPolicy, GpuRecovery};
-use crate::telemetry::{DiskPathSample, HostSample, Sampler};
+use crate::telemetry::{CacheGeneration, DiskPathSample, HostSample, Sampler};
 use crate::transport::{ExecOutcome, Transport};
 use crate::{launch, recovery, render, telemetry, transport};
 use base64::engine::general_purpose;
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio::time;
 use tokio::time::Instant;
 use ulid::Ulid;
@@ -112,11 +113,7 @@ pub(crate) async fn read(
     let marker = format!("SD_PLACEMENT_{}", Ulid::generate());
     // The script also checks a fresh sample for newly discovered cards, so
     // CPU-only hosts do not run vendor recovery queries.
-    let recover = host.gpus > 0
-        || context.capabilities.gpu_count.is_some_and(|n| n > 0)
-        || cached
-            .as_ref()
-            .is_some_and(|sample| !sample.gpus.is_empty());
+    let recover = needs_recovery(host, context, cached.as_ref());
     let sample_deadline = sampler.filter(|_| fresh).map(Sampler::deadline);
     let disk_paths = measured_disk_paths(disk_paths, context);
     let command = context.wire.render(&script(
@@ -131,11 +128,13 @@ pub(crate) async fn read(
     let sections = {
         let mut ordinary = |sections: &Sections| {
             if fresh && sample.is_none() {
-                let parsed = ordinary_sample(host, Some(sections));
-                if let Some(sampler) = sampler {
-                    sampler.store_placement(host, &parsed, turn.take(), generation.as_ref());
-                }
-                sample = Some(parsed);
+                sample = Some(stored_sample(
+                    host,
+                    Some(sections),
+                    sampler,
+                    &mut turn,
+                    generation.as_ref(),
+                ));
             }
         };
         let sections = run(
@@ -153,46 +152,100 @@ pub(crate) async fn read(
         sections
     };
     if fresh && sample.is_none() {
-        let failed = ordinary_sample(host, None);
-        if let Some(sampler) = sampler {
-            sampler.store_placement(host, &failed, turn.take(), generation.as_ref());
-        }
-        sample = Some(failed);
+        sample = Some(stored_sample(
+            host,
+            None,
+            sampler,
+            &mut turn,
+            generation.as_ref(),
+        ));
     }
     let mut measured = host.clone();
-    measured.gpus = sample.as_ref().filter(|s| !s.gpus.is_empty()).map_or(
+    measured.gpus = measured_gpus(host, context, sample.as_ref());
+    let recovery = placement_recovery(recover, &measured, context, sections.as_ref());
+    let policy = CapacityPolicy::for_host(host, recovery);
+    if let Some(sample) = &mut sample {
+        finish_sample(
+            sample,
+            &policy,
+            sampler.filter(|_| fresh),
+            sections.as_ref(),
+            &disk_paths,
+        )
+        .await;
+    }
+    Read {
+        free: sections.as_ref().and_then(|s| free(host, s, policy)),
+        sample,
+    }
+}
+
+/// Whether the exchange runs GPU recovery: the host has or had cards.
+fn needs_recovery(host: &Host, context: &HostContext, cached: Option<&HostSample>) -> bool {
+    host.gpus > 0
+        || context.capabilities.gpu_count.is_some_and(|n| n > 0)
+        || cached.is_some_and(|sample| !sample.gpus.is_empty())
+}
+
+/// The ordinary sample from `sections`, stored in the sampler's cache when
+/// there is one.
+fn stored_sample(
+    host: &Host,
+    sections: Option<&Sections>,
+    sampler: Option<&Sampler>,
+    turn: &mut Option<OwnedMutexGuard<()>>,
+    generation: Option<&Arc<CacheGeneration>>,
+) -> HostSample {
+    let parsed = ordinary_sample(host, sections);
+    if let Some(sampler) = sampler {
+        sampler.store_placement(host, &parsed, turn.take(), generation);
+    }
+    parsed
+}
+
+/// The GPU count placement measures: the sample's cards when it saw any,
+/// else the larger of the probed and configured counts.
+fn measured_gpus(host: &Host, context: &HostContext, sample: Option<&HostSample>) -> u32 {
+    sample.filter(|s| !s.gpus.is_empty()).map_or(
         context.capabilities.gpu_count.unwrap_or(0).max(host.gpus),
         |s| u32::try_from(s.gpus.len()).unwrap_or(u32::MAX),
-    );
-    let recovery = if recover
-        || measured.gpus > 0
-        || sections
-            .as_ref()
-            .is_some_and(|s| s.contains_key("readiness"))
-    {
-        sections.as_ref().map_or_else(
+    )
+}
+
+/// The host's GPU recovery state from the exchange, or why there is none.
+fn placement_recovery(
+    recover: bool,
+    measured: &Host,
+    context: &HostContext,
+    sections: Option<&Sections>,
+) -> GpuRecovery {
+    if recover || measured.gpus > 0 || sections.is_some_and(|s| s.contains_key("readiness")) {
+        sections.map_or_else(
             || GpuRecovery::unknown("placement recovery exchange did not complete"),
-            |sections| recovery::parse_placement(&measured, sections),
+            |sections| recovery::parse_placement(measured, sections),
         )
     } else if context.capabilities.gpu_tool.is_some() && context.capabilities.gpu_count.is_none() {
         GpuRecovery::unknown("GPU count capability probe did not establish a count")
     } else {
         GpuRecovery::unsupported()
-    };
-    let policy = CapacityPolicy::for_host(host, recovery);
-    if let Some(sample) = &mut sample {
-        sample.capacity_policy = Some(Box::new(policy.clone()));
-        if fresh && let Some(sampler) = sampler {
-            sampler.record_fresh(sample).await;
-        }
-        if !disk_paths.is_empty() {
-            (sample.disk_paths, sample.disk_path_errors) =
-                disk_figures(sections.as_ref(), &disk_paths);
-        }
     }
-    Read {
-        free: sections.as_ref().and_then(|s| free(host, s, policy)),
-        sample,
+}
+
+/// Attaches the capacity policy and disk figures to the returned sample,
+/// recording a fresh one in the ring.
+async fn finish_sample(
+    sample: &mut HostSample,
+    policy: &CapacityPolicy,
+    fresh_sampler: Option<&Sampler>,
+    sections: Option<&Sections>,
+    disk_paths: &[String],
+) {
+    sample.capacity_policy = Some(Box::new(policy.clone()));
+    if let Some(sampler) = fresh_sampler {
+        sampler.record_fresh(sample).await;
+    }
+    if !disk_paths.is_empty() {
+        (sample.disk_paths, sample.disk_path_errors) = disk_figures(sections, disk_paths);
     }
 }
 
@@ -264,38 +317,28 @@ fn disk_script(paths: &[String]) -> String {
 /// measured; anything else is an error naming the path, so that admission
 /// fails closed on it.
 fn parse_disk(stdout: &str, requested: &[String]) -> (Vec<DiskPathSample>, Vec<String>) {
-    let decode = |text: &str| {
-        general_purpose::STANDARD
-            .decode(text.trim())
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-    };
     let mut disks = Vec::new();
     let mut errors = Vec::new();
     for line in stdout.lines() {
         if let Some(value) = line.strip_prefix("disk_path=") {
-            let mut fields = value.split(',');
-            let measured = match (fields.next(), fields.next(), fields.next(), fields.next()) {
-                (Some(path), Some(total), Some(available), None) => {
-                    decode(path).zip(total.parse::<u64>().ok().zip(available.parse::<u64>().ok()))
-                }
-                _ => None,
-            };
-            match measured {
-                Some((path, (total_kb, available_kb))) => disks.push(DiskPathSample {
-                    path,
-                    total_kb,
-                    available_kb,
-                }),
+            match parse_disk_figure(value) {
+                Some(disk) => disks.push(disk),
                 None => errors.push(format!("malformed disk line {line:?}")),
             }
         } else if let Some(value) = line.strip_prefix("disk_path_error=") {
-            match decode(value) {
+            match decode_disk_path(value) {
                 Some(path) => errors.push(format!("no filesystem figure for {path:?}")),
                 None => errors.push(format!("malformed disk line {line:?}")),
             }
         }
     }
+    note_unanswered_paths(requested, &disks, &mut errors);
+    (disks, errors)
+}
+
+/// Adds an error for every requested path the answer neither measured nor
+/// named.
+fn note_unanswered_paths(requested: &[String], disks: &[DiskPathSample], errors: &mut Vec<String>) {
     for path in requested {
         let answered = disks.iter().any(|disk| &disk.path == path)
             || errors
@@ -305,7 +348,30 @@ fn parse_disk(stdout: &str, requested: &[String]) -> (Vec<DiskPathSample>, Vec<S
             errors.push(format!("no filesystem figure for {path:?}"));
         }
     }
-    (disks, errors)
+}
+
+/// A base64 path from [`disk_script`], when it decodes to UTF-8.
+fn decode_disk_path(text: &str) -> Option<String> {
+    general_purpose::STANDARD
+        .decode(text.trim())
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
+/// One `disk_path=` value: the base64 path, total and available KiB.
+fn parse_disk_figure(value: &str) -> Option<DiskPathSample> {
+    let mut fields = value.split(',');
+    let (path, (total_kb, available_kb)) =
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(path), Some(total), Some(available), None) => decode_disk_path(path)
+                .zip(total.parse::<u64>().ok().zip(available.parse::<u64>().ok())),
+            _ => None,
+        }?;
+    Some(DiskPathSample {
+        path,
+        total_kb,
+        available_kb,
+    })
 }
 
 fn ordinary_sample(host: &Host, sections: Option<&Sections>) -> HostSample {
@@ -390,7 +456,7 @@ pub(crate) fn section(script: &mut String, name: &str, body: &str, limit: usize)
 }
 
 pub(crate) fn parse(output: &str, marker: &str) -> Option<Sections> {
-    if !output.ends_with('\n') || output.contains('\0') {
+    if !is_complete_text(output) {
         return None;
     }
     let mut sections = Sections::new();
@@ -406,33 +472,50 @@ pub(crate) fn parse(output: &str, marker: &str) -> Option<Sections> {
         if line == format!("{marker} sample_done") {
             continue;
         }
-        let rest = line.strip_prefix(marker)?.strip_prefix(' ')?;
-        let mut parts = rest.splitn(4, ' ');
-        let name = parts.next()?;
-        let exit = parts.next()?.parse::<i32>().ok()?;
-        if !(0..=255).contains(&exit) {
-            return None;
-        }
-        let truncated = match parts.next()? {
-            "0" => false,
-            "1" => true,
-            _ => return None,
-        };
-        let bytes = general_purpose::STANDARD.decode(parts.next()?).ok()?;
-        let outcome = ExecOutcome {
-            exit: Some(exit),
-            // Match the transport's text decoding. In particular, a vendor
-            // cap may split a UTF-8 scalar; that section must retain its
-            // truncation verdict rather than discard occupancy.
-            stdout: String::from_utf8_lossy(&bytes).into_owned(),
-            truncated,
-            ..ExecOutcome::default()
-        };
+        let (name, outcome) = parse_section_line(line, marker)?;
         if complete || sections.insert(name.to_owned(), outcome).is_some() {
             return None;
         }
     }
     complete.then_some(sections)
+}
+
+/// Whether exchange output ends in a newline and holds no NUL.
+fn is_complete_text(output: &str) -> bool {
+    output.ends_with('\n') && !output.contains('\0')
+}
+
+/// A frame's exit status (0 to 255) and truncation flag (`0` or `1`).
+fn parse_frame_status(exit: &str, truncated: &str) -> Option<(i32, bool)> {
+    let exit = exit.parse::<i32>().ok()?;
+    if !(0..=255).contains(&exit) {
+        return None;
+    }
+    let truncated = match truncated {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    Some((exit, truncated))
+}
+
+/// One `{marker} name exit truncated base64` frame line as its section.
+fn parse_section_line<'a>(line: &'a str, marker: &str) -> Option<(&'a str, ExecOutcome)> {
+    let rest = line.strip_prefix(marker)?.strip_prefix(' ')?;
+    let mut parts = rest.splitn(4, ' ');
+    let name = parts.next()?;
+    let (exit, truncated) = parse_frame_status(parts.next()?, parts.next()?)?;
+    let bytes = general_purpose::STANDARD.decode(parts.next()?).ok()?;
+    let outcome = ExecOutcome {
+        exit: Some(exit),
+        // Match the transport's text decoding. In particular, a vendor
+        // cap may split a UTF-8 scalar; that section must retain its
+        // truncation verdict rather than discard occupancy.
+        stdout: String::from_utf8_lossy(&bytes).into_owned(),
+        truncated,
+        ..ExecOutcome::default()
+    };
+    Some((name, outcome))
 }
 
 /// The optional sample has the sampler's deadline, followed by recovery's

@@ -20,7 +20,7 @@ use super::prepare::prepare_submit;
 use crate::env::CapturedEnvironment;
 use crate::inventory::Limits;
 use crate::manifest::ManifestKind;
-use crate::run::{RunId, RunPermitState, RunRecord};
+use crate::run::{RunAuthorityPin, RunId, RunPermitState, RunRecord};
 use crate::token;
 use crate::token::{
     SubmissionHookPhase, SubmissionRecord, TokenAuthority, TokenIdentity, TokenOwner,
@@ -53,8 +53,31 @@ pub async fn select_coordinated_run(
         .list_runs_with_authority(Some(authority), inventory, manifest_id)
         .await?;
     let run_ids = records.iter().map(|record| record.run_id.clone()).collect();
-    let selected = if let Some(run_id) = run_id {
-        records
+    let selected = choose_catalog_run(&records, manifest_id, run_id)?;
+    let selected_run_id = selected;
+    let selected = client
+        .read_run_with_authority(Some(authority), inventory, manifest_id, &selected_run_id)
+        .await?;
+    verify_selected_run(&selected, authority, &pin, manifest_id, &selected_run_id)?;
+    Ok(SelectedCoordinatedRun {
+        record: selected.record,
+        snapshot: selected.snapshot,
+        run_ids,
+    })
+}
+
+/// Picks the explicitly requested run from the catalog, or its only run.
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the public ResumeError layout while retaining typed selection failures"
+)]
+fn choose_catalog_run(
+    records: &[RunRecord],
+    manifest_id: &str,
+    run_id: Option<&RunId>,
+) -> Result<RunId, ResumeError> {
+    if let Some(run_id) = run_id {
+        return Ok(records
             .iter()
             .find(|record| &record.run_id == run_id)
             .ok_or_else(|| ResumeError::UnknownRun {
@@ -62,27 +85,33 @@ pub async fn select_coordinated_run(
                 run_id: run_id.clone(),
             })?
             .run_id
-            .clone()
-    } else {
-        match records.as_slice() {
-            [] => {
-                return Err(ResumeError::LegacyPlacementRefused {
-                    name: manifest_id.to_owned(),
-                });
-            }
-            [record] => record.run_id.clone(),
-            many => {
-                return Err(ResumeError::AmbiguousRuns {
-                    name: manifest_id.to_owned(),
-                    run_ids: many.iter().map(|record| record.run_id.clone()).collect(),
-                });
-            }
-        }
-    };
-    let selected_run_id = selected;
-    let selected = client
-        .read_run_with_authority(Some(authority), inventory, manifest_id, &selected_run_id)
-        .await?;
+            .clone());
+    }
+    match records {
+        [] => Err(ResumeError::LegacyPlacementRefused {
+            name: manifest_id.to_owned(),
+        }),
+        [record] => Ok(record.run_id.clone()),
+        many => Err(ResumeError::AmbiguousRuns {
+            name: manifest_id.to_owned(),
+            run_ids: many.iter().map(|record| record.run_id.clone()).collect(),
+        }),
+    }
+}
+
+/// Requires the read run to be valid, pinned to the authority measured now,
+/// and to be exactly the selected run with its own immutable snapshot.
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the public ResumeError layout while retaining typed selection failures"
+)]
+fn verify_selected_run(
+    selected: &run::CoordinatedRun,
+    authority: &TokenAuthority,
+    pin: &RunAuthorityPin,
+    manifest_id: &str,
+    selected_run_id: &RunId,
+) -> Result<(), ResumeError> {
     selected
         .record
         .validate()
@@ -90,14 +119,14 @@ pub async fn select_coordinated_run(
             host: authority.locator.clone(),
             detail: error.to_string(),
         })?;
-    if selected.record.authority != pin {
+    if selected.record.authority != *pin {
         return Err(ResumeError::Stored {
             host: authority.locator.clone(),
             detail: "the run authority pin changed since the run was created".to_owned(),
         });
     }
     if selected.record.manifest_id != manifest_id
-        || selected.record.run_id != selected_run_id
+        || selected.record.run_id != *selected_run_id
         || run::run_snapshot_digest(&selected.snapshot) != selected.record.snapshot_digest
     {
         return Err(ResumeError::Stored {
@@ -106,11 +135,7 @@ pub async fn select_coordinated_run(
                 .to_owned(),
         });
     }
-    Ok(SelectedCoordinatedRun {
-        record: selected.record,
-        snapshot: selected.snapshot,
-        run_ids,
-    })
+    Ok(())
 }
 
 /// Discovers remaining matrix work from one selected run's immutable snapshot.
@@ -151,33 +176,11 @@ pub async fn find_coordinated_resumption(
         select_coordinated_run(client, authority, inventory, manifest_id, run_id).await?;
     let run_id = selected.record.run_id.clone();
     let catalog_run_ids = selected.run_ids.clone();
-    if selected.record.kind != ManifestKind::Matrix {
-        return Err(ResumeError::Stored {
-            host: authority.locator.clone(),
-            detail: "selected run is a gang; matrix resume cannot place it".to_owned(),
-        });
-    }
-    let caller_cap = max_parallel.unwrap_or(selected.record.options.max_parallel);
-    if caller_cap > selected.record.options.max_parallel {
-        return Err(ResumeError::RunCapIncrease {
-            run_id,
-            persisted: selected.record.options.max_parallel,
-            requested: caller_cap,
-        });
-    }
+    let caller_cap = matrix_resume_cap(&selected.record, authority, max_parallel)?;
 
     let original_hosts =
         selected_run_candidates(client, inventory, &selected.record, narrowed.as_ref()).await?;
-    let authority_host = authority
-        .host(inventory)
-        .map_err(JobClientError::Authority)?;
-    let mut search_hosts = original_hosts.clone();
-    if !search_hosts
-        .iter()
-        .any(|host| host.name == authority_host.name)
-    {
-        search_hosts.push(authority_host.clone());
-    }
+    let search_hosts = with_authority_host(&original_hosts, authority, inventory)?;
     let text = str::from_utf8(&selected.snapshot).map_err(|error| ResumeError::Stored {
         host: authority.locator.clone(),
         detail: format!("the immutable run snapshot is not UTF-8 TOML: {error}"),
@@ -219,6 +222,57 @@ pub async fn find_coordinated_resumption(
         inner,
         limits: limits.clone(),
     })
+}
+
+/// The caller's cap for resuming a matrix run, refusing a gang run and a
+/// cap above the persisted one.
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the public ResumeError layout while retaining typed resume refusals"
+)]
+fn matrix_resume_cap(
+    record: &RunRecord,
+    authority: &TokenAuthority,
+    max_parallel: Option<usize>,
+) -> Result<usize, ResumeError> {
+    if record.kind != ManifestKind::Matrix {
+        return Err(ResumeError::Stored {
+            host: authority.locator.clone(),
+            detail: "selected run is a gang; matrix resume cannot place it".to_owned(),
+        });
+    }
+    let caller_cap = max_parallel.unwrap_or(record.options.max_parallel);
+    if caller_cap > record.options.max_parallel {
+        return Err(ResumeError::RunCapIncrease {
+            run_id: record.run_id.clone(),
+            persisted: record.options.max_parallel,
+            requested: caller_cap,
+        });
+    }
+    Ok(caller_cap)
+}
+
+/// The run's candidate hosts plus the authority host, if it is not one.
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the public ResumeError layout while retaining typed resume refusals"
+)]
+fn with_authority_host(
+    original_hosts: &[Host],
+    authority: &TokenAuthority,
+    inventory: &[Host],
+) -> Result<Vec<Host>, ResumeError> {
+    let authority_host = authority
+        .host(inventory)
+        .map_err(JobClientError::Authority)?;
+    let mut search_hosts = original_hosts.to_vec();
+    if !search_hosts
+        .iter()
+        .any(|host| host.name == authority_host.name)
+    {
+        search_hosts.push(authority_host.clone());
+    }
+    Ok(search_hosts)
 }
 
 pub(super) async fn selected_run_candidates(

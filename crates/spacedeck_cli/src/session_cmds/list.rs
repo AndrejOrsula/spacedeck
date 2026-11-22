@@ -98,69 +98,106 @@ pub async fn list(
     if cli.json {
         println!(
             "{}",
-            serde_json::json!({
-                "schema": contract::SCHEMA,
-                // The body agrees with the exit code, as `jobs` and the
-                // `Envelope` verbs do: no host answered is not an
-                // empty, complete listing.
-                "ok": code == ExitCode::Success,
-                "command": "sessions",
-                "results": rows.iter().map(|(host, s)| serde_json::json!({
-                    "host": host,
-                    "backend": s.backend.as_str(),
-                    "name": s.name,
-                    "created_unix": s.created_unix,
-                    "attached": s.attached,
-                    "windows": s.windows,
-                    "exited": s.exited,
-                })).collect::<Vec<_>>(),
-                "summary": {
-                    "total": rows.len(),
-                    "exited_hidden": if args.all { 0 } else { hidden },
-                    "unreachable": unreachable,
-                },
-            })
+            sessions_json(&rows, code, args.all, hidden, unreachable)
         );
     } else {
-        // As for `jobs`: when no host answered there is no empty listing to
-        // report, only the unreachable line below.
-        if rows.is_empty() && code == ExitCode::Success {
-            // Saying a bare "no sessions" to somebody who has just left a
-            // zellij session behind is telling them the wrong thing: the
-            // sessions are there, they have exited, and the flag that shows
-            // them has to be named where the absence is reported.
-            if hidden > 0 && !args.all {
-                println!("no live sessions ({hidden} exited; --all shows them)");
-            } else {
-                println!("no sessions");
-            }
-        }
-        for (host, s) in &rows {
-            // An exited session is listed by zellij so it can be resurrected.
-            // Printing it the same as a live one is how a fleet looks busy
-            // when it is idle.
-            let state = if s.exited {
-                "exited"
-            } else if s.attached {
-                "attached"
-            } else {
-                "detached"
-            };
-            let windows = s.windows.map_or_else(|| "-".to_owned(), |n| n.to_string());
-            // Padded as one field. Padding only the session name left the
-            // columns ragged, because the host in front of it varies in width.
-            let target = format!("{host}/{}", s.name);
-            println!(
-                "{target:<32}  {:<7}  {state:<8}  {windows:>3} window(s)",
-                s.backend.as_str()
-            );
-        }
-        if hidden > 0 && !args.all && !rows.is_empty() {
-            eprintln!("{hidden} exited session(s) hidden; --all shows them");
-        }
-        if unreachable > 0 {
-            eprintln!("{unreachable} host(s) unreachable; their sessions are not listed");
-        }
+        print_sessions(&rows, code, args.all, hidden, unreachable);
     }
     Ok(code)
+}
+
+/// The `--json` answer to `sessions`.
+fn sessions_json(
+    rows: &[(String, Session)],
+    code: ExitCode,
+    all: bool,
+    hidden: usize,
+    unreachable: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema": contract::SCHEMA,
+        // The body agrees with the exit code, as `jobs` and the
+        // `Envelope` verbs do: no host answered is not an
+        // empty, complete listing.
+        "ok": code == ExitCode::Success,
+        "command": "sessions",
+        "results": rows.iter().map(|(host, s)| serde_json::json!({
+            "host": host,
+            "backend": s.backend.as_str(),
+            "name": s.name,
+            "created_unix": s.created_unix,
+            "attached": s.attached,
+            "windows": s.windows,
+            "exited": s.exited,
+        })).collect::<Vec<_>>(),
+        "summary": {
+            "total": rows.len(),
+            "exited_hidden": if all { 0 } else { hidden },
+            "unreachable": unreachable,
+        },
+    })
+}
+
+/// The human `sessions` listing, with what it left out on stderr.
+fn print_sessions(
+    rows: &[(String, Session)],
+    code: ExitCode,
+    all: bool,
+    hidden: usize,
+    unreachable: usize,
+) {
+    // As for `jobs`: when no host answered there is no empty listing to
+    // report, only the unreachable line below.
+    if rows.is_empty() && code == ExitCode::Success {
+        println!("{}", no_sessions_line(hidden, all));
+    }
+    for (host, s) in rows {
+        println!("{}", session_row(host, s));
+    }
+    print_sessions_footer(rows.is_empty(), all, hidden, unreachable);
+}
+
+/// What `sessions` says when it lists nothing from hosts that answered.
+pub(super) fn no_sessions_line(hidden: usize, all: bool) -> String {
+    // Saying a bare "no sessions" to somebody who has just left a
+    // zellij session behind is telling them the wrong thing: the
+    // sessions are there, they have exited, and the flag that shows
+    // them has to be named where the absence is reported.
+    if hidden > 0 && !all {
+        format!("no live sessions ({hidden} exited; --all shows them)")
+    } else {
+        "no sessions".to_owned()
+    }
+}
+
+/// One `sessions` row: target, backend, state and window count.
+pub(super) fn session_row(host: &str, s: &Session) -> String {
+    // An exited session is listed by zellij so it can be resurrected.
+    // Printing it the same as a live one is how a fleet looks busy
+    // when it is idle.
+    let state = if s.exited {
+        "exited"
+    } else if s.attached {
+        "attached"
+    } else {
+        "detached"
+    };
+    let windows = s.windows.map_or_else(|| "-".to_owned(), |n| n.to_string());
+    // Padded as one field. Padding only the session name left the
+    // columns ragged, because the host in front of it varies in width.
+    let target = format!("{host}/{}", s.name);
+    format!(
+        "{target:<32}  {:<7}  {state:<8}  {windows:>3} window(s)",
+        s.backend.as_str()
+    )
+}
+
+/// The stderr lines naming the sessions and hosts a listing left out.
+fn print_sessions_footer(listed_none: bool, all: bool, hidden: usize, unreachable: usize) {
+    if hidden > 0 && !all && !listed_none {
+        eprintln!("{hidden} exited session(s) hidden; --all shows them");
+    }
+    if unreachable > 0 {
+        eprintln!("{unreachable} host(s) unreachable; their sessions are not listed");
+    }
 }

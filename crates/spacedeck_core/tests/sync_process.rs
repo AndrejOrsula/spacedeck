@@ -287,6 +287,30 @@ async fn aggregate_sync_output_is_bounded_in_transfer_order() {
     fs::remove_dir_all(dir).ok();
 }
 
+/// Two transfers into the same destination on one host never overlap: the
+/// second starts only after the first has finished, whatever the requested
+/// concurrency, and outcomes keep transfer order.
+#[tokio::test]
+async fn colliding_destinations_run_one_after_another() {
+    let dir = scratch("serial-collision");
+    let log = dir.join("order");
+    let transfers = vec![
+        shell_transfer(format!(
+            "sleep 0.3; printf a >> {}; printf first",
+            quote(&log)
+        )),
+        shell_transfer(format!("printf b >> {}; printf second", quote(&log))),
+    ];
+    assert!(!sync::can_run_concurrently(&transfers));
+    let outcomes = sync::execute_all(&transfers, &[], 4)
+        .await
+        .expect("serial transfers");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "ab");
+    let stdout: Vec<&str> = outcomes.iter().map(|o| o.stdout.as_str()).collect();
+    assert_eq!(stdout, ["first", "second"]);
+    fs::remove_dir_all(dir).ok();
+}
+
 #[tokio::test]
 async fn dry_run_does_not_create_a_pull_destination() {
     let dir = scratch("dry-run-destination");

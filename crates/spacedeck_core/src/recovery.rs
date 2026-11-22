@@ -228,17 +228,8 @@ pub async fn probe(transport: &dyn Transport, host: &Host) -> GpuRecovery {
 
 #[cfg(feature = "system")]
 async fn probe_inner(transport: &dyn Transport, host: &Host) -> GpuRecovery {
-    let readiness_command = capability::bootstrap_wire_command(READINESS_COMMAND);
-    let readiness = match run(transport, host, &readiness_command).await {
-        Ok(outcome) if !outcome.truncated && outcome.exit == Some(0) => outcome,
-        Ok(_) => return GpuRecovery::unknown("GPU recovery probe readiness failed"),
-        Err(()) => return GpuRecovery::unknown("GPU recovery probe transport failed"),
-    };
-
-    match readiness.stdout.trim() {
-        "absent" => return GpuRecovery::unsupported(),
-        "ready" => {}
-        _ => return GpuRecovery::unknown("numeric target timeout is unavailable"),
+    if let Some(verdict) = probe_readiness(transport, host).await {
+        return verdict;
     }
 
     let Some(help) = run_target(transport, host, "--help-query-gpu").await else {
@@ -270,6 +261,30 @@ async fn probe_inner(transport: &dyn Transport, host: &Host) -> GpuRecovery {
     };
 
     parse_csv_observation(host, fields, &values)
+}
+
+/// Runs the readiness check; `None` when the target is ready for the queries.
+#[cfg(feature = "system")]
+async fn probe_readiness(transport: &dyn Transport, host: &Host) -> Option<GpuRecovery> {
+    let readiness_command = capability::bootstrap_wire_command(READINESS_COMMAND);
+    let readiness = match run(transport, host, &readiness_command).await {
+        Ok(outcome) if !outcome.truncated && outcome.exit == Some(0) => outcome,
+        Ok(_) => return Some(GpuRecovery::unknown("GPU recovery probe readiness failed")),
+        Err(()) => return Some(GpuRecovery::unknown("GPU recovery probe transport failed")),
+    };
+    readiness_verdict(&readiness.stdout)
+}
+
+/// The readiness answer's verdict; `None` when the target said `ready`.
+#[cfg(feature = "system")]
+fn readiness_verdict(stdout: &str) -> Option<GpuRecovery> {
+    match stdout.trim() {
+        "absent" => Some(GpuRecovery::unsupported()),
+        "ready" => None,
+        _ => Some(GpuRecovery::unknown(
+            "numeric target timeout is unavailable",
+        )),
+    }
 }
 
 #[cfg(feature = "system")]
@@ -461,41 +476,12 @@ sd_recovery
 
 #[cfg(feature = "system")]
 pub(crate) fn parse_placement(host: &Host, sections: &Sections) -> GpuRecovery {
-    let Some(readiness) = sections.get("readiness") else {
-        return GpuRecovery::unknown("GPU recovery probe readiness failed");
-    };
-    if readiness.truncated || readiness.exit != Some(0) {
-        return GpuRecovery::unknown("GPU recovery probe readiness failed");
+    if let Some(verdict) = placement_readiness(sections) {
+        return verdict;
     }
-    match readiness.stdout.trim() {
-        "absent" => return GpuRecovery::unsupported(),
-        "ready" => {}
-        _ => return GpuRecovery::unknown("numeric target timeout is unavailable"),
-    }
-    let Some(help) = sections.get("help") else {
-        return GpuRecovery::unknown("GPU recovery help query failed");
-    };
-    if help.truncated {
-        return GpuRecovery::unknown("GPU recovery help query was truncated");
-    }
-    let fields = if help.exit == Some(0) {
-        let Some(fields) = select_recovery_fields(&help.stdout) else {
-            return GpuRecovery::unknown("GPU recovery help output was malformed");
-        };
-        let Some(selected) = sections.get("fields") else {
-            return GpuRecovery::unknown("GPU recovery field selection was missing");
-        };
-        if selected.exit != Some(0)
-            || selected.truncated
-            || selected.stdout != format!("{}\n", fields.join(","))
-        {
-            return GpuRecovery::unknown("GPU recovery field selection disagreed");
-        }
-        fields
-    } else if target_wrapper_failed(help.exit) {
-        return GpuRecovery::unknown("GPU recovery help query failed");
-    } else {
-        Vec::new()
+    let fields = match placement_fields(sections) {
+        Ok(fields) => fields,
+        Err(verdict) => return verdict,
     };
     if fields.is_empty() {
         sections.get("fallback").map_or_else(
@@ -507,6 +493,56 @@ pub(crate) fn parse_placement(host: &Host, sections: &Sections) -> GpuRecovery {
             || GpuRecovery::unknown("GPU recovery query failed"),
             |outcome| parse_csv_observation(host, fields, outcome),
         )
+    }
+}
+
+/// The placement frame's readiness verdict; `None` when the target is ready.
+#[cfg(feature = "system")]
+fn placement_readiness(sections: &Sections) -> Option<GpuRecovery> {
+    let Some(readiness) = sections.get("readiness") else {
+        return Some(GpuRecovery::unknown("GPU recovery probe readiness failed"));
+    };
+    if readiness.truncated || readiness.exit != Some(0) {
+        return Some(GpuRecovery::unknown("GPU recovery probe readiness failed"));
+    }
+    readiness_verdict(&readiness.stdout)
+}
+
+/// The CSV fields the placement frame queried, empty for the fallback query.
+#[cfg(feature = "system")]
+fn placement_fields(sections: &Sections) -> Result<Vec<String>, GpuRecovery> {
+    let Some(help) = sections.get("help") else {
+        return Err(GpuRecovery::unknown("GPU recovery help query failed"));
+    };
+    if help.truncated {
+        return Err(GpuRecovery::unknown(
+            "GPU recovery help query was truncated",
+        ));
+    }
+    if help.exit == Some(0) {
+        let Some(fields) = select_recovery_fields(&help.stdout) else {
+            return Err(GpuRecovery::unknown(
+                "GPU recovery help output was malformed",
+            ));
+        };
+        let Some(selected) = sections.get("fields") else {
+            return Err(GpuRecovery::unknown(
+                "GPU recovery field selection was missing",
+            ));
+        };
+        if selected.exit != Some(0)
+            || selected.truncated
+            || selected.stdout != format!("{}\n", fields.join(","))
+        {
+            return Err(GpuRecovery::unknown(
+                "GPU recovery field selection disagreed",
+            ));
+        }
+        Ok(fields)
+    } else if target_wrapper_failed(help.exit) {
+        Err(GpuRecovery::unknown("GPU recovery help query failed"))
+    } else {
+        Ok(Vec::new())
     }
 }
 

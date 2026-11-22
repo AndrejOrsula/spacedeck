@@ -120,25 +120,41 @@ fn run_one_at(doc: &dyn GeneratedDoc, mode: Mode, root: &Path) -> Result<Outcome
     let wanted = normalise_final_newline(&splice(doc, &existing, &content)?);
 
     if mode == Mode::DryRun {
-        println!("===== {} =====", doc.path());
-        print!("{content}");
-        if !content.ends_with('\n') {
-            println!();
-        }
+        print_dry_run(doc, &content);
         return Ok(Outcome::Printed);
     }
 
+    settle(doc, mode, &path, &existing, &wanted)
+}
+
+/// Prints one page's generated region under a header naming the page.
+fn print_dry_run(doc: &dyn GeneratedDoc, content: &str) {
+    println!("===== {} =====", doc.path());
+    print!("{content}");
+    if !content.ends_with('\n') {
+        println!();
+    }
+}
+
+/// Writes or checks the page at `path` once `wanted` is known to differ or not.
+fn settle(
+    doc: &dyn GeneratedDoc,
+    mode: Mode,
+    path: &Path,
+    existing: &str,
+    wanted: &str,
+) -> Result<Outcome> {
     if existing == wanted {
         return Ok(Outcome::Unchanged);
     }
     match mode {
         Mode::Write => {
-            fs::write(&path, &wanted).map_err(|io| Error::io(doc.path(), io))?;
+            fs::write(path, wanted).map_err(|io| Error::io(doc.path(), io))?;
             Ok(Outcome::Updated)
         }
         Mode::Check => Err(Error::Drift {
             path: doc.path().to_owned(),
-            first_difference: first_difference(&existing, &wanted),
+            first_difference: first_difference(existing, wanted),
         }),
         Mode::DryRun => unreachable_dry_run(),
     }
@@ -285,4 +301,4 @@ fn first_difference(existing: &str, wanted: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "generated_doc_tests.rs"]
-mod tests;
+pub(crate) mod tests;

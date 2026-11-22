@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::super::{JobClient, JobClientError};
+use super::super::{HostContext, JobClient, JobClientError};
 use super::{AUTHORITY_DURABILITY_HELPER, AUTHORITY_DURABILITY_MARKER, authority_operation_error};
 use crate::inventory::Host;
 use crate::job::StateRoot;
@@ -153,24 +153,9 @@ impl JobClient<'_> {
             .authority_context(authority, inventory)
             .await
             .map_err(|error| authority_operation_error(error, &authority.locator))?;
-        if context.capabilities.tools.get("python3") != Some(&true) {
-            return Err(JobClientError::SubmissionRecordUnavailable {
-                host: host.name.clone(),
-                message: "target capability probe did not report has_python3=yes; refusing durable record publication".to_owned(),
-            });
-        }
+        require_record_publication_capability(host, &context)?;
         let stdin = submission_record_stdin_payload(&bytes);
-        let expected_digest = match expected {
-            Some(expected) => Some(token::submission_record_digest(
-                &expected
-                    .encode()
-                    .map_err(|error| JobClientError::SubmissionRecordProtocol {
-                        host: authority.locator.clone(),
-                        message: error.to_string(),
-                    })?,
-            )),
-            None => None,
-        };
+        let expected_digest = expected_record_digest(authority, expected)?;
         let out = match self
             .exec(
                 host,
@@ -593,28 +578,45 @@ fn submission_record_read_script(
     s
 }
 
+/// Refuses durable record publication on a target whose fresh probe did not
+/// report `python3`.
+fn require_record_publication_capability(
+    host: &Host,
+    context: &HostContext,
+) -> Result<(), JobClientError> {
+    if context.capabilities.tools.get("python3") != Some(&true) {
+        return Err(JobClientError::SubmissionRecordUnavailable {
+            host: host.name.clone(),
+            message: "target capability probe did not report has_python3=yes; refusing durable record publication".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Digests the record a compare-and-swap expects, if any.
+fn expected_record_digest(
+    authority: &TokenAuthority,
+    expected: Option<&SubmissionRecord>,
+) -> Result<Option<String>, JobClientError> {
+    Ok(match expected {
+        Some(expected) => Some(token::submission_record_digest(
+            &expected
+                .encode()
+                .map_err(|error| JobClientError::SubmissionRecordProtocol {
+                    host: authority.locator.clone(),
+                    message: error.to_string(),
+                })?,
+        )),
+        None => None,
+    })
+}
+
 fn parse_submission_record_store_response(
     stdout: &str,
     host: &Host,
     expected: &str,
 ) -> Result<(), JobClientError> {
-    let mut fields = BTreeMap::<&str, &str>::new();
-    for line in stdout.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(JobClientError::SubmissionRecordProtocol {
-                host: host.name.clone(),
-                message: "record store response had a malformed line".to_owned(),
-            });
-        };
-        if !matches!(key, "result" | "reason" | "expected" | "actual")
-            || fields.insert(key, value).is_some()
-        {
-            return Err(JobClientError::SubmissionRecordProtocol {
-                host: host.name.clone(),
-                message: "record store response had a duplicate or unknown field".to_owned(),
-            });
-        }
-    }
+    let fields = read_submission_record_store_fields(stdout, host)?;
     let Some(result) = fields.get("result").copied() else {
         return Err(JobClientError::SubmissionRecordProtocol {
             host: host.name.clone(),
@@ -635,37 +637,72 @@ fn parse_submission_record_store_response(
             })
         }
         "cas_mismatch" if fields.len() == 3 => {
-            let Some(found_expected) = fields.get("expected").copied() else {
-                return Err(JobClientError::SubmissionRecordProtocol {
-                    host: host.name.clone(),
-                    message: "record CAS response had no expected digest".to_owned(),
-                });
-            };
-            let Some(actual) = fields.get("actual").copied() else {
-                return Err(JobClientError::SubmissionRecordProtocol {
-                    host: host.name.clone(),
-                    message: "record CAS response had no actual digest".to_owned(),
-                });
-            };
-            if found_expected != expected
-                || actual != "absent"
-                    && (actual.len() != 64 || !actual.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            {
-                return Err(JobClientError::SubmissionRecordProtocol {
-                    host: host.name.clone(),
-                    message: "record CAS response carried an invalid digest".to_owned(),
-                });
-            }
-            Err(JobClientError::SubmissionRecordConflict {
-                host: host.name.clone(),
-                expected: found_expected.to_owned(),
-                actual: actual.to_owned(),
-            })
+            Err(submission_record_cas_mismatch(&fields, host, expected))
         }
         _ => Err(JobClientError::SubmissionRecordProtocol {
             host: host.name.clone(),
             message: "record store response was malformed or incomplete".to_owned(),
         }),
+    }
+}
+
+/// Reads the known, unique `key=value` fields of a record store response.
+fn read_submission_record_store_fields<'a>(
+    stdout: &'a str,
+    host: &Host,
+) -> Result<BTreeMap<&'a str, &'a str>, JobClientError> {
+    let mut fields = BTreeMap::<&str, &str>::new();
+    for line in stdout.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(JobClientError::SubmissionRecordProtocol {
+                host: host.name.clone(),
+                message: "record store response had a malformed line".to_owned(),
+            });
+        };
+        if !matches!(key, "result" | "reason" | "expected" | "actual")
+            || fields.insert(key, value).is_some()
+        {
+            return Err(JobClientError::SubmissionRecordProtocol {
+                host: host.name.clone(),
+                message: "record store response had a duplicate or unknown field".to_owned(),
+            });
+        }
+    }
+    Ok(fields)
+}
+
+/// The error a `cas_mismatch` answer stands for: a typed conflict when both
+/// digests are well formed, otherwise a protocol error.
+fn submission_record_cas_mismatch(
+    fields: &BTreeMap<&str, &str>,
+    host: &Host,
+    expected: &str,
+) -> JobClientError {
+    let Some(found_expected) = fields.get("expected").copied() else {
+        return JobClientError::SubmissionRecordProtocol {
+            host: host.name.clone(),
+            message: "record CAS response had no expected digest".to_owned(),
+        };
+    };
+    let Some(actual) = fields.get("actual").copied() else {
+        return JobClientError::SubmissionRecordProtocol {
+            host: host.name.clone(),
+            message: "record CAS response had no actual digest".to_owned(),
+        };
+    };
+    if found_expected != expected
+        || actual != "absent"
+            && (actual.len() != 64 || !actual.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return JobClientError::SubmissionRecordProtocol {
+            host: host.name.clone(),
+            message: "record CAS response carried an invalid digest".to_owned(),
+        };
+    }
+    JobClientError::SubmissionRecordConflict {
+        host: host.name.clone(),
+        expected: found_expected.to_owned(),
+        actual: actual.to_owned(),
     }
 }
 

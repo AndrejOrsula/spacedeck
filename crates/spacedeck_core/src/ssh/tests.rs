@@ -3,7 +3,7 @@
 use super::{
     Host, HostKeyPolicy, JumpSpec, KeyVerdict, KnownHostsAnswer, ResolutionCache,
     SSH_INCLUDE_MAX_BYTES, SSH_INCLUDE_MAX_DEPTH, SshConfigError, SshConfigFile, SshTransport,
-    TransportError, UTF8_PENDING_MAX_BYTES, Utf8Forwarder,
+    TransportError, UTF8_PENDING_MAX_BYTES, Utf8Forwarder, tokenize_line,
 };
 use crate::capability::{Capabilities, JobSupport};
 use crate::contract::Stream;
@@ -25,6 +25,10 @@ use std::{env, fs, process, slice, time};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::{task, time as tokio_time};
+
+#[cfg(unix)]
+#[path = "tests/loopback.rs"]
+mod loopback;
 
 async fn collect_chunks(mut receiver: mpsc::Receiver<Chunk>) -> Vec<Chunk> {
     let mut chunks = Vec::new();
@@ -2451,4 +2455,63 @@ fn resolution_cache_tracks_configuration_and_default_user_changes() {
     assert_eq!(restored.hostname, "first.example");
     assert_eq!(restored.port, 2222);
     assert_eq!(restored.user, "alice");
+}
+
+/// A `#` begins a comment only where a word could begin: before any word
+/// character, or right after an empty quoted word, never inside a word.
+#[test]
+fn a_hash_starts_a_comment_only_where_a_word_could_begin() {
+    let words = |line: &str| tokenize_line(line).unwrap();
+    assert_eq!(words("User a#b"), ["User", "a#b"]);
+    assert_eq!(words("User a #b"), ["User", "a"]);
+    assert_eq!(words("User \"\"#b"), ["User", ""]);
+    assert!(words("  # note").is_empty());
+}
+
+/// An unsupported `Match` is unresolved only when it sets something and may
+/// apply to the target being resolved.
+#[test]
+fn an_unsupported_match_is_unresolved_only_where_it_may_change_the_connection() {
+    let cfg = SshConfigFile::parse("Match exec \"x\"\nMatch host other exec \"x\"\n  User u\n");
+    let target = cfg.resolve("target", "default");
+    assert!(target.unresolved.is_empty(), "{target:?}");
+    let other = cfg.resolve("other", "default");
+    assert_eq!(other.unresolved.len(), 1, "{other:?}");
+    assert!(
+        other.unresolved[0].contains("unsupported Match condition"),
+        "{other:?}"
+    );
+}
+
+/// A lenient load keeps reading past a broken include, but every target it
+/// resolves carries that failure as unresolved, so a connection refuses it.
+#[test]
+fn a_lenient_load_leaves_each_include_failure_unresolved() {
+    let dir = temp_config_dir("lenient-unresolved");
+    let root = dir.join("config");
+    fs::write(&root, "Include nothere\nHost target\n  User kept\n").unwrap();
+    let cfg = SshConfigFile::load_lenient(&root).unwrap();
+    let target = cfg.resolve("target", "default");
+    assert_eq!(target.user, "kept");
+    assert_eq!(target.unresolved.len(), 1, "{target:?}");
+    assert!(target.unresolved[0].contains("nothere"), "{target:?}");
+    assert!(cfg.resolve_checked("target", "default").is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Only a missing or non-directory wildcard directory is an empty include;
+/// any other failure to read it is refused with the directory it names.
+#[test]
+fn a_wildcard_directory_that_cannot_be_read_is_refused() {
+    let dir = temp_config_dir("glob-unreadable");
+    let root = dir.join("config");
+    let long = "d".repeat(300);
+    fs::write(&root, format!("Include {long}/*.conf\nHost target\n")).unwrap();
+    let error = SshConfigFile::load_result(&root)
+        .expect_err("an unreadable wildcard directory is not an empty include");
+    assert!(
+        matches!(&error, SshConfigError::Io { path, .. } if path.ends_with(&long)),
+        "{error:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

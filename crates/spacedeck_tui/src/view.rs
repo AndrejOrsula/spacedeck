@@ -487,63 +487,114 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
     let hint = "enter: detail  s: ssh  u: fold  W: wake  i: idle  ?: keys";
     let visible = app.visible_hosts();
     if visible.is_empty() {
-        let message = if let Some(error) = app.load_errors.get(&View::Fleet) {
-            format!("could not read the fleet: {error}")
-        } else if app.hosts.is_empty()
-            && !app.fleet_loaded
-            && app.expected_hosts.iter().any(|host| {
-                app.filter.is_empty() || host.to_lowercase().contains(&app.filter.to_lowercase())
-            })
-        {
-            // The inventory is known before any host has answered, so the
-            // first frame lists it instead of an empty grid that stays empty
-            // for the slowest host's whole connect timeout.
-            draw_probing(frame, area, app, hint);
-            return;
-        } else if app.hosts.is_empty() {
-            no_answer_yet(app, "no hosts sampled yet")
-        } else if app.gpus_only {
-            "no host in this fleet has a GPU — g shows every host again".to_owned()
-        } else {
-            "nothing matches this filter — esc clears it".to_owned()
-        };
-        frame.render_widget(
-            placeholder_titled(&title_for("Fleet", app, hint), &message),
-            area,
-        );
+        draw_fleet_empty(frame, area, app, hint);
         return;
     }
     let selected_host = visible
         .get(app.host_cursor)
         .map(|sample| sample.host.as_str());
     let groups = fleet_groups(app, &visible);
-    // Columns fall away from the right as the terminal narrows, and the host
-    // name is the last thing to shrink: a phone showing `no` for every host
-    // name while the GPU column kept nineteen blank cells was unreadable.
-    let inner = area.width.saturating_sub(2);
-    let show_trend = inner >= 88;
-    let show_gpu = inner >= 64;
-    let show_usage = inner >= 52;
-    // Job support needs eleven cells for the full word `unsupported`. Keep
-    // it beside reachability on a wide table; the selected-host footer below
-    // carries the same fact on a phone where the host name has priority.
-    let show_job_support = inner >= 96;
-    // The other columns' share, so the host column gets what is left and cuts
-    // its label visibly instead of the table squeezing it without a mark.
-    let others = 11
-        + 5
-        + 2
-        + if show_usage { 26 } else { 0 }
-        + if show_gpu { 11 } else { 0 }
-        + if show_trend {
-            ring::TREND_POINTS + 9
-        } else {
-            0
-        }
-        + if show_job_support { 12 } else { 0 }
-        + if app.show_free { 17 } else { 0 };
-    let room = usize::from(inner).saturating_sub(others).max(8);
-    let label_width = groups
+    let columns = FleetColumns {
+        inner: area.width.saturating_sub(2),
+        free: app.show_free,
+    };
+    let room = usize::from(columns.inner)
+        .saturating_sub(columns.others())
+        .max(8);
+    let label_width = fleet_label_width(&groups, room);
+    let rows: Vec<Row> = groups
+        .iter()
+        .map(|group| fleet_row(app, &palette, group, columns, label_width, selected_host))
+        .collect();
+    let (widths, header_cells) = fleet_header(columns, label_width);
+    let title = fleet_title(app, hint, &groups, selected_host);
+    let table = Table::new(rows, widths)
+        .header(Row::new(header_cells).style(header()))
+        .block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(table, area);
+}
+
+/// The Fleet view with no visible host: why, or the inventory being probed.
+fn draw_fleet_empty(frame: &mut Frame, area: Rect, app: &App, hint: &str) {
+    let message = if let Some(error) = app.load_errors.get(&View::Fleet) {
+        format!("could not read the fleet: {error}")
+    } else if app.hosts.is_empty()
+        && !app.fleet_loaded
+        && app.expected_hosts.iter().any(|host| {
+            app.filter.is_empty() || host.to_lowercase().contains(&app.filter.to_lowercase())
+        })
+    {
+        // The inventory is known before any host has answered, so the
+        // first frame lists it instead of an empty grid that stays empty
+        // for the slowest host's whole connect timeout.
+        draw_probing(frame, area, app, hint);
+        return;
+    } else if app.hosts.is_empty() {
+        no_answer_yet(app, "no hosts sampled yet")
+    } else if app.gpus_only {
+        "no host in this fleet has a GPU — g shows every host again".to_owned()
+    } else {
+        "nothing matches this filter — esc clears it".to_owned()
+    };
+    frame.render_widget(
+        placeholder_titled(&title_for("Fleet", app, hint), &message),
+        area,
+    );
+}
+
+/// Which optional Fleet columns are shown.
+///
+/// Columns fall away from the right as the terminal narrows, and the host
+/// name is the last thing to shrink: a phone showing `no` for every host
+/// name while the GPU column kept nineteen blank cells was unreadable.
+#[derive(Clone, Copy)]
+struct FleetColumns {
+    /// The table's width inside its border.
+    inner: u16,
+    /// Whether the free-capacity column was asked for.
+    free: bool,
+}
+
+impl FleetColumns {
+    fn trend(self) -> bool {
+        self.inner >= 88
+    }
+
+    fn gpu(self) -> bool {
+        self.inner >= 64
+    }
+
+    fn usage(self) -> bool {
+        self.inner >= 52
+    }
+
+    /// Job support needs eleven cells for the full word `unsupported`. Keep
+    /// it beside reachability on a wide table; the selected-host footer below
+    /// carries the same fact on a phone where the host name has priority.
+    fn job_support(self) -> bool {
+        self.inner >= 96
+    }
+
+    /// The other columns' share, so the host column gets what is left and cuts
+    /// its label visibly instead of the table squeezing it without a mark.
+    fn others(self) -> usize {
+        11 + 5
+            + 2
+            + if self.usage() { 26 } else { 0 }
+            + if self.gpu() { 11 } else { 0 }
+            + if self.trend() {
+                ring::TREND_POINTS + 9
+            } else {
+                0
+            }
+            + if self.job_support() { 12 } else { 0 }
+            + if self.free { 17 } else { 0 }
+    }
+}
+
+/// The host column's width: the widest folded label, within `room`.
+fn fleet_label_width(groups: &[Vec<&HostSample>], room: usize) -> usize {
+    groups
         .iter()
         .map(|group| {
             let names: Vec<String> = group.iter().map(|sample| sample.host.clone()).collect();
@@ -552,101 +603,127 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         .max()
         .unwrap_or(4)
         .clamp(4, 32)
-        .min(room);
-    let rows: Vec<Row> = groups
-        .iter()
-        .map(|group| {
-            let sample = group[0];
-            // Unreachable has to *look* different, not merely read differently:
-            // a grid where a dead host and an idle one are the same shade of
-            // grey is a grid that hides the thing it exists to show.
-            let (state, style) = if sample.reachable {
-                ("up", Style::default().fg(palette.good))
-            } else {
-                ("unreachable", Style::default().fg(palette.bad))
-            };
-            let hosts: Vec<_> = group.iter().map(|sample| sample.host.clone()).collect();
-            let mut cells = vec![
-                ellipsis(&contract::fold_hosts(&hosts), label_width),
-                state.to_owned(),
-            ];
-            if show_job_support {
-                cells.push(job_support_label(sample.job_support).to_owned());
-            }
-            cells.extend([sample
-                .load
-                .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0]))]);
-            if show_usage {
-                cells.push(memory(sample));
-                cells.push(disk(sample));
-            }
-            if show_gpu {
-                cells.push(gpus(sample));
-            }
-            if show_trend {
-                // The ring's last points as a row of bars, a space where the
-                // host was down: a gap, not a zero it never reported. A host
-                // whose cards the ring saw idle for the whole window is marked
-                // beside it — one character's width to answer "is there
-                // anything free here", on `gpus --idle`'s rule.
-                let trend = app
-                    .trends
-                    .get(&sample.host)
-                    .map(|series| ring::sparkline(series))
-                    .unwrap_or_default();
-                cells.push(match app.idle_gpus.get(&sample.host) {
-                    Some(idle) => format!("{trend} idle:{idle}"),
-                    None => trend,
-                });
-            }
-            if app.show_free {
-                // Slots are a lease fact rather than a telemetry one, so this
-                // column is its own read and is blank until it has answered.
-                cells.push(free_capacity_cell(app, sample));
-            }
-            let row = Row::new(cells).style(style);
-            if selected_host.is_some_and(|host| hosts.iter().any(|name| name.as_str() == host)) {
-                row.style(style.add_modifier(Modifier::REVERSED))
-            } else {
-                row
-            }
-        })
-        .collect();
+        .min(room)
+}
 
+/// One Fleet row: a group of hosts that fold into one label.
+fn fleet_row(
+    app: &App,
+    palette: &Palette,
+    group: &[&HostSample],
+    columns: FleetColumns,
+    label_width: usize,
+    selected_host: Option<&str>,
+) -> Row<'static> {
+    let sample = group[0];
+    // Unreachable has to *look* different, not merely read differently:
+    // a grid where a dead host and an idle one are the same shade of
+    // grey is a grid that hides the thing it exists to show.
+    let (state, style) = if sample.reachable {
+        ("up", Style::default().fg(palette.good))
+    } else {
+        ("unreachable", Style::default().fg(palette.bad))
+    };
+    let hosts: Vec<_> = group.iter().map(|sample| sample.host.clone()).collect();
+    let mut cells = vec![
+        ellipsis(&contract::fold_hosts(&hosts), label_width),
+        state.to_owned(),
+    ];
+    if columns.job_support() {
+        cells.push(job_support_label(sample.job_support).to_owned());
+    }
+    cells.extend([sample
+        .load
+        .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0]))]);
+    if columns.usage() {
+        cells.push(memory(sample));
+        cells.push(disk(sample));
+    }
+    if columns.gpu() {
+        cells.push(gpus(sample));
+    }
+    if columns.trend() {
+        cells.push(trend_cell(app, sample));
+    }
+    if columns.free {
+        // Slots are a lease fact rather than a telemetry one, so this
+        // column is its own read and is blank until it has answered.
+        cells.push(free_capacity_cell(app, sample));
+    }
+    let row = Row::new(cells).style(style);
+    if selected_host.is_some_and(|host| hosts.iter().any(|name| name.as_str() == host)) {
+        row.style(style.add_modifier(Modifier::REVERSED))
+    } else {
+        row
+    }
+}
+
+/// A host's trend cell.
+///
+/// The ring's last points as a row of bars, a space where the
+/// host was down: a gap, not a zero it never reported. A host
+/// whose cards the ring saw idle for the whole window is marked
+/// beside it — one character's width to answer "is there
+/// anything free here", on `gpus --idle`'s rule.
+fn trend_cell(app: &App, sample: &HostSample) -> String {
+    let trend = app
+        .trends
+        .get(&sample.host)
+        .map(|series| ring::sparkline(series))
+        .unwrap_or_default();
+    match app.idle_gpus.get(&sample.host) {
+        Some(idle) => format!("{trend} idle:{idle}"),
+        None => trend,
+    }
+}
+
+/// The Fleet table's column widths and header cells.
+fn fleet_header(columns: FleetColumns, label_width: usize) -> (Vec<Constraint>, Vec<&'static str>) {
     let mut widths = vec![
         Constraint::Length(u16::try_from(label_width).unwrap_or(16)),
         Constraint::Length(11),
     ];
     let mut header_cells = vec!["host", "state"];
-    if show_job_support {
+    if columns.job_support() {
         widths.push(Constraint::Length(11));
         header_cells.push("jobs");
     }
     widths.push(Constraint::Length(5));
     header_cells.push("load");
-    if show_usage {
+    if columns.usage() {
         widths.push(Constraint::Length(12));
         widths.push(Constraint::Length(12));
         header_cells.extend(["memory", "disk"]);
     }
-    if show_gpu {
+    if columns.gpu() {
         widths.push(Constraint::Min(10));
         header_cells.push("gpu");
     }
-    if show_trend {
+    if columns.trend() {
         // The trend, plus room for the idle mark beside it.
         widths.push(Constraint::Length(
             u16::try_from(ring::TREND_POINTS).unwrap_or(12) + 8,
         ));
         header_cells.push("trend");
     }
-    if app.show_free {
+    if columns.free {
         widths.push(Constraint::Length(16));
         header_cells.push("free");
     }
-    // Under a folded row the cursor still names one concrete host, and every
-    // action goes to that host. The title says which, so `j` visibly moves and
-    // `s` or `W` never act on a host nobody saw named.
+    (widths, header_cells)
+}
+
+/// The Fleet table's title.
+///
+/// Under a folded row the cursor still names one concrete host, and every
+/// action goes to that host. The title says which, so `j` visibly moves and
+/// `s` or `W` never act on a host nobody saw named.
+fn fleet_title(
+    app: &App,
+    hint: &str,
+    groups: &[Vec<&HostSample>],
+    selected_host: Option<&str>,
+) -> String {
     let mut title = title_for("Fleet", app, hint);
     if let Some(host) = selected_host
         && let Some(group) = groups
@@ -668,10 +745,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
             group.len()
         );
     }
-    let table = Table::new(rows, widths)
-        .header(Row::new(header_cells).style(header()))
-        .block(Block::default().borders(Borders::ALL).title(title));
-    frame.render_widget(table, area);
+    title
 }
 
 /// The fleet before its first answer: every inventory host, marked probing.
@@ -1892,6 +1966,52 @@ fn run_areas(area: Rect, app: &App) -> Vec<Rect> {
     }
 }
 
+/// One Run result row: the folded hosts, their exit or outcome, their output.
+fn run_row<'a>(
+    app: &'a App,
+    palette: &Palette,
+    index: usize,
+    result: &'a RunRow,
+    output_cols: usize,
+) -> Row<'a> {
+    let style = if result.exit == Some(0) {
+        Style::default().fg(palette.good)
+    } else {
+        Style::default().fg(palette.bad)
+    };
+    let mark = if app.diff_marks.contains(&index) {
+        "*"
+    } else {
+        " "
+    };
+    // A host that never ran has no exit code and no output, which a
+    // `-` and an empty cell drew as "finished, printed nothing". Its
+    // outcome class goes where the exit code would be, and its reason
+    // where the output would be.
+    let outcome = app.row_outcome(result);
+    let exit = match (result.exit, outcome) {
+        (Some(code), _) => code.to_string(),
+        (None, Some(outcome)) => app::status_word(outcome.status).to_owned(),
+        (None, None) => "-".to_owned(),
+    };
+    let spans = run_output_spans(&result.output, output_cols);
+    let output = match outcome.and_then(|outcome| outcome.error.as_deref()) {
+        Some(error) if spans.is_empty() => Cell::from(Line::from(error)),
+        _ => Cell::from(Line::from(spans)),
+    };
+    let row = Row::new(vec![
+        Cell::from(format!("{mark}{}", result.hosts)),
+        Cell::from(exit),
+        output,
+    ])
+    .style(style);
+    if index == app.result_cursor {
+        row.style(style.add_modifier(Modifier::REVERSED))
+    } else {
+        row
+    }
+}
+
 fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
     let palette = Palette::of(app);
     let areas = run_areas(area, app);
@@ -1922,44 +2042,7 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
     let rows: Vec<Row> = window
         .iter()
         .copied()
-        .map(|(index, result)| {
-            let style = if result.exit == Some(0) {
-                Style::default().fg(palette.good)
-            } else {
-                Style::default().fg(palette.bad)
-            };
-            let mark = if app.diff_marks.contains(&index) {
-                "*"
-            } else {
-                " "
-            };
-            // A host that never ran has no exit code and no output, which a
-            // `-` and an empty cell drew as "finished, printed nothing". Its
-            // outcome class goes where the exit code would be, and its reason
-            // where the output would be.
-            let outcome = app.row_outcome(result);
-            let exit = match (result.exit, outcome) {
-                (Some(code), _) => code.to_string(),
-                (None, Some(outcome)) => app::status_word(outcome.status).to_owned(),
-                (None, None) => "-".to_owned(),
-            };
-            let spans = run_output_spans(&result.output, output_cols);
-            let output = match outcome.and_then(|outcome| outcome.error.as_deref()) {
-                Some(error) if spans.is_empty() => Cell::from(Line::from(error)),
-                _ => Cell::from(Line::from(spans)),
-            };
-            let row = Row::new(vec![
-                Cell::from(format!("{mark}{}", result.hosts)),
-                Cell::from(exit),
-                output,
-            ])
-            .style(style);
-            if index == app.result_cursor {
-                row.style(style.add_modifier(Modifier::REVERSED))
-            } else {
-                row
-            }
-        })
+        .map(|(index, result)| run_row(app, &palette, index, result, output_cols))
         .collect();
     let table = Table::new(
         rows,
@@ -2261,7 +2344,20 @@ fn tidy_separators(spans: &mut Vec<Span<'static>>) {
 fn status_line(app: &App, width: usize) -> Line<'static> {
     let palette = Palette::of(app);
     let marker = if app.requests_busy() { "… " } else { "" };
-    let mode = match app.input.as_ref().map(|i| &i.kind) {
+    let mut spans = Vec::new();
+    push_input_spans(&mut spans, app, &palette);
+    push_status_spans(&mut spans, app, &palette, marker);
+    push_refresh_span(&mut spans, app, &palette);
+    if app.input.is_none() {
+        push_key_hint(&mut spans, app, &palette, width);
+    }
+    tidy_separators(&mut spans);
+    Line::from(spans)
+}
+
+/// The prefix that names the field being typed into.
+fn input_mode(kind: Option<&InputKind>) -> &'static str {
+    match kind {
         Some(InputKind::Filter) => "/",
         Some(InputKind::Command) => ":",
         Some(InputKind::LogSearch) => "search:",
@@ -2270,8 +2366,12 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
         Some(InputKind::SubmitToken) => "token:",
         Some(InputKind::SubmitText) => "manifest:",
         None => "",
-    };
-    let mut spans = Vec::new();
+    }
+}
+
+/// The field being typed into, and how to leave it.
+fn push_input_spans(spans: &mut Vec<Span<'static>>, app: &App, palette: &Palette) {
+    let mode = input_mode(app.input.as_ref().map(|i| &i.kind));
     if let Some(input) = &app.input {
         let buffer = match &input.kind {
             InputKind::Run(RunField::Env) => app::display_run_environment(app.face, &input.buffer),
@@ -2291,6 +2391,10 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             Style::default().fg(palette.quiet),
         ));
     }
+}
+
+/// The kept failure with the current status beside it, or the status alone.
+fn push_status_spans(spans: &mut Vec<Span<'static>>, app: &App, palette: &Palette, marker: &str) {
     if let Some(failure) = app.failure.as_deref() {
         spans.push(Span::styled(
             format!("{marker}{failure}"),
@@ -2313,14 +2417,24 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             Style::default().fg(tone),
         ));
     }
-    // Refreshes pause while a field has focus or an overlay is up (a
-    // watched peek excepted), so no countdown is shown then: one frozen at
-    // `0s` read as a refresh that never came.
-    let paused = app.input.is_some()
+}
+
+/// Whether the periodic refresh is paused.
+///
+/// Refreshes pause while a field has focus or an overlay is up (a
+/// watched peek excepted), so no countdown is shown then: one frozen at
+/// `0s` read as a refresh that never came.
+fn refresh_paused(app: &App) -> bool {
+    app.input.is_some()
         || !(matches!(app.overlay, Overlay::None)
             || (app.view == View::Sessions
                 && app.repeek
-                && matches!(app.overlay, Overlay::Detail { .. })));
+                && matches!(app.overlay, Overlay::Detail { .. })))
+}
+
+/// The countdown to the next refresh, when the view has one that is running.
+fn push_refresh_span(spans: &mut Vec<Span<'static>>, app: &App, palette: &Palette) {
+    let paused = refresh_paused(app);
     if app.view_refreshes() && !paused {
         match app.refresh_countdown_secs() {
             // A countdown frozen at zero while the sweep is still out is the
@@ -2336,39 +2450,44 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             None => {}
         }
     }
-    if app.input.is_none() {
-        if app.view == View::Fleet {
-            append_selection_fact(&mut spans, fleet_selection_fact(app), palette.accent);
-        }
-        if app.view == View::Jobs {
-            append_selection_fact(&mut spans, job_selection_fact(app), palette.warn);
-        }
-        // The full reminder when it fits on the line; otherwise the two keys
-        // that lead to everything else, so an ordinary status does not take
-        // a second row just to repeat the help.
-        let used: usize = spans.iter().map(Span::width).sum();
-        // A browser tab has nothing to quit, so its footer never offers `q`.
-        let browser = app.face == app::Face::Browser;
-        let full = match (
-            matches!(app.view, View::Run | View::Sync | View::Config),
-            browser,
-        ) {
-            (true, false) => "  |  ?: keys  :: command  tab: view  q: quit",
-            (false, false) => "  |  ?: keys  /: filter  :: command  tab: view  q: quit",
-            (true, true) => "  |  ?: keys  :: command  tab: view",
-            (false, true) => "  |  ?: keys  /: filter  :: command  tab: view",
-        };
-        let hint = if used + full.chars().count() <= width {
-            full
-        } else if browser {
-            "  |  ?: keys"
-        } else {
-            "  |  ?: keys  q: quit"
-        };
-        spans.push(Span::styled(hint, Style::default().fg(palette.quiet)));
+}
+
+/// The selection fact and the key reminder shown while no field has focus.
+fn push_key_hint(spans: &mut Vec<Span<'static>>, app: &App, palette: &Palette, width: usize) {
+    if app.view == View::Fleet {
+        append_selection_fact(spans, fleet_selection_fact(app), palette.accent);
     }
-    tidy_separators(&mut spans);
-    Line::from(spans)
+    if app.view == View::Jobs {
+        append_selection_fact(spans, job_selection_fact(app), palette.warn);
+    }
+    // The full reminder when it fits on the line; otherwise the two keys
+    // that lead to everything else, so an ordinary status does not take
+    // a second row just to repeat the help.
+    let used: usize = spans.iter().map(Span::width).sum();
+    // A browser tab has nothing to quit, so its footer never offers `q`.
+    let browser = app.face == app::Face::Browser;
+    let full = full_key_hint(app.view, browser);
+    let hint = if used + full.chars().count() <= width {
+        full
+    } else if browser {
+        "  |  ?: keys"
+    } else {
+        "  |  ?: keys  q: quit"
+    };
+    spans.push(Span::styled(hint, Style::default().fg(palette.quiet)));
+}
+
+/// The full key reminder for a view, without `q` in a browser.
+fn full_key_hint(view: View, browser: bool) -> &'static str {
+    match (
+        matches!(view, View::Run | View::Sync | View::Config),
+        browser,
+    ) {
+        (true, false) => "  |  ?: keys  :: command  tab: view  q: quit",
+        (false, false) => "  |  ?: keys  /: filter  :: command  tab: view  q: quit",
+        (true, true) => "  |  ?: keys  :: command  tab: view",
+        (false, true) => "  |  ?: keys  /: filter  :: command  tab: view",
+    }
 }
 
 fn header() -> Style {

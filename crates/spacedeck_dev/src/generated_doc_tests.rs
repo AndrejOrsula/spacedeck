@@ -2,8 +2,9 @@ use super::{GeneratedDoc, Mode, Outcome};
 use crate::error::{Error, Result};
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{fs, process};
+use std::{env, fs, process};
 
 /// A page whose region holds `body`, verbatim between the pragmas.
 #[derive(Debug)]
@@ -191,6 +192,45 @@ fn dry_run_validates_the_page_without_writing_it() {
     let outcome = super::run_one_at(&Fake("new body"), Mode::DryRun, &fixture.root).unwrap();
     assert_eq!(outcome, Outcome::Printed);
     assert_eq!(fs::read_to_string(&fixture.page).unwrap(), before);
+}
+
+/// Runs the probe test `name` alone in a child of this test binary and
+/// returns its standard output, failing when the child test failed.
+pub(crate) fn probe_stdout(name: &str) -> String {
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child test failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn dry_run_output_probe() {
+    super::print_dry_run(&Fake("body without a newline"), "body without a newline");
+    super::print_dry_run(&Fake("body with a newline"), "body with a newline\n");
+}
+
+#[test]
+fn dry_run_prints_its_page_header_body_and_final_newline() {
+    let stdout = probe_stdout("generated_doc::tests::dry_run_output_probe");
+    assert!(
+        stdout.contains(concat!(
+            "===== docs/reference/fake.md =====\n",
+            "body without a newline\n",
+            "===== docs/reference/fake.md =====\n",
+            "body with a newline\n",
+        )),
+        "dry-run output lacked exact page framing: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("body with a newline\n\n"),
+        "dry-run added a second final newline: {stdout:?}"
+    );
 }
 
 #[test]

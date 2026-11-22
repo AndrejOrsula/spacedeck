@@ -862,3 +862,14 @@ window = { tz = "Europe/Paris", open = "18:00", close = "10:00", all_day = ["sat
     let error = Inventory::from_toml(&unknown).unwrap_err().to_string();
     assert!(error.contains("unknown field `all_days`"), "{error}");
 }
+
+#[test]
+fn derived_slots_are_the_gpu_count_or_one_without_gpus() {
+    let text = "[hosts.plain]\naddr = \"plain.example\"\n\n[hosts.quad]\ngpus = 4\n";
+    let inv = Inventory::from_toml(text).unwrap().1;
+    let plain = inv.get("plain").unwrap();
+    assert_eq!((plain.gpus, plain.slots), (0, 1));
+    let quad = inv.get("quad").unwrap();
+    assert_eq!((quad.gpus, quad.slots), (4, 4));
+    assert!(!quad.slots_explicit);
+}

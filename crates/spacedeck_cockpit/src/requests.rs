@@ -626,9 +626,8 @@ pub(super) struct RequestKindInfo {
 }
 
 pub(super) fn request_kind(effect: &Effect) -> RequestKindInfo {
-    basic_read_kind(effect)
-        .or_else(|| detail_read_kind(effect))
-        .or_else(|| auxiliary_read_kind(effect))
+    read_slot(effect)
+        .map(read_request)
         .or_else(|| plan_request_kind(effect))
         .or_else(|| mutating_action_kind(effect))
         .unwrap_or(RequestKindInfo {
@@ -636,41 +635,47 @@ pub(super) fn request_kind(effect: &Effect) -> RequestKindInfo {
             access: RequestAccess::ReadOnly,
         })
 }
+/// The read slot an effect occupies, when it is a plain read.
+fn read_slot(effect: &Effect) -> Option<RequestSlot> {
+    observation_slot(effect)
+        .or_else(|| health_slot(effect))
+        .or_else(|| records_slot(effect))
+}
 
-fn basic_read_kind(effect: &Effect) -> Option<RequestKindInfo> {
-    let slot = match effect {
+/// The slot for live fleet, job and session observations.
+fn observation_slot(effect: &Effect) -> Option<RequestSlot> {
+    Some(match effect {
         Effect::RefreshFleet => RequestSlot::Fleet,
         Effect::RefreshJobs => RequestSlot::Jobs,
         Effect::FetchLogs => RequestSlot::Logs,
         Effect::RefreshSessions => RequestSlot::Sessions,
-        _ => return None,
-    };
-    Some(read_request(slot))
-}
-
-fn detail_read_kind(effect: &Effect) -> Option<RequestKindInfo> {
-    let slot = match effect {
         Effect::HostDetail { .. } => RequestSlot::HostDetail,
         Effect::JobDetail { .. } => RequestSlot::JobDetail,
         Effect::Peek { .. } => RequestSlot::Peek,
-        Effect::History => RequestSlot::History,
-        Effect::Plans => RequestSlot::Plans,
-        Effect::Ping { .. } => RequestSlot::Ping,
         _ => return None,
-    };
-    Some(read_request(slot))
+    })
 }
 
-fn auxiliary_read_kind(effect: &Effect) -> Option<RequestKindInfo> {
-    let slot = match effect {
+/// The slot for health and capacity queries.
+fn health_slot(effect: &Effect) -> Option<RequestSlot> {
+    Some(match effect {
+        Effect::Ping { .. } => RequestSlot::Ping,
         Effect::FreeSlots => RequestSlot::FreeSlots,
         Effect::IdleGpus => RequestSlot::IdleGpus,
-        Effect::Ledger => RequestSlot::Ledger,
         Effect::Checks => RequestSlot::Checks,
+        _ => return None,
+    })
+}
+
+/// The slot for history, ledger and plan bookkeeping.
+fn records_slot(effect: &Effect) -> Option<RequestSlot> {
+    Some(match effect {
+        Effect::History => RequestSlot::History,
+        Effect::Plans => RequestSlot::Plans,
+        Effect::Ledger => RequestSlot::Ledger,
         Effect::RevokePlan { .. } => RequestSlot::RevokePlan,
         _ => return None,
-    };
-    Some(read_request(slot))
+    })
 }
 
 fn plan_request_kind(effect: &Effect) -> Option<RequestKindInfo> {

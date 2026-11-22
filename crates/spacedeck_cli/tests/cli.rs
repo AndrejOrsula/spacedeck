@@ -15,7 +15,7 @@ use std::fs::File;
 #[cfg(unix)]
 use std::fs::Permissions;
 use std::io::{BufReader, BufWriter, ErrorKind};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::path;
 use std::path::{Path, PathBuf};
@@ -950,6 +950,40 @@ fn usage_is_off_by_default_and_says_so_instead_of_counting_quietly() {
 }
 
 #[test]
+fn the_usage_table_ranks_verbs_by_use_and_names_skipped_lines() {
+    let (config, state) = counting_fixture("table");
+    for args in [
+        &["config", "sets"][..],
+        &["config", "sets"],
+        &["plans", "list"],
+    ] {
+        assert_eq!(
+            spacedeck_counting(&config, &state, args).status.code(),
+            Some(0)
+        );
+    }
+    let file = state.join("spacedeck").join("usage.tsv");
+    let mut text = fs::read_to_string(&file).unwrap();
+    text.push_str("not a usage line\n");
+    fs::write(&file, text).unwrap();
+
+    let out = spacedeck_counting(&config, &state, &["usage", "--days", "1"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(!text.contains("usage counting is off"), "{text}");
+    let rows: Vec<&str> = text.lines().collect();
+    assert!(rows[0].starts_with("VERB"), "{text}");
+    assert!(
+        rows[1].starts_with("config sets"),
+        "most used first: {text}"
+    );
+    assert!(rows[1].contains("cli 2"), "{text}");
+    assert!(text.contains("plans list"), "{text}");
+    assert!(text.contains("4 use(s) since"), "{text}");
+    assert!(text.contains(", 1 unreadable line(s) skipped."), "{text}");
+}
+
+#[test]
 fn every_cli_verb_is_counted_once_by_name_when_counting_is_on() {
     let (config, state) = counting_fixture("cli");
     assert_eq!(
@@ -1208,6 +1242,180 @@ fn run_diff_answers_with_the_envelope_plus_a_reference_and_diffs() {
     assert_eq!(out.status.code(), Some(2));
     let out = spacedeck(&["run", "--diff", "--no-fold", "@work", "true"]);
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// Runs the binary against three local hosts, `l1` to `l3`, so `run --diff`
+/// has answers to compare.
+fn spacedeck_on_three_local_hosts(dir: &Path, args: &[&str]) -> Output {
+    let config = dir.join("config.toml");
+    if !config.exists() {
+        fs::write(
+            &config,
+            "[defaults]\nmax_concurrent = 3\n\n\
+             [hosts.l1]\nlocal = true\nslots = 1\n\n\
+             [hosts.l2]\nlocal = true\nslots = 1\n\n\
+             [hosts.l3]\nlocal = true\nslots = 1\n",
+        )
+        .unwrap();
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+    private_env().apply(&mut command);
+    command
+        .env("SPACEDECK_CONFIG", &config)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .args(args)
+        .output()
+        .expect("failed to run the spacedeck binary")
+}
+
+#[test]
+fn run_diff_names_the_majority_answer_and_diffs_the_other_against_it() {
+    let scratch = ScratchDir::new("cli-run-diff");
+    let dir = scratch.path();
+    // Exactly one host wins the directory, whichever it is: the other two
+    // agree, and their answer is the reference.
+    let first = dir.join("first");
+    let odd = format!(
+        "if mkdir {} 2>/dev/null; then echo odd; echo why >&2; exit 3; fi; echo same",
+        first.display()
+    );
+    let out = spacedeck_on_three_local_hosts(
+        dir,
+        &["run", "--diff", "--on", "l1,l2,l3", "--", "sh", "-c", &odd],
+    );
+    let text = stdout(&out);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains(": reference (2 host(s), exit 0)"), "{text}");
+    assert!(text.contains("-same") && text.contains("+odd"), "{text}");
+    assert!(!text.contains("same output"), "{text}");
+    assert!(errors.contains(": why"), "{errors}");
+    assert!(errors.contains("3 host(s): 2 ok, 1 failed"), "{errors}");
+
+    // The same stdout with another exit: no hunk, so the line says why.
+    let same = format!(
+        "if mkdir {} 2>/dev/null; then echo same; exit 3; fi; echo same",
+        dir.join("second").display()
+    );
+    let out = spacedeck_on_three_local_hosts(
+        dir,
+        &["run", "--diff", "--on", "l1,l2,l3", "--", "sh", "-c", &same],
+    );
+    let text = stdout(&out);
+    assert!(text.contains(": same output, exit 3"), "{text}");
+
+    let out =
+        spacedeck_on_three_local_hosts(dir, &["run", "--diff", "--on", "l1,l2,l3", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        stdout(&out).contains(": reference (3 host(s), exit 0)"),
+        "{out:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no differences"),
+        "{out:?}"
+    );
+}
+
+/// `shell --json` prints the login it would run and runs nothing; a local host
+/// has no login to hand over.
+#[test]
+fn shell_prints_the_login_under_json_and_refuses_a_local_host() {
+    let out = spacedeck(&["--json", "shell", "edge"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["command"], "shell", "{body}");
+    assert_eq!(body["host"], "edge", "{body}");
+    assert_eq!(body["executed"], false, "{body}");
+    let argv: Vec<&str> = body["argv"]
+        .as_array()
+        .expect("shell argv")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(argv.first(), Some(&"ssh"), "{body}");
+    assert!(argv.iter().any(|arg| arg.contains("edge")), "{body}");
+
+    let scratch = ScratchDir::new("cli-shell-local");
+    let out = spacedeck_on_three_local_hosts(scratch.path(), &["--json", "shell", "l1"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert_eq!(
+        body["error"],
+        "shell cannot target local host l1; use a local terminal directly"
+    );
+}
+
+/// Writes two ledger lines, one per host, ending just now.
+fn write_ledger(dir: &Path) {
+    fs::create_dir_all(dir.join("spacedeck")).unwrap();
+    let now = ring::now_unix_ms();
+    let line = |job: &str, host: &str, status: &str| {
+        serde_json::json!({
+            "schema": "spacedeck/v1",
+            "at_unix_ms": now,
+            "at": "2026-11-20T10:00:00Z",
+            "actor": "someone",
+            "from": "here",
+            "manifest": "sweep",
+            "job_id": job,
+            "host": host,
+            "status": status,
+            "slots": 2,
+            "wall_s": 1800,
+            "slot_hours": 1.0,
+        })
+        .to_string()
+    };
+    let text = format!(
+        "{}\n{}\n",
+        line("sweep-1", "edge", "succeeded"),
+        line("sweep-2", "ghost1", "failed")
+    );
+    fs::write(dir.join("spacedeck").join("ledger.jsonl"), text).unwrap();
+}
+
+#[test]
+fn the_ledger_totals_by_each_key_and_lists_jobs_on_request() {
+    let scratch = ScratchDir::new("cli-ledger");
+    let dir = scratch.path();
+    let out = spacedeck_with_state(dir, &["ledger"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        stdout(&out).contains("no job was seen ending in the last 30 day(s)"),
+        "{out:?}"
+    );
+
+    write_ledger(dir);
+    for (by, keys) in [
+        ("manifest", &["sweep"][..]),
+        ("actor", &["someone"]),
+        ("host", &["edge", "ghost1"]),
+    ] {
+        let out = spacedeck_with_state(dir, &["ledger", "--by", by]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let text = stdout(&out);
+        assert!(text.starts_with(by), "{by}: {text}");
+        for key in keys {
+            assert!(text.lines().any(|row| row.starts_with(key)), "{by}: {text}");
+        }
+        let body = json_body(&spacedeck_with_state(
+            dir,
+            &["--json", "ledger", "--by", by],
+        ));
+        assert_eq!(body["by"], by, "{body}");
+        assert!(body["jobs"].is_null(), "{body}");
+    }
+    let out = spacedeck_with_state(dir, &["ledger", "--jobs"]);
+    let text = stdout(&out);
+    assert!(text.starts_with("at "), "{text}");
+    assert!(
+        text.contains("sweep-1") && text.contains("sweep-2"),
+        "{text}"
+    );
+    assert!(text.contains("1800s"), "{text}");
+    let body = json_body(&spacedeck_with_state(dir, &["--json", "ledger", "--jobs"]));
+    assert_eq!(body["jobs"].as_array().map(Vec::len), Some(2), "{body}");
 }
 
 #[test]
@@ -2077,6 +2285,17 @@ fn wake_needs_a_mac_and_broadcasts_from_here_when_it_has_one() {
     assert_eq!(body["woken"][0]["host"], "sleeper");
     assert_eq!(body["woken"][0]["broadcast"], true);
     assert_eq!(body["via"], serde_json::json!([]));
+}
+
+#[test]
+fn a_human_wake_says_what_was_sent_and_that_it_cannot_confirm() {
+    let out = spacedeck(&["wake", "sleeper"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(stdout(&out), "sleeper: magic packet broadcast from here\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`spacedeck ping sleeper --wait 90s`"),
+        "{out:?}"
+    );
 }
 
 /// A `--via` that does not resolve is refused before any packet leaves this
@@ -4133,4 +4352,138 @@ fn a_failed_retention_sweep_warns_and_keeps_the_listing_usable() {
         !String::from_utf8_lossy(&out.stderr).contains("pruning"),
         "{out:?}"
     );
+}
+
+/// A human `run` folds the hosts that answered alike: one labelled line per
+/// output line on stdout, the stderr lines on stderr, and a bare label for a
+/// silent answer.
+#[test]
+fn a_human_run_folds_alike_answers_under_one_label() {
+    let scratch = ScratchDir::new("cli-run-fold");
+    let out = spacedeck_on_three_local_hosts(
+        scratch.path(),
+        &[
+            "run",
+            "--on",
+            "l1,l2,l3",
+            "--",
+            "sh",
+            "-c",
+            "echo same; echo warned >&2",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows.len(), 1, "one fold for three alike answers: {text}");
+    assert!(
+        rows[0].starts_with("l[") && rows[0].ends_with("]: same"),
+        "{text}"
+    );
+    let label = rows[0].trim_end_matches(": same");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("{label}: warned")), "{stderr}");
+
+    let out = spacedeck_on_three_local_hosts(scratch.path(), &["run", "--on", "l1", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(stdout(&out), "l1:\n", "{out:?}");
+}
+
+/// `history` lists what this machine did, one row per entry, and says so when
+/// nothing matches.
+#[test]
+fn history_lists_each_recorded_action_and_names_an_empty_log() {
+    let scratch = ScratchDir::new("cli-history-rows");
+    let dir = scratch.path();
+    let out = spacedeck_with_state(dir, &["history"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        stdout(&out).starts_with("no matching history in "),
+        "{out:?}"
+    );
+
+    let _ = spacedeck_with_state(dir, &["wake", "sleeper"]);
+    let out = spacedeck_with_state(dir, &["history"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    let row = text
+        .lines()
+        .find(|line| line.contains(" wake "))
+        .unwrap_or_else(|| panic!("no wake row: {text}"));
+    assert!(row.contains("sleeper"), "{row}");
+    assert!(!row.contains("(plan)"), "{row}");
+}
+
+/// `serve` announces where it listens and which requests need the token,
+/// never the token itself, and on SIGTERM drains and exits 0.
+#[cfg(unix)]
+#[test]
+fn serve_announces_its_address_and_stops_cleanly_on_sigterm() {
+    let scratch = ScratchDir::new("cli-serve-banner");
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free loopback port");
+    let stderr_path = scratch.path().join("serve.stderr");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+    private_env().apply(&mut command);
+    let mut child = command
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", scratch.path().join("state"))
+        .env("SPACEDECK_SERVE_TOKEN", "SERVE-SECRET-VALUE")
+        .env_remove("SPACEDECK_SERVE_READONLY_TOKEN")
+        .args(["serve", "--addr", &addr.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(File::create(&stderr_path).expect("serve stderr file"))
+        .spawn()
+        .expect("spawn serve");
+    let deadline = Instant::now() + time::Duration::from_secs(60);
+    let wait_until = |child: &mut Child, done: &dyn Fn(&mut Child) -> bool, what: &str| {
+        while !done(child) {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "{what}: {}",
+                    fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+            }
+            thread::sleep(time::Duration::from_millis(50));
+        }
+    };
+    wait_until(
+        &mut child,
+        &|child| TcpStream::connect(addr).is_ok() || child.try_wait().ok().flatten().is_some(),
+        "serve did not listen",
+    );
+    if let Some(early) = child.try_wait().expect("poll serve") {
+        panic!(
+            "serve exited {early:?}: {}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+    }
+    let kill = if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "/bin/kill"
+    };
+    let signal = Command::new(kill)
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(signal.success(), "kill -TERM failed");
+    wait_until(
+        &mut child,
+        &|child| child.try_wait().ok().flatten().is_some(),
+        "serve did not stop",
+    );
+    let status = child.wait().expect("serve status");
+    let stderr = fs::read_to_string(&stderr_path).expect("read serve stderr");
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("spacedeck: serving on http://{addr}")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("every API request needs"), "{stderr}");
+    assert!(!stderr.contains("SERVE-SECRET-VALUE"), "{stderr}");
 }

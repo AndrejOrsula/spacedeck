@@ -248,6 +248,16 @@ fn policy_plan_text(
     now: Timestamp,
 ) -> String {
     let mut text = String::new();
+    write_policy_keys(&mut text, manifest, now);
+    if let Some(evidence) = evidence {
+        write_policy_evidence(&mut text, evidence);
+    }
+    write_prefer(&mut text, manifest.manifest.prefer);
+    text
+}
+
+/// The manifest's placement policy keys, each when set.
+fn write_policy_keys(text: &mut String, manifest: &Manifest, now: Timestamp) {
     if let Some(window) = &manifest.manifest.window {
         let _ = writeln!(
             text,
@@ -266,28 +276,34 @@ fn policy_plan_text(
     if let Some(unattended) = &manifest.manifest.unattended {
         let _ = writeln!(text, "  unattended: idle_hours = {}", unattended.idle_hours);
     }
-    if let Some(evidence) = evidence {
-        for excluded in &evidence.excluded {
-            let _ = writeln!(text, "  excluded {}: {}", excluded.host, excluded.reason);
-        }
-        for ranking in &evidence.rankings {
-            let _ = writeln!(
-                text,
-                "  ranked [{}]: {}",
-                ranking.index,
-                ranking.hosts.join(", ")
-            );
-            if !ranking.no_room.is_empty() {
-                let hosts: Vec<String> = ranking
-                    .no_room
-                    .iter()
-                    .map(|e| format!("{} ({})", e.host, e.reason))
-                    .collect();
-                let _ = writeln!(text, "  no room [{}]: {}", ranking.index, hosts.join(", "));
-            }
+}
+
+/// The hosts the sampled policy evidence excluded, and each job's ranking.
+fn write_policy_evidence(text: &mut String, evidence: &MatrixPolicyPlan) {
+    for excluded in &evidence.excluded {
+        let _ = writeln!(text, "  excluded {}: {}", excluded.host, excluded.reason);
+    }
+    for ranking in &evidence.rankings {
+        let _ = writeln!(
+            text,
+            "  ranked [{}]: {}",
+            ranking.index,
+            ranking.hosts.join(", ")
+        );
+        if !ranking.no_room.is_empty() {
+            let hosts: Vec<String> = ranking
+                .no_room
+                .iter()
+                .map(|e| format!("{} ({})", e.host, e.reason))
+                .collect();
+            let _ = writeln!(text, "  no room [{}]: {}", ranking.index, hosts.join(", "));
         }
     }
-    match manifest.manifest.prefer {
+}
+
+/// What `prefer` breaks ties by, when the manifest sets it.
+fn write_prefer(text: &mut String, prefer: Option<Prefer>) {
+    match prefer {
         Some(Prefer::Coolest) => {
             let _ = writeln!(
                 text,
@@ -300,7 +316,6 @@ fn policy_plan_text(
         }
         None => {}
     }
-    text
 }
 
 /// The `--plan` envelope for a matrix manifest.
@@ -412,6 +427,39 @@ pub(super) fn plan(
         hosts.len()
     );
     println!("  proposed run {run_id}");
+    print_plan_hooks(manifest, &unknown, shell_form);
+    for job in planned {
+        println!(
+            "  [{:>3}] {}  slots={}",
+            job.index,
+            axes_text(job),
+            job.slots
+        );
+    }
+    if !previews.is_empty() {
+        println!("  commands:");
+        let mut commands = String::new();
+        manifest::append_command_previews(&mut commands, &previews);
+        print!("{commands}");
+    }
+    let eligible = eligible_candidates(manifest, hosts);
+    println!("  candidates: {}", eligible.join(", "));
+    if eligible.is_empty() {
+        println!("  nothing matches the required tags, so nothing would be placed");
+    }
+    for reserved in reserved_for_all(hosts, planned, Timestamp::now()) {
+        println!("  reserved {}: {}", reserved.host, reserved.reason);
+    }
+    print!(
+        "{}",
+        policy_plan_text(manifest, policy_plan, Timestamp::now())
+    );
+    Ok(())
+}
+
+/// The syncs a matrix plan runs around its jobs, the hooks that cannot run,
+/// and the shell-form warning.
+fn print_plan_hooks(manifest: &Manifest, unknown: &[&str], shell_form: bool) {
     // Before the jobs, because that is when it happens — and because a
     // `sync_before` that fails stops the submit, so it is the first thing that
     // can go wrong. `--plan` promises "exactly what would happen"; a plan that
@@ -442,37 +490,19 @@ pub(super) fn plan(
             "  note: this manifest uses the string command form, which the remote shell parses"
         );
     }
-    for job in planned {
-        let axes = if job.axes.is_empty() {
-            "-".to_owned()
-        } else {
-            job.axes
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        println!("  [{:>3}] {axes}  slots={}", job.index, job.slots);
+}
+
+/// A planned job's axes as `k=v` pairs, or `-` for none.
+fn axes_text(job: &spacedeck::PlannedJob) -> String {
+    if job.axes.is_empty() {
+        "-".to_owned()
+    } else {
+        job.axes
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
-    if !previews.is_empty() {
-        println!("  commands:");
-        let mut commands = String::new();
-        manifest::append_command_previews(&mut commands, &previews);
-        print!("{commands}");
-    }
-    let eligible = eligible_candidates(manifest, hosts);
-    println!("  candidates: {}", eligible.join(", "));
-    if eligible.is_empty() {
-        println!("  nothing matches the required tags, so nothing would be placed");
-    }
-    for reserved in reserved_for_all(hosts, planned, Timestamp::now()) {
-        println!("  reserved {}: {}", reserved.host, reserved.reason);
-    }
-    print!(
-        "{}",
-        policy_plan_text(manifest, policy_plan, Timestamp::now())
-    );
-    Ok(())
 }
 
 fn eligible_candidates<'a>(manifest: &Manifest, hosts: &'a [Host]) -> Vec<&'a str> {

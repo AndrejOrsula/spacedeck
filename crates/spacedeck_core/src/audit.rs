@@ -627,27 +627,41 @@ impl AuditLog {
         if let Some(parent) = self.path.parent() {
             statedir::create_private_dir(parent)?;
         }
-        let mut line =
-            serde_json::to_string(entry).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        line.push('\n');
+        let line = encoded_line(entry)?;
         let _lock = StateLock::acquire(&self.path)?;
-        // One write of one line, opened O_APPEND, so concurrent clients
-        // interleave records rather than corrupting each other's. Owner-only,
-        // for the same reason the target-side recipe sets `umask 077`: this
-        // file is a record of every command run against the fleet, and a
-        // shared `$HOME` is a case the inventory already contains.
-        let mut file = statedir::open_private(&self.path, true)?;
-        file.write_all(line.as_bytes())?;
-        // Audit records are the security trail, so an acknowledged append is
-        // synchronously durable on the local filesystem. Telemetry accepts a
-        // crash-loss window; this record does not.
-        file.sync_all()?;
-        drop(file);
+        append_synced(&self.path, &line)?;
         if let Some(parent) = self.path.parent() {
             statedir::sync_parent_dir(parent)?;
         }
         Ok(())
     }
+}
+
+/// One audit record as a JSON line.
+#[cfg(feature = "system")]
+fn encoded_line(entry: &AuditEntry) -> io::Result<String> {
+    let mut line =
+        serde_json::to_string(entry).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    line.push('\n');
+    Ok(line)
+}
+
+/// Appends one line to the trail and syncs the file before returning.
+#[cfg(feature = "system")]
+fn append_synced(path: &Path, line: &str) -> io::Result<()> {
+    // One write of one line, opened O_APPEND, so concurrent clients
+    // interleave records rather than corrupting each other's. Owner-only,
+    // for the same reason the target-side recipe sets `umask 077`: this
+    // file is a record of every command run against the fleet, and a
+    // shared `$HOME` is a case the inventory already contains.
+    let mut file = statedir::open_private(path, true)?;
+    file.write_all(line.as_bytes())?;
+    // Audit records are the security trail, so an acknowledged append is
+    // synchronously durable on the local filesystem. Telemetry accepts a
+    // crash-loss window; this record does not.
+    file.sync_all()?;
+    drop(file);
+    Ok(())
 }
 
 #[cfg(feature = "system")]
@@ -851,78 +865,92 @@ pub fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
         return Err("this record predates record ids and cannot be replayed by name".to_owned());
     }
     match entry.action.as_str() {
-        "run" => {
-            if entry.argv.len() == 2 && entry.argv[0] == "--script" && entry.argv[1] == "inline" {
-                return Err(format!(
-                    "record {} ran a script that arrived as a body over the {} face; the body was \
-                     never recorded, so there is nothing to replay",
-                    entry.id,
-                    match entry.face {
-                        Face::Mcp => "MCP",
-                        Face::Server => "HTTP",
-                        Face::Cli => "CLI",
-                        Face::Tui => "cockpit",
-                    }
-                ));
-            }
-            let on = if entry.picked {
-                // The one host `--pick` chose, by name, and not the set it
-                // chose from: a replay re-runs what ran.
-                match entry.hosts.as_slice() {
-                    [host] => host.clone(),
-                    _ => {
-                        return Err(format!(
-                            "record {} was picked but names {} hosts, so which one ran is unknown",
-                            entry.id,
-                            entry.hosts.len()
-                        ));
-                    }
-                }
-            } else {
-                entry
-                    .on
-                    .clone()
-                    .ok_or_else(|| format!("record {} names no host set", entry.id))?
-            };
-            let script = entry.script.clone().map(path::PathBuf::from);
-            let argv = if script.is_some() {
-                Vec::new()
-            } else {
-                entry.argv.clone()
-            };
-            if script.is_none() && argv.is_empty() {
-                return Err(format!("record {} carries no command", entry.id));
-            }
-            Ok(Replay::Run {
-                on,
-                argv,
-                cwd: entry.cwd.clone(),
-                env: entry.env.clone(),
-                script,
-            })
-        }
-        "submit" => {
-            let Some(path) = entry.argv.first() else {
-                return Err(format!("record {} names no manifest", entry.id));
-            };
-            let Some(digest) = entry.digest.clone() else {
-                return Err(format!(
-                    "record {} predates the manifest digest, so a replay could not tell whether \
-                     {path} is still the file it submitted",
-                    entry.id
-                ));
-            };
-            Ok(Replay::Submit {
-                on: entry.on.clone(),
-                manifest: path::PathBuf::from(path),
-                digest,
-            })
-        }
+        "run" => replay_of_run(entry),
+        "submit" => replay_of_submit(entry),
         other => Err(format!(
             "record {} is a `{other}`; only `run` and `submit` records replay",
             entry.id
         )),
     }
+}
+
+/// The face's name as a refusal message says it.
+fn face_name(face: Face) -> &'static str {
+    match face {
+        Face::Mcp => "MCP",
+        Face::Server => "HTTP",
+        Face::Cli => "CLI",
+        Face::Tui => "cockpit",
+    }
+}
+
+/// Reads a `run` record back into its call.
+fn replay_of_run(entry: &AuditEntry) -> Result<Replay, String> {
+    if entry.argv.len() == 2 && entry.argv[0] == "--script" && entry.argv[1] == "inline" {
+        return Err(format!(
+            "record {} ran a script that arrived as a body over the {} face; the body was \
+             never recorded, so there is nothing to replay",
+            entry.id,
+            face_name(entry.face)
+        ));
+    }
+    let on = replay_target(entry)?;
+    let script = entry.script.clone().map(path::PathBuf::from);
+    let argv = if script.is_some() {
+        Vec::new()
+    } else {
+        entry.argv.clone()
+    };
+    if script.is_none() && argv.is_empty() {
+        return Err(format!("record {} carries no command", entry.id));
+    }
+    Ok(Replay::Run {
+        on,
+        argv,
+        cwd: entry.cwd.clone(),
+        env: entry.env.clone(),
+        script,
+    })
+}
+
+/// The host set a `run` replay targets.
+fn replay_target(entry: &AuditEntry) -> Result<String, String> {
+    if entry.picked {
+        // The one host `--pick` chose, by name, and not the set it
+        // chose from: a replay re-runs what ran.
+        match entry.hosts.as_slice() {
+            [host] => Ok(host.clone()),
+            _ => Err(format!(
+                "record {} was picked but names {} hosts, so which one ran is unknown",
+                entry.id,
+                entry.hosts.len()
+            )),
+        }
+    } else {
+        entry
+            .on
+            .clone()
+            .ok_or_else(|| format!("record {} names no host set", entry.id))
+    }
+}
+
+/// Reads a `submit` record back into its call.
+fn replay_of_submit(entry: &AuditEntry) -> Result<Replay, String> {
+    let Some(path) = entry.argv.first() else {
+        return Err(format!("record {} names no manifest", entry.id));
+    };
+    let Some(digest) = entry.digest.clone() else {
+        return Err(format!(
+            "record {} predates the manifest digest, so a replay could not tell whether \
+             {path} is still the file it submitted",
+            entry.id
+        ));
+    };
+    Ok(Replay::Submit {
+        on: entry.on.clone(),
+        manifest: path::PathBuf::from(path),
+        digest,
+    })
 }
 
 /// Finding a record by the start of its id, for a replay.
@@ -946,20 +974,12 @@ pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, 
     let mut matches = Vec::new();
     let mut count = 0usize;
     for line in text.lines() {
-        let Ok(entry) = serde_json::from_str::<AuditEntry>(line) else {
+        let Some(entry) = matching_record(line, id, actor) else {
             continue;
         };
-        if entry.schema != contract::SCHEMA {
-            continue;
-        }
-        if (actor.is_empty() || entry.actor == actor)
-            && !entry.id.is_empty()
-            && entry.id.starts_with(id)
-        {
-            count = count.saturating_add(1);
-            if matches.len() < 5 {
-                matches.push(entry);
-            }
+        count = count.saturating_add(1);
+        if matches.len() < 5 {
+            matches.push(entry);
         }
     }
     match count {
@@ -977,6 +997,17 @@ pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, 
             })
         }
     }
+}
+
+/// The line's record when it is current and matches the id prefix and actor.
+#[cfg(feature = "system")]
+fn matching_record(line: &str, id: &str, actor: &str) -> Option<AuditEntry> {
+    let entry = serde_json::from_str::<AuditEntry>(line).ok()?;
+    let matches = entry.schema == contract::SCHEMA
+        && (actor.is_empty() || entry.actor == actor)
+        && !entry.id.is_empty()
+        && entry.id.starts_with(id);
+    matches.then_some(entry)
 }
 
 #[cfg(test)]

@@ -1496,6 +1496,377 @@ command = ["true"]
     fixture.assert_state_redirected();
 }
 
+/// Writes `manifest` and one finished job of it, legacy state with no
+/// coordinated run record, into the fixture's host-scoped state root. A gang's
+/// job is its rank 0; a matrix job is its `seed = 1` point.
+fn write_legacy_state(fixture: &Fixture, name: &str, manifest: &str, gang: bool, job: &JobId) {
+    let private_directory = |path: &Path| {
+        fs::create_dir_all(path).expect("create private legacy state directory");
+        fs::set_permissions(path, Permissions::from_mode(0o700))
+            .expect("restrict private legacy state directory");
+    };
+    let private_file = |path: &Path, contents: &[u8]| {
+        fs::write(path, contents).expect("write private legacy state file");
+        fs::set_permissions(path, Permissions::from_mode(0o600))
+            .expect("restrict private legacy state file");
+    };
+    let machine_id = fs::read_to_string("/etc/machine-id")
+        .expect("read local machine id for the legacy fixture")
+        .trim()
+        .to_owned();
+    let state_root = StateRoot::under(&fixture.target_root.to_string_lossy(), &machine_id);
+    let root = PathBuf::from(state_root.path());
+    for dir in [root.clone(), root.join("jobs"), root.join("manifests")] {
+        private_directory(&dir);
+    }
+    let manifest_dir = PathBuf::from(state_root.manifest_dir(name));
+    private_directory(&manifest_dir);
+    private_file(&manifest_dir.join("manifest.toml"), manifest.as_bytes());
+
+    let mut axes = BTreeMap::new();
+    if gang {
+        axes.insert("rank".to_owned(), "0".to_owned());
+        axes.insert("world_size".to_owned(), "1".to_owned());
+    } else {
+        axes.insert("seed".to_owned(), "1".to_owned());
+    }
+    let meta = JobMeta {
+        schema: contract::SCHEMA.to_owned(),
+        run_id: None,
+        job_id: job.clone(),
+        manifest_id: Some(name.to_owned()),
+        gang_id: gang.then(|| name.to_owned()),
+        rank: gang.then_some(0),
+        tag: None,
+        host: "local".to_owned(),
+        owner: fixture.user.clone(),
+        submitted_at: "2026-10-12T00:00:00Z".to_owned(),
+        slots: Vec::new(),
+        log_cap_bytes: 1024,
+        axes,
+        workflow: None,
+        workflow_stage: None,
+        workflow_external_work: None,
+    };
+    let job_dir = PathBuf::from(state_root.job_dir(job));
+    private_directory(&job_dir);
+    private_file(
+        &job_dir.join("meta.json"),
+        &serde_json::to_vec(&meta).expect("serialize legacy job metadata"),
+    );
+    private_file(&job_dir.join("status"), b"exited:0\n");
+    private_file(&job_dir.join("run_identity"), b"legacy\n");
+}
+
+/// Legacy matrix state still answers `resume --plan`, counting the point its
+/// job covers, though it can never authorize placement.
+#[test]
+fn legacy_matrix_state_answers_a_resume_plan() {
+    let fixture = Fixture::new();
+    let job = JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ2").expect("canonical legacy job id");
+    write_legacy_state(
+        &fixture,
+        "legacy-plan",
+        "[manifest]\nname = \"legacy-plan\"\non = \"local\"\n\n[matrix]\nseed = [1, 2]\n\n\
+         [job]\ncommand = [\"true\"]\n",
+        false,
+        &job,
+    );
+    let plan = fixture.json(&["--json", "resume", "legacy-plan", "--on", "local", "--plan"]);
+    assert_eq!(plan["command"], "resume", "{plan}");
+    assert_eq!(plan["found_on"], "local", "{plan}");
+    assert_eq!(plan["total"], 2, "{plan}");
+    assert_eq!(plan["already_placed"], 1, "{plan}");
+    assert_eq!(plan["remaining"], 1, "{plan}");
+    assert!(plan.get("run_id").is_none(), "{plan}");
+    assert!(plan.get("type").is_none(), "a plan is not a stream: {plan}");
+
+    let output = fixture.assert_success(&["resume", "legacy-plan", "--on", "local", "--plan"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(
+            "manifest legacy-plan (read from local): 2 job(s), 1 already placed, 1 to go"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with(&format!("  have  {}  local", job.as_str()))),
+        "{text}"
+    );
+    assert!(text.contains("  remaining commands:"), "{text}");
+    assert!(!text.contains("nothing left to place"), "{text}");
+    assert!(
+        fixture.active_jobs().is_empty(),
+        "a legacy plan placed work"
+    );
+    fixture.assert_state_redirected();
+}
+
+/// A legacy gang's plan names the ranks resume would re-attach to.
+#[test]
+fn legacy_gang_state_answers_a_resume_plan_with_its_ranks() {
+    let fixture = Fixture::new();
+    let job = JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ3").expect("canonical legacy job id");
+    write_legacy_state(
+        &fixture,
+        "legacy-gang",
+        "[manifest]\nname = \"legacy-gang\"\nkind = \"gang\"\nworkers = 1\nmin_workers = 1\n\
+         on = \"local\"\non_worker_exit = \"ignore\"\n\n[job]\ncommand = [\"true\"]\n",
+        true,
+        &job,
+    );
+    let plan = fixture.json(&["--json", "resume", "legacy-gang", "--on", "local", "--plan"]);
+    assert_eq!(plan["kind"], "gang", "{plan}");
+    assert_eq!(plan["plan"], true, "{plan}");
+    assert_eq!(plan["ranks"][0]["rank"], 0, "{plan}");
+    assert_eq!(plan["ranks"][0]["host"], "local", "{plan}");
+    assert_eq!(plan["ranks"][0]["job_id"], job.as_str(), "{plan}");
+    assert!(plan.get("run_id").is_none(), "{plan}");
+
+    let output = fixture.assert_success(&["resume", "legacy-gang", "--on", "local", "--plan"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(
+            "gang legacy-gang — resume would re-attach supervision to 1 retained rank(s)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("  rank  0  local") && line.contains(job.as_str())),
+        "{text}"
+    );
+    fixture.assert_state_redirected();
+}
+
+/// A gang whose `sync_before` fails is refused after its claim: the run is
+/// named, the failure is total, and target state is called uncertain.
+#[test]
+fn a_gang_whose_sync_before_fails_is_a_total_gang_failure() {
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("hooked-gang.toml");
+    // Nothing was ever pushed, so the pull's source is missing on its only
+    // host and the hook fails.
+    let hooked_gang = |name: &str| {
+        format!(
+            "[manifest]\nname = \"{name}\"\nkind = \"gang\"\nworkers = 1\nmin_workers = 1\n\
+             on = \"local\"\non_worker_exit = \"ignore\"\nsync_before = [\"pull-local\"]\n\n\
+             [job]\ncommand = [\"true\"]\n"
+        )
+    };
+    fs::write(&manifest, hooked_gang("hooked-gang")).expect("write hooked gang manifest");
+    let path = manifest.to_str().expect("hooked gang manifest path UTF-8");
+
+    let args = ["--json", "submit", path];
+    let output = fixture.run(&args);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let events = parse_json_lines(&output, &args);
+    let body = events.last().expect("a closing summary");
+    assert_eq!(body["type"], "summary", "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["kind"], "gang", "{body}");
+    assert_eq!(body["indeterminate"], true, "{body}");
+    assert!(
+        body["run_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "{body}"
+    );
+
+    let human = fixture.root.join("hooked-gang-human.toml");
+    fs::write(&human, hooked_gang("hooked-gang-human")).expect("write second hooked gang");
+    let path = human.to_str().expect("second hooked gang path UTF-8");
+    let output = fixture.run(&["submit", path]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.lines().any(|line| line.starts_with("run ")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("spacedeck: "), "{stderr}");
+    assert!(
+        stderr.contains("reconcile target state before retrying"),
+        "{stderr}"
+    );
+    assert!(
+        fixture.active_jobs().is_empty(),
+        "a refused gang left active jobs"
+    );
+    fixture.assert_state_redirected();
+}
+
+/// `cancel --plan` reads back the jobs a cancel would stop, and stops none.
+#[test]
+fn local_cli_cancel_plan_names_the_jobs_and_stops_none() {
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("cancel-plan.toml");
+    fs::write(
+        &manifest,
+        "[manifest]\nname = \"cancel-plan\"\non = \"local\"\n\n[job]\ncommand = [\"sleep\", \"30\"]\n",
+    )
+    .expect("write cancel plan manifest");
+    let path = manifest.to_str().expect("cancel plan path utf8");
+    let placed = fixture.json_lines(&["--json", "submit", path]);
+    let id = placed
+        .iter()
+        .find(|line| line["type"] == "job_placed")
+        .and_then(|line| line["job_id"].as_str())
+        .expect("cancel plan placement event")
+        .to_owned();
+
+    let plan = fixture.json(&["--json", "cancel", &id, "--on", "local", "--plan"]);
+    assert_eq!(plan["command"], "cancel", "{plan}");
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["plan"]["jobs"][0]["job_id"], id.as_str(), "{plan}");
+    assert_eq!(plan["plan"]["jobs"][0]["host"], "local", "{plan}");
+    assert_eq!(plan["plan"]["unreachable"], serde_json::json!([]), "{plan}");
+
+    let output =
+        fixture.assert_success(&["cancel", &id, "--on", "local", "--plan", "--grace", "7s"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let head = lines.next().unwrap_or_default();
+    assert!(head.starts_with("would cancel 1 job(s) for "), "{text}");
+    assert!(head.ends_with(", 7s grace:"), "{text}");
+    assert_eq!(
+        lines.next(),
+        Some(format!("  {id}  local").as_str()),
+        "{text}"
+    );
+    assert!(!text.contains("could not ask"), "{text}");
+    assert!(!fixture.active_jobs().is_empty(), "a plan stopped the job");
+
+    let cancel = ["--json", "cancel", &id, "--on", "local", "--grace", "1s"];
+    assert!(matches!(fixture.run(&cancel).status.code(), Some(0 | 4)));
+    fixture.wait_terminal(&id);
+    fixture.wait_for_no_active_jobs();
+    fixture.assert_state_redirected();
+}
+
+/// A matrix `submit --drain` interrupted once its job is placed ends
+/// cancelled, counting what it placed and naming the way back, in both faces.
+#[test]
+fn local_cli_interrupted_matrix_drain_counts_what_it_placed() {
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("interrupted-matrix.toml");
+    fs::write(
+        &manifest,
+        "[manifest]\nname = \"interrupted-matrix\"\non = \"local\"\n\n\
+         [job]\ncommand = [\"sleep\", \"60\"]\n",
+    )
+    .expect("write interrupted matrix manifest");
+    let path = manifest.to_str().expect("matrix manifest path utf8");
+
+    let args = ["--json", "submit", "--drain", path].map(str::to_owned);
+    let mut submit = fixture.spawn_captured(&args);
+    wait_for_stdout_record(&mut submit, COMMAND_TIMEOUT, |record| {
+        record["type"] == "job_placed"
+    });
+    send_sigint(&submit);
+    let output = wait_captured(submit, COMMAND_TIMEOUT, "matrix submit --drain");
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let events = parse_json_lines(&output, &["--json", "submit"]);
+    let summary = events.last().expect("a closing summary");
+    assert_eq!(summary["type"], "summary", "{events:?}");
+    assert_eq!(summary["command"], "submit", "{summary}");
+    assert_eq!(summary["interrupted"], true, "{summary}");
+    assert_eq!(summary["placed"], 1, "{summary}");
+    assert_eq!(summary["manifest"], "interrupted-matrix", "{summary}");
+    assert!(summary["run_id"].as_str().is_some(), "{summary}");
+    fixture
+        .cleanup_active_jobs()
+        .expect("cancel the detached job");
+
+    let args = ["submit", "--drain", path].map(str::to_owned);
+    let submit = fixture.spawn_captured(&args);
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    // The placement line is written once the printer has counted it.
+    while !String::from_utf8_lossy(&read_child_file(&submit.stderr_path)).contains("placed  ") {
+        assert!(Instant::now() < deadline, "the drain placed nothing");
+        thread::sleep(Duration::from_millis(100));
+    }
+    send_sigint(&submit);
+    let output = wait_captured(submit, COMMAND_TIMEOUT, "human matrix submit --drain");
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|line| line.starts_with("run ")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("interrupted: 1 job(s) were placed and are still running"),
+        "{stdout}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("`spacedeck resume interrupted-matrix` picks the queue up"),
+        "{output:?}"
+    );
+    fixture
+        .cleanup_active_jobs()
+        .expect("cancel the detached job");
+    fixture.assert_state_redirected();
+}
+
+/// The read-only migration plan scans the declared legacy authority: without
+/// a token root absence cannot be proven, and an empty root is an empty,
+/// ready plan.
+#[test]
+fn local_cli_token_migration_plan_scans_the_legacy_root() {
+    let fixture = Fixture::new();
+    let args = [
+        "--json",
+        "config",
+        "token-migration-plan",
+        "--legacy-authority",
+        "local",
+        "--namespace",
+        "local-success",
+        "--writers-fenced",
+    ];
+    let missing = fixture.run(&args);
+    assert_eq!(missing.status.code(), Some(3), "{missing:?}");
+    let missing: Value = serde_json::from_slice(&missing.stdout).expect("one JSON error body");
+    assert_eq!(missing["code"], "unreachable", "{missing}");
+    assert_eq!(missing["host"], "local", "{missing}");
+    assert!(
+        missing["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("has no readable token root"),
+        "{missing}"
+    );
+
+    let machine_id = fs::read_to_string("/etc/machine-id")
+        .expect("read local machine id")
+        .trim()
+        .to_owned();
+    let state_root = StateRoot::under(&fixture.target_root.to_string_lossy(), &machine_id);
+    let tokens = PathBuf::from(state_root.path()).join("tokens");
+    fs::create_dir_all(&tokens).expect("create the empty legacy token root");
+    fs::set_permissions(&tokens, Permissions::from_mode(0o700)).expect("restrict token root");
+
+    let plan = fixture.json(&args);
+    assert_eq!(plan["ok"], true, "{plan}");
+    assert_eq!(plan["command"], "config token-migration-plan", "{plan}");
+    assert_eq!(plan["plan"]["ready_to_cutover"], true, "{plan}");
+    assert!(plan.get("error").is_none(), "{plan}");
+
+    let output = fixture.assert_success(&args[1..]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("Scanned 1 legacy authorities: 0 mergeable claims, 0 conflicts."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Proposed authority: local (namespace \"local-success\")."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Read-only plan ready for operator review; cutover has not run."),
+        "{text}"
+    );
+}
+
 #[test]
 fn coordinated_matrix_watch_keeps_invalid_manifest_classification() {
     let fixture = Fixture::new();
@@ -2200,6 +2571,82 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
         fixture.ssh_calls.display()
     );
     assert!(!fixture.gpu_calls.exists(), "real GPU marker was touched");
+}
+
+#[test]
+fn coordinated_matrix_resume_writes_ledger_rows_during_its_drain() {
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("resume-ledger.toml");
+    fs::write(
+        &manifest,
+        r#"[manifest]
+name = "resume-ledger"
+on = "local"
+max_parallel = 1
+
+[matrix]
+seed = ["first", "second"]
+
+[job]
+command = ["true"]
+"#,
+    )
+    .expect("write matrix manifest");
+    let path = manifest.to_str().expect("manifest path utf8");
+
+    let submitted = fixture.json_lines(&["--json", "submit", path]);
+    let run_id = submitted
+        .iter()
+        .find_map(|line| line["run_id"].as_str())
+        .expect("coordinated run id")
+        .to_owned();
+    let ledger_path = fixture.state.join("spacedeck/ledger.jsonl");
+    let before = fs::read_to_string(&ledger_path).unwrap_or_default();
+    let resumed = fixture.json_lines(&[
+        "--json",
+        "resume",
+        "resume-ledger",
+        "--run-id",
+        &run_id,
+        "--on",
+        "local",
+    ]);
+    assert!(
+        resumed.iter().any(|line| line["type"] == "job_finished"),
+        "resume did not drain a remaining matrix point: {resumed:?}"
+    );
+
+    let ledger = fs::read_to_string(&ledger_path).expect("resume ledger file");
+    let added = ledger
+        .strip_prefix(&*before)
+        .expect("the ledger only grows");
+    assert!(
+        added.lines().any(|row| row.contains("resume-ledger")),
+        "resume placed a point without a ledger row: {ledger}"
+    );
+    fixture.assert_state_redirected();
+}
+
+/// A gang's human `--plan` names the commands its ranks would run and both
+/// sync hooks, as the matrix plan always has.
+#[test]
+fn a_gang_plan_names_its_commands_and_both_sync_hooks() {
+    let fixture = Fixture::new();
+    let manifest = write_gang_drain_manifest(&fixture, "planned-gang", 47393, "echo gang-preview");
+    let path = manifest.to_str().expect("gang manifest path utf8");
+    let output = fixture.assert_success(&["submit", "--plan", path]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("\n  commands:\n"), "{text}");
+    assert!(text.contains("gang-preview"), "{text}");
+    assert!(
+        text.contains("  first, sync: push-local (and the submit stops if one fails)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  afterwards, sync: pull-local (when --drain sees the last rank finish)"),
+        "{text}"
+    );
+    fixture.assert_state_redirected();
 }
 
 #[test]

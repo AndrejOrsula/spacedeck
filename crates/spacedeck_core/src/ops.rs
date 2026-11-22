@@ -48,6 +48,8 @@ use crate::jobs::CancelOutcome;
 #[cfg(feature = "system")]
 use crate::jobs::FoundManifest;
 #[cfg(feature = "system")]
+use crate::jobs::HostContext;
+#[cfg(feature = "system")]
 use crate::jobs::JobClient;
 #[cfg(feature = "system")]
 use crate::jobs::JobClientError;
@@ -84,6 +86,8 @@ use crate::telemetry::HostSample;
 use crate::telemetry::Sampler;
 #[cfg(feature = "system")]
 use crate::token;
+#[cfg(feature = "system")]
+use crate::token::SubmissionCandidateHost;
 #[cfg(feature = "system")]
 use crate::token::SubmissionMember;
 #[cfg(feature = "system")]
@@ -2392,8 +2396,41 @@ fn reconcile_coordinated_host_poll(
     report: PollReport,
     unread: &mut Vec<String>,
 ) -> Result<Vec<(String, JobId, JobStatus)>, GangWatchError> {
+    let mut observations = collect_member_observations(snapshot, host, members, report.jobs)?;
+
+    let mut jobs = Vec::with_capacity(members.len());
+    for (member, job_id) in members {
+        let Some(observation) = observations.remove(job_id) else {
+            unread.push(format!(
+                "approved member {} on {} was not visible; policy deferred",
+                member.job_id, host.name
+            ));
+            continue;
+        };
+        check_member_observation_identity(snapshot, run_id, member, &observation)?;
+        if let Some(error) = &observation.liveness_error {
+            unread.push(format!(
+                "member {} on {} has uncertain liveness ({error}); policy deferred",
+                member.job_id, host.name
+            ));
+        }
+        let status = observation.reconcile(&report.boot_id);
+        jobs.push((host.name.clone(), job_id.clone(), status));
+    }
+    Ok(jobs)
+}
+
+/// Keeps the polled rows that belong to approved members, refusing a host
+/// that reported conflicting rows for one.
+#[cfg(feature = "system")]
+fn collect_member_observations(
+    snapshot: &GangWatchSnapshot,
+    host: &crate::Host,
+    members: &[(GangWatchMember, JobId)],
+    polled: Vec<JobObservation>,
+) -> Result<BTreeMap<JobId, JobObservation>, GangWatchError> {
     let mut observations = BTreeMap::new();
-    for observation in report.jobs {
+    for observation in polled {
         if !members
             .iter()
             .any(|(member, _)| member.job_id == observation.id.to_string())
@@ -2410,47 +2447,40 @@ fn reconcile_coordinated_host_poll(
             ));
         }
     }
+    Ok(observations)
+}
 
-    let mut jobs = Vec::with_capacity(members.len());
-    for (member, job_id) in members {
-        let Some(observation) = observations.remove(job_id) else {
-            unread.push(format!(
-                "approved member {} on {} was not visible; policy deferred",
-                member.job_id, host.name
-            ));
-            continue;
-        };
-        if let Some(error) = observation.run_id_error.as_deref() {
-            return Err(uncertain_membership(
-                &snapshot.manifest_id,
-                format!(
-                    "member {} has invalid run metadata ({error})",
-                    member.job_id
-                ),
-            ));
-        }
-        if observation.run_id.as_ref() != Some(run_id)
-            || observation.manifest.as_deref() != Some(snapshot.manifest_id.as_str())
-            || observation.gang.as_deref() != Some(snapshot.manifest_id.as_str())
-        {
-            return Err(uncertain_membership(
-                &snapshot.manifest_id,
-                format!(
-                    "member {} poll identity differs from the approved run",
-                    member.job_id
-                ),
-            ));
-        }
-        if let Some(error) = &observation.liveness_error {
-            unread.push(format!(
-                "member {} on {} has uncertain liveness ({error}); policy deferred",
-                member.job_id, host.name
-            ));
-        }
-        let status = observation.reconcile(&report.boot_id);
-        jobs.push((host.name.clone(), job_id.clone(), status));
+/// Refuses a member row whose run, manifest or gang identity is not the
+/// approved run's.
+#[cfg(feature = "system")]
+fn check_member_observation_identity(
+    snapshot: &GangWatchSnapshot,
+    run_id: &RunId,
+    member: &GangWatchMember,
+    observation: &JobObservation,
+) -> Result<(), GangWatchError> {
+    if let Some(error) = observation.run_id_error.as_deref() {
+        return Err(uncertain_membership(
+            &snapshot.manifest_id,
+            format!(
+                "member {} has invalid run metadata ({error})",
+                member.job_id
+            ),
+        ));
     }
-    Ok(jobs)
+    if observation.run_id.as_ref() != Some(run_id)
+        || observation.manifest.as_deref() != Some(snapshot.manifest_id.as_str())
+        || observation.gang.as_deref() != Some(snapshot.manifest_id.as_str())
+    {
+        return Err(uncertain_membership(
+            &snapshot.manifest_id,
+            format!(
+                "member {} poll identity differs from the approved run",
+                member.job_id
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "system")]
@@ -2712,32 +2742,7 @@ where
     // over many hosts took the sum, and an event that could not be published
     // part way through used to leave the remaining survivors running. The
     // events keep the order of `alive`.
-    let targets: Vec<Option<&crate::Host>> = alive
-        .iter()
-        .map(|(_, host_name, _, _)| hosts.iter().find(|host| host.name == host_name.as_str()))
-        .collect();
-    let runs = fanout::host_runs(
-        alive
-            .iter()
-            .map(|(_, host_name, job_id, _)| (host_name.as_str(), job_id.as_str())),
-    );
-    let mut asks = Vec::with_capacity(runs.len());
-    for run in runs {
-        let (targets, alive) = (&targets, &alive);
-        asks.push(async move {
-            let mut answers = Vec::with_capacity(run.len());
-            for index in run {
-                let answer = match targets[index] {
-                    Some(host) => Some(client.cancel(host, &alive[index].2, grace_secs).await),
-                    None => None,
-                };
-                answers.push((index, answer));
-            }
-            answers
-        });
-    }
-    let answers =
-        fanout::in_given_order(fanout::buffered(asks, fanout::DEFAULT_PROBE_CONCURRENCY).await);
+    let answers = ask_survivors_to_cancel(client, hosts, &alive, grace_secs).await;
     for ((member, host_name, _job_id, _status), answer) in alive.iter().zip(answers) {
         let Some(answer) = answer else {
             publish_gang_event(
@@ -2751,37 +2756,95 @@ where
             )?;
             continue;
         };
-        match answer {
-            Ok(outcome) => {
-                let kind = match outcome {
-                    CancelOutcome::Terminated | CancelOutcome::Killed => "survivor_cancelled",
-                    CancelOutcome::AlreadyGone => "survivor_already_gone",
-                    CancelOutcome::Unkillable => "survivor_uncancelled",
-                    CancelOutcome::StaleBoot
-                    | CancelOutcome::NoProcessGroup
-                    | CancelOutcome::NoSuchJob
-                    | CancelOutcome::Indeterminate => "cancellation_indeterminate",
-                };
-                let event = history.push_with_survivor_cancellation(
-                    kind,
-                    format!("survivor {}: {outcome:?}", member.job_id),
-                    Some(WatchSurvivorCancellation {
-                        job_id: member.job_id.clone(),
-                        host: host_name.clone(),
-                        outcome: format!("{outcome:?}"),
-                    }),
-                );
-                emit_bounded(event, emit)?;
-            }
-            Err(error) => publish_gang_event(
-                history,
-                emit,
-                "cancellation_error",
-                format!("survivor {}: {error}", member.job_id),
-            )?,
-        }
+        publish_survivor_answer(history, emit, member, host_name, answer)?;
     }
     Ok(())
+}
+
+/// Asks every survivor's host to cancel it, one host's survivors after
+/// another, and returns the answers in the order of `alive`; `None` where the
+/// survivor's host is not in the inventory.
+#[cfg(feature = "system")]
+async fn ask_survivors_to_cancel(
+    client: &JobClient<'_>,
+    hosts: &[crate::Host],
+    alive: &[(GangWatchMember, String, JobId, JobStatus)],
+    grace_secs: u32,
+) -> Vec<Option<Result<CancelOutcome, JobClientError>>> {
+    let targets: Vec<Option<&crate::Host>> = alive
+        .iter()
+        .map(|(_, host_name, _, _)| hosts.iter().find(|host| host.name == host_name.as_str()))
+        .collect();
+    let runs = fanout::host_runs(
+        alive
+            .iter()
+            .map(|(_, host_name, job_id, _)| (host_name.as_str(), job_id.as_str())),
+    );
+    let mut asks = Vec::with_capacity(runs.len());
+    for run in runs {
+        let targets = &targets;
+        asks.push(async move {
+            let mut answers = Vec::with_capacity(run.len());
+            for index in run {
+                let answer = match targets[index] {
+                    Some(host) => Some(client.cancel(host, &alive[index].2, grace_secs).await),
+                    None => None,
+                };
+                answers.push((index, answer));
+            }
+            answers
+        });
+    }
+    fanout::in_given_order(fanout::buffered(asks, fanout::DEFAULT_PROBE_CONCURRENCY).await)
+}
+
+/// Publishes one survivor's cancellation answer.
+#[cfg(feature = "system")]
+fn publish_survivor_answer<F>(
+    history: &mut WatchEventLog,
+    emit: &mut F,
+    member: &GangWatchMember,
+    host_name: &str,
+    answer: Result<CancelOutcome, JobClientError>,
+) -> Result<(), GangWatchError>
+where
+    F: FnMut(WatchEvent) -> Result<(), String>,
+{
+    match answer {
+        Ok(outcome) => {
+            let kind = survivor_cancellation_kind(outcome);
+            let event = history.push_with_survivor_cancellation(
+                kind,
+                format!("survivor {}: {outcome:?}", member.job_id),
+                Some(WatchSurvivorCancellation {
+                    job_id: member.job_id.clone(),
+                    host: host_name.to_owned(),
+                    outcome: format!("{outcome:?}"),
+                }),
+            );
+            emit_bounded(event, emit)
+        }
+        Err(error) => publish_gang_event(
+            history,
+            emit,
+            "cancellation_error",
+            format!("survivor {}: {error}", member.job_id),
+        ),
+    }
+}
+
+/// The watch event kind that reports a survivor's cancel outcome.
+#[cfg(feature = "system")]
+fn survivor_cancellation_kind(outcome: CancelOutcome) -> &'static str {
+    match outcome {
+        CancelOutcome::Terminated | CancelOutcome::Killed => "survivor_cancelled",
+        CancelOutcome::AlreadyGone => "survivor_already_gone",
+        CancelOutcome::Unkillable => "survivor_uncancelled",
+        CancelOutcome::StaleBoot
+        | CancelOutcome::NoProcessGroup
+        | CancelOutcome::NoSuchJob
+        | CancelOutcome::Indeterminate => "cancellation_indeterminate",
+    }
 }
 
 #[cfg(feature = "system")]
@@ -2923,62 +2986,9 @@ fn collect_gang_resume_members(
     let mut by_rank = BTreeMap::new();
     let mut seen_ids = BTreeSet::new();
     for (host, meta, _status) in records {
-        if meta
-            .gang_id
-            .as_deref()
-            .is_some_and(|value| value != gang_id)
-        {
-            return Err(uncertain_membership(
-                gang_id,
-                format!(
-                    "job {} has gang metadata {:?}, expected {:?}",
-                    meta.job_id, meta.gang_id, gang_id
-                ),
-            ));
-        }
-        if meta.host != host {
-            return Err(uncertain_membership(
-                gang_id,
-                format!(
-                    "job {} is recorded on host {:?} but was read from {:?}",
-                    meta.job_id, meta.host, host
-                ),
-            ));
-        }
-        let rank = metadata_rank(&meta).map_err(|reason| uncertain_membership(gang_id, reason))?;
-        let member_world_size =
-            metadata_world_size(&meta).map_err(|reason| uncertain_membership(gang_id, reason))?;
-        if member_world_size < plan.min_workers || member_world_size > plan.workers {
-            return Err(uncertain_membership(
-                gang_id,
-                format!(
-                    "job {} stores admitted world_size {}, outside plan quorum {}..{}",
-                    meta.job_id, member_world_size, plan.min_workers, plan.workers
-                ),
-            ));
-        }
-        if let Some(expected) = world_size {
-            if expected != member_world_size {
-                return Err(uncertain_membership(
-                    gang_id,
-                    format!(
-                        "job {} stores world_size {}, but another member stores {}",
-                        meta.job_id, member_world_size, expected
-                    ),
-                ));
-            }
-        } else {
-            world_size = Some(member_world_size);
-        }
-        if rank >= member_world_size {
-            return Err(uncertain_membership(
-                gang_id,
-                format!(
-                    "job {} stores rank {}, outside admitted world_size {}",
-                    meta.job_id, rank, member_world_size
-                ),
-            ));
-        }
+        let (rank, member_world_size) = validate_gang_resume_member(gang_id, plan, &host, &meta)?;
+        update_gang_resume_world_size(gang_id, &meta, member_world_size, &mut world_size)?;
+        validate_gang_resume_rank(gang_id, &meta, rank, member_world_size)?;
         let job_id = meta.job_id.to_string();
         if !seen_ids.insert(job_id.clone()) {
             return Err(uncertain_membership(
@@ -3016,6 +3026,117 @@ fn collect_gang_resume_members(
         world_size,
         missing_ranks,
     })
+}
+
+/// Checks a resumed member's attribution and the admitted world size against the plan.
+#[cfg(feature = "system")]
+fn validate_gang_resume_member(
+    gang_id: &str,
+    plan: &GangPlan,
+    host: &str,
+    meta: &JobMeta,
+) -> Result<(u32, u32), GangWatchError> {
+    validate_gang_resume_attribution(gang_id, host, meta)?;
+    let rank = metadata_rank(meta).map_err(|reason| uncertain_membership(gang_id, reason))?;
+    let member_world_size = read_gang_resume_world_size(gang_id, plan, meta)?;
+    Ok((rank, member_world_size))
+}
+
+/// Checks the gang ID and host against the job's metadata.
+#[cfg(feature = "system")]
+fn validate_gang_resume_attribution(
+    gang_id: &str,
+    host: &str,
+    meta: &JobMeta,
+) -> Result<(), GangWatchError> {
+    if meta
+        .gang_id
+        .as_deref()
+        .is_some_and(|value| value != gang_id)
+    {
+        return Err(uncertain_membership(
+            gang_id,
+            format!(
+                "job {} has gang metadata {:?}, expected {:?}",
+                meta.job_id, meta.gang_id, gang_id
+            ),
+        ));
+    }
+    if meta.host != host {
+        return Err(uncertain_membership(
+            gang_id,
+            format!(
+                "job {} is recorded on host {:?} but was read from {:?}",
+                meta.job_id, meta.host, host
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads a resumed member's admitted world size and checks the plan quorum.
+#[cfg(feature = "system")]
+fn read_gang_resume_world_size(
+    gang_id: &str,
+    plan: &GangPlan,
+    meta: &JobMeta,
+) -> Result<u32, GangWatchError> {
+    let member_world_size =
+        metadata_world_size(meta).map_err(|reason| uncertain_membership(gang_id, reason))?;
+    if member_world_size < plan.min_workers || member_world_size > plan.workers {
+        return Err(uncertain_membership(
+            gang_id,
+            format!(
+                "job {} stores admitted world_size {}, outside plan quorum {}..{}",
+                meta.job_id, member_world_size, plan.min_workers, plan.workers
+            ),
+        ));
+    }
+    Ok(member_world_size)
+}
+
+/// Records the first admitted world size and requires later members to agree.
+#[cfg(feature = "system")]
+fn update_gang_resume_world_size(
+    gang_id: &str,
+    meta: &JobMeta,
+    member_world_size: u32,
+    world_size: &mut Option<u32>,
+) -> Result<(), GangWatchError> {
+    if let Some(expected) = *world_size {
+        if expected != member_world_size {
+            return Err(uncertain_membership(
+                gang_id,
+                format!(
+                    "job {} stores world_size {}, but another member stores {}",
+                    meta.job_id, member_world_size, expected
+                ),
+            ));
+        }
+    } else {
+        *world_size = Some(member_world_size);
+    }
+    Ok(())
+}
+
+/// Checks that the rank fits the admitted world after world sizes have been reconciled.
+#[cfg(feature = "system")]
+fn validate_gang_resume_rank(
+    gang_id: &str,
+    meta: &JobMeta,
+    rank: u32,
+    member_world_size: u32,
+) -> Result<(), GangWatchError> {
+    if rank >= member_world_size {
+        return Err(uncertain_membership(
+            gang_id,
+            format!(
+                "job {} stores rank {}, outside admitted world_size {}",
+                meta.job_id, rank, member_world_size
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates retained gang records while preserving an incomplete admission
@@ -3180,6 +3301,17 @@ fn validate_gang_watch_run_snapshot(
             "selected authority record is not this gang run",
         ));
     }
+    let plan = parse_gang_watch_plan(spec, snapshot)?;
+    validate_gang_watch_members(spec, record, &plan)?;
+    Ok(plan)
+}
+
+/// Parses the selected gang's immutable manifest into a plan.
+#[cfg(feature = "system")]
+fn parse_gang_watch_plan(
+    spec: &GangWatchSpec,
+    snapshot: &[u8],
+) -> Result<GangPlan, GangWatchError> {
     let text = str::from_utf8(snapshot).map_err(|error| {
         uncertain_membership(
             &spec.gang_id,
@@ -3193,7 +3325,16 @@ fn validate_gang_watch_run_snapshot(
             "immutable run snapshot does not describe the selected gang",
         ));
     }
-    let plan = GangPlan::from_manifest(&manifest)?;
+    GangPlan::from_manifest(&manifest).map_err(Into::into)
+}
+
+/// Checks the persisted gang member set and requires at least one admitted rank.
+#[cfg(feature = "system")]
+fn validate_gang_watch_members(
+    spec: &GangWatchSpec,
+    record: &RunRecord,
+    plan: &GangPlan,
+) -> Result<(), GangWatchError> {
     if record.members.len() != plan.ranks.len() {
         return Err(uncertain_membership(
             &spec.gang_id,
@@ -3212,6 +3353,16 @@ fn validate_gang_watch_run_snapshot(
     }
     // The immutable member set covers the requested gang. Permits name only
     // the admitted elastic world, so unplaced ranks need no permit.
+    check_gang_member_ids(spec, record, plan)
+}
+
+/// Refuses a run member that is not one of the plan's `gang-rank:N` ranks.
+#[cfg(feature = "system")]
+fn check_gang_member_ids(
+    spec: &GangWatchSpec,
+    record: &RunRecord,
+    plan: &GangPlan,
+) -> Result<(), GangWatchError> {
     for member in &record.members {
         let rank = member.ordinal;
         let expected_member_id = format!("gang-rank:{rank}");
@@ -3222,7 +3373,7 @@ fn validate_gang_watch_run_snapshot(
             ));
         }
     }
-    Ok(plan)
+    Ok(())
 }
 
 #[cfg(feature = "system")]
@@ -3239,19 +3390,98 @@ async fn read_one_gang_watch_member(
     // run identity is the one every member must carry.
     let run_id = &record.run_id;
     let rank = member.ordinal;
+    check_member_permit(spec, record, member, permit)?;
+    let (host, candidate) = pinned_member_target(selected_hosts, spec, record, permit)?;
+    // Reprobe at this identity boundary. A cached alias answer must not let
+    // an inventory edit redirect this exact member read.
+    client.forget(&host.name).await;
+    // Each member read runs under the read deadline: a pinned host
+    // that stalls after the handshake is an unavailable host, as an
+    // unreachable one is, instead of holding the watch start open.
+    let context = transport::within(&host.name, deadline, client.context(host))
+        .await
+        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
+    if member_target_changed(client, host, candidate, &context)? {
+        return Err(uncertain_membership(
+            &spec.gang_id,
+            format!(
+                "pinned member host {:?} changed target identity",
+                permit.host
+            ),
+        ));
+    }
+    let (job_id, meta) =
+        read_member_meta(client, host, spec, run_id, permit, rank, deadline).await?;
+    let status = transport::within(&host.name, deadline, client.status(host, &job_id))
+        .await
+        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
+    Ok((host.name.clone(), meta, status))
+}
+
+/// Reads a pinned member's metadata and checks it against the approved run.
+#[cfg(feature = "system")]
+async fn read_member_meta(
+    client: &JobClient<'_>,
+    host: &crate::Host,
+    spec: &GangWatchSpec,
+    run_id: &RunId,
+    permit: &RunPermit,
+    rank: u32,
+    deadline: Duration,
+) -> Result<(JobId, JobMeta), GangWatchError> {
+    let job_id = JobId::parse(&permit.job_id).map_err(|error| {
+        uncertain_membership(&spec.gang_id, format!("invalid permit job ID: {error}"))
+    })?;
+    let meta = transport::within(&host.name, deadline, client.meta(host, &job_id))
+        .await
+        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
+    validate_coordinated_member_meta(
+        &spec.gang_id,
+        run_id,
+        &GangWatchMember {
+            job_id: permit.job_id.clone(),
+            host: permit.host.clone(),
+            rank: Some(rank),
+        },
+        &meta,
+    )?;
+    Ok((job_id, meta))
+}
+
+/// Checks that a run member is pinned to its permit's host and job identity.
+#[cfg(feature = "system")]
+fn check_member_permit(
+    spec: &GangWatchSpec,
+    record: &RunRecord,
+    member: &SubmissionMember,
+    permit: &RunPermit,
+) -> Result<(), GangWatchError> {
     if member.host.as_deref() != Some(permit.host.as_str()) {
         return Err(uncertain_membership(
             &spec.gang_id,
             format!("run member {:?} has no pinned permit", member.id),
         ));
     }
-    let expected_job_id = token::stable_job_id(run_id.as_str(), &member.id, record.created_at_ms);
+    let expected_job_id =
+        token::stable_job_id(record.run_id.as_str(), &member.id, record.created_at_ms);
     if permit.job_id != expected_job_id.to_string() {
         return Err(uncertain_membership(
             &spec.gang_id,
             format!("run member {:?} has an unexpected job identity", member.id),
         ));
     }
+    Ok(())
+}
+
+/// Finds a permit's pinned host in the inventory and among the run's
+/// candidates, refusing one whose endpoint changed.
+#[cfg(feature = "system")]
+fn pinned_member_target<'a>(
+    selected_hosts: &'a [crate::Host],
+    spec: &GangWatchSpec,
+    record: &'a RunRecord,
+    permit: &RunPermit,
+) -> Result<(&'a crate::Host, &'a SubmissionCandidateHost), GangWatchError> {
     let host = selected_hosts
         .iter()
         .find(|host| host.name == permit.host)
@@ -3283,47 +3513,23 @@ async fn read_one_gang_watch_member(
             format!("pinned member host {:?} changed endpoint", permit.host),
         ));
     }
-    // Reprobe at this identity boundary. A cached alias answer must not let
-    // an inventory edit redirect this exact member read.
-    client.forget(&host.name).await;
-    // Each member read runs under the read deadline: a pinned host
-    // that stalls after the handshake is an unavailable host, as an
-    // unreachable one is, instead of holding the watch start open.
-    let context = transport::within(&host.name, deadline, client.context(host))
-        .await
-        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
-    if context.capabilities.machine_id.as_deref() != Some(candidate.machine_id.as_str())
-        || context.state_root.path() != candidate.state_root
-        || run_watch_local_identity(client, host)? != candidate.local_identity
-    {
-        return Err(uncertain_membership(
-            &spec.gang_id,
-            format!(
-                "pinned member host {:?} changed target identity",
-                permit.host
-            ),
-        ));
-    }
-    let job_id = JobId::parse(&permit.job_id).map_err(|error| {
-        uncertain_membership(&spec.gang_id, format!("invalid permit job ID: {error}"))
-    })?;
-    let meta = transport::within(&host.name, deadline, client.meta(host, &job_id))
-        .await
-        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
-    validate_coordinated_member_meta(
-        &spec.gang_id,
-        run_id,
-        &GangWatchMember {
-            job_id: permit.job_id.clone(),
-            host: permit.host.clone(),
-            rank: Some(rank),
-        },
-        &meta,
-    )?;
-    let status = transport::within(&host.name, deadline, client.status(host, &job_id))
-        .await
-        .map_err(|error| gang_read_error(&spec.gang_id, error))?;
-    Ok((host.name.clone(), meta, status))
+    Ok((host, candidate))
+}
+
+/// Whether a pinned host's machine, state root or local identity differs
+/// from the run candidate it was admitted as.
+#[cfg(feature = "system")]
+fn member_target_changed(
+    client: &JobClient<'_>,
+    host: &crate::Host,
+    candidate: &SubmissionCandidateHost,
+    context: &HostContext,
+) -> Result<bool, GangWatchError> {
+    Ok(
+        context.capabilities.machine_id.as_deref() != Some(candidate.machine_id.as_str())
+            || context.state_root.path() != candidate.state_root
+            || run_watch_local_identity(client, host)? != candidate.local_identity,
+    )
 }
 
 #[cfg(feature = "system")]

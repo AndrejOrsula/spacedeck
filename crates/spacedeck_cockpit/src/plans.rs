@@ -440,6 +440,31 @@ pub(super) fn take_sync_plan(
     }
 }
 
+/// Returns whether two submit requests carry matching inline manifest text.
+fn same_submit_manifest(expected: &ManifestInput, actual: &ManifestInput) -> bool {
+    matches!(
+        (expected, actual),
+        (ManifestInput::Text(expected), ManifestInput::Text(actual)) if expected == actual
+    )
+}
+
+/// Returns whether a stored submit plan still matches the current selection and request.
+fn submit_plan_matches(
+    planned: &SubmitRequest,
+    request: &SubmitRequest,
+    planned_selection: &SelectionSnapshot,
+    selection: &SelectionSnapshot,
+    expires_at: u64,
+) -> bool {
+    plan_selection_matches(planned_selection, selection)
+        && same_submit_manifest(&planned.manifest, &request.manifest)
+        && planned.run_id.is_some()
+        && planned.idempotency_token == request.idempotency_token
+        && planned.on == request.on
+        && planned.drain == request.drain
+        && plan_is_live(expires_at)
+}
+
 pub(super) fn take_submit_plan(
     pending: &RefCell<PendingPlans>,
     request: &mut SubmitRequest,
@@ -454,18 +479,7 @@ pub(super) fn take_submit_plan(
     else {
         return Ok(None);
     };
-    let same_manifest = match (&planned.manifest, &request.manifest) {
-        (ManifestInput::Text(expected), ManifestInput::Text(actual)) => expected == actual,
-        _ => false,
-    };
-    if plan_selection_matches(&planned_selection, selection)
-        && same_manifest
-        && planned.run_id.is_some()
-        && planned.idempotency_token == request.idempotency_token
-        && planned.on == request.on
-        && planned.drain == request.drain
-        && plan_is_live(expires_at)
-    {
+    if submit_plan_matches(&planned, request, &planned_selection, selection, expires_at) {
         // The plan response resolves the durable run ID. Carry that canonical
         // identity with its token on approval; the idempotency token alone is
         // not enough for the browser's private approval state.
@@ -603,26 +617,24 @@ pub(super) fn stale_plan_error(action: &str) -> OpsError {
     ))
 }
 
-pub(super) fn answer_mutation_completed(answer: &BrowserAnswer) -> bool {
+/// Returns whether a gated-plan browser answer completed its mutation.
+fn gated_mutation_completed(answer: &BrowserAnswer) -> Option<bool> {
     match answer {
-        BrowserAnswer::Run { result, .. } => {
-            matches!(result, Ok(RunAnswer::Rows(_)))
-        }
-        BrowserAnswer::Cancel { result, .. } => {
-            matches!(result, Ok(Gated::Completed(_)))
-        }
-        BrowserAnswer::Wake { result, .. } => {
-            matches!(result, Ok(Gated::Completed(_)))
-        }
-        BrowserAnswer::Sync { result, .. } => {
-            matches!(result, Ok(Gated::Completed(_)))
-        }
-        BrowserAnswer::Submit { result, .. } => {
-            matches!(result, Ok(Gated::Completed(_)))
-        }
-        BrowserAnswer::Resume { result, .. } => {
-            matches!(result, Ok(Gated::Completed(_)))
-        }
+        BrowserAnswer::Cancel { result, .. } => Some(matches!(result, Ok(Gated::Completed(_)))),
+        BrowserAnswer::Wake { result, .. } => Some(matches!(result, Ok(Gated::Completed(_)))),
+        BrowserAnswer::Sync { result, .. } => Some(matches!(result, Ok(Gated::Completed(_)))),
+        BrowserAnswer::Submit { result, .. } => Some(matches!(result, Ok(Gated::Completed(_)))),
+        BrowserAnswer::Resume { result, .. } => Some(matches!(result, Ok(Gated::Completed(_)))),
+        _ => None,
+    }
+}
+
+pub(super) fn answer_mutation_completed(answer: &BrowserAnswer) -> bool {
+    if let Some(completed) = gated_mutation_completed(answer) {
+        return completed;
+    }
+    match answer {
+        BrowserAnswer::Run { result, .. } => matches!(result, Ok(RunAnswer::Rows(_))),
         BrowserAnswer::WatchStart { result, .. } => {
             matches!(result, Ok(WatchStartAnswer::Started(_)))
         }

@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use crate::ops::{
     CancelRequest, CancelUnreachable, CapacityRow, CheckRow, ConfigHostRow, HistoryRow, JobDetail,
-    JobListing, JobRow, LedgerRow, Listing, LiveRun, LogChunk, PlanRow, ResumeRequest, RunRow,
-    SessionListing, SessionRow, SetRow, SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Trends,
-    WakeRequest, WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
+    JobListing, JobRow, LedgerRow, Listing, LiveRun, LogChunk, OpsError, PlanRow, ResumeRequest,
+    RunRow, SessionListing, SessionRow, SetRow, SubmitRequest, SyncAnswer, SyncRequest, SyncRow,
+    Trends, WakeRequest, WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
 };
 use spacedeck::contract::{HostResult, StreamEvent, Summary};
 use spacedeck::diff::UnifiedDiff;
@@ -453,15 +453,80 @@ impl Debug for RedactedEnvironmentText<'_> {
 }
 
 impl Debug for Effect {
-    #[allow(clippy::too_many_lines)]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::None => formatter.write_str("None"),
             Self::Quit => formatter.write_str("Quit"),
-            Self::RefreshFleet => formatter.write_str("RefreshFleet"),
-            Self::RefreshJobs => formatter.write_str("RefreshJobs"),
-            Self::RefreshSessions => formatter.write_str("RefreshSessions"),
-            Self::FetchLogs => formatter.write_str("FetchLogs"),
+            Self::RefreshFleet
+            | Self::RefreshJobs
+            | Self::RefreshSessions
+            | Self::FetchLogs
+            | Self::FreeSlots
+            | Self::IdleGpus => formatter.write_str(self.refresh_name()),
+            Self::Ledger
+            | Self::Checks
+            | Self::History
+            | Self::WatchHeartbeat
+            | Self::WatchStatus
+            | Self::WatchStop
+            | Self::Plans => formatter.write_str(self.report_name()),
+            Self::Run { .. }
+            | Self::ConfirmRun { .. }
+            | Self::Submit { .. }
+            | Self::Resume { .. }
+            | Self::RevokePlan { .. } => self.fmt_launch(formatter),
+            Self::Cancel { .. }
+            | Self::Ping { .. }
+            | Self::Wake { .. }
+            | Self::HostDetail { .. }
+            | Self::JobDetail { .. }
+            | Self::ProposeHost { .. }
+            | Self::WriteHost { .. } => self.fmt_target(formatter),
+            Self::Exec { .. }
+            | Self::Confirm { .. }
+            | Self::Yank(_)
+            | Self::Peek { .. }
+            | Self::Sync { .. }
+            | Self::WatchStart { .. }
+            | Self::WatchGangStart { .. } => self.fmt_plain(formatter),
+        }
+    }
+}
+
+impl Effect {
+    /// The name of a field-less effect that polls the fleet; `fmt` sends no
+    /// other variant here.
+    fn refresh_name(&self) -> &'static str {
+        match self {
+            Self::RefreshFleet => "RefreshFleet",
+            Self::RefreshJobs => "RefreshJobs",
+            Self::RefreshSessions => "RefreshSessions",
+            Self::FetchLogs => "FetchLogs",
+            Self::FreeSlots => "FreeSlots",
+            Self::IdleGpus => "IdleGpus",
+            _ => "",
+        }
+    }
+
+    /// The name of a field-less effect that reads a report or drives the
+    /// watch; `fmt` sends no other variant here.
+    fn report_name(&self) -> &'static str {
+        match self {
+            Self::Ledger => "Ledger",
+            Self::Checks => "Checks",
+            Self::History => "History",
+            Self::WatchHeartbeat => "WatchHeartbeat",
+            Self::WatchStatus => "WatchStatus",
+            Self::WatchStop => "WatchStop",
+            Self::Plans => "Plans",
+            _ => "",
+        }
+    }
+
+    /// Formats an effect that launches work or spends a plan, with its private
+    /// fields redacted; `fmt` sends no other variant here.
+    fn fmt_launch(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
             Self::Run {
                 host_set,
                 command,
@@ -488,7 +553,67 @@ impl Debug for Effect {
                 .field("env", &RedactedEnvironment(env))
                 .field("plan_token", &"[redacted]")
                 .finish(),
+            Self::Submit {
+                manifest: _,
+                token: _,
+                on,
+                plan,
+            } => formatter
+                .debug_struct("Submit")
+                .field("manifest", &"[redacted]")
+                .field("token", &"[redacted]")
+                .field("on", on)
+                .field("plan", plan)
+                .finish(),
+            Self::Resume {
+                manifest,
+                run_id,
+                on,
+            } => formatter
+                .debug_struct("Resume")
+                .field("manifest", manifest)
+                .field("run_id", run_id)
+                .field("on", on)
+                .finish(),
+            Self::RevokePlan { token: _token } => formatter
+                .debug_struct("RevokePlan")
+                .field("token", &"[redacted]")
+                .finish(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Formats an effect that names one job, host or alias; `fmt` sends no
+    /// other variant here.
+    fn fmt_target(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
             Self::Cancel { job } => formatter.debug_struct("Cancel").field("job", job).finish(),
+            Self::Ping { host } => formatter.debug_struct("Ping").field("host", host).finish(),
+            Self::Wake { host } => formatter.debug_struct("Wake").field("host", host).finish(),
+            Self::HostDetail { host } => formatter
+                .debug_struct("HostDetail")
+                .field("host", host)
+                .finish(),
+            Self::JobDetail { job } => formatter
+                .debug_struct("JobDetail")
+                .field("job", job)
+                .finish(),
+            Self::ProposeHost { alias } => formatter
+                .debug_struct("ProposeHost")
+                .field("alias", alias)
+                .finish(),
+            Self::WriteHost { alias } => formatter
+                .debug_struct("WriteHost")
+                .field("alias", alias)
+                .finish(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Formats one of the remaining effects, whose fields print as they are;
+    /// `fmt` sends no other variant here.
+    fn fmt_plain(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
             Self::Exec { what, how } => formatter
                 .debug_struct("Exec")
                 .field("what", what)
@@ -500,21 +625,6 @@ impl Debug for Effect {
                 .field("then", then)
                 .finish(),
             Self::Yank(text) => formatter.debug_tuple("Yank").field(text).finish(),
-            Self::Ping { host } => formatter.debug_struct("Ping").field("host", host).finish(),
-            Self::FreeSlots => formatter.write_str("FreeSlots"),
-            Self::IdleGpus => formatter.write_str("IdleGpus"),
-            Self::Wake { host } => formatter.debug_struct("Wake").field("host", host).finish(),
-            Self::Ledger => formatter.write_str("Ledger"),
-            Self::Checks => formatter.write_str("Checks"),
-            Self::HostDetail { host } => formatter
-                .debug_struct("HostDetail")
-                .field("host", host)
-                .finish(),
-            Self::JobDetail { job } => formatter
-                .debug_struct("JobDetail")
-                .field("job", job)
-                .finish(),
-            Self::History => formatter.write_str("History"),
             Self::Peek {
                 host,
                 session,
@@ -549,44 +659,7 @@ impl Debug for Effect {
                 .field("on", on)
                 .field("plan", plan)
                 .finish(),
-            Self::WatchHeartbeat => formatter.write_str("WatchHeartbeat"),
-            Self::WatchStatus => formatter.write_str("WatchStatus"),
-            Self::WatchStop => formatter.write_str("WatchStop"),
-            Self::Submit {
-                manifest: _,
-                token: _,
-                on,
-                plan,
-            } => formatter
-                .debug_struct("Submit")
-                .field("manifest", &"[redacted]")
-                .field("token", &"[redacted]")
-                .field("on", on)
-                .field("plan", plan)
-                .finish(),
-            Self::Resume {
-                manifest,
-                run_id,
-                on,
-            } => formatter
-                .debug_struct("Resume")
-                .field("manifest", manifest)
-                .field("run_id", run_id)
-                .field("on", on)
-                .finish(),
-            Self::Plans => formatter.write_str("Plans"),
-            Self::RevokePlan { token: _token } => formatter
-                .debug_struct("RevokePlan")
-                .field("token", &"[redacted]")
-                .finish(),
-            Self::ProposeHost { alias } => formatter
-                .debug_struct("ProposeHost")
-                .field("alias", alias)
-                .finish(),
-            Self::WriteHost { alias } => formatter
-                .debug_struct("WriteHost")
-                .field("alias", alias)
-                .finish(),
+            _ => Ok(()),
         }
     }
 }
@@ -697,53 +770,8 @@ pub fn parse_browser_environment(input: &str) -> Result<Vec<String>, &'static st
             break;
         }
 
-        let name_start = index;
-        while index < chars.len() && chars[index] != '=' && !chars[index].is_whitespace() {
-            index += 1;
-        }
-        if index == name_start || chars.get(index) != Some(&'=') {
-            return Err(BROWSER_ENV_INVALID);
-        }
-        let name: String = chars[name_start..index].iter().collect();
-        index += 1;
-
-        let mut value = String::new();
-        let mut quote = None;
-        while index < chars.len() {
-            let character = chars[index];
-            match quote {
-                Some(delimiter) if character == delimiter => {
-                    quote = None;
-                    index += 1;
-                }
-                Some('"') | None if character == '\\' => {
-                    let Some(next) = chars.get(index + 1).copied() else {
-                        return Err(BROWSER_ENV_INVALID);
-                    };
-                    if quote.is_some() && !matches!(next, '\\' | '"' | '$' | '`' | '\n') {
-                        value.push('\\');
-                        index += 1;
-                    } else {
-                        if next != '\n' {
-                            value.push(next);
-                        }
-                        index += 2;
-                    }
-                }
-                None if character.is_whitespace() => break,
-                None if character == '\'' || character == '"' => {
-                    quote = Some(character);
-                    index += 1;
-                }
-                Some(_) | None => {
-                    value.push(character);
-                    index += 1;
-                }
-            }
-        }
-        if quote.is_some() {
-            return Err(BROWSER_ENV_INVALID);
-        }
+        let name = browser_environment_name(&chars, &mut index)?;
+        let value = browser_environment_value(&chars, &mut index)?;
         assignments.push((name, value));
     }
 
@@ -754,6 +782,75 @@ pub fn parse_browser_environment(input: &str) -> Result<Vec<String>, &'static st
         .into_iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect())
+}
+
+/// Reads the name of the assignment starting at `index` and steps past its
+/// `=`.
+fn browser_environment_name(chars: &[char], index: &mut usize) -> Result<String, &'static str> {
+    let name_start = *index;
+    while *index < chars.len() && chars[*index] != '=' && !chars[*index].is_whitespace() {
+        *index += 1;
+    }
+    if *index == name_start || chars.get(*index) != Some(&'=') {
+        return Err(BROWSER_ENV_INVALID);
+    }
+    let name: String = chars[name_start..*index].iter().collect();
+    *index += 1;
+    Ok(name)
+}
+
+/// Reads the value starting at `index` up to the first unquoted whitespace,
+/// removing its quotes and escapes.
+fn browser_environment_value(chars: &[char], index: &mut usize) -> Result<String, &'static str> {
+    let mut value = String::new();
+    let mut quote = None;
+    while *index < chars.len() {
+        let character = chars[*index];
+        match quote {
+            Some(delimiter) if character == delimiter => {
+                quote = None;
+                *index += 1;
+            }
+            Some('"') | None if character == '\\' => {
+                *index += browser_environment_escape(chars, *index, quote.is_some(), &mut value)?;
+            }
+            None if character.is_whitespace() => break,
+            None if matches!(character, '\'' | '"') => {
+                quote = Some(character);
+                *index += 1;
+            }
+            Some(_) | None => {
+                value.push(character);
+                *index += 1;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(BROWSER_ENV_INVALID);
+    }
+    Ok(value)
+}
+
+/// Applies the backslash at `index` to `value` and returns how many characters
+/// it consumed.
+fn browser_environment_escape(
+    chars: &[char],
+    index: usize,
+    quoted: bool,
+    value: &mut String,
+) -> Result<usize, &'static str> {
+    let Some(next) = chars.get(index + 1).copied() else {
+        return Err(BROWSER_ENV_INVALID);
+    };
+    if quoted && !matches!(next, '\\' | '"' | '$' | '`' | '\n') {
+        value.push('\\');
+        Ok(1)
+    } else {
+        if next != '\n' {
+            value.push(next);
+        }
+        Ok(2)
+    }
 }
 
 /// Redacts browser environment values for the Run form while leaving native
@@ -3514,85 +3611,94 @@ impl App {
             return revoke;
         }
         match &self.overlay {
-            Overlay::Confirm { then, .. } => {
-                match key {
-                    Key::Up | Key::Char('k') => {
-                        self.confirmation_scroll = self.confirmation_scroll.saturating_sub(1);
-                        Effect::None
-                    }
-                    Key::Down | Key::Char('j') => {
-                        self.confirmation_scroll = self.confirmation_scroll.saturating_add(1);
-                        Effect::None
-                    }
-                    // Page movement keeps a long Run preview reviewable on a
-                    // short terminal without making the approval modal depend
-                    // on the renderer's current dimensions.
-                    Key::Char('u') => {
-                        self.confirmation_scroll = self.confirmation_scroll.saturating_sub(8);
-                        Effect::None
-                    }
-                    Key::Char('d') => {
-                        self.confirmation_scroll = self.confirmation_scroll.saturating_add(8);
-                        Effect::None
-                    }
-                    Key::Char('y') => {
-                        let effect = (**then).clone();
-                        self.dismiss_confirmation();
-                        // Only a run takes the one-shot. Setting it for every
-                        // confirmation left it armed after a confirmed cancel or
-                        // sync, and the next wide run went without asking — the
-                        // rail removed by a keystroke on a different view.
-                        self.confirmed = matches!(effect, Effect::Run { .. });
-                        effect
-                    }
-                    // Anything that is not `y` or an explicit scroll command is
-                    // a no. A modal where several keys mean yes is a modal
-                    // that gets dismissed by accident.
-                    //
-                    // A no also revokes the plan on screen: its token would
-                    // otherwise stay spendable until it expired, an approval
-                    // the operator just declined. The token is the one shown
-                    // with this overlay, so no other plan can be revoked.
-                    _ => {
-                        let token = self
-                            .confirmation
-                            .as_ref()
-                            .and_then(|confirmation| confirmation.plan_token.clone());
-                        self.clear_confirmation();
-                        "cancelled".clone_into(&mut self.status);
-                        token.map_or(Effect::None, |token| Effect::RevokePlan { token })
-                    }
+            Overlay::Confirm { then, .. } => match key {
+                Key::Char('y') => {
+                    let effect = (**then).clone();
+                    self.dismiss_confirmation();
+                    // Only a run takes the one-shot. Setting it for every
+                    // confirmation left it armed after a confirmed cancel or
+                    // sync, and the next wide run went without asking — the
+                    // rail removed by a keystroke on a different view.
+                    self.confirmed = matches!(effect, Effect::Run { .. });
+                    effect
                 }
-            }
+                _ => self.scroll_or_decline_confirmation(key),
+            },
             Overlay::Submit => self.submit_key(key),
-            // The help and detail overlays scroll, because on a short terminal
-            // the view's own keys (or a verb list, or a peek) are the rows that
-            // did not fit. Every other key closes them and is consumed doing
-            // so: a key that closed the overlay and then also acted on the view
-            // underneath is how `?` `Esc` `Esc` used to quit.
-            Overlay::Help | Overlay::Detail { .. } => {
-                match key {
-                    Key::Down | Key::Char('j') => {
-                        self.help_scroll = self.help_scroll.saturating_add(1);
-                    }
-                    Key::Up | Key::Char('k') => {
-                        self.help_scroll = self.help_scroll.saturating_sub(1);
-                    }
-                    Key::Char('d') => self.help_scroll = self.help_scroll.saturating_add(8),
-                    Key::Char('u') => self.help_scroll = self.help_scroll.saturating_sub(8),
-                    _ => {
-                        self.help_scroll = 0;
-                        self.overlay = if mem::take(&mut self.help_returns_to_submit) {
-                            Overlay::Submit
-                        } else {
-                            Overlay::None
-                        };
-                    }
-                }
-                Effect::None
-            }
+            Overlay::Help | Overlay::Detail { .. } => self.scroll_or_close_overlay(key),
             Overlay::None => Effect::None,
         }
+    }
+
+    /// A key other than `y` while a confirmation is up: scroll it or decline.
+    fn scroll_or_decline_confirmation(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Up | Key::Char('k') => {
+                self.confirmation_scroll = self.confirmation_scroll.saturating_sub(1);
+                Effect::None
+            }
+            Key::Down | Key::Char('j') => {
+                self.confirmation_scroll = self.confirmation_scroll.saturating_add(1);
+                Effect::None
+            }
+            // Page movement keeps a long Run preview reviewable on a
+            // short terminal without making the approval modal depend
+            // on the renderer's current dimensions.
+            Key::Char('u') => {
+                self.confirmation_scroll = self.confirmation_scroll.saturating_sub(8);
+                Effect::None
+            }
+            Key::Char('d') => {
+                self.confirmation_scroll = self.confirmation_scroll.saturating_add(8);
+                Effect::None
+            }
+            // Anything that is not `y` or an explicit scroll command is
+            // a no. A modal where several keys mean yes is a modal
+            // that gets dismissed by accident.
+            //
+            // A no also revokes the plan on screen: its token would
+            // otherwise stay spendable until it expired, an approval
+            // the operator just declined. The token is the one shown
+            // with this overlay, so no other plan can be revoked.
+            _ => {
+                let token = self
+                    .confirmation
+                    .as_ref()
+                    .and_then(|confirmation| confirmation.plan_token.clone());
+                self.clear_confirmation();
+                "cancelled".clone_into(&mut self.status);
+                token.map_or(Effect::None, |token| Effect::RevokePlan { token })
+            }
+        }
+    }
+
+    /// A key while the help or a detail overlay is up.
+    ///
+    /// The help and detail overlays scroll, because on a short terminal
+    /// the view's own keys (or a verb list, or a peek) are the rows that
+    /// did not fit. Every other key closes them and is consumed doing
+    /// so: a key that closed the overlay and then also acted on the view
+    /// underneath is how `?` `Esc` `Esc` used to quit.
+    fn scroll_or_close_overlay(&mut self, key: Key) -> Effect {
+        match key {
+            Key::Down | Key::Char('j') => {
+                self.help_scroll = self.help_scroll.saturating_add(1);
+            }
+            Key::Up | Key::Char('k') => {
+                self.help_scroll = self.help_scroll.saturating_sub(1);
+            }
+            Key::Char('d') => self.help_scroll = self.help_scroll.saturating_add(8),
+            Key::Char('u') => self.help_scroll = self.help_scroll.saturating_sub(8),
+            _ => {
+                self.help_scroll = 0;
+                self.overlay = if mem::take(&mut self.help_returns_to_submit) {
+                    Overlay::Submit
+                } else {
+                    Overlay::None
+                };
+            }
+        }
+        Effect::None
     }
 
     fn submit_key(&mut self, key: Key) -> Effect {
@@ -4673,32 +4779,8 @@ impl App {
 
     fn on_enter(&mut self) -> Effect {
         match self.view {
-            View::Fleet => match self.selected_host() {
-                Some(host) => Effect::HostDetail {
-                    host: host.host.clone(),
-                },
-                None => Effect::None,
-            },
-            View::Jobs => match self.selected_job() {
-                Some(job) => {
-                    let id = job.id.clone();
-                    // A different job means a different log, so the accumulated
-                    // text and the offset both start over — appending the new
-                    // job's output to the old job's is the obvious bug here.
-                    if self.log_job.as_deref() != Some(id.as_str()) {
-                        self.log_text.clear();
-                        self.log_offset = 0;
-                        self.log_generation = 0;
-                        self.log_cursor = 0;
-                        self.log_remote_path = None;
-                        self.log_result_line = None;
-                    }
-                    self.log_job = Some(id);
-                    self.view = View::Logs;
-                    Effect::FetchLogs
-                }
-                None => Effect::None,
-            },
+            View::Fleet => self.detail_selected_host(),
+            View::Jobs => self.open_selected_job_log(),
             View::Run => {
                 let command: Vec<String> = self
                     .run_command
@@ -4712,46 +4794,93 @@ impl App {
                 let hosts = self.run_hosts.clone();
                 self.plan_run(hosts, command)
             }
-            View::Sync => match self.selected_profile().map(|p| p.name.clone()) {
-                // Plan first, always. A push profile with a typo in `exclude`
-                // is how a `.git/` lands on five hosts, and the dry run is the
-                // only thing between the two.
-                Some(profile) => Effect::Sync {
-                    profile,
-                    on: self.sync_on.clone(),
-                    plan: true,
-                },
-                None => Effect::None,
+            View::Sync => self.plan_selected_sync(),
+            View::Sessions => self.peek_selected_session(),
+            View::Config => self.propose_selected_candidate(),
+            View::Logs => Effect::None,
+        }
+    }
+
+    /// Enter on the Fleet view: asks for the selected host's detail.
+    fn detail_selected_host(&self) -> Effect {
+        match self.selected_host() {
+            Some(host) => Effect::HostDetail {
+                host: host.host.clone(),
             },
-            View::Sessions => match self.selected_session() {
-                Some(session) => {
-                    if let Some(backend) = Backend::parse(&session.backend) {
-                        Effect::Peek {
-                            host: session.host.clone(),
-                            session: session.name.clone(),
-                            backend,
-                        }
-                    } else {
-                        self.status = format!(
-                            "{} has an unknown session backend {:?}",
-                            session.name, session.backend
-                        );
-                        Effect::None
-                    }
+            None => Effect::None,
+        }
+    }
+
+    /// Enter on the Sync view: plans the selected profile.
+    fn plan_selected_sync(&self) -> Effect {
+        match self.selected_profile().map(|p| p.name.clone()) {
+            // Plan first, always. A push profile with a typo in `exclude`
+            // is how a `.git/` lands on five hosts, and the dry run is the
+            // only thing between the two.
+            Some(profile) => Effect::Sync {
+                profile,
+                on: self.sync_on.clone(),
+                plan: true,
+            },
+            None => Effect::None,
+        }
+    }
+
+    /// Enter on the Jobs view: opens the selected job's log.
+    fn open_selected_job_log(&mut self) -> Effect {
+        match self.selected_job() {
+            Some(job) => {
+                let id = job.id.clone();
+                // A different job means a different log, so the accumulated
+                // text and the offset both start over — appending the new
+                // job's output to the old job's is the obvious bug here.
+                if self.log_job.as_deref() != Some(id.as_str()) {
+                    self.log_text.clear();
+                    self.log_offset = 0;
+                    self.log_generation = 0;
+                    self.log_cursor = 0;
+                    self.log_remote_path = None;
+                    self.log_result_line = None;
                 }
-                None => Effect::None,
-            },
-            View::Config => {
-                if self.config_pane == 3 {
-                    match self.candidates.get(self.config_cursor).cloned() {
-                        Some(alias) => Effect::ProposeHost { alias },
-                        None => Effect::None,
+                self.log_job = Some(id);
+                self.view = View::Logs;
+                Effect::FetchLogs
+            }
+            None => Effect::None,
+        }
+    }
+
+    /// Enter on the Sessions view: peeks at the selected session.
+    fn peek_selected_session(&mut self) -> Effect {
+        match self.selected_session() {
+            Some(session) => {
+                if let Some(backend) = Backend::parse(&session.backend) {
+                    Effect::Peek {
+                        host: session.host.clone(),
+                        session: session.name.clone(),
+                        backend,
                     }
                 } else {
+                    self.status = format!(
+                        "{} has an unknown session backend {:?}",
+                        session.name, session.backend
+                    );
                     Effect::None
                 }
             }
-            View::Logs => Effect::None,
+            None => Effect::None,
+        }
+    }
+
+    /// Enter on the Config view: proposes the selected SSH-config candidate.
+    fn propose_selected_candidate(&self) -> Effect {
+        if self.config_pane == 3 {
+            match self.candidates.get(self.config_cursor).cloned() {
+                Some(alias) => Effect::ProposeHost { alias },
+                None => Effect::None,
+            }
+        } else {
+            Effect::None
         }
     }
 
@@ -5060,24 +5189,7 @@ impl App {
     /// nothing. A divider says so and the text starts over: splicing new bytes
     /// onto stale ones renders a log that never existed.
     pub fn absorb_logs(&mut self, chunk: &LogChunk) {
-        let generation_changed = chunk.generation != self.log_generation;
-        let offset_regressed = !generation_changed && chunk.next_offset < self.log_offset;
-        let had_previous_state =
-            self.log_generation != 0 || self.log_offset != 0 || !self.log_text.is_empty();
-        if generation_changed || offset_regressed {
-            self.log_text.clear();
-            self.log_offset = 0;
-            self.log_cursor = 0;
-            if had_previous_state {
-                self.log_text
-                    .push_str("── the log was trimmed or the job relaunched ──\n");
-                "the log was trimmed; showing it from the start".clone_into(&mut self.status);
-            }
-        } else if chunk.next_offset <= self.log_offset && !chunk.text.is_empty() {
-            // Reconnects may replay the last request. Without a starting
-            // offset in the compact answer, a non advancing nonempty chunk is
-            // the safe duplicate signal; appending it would show bytes twice.
-            "duplicate log chunk ignored; waiting for a new offset".clone_into(&mut self.status);
+        if !self.prepare_log_chunk(chunk) {
             return;
         }
         self.log_generation = chunk.generation;
@@ -5099,6 +5211,31 @@ impl App {
         if self.follow {
             self.log_cursor = self.log_text.line_count().saturating_sub(1);
         }
+    }
+
+    /// Starts a new log generation or rejects a replayed chunk.
+    fn prepare_log_chunk(&mut self, chunk: &LogChunk) -> bool {
+        let generation_changed = chunk.generation != self.log_generation;
+        let offset_regressed = !generation_changed && chunk.next_offset < self.log_offset;
+        let had_previous_state =
+            self.log_generation != 0 || self.log_offset != 0 || !self.log_text.is_empty();
+        if generation_changed || offset_regressed {
+            self.log_text.clear();
+            self.log_offset = 0;
+            self.log_cursor = 0;
+            if had_previous_state {
+                self.log_text
+                    .push_str("── the log was trimmed or the job relaunched ──\n");
+                "the log was trimmed; showing it from the start".clone_into(&mut self.status);
+            }
+        } else if chunk.next_offset <= self.log_offset && !chunk.text.is_empty() {
+            // Reconnects may replay the last request. Without a starting
+            // offset in the compact answer, a non advancing nonempty chunk is
+            // the safe duplicate signal; appending it would show bytes twice.
+            "duplicate log chunk ignored; waiting for a new offset".clone_into(&mut self.status);
+            return false;
+        }
+        true
     }
 
     /// Starts folding a live run's events as they arrive.
@@ -5192,6 +5329,40 @@ impl App {
         }
     }
 
+    /// Keeps the outcome of a host that did not run to an exit status, and
+    /// drops the one an earlier event left for a host that did.
+    fn record_host_outcome(
+        &mut self,
+        host: &str,
+        status: contract::HostStatus,
+        exited: bool,
+        error: Option<&String>,
+    ) {
+        use spacedeck::contract::HostStatus;
+        if matches!(status, HostStatus::Unreachable | HostStatus::Cancelled)
+            || (status == HostStatus::Failed && !exited)
+        {
+            self.run_outcomes.insert(
+                host.to_owned(),
+                HostOutcome {
+                    status,
+                    error: error.cloned(),
+                },
+            );
+        } else {
+            self.run_outcomes.remove(host);
+        }
+    }
+
+    /// Shows a run's closing line, as a failure when any host did not succeed.
+    fn show_run_closing(&mut self, summary: &Summary, line: String) {
+        if summary.failed > 0 || summary.unreachable > 0 || summary.cancelled > 0 {
+            self.fail(line);
+        } else {
+            self.status = line;
+        }
+    }
+
     /// Records one event into the live run accumulators without refolding
     /// or status formatting. Returns `true` if this was the closing summary.
     fn record_stream_event(&mut self, event: &StreamEvent) -> bool {
@@ -5239,19 +5410,7 @@ impl App {
                 partial.error.clone_from(error);
                 partial.retryable = *retryable;
                 self.live_done.insert(host.clone());
-                if matches!(status, HostStatus::Unreachable | HostStatus::Cancelled)
-                    || (*status == HostStatus::Failed && exit.is_none())
-                {
-                    self.run_outcomes.insert(
-                        host.clone(),
-                        HostOutcome {
-                            status: *status,
-                            error: error.clone(),
-                        },
-                    );
-                } else {
-                    self.run_outcomes.remove(host);
-                }
+                self.record_host_outcome(host, *status, exit.is_some(), error.as_ref());
             }
             StreamEvent::Placement { .. } | StreamEvent::Sample { .. } => {}
             StreamEvent::Summary { summary, .. } => {
@@ -5259,11 +5418,7 @@ impl App {
                 // The CLI's closing line, so a run that reached nobody does
                 // not read as "1 distinct answer(s)".
                 let line = run_closing_line(summary, self.run_results.len());
-                if summary.failed > 0 || summary.unreachable > 0 || summary.cancelled > 0 {
-                    self.fail(line);
-                } else {
-                    self.status = line;
-                }
+                self.show_run_closing(summary, line);
                 return true;
             }
         }
@@ -5379,11 +5534,7 @@ impl App {
         self.run_results = rows;
         self.diff_marks.clear();
         self.result_cursor = 0;
-        if summary.failed > 0 || summary.unreachable > 0 || summary.cancelled > 0 {
-            self.fail(line);
-        } else {
-            self.status = line;
-        }
+        self.show_run_closing(&summary, line);
     }
 
     /// Calls `with` on the unified diff text and hunk count of `from` and
@@ -5713,6 +5864,28 @@ impl App {
                 .map(|(label, value)| format!("{label:<16} {value}")),
         );
         self.show_detail(host, body);
+    }
+
+    /// Opens a host detail overlay from a host-facts answer, or reports its
+    /// failure on the status line.
+    pub fn apply_host_detail(
+        &mut self,
+        host: String,
+        result: Result<Vec<(String, String)>, OpsError>,
+    ) {
+        match result {
+            Ok(facts) => self.show_host_detail(host, facts),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// Opens a job detail overlay from a job-detail answer, or reports its
+    /// failure on the status line.
+    pub fn apply_job_detail(&mut self, result: Result<JobDetail, OpsError>) {
+        match result {
+            Ok(detail) => self.show_job_detail(&detail),
+            Err(error) => self.fail(error),
+        }
     }
 
     /// Shows a labelled block of facts.

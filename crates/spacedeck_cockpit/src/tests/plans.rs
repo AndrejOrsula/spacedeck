@@ -1303,3 +1303,72 @@ async fn sync_watch_with_unexpected_snapshot_is_stopped_before_refusal() {
     assert!(app.borrow().watch_operation.is_none());
     assert!(app.borrow().failure.is_some());
 }
+
+#[wasm_bindgen_test]
+async fn execute_watch_gang_start_plans_and_rejects_invalid_run_id() {
+    let (source, _) = RecordingOps::new(None);
+    let (app, runtime) = watch_runtime(&source, false);
+
+    runtime.dispatch(Effect::WatchGangStart {
+        gang_id: "study-42".to_owned(),
+        run_id: Some("not-a-run-id".to_owned()),
+        on: "@all".to_owned(),
+        plan: true,
+    });
+    super::settle().await;
+    assert!(
+        app.borrow()
+            .failure
+            .as_deref()
+            .is_some_and(|failure| failure.contains("invalid coordinated run selector"))
+    );
+    assert!(source.starts.borrow().is_empty());
+
+    let run_id = "a".repeat(64);
+    runtime.dispatch(Effect::WatchGangStart {
+        gang_id: "study-42".to_owned(),
+        run_id: Some(run_id),
+        on: "@all".to_owned(),
+        plan: true,
+    });
+    super::settle().await;
+    assert_eq!(source.starts.borrow().len(), 1);
+}
+
+/// A direct revocation can change the status line after the frame that sent
+/// it, so its end asks for a frame; one the source swap has fenced out
+/// changed nothing on screen and asks for none.
+#[wasm_bindgen_test]
+async fn a_direct_revocation_repaints_only_for_the_source_that_sent_it() {
+    let (source, revoked) = RecordingOps::new(None);
+    let mut initial = App::new(Vec::new());
+    initial.face = Face::Browser;
+    initial.view = View::Jobs;
+    initial.submit_plan_token = Some("current-plan".to_owned());
+    let app = Rc::new(RefCell::new(initial));
+    let ops: Rc<dyn FleetOps> = Rc::<RecordingOps>::clone(&source);
+    let runtime = EffectExecutor::new(
+        Rc::clone(&app),
+        Rc::new(RefCell::new(Some(Rc::clone(&ops)))),
+    );
+
+    runtime.clear_private_state();
+    runtime.dirty.set(false);
+    super::settle().await;
+    assert_eq!(revoked.borrow().as_slice(), ["current-plan"]);
+    assert!(
+        runtime.dirty.get(),
+        "the finished revocation asks for a frame"
+    );
+
+    app.borrow_mut().submit_plan_token = Some("fenced-plan".to_owned());
+    runtime.clear_private_state();
+    runtime.replace_source(Some(ops));
+    runtime.dirty.set(false);
+    super::settle().await;
+    assert_eq!(revoked.borrow().as_slice(), ["current-plan", "fenced-plan"]);
+    assert!(
+        !runtime.dirty.get(),
+        "a revocation from the replaced source asks for no frame"
+    );
+}

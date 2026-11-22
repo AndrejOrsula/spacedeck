@@ -229,55 +229,11 @@ impl JobClient<'_> {
         let response = self
             .run_target_exec(host, &context, "run sidecar read", &script, None)
             .await?;
-        match response.get("result").and_then(Value::as_str) {
-            Some("absent") => {
-                return Err(JobClientError::RunNotFound {
-                    manifest_id: manifest_id.to_owned(),
-                    run_id: run_id.as_str().to_owned(),
-                });
-            }
-            Some("unavailable") => {
-                return Err(run_unavailable(
-                    &host.name,
-                    response_reason(&response, "target could not read the run sidecar"),
-                ));
-            }
-            Some("ok") => {}
-            _ => {
-                return Err(run_protocol(
-                    &host.name,
-                    "target returned an unknown run read result",
-                ));
-            }
-        }
-        let (record, record_size) = decode_record_field(&response, "record", &host.name)?;
-        validate_run_record(&record, manifest_id, run_id)
-            .map_err(|error| run_protocol(&host.name, error))?;
-        match pin_policy {
-            RunPinPolicy::SameStore if pin.names_same_store(&record.authority) => {}
-            RunPinPolicy::Exact | RunPinPolicy::SameStore => {
-                verify_run_pin(&pin, &record.authority, &host.name)?;
-            }
-        }
-        let snapshot_text = response
-            .get("snapshot")
-            .and_then(Value::as_str)
-            .ok_or_else(|| run_protocol(&host.name, "run response omitted snapshot bytes"))?;
-        let snapshot = general_purpose::STANDARD
-            .decode(snapshot_text)
-            .map_err(|_| run_protocol(&host.name, "run snapshot is not valid base64"))?;
-        if snapshot.len() > MAX_RUN_SNAPSHOT_BYTES {
-            return Err(run_protocol(
-                &host.name,
-                "run snapshot exceeds the 16 MiB protocol ceiling",
-            ));
-        }
-        if run_snapshot_digest(&snapshot) != record.snapshot_digest {
-            return Err(run_protocol(
-                &host.name,
-                "stored manifest snapshot digest does not match its run sidecar",
-            ));
-        }
+        run_read_result(&response, &host.name, manifest_id, run_id)?;
+        let (record, record_size) =
+            decode_read_run_record(&response, &host.name, manifest_id, run_id)?;
+        check_read_pin(pin_policy, &pin, &record.authority, &host.name)?;
+        let snapshot = decode_run_snapshot(&response, &host.name, &record)?;
         Ok((CoordinatedRun { record, snapshot }, record_size))
     }
 
@@ -319,21 +275,7 @@ impl JobClient<'_> {
         let response = self
             .run_target_exec(host, &context, "run sidecar catalog read", &script, None)
             .await?;
-        match response.get("result").and_then(Value::as_str) {
-            Some("ok") => {}
-            Some("unavailable") => {
-                return Err(run_unavailable(
-                    &host.name,
-                    response_reason(&response, "target could not read the run catalog"),
-                ));
-            }
-            _ => {
-                return Err(run_protocol(
-                    &host.name,
-                    "target returned an unknown run catalog result",
-                ));
-            }
-        }
+        run_catalog_result(&response, &host.name)?;
         let encoded_records = response
             .get("records")
             .and_then(Value::as_array)
@@ -347,30 +289,12 @@ impl JobClient<'_> {
         let mut records = Vec::with_capacity(encoded_records.len());
         let mut total_bytes = 0_usize;
         for encoded in encoded_records {
-            let encoded = encoded.as_str().ok_or_else(|| {
-                run_protocol(&host.name, "run catalog contains a non-string record")
-            })?;
-            let bytes = general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|_| run_protocol(&host.name, "run catalog record is not valid base64"))?;
-            total_bytes = total_bytes
-                .checked_add(bytes.len())
-                .ok_or_else(|| run_protocol(&host.name, "run catalog aggregate size overflowed"))?;
-            if total_bytes > MAX_RUN_CATALOG_BYTES {
-                return Err(run_protocol(
-                    &host.name,
-                    "run catalog exceeds its aggregate sidecar ceiling",
-                ));
-            }
-            let record = RunRecord::decode(&bytes).map_err(|error| {
-                run_protocol(
-                    &host.name,
-                    format!("run catalog sidecar is malformed: {error}"),
-                )
-            })?;
-            validate_run_record(&record, manifest_id, &record.run_id)
-                .map_err(|error| run_protocol(&host.name, error))?;
-            records.push(record);
+            records.push(decode_run_catalog_entry(
+                encoded,
+                &host.name,
+                manifest_id,
+                &mut total_bytes,
+            )?);
         }
         Ok(records)
     }
@@ -503,58 +427,76 @@ impl JobClient<'_> {
         if candidates.is_empty() {
             return Ok(0);
         }
+        self.validate_all_prune_candidates(host, &candidates)
+            .await?;
+        let has_coordinated = candidates
+            .iter()
+            .any(|candidate| matches!(candidate.identity, PruneIdentity::Coordinated(_)));
+        if !has_coordinated {
+            return self.prune_candidate_batches(host, days, &candidates).await;
+        }
+        let target_identity = self
+            .release_coordinated_prune_candidates(host, authority, inventory, &candidates)
+            .await?;
+
+        // Legacy candidates can be selected directly; coordinated candidates
+        // reached this point only after fresh observation and durable release.
+        self.ensure_prune_target_unchanged(host, &target_identity)
+            .await?;
+        self.prune_candidate_batches(host, days, &candidates).await
+    }
+
+    /// Bounds the candidate list and validates every candidate, legacy ones
+    /// against the target.
+    async fn validate_all_prune_candidates(
+        &self,
+        host: &Host,
+        candidates: &[PruneCandidate],
+    ) -> Result<(), JobClientError> {
         if candidates.len() > token::MAX_SUBMISSION_MEMBERS {
             return Err(prune_protocol(
                 host,
                 "candidate list exceeds the bounded coordinated-member ceiling",
             ));
         }
-        validate_prune_candidates(host, &candidates)?;
-        self.validate_legacy_prune_candidates(host, &candidates)
-            .await?;
-        let has_coordinated = candidates
-            .iter()
-            .any(|candidate| matches!(candidate.identity, PruneIdentity::Coordinated(_)));
-        if !has_coordinated {
-            let mut pruned = 0_usize;
-            for batch in candidates.chunks(128) {
-                let deleted = self.prune_selected_candidates(host, days, batch).await?;
-                if deleted > batch.len() {
-                    return Err(prune_protocol(
-                        host,
-                        "target pruned more entries than the selected candidate batch",
-                    ));
-                }
-                pruned = pruned.checked_add(deleted).ok_or_else(|| {
-                    prune_protocol(host, "prune count overflowed its bounded result")
-                })?;
-            }
-            return Ok(pruned);
-        }
+        validate_prune_candidates(host, candidates)?;
+        self.validate_legacy_prune_candidates(host, candidates)
+            .await
+    }
+
+    /// Measures the target, freshly observes the coordinated candidates and
+    /// durably releases their run permits, returning the measured identity.
+    async fn release_coordinated_prune_candidates(
+        &self,
+        host: &Host,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+        candidates: &[PruneCandidate],
+    ) -> Result<PruneTargetIdentity, JobClientError> {
         let target_identity = self.measure_prune_target_identity(host).await?;
         self.ensure_prune_target_unchanged(host, &target_identity)
             .await?;
-        let mut coordinated = Vec::new();
-        for candidate in &candidates {
-            if let PruneIdentity::Coordinated(run_id) = &candidate.identity {
-                coordinated.push((candidate.job_id.clone(), run_id.clone()));
-            }
-        }
+        let coordinated = coordinated_prune_ids(candidates);
         let observations = self.poll_prune_candidates(host, &coordinated).await?;
         self.release_prune_candidate_groups(
             host,
             authority,
             inventory,
             &target_identity,
-            &candidates,
+            candidates,
             &observations,
         )
         .await?;
+        Ok(target_identity)
+    }
 
-        // Legacy candidates can be selected directly; coordinated candidates
-        // reached this point only after fresh observation and durable release.
-        self.ensure_prune_target_unchanged(host, &target_identity)
-            .await?;
+    /// Deletes `candidates` in bounded batches and sums the counted result.
+    async fn prune_candidate_batches(
+        &self,
+        host: &Host,
+        days: u32,
+        candidates: &[PruneCandidate],
+    ) -> Result<usize, JobClientError> {
         let mut pruned = 0_usize;
         for batch in candidates.chunks(128) {
             let deleted = self.prune_selected_candidates(host, days, batch).await?;
@@ -581,37 +523,7 @@ impl JobClient<'_> {
         observations: &PrunePoll,
     ) -> Result<(), JobClientError> {
         let mut read_budget = RunPruneReadBudget::default();
-        let mut groups: BTreeMap<(String, RunId), Vec<&PruneCandidate>> = BTreeMap::new();
-        for candidate in candidates {
-            let PruneIdentity::Coordinated(run_id) = &candidate.identity else {
-                continue;
-            };
-            let observation = observations.jobs.get(&candidate.job_id).ok_or_else(|| {
-                prune_job_failure(
-                    host,
-                    &candidate.job_id,
-                    "batched poll omitted the age-eligible candidate",
-                )
-            })?;
-            if observation.run_id.as_ref() != Some(run_id) || observation.run_id_error.is_some() {
-                return Err(prune_job_failure(
-                    host,
-                    &candidate.job_id,
-                    "fresh metadata does not match the candidate run identity",
-                ));
-            }
-            let manifest_id = observation.manifest.as_deref().ok_or_else(|| {
-                prune_job_failure(
-                    host,
-                    &candidate.job_id,
-                    "fresh metadata omitted the manifest identity",
-                )
-            })?;
-            groups
-                .entry((manifest_id.to_owned(), run_id.clone()))
-                .or_default()
-                .push(candidate);
-        }
+        let groups = group_prune_candidates(host, candidates, observations)?;
         for ((manifest_id, run_id), members) in groups {
             let first_job = members
                 .first()
@@ -634,17 +546,7 @@ impl JobClient<'_> {
                 run_id: &run_id,
                 target_identity,
             };
-            let mut staged = Vec::with_capacity(members.len());
-            for candidate in members {
-                let observation = observations.jobs.get(&candidate.job_id).ok_or_else(|| {
-                    prune_job_failure(
-                        host,
-                        &candidate.job_id,
-                        "validated candidate observation disappeared before reconciliation",
-                    )
-                })?;
-                staged.push((candidate.job_id.clone(), Ok(observation.clone())));
-            }
+            let staged = stage_prune_members(host, members, observations)?;
             release_prune_run_members(
                 &mut release,
                 &observations.boot_id,
@@ -1093,6 +995,177 @@ fn verify_prune_target_pin(
 /// One coordinated member awaiting release, with the observation that must
 /// prove its quiescence, or why that observation could not be had.
 type StagedPruneMember = (JobId, Result<JobObservation, JobClientError>);
+
+/// The coordinated candidates' job and run identities, in candidate order.
+fn coordinated_prune_ids(candidates: &[PruneCandidate]) -> Vec<(JobId, RunId)> {
+    let mut coordinated = Vec::new();
+    for candidate in candidates {
+        if let PruneIdentity::Coordinated(run_id) = &candidate.identity {
+            coordinated.push((candidate.job_id.clone(), run_id.clone()));
+        }
+    }
+    coordinated
+}
+
+/// Groups coordinated candidates by manifest and run after checking each one
+/// against its fresh observation.
+fn group_prune_candidates<'c>(
+    host: &Host,
+    candidates: &'c [PruneCandidate],
+    observations: &PrunePoll,
+) -> Result<BTreeMap<(String, RunId), Vec<&'c PruneCandidate>>, JobClientError> {
+    let mut groups: BTreeMap<(String, RunId), Vec<&PruneCandidate>> = BTreeMap::new();
+    for candidate in candidates {
+        let PruneIdentity::Coordinated(run_id) = &candidate.identity else {
+            continue;
+        };
+        let observation = observations.jobs.get(&candidate.job_id).ok_or_else(|| {
+            prune_job_failure(
+                host,
+                &candidate.job_id,
+                "batched poll omitted the age-eligible candidate",
+            )
+        })?;
+        if observation.run_id.as_ref() != Some(run_id) || observation.run_id_error.is_some() {
+            return Err(prune_job_failure(
+                host,
+                &candidate.job_id,
+                "fresh metadata does not match the candidate run identity",
+            ));
+        }
+        let manifest_id = observation.manifest.as_deref().ok_or_else(|| {
+            prune_job_failure(
+                host,
+                &candidate.job_id,
+                "fresh metadata omitted the manifest identity",
+            )
+        })?;
+        groups
+            .entry((manifest_id.to_owned(), run_id.clone()))
+            .or_default()
+            .push(candidate);
+    }
+    Ok(groups)
+}
+
+/// Pairs each member of one run group with its validated observation.
+fn stage_prune_members(
+    host: &Host,
+    members: Vec<&PruneCandidate>,
+    observations: &PrunePoll,
+) -> Result<Vec<StagedPruneMember>, JobClientError> {
+    let mut staged = Vec::with_capacity(members.len());
+    for candidate in members {
+        let observation = observations.jobs.get(&candidate.job_id).ok_or_else(|| {
+            prune_job_failure(
+                host,
+                &candidate.job_id,
+                "validated candidate observation disappeared before reconciliation",
+            )
+        })?;
+        staged.push((candidate.job_id.clone(), Ok(observation.clone())));
+    }
+    Ok(staged)
+}
+
+/// Maps a run read's `result` field: `ok` continues, anything else is the
+/// typed absence, outage, or protocol error it names.
+fn run_read_result(
+    response: &Value,
+    host: &str,
+    manifest_id: &str,
+    run_id: &RunId,
+) -> Result<(), JobClientError> {
+    match response.get("result").and_then(Value::as_str) {
+        Some("absent") => Err(JobClientError::RunNotFound {
+            manifest_id: manifest_id.to_owned(),
+            run_id: run_id.as_str().to_owned(),
+        }),
+        Some("unavailable") => Err(run_unavailable(
+            host,
+            response_reason(response, "target could not read the run sidecar"),
+        )),
+        Some("ok") => Ok(()),
+        _ => Err(run_protocol(
+            host,
+            "target returned an unknown run read result",
+        )),
+    }
+}
+
+/// Decodes and checks the immutable snapshot a run read returned.
+fn decode_run_snapshot(
+    response: &Value,
+    host: &str,
+    record: &RunRecord,
+) -> Result<Vec<u8>, JobClientError> {
+    let snapshot_text = response
+        .get("snapshot")
+        .and_then(Value::as_str)
+        .ok_or_else(|| run_protocol(host, "run response omitted snapshot bytes"))?;
+    let snapshot = general_purpose::STANDARD
+        .decode(snapshot_text)
+        .map_err(|_| run_protocol(host, "run snapshot is not valid base64"))?;
+    if snapshot.len() > MAX_RUN_SNAPSHOT_BYTES {
+        return Err(run_protocol(
+            host,
+            "run snapshot exceeds the 16 MiB protocol ceiling",
+        ));
+    }
+    if run_snapshot_digest(&snapshot) != record.snapshot_digest {
+        return Err(run_protocol(
+            host,
+            "stored manifest snapshot digest does not match its run sidecar",
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// Maps a run catalog read's `result` field: `ok` continues, anything else
+/// is the typed outage or protocol error it names.
+fn run_catalog_result(response: &Value, host: &str) -> Result<(), JobClientError> {
+    match response.get("result").and_then(Value::as_str) {
+        Some("ok") => Ok(()),
+        Some("unavailable") => Err(run_unavailable(
+            host,
+            response_reason(response, "target could not read the run catalog"),
+        )),
+        _ => Err(run_protocol(
+            host,
+            "target returned an unknown run catalog result",
+        )),
+    }
+}
+
+/// Decodes one catalog sidecar, charging its bytes to the aggregate ceiling.
+fn decode_run_catalog_entry(
+    encoded: &Value,
+    host: &str,
+    manifest_id: &str,
+    total_bytes: &mut usize,
+) -> Result<RunRecord, JobClientError> {
+    let encoded = encoded
+        .as_str()
+        .ok_or_else(|| run_protocol(host, "run catalog contains a non-string record"))?;
+    let bytes = general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| run_protocol(host, "run catalog record is not valid base64"))?;
+    *total_bytes = total_bytes
+        .checked_add(bytes.len())
+        .ok_or_else(|| run_protocol(host, "run catalog aggregate size overflowed"))?;
+    if *total_bytes > MAX_RUN_CATALOG_BYTES {
+        return Err(run_protocol(
+            host,
+            "run catalog exceeds its aggregate sidecar ceiling",
+        ));
+    }
+    let record = RunRecord::decode(&bytes).map_err(|error| {
+        run_protocol(host, format!("run catalog sidecar is malformed: {error}"))
+    })?;
+    validate_run_record(&record, manifest_id, &record.run_id)
+        .map_err(|error| run_protocol(host, error))?;
+    Ok(record)
+}
 
 /// Releases every held permit of one run's prune candidates in one sidecar
 /// CAS.
@@ -1620,6 +1693,35 @@ fn admit_run_pin(
     }
     verify_run_pin(measured, stored, host)?;
     Ok(false)
+}
+
+/// Decodes a read's `record` field and requires it to be this manifest's run.
+fn decode_read_run_record(
+    response: &Value,
+    host: &str,
+    manifest_id: &str,
+    run_id: &RunId,
+) -> Result<(RunRecord, usize), JobClientError> {
+    let (record, record_size) = decode_record_field(response, "record", host)?;
+    validate_run_record(&record, manifest_id, run_id).map_err(|error| run_protocol(host, error))?;
+    Ok((record, record_size))
+}
+
+/// Applies a read's pin policy: a same-store pin passes `SameStore`, and
+/// anything else must match exactly.
+fn check_read_pin(
+    policy: RunPinPolicy,
+    pin: &RunAuthorityPin,
+    stored: &RunAuthorityPin,
+    host: &str,
+) -> Result<(), JobClientError> {
+    match policy {
+        RunPinPolicy::SameStore if pin.names_same_store(stored) => {}
+        RunPinPolicy::Exact | RunPinPolicy::SameStore => {
+            verify_run_pin(pin, stored, host)?;
+        }
+    }
+    Ok(())
 }
 
 fn verify_run_pin(

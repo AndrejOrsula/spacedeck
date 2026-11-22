@@ -112,9 +112,6 @@ pub(super) fn classify_resume(error: ResumeError, on: &str) -> CliError {
             "coordinated run {} for manifest {name:?} does not exist",
             run_id.as_str()
         )),
-        legacy @ E::LegacyPlacementRefused { .. } => {
-            CliError::classified(legacy.to_string(), ErrorCode::from(&legacy))
-        }
         E::RunCapIncrease {
             run_id,
             persisted,
@@ -129,42 +126,55 @@ pub(super) fn classify_resume(error: ResumeError, on: &str) -> CliError {
              `spacedeck submit` and it will be resumable afterwards"
         )),
         E::Client(inner) => CliError::from(inner),
+        unreachable @ E::Unreachable { .. } => classify_unreachable_resume(&unreachable),
+        unreadable @ E::UnreadableRecord { .. } => classify_unreadable_resume(&unreadable),
+        recorded => classify_recorded_resume(recorded),
+    }
+}
+
+/// A resume refused by what the stored records or the inventory say: legacy
+/// state, a stored manifest, a host set, or a narrowing that left nothing.
+fn classify_recorded_resume(error: ResumeError) -> CliError {
+    use spacedeck::schedule::ResumeError as E;
+
+    match error {
         stored @ E::Stored { .. } => {
             CliError::classified(stored.to_string(), ErrorCode::InvalidManifest)
         }
         hosts @ E::Hosts(_) => CliError::classified(hosts.to_string(), ErrorCode::InvalidHostSet),
         // `--on` resolved, but left a job still to place with no host of its
         // own set: a usage error naming nothing, never a wider placement.
-        narrowed @ E::NarrowedAway { .. } => {
-            CliError::classified(narrowed.to_string(), ErrorCode::from(&narrowed))
-        }
-        // The fleet was asked and could not be read completely: a
-        // transport-class failure, never a usage error.
-        unreachable @ E::Unreachable { .. } => {
-            let mut out = CliError::total_failure(unreachable.to_string())
-                .with_code(ErrorCode::from(&unreachable));
-            if let Some(host) = unreachable.host() {
-                out = out.with_host(host.to_owned());
-            }
-            // Always a bool, by the rule `cancel` follows: true only when
-            // every unanswered host's failure is retryable, and a failure
-            // whose retryability is unknown counts as not retryable.
-            out.with_retryable(unreachable.retryable().unwrap_or(false))
-        }
-        // A host answered with a record nobody can read. Nothing was placed,
-        // and the fleet was asked, so exit 3 as for `unreachable`; the code is
-        // `internal` because no argument was wrong and no host was down, and
-        // it is not retryable because a broken record does not mend itself.
-        unreadable @ E::UnreadableRecord { .. } => {
-            let mut out = CliError::total_failure(unreadable.to_string())
-                .with_code(ErrorCode::from(&unreadable))
-                .with_retryable(false);
-            if let Some(host) = unreadable.host() {
-                out = out.with_host(host.to_owned());
-            }
-            out
-        }
+        // Legacy placement refusals take their code from the error the same way.
+        other => CliError::classified(other.to_string(), ErrorCode::from(&other)),
     }
+}
+
+/// The fleet was asked and could not be read completely: a
+/// transport-class failure, never a usage error.
+fn classify_unreachable_resume(unreachable: &ResumeError) -> CliError {
+    let mut out =
+        CliError::total_failure(unreachable.to_string()).with_code(ErrorCode::from(unreachable));
+    if let Some(host) = unreachable.host() {
+        out = out.with_host(host.to_owned());
+    }
+    // Always a bool, by the rule `cancel` follows: true only when
+    // every unanswered host's failure is retryable, and a failure
+    // whose retryability is unknown counts as not retryable.
+    out.with_retryable(unreachable.retryable().unwrap_or(false))
+}
+
+/// A host answered with a record nobody can read. Nothing was placed, and the
+/// fleet was asked, so exit 3 as for `unreachable`; the code is `internal`
+/// because no argument was wrong and no host was down, and it is not retryable
+/// because a broken record does not mend itself.
+fn classify_unreadable_resume(unreadable: &ResumeError) -> CliError {
+    let mut out = CliError::total_failure(unreadable.to_string())
+        .with_code(ErrorCode::from(unreadable))
+        .with_retryable(false);
+    if let Some(host) = unreadable.host() {
+        out = out.with_host(host.to_owned());
+    }
+    out
 }
 
 /// Classifies a refusal after a coordinated run has been selected.

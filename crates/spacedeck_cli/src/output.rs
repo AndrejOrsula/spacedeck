@@ -5,9 +5,10 @@ use crate::config_file;
 use crate::error::CliError;
 use spacedeck::capability::{Capabilities, HostCapabilities, JobSupport};
 use spacedeck::contract::{
-    Envelope, ErrorCode, ExcludedHost, ExitCode, HostResult, HostStatus, SCHEMA, Stream,
+    Envelope, ErrorCode, ExcludedHost, ExitCode, Fold, HostResult, HostStatus, SCHEMA, Stream,
     StreamEvent, Summary as ResultSummary,
 };
+use spacedeck::diff::DiffReport;
 use spacedeck::doctor::{Check, Verdict};
 use spacedeck::ledger::{By, LedgerEntry};
 use spacedeck::plan::Plan;
@@ -252,42 +253,64 @@ pub fn human(results: &[HostResult], no_fold: bool) {
             print_one(&r.host, r);
         }
     } else {
-        // Only hosts that actually ran take part in folding. An unreachable
-        // host has no output, and folding it in would print a row of hosts with
-        // nothing after the colon — which reads as "they answered with
-        // silence" rather than "they never answered".
-        let ran: Vec<HostResult> = results
-            .iter()
-            .filter(|r| r.status != HostStatus::Unreachable)
-            .cloned()
-            .collect();
-        for fold in contract::fold_results(&ran) {
-            let label = fold.label();
-            let body = fold.output.trim_end_matches('\n');
-            let errors = fold.stderr.trim_end_matches('\n');
-            if body.is_empty() && errors.is_empty() {
-                println!("{label}:");
-            } else {
-                for line in body.lines() {
-                    println!("{label}: {line}");
-                }
-            }
-            // On stderr, so a pipeline reading stdout still gets only output,
-            // and a person watching the terminal still gets told why.
-            for line in errors.lines() {
-                eprintln!("{label}: {line}");
-            }
-        }
-        // Reasons never fold: why a host was unreachable is specific to it.
-        for r in results {
-            if r.status == HostStatus::Unreachable
-                && let Some(err) = &r.error
-            {
-                eprintln!("{}: {err}", r.host);
-            }
-        }
+        print_folded(results);
     }
 
+    print_run_footer(results);
+}
+
+/// `run`'s folded rendering: one block per distinct answer, then why each
+/// unreachable host did not answer.
+fn print_folded(results: &[HostResult]) {
+    // Only hosts that actually ran take part in folding. An unreachable
+    // host has no output, and folding it in would print a row of hosts with
+    // nothing after the colon — which reads as "they answered with
+    // silence" rather than "they never answered".
+    let ran: Vec<HostResult> = results
+        .iter()
+        .filter(|r| r.status != HostStatus::Unreachable)
+        .cloned()
+        .collect();
+    for fold in contract::fold_results(&ran) {
+        print_fold(&fold);
+    }
+    // Reasons never fold: why a host was unreachable is specific to it.
+    print_unreachable_reasons(results);
+}
+
+/// One fold: its output on stdout and its stderr on stderr, each line labelled
+/// with the hosts that gave it.
+fn print_fold(fold: &Fold) {
+    let label = fold.label();
+    let body = fold.output.trim_end_matches('\n');
+    let errors = fold.stderr.trim_end_matches('\n');
+    if body.is_empty() && errors.is_empty() {
+        println!("{label}:");
+    } else {
+        for line in body.lines() {
+            println!("{label}: {line}");
+        }
+    }
+    // On stderr, so a pipeline reading stdout still gets only output,
+    // and a person watching the terminal still gets told why.
+    for line in errors.lines() {
+        eprintln!("{label}: {line}");
+    }
+}
+
+/// Why each unreachable host did not answer, on stderr.
+fn print_unreachable_reasons(results: &[HostResult]) {
+    for r in results {
+        if r.status == HostStatus::Unreachable
+            && let Some(err) = &r.error
+        {
+            eprintln!("{}: {err}", r.host);
+        }
+    }
+}
+
+/// The silent failures and the closing count, on stderr, after a `run`.
+fn print_run_footer(results: &[HostResult]) {
     // A host that failed *silently* is named here, because nothing else names
     // it. Folding keeps two hosts apart when their exit codes differ, so
     // `echo same` succeeding on one and failing on the other prints two
@@ -357,73 +380,72 @@ pub fn diff(json: bool, results: &[HostResult]) {
     let report = diff::diff_folds(&contract::fold_results(&ran));
 
     if json {
-        // The envelope, with the report beside the results: `reference` and
-        // `diffs` are additive keys on the `run` envelope.
-        let envelope = Envelope::new("run", results.to_vec());
-        let mut body = serde_json::to_value(&envelope).unwrap_or_default();
-        if let serde_json::Value::Object(map) = &mut body {
-            let (reference, diffs) = report.as_ref().map_or(
-                (
-                    serde_json::Value::Null,
-                    serde_json::Value::Array(Vec::new()),
-                ),
-                |report| {
-                    (
-                        serde_json::to_value(&report.reference).unwrap_or_default(),
-                        serde_json::to_value(&report.diffs).unwrap_or_default(),
-                    )
-                },
-            );
-            map.insert("reference".to_owned(), reference);
-            map.insert("diffs".to_owned(), diffs);
-        }
-        println!("{body}");
+        println!("{}", diff_json(results, report.as_ref()));
         return;
     }
 
     if let Some(report) = &report {
-        let hosts = report.reference.hosts.len();
-        println!(
-            "{}: reference ({hosts} host(s){})",
-            report.reference.label,
-            report
-                .reference
-                .exit
-                .map_or_else(String::new, |e| format!(", exit {e}"))
+        print_diff_report(report);
+    }
+    print_unreachable_reasons(results);
+    print_run_footer(results);
+}
+
+/// The `run --diff` envelope: the `run` envelope with the report beside the
+/// results.
+fn diff_json(results: &[HostResult], report: Option<&DiffReport>) -> serde_json::Value {
+    // The envelope, with the report beside the results: `reference` and
+    // `diffs` are additive keys on the `run` envelope.
+    let envelope = Envelope::new("run", results.to_vec());
+    let mut body = serde_json::to_value(&envelope).unwrap_or_default();
+    if let serde_json::Value::Object(map) = &mut body {
+        let (reference, diffs) = report.map_or(
+            (
+                serde_json::Value::Null,
+                serde_json::Value::Array(Vec::new()),
+            ),
+            |report| {
+                (
+                    serde_json::to_value(&report.reference).unwrap_or_default(),
+                    serde_json::to_value(&report.diffs).unwrap_or_default(),
+                )
+            },
         );
-        for diff in &report.diffs {
-            print!("{}", diff.unified);
-            if diff.hunks == 0 {
-                // Same stdout, separate fold: the reason is the exit or stderr.
-                println!(
-                    "{}: same output, exit {}",
-                    diff.label,
-                    diff.exit.map_or_else(|| "-".to_owned(), |e| e.to_string())
-                );
-            }
-            for line in diff.stderr.trim_end_matches('\n').lines() {
-                eprintln!("{}: {line}", diff.label);
-            }
-        }
-        if report.diffs.is_empty() {
-            eprintln!("no differences");
-        }
+        map.insert("reference".to_owned(), reference);
+        map.insert("diffs".to_owned(), diffs);
     }
-    for r in results {
-        if r.status == HostStatus::Unreachable
-            && let Some(err) = &r.error
-        {
-            eprintln!("{}: {err}", r.host);
-        }
-    }
-    for line in silent_failures(results) {
-        eprintln!("{line}");
-    }
-    let summary = ResultSummary::of(results);
-    eprintln!(
-        "{} host(s): {} ok, {} failed, {} unreachable",
-        summary.total, summary.ok, summary.failed, summary.unreachable
+    body
+}
+
+/// The human `run --diff` report: the reference fold, then each other fold as
+/// a unified diff against it.
+fn print_diff_report(report: &DiffReport) {
+    let hosts = report.reference.hosts.len();
+    println!(
+        "{}: reference ({hosts} host(s){})",
+        report.reference.label,
+        report
+            .reference
+            .exit
+            .map_or_else(String::new, |e| format!(", exit {e}"))
     );
+    for diff in &report.diffs {
+        print!("{}", diff.unified);
+        if diff.hunks == 0 {
+            // Same stdout, separate fold: the reason is the exit or stderr.
+            println!(
+                "{}: same output, exit {}",
+                diff.label,
+                diff.exit.map_or_else(|| "-".to_owned(), |e| e.to_string())
+            );
+        }
+        for line in diff.stderr.trim_end_matches('\n').lines() {
+            eprintln!("{}: {line}", diff.label);
+        }
+    }
+    if report.diffs.is_empty() {
+        eprintln!("no differences");
+    }
 }
 
 /// `gpus --idle`, including malformed ring records in machine output.
@@ -846,27 +868,9 @@ pub fn check(
     no_probe: bool,
 ) -> Verdict {
     let hosts = inventory.hosts();
-    let gpu_hosts = hosts.iter().filter(|h| h.gpus > 0).count();
-    let no_exec = hosts.iter().filter(|h| h.is_no_exec()).count();
-    let total_slots: u32 = hosts.iter().map(|h| h.slots).sum();
-    let groups: Vec<&str> = inventory.group_names().collect();
-    let missing_peer: Vec<&str> = hosts
-        .iter()
-        .filter(|h| h.peer_addr.is_none() && !h.is_no_exec())
-        .map(|h| h.name.as_str())
-        .collect();
-    let missing_local_peer: Vec<&str> = hosts
-        .iter()
-        .filter(|h| h.local && h.peer_addr.is_none() && !h.is_no_exec())
-        .map(|h| h.name.as_str())
-        .collect();
-    let missing_remote_peer: Vec<&str> = hosts
-        .iter()
-        .filter(|h| !h.local && h.peer_addr.is_none() && !h.is_no_exec())
-        .map(|h| h.name.as_str())
-        .collect();
+    let counts = InventoryCounts::of(inventory);
 
-    let checks = check_findings(config, inventory, probed, &missing_peer, no_probe);
+    let checks = check_findings(config, inventory, probed, &counts.missing_peer, no_probe);
     let verdict = doctor::worst(&checks);
 
     if json {
@@ -877,13 +881,13 @@ pub fn check(
             "command": "config check",
             "inventory": {
                 "hosts": hosts.len(),
-                "gpu_hosts": gpu_hosts,
-                "no_exec_hosts": no_exec,
-                "total_slots": total_slots,
-                "groups": groups,
-                "hosts_without_peer_addr": missing_peer,
-                "local_hosts_without_peer_addr": missing_local_peer,
-                "remote_hosts_without_peer_addr": missing_remote_peer,
+                "gpu_hosts": counts.gpu_hosts,
+                "no_exec_hosts": counts.no_exec,
+                "total_slots": counts.total_slots,
+                "groups": counts.groups,
+                "hosts_without_peer_addr": counts.missing_peer,
+                "local_hosts_without_peer_addr": counts.missing_local_peer,
+                "remote_hosts_without_peer_addr": counts.missing_remote_peer,
             },
             "limits": config.limits,
             "probed": probed,
@@ -899,15 +903,78 @@ pub fn check(
         return verdict;
     }
 
+    print_check(config, inventory, probed, &counts);
+    verdict
+}
+
+/// What `config check` counts in the inventory before any host is asked.
+struct InventoryCounts<'a> {
+    gpu_hosts: usize,
+    no_exec: usize,
+    total_slots: u32,
+    groups: Vec<&'a str>,
+    missing_peer: Vec<&'a str>,
+    missing_local_peer: Vec<&'a str>,
+    missing_remote_peer: Vec<&'a str>,
+}
+
+impl<'a> InventoryCounts<'a> {
+    /// Counts `inventory`'s hosts, slots, groups and hosts without a
+    /// `peer_addr`.
+    fn of(inventory: &'a Inventory) -> Self {
+        let hosts = inventory.hosts();
+        let gpu_hosts = hosts.iter().filter(|h| h.gpus > 0).count();
+        let no_exec = hosts.iter().filter(|h| h.is_no_exec()).count();
+        let total_slots: u32 = hosts.iter().map(|h| h.slots).sum();
+        let groups: Vec<&str> = inventory.group_names().collect();
+        let missing_peer: Vec<&str> = hosts
+            .iter()
+            .filter(|h| h.peer_addr.is_none() && !h.is_no_exec())
+            .map(|h| h.name.as_str())
+            .collect();
+        let missing_local_peer: Vec<&str> = hosts
+            .iter()
+            .filter(|h| h.local && h.peer_addr.is_none() && !h.is_no_exec())
+            .map(|h| h.name.as_str())
+            .collect();
+        let missing_remote_peer: Vec<&str> = hosts
+            .iter()
+            .filter(|h| !h.local && h.peer_addr.is_none() && !h.is_no_exec())
+            .map(|h| h.name.as_str())
+            .collect();
+        Self {
+            gpu_hosts,
+            no_exec,
+            total_slots,
+            groups,
+            missing_peer,
+            missing_local_peer,
+            missing_remote_peer,
+        }
+    }
+}
+
+/// The human `config check` report.
+fn print_check(
+    config: &Config,
+    inventory: &Inventory,
+    probed: &[HostCapabilities],
+    counts: &InventoryCounts<'_>,
+) {
+    let hosts = inventory.hosts();
+    let total_slots = counts.total_slots;
     println!("inventory: {} host(s), {total_slots} slot(s)", hosts.len());
-    println!("  with GPUs:  {gpu_hosts}");
-    println!("  no-exec:    {no_exec} (visible to sync, refused by run/submit)");
+    println!("  with GPUs:  {}", counts.gpu_hosts);
+    println!(
+        "  no-exec:    {} (visible to sync, refused by run/submit)",
+        counts.no_exec
+    );
     println!(
         "  groups:     {}",
-        if groups.is_empty() {
+        if counts.groups.is_empty() {
             "none".to_owned()
         } else {
-            groups.join(", ")
+            counts.groups.join(", ")
         }
     );
     if hosts.len() > config.limits.max_hosts_per_op {
@@ -918,10 +985,26 @@ pub fn check(
             hosts.len()
         );
     }
-    report_missing_peer_addresses(&missing_remote_peer, &missing_local_peer);
+    report_missing_peer_addresses(&counts.missing_remote_peer, &counts.missing_local_peer);
 
     report_env_passthrough(config);
 
+    report_unprobed_findings(config, inventory);
+
+    if probed.is_empty() {
+        println!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");
+        println!("state roots: unknown until capabilities are probed.");
+        return;
+    }
+
+    report_capabilities(inventory, probed);
+    if let Some(finding) = alias_root_finding(inventory, probed) {
+        println!("\n{}: {}", finding.verdict, finding.detail);
+    }
+}
+
+/// The findings `config check` makes from files alone, with no host asked.
+fn report_unprobed_findings(config: &Config, inventory: &Inventory) {
     // Before the probe branch, deliberately. This compares two files and needs
     // no host, so it still answers under `--no-probe` — which is the state an
     // inventory is usually in when it is wrong.
@@ -937,18 +1020,6 @@ pub fn check(
     if let Some(finding) = telemetry_deadline_finding(config, inventory) {
         println!("\nwarning: {}", finding.detail);
     }
-
-    if probed.is_empty() {
-        println!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");
-        println!("state roots: unknown until capabilities are probed.");
-        return verdict;
-    }
-
-    report_capabilities(inventory, probed);
-    if let Some(finding) = alias_root_finding(inventory, probed) {
-        println!("\n{}: {}", finding.verdict, finding.detail);
-    }
-    verdict
 }
 
 fn report_missing_peer_addresses(missing_remote_peer: &[&str], missing_local_peer: &[&str]) {
@@ -1004,30 +1075,7 @@ fn check_findings(
             ),
         ));
     }
-    let missing_local_peer = missing_peer
-        .iter()
-        .filter(|name| inventory.get(name).is_some_and(|host| host.local))
-        .count();
-    let missing_remote_peer = missing_peer.len().saturating_sub(missing_local_peer);
-    if !missing_peer.is_empty() {
-        // A note, not a warning, as the text has always said: `peer_addr` is
-        // optional for SSH hosts, while local gang peers need an explicit
-        // route. Either way, merely not using gangs must not exit 1.
-        let detail = if missing_local_peer > 0 && missing_remote_peer > 0 {
-            format!(
-                "{missing_remote_peer} SSH host(s) fall back to addr; {missing_local_peer} local host(s) require an explicit peer_addr"
-            )
-        } else if missing_local_peer > 0 {
-            format!(
-                "{missing_local_peer} local host(s) have no peer_addr; local gang peers require an explicit peer_addr"
-            )
-        } else {
-            format!(
-                "{missing_remote_peer} SSH host(s) have no peer_addr; gang rendezvous falls back to addr"
-            )
-        };
-        checks.push(Check::ok("peer_addr", detail));
-    }
+    checks.extend(peer_addr_finding(inventory, missing_peer));
     for (host, note) in addr_port_mistakes(inventory) {
         checks.push(Check::fail(&format!("addr {host}"), note));
     }
@@ -1051,6 +1099,45 @@ fn check_findings(
     if no_probe {
         checks.push(Check::ok("hosts", "not probed (`--no-probe`)"));
     }
+    push_probed_findings(&mut checks, inventory, probed);
+    checks
+}
+
+/// The `peer_addr` note, when any host that runs commands has none.
+fn peer_addr_finding(inventory: &Inventory, missing_peer: &[&str]) -> Option<Check> {
+    let missing_local_peer = missing_peer
+        .iter()
+        .filter(|name| inventory.get(name).is_some_and(|host| host.local))
+        .count();
+    let missing_remote_peer = missing_peer.len().saturating_sub(missing_local_peer);
+    if missing_peer.is_empty() {
+        return None;
+    }
+    // A note, not a warning, as the text has always said: `peer_addr` is
+    // optional for SSH hosts, while local gang peers need an explicit
+    // route. Either way, merely not using gangs must not exit 1.
+    let detail = if missing_local_peer > 0 && missing_remote_peer > 0 {
+        format!(
+            "{missing_remote_peer} SSH host(s) fall back to addr; {missing_local_peer} local host(s) require an explicit peer_addr"
+        )
+    } else if missing_local_peer > 0 {
+        format!(
+            "{missing_local_peer} local host(s) have no peer_addr; local gang peers require an explicit peer_addr"
+        )
+    } else {
+        format!(
+            "{missing_remote_peer} SSH host(s) have no peer_addr; gang rendezvous falls back to addr"
+        )
+    };
+    Some(Check::ok("peer_addr", detail))
+}
+
+/// Each probed host's own line, then what the inventory says wrongly about it.
+fn push_probed_findings(
+    checks: &mut Vec<Check>,
+    inventory: &Inventory,
+    probed: &[HostCapabilities],
+) {
     for entry in probed {
         // The core's own line for the host — `warn` when it could not be
         // reached or lacks something — plus what the inventory gets wrong.
@@ -1064,7 +1151,6 @@ fn check_findings(
             checks.push(Check::warn(&format!("inventory {}", entry.host), drift));
         }
     }
-    checks
 }
 
 /// Compares host-scoped state roots for aliases that measured the same target.

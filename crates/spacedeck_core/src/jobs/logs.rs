@@ -82,47 +82,29 @@ impl LogFollowDecoder {
         &mut self,
         line: &str,
     ) -> Result<Option<LogFollowRecord>, JobClientError> {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 6 || fields[0] != "slice" {
-            return Err(malformed_log_follow(format!(
-                "expected six fields in a slice frame, got {}",
-                fields.len()
-            )));
-        }
-        let generation = log_follow_number(fields[1], "generation")?;
-        let size = log_follow_number(fields[2], "log size")?;
-        let start = log_follow_number(fields[3], "frame offset")?;
-        let status = JobStatus::parse(fields[4])?;
-        let raw = general_purpose::STANDARD
-            .decode(fields[5])
-            .map_err(|_| malformed_log_follow("slice data is not valid base64"))?;
-        if raw.len() > self.max_bytes {
-            return Err(malformed_log_follow(format!(
-                "slice carries {} bytes, above the {} byte frame ceiling",
-                raw.len(),
-                self.max_bytes
-            )));
-        }
+        let LogFollowFrame {
+            generation,
+            size,
+            start,
+            status,
+            raw,
+        } = parse_log_follow_fields(line, self.max_bytes)?;
+        let generation_changed =
+            self.advance_log_follow_generation(generation, size, start, raw.is_empty())?;
+        validate_log_follow_extent(start, size, raw.len())?;
+        Ok(self.accept_log_follow_slice(generation, size, start, status, &raw, generation_changed))
+    }
 
+    /// Verifies the cursor and handles a first frame or a generation reset.
+    fn advance_log_follow_generation(
+        &mut self,
+        generation: u64,
+        size: u64,
+        start: u64,
+        empty: bool,
+    ) -> Result<bool, JobClientError> {
         let generation_changed = if !self.seen {
-            // The target clamps an offset beyond the current file size to the
-            // end before taking its snapshot. An empty first frame may
-            // therefore start below the requested cursor; accepting that
-            // specific case keeps a follower from treating an ordinary
-            // caught-up request as a protocol failure.
-            let clamped = raw.is_empty() && start == size && start < self.cursor;
-            if start != self.cursor && !clamped {
-                return Err(malformed_log_follow(format!(
-                    "first frame starts at {start}, expected {}",
-                    self.cursor
-                )));
-            }
-            if clamped {
-                self.cursor = start;
-            }
-            self.seen = true;
-            self.generation = Some(generation);
+            self.begin_log_follow_frame(generation, size, start, empty)?;
             false
         } else if self.generation == Some(generation) {
             if start != self.cursor {
@@ -147,22 +129,49 @@ impl LogFollowDecoder {
             true
         };
 
-        if start > size {
-            return Err(malformed_log_follow(format!(
-                "frame offset {start} is past the reported log size {size}"
-            )));
-        }
-        let end = start
-            .checked_add(u64::try_from(raw.len()).unwrap_or(u64::MAX))
-            .ok_or_else(|| malformed_log_follow("slice offset overflow"))?;
-        if end > size {
-            return Err(malformed_log_follow(format!(
-                "slice ends at {end}, past the reported log size {size}"
-            )));
-        }
+        Ok(generation_changed)
+    }
 
+    /// Accepts the first frame, including an empty frame clamped to EOF.
+    fn begin_log_follow_frame(
+        &mut self,
+        generation: u64,
+        size: u64,
+        start: u64,
+        empty: bool,
+    ) -> Result<(), JobClientError> {
+        // The target clamps an offset beyond the current file size to the
+        // end before taking its snapshot. An empty first frame may
+        // therefore start below the requested cursor; accepting that
+        // specific case keeps a follower from treating an ordinary
+        // caught-up request as a protocol failure.
+        let clamped = empty && start == size && start < self.cursor;
+        if start != self.cursor && !clamped {
+            return Err(malformed_log_follow(format!(
+                "first frame starts at {start}, expected {}",
+                self.cursor
+            )));
+        }
+        if clamped {
+            self.cursor = start;
+        }
+        self.seen = true;
+        self.generation = Some(generation);
+        Ok(())
+    }
+
+    /// Advances the cursor and emits only complete data or a significant empty frame.
+    fn accept_log_follow_slice(
+        &mut self,
+        generation: u64,
+        size: u64,
+        start: u64,
+        status: JobStatus,
+        raw: &[u8],
+        generation_changed: bool,
+    ) -> Option<LogFollowRecord> {
         let mut combined = mem::take(&mut self.pending);
-        combined.extend_from_slice(&raw);
+        combined.extend_from_slice(raw);
         let complete = match str::from_utf8(&combined) {
             Err(error) if error.error_len().is_none() => error.valid_up_to(),
             Ok(_) | Err(_) => combined.len(),
@@ -183,9 +192,9 @@ impl LogFollowDecoder {
             || (raw.is_empty() && self.pending.is_empty())
             || status.is_terminal();
         if !should_emit {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(LogFollowRecord {
+        Some(LogFollowRecord {
             slice: LogSlice {
                 data,
                 next_offset,
@@ -193,8 +202,73 @@ impl LogFollowDecoder {
                 generation,
             },
             status,
-        }))
+        })
     }
+}
+
+struct LogFollowFrame {
+    generation: u64,
+    size: u64,
+    start: u64,
+    status: JobStatus,
+    raw: Vec<u8>,
+}
+
+/// Parses the private slice header and bounded data before updating the cursor.
+fn parse_log_follow_fields(line: &str, max_bytes: usize) -> Result<LogFollowFrame, JobClientError> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != 6 || fields[0] != "slice" {
+        return Err(malformed_log_follow(format!(
+            "expected six fields in a slice frame, got {}",
+            fields.len()
+        )));
+    }
+    let generation = log_follow_number(fields[1], "generation")?;
+    let size = log_follow_number(fields[2], "log size")?;
+    let start = log_follow_number(fields[3], "frame offset")?;
+    let status = JobStatus::parse(fields[4])?;
+    let raw = decode_log_follow_bytes(fields[5], max_bytes)?;
+    Ok(LogFollowFrame {
+        generation,
+        size,
+        start,
+        status,
+        raw,
+    })
+}
+
+/// Decodes base64 slice data and enforces the raw byte ceiling.
+fn decode_log_follow_bytes(field: &str, max_bytes: usize) -> Result<Vec<u8>, JobClientError> {
+    let raw = general_purpose::STANDARD
+        .decode(field)
+        .map_err(|_| malformed_log_follow("slice data is not valid base64"))?;
+    if raw.len() > max_bytes {
+        return Err(malformed_log_follow(format!(
+            "slice carries {} bytes, above the {} byte frame ceiling",
+            raw.len(),
+            max_bytes
+        )));
+    }
+    Ok(raw)
+}
+
+/// Verifies both ends of the slice are within the reported log size.
+fn validate_log_follow_extent(start: u64, size: u64, raw_len: usize) -> Result<(), JobClientError> {
+    if start > size {
+        return Err(malformed_log_follow(format!(
+            "frame offset {start} is past the reported log size {size}"
+        )));
+    }
+    let end = start
+        .checked_add(u64::try_from(raw_len).unwrap_or(u64::MAX))
+        .ok_or_else(|| malformed_log_follow("slice offset overflow"))?;
+    if end > size {
+        return Err(malformed_log_follow(format!(
+            "slice ends at {end}, past the reported log size {size}"
+        )));
+    }
+    Ok(())
 }
 
 fn log_follow_number(value: &str, field: &str) -> Result<u64, JobClientError> {

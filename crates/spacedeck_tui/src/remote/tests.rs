@@ -1758,3 +1758,325 @@ fn gang_watch_plan_refuses_changed_run_identity() {
     let error = HttpOps::watch_start_answer(body, &request).unwrap_err();
     assert!(error.message.contains("selected run ID changed"), "{error}");
 }
+
+/// A browser timestamp becomes whole Unix seconds; one that is not a time —
+/// negative, infinite or not a number — is zero rather than a wrapped value.
+#[test]
+fn a_browser_timestamp_becomes_whole_seconds_or_zero() {
+    assert_eq!(super::secs_from_millis(1_700_000_000_999.0), 1_700_000_000);
+    assert_eq!(super::secs_from_millis(999.0), 0);
+    assert_eq!(super::secs_from_millis(0.0), 0);
+    assert_eq!(super::secs_from_millis(-1_000.0), 0);
+    assert_eq!(super::secs_from_millis(f64::NAN), 0);
+    assert_eq!(super::secs_from_millis(f64::INFINITY), 0);
+}
+
+fn gang_watch_plan_request(run_id: Option<RunId>) -> WatchStartRequest {
+    WatchStartRequest {
+        control_id: WatchControlId::try_new("watch-plan-checks").expect("control id"),
+        spec: WatchSpec::Gang(GangWatchSpec {
+            gang_id: "study-42".to_owned(),
+            run_id,
+            on: "@all".to_owned(),
+            interval_secs: 2,
+            grace_secs: 7,
+        }),
+        plan_only: true,
+        plan_token: None,
+        snapshot: None,
+    }
+}
+
+/// A watch plan body with the given top-level run ID and snapshot.
+fn watch_plan_body(
+    run_id: Option<&RunId>,
+    snapshot: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "confirmation_required": true,
+        "plan_token": "watch-plan",
+        "expires_at": 100,
+        "action": "watch",
+        "summary": "watch gang study-42",
+        "hosts": ["edge"],
+        "next_step": "confirm",
+    });
+    if let Some(run_id) = run_id {
+        body["run_id"] = serde_json::Value::String(run_id.as_str().to_owned());
+    }
+    if let Some(snapshot) = snapshot {
+        body["snapshot"] = snapshot;
+    }
+    body
+}
+
+fn watch_plan_snapshot(manifest_id: &str, run_id: Option<&RunId>) -> serde_json::Value {
+    let mut snapshot = serde_json::json!({
+        "manifest_id": manifest_id,
+        "found_on": "authority",
+        "members": [{"job_id": "job-1", "host": "edge", "rank": 0}],
+        "policy": "kill",
+        "grace_secs": 7,
+    });
+    if let Some(run_id) = run_id {
+        snapshot["run_id"] = serde_json::Value::String(run_id.as_str().to_owned());
+    }
+    snapshot
+}
+
+/// A gang watch plan is confirmable only with the membership it was planned
+/// against: a plan with no snapshot, an unreadable one, or one for another
+/// gang is refused as a broken answer, never retried.
+#[test]
+fn gang_watch_plan_needs_the_membership_snapshot_of_the_requested_gang() {
+    let request = gang_watch_plan_request(None);
+    let refusals = [
+        (None, "membership snapshot is missing"),
+        (
+            Some(serde_json::json!({"manifest_id": 7})),
+            "invalid gang watch plan snapshot: ",
+        ),
+        (
+            Some(watch_plan_snapshot("another-gang", None)),
+            "membership snapshot does not match request",
+        ),
+    ];
+    for (snapshot, said) in refusals {
+        let error = HttpOps::watch_start_answer(watch_plan_body(None, snapshot), &request)
+            .expect_err("a plan without its membership was accepted");
+        assert!(error.message.contains(said), "{said}: {error}");
+        assert_eq!(error.kind, OpsErrorKind::Transport, "{said}");
+        assert!(!error.retryable, "{said}");
+    }
+}
+
+/// The run a gang watch plan names must be the run its snapshot names: an
+/// uncoordinated plan binds no run, and a plan whose two run identities
+/// disagree, or that names one in only one place, is refused.
+#[test]
+fn gang_watch_plan_run_identity_must_agree_with_its_snapshot() {
+    let (planned, other) = (test_run_id('5'), test_run_id('6'));
+
+    let body = watch_plan_body(None, Some(watch_plan_snapshot("study-42", None)));
+    let answer = HttpOps::watch_start_answer(body, &gang_watch_plan_request(None))
+        .expect("an uncoordinated gang plan");
+    let WatchStartAnswer::Planned { request, .. } = answer else {
+        panic!("gang watch plan executed: {answer:?}");
+    };
+    assert_eq!(request.plan_token.as_deref(), Some("watch-plan"));
+    assert!(!request.plan_only);
+    let WatchSpec::Gang(spec) = &request.spec else {
+        panic!("gang watch plan changed kind");
+    };
+    assert_eq!(spec.run_id, None);
+    assert_eq!(
+        request.snapshot.map(|snapshot| snapshot.manifest_id),
+        Some("study-42".to_owned())
+    );
+
+    let mismatched = watch_plan_body(
+        Some(&planned),
+        Some(watch_plan_snapshot("study-42", Some(&other))),
+    );
+    let error = HttpOps::watch_start_answer(mismatched, &gang_watch_plan_request(None))
+        .expect_err("a snapshot of another run was accepted");
+    assert!(
+        error
+            .message
+            .contains("snapshot run ID does not match selector"),
+        "{error}"
+    );
+
+    let one_sided = [
+        watch_plan_body(Some(&planned), Some(watch_plan_snapshot("study-42", None))),
+        watch_plan_body(None, Some(watch_plan_snapshot("study-42", Some(&planned)))),
+    ];
+    for body in one_sided {
+        let error = HttpOps::watch_start_answer(body, &gang_watch_plan_request(None))
+            .expect_err("a run named in one place only was accepted");
+        assert!(
+            error
+                .message
+                .contains("coordinated run selector and snapshot do not match"),
+            "{error}"
+        );
+    }
+    // An uncoordinated plan cannot answer a request that selected a run.
+    let body = watch_plan_body(None, Some(watch_plan_snapshot("study-42", None)));
+    let error = HttpOps::watch_start_answer(body, &gang_watch_plan_request(Some(planned)))
+        .expect_err("a selected run was dropped");
+    assert!(
+        error
+            .message
+            .contains("coordinated run selector and snapshot do not match"),
+        "{error}"
+    );
+}
+
+/// A sync watch plan carries no membership: its confirmation is the request
+/// that was planned, with the plan's token.
+#[test]
+fn sync_watch_plan_confirms_the_planned_request_with_the_plan_token() {
+    let request = WatchStartRequest {
+        control_id: WatchControlId::try_new("watch-plan-sync-profile").expect("control id"),
+        spec: WatchSpec::Sync(ops::SyncWatchSpec {
+            profile: "nightly".to_owned(),
+            on: Some("edge".to_owned()),
+        }),
+        plan_only: true,
+        plan_token: None,
+        snapshot: None,
+    };
+
+    let answer = HttpOps::watch_start_answer(watch_plan_body(None, None), &request)
+        .expect("a sync watch plan");
+
+    let WatchStartAnswer::Planned {
+        plan_token,
+        request: planned,
+        ..
+    } = answer
+    else {
+        panic!("sync watch plan executed: {answer:?}");
+    };
+    assert_eq!(plan_token, "watch-plan");
+    assert_eq!(planned.plan_token.as_deref(), Some("watch-plan"));
+    assert!(!planned.plan_only);
+    assert_eq!(planned.spec, request.spec);
+    assert_eq!(planned.snapshot, None);
+}
+
+/// An HTTP submit whose plan flag, plan token and run ID do not belong
+/// together is refused before the server is asked anything.
+#[tokio::test]
+async fn http_submit_refuses_plan_fields_that_do_not_belong_together() {
+    // Port 1 answers nothing: a request that reached the network would be an
+    // unanswered transport failure, not one of these refusals.
+    let ops = HttpOps::try_new("http://127.0.0.1:1", "test-token").unwrap();
+    let run_id = test_run_id('7').as_str().to_owned();
+    let request = |plan_only: bool, plan_token: Option<&str>, run_id: Option<&str>| {
+        let mut request = ops::SubmitRequest::text("name = 'matrix'", "idempotency");
+        request.plan_only = plan_only;
+        request.plan_token = plan_token.map(str::to_owned);
+        request.run_id = run_id.map(str::to_owned);
+        request
+    };
+    let refusals = [
+        (
+            request(true, Some("plan"), Some(&run_id)),
+            "a plan-only request cannot also consume a plan token",
+        ),
+        (
+            request(false, None, Some(&run_id)),
+            "a submit run ID is accepted only while confirming its plan",
+        ),
+        (
+            request(false, Some("plan"), None),
+            "the coordinated run ID from the submit plan is required for confirmation",
+        ),
+    ];
+    for (request, said) in refusals {
+        let error = ops.submit(&request).await.expect_err(said);
+        assert_eq!(error.message, said);
+        assert_eq!(error.kind, OpsErrorKind::Refused, "{said}");
+    }
+    let mut file = request(true, None, None);
+    file.manifest = ops::ManifestInput::File("sweep.toml".to_owned());
+    let error = ops.submit(&file).await.expect_err("a file path was sent");
+    assert_eq!(
+        error.message,
+        "HTTP submit accepts manifest text, not a server-side file path"
+    );
+    let malformed = request(false, Some("plan"), Some("not-a-run-id"));
+    let error = ops
+        .submit(&malformed)
+        .await
+        .expect_err("a malformed run ID");
+    assert_eq!(error.kind, OpsErrorKind::Refused, "{error:?}");
+}
+
+/// Serves one capabilities document and counts the mutations that got past it.
+#[cfg(feature = "native")]
+async fn capabilities_server(
+    capabilities: serde_json::Value,
+) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {
+    use axum::routing;
+
+    let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let posted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&posted);
+    let router = axum::Router::new()
+        .route(
+            "/api/v1/capabilities",
+            routing::get(move || async move { axum::Json(capabilities) }),
+        )
+        .route(
+            "/api/v1/wake",
+            routing::post(move || async move {
+                counter.fetch_add(1, atomic::Ordering::SeqCst);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{bound}"), posted, server)
+}
+
+/// A server that does not advertise the mutation protocol or every safety
+/// feature this client relies on is never sent the mutation: an old server
+/// would run a preview or widen a narrowed sync.
+#[cfg(feature = "native")]
+#[tokio::test]
+async fn a_server_without_the_mutation_contract_is_never_sent_a_mutation() {
+    let features = |typed_mutations: bool| {
+        serde_json::json!({
+            "plan_only": true,
+            "narrowed_sync": true,
+            "safe_plan_summaries": true,
+            "typed_mutations": typed_mutations,
+        })
+    };
+    let documents = [
+        (
+            serde_json::json!({
+                "schema": "spacedeck/v1",
+                "api_version": "spacedeck/http/v1",
+                "approval_version": "spacedeck/approval/v1",
+                "features": features(true),
+            }),
+            OpsErrorKind::Unsupported,
+            "the server does not advertise the supported mutation protocol",
+        ),
+        (
+            serde_json::json!({
+                "schema": "spacedeck/v1",
+                "api_version": "spacedeck/http/v1",
+                "approval_version": "spacedeck/approval/v2",
+                "features": features(false),
+            }),
+            OpsErrorKind::Unsupported,
+            "the server does not advertise all required mutation safety features",
+        ),
+        (
+            serde_json::json!({"schema": "spacedeck/v1"}),
+            OpsErrorKind::Transport,
+            "invalid capabilities response: ",
+        ),
+    ];
+    for (document, kind, said) in documents {
+        let (base, posted, server) = capabilities_server(document).await;
+        let ops = HttpOps::try_new(&base, "test-token").unwrap();
+
+        let error = ops
+            .wake(&WakeRequest::new("edge"))
+            .await
+            .expect_err("a mutation was sent to a server without the contract");
+
+        assert!(error.message.contains(said), "{said}: {error}");
+        assert_eq!(error.kind, kind, "{said}");
+        assert_eq!(posted.load(atomic::Ordering::SeqCst), 0, "{said}");
+        server.abort();
+    }
+}

@@ -243,13 +243,17 @@ const SCANNED: [&str; 3] = [
 /// `SessionError`, `FaceError` and `ServeError`. Adding them fixes today; this
 /// is what stops tomorrow.
 fn refuse_unlisted_enums() -> Result<()> {
-    let root = generated_doc::repo_root();
+    refuse_unlisted_enums_at(&generated_doc::repo_root())
+}
+
+/// [`refuse_unlisted_enums`] over the sources below an explicit `root`.
+fn refuse_unlisted_enums_at(root: &Path) -> Result<()> {
     let listed: BTreeSet<&str> = ERROR_ENUMS.iter().map(|(_, name, _)| *name).collect();
     let mut missing = Vec::new();
 
-    for path in rust_sources(&root)? {
-        let relative = relative_path(&root, &path);
-        let text = source_text(&root, &path)?;
+    for path in rust_sources(root)? {
+        let relative = relative_path(root, &path);
+        let text = source_text(root, &path)?;
         for name in error_enums_in(&text, &relative)? {
             if !listed.contains(name.as_str()) {
                 missing.push(format!("{relative}::{name}"));

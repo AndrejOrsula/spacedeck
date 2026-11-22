@@ -357,6 +357,11 @@ scope = "developer"
 origin = "read"
 summary = "Selects the isolated child of the scratch cleanup regression under its private TMPDIR."
 
+[vars.SPACEDECK_SSH_TEST_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the isolated child of the loopback SSH tests (local-bastion streaming, rejected agent and file keys), each run with a private HOME and a fixture SSH agent socket."
+
 [vars.SPACEDECK_LOCAL_SUCCESS_MARKER]
 scope = "developer"
 origin = "read"
@@ -382,6 +387,11 @@ scope = "developer"
 origin = "read"
 summary = "Prints deterministic native recovery and command-confirmation TestBackend frames when running their tests with --nocapture."
 
+[vars.SPACEDECK_TUI_EDITOR_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the editor-choice test child, which reports the editor it would open given VISUAL and EDITOR; the value is the editor it is expected to choose."
+
 [vars.SPACEDECK_TUI_NATIVE_LOCAL_CHILD]
 scope = "developer"
 origin = "read"
@@ -401,6 +411,11 @@ summary = "Test-only switch that makes the terminal-lifecycle test binary act as
 scope = "developer"
 origin = "read"
 summary = "Test-only path to which the terminal-lifecycle child records its terminal restore after a hangup, because the closed pseudo-terminal can no longer report it."
+
+[vars.SPACEDECK_TUI_WATCH_LEASE_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the isolated child of the TUI watch-lease test, which runs with a private HOME/XDG/TMPDIR environment."
 
 [vars.SPACEDECK_LOCAL_SUCCESS_CHILD]
 scope = "developer"

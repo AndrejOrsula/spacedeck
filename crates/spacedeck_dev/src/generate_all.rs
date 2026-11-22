@@ -37,10 +37,19 @@ pub fn generators() -> Vec<Box<dyn GeneratedDoc>> {
 ///
 /// The first failure, after every generator has had its turn.
 pub fn generate_all(mode: Mode) -> Result<()> {
+    run_all(&generators(), |doc| generated_doc::run_one(doc, mode))
+}
+
+/// Runs each of `docs` through `run`, keeping going after a failure, as
+/// [`generate_all`] describes.
+fn run_all(
+    docs: &[Box<dyn GeneratedDoc>],
+    run: impl Fn(&dyn GeneratedDoc) -> Result<Outcome>,
+) -> Result<()> {
     let mut first_error = None;
 
-    for doc in generators() {
-        match generated_doc::run_one(doc.as_ref(), mode) {
+    for doc in docs {
+        match run(doc.as_ref()) {
             Ok(outcome) => report(doc.as_ref(), outcome),
             Err(error) => {
                 eprintln!("{}: FAILED\n{error}", doc.path());
@@ -66,3 +75,8 @@ fn report(doc: &dyn GeneratedDoc, outcome: Outcome) {
     };
     println!("{}: {verb}", doc.path());
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "generate_all_tests.rs"]
+mod tests;

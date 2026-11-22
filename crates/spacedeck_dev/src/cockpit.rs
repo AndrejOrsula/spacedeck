@@ -42,14 +42,7 @@ pub fn build(out: Option<PathBuf>) -> Result<()> {
 /// user's tools while subprocess fixtures exercise the same command and file
 /// boundaries without changing the process environment.
 fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path) -> Result<()> {
-    let out = match out {
-        Some(out) if out.is_relative() => Some(
-            env::current_dir()
-                .map_err(|io| Error::io("current working directory", io))?
-                .join(out),
-        ),
-        out => out,
-    };
+    let out = absolute_out(out)?;
 
     // The same `target_dir` the artifact is read from, for the same reason: a
     // `CARGO_TARGET_DIR` pointing elsewhere would otherwise have the bundle
@@ -71,6 +64,33 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
         root,
     )?;
 
+    let artifact = built_artifact(&target)?;
+    clear_previous_bundle(&out)?;
+    run_wasm_bindgen(wasm_bindgen, &out, &artifact, root)?;
+    verify_bundle(&out)?;
+
+    println!("cockpit: bundled into {}", out.display());
+    println!(
+        "cockpit: serve it with `spacedeck serve --cockpit {}`",
+        out.display()
+    );
+    Ok(())
+}
+
+/// Resolves a relative explicit output directory against the working directory.
+fn absolute_out(out: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    Ok(match out {
+        Some(out) if out.is_relative() => Some(
+            env::current_dir()
+                .map_err(|io| Error::io("current working directory", io))?
+                .join(out),
+        ),
+        out => out,
+    })
+}
+
+/// The release wasm artifact under `target`, which the build must have produced.
+fn built_artifact(target: &Path) -> Result<PathBuf> {
     // Cargo's target directory is configurable, so it is asked for rather than
     // assumed: a `CARGO_TARGET_DIR` pointing elsewhere is common and the
     // hardcoded path would silently bundle a stale artifact.
@@ -84,8 +104,12 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
             format!("{} was not produced by the build", artifact.display()),
         ));
     }
+    Ok(artifact)
+}
 
-    fs::create_dir_all(&out).map_err(|io| Error::io(out.display().to_string(), io))?;
+/// Creates `out` and removes the bundle files a previous run left in it.
+fn clear_previous_bundle(out: &Path) -> Result<()> {
+    fs::create_dir_all(out).map_err(|io| Error::io(out.display().to_string(), io))?;
     // A previous bundle's files would satisfy the output check below even if
     // this wasm-bindgen run wrote nothing, so they go first.
     for name in BUNDLE_OUTPUTS {
@@ -96,6 +120,11 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
             Err(io) => return Err(Error::io(output.display().to_string(), io)),
         }
     }
+    Ok(())
+}
+
+/// Runs `wasm-bindgen` over `artifact`, writing the bundle into `out`.
+fn run_wasm_bindgen(wasm_bindgen: &Path, out: &Path, artifact: &Path, root: &Path) -> Result<()> {
     let out_arg = out.display().to_string();
     let artifact_arg = artifact.display().to_string();
     run(
@@ -113,8 +142,11 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
             &artifact_arg,
         ],
         root,
-    )?;
+    )
+}
 
+/// Fails unless `wasm-bindgen` wrote every bundle file as a non-empty file.
+fn verify_bundle(out: &Path) -> Result<()> {
     for name in BUNDLE_OUTPUTS {
         let output = out.join(name);
         let metadata = fs::metadata(&output).map_err(|_| {
@@ -130,12 +162,6 @@ fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path
             ));
         }
     }
-
-    println!("cockpit: bundled into {}", out.display());
-    println!(
-        "cockpit: serve it with `spacedeck serve --cockpit {}`",
-        out.display()
-    );
     Ok(())
 }
 

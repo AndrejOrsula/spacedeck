@@ -1,7 +1,7 @@
 //! Submission preparation: reading, overriding, expanding and resolving a
 //! manifest before anything is placed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::inventory::Host;
 use crate::manifest::Manifest;
@@ -150,15 +150,7 @@ pub fn prepare_submission_with(
     limits: &Limits,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
 ) -> Result<PreparedSubmission, PrepareError> {
-    let mut manifest = Manifest::from_toml(text).map_err(|e| PrepareError::Parse(e.to_string()))?;
-    if let Some(on) = on {
-        on.clone_into(&mut manifest.manifest.on);
-    }
-    for (axis, values) in axes {
-        manifest
-            .set_axis(axis, values.clone())
-            .map_err(|e| PrepareError::Parse(e.to_string()))?;
-    }
+    let manifest = parse_with_overrides(text, on, axes)?;
 
     if manifest.manifest.kind == ManifestKind::Matrix {
         let effective_text =
@@ -168,10 +160,49 @@ pub fn prepare_submission_with(
     }
 
     let effective_text = text_with_overrides(&manifest, text, on.is_some() || !axes.is_empty())?;
+    prepare_gang(
+        manifest,
+        effective_text,
+        !axes.is_empty(),
+        max_parallel,
+        limits,
+        hosts_for,
+    )
+    .map(PreparedSubmission::Gang)
+}
+
+/// Parses a manifest and applies the `on` and axis overrides to it.
+fn parse_with_overrides(
+    text: &str,
+    on: Option<&str>,
+    axes: &[(String, Vec<AxisValue>)],
+) -> Result<Manifest, PrepareError> {
+    let mut manifest = Manifest::from_toml(text).map_err(|e| PrepareError::Parse(e.to_string()))?;
+    if let Some(on) = on {
+        on.clone_into(&mut manifest.manifest.on);
+    }
+    for (axis, values) in axes {
+        manifest
+            .set_axis(axis, values.clone())
+            .map_err(|e| PrepareError::Parse(e.to_string()))?;
+    }
+    Ok(manifest)
+}
+
+/// Validates and plans an overridden gang manifest and resolves its host
+/// sets, without target I/O.
+fn prepare_gang(
+    manifest: Manifest,
+    effective_text: String,
+    has_axis_overrides: bool,
+    max_parallel: Option<usize>,
+    limits: &Limits,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<PreparedGang, PrepareError> {
     manifest
         .validate()
         .map_err(|e| PrepareError::Expand(e.to_string()))?;
-    if !axes.is_empty() {
+    if has_axis_overrides {
         return Err(PrepareError::Expand(
             "gang submissions cannot carry matrix axis overrides".to_owned(),
         ));
@@ -186,9 +217,30 @@ pub fn prepare_submission_with(
     }
     let expression = manifest.manifest.on.clone();
     let hosts = hosts_for(&expression).map_err(PrepareError::Hosts)?;
+    let host_sets = gang_host_sets(&expression, &hosts, &plan, hosts_for)?;
+    let max_parallel = bounded_parallelism(max_parallel, &manifest, limits);
+    Ok(PreparedGang {
+        manifest,
+        plan,
+        hosts,
+        host_sets,
+        expression,
+        max_parallel,
+        text: effective_text,
+        limits: limits.clone(),
+    })
+}
+
+/// The gang's own host set plus every rank-specific `on` expression's.
+fn gang_host_sets(
+    expression: &str,
+    hosts: &[Host],
+    plan: &GangPlan,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, PrepareError> {
     let mut host_sets = BTreeMap::new();
     host_sets.insert(
-        expression.clone(),
+        expression.to_owned(),
         hosts.iter().map(|host| host.name.clone()).collect(),
     );
     for rank in &plan.ranks {
@@ -200,17 +252,7 @@ pub fn prepare_submission_with(
             );
         }
     }
-    let max_parallel = bounded_parallelism(max_parallel, &manifest, limits);
-    Ok(PreparedSubmission::Gang(PreparedGang {
-        manifest,
-        plan,
-        hosts,
-        host_sets,
-        expression,
-        max_parallel,
-        text: effective_text,
-        limits: limits.clone(),
-    }))
+    Ok(host_sets)
 }
 
 fn text_with_overrides(

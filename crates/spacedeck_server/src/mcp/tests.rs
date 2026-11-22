@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{ClientHandler, ErrorData, RoleClient, RoleServer, ServerHandler};
 use serde_json::Value;
 use spacedeck::job::{JOB_META_V2_SCHEMA, JobId, JobMeta};
 use spacedeck::manifest::ManifestKind;
 use spacedeck::plan::PlanStore;
 use spacedeck::run::{RunId, RunRecord};
 use spacedeck::ssh::{SshConfigFile, SshTransport};
+use spacedeck::sync::{SyncProfile, Transfer};
 use spacedeck::token::{
     SubmissionCandidateHost, SubmissionMember, SubmissionOptions, TokenAuthority,
 };
@@ -19,13 +21,13 @@ use spacedeck::{Host, HostTransport, Inventory};
 use super::tool_is_read_only;
 use crate::answers::{CancelUnreachable, Gated, ResumeAnswer};
 use crate::watch::WatchError;
-use crate::{operations, state, watch};
+use crate::{operations, resources, state, watch};
 use rmcp::model::{
     CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock, ErrorCode,
-    Implementation, InitializeRequestParams, ProtocolVersion, SubscribeRequestParams,
-    UnsubscribeRequestParams,
+    Implementation, InitializeRequestParams, ProtocolVersion, ResourceUpdatedNotificationParam,
+    ServerCapabilities, ServerConfig, SubscribeRequestParams, UnsubscribeRequestParams,
 };
-use rmcp::service::ServiceError;
+use rmcp::service::{NotificationContext, RequestContext, RunningService, ServiceError};
 use serde::de::DeserializeOwned;
 use spacedeck::gang::{Assignment, GangPlan};
 use spacedeck::inventory::LocalIdentity;
@@ -42,8 +44,10 @@ use std::fs::DirBuilder;
 use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io, iter, process};
+use tokio::sync::Notify;
+use tokio::task::{self, JoinHandle};
 use tokio::{io as tokio_io, time};
 
 #[test]
@@ -141,6 +145,629 @@ async fn legacy_unsubscribe_reports_a_poisoned_watcher_registry() {
     assert!(
         matches!(&server_close, Ok(Ok(_))),
         "server service and task join: {server_close:?}"
+    );
+}
+
+/// An MCP client and server joined by an in-memory pipe, as the legacy
+/// subscription tests drive them.
+async fn legacy_session<H: rmcp::ClientHandler>(
+    deck: &super::Spacedeck,
+    handler: H,
+) -> (RunningService<rmcp::RoleClient, H>, JoinHandle<()>) {
+    use rmcp::ServiceExt as _;
+
+    let server_deck = deck.clone();
+    let (client_side, server_side) = tokio_io::duplex(1 << 16);
+    let (server_read, server_write) = tokio_io::split(server_side);
+    let server = tokio::spawn(async move {
+        let running = server_deck
+            .serve((server_read, server_write))
+            .await
+            .unwrap();
+        let _ = running.waiting().await;
+    });
+    let (client_read, client_write) = tokio_io::split(client_side);
+    let client = handler.serve((client_read, client_write)).await.unwrap();
+    (client, server)
+}
+
+#[allow(deprecated)]
+fn legacy_client_info(name: &str) -> ClientConfig {
+    let mut info = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new(name, "0.0.1"),
+    );
+    info.protocol_version = ProtocolVersion::V_2025_11_25;
+    info
+}
+
+/// A subscription that cannot be registered is refused, not silently dropped:
+/// the client would otherwise wait for updates no watcher will ever send.
+#[tokio::test]
+#[allow(deprecated)]
+async fn legacy_subscribe_reports_a_poisoned_watcher_registry() {
+    let base = scratch("legacy-subscribe-poison");
+    let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+    let (mut client, server) =
+        legacy_session(&deck, legacy_client_info("subscribe-poison-test")).await;
+    state::poison_legacy_watcher_registry(&deck);
+
+    let result = client
+        .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
+        .await;
+    let client_close = client.close().await;
+    let server_close = server.await;
+    let _ = fs::remove_dir_all(base);
+
+    let error = result.expect_err("MCP subscribe must report unavailable registry state");
+    let ServiceError::McpError(error) = error else {
+        panic!("subscribe must return a JSON-RPC error, got {error}");
+    };
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+    assert_eq!(error.message, "watch state is unavailable");
+    assert_eq!(error.data, Some(serde_json::json!({"code": "internal"})));
+    assert!(client_close.is_ok(), "client close: {client_close:?}");
+    assert!(server_close.is_ok(), "server task join: {server_close:?}");
+}
+
+#[test]
+fn refused_legacy_watcher_registrations_say_why() {
+    let full = super::legacy_watcher_error(state::LegacyWatcherError::Capacity);
+    assert_eq!(full.code, ErrorCode::INTERNAL_ERROR);
+    assert_eq!(
+        full.message,
+        format!(
+            "resource subscription limit reached ({})",
+            state::MAX_LEGACY_WATCHERS
+        )
+    );
+    assert_eq!(full.data, None);
+    let exhausted = super::legacy_watcher_error(state::LegacyWatcherError::GenerationExhausted);
+    assert_eq!(exhausted.code, ErrorCode::INTERNAL_ERROR);
+    assert_eq!(
+        exhausted.message,
+        "resource subscription generation exhausted"
+    );
+    assert_eq!(
+        exhausted.data,
+        Some(serde_json::json!({"code": "internal"}))
+    );
+}
+
+struct NotificationProbeClient {
+    received: Arc<Notify>,
+    updates: Arc<AtomicUsize>,
+}
+
+impl ClientHandler for NotificationProbeClient {
+    async fn on_resource_updated(
+        &self,
+        _params: ResourceUpdatedNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        self.received.notify_one();
+    }
+}
+
+struct ReachabilityTransport {
+    reachable: Arc<AtomicBool>,
+}
+
+impl Transport for ReachabilityTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let reachable = self.reachable.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if reachable {
+                Ok(ExecOutcome {
+                    exit: Some(0),
+                    stdout: "uptime=1\nmem_total=2\n".to_owned(),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            } else {
+                Err(TransportError::Unreachable {
+                    host: host.name.clone(),
+                    message: "fixture offline".to_owned(),
+                })
+            }
+        })
+    }
+}
+
+struct NotificationProbeServer {
+    delivered: Arc<AtomicBool>,
+    completed: Arc<Notify>,
+    delay: Duration,
+}
+
+impl ServerHandler for NotificationProbeServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_resources()
+                .enable_resources_subscribe()
+                .build(),
+        )
+    }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        let peer = context.peer;
+        let delivered = Arc::clone(&self.delivered);
+        let completed = Arc::clone(&self.completed);
+        let delay = self.delay;
+        tokio::spawn(async move {
+            time::sleep(delay).await;
+            let sent = super::legacy_update_delivered(&peer, request.uri).await;
+            delivered.store(sent, Ordering::SeqCst);
+            completed.notify_one();
+        });
+        Ok(())
+    }
+}
+
+async fn notification_probe_session(
+    delay: Duration,
+) -> (
+    RunningService<RoleClient, NotificationProbeClient>,
+    Arc<AtomicBool>,
+    Arc<Notify>,
+    Arc<AtomicUsize>,
+    Arc<Notify>,
+    JoinHandle<()>,
+) {
+    use rmcp::ServiceExt as _;
+
+    let delivered = Arc::new(AtomicBool::new(false));
+    let received = Arc::new(Notify::new());
+    let updates = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(Notify::new());
+    let (client_side, server_side) = tokio_io::duplex(1 << 16);
+    let (server_read, server_write) = tokio_io::split(server_side);
+    let server_delivered = Arc::clone(&delivered);
+    let server_completed = Arc::clone(&completed);
+    let server = tokio::spawn(async move {
+        NotificationProbeServer {
+            delivered: server_delivered,
+            completed: server_completed,
+            delay,
+        }
+        .serve((server_read, server_write))
+        .await
+        .unwrap()
+        .waiting()
+        .await
+        .unwrap();
+    });
+    let (client_read, client_write) = tokio_io::split(client_side);
+    let client = NotificationProbeClient {
+        received: Arc::clone(&received),
+        updates: Arc::clone(&updates),
+    }
+    .serve((client_read, client_write))
+    .await
+    .unwrap();
+    (client, delivered, received, updates, completed, server)
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn legacy_update_delivery_reports_a_notification_the_client_received() {
+    let (mut client, delivered, received, updates, completed, server) =
+        notification_probe_session(Duration::ZERO).await;
+    client
+        .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
+        .await
+        .unwrap();
+
+    time::timeout(Duration::from_secs(1), received.notified())
+        .await
+        .expect("client received resource update");
+    time::timeout(Duration::from_secs(1), completed.notified())
+        .await
+        .expect("server completed notification send");
+    assert!(delivered.load(Ordering::SeqCst));
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+
+    client.close().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn legacy_update_delivery_reports_a_closed_client_as_not_delivered() {
+    let (mut client, delivered, _received, _updates, completed, server) =
+        notification_probe_session(Duration::from_millis(50)).await;
+    client
+        .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+
+    time::timeout(Duration::from_secs(1), completed.notified())
+        .await
+        .expect("server completed attempted notification");
+    server.await.unwrap();
+    assert!(!delivered.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+#[allow(deprecated)]
+async fn legacy_subscriber_continues_after_a_resource_update_is_delivered() {
+    let base = scratch("legacy-subscribe-continues");
+    let (mut config, inventory) = Inventory::from_toml(&format!(
+        "[hosts.h1]\naddr = \"h1\"\n[defaults]\nstate_root = {base:?}\n"
+    ))
+    .expect("one-host inventory");
+    config.defaults.sampler_ttl = Duration::ZERO;
+    let reachable = Arc::new(AtomicBool::new(true));
+    let deck = super::Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(ReachabilityTransport {
+            reachable: Arc::clone(&reachable),
+        }),
+        PlanStore::at(base.join("plans")),
+        None,
+        None,
+        None,
+    );
+    let received = Arc::new(Notify::new());
+    let updates = Arc::new(AtomicUsize::new(0));
+    let (mut client, server) = legacy_session(
+        &deck,
+        NotificationProbeClient {
+            received: Arc::clone(&received),
+            updates: Arc::clone(&updates),
+        },
+    )
+    .await;
+    client
+        .subscribe(SubscribeRequestParams::new("spacedeck://fleet/status"))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        task::yield_now().await;
+    }
+    time::advance(resources::WATCH_INTERVAL).await;
+    for _ in 0..10 {
+        task::yield_now().await;
+    }
+    assert_eq!(updates.load(Ordering::SeqCst), 0, "baseline is silent");
+    reachable.store(false, Ordering::SeqCst);
+    time::advance(resources::WATCH_INTERVAL).await;
+    for _ in 0..10 {
+        task::yield_now().await;
+    }
+    assert_eq!(updates.load(Ordering::SeqCst), 1, "first change notified");
+    reachable.store(true, Ordering::SeqCst);
+    time::advance(resources::WATCH_INTERVAL).await;
+    for _ in 0..10 {
+        task::yield_now().await;
+    }
+    assert_eq!(updates.load(Ordering::SeqCst), 2, "watcher stayed alive");
+    drop(received);
+    client.close().await.unwrap();
+    server.await.unwrap();
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Answers every command at once and counts them, so a watcher's polling is
+/// visible without a target.
+pub(crate) struct CountingTransport {
+    pub(crate) calls: Arc<AtomicUsize>,
+}
+
+impl Transport for CountingTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Err(TransportError::Unreachable {
+                host: host.name.clone(),
+                message: "fixture offline".to_owned(),
+            })
+        })
+    }
+}
+
+/// A legacy subscription looks at its resource once per watch interval, and
+/// not before: the first look is what later changes are measured against.
+#[tokio::test(start_paused = true)]
+#[allow(deprecated)]
+async fn a_legacy_subscription_polls_its_resource_after_each_watch_interval() {
+    let base = scratch("legacy-subscribe-cadence");
+    let (config, inventory) = Inventory::from_toml(&format!(
+        "[defaults]\nstate_root = {:?}\n\n[hosts.h1]\naddr = \"h1\"\n",
+        base.to_string_lossy()
+    ))
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let deck = super::Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(CountingTransport {
+            calls: Arc::clone(&calls),
+        }),
+        PlanStore::at(base.join("plans")),
+        None,
+        None,
+        None,
+    );
+    let (mut client, server) = legacy_session(&deck, legacy_client_info("cadence-test")).await;
+    client
+        .subscribe(SubscribeRequestParams::new("spacedeck://fleet/status"))
+        .await
+        .unwrap();
+    assert_eq!(deck.watcher_count(), 1);
+
+    time::sleep(resources::WATCH_INTERVAL.saturating_sub(Duration::from_millis(1))).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the watcher looked before its interval"
+    );
+    time::sleep(Duration::from_secs(1)).await;
+    let first_look = calls.load(Ordering::SeqCst);
+    assert!(first_look > 0, "the watcher never looked at the fleet");
+
+    let client_close = client.close().await;
+    let server_close = server.await;
+    let _ = fs::remove_dir_all(base);
+    assert!(client_close.is_ok(), "client close: {client_close:?}");
+    assert!(server_close.is_ok(), "server task join: {server_close:?}");
+}
+
+/// `sync_plan` is a real `rsync --dry-run`: it reports what would move and
+/// where, moves nothing, and keeps the profile's own rsync arguments out of
+/// the public argv.
+#[tokio::test]
+async fn sync_plan_dry_runs_a_local_push_and_redacts_profile_rsync_arguments() {
+    let base = ScratchRoot::new("sync-plan-local");
+    let source = base.join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("payload.txt"), "payload\n").unwrap();
+    let destination = base.join("destination");
+    let (config, inventory) = Inventory::from_toml(&format!(
+        "[hosts.local]\nlocal = true\n\n[sync.push]\ndirection = \"push\"\nsources = [{:?}]\n\
+         to = \"@all:{}\"\nrsync_args = [\"--bwlimit=4321\"]\n",
+        format!("{}/", source.display()),
+        destination.display()
+    ))
+    .unwrap();
+    let deck = super::Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(ResumeTransport::new(&[])),
+        PlanStore::at(base.join("plans")),
+        None,
+        None,
+        None,
+    );
+
+    let plan = deck
+        .sync_plan(Parameters(super::SyncPlanArgs {
+            profile: "push".to_owned(),
+            hosts: None,
+        }))
+        .await
+        .unwrap()
+        .0;
+
+    assert_eq!(plan.profile, "push");
+    assert_eq!(plan.direction, "push");
+    assert_eq!(plan.hosts, ["local"]);
+    assert_eq!(plan.transfers.len(), 1);
+    let transfer = &plan.transfers[0];
+    assert_eq!(transfer.host, "local");
+    assert_eq!(transfer.destination, destination.display().to_string());
+    assert_eq!(transfer.would_transfer, Some(1), "{transfer:?}");
+    assert_eq!(
+        transfer
+            .argv
+            .iter()
+            .filter(|argument| *argument == "<redacted-rsync-arg>")
+            .count(),
+        1,
+        "{:?}",
+        transfer.argv
+    );
+    assert!(
+        !transfer
+            .argv
+            .iter()
+            .any(|argument| argument.contains("4321")),
+        "{:?}",
+        transfer.argv
+    );
+    assert_eq!(
+        transfer.argv.last().map(String::as_str),
+        Some(destination.to_string_lossy().as_ref()),
+        "{:?}",
+        transfer.argv
+    );
+    assert!(!destination.exists(), "a plan moved files");
+
+    let Err(error) = deck
+        .sync_plan(Parameters(super::SyncPlanArgs {
+            profile: "absent".to_owned(),
+            hosts: None,
+        }))
+        .await
+    else {
+        panic!("a plan for an unknown profile was answered");
+    };
+    assert!(error.message.contains("absent"), "{error:?}");
+}
+
+/// A pull has two paths after the separator whatever its sources, and its
+/// profile's rsync arguments are kept out of the public argv all the same.
+#[tokio::test]
+async fn sync_plan_redacts_profile_rsync_arguments_of_a_local_pull() {
+    let base = ScratchRoot::new("sync-plan-local-pull");
+    let source = base.join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("payload.txt"), "payload\n").unwrap();
+    let into = base.join("pulled");
+    let (config, inventory) = Inventory::from_toml(&format!(
+        "[hosts.local]\nlocal = true\n\n[sync.pull]\ndirection = \"pull\"\nfrom = \"@all:{}/\"\n\
+         into = {:?}\nrsync_args = [\"--bwlimit=4321\", \"--timeout=77\"]\n",
+        source.display(),
+        into.display().to_string()
+    ))
+    .unwrap();
+    let deck = super::Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(ResumeTransport::new(&[])),
+        PlanStore::at(base.join("plans")),
+        None,
+        None,
+        None,
+    );
+
+    let plan = deck
+        .sync_plan(Parameters(super::SyncPlanArgs {
+            profile: "pull".to_owned(),
+            hosts: None,
+        }))
+        .await
+        .unwrap()
+        .0;
+
+    assert_eq!(plan.direction, "pull");
+    assert_eq!(plan.transfers.len(), 1);
+    let argv = &plan.transfers[0].argv;
+    assert_eq!(
+        argv.iter()
+            .filter(|argument| *argument == "<redacted-rsync-arg>")
+            .count(),
+        2,
+        "{argv:?}"
+    );
+    assert!(
+        !argv
+            .iter()
+            .any(|argument| argument.contains("4321") || argument.contains("timeout=77")),
+        "{argv:?}"
+    );
+    assert!(!into.join("payload.txt").exists(), "a plan moved files");
+}
+
+#[test]
+fn public_sync_argv_redacts_private_flags_and_rejects_mismatched_shapes() {
+    let mut profile = SyncProfile::copy("h1", vec!["/source".to_owned()], "/destination");
+    profile.rsync_args = vec!["--bwlimit=4321".to_owned()];
+    let transfer = Transfer {
+        host: "h1".to_owned(),
+        argv: vec![
+            "rsync".to_owned(),
+            "-a".to_owned(),
+            "--bwlimit=4321".to_owned(),
+            "--".to_owned(),
+            "/source".to_owned(),
+            "h1:/destination".to_owned(),
+        ],
+        destination: "/destination".to_owned(),
+        destination_is_remote: true,
+        mkpath: false,
+        local: None,
+    };
+
+    assert_eq!(
+        super::public_transfer_argv(&profile, &transfer, true),
+        [
+            "rsync",
+            "-a",
+            "<redacted-rsync-arg>",
+            "--",
+            "/source",
+            "h1:/destination"
+        ]
+    );
+
+    profile.rsync_args = vec!["--secret=not-the-argv-value".to_owned()];
+    assert_eq!(
+        super::public_transfer_argv(&profile, &transfer, true),
+        ["<redacted-transfer-argv>"]
+    );
+
+    profile.rsync_args = vec!["--first".to_owned(), "--second".to_owned()];
+    let oversized_private_span = Transfer {
+        argv: vec![
+            "rsync".to_owned(),
+            "--".to_owned(),
+            "/source".to_owned(),
+            "h1:/destination".to_owned(),
+        ],
+        ..transfer.clone()
+    };
+    assert!(
+        super::private_rsync_span(&profile, &oversized_private_span).is_none(),
+        "private args cannot extend before argv"
+    );
+
+    profile.rsync_args = vec!["rsync".to_owned(), "--private".to_owned()];
+    let boundary_private_span = Transfer {
+        argv: vec![
+            "rsync".to_owned(),
+            "--private".to_owned(),
+            "--".to_owned(),
+            "/source".to_owned(),
+            "h1:/destination".to_owned(),
+        ],
+        ..transfer
+    };
+    assert_eq!(
+        super::private_rsync_span(&profile, &boundary_private_span),
+        Some((2, 2)),
+        "an exact prefix-sized private span is valid"
+    );
+}
+
+#[test]
+fn dry_run_transfers_preserves_the_typed_closed_host_refusal() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs();
+    let edge = |hours: u64| {
+        let minute = ((now / 60) + hours * 60) % (24 * 60);
+        format!("{:02}:{:02}", minute / 60, minute % 60)
+    };
+    let (_, inventory) = Inventory::from_toml(&format!(
+        "[hosts.h1]\naddr = \"h1.example\"\nwindow = {{ tz = \"UTC\", open = {:?}, close = {:?} }}\n",
+        edge(2),
+        edge(3)
+    ))
+    .expect("one-host inventory with a future opening");
+    let profile = SyncProfile::copy("h1", vec!["/source".to_owned()], "/destination");
+
+    let error = super::dry_run_transfers(&profile, "push", inventory.hosts())
+        .expect_err("a plan outside the host window is refused");
+
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    assert_eq!(
+        error.data.as_ref().unwrap()["code"],
+        "no_eligible_host",
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains("outside its host window"),
+        "{error:?}"
     );
 }
 
@@ -3243,4 +3870,63 @@ fn a_result_without_structure_keeps_its_text_at_any_size() {
         panic!("a tool result stays one");
     };
     assert_eq!(result.content[0].as_text().unwrap().text, text);
+}
+
+fn unknown_gang_watch(control_id: &str) -> watch::WatchStartRequest {
+    watch::WatchStartRequest {
+        control_id: control_id.to_owned(),
+        kind: watch::WatchKind::Gang,
+        profile: None,
+        gang_id: Some("never-stored".to_owned()),
+        run_id: None,
+        hosts: Some("@all".to_owned()),
+        grace_secs: Some(1),
+        interval_secs: Some(1),
+        on_worker_exit: None,
+        plan: true,
+        plan_token: None,
+        snapshot: None,
+    }
+}
+
+/// A gang nobody stored cannot be watched: with or without a run authority
+/// the answer is `not_found` by the gang's name, after the hosts were read,
+/// and no plan is minted for it.
+#[tokio::test]
+async fn a_gang_watch_for_a_gang_nobody_stored_is_not_found() {
+    let base = scratch("watch-unknown-gang");
+    let legacy = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+    let Err(error) = watch::start(&legacy, unknown_gang_watch("legacy-gang-watch-0001")).await
+    else {
+        panic!("a watch started for a gang no host stores");
+    };
+    assert_eq!(error.code, contract::ErrorCode::NotFound, "{error:?}");
+    assert_eq!(
+        error.message,
+        "no stored gang manifest \"never-stored\" on the requested hosts"
+    );
+    let _ = fs::remove_dir_all(&base);
+
+    let base = scratch("watch-unknown-gang-authority");
+    let transport = ResumeTransport::new(&[]);
+    let calls = Arc::clone(&transport.calls);
+    let coordinated = coordinated_resume_deck(&base, transport, &["h1"]);
+    let Err(error) = watch::start(
+        &coordinated,
+        unknown_gang_watch("authority-gang-watch-0001"),
+    )
+    .await
+    else {
+        panic!("a watch started for a gang the authority does not know");
+    };
+    assert_eq!(error.code, contract::ErrorCode::NotFound, "{error:?}");
+    assert_eq!(
+        error.message,
+        "no stored gang manifest \"never-stored\" on the requested hosts"
+    );
+    assert!(
+        !calls.lock().unwrap().is_empty(),
+        "the refusal came before the authority was read"
+    );
+    let _ = fs::remove_dir_all(base);
 }

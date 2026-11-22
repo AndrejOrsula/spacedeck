@@ -83,37 +83,55 @@ fn every_documented_run_example_keeps_spacedeck_flags_out_of_the_command() {
             .match_indices("run @")
             .chain(line.match_indices("run --"));
         for (index, _) in run_examples {
-            let rest = &line[index..];
-            let example: String = rest
-                .chars()
-                .take_while(|c| *c != '`' && *c != '#' && *c != '|')
-                .collect();
-            let words: Vec<&str> = example.split_whitespace().collect();
-            // Placeholders and prose fragments are not commands.
-            if words.len() < 3 || words.iter().any(|w| w.contains('<') || w.contains('…')) {
-                continue;
-            }
-            let argument_vector = iter::once("spacedeck").chain(words.iter().copied());
-            let Ok(cli) = super::parse_from(argument_vector) else {
+            let Some(example) = run_example(&line[index..]) else {
                 continue;
             };
-            let Some(Command::Run(args)) = cli.command else {
-                continue;
-            };
-            if let Ok((_, payload)) = args.target() {
-                // A literal `-- --flag` is a deliberate dash command.
-                let dashed = words
-                    .windows(2)
-                    .any(|w| w[0] == "--" && w[1].starts_with('-'));
-                assert!(
-                    dashed || payload.first().is_none_or(|w| !w.starts_with('-')),
-                    "{example:?} sends {payload:?}"
-                );
+            if check_run_example(&example) {
                 checked += 1;
             }
         }
     }
     assert!(checked > 0, "no run example was found to check");
+}
+
+/// The example a documented `run` mention starts, unless it is a placeholder
+/// or a prose fragment.
+fn run_example(rest: &str) -> Option<String> {
+    let example: String = rest
+        .chars()
+        .take_while(|c| *c != '`' && *c != '#' && *c != '|')
+        .collect();
+    let words: Vec<&str> = example.split_whitespace().collect();
+    // Placeholders and prose fragments are not commands.
+    if words.len() < 3 || words.iter().any(|w| w.contains('<') || w.contains('…')) {
+        return None;
+    }
+    Some(example)
+}
+
+/// Asserts that a documented example's command does not start with a dash;
+/// true when it parsed to a `run` with a target to check.
+fn check_run_example(example: &str) -> bool {
+    let words: Vec<&str> = example.split_whitespace().collect();
+    let argument_vector = iter::once("spacedeck").chain(words.iter().copied());
+    let Ok(cli) = super::parse_from(argument_vector) else {
+        return false;
+    };
+    let Some(Command::Run(args)) = cli.command else {
+        return false;
+    };
+    let Ok((_, payload)) = args.target() else {
+        return false;
+    };
+    // A literal `-- --flag` is a deliberate dash command.
+    let dashed = words
+        .windows(2)
+        .any(|w| w[0] == "--" && w[1].starts_with('-'));
+    assert!(
+        dashed || payload.first().is_none_or(|w| !w.starts_with('-')),
+        "{example:?} sends {payload:?}"
+    );
+    true
 }
 
 /// The drift example as written in `run --help` and `docs/automation.md`.

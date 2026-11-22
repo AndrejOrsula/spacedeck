@@ -123,3 +123,69 @@ fn replacing_truncates_and_appending_does_not() {
         .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "three");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_lock_path_that_is_a_symlink_is_refused_without_following_it() {
+    use std::os::unix::fs as unix_fs;
+
+    let dir = scratch("lock-symlink");
+    statedir::create_private_dir(&dir).unwrap();
+    let data = dir.join("audit.jsonl");
+    let target = dir.join("elsewhere");
+    unix_fs::symlink(&target, statedir::lock_path(&data)).unwrap();
+
+    let error = statedir::StateLock::acquire(&data).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(
+        error.to_string().ends_with("audit.jsonl.lock is a symlink"),
+        "{error}"
+    );
+    assert!(!target.exists(), "the lock followed its symlink");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lock_path_that_is_not_a_regular_file_is_refused_by_kind() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = scratch("lock-kind");
+    statedir::create_private_dir(&dir).unwrap();
+    let directory = dir.join("ring.jsonl");
+    fs::create_dir(statedir::lock_path(&directory)).unwrap();
+    let error = statedir::StateLock::acquire(&directory).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::IsADirectory);
+    assert!(
+        error
+            .to_string()
+            .ends_with("ring.jsonl.lock is not a regular file"),
+        "{error}"
+    );
+
+    let socket = dir.join("ledger.jsonl");
+    let _listener = UnixListener::bind(statedir::lock_path(&socket)).unwrap();
+    let error = statedir::StateLock::acquire(&socket).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(
+        error
+            .to_string()
+            .ends_with("ledger.jsonl.lock is not a regular file"),
+        "{error}"
+    );
+
+    let fresh = dir.join("fresh.jsonl");
+    let lock = statedir::StateLock::acquire(&fresh).unwrap();
+    assert_eq!(lock.path(), statedir::lock_path(&fresh));
+    assert!(lock.path().is_file());
+}
+
+#[test]
+fn pruning_a_file_that_does_not_exist_is_an_empty_report() {
+    let dir = scratch("prune-missing");
+    let path = dir.join("absent.jsonl");
+    for dry_run in [true, false] {
+        let report = statedir::prune_lines(&path, &|_| Some(false), dry_run).unwrap();
+        assert_eq!(report, statedir::PruneReport::default(), "{dry_run}");
+    }
+    assert!(!path.exists());
+}

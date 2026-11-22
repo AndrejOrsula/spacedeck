@@ -444,20 +444,7 @@ impl From<JobClientError> for FaceError {
 /// failure-origin host and retryability when the job client knows them.
 pub(crate) fn coordinated_job_client_error(error: JobClientError) -> FaceError {
     let host = error.host().map(str::to_owned);
-    let (source_code, retryable) = match &error {
-        JobClientError::Transport(transport) => (None, Some(transport.is_retryable())),
-        // Neither is worth a retry: acknowledged progress must be reconciled
-        // first, and a target that answered with a failed command will answer
-        // the same again (the CLI says so too).
-        JobClientError::AcknowledgedRunProgress { .. } | JobClientError::RemoteFailed { .. } => {
-            (None, Some(false))
-        }
-        JobClientError::PartialGangLaunch { source, .. } => (
-            Some(FaceError::from(source.as_ref().clone()).code),
-            Some(false),
-        ),
-        _ => (None, None),
-    };
+    let (source_code, retryable) = job_client_retry_evidence(&error);
     let mut face_error = FaceError::from(error);
     if let Some(source_code) = source_code {
         face_error.code = source_code;
@@ -476,6 +463,25 @@ pub(crate) fn coordinated_job_client_error(error: JobClientError) -> FaceError {
         face_error.data = Some(data);
     }
     face_error
+}
+
+/// The code a wrapped source failure overrides with, and whether a retry can
+/// help, for the job client errors that know either.
+fn job_client_retry_evidence(error: &JobClientError) -> (Option<ErrorCode>, Option<bool>) {
+    match error {
+        JobClientError::Transport(transport) => (None, Some(transport.is_retryable())),
+        // Neither is worth a retry: acknowledged progress must be reconciled
+        // first, and a target that answered with a failed command will answer
+        // the same again (the CLI says so too).
+        JobClientError::AcknowledgedRunProgress { .. } | JobClientError::RemoteFailed { .. } => {
+            (None, Some(false))
+        }
+        JobClientError::PartialGangLaunch { source, .. } => (
+            Some(FaceError::from(source.as_ref().clone()).code),
+            Some(false),
+        ),
+        _ => (None, None),
+    }
 }
 
 /// What [`Spacedeck::resolve_cancel`] found, owned.
@@ -617,18 +623,23 @@ impl RingFingerprint {
             if entries.len() >= MAX_TREND_FINGERPRINT_ENTRIES {
                 return None;
             }
-            let entry = entry.ok()?;
-            let path = entry.path();
-            let metadata = fs::symlink_metadata(&path).ok()?;
-            let target = metadata
-                .file_type()
-                .is_symlink()
-                .then(|| fs::metadata(&path).ok().map(|m| EntryStamp::of(&m)))
-                .flatten();
-            entries.push((entry.file_name(), EntryStamp::of(&metadata), target));
+            entries.push(Self::entry(entry)?);
         }
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         Some(Self { directory, entries })
+    }
+
+    /// One entry's name and stamp and, for a symlink, its target's stamp.
+    fn entry(entry: io::Result<DirEntry>) -> Option<(OsString, EntryStamp, Option<EntryStamp>)> {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        let target = metadata
+            .file_type()
+            .is_symlink()
+            .then(|| fs::metadata(&path).ok().map(|m| EntryStamp::of(&m)))
+            .flatten();
+        Some((entry.file_name(), EntryStamp::of(&metadata), target))
     }
 }
 
@@ -642,22 +653,7 @@ impl TrendCache {
     ) -> Result<BTreeMap<String, Vec<Option<u64>>>, String> {
         let before = RingFingerprint::take(ring.dir());
         let mut trends = BTreeMap::new();
-        let mut misses = Vec::new();
-        let cache_usable = if let Ok(state) = self.state.lock() {
-            let current = before.is_some() && state.fingerprint == before;
-            for host in hosts {
-                match state.series.get(&host.name).filter(|_| current) {
-                    Some(series) => {
-                        trends.insert(host.name, series.clone());
-                    }
-                    None => misses.push(host.name),
-                }
-            }
-            true
-        } else {
-            misses.extend(hosts.into_iter().map(|host| host.name));
-            false
-        };
+        let (cache_usable, misses) = self.cached(before.as_ref(), hosts, &mut trends);
         if misses.is_empty() {
             return Ok(trends);
         }
@@ -675,19 +671,51 @@ impl TrendCache {
         if cache_usable
             && let Some(before) = before
             && RingFingerprint::take(ring.dir()).as_ref() == Some(&before)
-            && let Ok(mut state) = self.state.lock()
         {
-            if state.fingerprint.as_ref() != Some(&before) {
-                state.series.clear();
-                state.fingerprint = Some(before);
-            }
-            for (name, series) in fresh {
-                if state.series.len() < MAX_TREND_CACHE_HOSTS || state.series.contains_key(&name) {
-                    state.series.insert(name, series);
-                }
-            }
+            self.store(before, fresh);
         }
         Ok(trends)
+    }
+
+    /// Fills `trends` from the series cached for the fingerprint `before`,
+    /// and says whether the cache could be read and which hosts need a parse.
+    fn cached(
+        &self,
+        before: Option<&RingFingerprint>,
+        hosts: Vec<Host>,
+        trends: &mut BTreeMap<String, Vec<Option<u64>>>,
+    ) -> (bool, Vec<String>) {
+        let mut misses = Vec::new();
+        let Ok(state) = self.state.lock() else {
+            misses.extend(hosts.into_iter().map(|host| host.name));
+            return (false, misses);
+        };
+        let current = before.is_some() && state.fingerprint.as_ref() == before;
+        for host in hosts {
+            match state.series.get(&host.name).filter(|_| current) {
+                Some(series) => {
+                    trends.insert(host.name, series.clone());
+                }
+                None => misses.push(host.name),
+            }
+        }
+        (true, misses)
+    }
+
+    /// Keeps freshly parsed series under the fingerprint they were read at.
+    fn store(&self, before: RingFingerprint, fresh: Vec<(String, Vec<Option<u64>>)>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.fingerprint.as_ref() != Some(&before) {
+            state.series.clear();
+            state.fingerprint = Some(before);
+        }
+        for (name, series) in fresh {
+            if state.series.len() < MAX_TREND_CACHE_HOSTS || state.series.contains_key(&name) {
+                state.series.insert(name, series);
+            }
+        }
     }
 }
 
@@ -820,6 +848,25 @@ pub fn run_payload(
     }
 }
 
+/// [`run_payload`] with the request's working directory and secret environment applied.
+#[cfg(any(feature = "http", feature = "mcp"))]
+pub(crate) fn run_script(
+    command: &[String],
+    script: Option<&str>,
+    cwd: Option<&String>,
+    secret_env: &SecretEnvironment,
+) -> Result<(spacedeck::Script, Vec<String>), FaceError> {
+    let (script, recorded) = run_payload(command, script)?;
+    let mut script = script;
+    if let Some(cwd) = cwd {
+        script = script.with_cwd(cwd);
+    }
+    for (name, value) in secret_env.iter() {
+        script = script.with_secret_env(name, value);
+    }
+    Ok((script, recorded))
+}
+
 use crate::answers::PlanRequired;
 use crate::requests::JobCancelArgs;
 use crate::resources;
@@ -829,6 +876,8 @@ use crate::watch::{WatchError, WatchRegistry};
 use rmcp::model;
 #[cfg(any(feature = "http", feature = "mcp"))]
 use spacedeck::doctor::LocalStores;
+#[cfg(any(feature = "http", feature = "mcp"))]
+use spacedeck::env::SecretEnvironment;
 use spacedeck::exec::RunOptions;
 use spacedeck::hostset::{HostSetError, Usage};
 use spacedeck::job::JobId;
@@ -854,14 +903,14 @@ use spacedeck::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt::{Debug, Formatter};
-use std::fs::FileType;
+use std::fs::{DirEntry, FileType};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 #[cfg(test)]
 use std::thread;
 use std::time::{Duration, SystemTime};
-use std::{fmt, fs};
+use std::{fmt, fs, io};
 use tokio::task::{AbortHandle, JoinHandle};
 
 impl Spacedeck {
@@ -1996,12 +2045,7 @@ impl Spacedeck {
             self.inner.config.limits.autoconfirm_max_hosts,
             plan::now_secs(),
         )
-        .map_err(|e| match e {
-            plan::GateError::Token(plan::PlanError::Io { .. }) => {
-                FaceError::internal(e.to_string())
-            }
-            other => FaceError::coded(ErrorCode::from(&other), other.to_string()),
-        })?;
+        .map_err(gate_error)?;
         // A picked run's plan and confirmation are marked as its execution
         // is; only a picked run's payload carries `pick`.
         let picked = request.action == "run" && request.payload.get("pick").is_some();
@@ -2090,10 +2134,22 @@ impl Spacedeck {
     }
 }
 
+/// The face error for a refused gate: internal only when the plan store failed.
+fn gate_error(error: plan::GateError) -> FaceError {
+    match error {
+        plan::GateError::Token(plan::PlanError::Io { .. }) => {
+            FaceError::internal(error.to_string())
+        }
+        other => FaceError::coded(ErrorCode::from(&other), other.to_string()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "http", feature = "mcp"))]
+    use crate::requests::GpusIdleArgs;
     use crate::requests::{CopyArgs, FetchArgs, WakeArgs};
     #[cfg(unix)]
     use spacedeck::exec::RunOptions;
@@ -2388,6 +2444,146 @@ addr = "10.254.0.3"
             (hosts.len() * 2) as u64,
             "a poisoned cache must be bypassed on every request"
         );
+    }
+
+    #[test]
+    fn trend_cache_does_not_store_beyond_its_host_bound() {
+        let cache = TrendCache::default();
+        let fingerprint = RingFingerprint {
+            directory: None,
+            entries: Vec::new(),
+        };
+        let fresh = (0..=MAX_TREND_CACHE_HOSTS)
+            .map(|index| (format!("host-{index}"), vec![Some(index as u64)]))
+            .collect();
+
+        cache.store(fingerprint, fresh);
+
+        let state = cache.state.lock().unwrap();
+        assert_eq!(state.series.len(), MAX_TREND_CACHE_HOSTS);
+        assert!(
+            state
+                .series
+                .contains_key(&format!("host-{}", MAX_TREND_CACHE_HOSTS - 1))
+        );
+        assert!(
+            !state
+                .series
+                .contains_key(&format!("host-{MAX_TREND_CACHE_HOSTS}"))
+        );
+    }
+
+    /// A ring directory nothing has written to yet has a fingerprint of its
+    /// own, distinct from an empty directory's, so a cache can be held
+    /// against it; a path that cannot be listed has none and is never cached.
+    #[test]
+    fn a_ring_fingerprint_tells_an_absent_directory_from_an_empty_or_unlistable_one() {
+        let dir = spacedeck_test_support::scratch("state-ring-fingerprint");
+        let absent =
+            RingFingerprint::take(&dir.join("absent")).expect("an absent ring is a known state");
+        assert!(absent.directory.is_none());
+        assert!(absent.entries.is_empty());
+
+        let empty = RingFingerprint::take(&dir).expect("an empty ring directory");
+        assert!(empty.directory.is_some());
+        assert!(empty.entries.is_empty());
+        assert!(absent != empty, "an absent ring read as an empty one");
+
+        fs::write(dir.join("queue1.jsonl"), "{}\n").unwrap();
+        let written = RingFingerprint::take(&dir).expect("a ring directory with one file");
+        assert_eq!(written.entries.len(), 1);
+        assert_eq!(written.entries[0].0, "queue1.jsonl");
+        assert!(
+            written != empty,
+            "a new ring file left the fingerprint unchanged"
+        );
+
+        assert!(
+            RingFingerprint::take(&dir.join("queue1.jsonl")).is_none(),
+            "a file was fingerprinted as a ring directory"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `gpus_idle` answers from the ring the deck's sampler writes: one row
+    /// per host asked about, resting on the samples inside the window.
+    #[cfg(any(feature = "http", feature = "mcp"))]
+    #[tokio::test]
+    async fn gpus_idle_reads_the_decks_own_ring_over_the_requested_window() {
+        let (deck, ring, _hosts) = deck_with_ring("gpus-idle");
+        let now = ring::now_unix_ms();
+        ring.record_at(&sample("queue1"), now - 60_000).unwrap();
+        ring.record_at(&sample("queue1"), now - 30_000).unwrap();
+        // Outside a thirty-minute window, so not evidence for it.
+        ring.record_at(&sample("queue2"), now - 3 * 3_600_000)
+            .unwrap();
+
+        let answer = deck
+            .gpus_idle_operation(GpusIdleArgs {
+                hosts: None,
+                window: Some("30m".to_owned()),
+                threshold: Some(7),
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer.window_s, 30 * 60);
+        assert_eq!(answer.idle_threshold_pct, 7);
+        assert_eq!(answer.skipped_lines, 0);
+        let rows: Vec<(&str, usize)> = answer
+            .results
+            .iter()
+            .map(|row| (row.host.as_str(), row.samples))
+            .collect();
+        assert_eq!(rows, [("queue1", 2), ("queue2", 0)]);
+
+        let refused = deck
+            .gpus_idle_operation(GpusIdleArgs {
+                hosts: None,
+                window: Some("soon".to_owned()),
+                threshold: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, FaceErrorKind::Refused);
+        assert!(
+            refused
+                .message
+                .contains("could not read \"soon\" as a duration"),
+            "{}",
+            refused.message
+        );
+    }
+
+    /// A tool's error read as this face's own keeps its JSON-RPC fault class
+    /// and the `data.code` classification, with the details beside it.
+    #[cfg(all(feature = "mcp", feature = "http"))]
+    #[test]
+    fn an_mcp_error_keeps_its_fault_class_and_data_code_as_a_face_error() {
+        let data = serde_json::json!({"code": "no_eligible_host", "host": "h1"});
+        let refused = FaceError::from(rmcp::ErrorData::invalid_params(
+            "no host is eligible",
+            Some(data.clone()),
+        ));
+        assert_eq!(refused.kind, FaceErrorKind::Refused);
+        assert_eq!(refused.code, ErrorCode::NoEligibleHost);
+        assert_eq!(refused.message, "no host is eligible");
+        assert_eq!(refused.data, Some(data));
+
+        let uncoded = FaceError::from(rmcp::ErrorData::invalid_params("bad argument", None));
+        assert_eq!(uncoded.kind, FaceErrorKind::Refused);
+        assert_eq!(uncoded.code, ErrorCode::InvalidArguments);
+
+        let fault = FaceError::from(rmcp::ErrorData::internal_error("it broke", None));
+        assert_eq!(fault.kind, FaceErrorKind::Internal);
+        assert_eq!(fault.code, ErrorCode::Internal);
+        assert_eq!(fault.data, None);
+
+        let down = FaceError::from(rmcp::ErrorData::internal_error(
+            "h1 did not answer",
+            Some(serde_json::json!({"code": "unreachable"})),
+        ));
+        assert_eq!(down.kind, FaceErrorKind::Internal);
+        assert_eq!(down.code, ErrorCode::Unreachable);
     }
 
     /// `run` on a served face skips a host reserved for other days, keeps it

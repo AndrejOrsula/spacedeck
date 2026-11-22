@@ -1,3 +1,37 @@
+/// Writes one `FleetOps` method of a test fake as a forward to the fake's
+/// `canned` field, for the fakes that change only a few answers.
+macro_rules! forward_to_canned {
+    (logs) => {
+        fn logs<'a>(
+            &'a self,
+            job: &'a str,
+            offset: u64,
+            stderr: bool,
+        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
+            self.canned.logs(job, offset, stderr)
+        }
+    };
+    (run) => {
+        fn run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+            cwd: Option<&'a str>,
+            env: &'a [String],
+        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+            self.canned.run(host_set, command, cwd, env)
+        }
+    };
+    (cancel) => {
+        fn cancel<'a>(
+            &'a self,
+            request: &'a CancelRequest,
+        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
+            self.canned.cancel(request)
+        }
+    };
+}
+
 #[cfg(all(test, feature = "native"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod placement_tests {
@@ -448,35 +482,15 @@ use tokio::time;
             self.canned.jobs(all)
         }
 
-        fn logs<'a>(
-            &'a self,
-            job: &'a str,
-            offset: u64,
-            stderr: bool,
-        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
-            self.canned.logs(job, offset, stderr)
-        }
+        forward_to_canned!(logs);
 
         fn sync_profiles(&self) -> Vec<ops::SyncRow> {
             self.canned.sync_profiles()
         }
 
-        fn run<'a>(
-            &'a self,
-            host_set: &'a str,
-            command: &'a [String],
-            cwd: Option<&'a str>,
-            env: &'a [String],
-        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
-            self.canned.run(host_set, command, cwd, env)
-        }
+        forward_to_canned!(run);
 
-        fn cancel<'a>(
-            &'a self,
-            request: &'a CancelRequest,
-        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
-            self.canned.cancel(request)
-        }
+        forward_to_canned!(cancel);
 
         fn ssh_target(&self, host: &str) -> Option<String> {
             self.canned.ssh_target(host)
@@ -993,35 +1007,15 @@ use tokio::time;
             self.canned.jobs(all)
         }
 
-        fn logs<'a>(
-            &'a self,
-            job: &'a str,
-            offset: u64,
-            stderr: bool,
-        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
-            self.canned.logs(job, offset, stderr)
-        }
+        forward_to_canned!(logs);
 
         fn sync_profiles(&self) -> Vec<ops::SyncRow> {
             self.canned.sync_profiles()
         }
 
-        fn run<'a>(
-            &'a self,
-            host_set: &'a str,
-            command: &'a [String],
-            cwd: Option<&'a str>,
-            env: &'a [String],
-        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
-            self.canned.run(host_set, command, cwd, env)
-        }
+        forward_to_canned!(run);
 
-        fn cancel<'a>(
-            &'a self,
-            request: &'a CancelRequest,
-        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
-            self.canned.cancel(request)
-        }
+        forward_to_canned!(cancel);
 
         fn ssh_target(&self, host: &str) -> Option<String> {
             self.canned.ssh_target(host)
@@ -1092,6 +1086,27 @@ use tokio::time;
         );
     }
 
+    #[tokio::test]
+    async fn log_sweep_runs_only_while_following_a_selected_job() {
+        let ops = CannedOps::default();
+        for (follow, job, expected) in [
+            (false, Some("sd-1"), false),
+            (true, None, false),
+            (true, Some("sd-1"), true),
+        ] {
+            let mut app = App::new(Vec::new());
+            app.view = View::Logs;
+            app.follow = follow;
+            app.log_job = job.map(str::to_owned);
+
+            let sweep = start_sweep(&mut app, &ops, SweepMode::Initial);
+            assert_eq!(sweep.is_some(), expected, "follow={follow}, job={job:?}");
+            if let Some(sweep) = sweep {
+                assert!(matches!(sweep.future.await, Answer::Logs { .. }));
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct ResumeRecordingOps {
         canned: CannedOps,
@@ -1120,28 +1135,13 @@ use tokio::time;
             })
         }
 
-        fn logs<'a>(
-            &'a self,
-            job: &'a str,
-            offset: u64,
-            stderr: bool,
-        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
-            self.canned.logs(job, offset, stderr)
-        }
+        forward_to_canned!(logs);
 
         fn sync_profiles(&self) -> Vec<ops::SyncRow> {
             self.canned.sync_profiles()
         }
 
-        fn run<'a>(
-            &'a self,
-            host_set: &'a str,
-            command: &'a [String],
-            cwd: Option<&'a str>,
-            env: &'a [String],
-        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
-            self.canned.run(host_set, command, cwd, env)
-        }
+        forward_to_canned!(run);
 
         fn cancel<'a>(
             &'a self,
@@ -1253,6 +1253,10 @@ use tokio::time;
         };
         let first = super::start(&mut app, &ops, effect).expect("resume plan request");
         absorb(&mut app, &mut fresh, &ops, first.await);
+        assert_eq!(
+            app.confirmation.as_ref().and_then(|meta| meta.expires_at),
+            Some(u64::MAX)
+        );
         assert_eq!(
             ops.requests.lock().expect("resume request lock")[0].on,
             Some("@work".to_owned())
@@ -1432,6 +1436,7 @@ use tokio::time;
             panic!("gang watch plan should ask for confirmation")
         };
         assert!(plan.contains(&run_id), "{plan}");
+        assert_eq!(app.confirmation.as_ref().unwrap().expires_at, Some(u64::MAX));
         assert_eq!(
             *then,
             crate::Effect::WatchGangStart {
@@ -1847,6 +1852,7 @@ use tokio::time;
         assert!(wakes[0].plan_only, "{wakes:?}");
         assert!(wakes[0].plan_token.is_none(), "{wakes:?}");
         assert!(matches!(app.overlay, Overlay::Confirm { .. }));
+        assert_eq!(app.confirmation.as_ref().unwrap().expires_at, None);
 
         // Only `y` on that plan sends the request that consumes it.
         let effect = app.on_key(crate::Key::Char('y'));
@@ -1959,35 +1965,15 @@ use tokio::time;
             self.canned.jobs(all)
         }
 
-        fn logs<'a>(
-            &'a self,
-            job: &'a str,
-            offset: u64,
-            stderr: bool,
-        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
-            self.canned.logs(job, offset, stderr)
-        }
+        forward_to_canned!(logs);
 
         fn sync_profiles(&self) -> Vec<ops::SyncRow> {
             self.canned.sync_profiles()
         }
 
-        fn run<'a>(
-            &'a self,
-            host_set: &'a str,
-            command: &'a [String],
-            cwd: Option<&'a str>,
-            env: &'a [String],
-        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
-            self.canned.run(host_set, command, cwd, env)
-        }
+        forward_to_canned!(run);
 
-        fn cancel<'a>(
-            &'a self,
-            request: &'a CancelRequest,
-        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
-            self.canned.cancel(request)
-        }
+        forward_to_canned!(cancel);
 
         fn ssh_target(&self, host: &str) -> Option<String> {
             self.canned.ssh_target(host)
@@ -2385,6 +2371,553 @@ use tokio::time;
         assert!(app.log_text.is_empty(), "{:?}", app.log_text);
         assert_eq!(app.log_offset, 0);
         let _ = View::Logs;
+    }
+
+    #[test]
+    fn a_log_answer_for_the_open_job_advances_the_displayed_log() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Logs;
+        app.log_job = Some("sd-current".to_owned());
+        let text = "first line\nsecond line\n";
+        absorb(
+            &mut app,
+            &mut Freshness::default(),
+            &CannedOps::default(),
+            Answer::Logs {
+                job: "sd-current".to_owned(),
+                result: Ok(LogChunk {
+                    text: text.to_owned(),
+                    next_offset: text.len() as u64,
+                    generation: 0,
+                }),
+            },
+        );
+        assert_eq!(app.log_text.as_str(), text);
+        assert_eq!(app.log_offset, text.len() as u64);
+    }
+
+    #[test]
+    fn run_confirmation_keeps_the_remote_expiry() {
+        let mut app = App::new(Vec::new());
+        app.now_ms = Some(40_000);
+        absorb(
+            &mut app,
+            &mut Freshness::default(),
+            &CannedOps::default(),
+            Answer::Run {
+                result: Ok(RunAnswer::NeedsConfirmation {
+                    token: "run-approval".to_owned(),
+                    expires_at: 40,
+                    summary: "run uptime".to_owned(),
+                }),
+                host_set: "@all".to_owned(),
+                command: vec!["uptime".to_owned()],
+                cwd: None,
+                env: Vec::new(),
+                outcomes: Vec::new(),
+            },
+        );
+        assert!(matches!(app.overlay, Overlay::Confirm { .. }));
+        assert_eq!(
+            app.on_key(crate::Key::Char('y')),
+            crate::Effect::RevokePlan {
+                token: "run-approval".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn cancel_confirmation_keeps_its_token_and_expires_before_execution() {
+        let mut app = App::new(Vec::new());
+        let mut request = CancelRequest::new("sd-current");
+        request.plan_only = true;
+        app.now_ms = Some(40_000);
+        absorb(
+            &mut app,
+            &mut Freshness::default(),
+            &CannedOps::default(),
+            Answer::Cancel {
+                result: Ok(Gated::Plan(Plan {
+                    token: "cancel-approval".to_owned(),
+                    expires_at: 40,
+                    action: "job_cancel".to_owned(),
+                    summary: "cancel sd-current".to_owned(),
+                    hosts: vec!["host-a".to_owned()],
+                    next_step: "press y".to_owned(),
+                    jobs: None,
+                    run_id: None,
+                    request,
+                })),
+                jobs: None,
+            },
+        );
+        let Some(PendingPlan::Cancel(request)) = &app.pending_plan else {
+            panic!("expected cancel plan");
+        };
+        assert_eq!(request.plan_token.as_deref(), Some("cancel-approval"));
+        assert!(!request.plan_only);
+        assert_eq!(
+            app.on_key(crate::Key::Char('y')),
+            crate::Effect::RevokePlan {
+                token: "cancel-approval".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn submit_plan_retains_its_nonempty_token_and_expiry() {
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        absorb(
+            &mut app,
+            &mut fresh,
+            &CannedOps::default(),
+            Answer::Submit {
+                result: Ok(Gated::Plan(Plan {
+                    token: "submit-plan".to_owned(),
+                    expires_at: 40,
+                    action: "submit".to_owned(),
+                    summary: "submit manifest".to_owned(),
+                    hosts: vec!["edge".to_owned()],
+                    next_step: "press y".to_owned(),
+                    jobs: None,
+                    run_id: None,
+                    request: SubmitRequest::text("manifest", "idempotency"),
+                })),
+            },
+        );
+        assert_eq!(app.submit_plan_token.as_deref(), Some("submit-plan"));
+        assert_eq!(app.submit_plan_expires_at, Some(40));
+        assert_eq!(
+            app.confirmation.as_ref().and_then(|meta| meta.expires_at),
+            Some(40)
+        );
+        assert!(matches!(app.pending_plan, Some(PendingPlan::Submit(_))));
+    }
+
+    #[test]
+    fn a_stale_repeek_is_dropped_but_an_explicit_peek_is_applied() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        app.last_peek = Some(("edge".to_owned(), "current".to_owned(), Backend::Tmux));
+        let mut fresh = Freshness::default();
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Peek {
+                host: "edge".to_owned(),
+                session: "old".to_owned(),
+                backend: Backend::Tmux,
+                refresh: true,
+                result: Ok("stale pane".to_owned()),
+            },
+        );
+        assert!(!matches!(app.overlay, Overlay::Detail { .. }));
+        assert_eq!(
+            app.last_peek,
+            Some(("edge".to_owned(), "current".to_owned(), Backend::Tmux))
+        );
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Peek {
+                host: "edge".to_owned(),
+                session: "old".to_owned(),
+                backend: Backend::Tmux,
+                refresh: false,
+                result: Ok("selected pane".to_owned()),
+            },
+        );
+        assert!(matches!(app.overlay, Overlay::Detail { .. }));
+        assert_eq!(
+            app.last_peek,
+            Some(("edge".to_owned(), "old".to_owned(), Backend::Tmux))
+        );
+    }
+
+    #[test]
+    fn watch_control_answers_change_only_the_matching_operation() {
+        let mut app = App::new(Vec::new());
+        app.watch_operation = Some("watch-current".to_owned());
+        app.watch_kind = Some(WatchKind::Gang);
+        app.watch_lifecycle = Some(WatchLifecycle::Running);
+
+        absorb_watch_heartbeat_for_test(&mut app, "watch-old");
+        assert_eq!(app.watch_lifecycle, Some(WatchLifecycle::Running));
+        assert_ne!(app.status, "watch heartbeat: completed (17s lease)");
+
+        let mut fresh = Freshness::default();
+        absorb(
+            &mut app,
+            &mut fresh,
+            &CannedOps::default(),
+            Answer::WatchStatus(Ok(WatchStatus {
+                operation_id: "watch-old".to_owned(),
+                kind: WatchKind::Sync,
+                lifecycle: WatchLifecycle::Completed,
+                lease_secs: Some(17),
+                error: None,
+                snapshot: None,
+                events: Vec::new(),
+                dropped_events: 0,
+            })),
+        );
+        assert_eq!(app.watch_kind, Some(WatchKind::Gang));
+        assert_eq!(app.watch_lifecycle, Some(WatchLifecycle::Running));
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &CannedOps::default(),
+            Answer::WatchStop(Ok(ops::WatchStopped {
+                operation_id: "watch-old".to_owned(),
+                lifecycle: WatchLifecycle::Completed,
+                detached: false,
+                summary: "old watch stopped".to_owned(),
+            })),
+        );
+        assert_eq!(app.watch_operation.as_deref(), Some("watch-current"));
+        assert_eq!(app.watch_kind, Some(WatchKind::Gang));
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &CannedOps::default(),
+            Answer::WatchHeartbeat(Ok(ops::WatchHeartbeat {
+                operation_id: "watch-current".to_owned(),
+                lifecycle: WatchLifecycle::Completed,
+                lease_secs: 17,
+            })),
+        );
+        assert_eq!(app.watch_lifecycle, Some(WatchLifecycle::Completed));
+        assert_eq!(app.status, "watch heartbeat: completed (17s lease)");
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &CannedOps::default(),
+            Answer::WatchStop(Ok(ops::WatchStopped {
+                operation_id: "watch-current".to_owned(),
+                lifecycle: WatchLifecycle::Completed,
+                detached: false,
+                summary: "watch finished".to_owned(),
+            })),
+        );
+        assert_eq!(app.watch_operation, None);
+        assert_eq!(app.watch_kind, None);
+        assert_eq!(app.status, "watch finished");
+    }
+
+    #[test]
+    fn starting_a_sync_watch_records_its_profile_lifecycle() {
+        let mut app = App::new(Vec::new());
+        app.profiles = vec![ops::SyncRow {
+            name: "nightly".to_owned(),
+            direction: "push".to_owned(),
+            host_set: "@all".to_owned(),
+        }];
+        absorb(
+            &mut app,
+            &mut Freshness::default(),
+            &CannedOps::default(),
+            Answer::WatchStart {
+                result: Ok(WatchStartAnswer::Started(ops::WatchStarted {
+                    operation_id: "watch-sync".to_owned(),
+                    kind: WatchKind::Sync,
+                    lifecycle: WatchLifecycle::Running,
+                    summary: "watching nightly".to_owned(),
+                    snapshot: None,
+                    lease_secs: 30,
+                })),
+            },
+        );
+        assert_eq!(app.watch_operation.as_deref(), Some("watch-sync"));
+        assert_eq!(app.watch_kind, Some(WatchKind::Sync));
+        assert_eq!(
+            app.sync_state.get("nightly").map(String::as_str),
+            Some("watch running")
+        );
+        assert_eq!(app.status, "watch started: running");
+
+        absorb(
+            &mut app,
+            &mut Freshness::default(),
+            &CannedOps::default(),
+            Answer::WatchStatus(Ok(WatchStatus {
+                operation_id: "watch-sync".to_owned(),
+                kind: WatchKind::Sync,
+                lifecycle: WatchLifecycle::Completed,
+                lease_secs: None,
+                error: None,
+                snapshot: None,
+                events: Vec::new(),
+                dropped_events: 0,
+            })),
+        );
+        assert_eq!(
+            app.sync_state.get("nightly").map(String::as_str),
+            Some("watch completed")
+        );
+        assert_eq!(app.status, "watch completed");
+    }
+
+    fn absorb_watch_heartbeat_for_test(app: &mut App, operation_id: &str) {
+        absorb(
+            app,
+            &mut Freshness::default(),
+            &CannedOps::default(),
+            Answer::WatchHeartbeat(Ok(ops::WatchHeartbeat {
+                operation_id: operation_id.to_owned(),
+                lifecycle: WatchLifecycle::Completed,
+                lease_secs: 17,
+            })),
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn simple_answers_update_their_view_state_and_status() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+
+        let host = HostSample {
+            host: "edge".to_owned(),
+            reachable: true,
+            ..HostSample::default()
+        };
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Fleet(Ok(vec![host]), BTreeMap::new()),
+        );
+        assert_eq!(app.hosts.len(), 1);
+        assert_eq!(app.status, "1 host(s), all reachable");
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Sessions(Ok(ops::SessionListing::from(Listing::complete(vec![
+                ops::SessionRow {
+                    host: "edge".to_owned(),
+                    name: "main".to_owned(),
+                    backend: "tmux".to_owned(),
+                    exited: false,
+                },
+            ])))),
+        );
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.status.contains("1 session(s)"), "{}", app.status);
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Ping(Ok("pong".to_owned())),
+        );
+        assert_eq!(app.status, "pong");
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::WriteHost(Ok("host proposal written".to_owned())),
+        );
+        assert_eq!(app.status, "host proposal written");
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::IdleGpus(Ok(BTreeMap::from([("edge".to_owned(), 2)]))),
+        );
+        assert_eq!(app.idle_gpus.get("edge"), Some(&2));
+        assert_eq!(app.status, "2 idle card(s) on 1 host(s)");
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Ledger(Ok(ops::Counted::complete(vec![ops::LedgerRow {
+                key: "study".to_owned(),
+                jobs: 3,
+                slot_hours: 1.5,
+            }]))),
+        );
+        assert_eq!(app.ledger.len(), 1);
+        assert!(app.status.contains("1 manifest(s) in the ledger"));
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Checks(Ok(vec![ops::CheckRow {
+                name: "inventory".to_owned(),
+                verdict: "warn".to_owned(),
+                detail: "stale".to_owned(),
+            }])),
+        );
+        assert_eq!(app.checks.len(), 1);
+        assert_eq!(app.status, "1 check(s) want attention");
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Checks(Ok(vec![ops::CheckRow {
+                name: "inventory".to_owned(),
+                verdict: "ok".to_owned(),
+                detail: "valid".to_owned(),
+            }])),
+        );
+        assert_eq!(app.status, "every check passed");
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::FreeSlots(Ok(BTreeMap::from([
+                (
+                    "edge".to_owned(),
+                    ops::CapacityRow {
+                        free: 2,
+                        capacity_policy: None,
+                    },
+                ),
+                (
+                    "nova".to_owned(),
+                    ops::CapacityRow {
+                        free: 3,
+                        capacity_policy: None,
+                    },
+                ),
+            ]))),
+        );
+        assert_eq!(app.free_slots.len(), 2);
+        assert_eq!(app.status, "5 slot(s) free across the fleet");
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::JobDetail(Box::new(Ok(ops::JobDetail {
+                id: "sd-1".to_owned(),
+                host: "edge".to_owned(),
+                status: "completed".to_owned(),
+                ..ops::JobDetail::default()
+            }))),
+        );
+        let Overlay::Detail { title, body } = &app.overlay else {
+            panic!("job detail answer did not open a detail overlay")
+        };
+        assert!(title.contains("sd-1"), "{title}");
+        assert!(
+            body.iter().any(|line| line.contains("completed")),
+            "{body:?}"
+        );
+
+        let history_row = ops::HistoryRow {
+            at: "now".to_owned(),
+            action: "submit".to_owned(),
+            on: "@all".to_owned(),
+            argv: vec!["manifest.toml".to_owned()],
+            plan_only: false,
+        };
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::History(Ok(ops::Counted::complete(vec![history_row]))),
+        );
+        assert_eq!(app.history.len(), 1);
+        assert!(app.status.contains("1 record(s) of history"));
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Sync {
+                result: Err("sync refused".into()),
+            },
+        );
+        assert_eq!(app.failure.as_deref(), Some("sync refused"));
+
+        let mut sync_request = ops::SyncRequest::new("profile");
+        sync_request.plan_only = true;
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Sync {
+                result: Ok(ops::Gated::Plan(ops::Plan {
+                    token: "sync-plan".to_owned(),
+                    expires_at: 30,
+                    action: "sync".to_owned(),
+                    summary: "sync profile".to_owned(),
+                    hosts: vec!["edge".to_owned()],
+                    next_step: "press y".to_owned(),
+                    jobs: None,
+                    run_id: None,
+                    request: sync_request,
+                })),
+            },
+        );
+        let Some(PendingPlan::Sync(request)) = app.pending_plan.as_ref() else {
+            panic!("sync preview did not retain its typed request")
+        };
+        assert!(!request.plan_only);
+        assert_eq!(request.plan_token.as_deref(), Some("sync-plan"));
+        assert_eq!(
+            app.confirmation.as_ref().and_then(|meta| meta.expires_at),
+            Some(30)
+        );
+        assert!(matches!(app.overlay, Overlay::Confirm { .. }));
+
+        let plan = ops::PlanRow {
+            token: "plan-1".to_owned(),
+            action: "submit".to_owned(),
+            summary: "submit study".to_owned(),
+            expires_in: 30,
+        };
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Plans(Ok(vec![plan.clone()])),
+        );
+        assert_eq!(app.config_plans, vec![plan.clone()]);
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::RevokePlan {
+                result: Ok("plan revoked".to_owned()),
+                plans: Some(Vec::new()),
+            },
+        );
+        assert_eq!(app.status, "plan revoked");
+        assert!(app.config_plans.is_empty());
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::ProposeHost {
+                alias: "new-host".to_owned(),
+                result: Ok("HostName new-host".to_owned()),
+            },
+        );
+        let Overlay::Confirm { plan, then } = &app.overlay else {
+            panic!("host proposal did not open a confirmation")
+        };
+        assert!(plan.contains("new-host"), "{plan}");
+        assert!(matches!(**then, crate::Effect::WriteHost { .. }));
     }
 
     #[tokio::test]
@@ -3103,5 +3636,1232 @@ use tokio::time as tokio_time;
     #[test]
     fn external_signal_term_restores_terminal_after_event_loop_starts() {
         assert_external_signal_restores_terminal("TERM");
+    }
+}
+
+/// Each effect through `start` and its answer through `absorb`, as the event
+/// loop performs them, against a source whose answers the test scripts.
+#[cfg(all(test, feature = "native"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod effect_tests {
+    use super::{Answer, Freshness, absorb};
+    use crate::app::{App, Overlay, PendingPlan};
+    use crate::ops::{
+        CancelAnswer, CancelRequest, CannedOps, FleetOps, Gated, JobRow, Listing, LiveRun,
+        LogChunk, ManifestInput, OpsError, OpsFuture, Plan, ResumeAnswer, ResumeRequest, RunAnswer,
+        RunRow, SubmitAnswer, SubmitRequest, SyncAnswer, SyncRequest, SyncRow, SyncWatchSpec,
+        WakeRequest, WatchControlId, WatchControlRequest, WatchHeartbeat, WatchKind,
+        WatchLifecycle, WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStatus, WatchStopped,
+        Woken,
+    };
+    use crate::{
+        Effect, ExecTarget, Key, Placement, RequestAccess, RequestCompletion, RequestKind, View,
+    };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use spacedeck::contract::Summary;
+    use spacedeck::session::Backend;
+    use spacedeck::telemetry::HostSample;
+    use std::collections::VecDeque;
+    use spacedeck_test_support::PrivateEnv;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, mpsc};
+    use std::{env, fs, future, process};
+
+    /// Writes one gated `ScriptedOps` mutation that records its request in
+    /// the field `$sent` and refuses it with `$message`.
+    macro_rules! record_and_refuse {
+        ($method:ident, $request:ty, $answer:ty, $sent:ident, $message:literal) => {
+            fn $method<'a>(
+                &'a self,
+                request: &'a $request,
+            ) -> OpsFuture<'a, Result<Gated<$answer, $request>, OpsError>> {
+                self.$sent.lock().unwrap().push(request.clone());
+                Box::pin(async { Err(OpsError::refused($message)) })
+            }
+        };
+    }
+
+    /// `CannedOps` plus the answers a test scripts for calls it refuses, and
+    /// a record of the typed requests the cockpit sent.
+    #[derive(Default)]
+    struct ScriptedOps {
+        canned: CannedOps,
+        resolved: Option<Vec<String>>,
+        live: Mutex<Option<Result<Option<LiveRun>, String>>>,
+        inventory: bool,
+        attach: Option<Vec<String>>,
+        config: Option<String>,
+        watch_answers: bool,
+        submits: Mutex<Vec<SubmitRequest>>,
+        syncs: Mutex<Vec<SyncRequest>>,
+        resumes: Mutex<Vec<ResumeRequest>>,
+        confirmed: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedOps {
+        fn status(request: &WatchControlRequest) -> WatchStatus {
+            WatchStatus {
+                operation_id: request.operation_id.clone(),
+                kind: WatchKind::Gang,
+                lifecycle: WatchLifecycle::Running,
+                lease_secs: Some(30),
+                error: None,
+                snapshot: None,
+                events: Vec::new(),
+                dropped_events: 0,
+            }
+        }
+    }
+
+    impl FleetOps for ScriptedOps {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
+            self.canned.fleet()
+        }
+
+        fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
+            self.canned.jobs(all)
+        }
+
+        forward_to_canned!(logs);
+
+        fn sync_profiles(&self) -> Vec<SyncRow> {
+            self.canned.sync_profiles()
+        }
+
+        forward_to_canned!(run);
+
+        fn confirm_run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+            plan_token: &'a str,
+        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+            self.confirmed.lock().unwrap().push(plan_token.to_owned());
+            self.canned.run(host_set, command, None, &[])
+        }
+
+        fn run_live(
+            &self,
+            _host_set: &str,
+            _command: &[String],
+            _cwd: Option<&str>,
+            _env: &[String],
+        ) -> Result<Option<LiveRun>, String> {
+            self.live.lock().unwrap().take().unwrap_or(Ok(None))
+        }
+
+        forward_to_canned!(cancel);
+
+        fn ssh_target(&self, host: &str) -> Option<String> {
+            self.canned.ssh_target(host)
+        }
+
+        fn resolve(&self, _expression: &str) -> Option<Vec<String>> {
+            self.resolved.clone()
+        }
+
+        fn reads_inventory(&self) -> bool {
+            self.inventory
+        }
+
+        fn attach_argv(&self, _host: &str, _session: &str, _backend: &str) -> Option<Vec<String>> {
+            self.attach.clone()
+        }
+
+        fn config_path(&self) -> Option<String> {
+            self.config.clone()
+        }
+
+        record_and_refuse!(submit, SubmitRequest, SubmitAnswer, submits, "submit scripted to refuse");
+
+        record_and_refuse!(sync, SyncRequest, SyncAnswer, syncs, "sync scripted to refuse");
+
+        record_and_refuse!(resume, ResumeRequest, ResumeAnswer, resumes, "resume scripted to refuse");
+
+        fn watch_heartbeat<'a>(
+            &'a self,
+            request: &'a WatchControlRequest,
+        ) -> OpsFuture<'a, Result<WatchHeartbeat, OpsError>> {
+            let answers = self.watch_answers;
+            Box::pin(async move {
+                if answers {
+                    Ok(WatchHeartbeat {
+                        operation_id: request.operation_id.clone(),
+                        lifecycle: WatchLifecycle::Running,
+                        lease_secs: 30,
+                    })
+                } else {
+                    Err(OpsError::refused("watch lease expired; start a new watch"))
+                }
+            })
+        }
+
+        fn watch_status<'a>(
+            &'a self,
+            request: &'a WatchControlRequest,
+        ) -> OpsFuture<'a, Result<WatchStatus, OpsError>> {
+            let status = Self::status(request);
+            Box::pin(async move { Ok(status) })
+        }
+
+        fn watch_stop<'a>(
+            &'a self,
+            request: &'a WatchControlRequest,
+        ) -> OpsFuture<'a, Result<WatchStopped, OpsError>> {
+            let operation_id = request.operation_id.clone();
+            Box::pin(async move {
+                Ok(WatchStopped {
+                    operation_id,
+                    lifecycle: WatchLifecycle::Detached,
+                    detached: true,
+                    summary: "watch detached".to_owned(),
+                })
+            })
+        }
+    }
+
+    /// Starts `effect`, waits for its answer and applies it, as the event
+    /// loop does. False when the effect was over without a wait.
+    async fn perform(app: &mut App, ops: &dyn FleetOps, effect: Effect) -> bool {
+        let Some(work) = super::start(app, ops, effect) else {
+            return false;
+        };
+        let answer = work.await;
+        absorb(app, &mut Freshness::default(), ops, answer);
+        true
+    }
+
+    fn plan<R>(token: &str, request: R) -> Plan<R> {
+        Plan {
+            token: token.to_owned(),
+            expires_at: 10,
+            action: "action".to_owned(),
+            summary: "summary".to_owned(),
+            hosts: Vec::new(),
+            next_step: "confirm".to_owned(),
+            jobs: None,
+            run_id: None,
+            request,
+        }
+    }
+
+    fn run_effect() -> Effect {
+        Effect::Run {
+            host_set: "@all".to_owned(),
+            command: vec!["uptime".to_owned()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    fn watching(operation: &str) -> App {
+        let mut app = App::new(Vec::new());
+        app.watch_operation = Some(operation.to_owned());
+        app.watch_control_id = Some(WatchControlId::try_new("tui-watch-effect-tests").unwrap());
+        app
+    }
+
+    /// A read the source cannot serve is still asked, and the source's own
+    /// sentence is what the status line shows.
+    #[tokio::test]
+    async fn a_read_the_source_cannot_serve_is_asked_and_its_refusal_shown() {
+        let ops = CannedOps::default();
+        let reads = [
+            (Effect::FreeSlots, "free slots"),
+            (Effect::IdleGpus, "idle GPUs"),
+            (Effect::Ledger, "the ledger"),
+            (Effect::Checks, "the self-check"),
+            (Effect::History, "history"),
+            (Effect::Plans, "plans"),
+            (
+                Effect::Ping {
+                    host: "edge".to_owned(),
+                },
+                "ping",
+            ),
+            (
+                Effect::HostDetail {
+                    host: "edge".to_owned(),
+                },
+                "host detail",
+            ),
+            (
+                Effect::JobDetail {
+                    job: "sd-1".to_owned(),
+                },
+                "job detail",
+            ),
+            (
+                Effect::Peek {
+                    host: "edge".to_owned(),
+                    session: "main".to_owned(),
+                    backend: Backend::Tmux,
+                },
+                "peek",
+            ),
+            (
+                Effect::ProposeHost {
+                    alias: "pi".to_owned(),
+                },
+                "proposing a host",
+            ),
+            (Effect::RefreshSessions, "sessions"),
+        ];
+        for (effect, what) in reads {
+            let mut app = App::new(Vec::new());
+            assert!(perform(&mut app, &ops, effect).await, "{what}");
+            assert_eq!(
+                app.failure.as_deref(),
+                Some(format!("{what} is not available from this backend").as_str())
+            );
+            assert!(app.alarm, "{what}");
+        }
+    }
+
+    /// Writing a host and revoking a plan are refused by a source that has
+    /// no inventory or plan store, in that source's words.
+    #[tokio::test]
+    async fn a_write_the_source_cannot_make_is_refused_in_its_own_words() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let write = Effect::WriteHost {
+            alias: "pi".to_owned(),
+        };
+        assert!(perform(&mut app, &ops, write).await);
+        let refusal = app.failure.clone().expect("the write is refused");
+        assert!(
+            refusal.starts_with("adding a host is refused from this backend"),
+            "{refusal}"
+        );
+
+        let mut app = App::new(Vec::new());
+        let revoke = Effect::RevokePlan {
+            token: "plan-token".to_owned(),
+        };
+        assert!(perform(&mut app, &ops, revoke).await);
+        assert_eq!(
+            app.failure.as_deref(),
+            Some("plans revoke is not available from this backend")
+        );
+    }
+
+    /// The refresh of a view's own rows reads that view: the fleet's hosts,
+    /// the jobs listing, and the open job's log from the offset already read.
+    #[tokio::test]
+    async fn refreshing_a_view_reads_its_own_rows() {
+        let ops = CannedOps {
+            hosts: vec![HostSample {
+                host: "edge".to_owned(),
+                reachable: true,
+                ..HostSample::default()
+            }],
+            logs: [("sd-1".to_owned(), "first\nsecond\n".to_owned())].into(),
+            ..CannedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+
+        assert!(perform(&mut app, &ops, Effect::RefreshFleet).await);
+        assert_eq!(app.hosts.len(), 1);
+        assert_eq!(app.status, "1 host(s), all reachable");
+
+        assert!(perform(&mut app, &ops, Effect::RefreshJobs).await);
+        assert!(app.jobs.is_empty());
+        assert_eq!(app.failure, None);
+
+        // No log is open, so there is nothing to fetch and nothing to wait for.
+        assert!(!perform(&mut app, &ops, Effect::FetchLogs).await);
+        app.log_job = Some("sd-1".to_owned());
+        assert!(perform(&mut app, &ops, Effect::FetchLogs).await);
+        assert_eq!(app.log_text.as_str(), "first\nsecond\n");
+        // The next fetch starts where the last one ended, so nothing repeats.
+        assert!(perform(&mut app, &ops, Effect::FetchLogs).await);
+        assert_eq!(app.log_text.as_str(), "first\nsecond\n");
+        assert_eq!(app.log_offset, 13);
+        assert!(!perform(&mut app, &ops, Effect::None).await);
+    }
+
+    /// An effect that needs the terminal never reaches `start` from the event
+    /// loop; one that does is answered with a sentence, not a panic.
+    #[tokio::test]
+    async fn an_exec_that_reaches_start_is_answered_on_the_status_line() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let exec = Effect::Exec {
+            what: ExecTarget::EditConfig,
+            how: Placement::Suspend,
+        };
+
+        assert!(!perform(&mut app, &ops, exec).await);
+
+        assert_eq!(
+            app.status,
+            "that can only be opened from the cockpit's own loop"
+        );
+        assert!(!perform(&mut app, &ops, Effect::Quit).await);
+    }
+
+    /// A run wider than the auto-confirm threshold shows its resolved hosts
+    /// and waits for `y`; the approval is spent by the one run it allowed.
+    #[tokio::test]
+    async fn a_run_past_the_confirmation_threshold_waits_for_one_approval() {
+        let ops = ScriptedOps {
+            canned: CannedOps {
+                run: vec![RunRow {
+                    hosts: "edge,nova".to_owned(),
+                    exit: Some(0),
+                    output: "up".to_owned(),
+                }],
+                ..CannedOps::default()
+            },
+            resolved: Some(vec!["edge".to_owned(), "nova".to_owned()]),
+            ..ScriptedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        app.autoconfirm_max_hosts = 1;
+
+        assert!(!perform(&mut app, &ops, run_effect()).await);
+        let Overlay::Confirm { plan, then } = &app.overlay else {
+            panic!("a wide run did not ask: {:?}", app.overlay);
+        };
+        assert_eq!(plan, "run uptime on 2 host(s)\n\nedge, nova");
+        assert_eq!(**then, run_effect());
+        assert!(app.run_results.is_empty());
+
+        app.confirmed = true;
+        assert!(perform(&mut app, &ops, run_effect()).await);
+        assert_eq!(app.run_results.len(), 1);
+        assert!(!app.confirmed, "the approval covers one run");
+    }
+
+    /// A source that streams takes the run live: nothing is awaited, the view
+    /// folds the channel, and the progress line knows how many hosts to
+    /// expect. A source that cannot start the run says why.
+    #[tokio::test]
+    async fn a_run_goes_live_when_the_source_streams_and_fails_when_it_cannot_start() {
+        let (_sender, events) = mpsc::channel();
+        let ops = ScriptedOps {
+            resolved: Some(vec!["edge".to_owned(), "nova".to_owned()]),
+            live: Mutex::new(Some(Ok(Some(events)))),
+            ..ScriptedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        app.autoconfirm_max_hosts = 8;
+
+        assert!(!perform(&mut app, &ops, run_effect()).await);
+        assert!(app.live.is_some());
+        assert_eq!(app.live_hosts, Some(2));
+        assert_eq!(app.status, "running on @all");
+
+        let ops = ScriptedOps {
+            live: Mutex::new(Some(Err("login is tagged no-exec".to_owned()))),
+            ..ScriptedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        assert!(!perform(&mut app, &ops, run_effect()).await);
+        assert!(app.live.is_none());
+        assert_eq!(app.failure.as_deref(), Some("login is tagged no-exec"));
+    }
+
+    /// A run the remote gate held is confirmed with the token of its plan,
+    /// and its rows come back like any other run's.
+    #[tokio::test]
+    async fn a_confirmed_run_spends_its_plan_token() {
+        let ops = ScriptedOps {
+            canned: CannedOps {
+                run: vec![RunRow {
+                    hosts: "edge".to_owned(),
+                    exit: Some(0),
+                    output: "up".to_owned(),
+                }],
+                ..CannedOps::default()
+            },
+            ..ScriptedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        let confirm = Effect::ConfirmRun {
+            host_set: "edge".to_owned(),
+            command: vec!["uptime".to_owned()],
+            cwd: None,
+            env: Vec::new(),
+            plan_token: "run-plan".to_owned(),
+        };
+
+        let work = super::start(&mut app, &ops, confirm).expect("a confirmation is a wait");
+        assert_eq!(app.status, "confirming on edge");
+        let answer = work.await;
+        absorb(&mut app, &mut Freshness::default(), &ops, answer);
+
+        assert_eq!(*ops.confirmed.lock().unwrap(), ["run-plan"]);
+        assert_eq!(app.run_results.len(), 1);
+    }
+
+    /// A sync asked as a plan is a fresh plan request; one sent after
+    /// approval is the approved request itself, token and narrowing included.
+    #[tokio::test]
+    async fn a_sync_is_planned_fresh_and_confirmed_with_the_approved_request() {
+        let ops = ScriptedOps::default();
+        let mut app = App::new(Vec::new());
+        let mut stale = SyncRequest::new("old");
+        stale.plan_token = Some("stale-plan".to_owned());
+        app.set_pending_plan(PendingPlan::Sync(stale));
+        let preview = Effect::Sync {
+            profile: "nightly".to_owned(),
+            on: Some("edge".to_owned()),
+            plan: true,
+        };
+        assert!(perform(&mut app, &ops, preview).await);
+        assert_eq!(app.pending_plan, None, "a new preview drops the old plan");
+        assert_eq!(app.failure.as_deref(), Some("sync scripted to refuse"));
+
+        let mut approved = SyncRequest::new("nightly");
+        approved.on = Some("nova".to_owned());
+        approved.plan_token = Some("sync-plan".to_owned());
+        app.set_pending_plan(PendingPlan::Sync(approved.clone()));
+        let confirm = Effect::Sync {
+            profile: "nightly".to_owned(),
+            on: None,
+            plan: false,
+        };
+        assert!(perform(&mut app, &ops, confirm).await);
+
+        let sent = ops.syncs.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].profile, "nightly");
+        assert_eq!(sent[0].on.as_deref(), Some("edge"));
+        assert!(sent[0].plan_only);
+        assert_eq!(sent[0].plan_token, None);
+        assert_eq!(sent[1], approved);
+    }
+
+    fn submit_effect(plan: bool) -> Effect {
+        Effect::Submit {
+            manifest: "sweep.toml".to_owned(),
+            token: "idempotency".to_owned(),
+            on: Some("edge".to_owned()),
+            plan,
+        }
+    }
+
+    /// Leaves an approved submit plan pending on `app` and returns its request.
+    fn pend_approved_submit(app: &mut App) -> SubmitRequest {
+        let mut approved = SubmitRequest::text("approved manifest", "idempotency");
+        approved.plan_token = Some("submit-plan".to_owned());
+        app.set_pending_plan(PendingPlan::Submit(approved.clone()));
+        approved
+    }
+
+    /// A submit with no approved plan is always the preview, whatever the
+    /// effect asked: the manifest goes as a file where the source reads the
+    /// inventory and as text where it does not, and only an approved plan is
+    /// sent as the mutation.
+    #[tokio::test]
+    async fn a_submit_without_an_approved_plan_is_sent_as_its_preview() {
+        let ops = ScriptedOps {
+            inventory: true,
+            ..ScriptedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        app.submit_drain = true;
+        assert!(perform(&mut app, &ops, submit_effect(false)).await);
+        app.submit_text_mode = true;
+        assert!(perform(&mut app, &ops, submit_effect(true)).await);
+        let approved = pend_approved_submit(&mut app);
+        assert!(perform(&mut app, &ops, submit_effect(false)).await);
+
+        let sent = ops.submits.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(
+            sent[0].manifest,
+            ManifestInput::File("sweep.toml".to_owned())
+        );
+        assert!(sent[0].plan_only, "an unapproved submit is its preview");
+        assert!(sent[0].drain);
+        assert_eq!(sent[0].on.as_deref(), Some("edge"));
+        assert_eq!(sent[0].idempotency_token, "idempotency");
+        assert_eq!(
+            sent[1].manifest,
+            ManifestInput::Text("sweep.toml".to_owned())
+        );
+        assert!(sent[1].plan_only);
+        assert_eq!(sent[2], approved);
+        assert_eq!(app.pending_plan, None, "the approval is spent");
+    }
+
+    /// A resume is the backend's preview until a plan was approved; then the
+    /// approved request is what is sent.
+    #[tokio::test]
+    async fn a_resume_is_previewed_until_its_plan_is_approved() {
+        let ops = ScriptedOps::default();
+        let mut app = App::new(Vec::new());
+        let resume = || Effect::Resume {
+            manifest: "sweep".to_owned(),
+            run_id: Some("run-1".to_owned()),
+            on: Some("edge".to_owned()),
+        };
+        assert!(perform(&mut app, &ops, resume()).await);
+        let mut approved = ResumeRequest::new("sweep");
+        approved.plan_token = Some("resume-plan".to_owned());
+        app.set_pending_plan(PendingPlan::Resume(approved.clone()));
+        assert!(perform(&mut app, &ops, resume()).await);
+
+        let sent = ops.resumes.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].manifest_id, "sweep");
+        assert_eq!(sent[0].run_id.as_deref(), Some("run-1"));
+        assert_eq!(sent[0].on.as_deref(), Some("edge"));
+        assert!(sent[0].plan_only);
+        assert_eq!(sent[1], approved);
+    }
+
+    /// Watch controls need an attached watch and its control identity; with
+    /// both, a heartbeat reads the status back, and a stop detaches.
+    #[tokio::test]
+    async fn watch_controls_act_on_the_attached_watch_only() {
+        let ops = ScriptedOps {
+            watch_answers: true,
+            ..ScriptedOps::default()
+        };
+        for effect in [Effect::WatchHeartbeat, Effect::WatchStop] {
+            let mut app = App::new(Vec::new());
+            assert!(!perform(&mut app, &ops, effect.clone()).await);
+            assert_eq!(app.failure.as_deref(), Some("no backend watch is active"));
+        }
+        let mut idle = App::new(Vec::new());
+        assert!(!perform(&mut idle, &ops, Effect::WatchStatus).await);
+        assert_eq!(idle.failure, None, "with no watch there is nothing to ask");
+        for effect in [
+            Effect::WatchHeartbeat,
+            Effect::WatchStatus,
+            Effect::WatchStop,
+        ] {
+            let mut app = watching("op-1");
+            app.watch_control_id = None;
+            assert!(!perform(&mut app, &ops, effect).await);
+            assert_eq!(
+                app.failure.as_deref(),
+                Some("backend watch control identity is unavailable")
+            );
+        }
+
+        let mut app = watching("op-1");
+        assert!(perform(&mut app, &ops, Effect::WatchHeartbeat).await);
+        assert_eq!(app.watch_lifecycle, Some(WatchLifecycle::Running));
+        assert_eq!(app.status, "watch running");
+        assert!(perform(&mut app, &ops, Effect::WatchStatus).await);
+        assert_eq!(app.watch_kind, Some(WatchKind::Gang));
+        assert!(perform(&mut app, &ops, Effect::WatchStop).await);
+        assert_eq!(app.watch_operation, None);
+        assert_eq!(app.status, "watch detached");
+    }
+
+    /// A refused heartbeat still reads the status back, so an expired lease
+    /// shows what became of the watch; with no status to read, the refusal
+    /// itself is shown.
+    #[tokio::test]
+    async fn a_refused_heartbeat_shows_the_status_it_can_read_or_the_refusal() {
+        let ops = ScriptedOps::default();
+        let mut app = watching("op-1");
+        assert!(perform(&mut app, &ops, Effect::WatchHeartbeat).await);
+        assert_eq!(app.status, "watch running");
+        assert_eq!(app.failure, None);
+
+        let ops = CannedOps::default();
+        let mut app = watching("op-1");
+        assert!(perform(&mut app, &ops, Effect::WatchHeartbeat).await);
+        assert_eq!(
+            app.failure.as_deref(),
+            Some("watch heartbeat is not available from this backend")
+        );
+    }
+
+    /// A gang watch names its run exactly or not at all: a run identity that
+    /// does not parse is refused before any request, and a valid preview is
+    /// asked of the source.
+    #[tokio::test]
+    async fn a_gang_watch_preview_is_asked_and_a_malformed_run_identity_refused() {
+        let ops = CannedOps::default();
+        let gang = |run_id: Option<&str>| Effect::WatchGangStart {
+            gang_id: "gang-1".to_owned(),
+            run_id: run_id.map(str::to_owned),
+            on: "@all".to_owned(),
+            plan: true,
+        };
+        let mut app = App::new(Vec::new());
+        assert!(!perform(&mut app, &ops, gang(Some("not-a-run-id"))).await);
+        let refusal = app.failure.clone().expect("the identity is refused");
+        assert!(
+            refusal.starts_with("invalid gang watch run identity: "),
+            "{refusal}"
+        );
+
+        let mut app = App::new(Vec::new());
+        assert!(perform(&mut app, &ops, gang(None)).await);
+        assert_eq!(
+            app.failure.as_deref(),
+            Some("watch start is not available from this backend")
+        );
+    }
+
+    fn failed_run() -> Answer {
+        Answer::Run {
+            result: Err(OpsError::refused("run failed")),
+            host_set: "edge".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: None,
+            env: Vec::new(),
+            outcomes: Vec::new(),
+        }
+    }
+
+    fn planned_watch(token: &str) -> Answer {
+        Answer::WatchStart {
+            result: Ok(WatchStartAnswer::Planned {
+                plan_token: token.to_owned(),
+                expires_at: 10,
+                summary: "watch".to_owned(),
+                request: WatchStartRequest {
+                    control_id: WatchControlId::try_new("tui-watch-effect-tests").unwrap(),
+                    spec: WatchSpec::Sync(SyncWatchSpec {
+                        profile: "nightly".to_owned(),
+                        on: None,
+                    }),
+                    plan_only: false,
+                    plan_token: None,
+                    snapshot: None,
+                },
+            }),
+        }
+    }
+
+    fn woken() -> Woken {
+        Woken {
+            schema: "spacedeck/v1".to_owned(),
+            ok: true,
+            sent: Vec::new(),
+            relayed: Vec::new(),
+            summary: Summary {
+                total: 1,
+                ok: 1,
+                failed: 0,
+                unreachable: 0,
+                cancelled: 0,
+            },
+        }
+    }
+
+    /// An approval that did not become the mutation is revoked: every gated
+    /// answer that failed or came back as another plan returns its token,
+    /// and an answer that is not a gated mutation returns none.
+    #[test]
+    fn an_approval_that_did_not_mutate_is_returned_for_revocation() {
+        let unspent = [
+            Answer::Resume {
+                result: Err(OpsError::refused("no")),
+            },
+            Answer::Resume {
+                result: Ok(Gated::Plan(plan("next", ResumeRequest::new("sweep")))),
+            },
+            Answer::Sync {
+                result: Err(OpsError::refused("no")),
+            },
+            Answer::Sync {
+                result: Ok(Gated::Plan(plan("next", SyncRequest::new("nightly")))),
+            },
+            Answer::Cancel {
+                result: Ok(Gated::Plan(plan("next", CancelRequest::new("sd-1")))),
+                jobs: None,
+            },
+            Answer::Wake {
+                result: Err(OpsError::refused("no")),
+            },
+            Answer::WatchStart {
+                result: Err(OpsError::refused("no")),
+            },
+            planned_watch("next"),
+        ];
+        for answer in &unspent {
+            assert_eq!(
+                super::approved_plan_token_to_revoke(Some("approved"), answer).as_deref(),
+                Some("approved")
+            );
+            assert_eq!(super::approved_plan_token_to_revoke(None, answer), None);
+        }
+        let spent = [
+            Answer::Wake {
+                result: Ok(Gated::Completed(woken())),
+            },
+            Answer::Ping(Ok("pong".to_owned())),
+        ];
+        for answer in &spent {
+            assert_eq!(
+                super::approved_plan_token_to_revoke(Some("approved"), answer),
+                None
+            );
+        }
+    }
+
+    /// Every kind of plan an answer can carry yields its token, an empty
+    /// token counts as none, and an answer that is no plan has none.
+    #[test]
+    fn a_plan_answer_yields_its_token_and_anything_else_yields_none() {
+        let plans = [
+            Answer::Run {
+                result: Ok(RunAnswer::NeedsConfirmation {
+                    token: "plan-token".to_owned(),
+                    expires_at: 10,
+                    summary: "run".to_owned(),
+                }),
+                host_set: "edge".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: Vec::new(),
+                outcomes: Vec::new(),
+            },
+            Answer::Sync {
+                result: Ok(Gated::Plan(plan("plan-token", SyncRequest::new("nightly")))),
+            },
+            Answer::Submit {
+                result: Ok(Gated::Plan(plan(
+                    "plan-token",
+                    SubmitRequest::text("manifest", "id"),
+                ))),
+            },
+            Answer::Resume {
+                result: Ok(Gated::Plan(plan("plan-token", ResumeRequest::new("sweep")))),
+            },
+            Answer::Cancel {
+                result: Ok(Gated::Plan(plan("plan-token", CancelRequest::new("sd-1")))),
+                jobs: None,
+            },
+            Answer::Wake {
+                result: Ok(Gated::Plan(plan("plan-token", WakeRequest::new("edge")))),
+            },
+            planned_watch("plan-token"),
+        ];
+        for answer in &plans {
+            assert_eq!(
+                super::answer_plan_token(answer).as_deref(),
+                Some("plan-token")
+            );
+        }
+        assert_eq!(super::answer_plan_token(&planned_watch("")), None);
+        assert_eq!(super::answer_plan_token(&failed_run()), None);
+        assert_eq!(
+            super::answer_plan_token(&Answer::Ping(Ok("pong".to_owned()))),
+            None
+        );
+    }
+
+    /// Only an answer that performed its mutation advances the fence: a plan
+    /// or a failure leaves the fleet as it was, and a read never counts.
+    #[test]
+    fn only_a_performed_mutation_counts_as_completed() {
+        let mut app = App::new(Vec::new());
+        let mutating = app.begin_request(RequestKind::Action, RequestAccess::Mutating);
+        let unchanged = [
+            Answer::Sync {
+                result: Ok(Gated::Plan(plan("next", SyncRequest::new("nightly")))),
+            },
+            Answer::Submit {
+                result: Err(OpsError::refused("no")),
+            },
+            Answer::Resume {
+                result: Ok(Gated::Plan(plan("next", ResumeRequest::new("sweep")))),
+            },
+            Answer::Cancel {
+                result: Ok(Gated::Plan(plan("next", CancelRequest::new("sd-1")))),
+                jobs: None,
+            },
+            Answer::Wake {
+                result: Ok(Gated::Plan(plan("next", WakeRequest::new("edge")))),
+            },
+            planned_watch("next"),
+            Answer::WatchStop(Err(OpsError::refused("no"))),
+            failed_run(),
+        ];
+        for answer in &unchanged {
+            assert!(!super::mutation_completed(&mutating, answer));
+        }
+        let stopped = Answer::WatchStop(Ok(WatchStopped {
+            operation_id: "op-1".to_owned(),
+            lifecycle: WatchLifecycle::Detached,
+            detached: true,
+            summary: "watch detached".to_owned(),
+        }));
+        let performed = [
+            Answer::Wake {
+                result: Ok(Gated::Completed(woken())),
+            },
+            stopped,
+            Answer::WriteHost(Ok("written".to_owned())),
+            Answer::Ping(Ok("pong".to_owned())),
+        ];
+        for answer in &performed {
+            assert!(super::mutation_completed(&mutating, answer));
+        }
+        assert!(app.finish_request(&mutating, RequestCompletion::Unchanged));
+        let reading = app.begin_request(RequestKind::Sweep, RequestAccess::ReadOnly);
+        assert!(!super::mutation_completed(&reading, &performed[0]));
+    }
+
+    /// The named keys the cockpit binds map onto its own vocabulary; a named
+    /// key it does not bind is dropped rather than guessed at.
+    #[test]
+    fn named_keys_map_onto_the_cockpit_vocabulary() {
+        let named = [
+            (KeyCode::Enter, Some(Key::Enter)),
+            (KeyCode::Esc, Some(Key::Esc)),
+            (KeyCode::Tab, Some(Key::Tab)),
+            (KeyCode::BackTab, Some(Key::BackTab)),
+            (KeyCode::Backspace, Some(Key::Backspace)),
+            (KeyCode::Up, Some(Key::Up)),
+            (KeyCode::Down, Some(Key::Down)),
+            (KeyCode::Home, None),
+            (KeyCode::F(5), None),
+        ];
+        for (code, key) in named {
+            assert_eq!(
+                super::map_key(&KeyEvent::new(code, KeyModifiers::NONE)),
+                key,
+                "{code:?}"
+            );
+        }
+        assert_eq!(
+            super::map_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::SHIFT)),
+            Some(Key::Char('x'))
+        );
+    }
+
+    fn reachable(host: &str) -> HostSample {
+        HostSample {
+            host: host.to_owned(),
+            reachable: true,
+            ..HostSample::default()
+        }
+    }
+
+    fn sync_profile() -> SyncRow {
+        SyncRow {
+            name: "nightly".to_owned(),
+            direction: "push".to_owned(),
+            host_set: "@all".to_owned(),
+        }
+    }
+
+    /// A key that needs the terminal is handed back to the loop that holds
+    /// it, with nothing started in either slot.
+    #[tokio::test]
+    async fn a_key_that_needs_the_terminal_is_returned_to_the_loop() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![reachable("edge")]);
+        let (mut action, mut sweep) = (None, None);
+        let mut revoke_queue = VecDeque::new();
+
+        let outcome = super::apply_key(
+            &mut app,
+            &ops,
+            &mut action,
+            &mut sweep,
+            &mut revoke_queue,
+            Key::Char('s'),
+        );
+
+        let super::KeyOutcome::Exec { what, .. } = outcome else {
+            panic!("the shell key did not ask for the terminal");
+        };
+        assert_eq!(
+            what,
+            ExecTarget::Shell {
+                host: "edge".to_owned()
+            }
+        );
+        assert!(action.is_none() && sweep.is_none());
+    }
+
+    /// While an action is out, the read of a view just switched to goes to
+    /// the sweep slot, and a second action is refused with the way out.
+    #[tokio::test]
+    async fn a_busy_action_slot_sends_reads_to_the_sweep_and_refuses_actions() {
+        let ops = CannedOps::default();
+        for (view, key) in [(View::Fleet, Key::Char('2')), (View::Sync, Key::Enter)] {
+            let mut app = App::new(vec![sync_profile()]);
+            app.view = view;
+            let busy: super::AnswerFuture<'_> = Box::pin(future::pending());
+            let mut action = Some(super::attach_ticket(
+                &mut app,
+                &Effect::WatchStop,
+                busy,
+                None,
+            ));
+            let held = action.as_ref().map(|in_flight| in_flight.ticket.id);
+            let mut sweep = None;
+            let mut revoke_queue = VecDeque::new();
+
+            super::apply_key(
+                &mut app,
+                &ops,
+                &mut action,
+                &mut sweep,
+                &mut revoke_queue,
+                key,
+            );
+
+            if view == View::Fleet {
+                assert_eq!(app.view, View::Jobs);
+                assert_eq!(
+                    sweep.as_ref().map(|in_flight| in_flight.ticket.kind),
+                    Some(RequestKind::Jobs)
+                );
+                assert_eq!(app.failure, None);
+            } else {
+                assert!(sweep.is_none(), "a refused action starts nothing");
+                assert_eq!(
+                    app.failure.as_deref(),
+                    Some("still waiting on the last action; ctrl-c abandons it")
+                );
+            }
+            assert_eq!(
+                action.as_ref().map(|in_flight| in_flight.ticket.id),
+                held,
+                "{view:?}: the action that was out is still the one in the slot"
+            );
+        }
+    }
+
+    /// A manual refresh takes the action slot and supersedes an automatic
+    /// sweep of the same rows; a sweep of other rows keeps waiting.
+    #[tokio::test]
+    async fn a_manual_refresh_supersedes_the_sweep_of_the_same_rows() {
+        let ops = CannedOps::default();
+        for (swept, superseded) in [(Effect::RefreshFleet, true), (Effect::RefreshJobs, false)] {
+            let mut app = App::new(Vec::new());
+            let waiting: super::AnswerFuture<'_> = Box::pin(future::pending());
+            let mut sweep = Some(super::attach_ticket(&mut app, &swept, waiting, None));
+            let mut action = None;
+            let mut revoke_queue = VecDeque::new();
+
+            super::apply_key(
+                &mut app,
+                &ops,
+                &mut action,
+                &mut sweep,
+                &mut revoke_queue,
+                Key::Char('r'),
+            );
+
+            assert_eq!(
+                action.as_ref().map(|in_flight| in_flight.ticket.kind),
+                Some(RequestKind::Fleet)
+            );
+            assert_eq!(sweep.is_none(), superseded, "{swept:?}");
+        }
+    }
+
+    /// What a hand-over opens: the multiplexer session, or a sentence when
+    /// this source cannot attach; the editor on the configuration file or on
+    /// the manifest the operator named.
+    #[tokio::test]
+    async fn a_hand_over_names_the_program_and_what_it_is_opened_on() {
+        let app = App::new(Vec::new());
+        let attach = ExecTarget::Attach {
+            host: "edge".to_owned(),
+            session: "main".to_owned(),
+            backend: "tmux".to_owned(),
+        };
+        let refused = super::resolve_exec(&app, &CannedOps::default(), &attach)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            "cannot attach to tmux session edge/main from this backend"
+        );
+
+        let ops = ScriptedOps {
+            attach: Some(vec!["tmux".to_owned(), "attach".to_owned()]),
+            config: Some("/etc/spacedeck/config.toml".to_owned()),
+            ..ScriptedOps::default()
+        };
+        let (argv, label) = super::resolve_exec(&app, &ops, &attach).await.unwrap();
+        assert_eq!(argv, ["tmux", "attach"]);
+        assert_eq!(label, "edge/main");
+
+        let (argv, label) = super::resolve_exec(&app, &ops, &ExecTarget::EditConfig)
+            .await
+            .unwrap();
+        assert_eq!(argv.len(), 2);
+        assert_eq!(argv[1], "/etc/spacedeck/config.toml");
+        assert_eq!(label, "config.toml");
+
+        let manifest = ExecTarget::EditManifest {
+            path: "sweep.toml".to_owned(),
+        };
+        let (argv, label) = super::resolve_exec(&app, &ops, &manifest).await.unwrap();
+        assert_eq!(argv.len(), 2);
+        assert_eq!(argv[1], "sweep.toml");
+        assert_eq!(label, "sweep.toml");
+    }
+
+    /// The file an editor is opened on is named from text the fleet supplied,
+    /// so nothing in that text can leave the directory it is written into; it
+    /// is the operator's alone, and a directory that cannot be made is said.
+    #[test]
+    fn an_editor_file_is_private_and_named_only_from_safe_characters() {
+        assert_eq!(super::log_file_stem("sd-1/../x"), "sd_1____x");
+        assert_eq!(super::log_file_stem(""), "job");
+        assert_eq!(super::safe_file_stem("edge,nova"), "edge_nova");
+
+        let root = spacedeck_test_support::scratch_root()
+            .join(format!("spacedeck-tui-editor-file-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dir = root.join("logs");
+
+        let path = super::write_editor_file(&dir, "sd_1.log", "first\nsecond\n").unwrap();
+
+        assert_eq!(path, dir.join("sd_1.log"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&dir) & 0o777, 0o700);
+        assert_eq!(mode(&path) & 0o077, 0);
+        // A second write replaces the text rather than appending to it.
+        super::write_editor_file(&dir, "sd_1.log", "third\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "third\n");
+
+        fs::create_dir(dir.join("taken.log")).unwrap();
+        let refused = super::write_editor_file(&dir, "taken.log", "").unwrap_err();
+        assert!(refused.starts_with("could not write "), "{refused}");
+        fs::write(root.join("file"), "not a directory").unwrap();
+        let refused = super::write_editor_file(&root.join("file/logs"), "x.log", "").unwrap_err();
+        assert!(refused.starts_with("could not create "), "{refused}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A yank is done on the spot and says what it copied.
+    #[tokio::test]
+    async fn a_yank_copies_at_once_and_says_what() {
+        let mut app = App::new(Vec::new());
+        app.status = "before".to_owned();
+        assert!(!perform(&mut app, &CannedOps::default(), Effect::Yank("job-7".to_owned())).await);
+        assert_eq!(app.status, "copied: job-7");
+    }
+
+    /// A run on exactly as many hosts as the auto-confirm threshold allows
+    /// goes without asking.
+    #[tokio::test]
+    async fn a_run_at_the_confirmation_threshold_goes_without_asking() {
+        let ops = ScriptedOps {
+            canned: CannedOps {
+                run: vec![RunRow {
+                    hosts: "edge,nova".to_owned(),
+                    exit: Some(0),
+                    output: "up".to_owned(),
+                }],
+                ..CannedOps::default()
+            },
+            resolved: Some(vec!["edge".to_owned(), "nova".to_owned()]),
+            ..ScriptedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        app.autoconfirm_max_hosts = 2;
+        assert!(perform(&mut app, &ops, run_effect()).await);
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.run_results.len(), 1);
+    }
+
+    /// Asking for a preview while an approved plan is pending sends the
+    /// preview, not the approved mutation, and drops the stale approval.
+    #[tokio::test]
+    async fn a_preview_asked_for_over_a_pending_plan_is_sent_as_the_preview() {
+        let ops = ScriptedOps::default();
+        let mut app = App::new(Vec::new());
+        let approved = pend_approved_submit(&mut app);
+        assert!(perform(&mut app, &ops, submit_effect(true)).await);
+
+        let sent = ops.submits.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_ne!(sent[0], approved);
+        assert!(sent[0].plan_only, "a preview is sent as one");
+        assert_eq!(sent[0].plan_token, None);
+        assert_eq!(app.pending_plan, None, "the stale approval is dropped");
+    }
+
+    /// One child per editor environment, each in a private account, running
+    /// [`editor_child`] with the editor it must see.
+    #[test]
+    fn a_hand_over_opens_the_operators_editor_on_the_file_it_wrote() {
+        let test_module = module_path!()
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .expect("module path starts with the crate name");
+        for (index, (visual, editor, expected)) in [
+            (Some("visual-editor"), Some("plain-editor"), "visual-editor"),
+            (None, Some("plain-editor"), "plain-editor"),
+            (None, None, "vi"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let private = PrivateEnv::new(&format!("tui-editor-child-{index}"));
+            let mut command = process::Command::new(env::current_exe().unwrap());
+            private.apply(&mut command);
+            command
+                .args(["--exact", &format!("{test_module}::editor_child")])
+                .args(["--nocapture", "--test-threads=1"])
+                .env_remove("VISUAL")
+                .env_remove("EDITOR")
+                .env("SPACEDECK_TUI_EDITOR_CHILD", expected);
+            for (name, value) in [("VISUAL", visual), ("EDITOR", editor)] {
+                if let Some(value) = value {
+                    command.env(name, value);
+                }
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let _ = fs::remove_dir_all(private.root());
+            assert!(
+                stdout.contains("1 passed"),
+                "{expected}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("editor child checked"), "{stdout}");
+        }
+    }
+
+    /// The child half of the test above; returns at once outside it.
+    #[tokio::test]
+    async fn editor_child() {
+        let Ok(expected) = env::var("SPACEDECK_TUI_EDITOR_CHILD") else {
+            return;
+        };
+        let state = PathBuf::from(env::var_os("XDG_STATE_HOME").unwrap()).join("spacedeck");
+        let app = App::new(Vec::new());
+        let ops = CannedOps::default();
+        for (target, text, path, label) in [
+            (
+                ExecTarget::EditLog {
+                    job: "sd/7".to_owned(),
+                    text: "log text\n".to_owned(),
+                },
+                "log text\n",
+                state.join("logs/sd_7.log"),
+                "log sd/7",
+            ),
+            (
+                ExecTarget::EditOutput {
+                    hosts: "edge,nova".to_owned(),
+                    text: "run text\n".to_owned(),
+                },
+                "run text\n",
+                state.join("outputs/run-edge_nova.out"),
+                "run output edge,nova",
+            ),
+        ] {
+            let (argv, shown) = super::resolve_exec(&app, &ops, &target).await.unwrap();
+            assert_eq!(argv, [expected.clone(), path.display().to_string()]);
+            assert_eq!(shown, label);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        println!("editor child checked");
     }
 }

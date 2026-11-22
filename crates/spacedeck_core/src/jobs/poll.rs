@@ -5,11 +5,12 @@ use crate::job::{JobId, JobStatus, PollReport};
 use crate::launch;
 use crate::launch::{ForeignJobsRead, PollScope};
 
-use super::{JobClient, JobClientError, Occupancy, clock};
+use super::{HostContext, JobClient, JobClientError, Occupancy, clock};
 use crate::job::JobError;
 use crate::placement_read::Read;
 use crate::session::{Backend, Session};
 use crate::telemetry::Sampler;
+use crate::transport::ExecOutcome;
 use crate::{job, placement_read, session};
 use std::slice;
 
@@ -105,54 +106,16 @@ impl JobClient<'_> {
                 None,
             )
             .await?;
-        if outcome.truncated {
-            return Err(JobClientError::RemoteFailed {
-                operation: "poll".to_owned(),
-                host: host.name.clone(),
-                exit: outcome.exit.unwrap_or(-1),
-                stderr: "the remote response exceeded the output ceiling and may be incomplete"
-                    .to_owned(),
-            });
-        }
-        let exit = outcome.exit.ok_or_else(|| JobClientError::RemoteFailed {
-            operation: "poll".to_owned(),
-            host: host.name.clone(),
-            exit: -1,
-            stderr:
-                "the remote command ended without an exit status, so its output may be incomplete"
-                    .to_owned(),
-        })?;
-        if exit != 0 && exit != 75 {
-            return Err(JobClientError::RemoteFailed {
-                operation: "poll".to_owned(),
-                host: host.name.clone(),
-                exit,
-                stderr: outcome.stderr.trim().to_owned(),
-            });
-        }
+        let exit = poll_exit(&outcome, host)?;
         let report = PollReport::parse_complete(&outcome.stdout)?;
-        let has_unknown = report
-            .jobs
-            .iter()
-            .any(|observation| observation.liveness_error.is_some());
-        if (exit == 0 && has_unknown) || (exit == 75 && !has_unknown) {
-            return Err(JobClientError::Job(JobError::MalformedPoll {
-                reason: format!("poll exit {exit} is inconsistent with liveness diagnostics"),
-            }));
-        }
+        check_poll_liveness(exit, &report)?;
         // A poll is the one call that returns the target's current boot id, so
         // it is where a cache shared across requests learns that the machine it
         // remembers has restarted. Everything in the context — the state root,
         // the wire encoding, what the host can do — was probed on the machine
         // before the reboot, and a `serve` that keeps one cache for its whole
         // life would otherwise hold that answer forever.
-        if job::valid_boot_id(&report.boot_id)
-            && context
-                .capabilities
-                .boot_id
-                .as_deref()
-                .is_some_and(|known| job::valid_boot_id(known) && known != report.boot_id)
-        {
+        if rebooted_since_probe(&context, &report) {
             self.forget(&host.name).await;
         }
         Ok(report)
@@ -312,4 +275,57 @@ impl JobClient<'_> {
         let context = self.context(host).await?;
         Ok(placement_read::read(self.transport, host, &context, sampler, disk_paths).await)
     }
+}
+
+/// The exit status of a complete poll response: zero, or the typed exit 75.
+fn poll_exit(outcome: &ExecOutcome, host: &Host) -> Result<i32, JobClientError> {
+    if outcome.truncated {
+        return Err(JobClientError::RemoteFailed {
+            operation: "poll".to_owned(),
+            host: host.name.clone(),
+            exit: outcome.exit.unwrap_or(-1),
+            stderr: "the remote response exceeded the output ceiling and may be incomplete"
+                .to_owned(),
+        });
+    }
+    let exit = outcome.exit.ok_or_else(|| JobClientError::RemoteFailed {
+        operation: "poll".to_owned(),
+        host: host.name.clone(),
+        exit: -1,
+        stderr: "the remote command ended without an exit status, so its output may be incomplete"
+            .to_owned(),
+    })?;
+    if exit != 0 && exit != 75 {
+        return Err(JobClientError::RemoteFailed {
+            operation: "poll".to_owned(),
+            host: host.name.clone(),
+            exit,
+            stderr: outcome.stderr.trim().to_owned(),
+        });
+    }
+    Ok(exit)
+}
+
+/// Requires exit 75 exactly when some row could not prove liveness.
+fn check_poll_liveness(exit: i32, report: &PollReport) -> Result<(), JobClientError> {
+    let has_unknown = report
+        .jobs
+        .iter()
+        .any(|observation| observation.liveness_error.is_some());
+    if (exit == 0 && has_unknown) || (exit == 75 && !has_unknown) {
+        return Err(JobClientError::Job(JobError::MalformedPoll {
+            reason: format!("poll exit {exit} is inconsistent with liveness diagnostics"),
+        }));
+    }
+    Ok(())
+}
+
+/// Whether the poll's valid boot id differs from the one the cached probe saw.
+fn rebooted_since_probe(context: &HostContext, report: &PollReport) -> bool {
+    job::valid_boot_id(&report.boot_id)
+        && context
+            .capabilities
+            .boot_id
+            .as_deref()
+            .is_some_and(|known| job::valid_boot_id(known) && known != report.boot_id)
 }

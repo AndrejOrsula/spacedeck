@@ -10,9 +10,11 @@ use spacedeck::ledger::Ledger;
 use spacedeck::manifest::{Manifest, ManifestKind};
 use spacedeck::run::RunId;
 use spacedeck::schedule::{
-    CoordinatedResumeError, CoordinatedResumption, ResumeError, Resumption, SubmitError,
+    CoordinatedResumeError, CoordinatedResumption, ResumeError, Resumption, SelectedCoordinatedRun,
+    SubmitError,
 };
 use spacedeck::token::TokenAuthority;
+use spacedeck::transport::Transport;
 use spacedeck::{Host, contract, manifest, schedule};
 use std::collections::BTreeMap;
 use std::str;
@@ -425,6 +427,19 @@ async fn resume_legacy_plan(
         return gang::resume_gang(&context, None, None, stored.as_ref(), search_hosts).await;
     }
 
+    legacy_matrix_plan(cli, args, client, config, search_hosts, hosts_for).await
+}
+
+/// The read-only plan for a legacy matrix manifest: what it covers and what
+/// is left, with no run identity to place the rest under.
+async fn legacy_matrix_plan(
+    cli: &crate::Cli,
+    args: &ResumeArgs,
+    client: &JobClient<'_>,
+    config: &spacedeck::Config,
+    search_hosts: &[Host],
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
+) -> Result<ExitCode, CliError> {
     let resolve = |expression: &str| hosts_for(expression).map_err(|error| error.message);
     let found = schedule::find_resumption(
         client,
@@ -466,16 +481,9 @@ pub async fn resume(
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
 ) -> Result<ExitCode, CliError> {
     let requested_run_id = args.coordinated_run_id()?;
-    if config.token_authority.is_none() && (!args.plan || requested_run_id.is_some()) {
-        return Err(classify::classify_submit(
-            &SubmitError::RunCoordinationRequired,
-        ));
-    }
+    refuse_uncoordinated(args, config, requested_run_id.as_ref())?;
     let transport = crate::transport_for(cli)?;
-    let client = match config.token_authority.clone() {
-        Some(authority) => JobClient::with_authority(&transport, authority),
-        None => JobClient::new(&transport),
-    };
+    let client = resume_client(&transport, config);
 
     // A stable authority may hold the only manifest copy even when the
     // original submit was narrowed with `--on`. Include it in the lookup
@@ -504,7 +512,6 @@ pub async fn resume(
         Err(error) => return Err(classify::classify_resume(error, args.search_expression())),
     };
 
-    let selected_run_id = selected.record.run_id.clone();
     let context = ResumeContext {
         cli,
         args,
@@ -513,40 +520,80 @@ pub async fn resume(
         inventory,
         hosts_for,
     };
+    resume_selected(&context, authority, &selected, &search_hosts).await
+}
+
+/// Refuses a resume that would place work, or names a run, without a stable
+/// token authority to coordinate it.
+fn refuse_uncoordinated(
+    args: &ResumeArgs,
+    config: &spacedeck::Config,
+    requested_run_id: Option<&RunId>,
+) -> Result<(), CliError> {
+    if config.token_authority.is_none() && (!args.plan || requested_run_id.is_some()) {
+        return Err(classify::classify_submit(
+            &SubmitError::RunCoordinationRequired,
+        ));
+    }
+    Ok(())
+}
+
+/// The job client a resume reads and places through, with the configured
+/// token authority when there is one.
+fn resume_client<'a>(transport: &'a dyn Transport, config: &spacedeck::Config) -> JobClient<'a> {
+    match config.token_authority.clone() {
+        Some(authority) => JobClient::with_authority(transport, authority),
+        None => JobClient::new(transport),
+    }
+}
+
+/// Resumes the coordinated run `select_coordinated_run` chose, by its kind.
+async fn resume_selected(
+    context: &ResumeContext<'_, '_>,
+    authority: &TokenAuthority,
+    selected: &SelectedCoordinatedRun,
+    search_hosts: &[Host],
+) -> Result<ExitCode, CliError> {
+    let selected_run_id = selected.record.run_id.clone();
     match selected.record.kind {
         ManifestKind::Gang => {
-            let text = str::from_utf8(&selected.snapshot).map_err(|error| {
-                CliError::classified(
-                    format!("coordinated run snapshot is not UTF-8 TOML: {error}"),
-                    ErrorCode::InvalidManifest,
-                )
-            })?;
-            let manifest = Manifest::from_toml(text).map_err(|error| {
-                CliError::classified(
-                    format!("coordinated run snapshot is invalid: {error}"),
-                    ErrorCode::InvalidManifest,
-                )
-            })?;
-            if manifest.manifest.name != args.manifest_id
-                || manifest.manifest.kind != ManifestKind::Gang
-            {
-                return Err(CliError::classified(
-                    "coordinated run snapshot does not match its manifest selector".to_owned(),
-                    ErrorCode::InvalidManifest,
-                ));
-            }
+            let manifest = gang_snapshot(&selected.snapshot, &context.args.manifest_id)?;
             gang::resume_gang(
-                &context,
+                context,
                 Some(authority),
                 Some(&selected.record),
                 &manifest,
-                &search_hosts,
+                search_hosts,
             )
             .await
         }
         ManifestKind::Matrix => {
-            let ledger = (!args.plan).then(Ledger::discover).flatten();
-            Box::pin(resume_matrix(&context, authority, &selected_run_id, ledger)).await
+            let ledger = (!context.args.plan).then(Ledger::discover).flatten();
+            Box::pin(resume_matrix(context, authority, &selected_run_id, ledger)).await
         }
     }
+}
+
+/// The gang manifest a coordinated run's snapshot holds, refused unless it is
+/// the gang the selector named.
+pub(super) fn gang_snapshot(snapshot: &[u8], manifest_id: &str) -> Result<Manifest, CliError> {
+    let text = str::from_utf8(snapshot).map_err(|error| {
+        CliError::classified(
+            format!("coordinated run snapshot is not UTF-8 TOML: {error}"),
+            ErrorCode::InvalidManifest,
+        )
+    })?;
+    let manifest = Manifest::from_toml(text).map_err(|error| {
+        CliError::classified(
+            format!("coordinated run snapshot is invalid: {error}"),
+            ErrorCode::InvalidManifest,
+        )
+    })?;
+    if manifest.manifest.name != manifest_id || manifest.manifest.kind != ManifestKind::Gang {
+        return Err(CliError::classified(
+            "coordinated run snapshot does not match its manifest selector".to_owned(),
+            ErrorCode::InvalidManifest,
+        ));
+    }
+    Ok(manifest)
 }

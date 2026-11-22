@@ -999,80 +999,7 @@ impl Sampler {
             let permits = Arc::clone(&permits);
             let command = command.clone();
             async move {
-                let mut fresh_telemetry = false;
-                // The turnstile is taken before the permit, so a second asker
-                // with a cold ordinary cache waits on the first host's
-                // ordinary probe rather than repeating it. Recovery remains
-                // per returned sample and can run again once that cache entry
-                // exists.
-                let mut sample = if let Some(sample) = self.cached(host) {
-                    sample
-                } else {
-                    let turnstile = match self.turnstile(&host.name) {
-                        Ok(turnstile) => turnstile,
-                        Err(error) => {
-                            return (index, HostSample::unreachable(host, error.to_owned()));
-                        }
-                    };
-                    let turn = turnstile.lock().await;
-                    let (sample, generation) = self.cached_and_generation(host);
-                    if let Some(sample) = sample {
-                        drop(turn);
-                        sample
-                    } else {
-                        fresh_telemetry = true;
-                        let _permit = permits.acquire().await;
-                        let probed = self.probe_ordinary(transport, host, &command).await;
-                        self.store(host, &probed, generation.as_ref());
-                        // Do not serialize this host's fresh recovery reads
-                        // behind another ordinary caller. The turnstile only
-                        // protects the cache fill.
-                        drop(turn);
-                        probed
-                    }
-                };
-
-                // Recovery is fresh even when `sample` came from the ordinary
-                // telemetry cache. Keep both reads under the same bounded
-                // fanout permit so a fleet cannot create a second unbounded
-                // wave of vendor queries.
-                let _permit = permits.acquire().await;
-
-                // GPU-less hosts have no recovery query to make. A non-empty
-                // observed sample still opts in when an older inventory
-                // declared no GPUs.
-                let recovery = if !sample.gpus.is_empty() || host.gpus > 0 {
-                    let recovery_host = if sample.gpus.is_empty() {
-                        host.clone()
-                    } else {
-                        let mut recovery_host = host.clone();
-                        recovery_host.gpus = u32::try_from(sample.gpus.len()).unwrap_or(u32::MAX);
-                        recovery_host
-                    };
-                    let recovery = recovery::probe(transport, &recovery_host);
-                    if self.deadline.is_zero() {
-                        recovery.await
-                    } else {
-                        match tokio_time::timeout(self.deadline, recovery).await {
-                            Ok(recovery) => recovery,
-                            Err(_) => GpuRecovery::unknown(format!(
-                                "GPU recovery probe did not answer within {}",
-                                display_duration(self.deadline)
-                            )),
-                        }
-                    }
-                } else {
-                    GpuRecovery::unsupported()
-                };
-                sample.capacity_policy = Some(Box::new(CapacityPolicy::for_host(host, recovery)));
-
-                if fresh_telemetry {
-                    // Off the async worker: the append may compact, and
-                    // the state root can be a slow or networked `$HOME`
-                    // — which is a stalled runtime thread rather
-                    // than a slow write.
-                    self.record_fresh(&sample).await;
-                }
+                let sample = self.sample_one(transport, host, &permits, &command).await;
                 (index, sample)
             }
         });
@@ -1090,6 +1017,115 @@ impl Sampler {
         let samples: Vec<HostSample> = done.into_iter().flatten().collect();
         self.record_summary(&samples).await;
         samples
+    }
+
+    /// Samples one host: ordinary telemetry, then a fresh recovery read.
+    async fn sample_one(
+        &self,
+        transport: &dyn Transport,
+        host: &Host,
+        permits: &Semaphore,
+        command: &str,
+    ) -> HostSample {
+        let (mut sample, fresh_telemetry) = match self
+            .ordinary_sample(transport, host, permits, command)
+            .await
+        {
+            Ok(found) => found,
+            Err(unreachable) => return unreachable,
+        };
+
+        // Recovery is fresh even when `sample` came from the ordinary
+        // telemetry cache. Keep both reads under the same bounded
+        // fanout permit so a fleet cannot create a second unbounded
+        // wave of vendor queries.
+        let _permit = permits.acquire().await;
+
+        let recovery = self.recovery_for(transport, host, &sample).await;
+        sample.capacity_policy = Some(Box::new(CapacityPolicy::for_host(host, recovery)));
+
+        if fresh_telemetry {
+            // Off the async worker: the append may compact, and
+            // the state root can be a slow or networked `$HOME`
+            // A slow or networked home can stall this runtime thread,
+            // not just delay the write.
+            self.record_fresh(&sample).await;
+        }
+        sample
+    }
+
+    /// The cached or freshly probed ordinary sample, and whether it is fresh;
+    /// `Err` holds the finished sample of a host with no turnstile.
+    async fn ordinary_sample(
+        &self,
+        transport: &dyn Transport,
+        host: &Host,
+        permits: &Semaphore,
+        command: &str,
+    ) -> Result<(HostSample, bool), HostSample> {
+        // The turnstile is taken before the permit, so a second asker
+        // with a cold ordinary cache waits on the first host's
+        // ordinary probe rather than repeating it. Recovery remains
+        // per returned sample and can run again once that cache entry
+        // exists.
+        if let Some(sample) = self.cached(host) {
+            return Ok((sample, false));
+        }
+        let turnstile = match self.turnstile(&host.name) {
+            Ok(turnstile) => turnstile,
+            Err(error) => {
+                return Err(HostSample::unreachable(host, error.to_owned()));
+            }
+        };
+        let turn = turnstile.lock().await;
+        let (sample, generation) = self.cached_and_generation(host);
+        if let Some(sample) = sample {
+            drop(turn);
+            Ok((sample, false))
+        } else {
+            let _permit = permits.acquire().await;
+            let probed = self.probe_ordinary(transport, host, command).await;
+            self.store(host, &probed, generation.as_ref());
+            // Do not serialize this host's fresh recovery reads
+            // behind another ordinary caller. The turnstile only
+            // protects the cache fill.
+            drop(turn);
+            Ok((probed, true))
+        }
+    }
+
+    /// The host's recovery facts, bounded by the sampler deadline.
+    async fn recovery_for(
+        &self,
+        transport: &dyn Transport,
+        host: &Host,
+        sample: &HostSample,
+    ) -> GpuRecovery {
+        // GPU-less hosts have no recovery query to make. A non-empty
+        // observed sample still opts in when an older inventory
+        // declared no GPUs.
+        if sample.gpus.is_empty() && host.gpus == 0 {
+            return GpuRecovery::unsupported();
+        }
+        let recovery_host = if sample.gpus.is_empty() {
+            host.clone()
+        } else {
+            let mut recovery_host = host.clone();
+            recovery_host.gpus = u32::try_from(sample.gpus.len()).unwrap_or(u32::MAX);
+            recovery_host
+        };
+        let recovery = recovery::probe(transport, &recovery_host);
+        if self.deadline.is_zero() {
+            recovery.await
+        } else {
+            match tokio_time::timeout(self.deadline, recovery).await {
+                Ok(recovery) => recovery,
+                Err(_) => GpuRecovery::unknown(format!(
+                    "GPU recovery probe did not answer within {}",
+                    display_duration(self.deadline)
+                )),
+            }
+        }
     }
 
     async fn probe_ordinary(
@@ -2206,6 +2242,61 @@ gpu_procs=0
         time::sleep(Duration::from_millis(20)).await;
         let again = sampler.sample(&transport, &hosts, 4).await;
         assert_eq!(again[0].age_ms, 0);
+    }
+
+    /// A target whose GPU recovery readiness check always fails.
+    #[cfg(feature = "system")]
+    struct UnreadyRecovery;
+
+    #[cfg(feature = "system")]
+    impl Transport for UnreadyRecovery {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            Box::pin(async {
+                Ok(ExecOutcome {
+                    exit: Some(1),
+                    ..ExecOutcome::default()
+                })
+            })
+        }
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn recovery_is_queried_when_either_the_inventory_or_the_sample_has_cards() {
+        let sampler = Sampler::new(Duration::from_secs(60));
+        let observed = HostSample {
+            gpus: vec![GpuSample {
+                index: 0,
+                name: "GB10".to_owned(),
+                memory_total_mb: None,
+                memory_used_mb: None,
+                memory: None,
+                utilization_pct: 0,
+                utilization_unknown: false,
+                temperature_c: 40,
+                temperature_unknown: false,
+                uuid: None,
+            }],
+            ..HostSample::default()
+        };
+        let queried = GpuRecovery::unknown("GPU recovery probe readiness failed");
+        // (inventory gpus, sampled cards, expected recovery)
+        let cases = [
+            (2, &HostSample::default(), &queried),
+            (0, &observed, &queried),
+            (0, &HostSample::default(), &GpuRecovery::unsupported()),
+        ];
+        for (gpus, sample, expected) in cases {
+            let recovery = sampler
+                .recovery_for(&UnreadyRecovery, &host("gpu", 1, gpus), sample)
+                .await;
+            assert_eq!(&recovery, expected, "{gpus} {:?}", sample.gpus);
+        }
     }
 }
 

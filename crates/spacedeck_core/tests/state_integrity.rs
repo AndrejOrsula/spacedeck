@@ -17,6 +17,7 @@ use spacedeck_core::statedir::{MAX_STATE_READ_BYTES, StateLock, StateReadBudgetE
 use spacedeck_core::telemetry::HostSample;
 use spacedeck_core::usage::UsageCounter;
 use spacedeck_core::{audit, contract, ring, statedir};
+use spacedeck_test_support::ScratchDir;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufWriter, ErrorKind};
@@ -524,6 +525,44 @@ fn legacy_ring_data_requires_an_explicit_owner_and_keeps_collision_evidence() {
 }
 
 #[test]
+fn legacy_migration_preserves_a_current_ring_and_rejects_a_changed_identity() {
+    let dir = ScratchDir::new("ring-existing-migration");
+    let ring = Ring::at(dir.path(), 4);
+    let host = "retained";
+    let sample = sample(host);
+    ring.record_at(&sample, 11).unwrap();
+    let legacy = dir.join("retained.jsonl");
+    let point = Point::of(&sample, 7);
+    fs::write(
+        &legacy,
+        format!("{}\n", serde_json::to_string(&point).unwrap()),
+    )
+    .unwrap();
+    let identity = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "identity"))
+        .unwrap();
+
+    ring.migrate_legacy(host).unwrap();
+    let points = ring.read_report(host).unwrap().points;
+    assert_eq!(
+        points.iter().map(|point| point.at).collect::<Vec<_>>(),
+        [11]
+    );
+
+    fs::write(&identity, b"some-other-host").unwrap();
+    let error = ring.migrate_legacy(host).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(
+        error
+            .to_string()
+            .contains("names host \"some-other-host\", not \"retained\"")
+    );
+    assert_eq!(fs::read(&identity).unwrap(), b"some-other-host");
+}
+
+#[test]
 fn an_owned_legacy_file_does_not_block_a_v1_writer_after_migration() {
     let dir = scratch("ring-legacy-v1");
     clean(&dir);
@@ -567,6 +606,52 @@ fn an_owned_legacy_file_does_not_block_a_v1_writer_after_migration() {
         [6, 7, 8]
     );
     clean(&dir);
+}
+
+#[test]
+fn a_v1_writer_refuses_an_unowned_or_foreign_legacy_file_beside_it() {
+    let dir = ScratchDir::new("ring-legacy-v1-owner");
+    let host = "a/b";
+    let legacy = dir.join("a_b.jsonl");
+    let owner = dir.join("a_b.jsonl.owner");
+    let v1 = dir.join("host-v1~612f62.jsonl");
+    let old_v1 = Point::of(&sample(host), 6);
+    let line = format!("{}\n", serde_json::to_string(&old_v1).unwrap());
+    fs::write(&legacy, &line).unwrap();
+    fs::write(&v1, &line).unwrap();
+    let ring = Ring::at(dir.path(), 4);
+
+    let unowned = ring.record_at(&sample(host), 8).unwrap_err();
+    assert_eq!(unowned.kind(), ErrorKind::InvalidData);
+    assert!(
+        unowned.to_string().ends_with(
+            "a_b.jsonl has no verifiable host identity; migrate it before reading or recording"
+        ),
+        "{unowned}"
+    );
+
+    fs::write(&owner, b"a_b").unwrap();
+    let foreign = ring.record_at(&sample(host), 8).unwrap_err();
+    assert_eq!(foreign.kind(), ErrorKind::InvalidData);
+    assert!(
+        foreign
+            .to_string()
+            .ends_with("a_b.jsonl is already assigned to host \"a_b\", not \"a/b\""),
+        "{foreign}"
+    );
+    assert_eq!(
+        fs::read_to_string(&v1).unwrap(),
+        line,
+        "a refused append wrote"
+    );
+
+    fs::write(&owner, host).unwrap();
+    ring.record_at(&sample(host), 8).unwrap();
+    let points = ring.read_report(host).unwrap().points;
+    assert_eq!(
+        points.iter().map(|point| point.at).collect::<Vec<_>>(),
+        [6, 8]
+    );
 }
 
 #[test]

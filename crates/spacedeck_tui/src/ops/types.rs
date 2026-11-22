@@ -11,6 +11,9 @@ use spacedeck::manifest::JobPreview;
 use spacedeck::recovery::CapacityPolicy;
 use std::sync::mpsc;
 
+#[cfg(any(feature = "native", feature = "http"))]
+use super::OpsError;
+
 /// One row of the jobs view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRow {
@@ -441,6 +444,27 @@ impl SubmitRequest {
             plan_token: None,
             content_identity: None,
         }
+    }
+
+    /// Refuses a submit whose plan flag, plan token and run ID do not belong
+    /// together. `plan_with_token` is the data source's refusal for a plan
+    /// request that also carries a plan token.
+    #[cfg(any(feature = "native", feature = "http"))]
+    pub(crate) fn check_plan_fields(&self, plan_with_token: &'static str) -> Result<(), OpsError> {
+        if self.plan_only && self.plan_token.is_some() {
+            return Err(OpsError::refused(plan_with_token));
+        }
+        if self.run_id.is_some() && self.plan_token.is_none() {
+            return Err(OpsError::refused(
+                "a submit run ID is accepted only while confirming its plan",
+            ));
+        }
+        if self.plan_token.is_some() && self.run_id.is_none() {
+            return Err(OpsError::refused(
+                "the coordinated run ID from the submit plan is required for confirmation",
+            ));
+        }
+        Ok(())
     }
 }
 

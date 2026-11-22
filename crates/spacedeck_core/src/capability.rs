@@ -433,6 +433,14 @@ impl Capabilities {
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        self.push_job_warnings(&mut out);
+        self.push_session_warnings(&mut out);
+        self.push_delivery_warnings(&mut out);
+        out
+    }
+
+    /// Warnings about running and supervising work: GPUs, script delivery, sessions, liveness.
+    fn push_job_warnings(&self, out: &mut Vec<String>) {
         if let Some(tool) = &self.gpu_tool
             && !telemetry::gpu_tool_is_readable(tool)
         {
@@ -477,6 +485,10 @@ impl Capabilities {
         if self.lacks("python3") {
             out.push(PYTHON3_LIVENESS_WARNING.to_owned());
         }
+    }
+
+    /// Warnings about a job surviving logout and the host-scoped state root.
+    fn push_session_warnings(&self, out: &mut Vec<String>) {
         if self.kill_user_processes == Some(true) && !self.lingering {
             out.push(
                 "logind kills user processes at logout and lingering is off, so a detached job \
@@ -505,6 +517,10 @@ impl Capabilities {
                     .to_owned(),
             );
         }
+    }
+
+    /// Warnings about putting code and tools on the host.
+    fn push_delivery_warnings(&self, out: &mut Vec<String>) {
         // Delivery, last, because none of it stops a command running — and all
         // of it stops something being *put on* the machine, which is the first
         // thing anyone does to a new one.
@@ -530,7 +546,6 @@ impl Capabilities {
                     .to_owned(),
             );
         }
-        out
     }
 
     /// Whether the probe positively reported a tool as absent.

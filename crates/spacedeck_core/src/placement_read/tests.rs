@@ -10,7 +10,7 @@ use crate::job::StateRoot;
 use crate::jobs::HostContext;
 use crate::recovery::{CapacityPolicy, GpuRecovery};
 use crate::render::WireCommand;
-use crate::telemetry::{DiskPathSample, Sampler};
+use crate::telemetry::{DiskPathSample, GpuSample, HostSample, Sampler};
 use crate::transport::{BoxFuture, Chunk, ExecOutcome, Transport, TransportError};
 use crate::{manifest, recovery, transport};
 use base64::engine::general_purpose;
@@ -659,4 +659,111 @@ async fn a_missing_recovery_completion_keeps_the_ten_second_client_bound() {
         .is_none()
     );
     assert_eq!(began.elapsed(), recovery::PROBE_DEADLINE);
+}
+
+fn gpu_host(gpus: u32) -> Host {
+    Host {
+        name: "gpu-shape".to_owned(),
+        addr: "unused.invalid".to_owned(),
+        local: false,
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus,
+        slots: 1,
+        slots_explicit: false,
+        strict_gpu: false,
+        strict_runner: false,
+        path: None,
+        state_root: None,
+        mac: None,
+        reserve: None,
+        window: None,
+        identity: None,
+    }
+}
+
+fn gpu_context(gpu_count: Option<u32>) -> HostContext {
+    HostContext {
+        capabilities: Capabilities {
+            gpu_count,
+            ..Capabilities::default()
+        },
+        state_root: StateRoot::under("/unused/state", "machine"),
+        wire: WireCommand::default(),
+    }
+}
+
+fn sample_with_gpus(count: u32) -> HostSample {
+    HostSample {
+        host: "gpu-shape".to_owned(),
+        reachable: true,
+        gpus: (0..count)
+            .map(|index| GpuSample {
+                index,
+                name: "GB10".to_owned(),
+                memory_total_mb: None,
+                memory_used_mb: None,
+                memory: None,
+                utilization_pct: 0,
+                utilization_unknown: false,
+                temperature_c: 40,
+                temperature_unknown: false,
+                uuid: None,
+            })
+            .collect(),
+        ..HostSample::default()
+    }
+}
+
+#[test]
+fn recovery_runs_where_the_host_has_or_had_cards_and_nowhere_else() {
+    let with_cards = sample_with_gpus(2);
+    let without_cards = sample_with_gpus(0);
+    // (configured gpus, probed count, cached sample, recovery runs)
+    let cases = [
+        (1, None, None, true),
+        (0, Some(2), None, true),
+        (0, Some(0), None, false),
+        (0, None, Some(&with_cards), true),
+        (0, None, Some(&without_cards), false),
+        (0, None, None, false),
+    ];
+    for (gpus, count, cached, expected) in cases {
+        assert_eq!(
+            super::needs_recovery(&gpu_host(gpus), &gpu_context(count), cached),
+            expected,
+            "{gpus} {count:?} {cached:?}"
+        );
+    }
+}
+
+#[test]
+fn placement_measures_the_sampled_cards_else_the_larger_known_count() {
+    let host = gpu_host(1);
+    let context = gpu_context(Some(4));
+    assert_eq!(
+        super::measured_gpus(&host, &context, Some(&sample_with_gpus(2))),
+        2
+    );
+    assert_eq!(
+        super::measured_gpus(&host, &context, Some(&sample_with_gpus(0))),
+        4
+    );
+    assert_eq!(
+        super::measured_gpus(&gpu_host(3), &gpu_context(None), None),
+        3
+    );
+}
+
+#[test]
+fn a_host_with_cards_whose_exchange_failed_has_unknown_recovery() {
+    let recovery = super::placement_recovery(false, &gpu_host(2), &gpu_context(None), None);
+    assert_eq!(
+        recovery,
+        GpuRecovery::unknown("placement recovery exchange did not complete")
+    );
+    assert_eq!(
+        super::placement_recovery(false, &gpu_host(0), &gpu_context(None), None),
+        GpuRecovery::unsupported()
+    );
 }

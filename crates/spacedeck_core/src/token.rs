@@ -717,6 +717,13 @@ impl SubmissionAdmission {
     }
 
     pub(crate) fn validate(&self) -> Result<(), AuthorityError> {
+        let hosts = self.validate_hosts()?;
+        self.validate_members(&hosts)?;
+        self.validate_world_size()
+    }
+
+    /// Checks the host list and returns its distinct names.
+    fn validate_hosts(&self) -> Result<BTreeSet<&str>, AuthorityError> {
         if self.hosts.is_empty() || self.hosts.len() > MAX_SUBMISSION_HOSTS {
             return Err(invalid_submission_record(
                 "admission host list is empty or oversized",
@@ -731,6 +738,11 @@ impl SubmissionAdmission {
                 ));
             }
         }
+        Ok(hosts)
+    }
+
+    /// Checks member identity, uniqueness, and pinning to an admitted host.
+    fn validate_members(&self, hosts: &BTreeSet<&str>) -> Result<(), AuthorityError> {
         if self.members.is_empty() || self.members.len() > MAX_SUBMISSION_MEMBERS {
             return Err(invalid_submission_record(
                 "admission member list is empty or oversized",
@@ -745,17 +757,31 @@ impl SubmissionAdmission {
                     "admission member identity is duplicated",
                 ));
             }
-            let Some(host) = member.host.as_deref() else {
-                return Err(invalid_submission_record(
-                    "admitted member has no pinned host",
-                ));
-            };
-            if !hosts.contains(host) {
-                return Err(invalid_submission_record(
-                    "member host is outside the admission host list",
-                ));
-            }
+            Self::validate_member_pin(member, hosts)?;
         }
+        Ok(())
+    }
+
+    /// Requires a member to have a host pin inside the admission.
+    fn validate_member_pin(
+        member: &SubmissionMember,
+        hosts: &BTreeSet<&str>,
+    ) -> Result<(), AuthorityError> {
+        let Some(host) = member.host.as_deref() else {
+            return Err(invalid_submission_record(
+                "admitted member has no pinned host",
+            ));
+        };
+        if !hosts.contains(host) {
+            return Err(invalid_submission_record(
+                "member host is outside the admission host list",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates the admission fingerprint and its reported world size and peers.
+    fn validate_world_size(&self) -> Result<(), AuthorityError> {
         validate_fingerprint(&self.fingerprint)?;
         if self.world_size == 0 {
             return Err(invalid_submission_record(
@@ -1005,16 +1031,32 @@ impl SubmissionRecord {
     ///
     /// Returns an invalid-record error for malformed immutable fields or
     /// impossible phase combinations.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "all durable submission phase invariants are validated together"
-    )]
     pub fn validate(&self) -> Result<(), AuthorityError> {
+        self.validate_header()?;
+        self.validate_candidate_hosts()?;
+        self.validate_candidate_identities()?;
+        let ids = self.validate_immutable_members()?;
+        self.validate_admission()?;
+        let launched_count = self.validate_launched_members(&ids)?;
+        self.validate_launch_progress(launched_count, ids.len())
+    }
+
+    /// Validates the version, identifiers, creation time, and effective options.
+    fn validate_header(&self) -> Result<(), AuthorityError> {
         if self.version_classification().is_none() {
             return Err(invalid_submission_record(
                 "unsupported submission record version",
             ));
         }
+        self.validate_record_identifiers()?;
+        validate_fingerprint(&self.fingerprint)?;
+        validate_created_at(Some(self.created_at_ms))?;
+        self.options.validate()?;
+        Ok(())
+    }
+
+    /// Checks the submission and manifest identifiers and the submission digest shape.
+    fn validate_record_identifiers(&self) -> Result<(), AuthorityError> {
         validate_submission_component("submission id", &self.submission_id)?;
         validate_submission_component("manifest id", &self.manifest_id)?;
         if self.submission_id.len() != 64
@@ -1027,9 +1069,11 @@ impl SubmissionRecord {
                 "submission id is not a 64-character digest",
             ));
         }
-        validate_fingerprint(&self.fingerprint)?;
-        validate_created_at(Some(self.created_at_ms))?;
-        self.options.validate()?;
+        Ok(())
+    }
+
+    /// Checks the persisted candidate host names and their uniqueness.
+    fn validate_candidate_hosts(&self) -> Result<(), AuthorityError> {
         if self.candidate_hosts.len() > MAX_SUBMISSION_HOSTS {
             return Err(invalid_submission_record(
                 "submission candidate host list is oversized",
@@ -1044,6 +1088,11 @@ impl SubmissionRecord {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Checks that any captured identities match the original candidate snapshot.
+    fn validate_candidate_identities(&self) -> Result<(), AuthorityError> {
         if !self.candidate_host_identities.is_empty() {
             if self.candidate_host_identities.len() != self.candidate_hosts.len() {
                 return Err(invalid_submission_record(
@@ -1064,6 +1113,11 @@ impl SubmissionRecord {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Validates immutable member IDs and ordinals and returns the ID set.
+    fn validate_immutable_members(&self) -> Result<BTreeSet<&String>, AuthorityError> {
         if self.member_ids.len() > MAX_SUBMISSION_MEMBERS {
             return Err(invalid_submission_record(
                 "submission member list is oversized",
@@ -1079,23 +1133,14 @@ impl SubmissionRecord {
                 ));
             }
         }
+        Ok(ids)
+    }
+
+    /// Validates admission and checks that every launched ID belongs to it.
+    fn validate_admission(&self) -> Result<(), AuthorityError> {
         if let Some(admission) = &self.admission {
             admission.validate()?;
-            let mut admission_ordinals = BTreeSet::new();
-            for member in &admission.members {
-                let Some(immutable) = self.member_ids.iter().find(|candidate| {
-                    candidate.id == member.id && candidate.ordinal == member.ordinal
-                }) else {
-                    return Err(invalid_submission_record(
-                        "admission contains an unknown immutable member",
-                    ));
-                };
-                if immutable.id != member.id || !admission_ordinals.insert(member.ordinal) {
-                    return Err(invalid_submission_record(
-                        "admission members differ from immutable submission members",
-                    ));
-                }
-            }
+            self.validate_admission_members(admission)?;
             let launched: BTreeSet<&str> = self
                 .progress
                 .launched_members
@@ -1111,6 +1156,36 @@ impl SubmissionRecord {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Checks admission members against the original IDs and ordinals.
+    fn validate_admission_members(
+        &self,
+        admission: &SubmissionAdmission,
+    ) -> Result<(), AuthorityError> {
+        let mut admission_ordinals = BTreeSet::new();
+        for member in &admission.members {
+            let Some(immutable) = self
+                .member_ids
+                .iter()
+                .find(|candidate| candidate.id == member.id && candidate.ordinal == member.ordinal)
+            else {
+                return Err(invalid_submission_record(
+                    "admission contains an unknown immutable member",
+                ));
+            };
+            if immutable.id != member.id || !admission_ordinals.insert(member.ordinal) {
+                return Err(invalid_submission_record(
+                    "admission members differ from immutable submission members",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the launched IDs and returns the number of distinct launches.
+    fn validate_launched_members(&self, ids: &BTreeSet<&String>) -> Result<usize, AuthorityError> {
         let launched: BTreeSet<&str> = self
             .progress
             .launched_members
@@ -1128,6 +1203,15 @@ impl SubmissionRecord {
                 "launched member list is invalid or duplicated",
             ));
         }
+        Ok(launched.len())
+    }
+
+    /// Checks admission and hook requirements for the current launch phase.
+    fn validate_launch_progress(
+        &self,
+        launched_count: usize,
+        member_count: usize,
+    ) -> Result<(), AuthorityError> {
         match self.progress.launch {
             SubmissionLaunchPhase::Pending if self.admission.is_some() => {
                 return Err(invalid_submission_record("pending launch has an admission"));
@@ -1139,29 +1223,45 @@ impl SubmissionRecord {
                     "launch progress has no admission",
                 ));
             }
-            SubmissionLaunchPhase::Completed
-                if launched.len()
-                    != self
-                        .admission
-                        .as_ref()
-                        .map_or(0, |admission| admission.members.len())
-                    || (self.kind == ManifestKind::Matrix
-                        && self
-                            .admission
-                            .as_ref()
-                            .is_none_or(|admission| admission.members.len() != ids.len())) =>
-            {
-                return Err(invalid_submission_record(
-                    "completed launch does not cover every member",
-                ));
+            SubmissionLaunchPhase::Completed => {
+                self.validate_completed_launch(launched_count, member_count)?;
             }
             _ => {}
         }
+        self.validate_completed_hook()
+    }
+
+    /// Requires successful hook completion before a launch can be complete.
+    fn validate_completed_hook(&self) -> Result<(), AuthorityError> {
         if self.progress.launch == SubmissionLaunchPhase::Completed
             && self.progress.hook != SubmissionHookPhase::Completed
         {
             return Err(invalid_submission_record(
                 "completed launch has an incomplete hook",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks that a completed launch covered every required member.
+    fn validate_completed_launch(
+        &self,
+        launched_count: usize,
+        member_count: usize,
+    ) -> Result<(), AuthorityError> {
+        if launched_count
+            != self
+                .admission
+                .as_ref()
+                .map_or(0, |admission| admission.members.len())
+            || (self.kind == ManifestKind::Matrix
+                && self
+                    .admission
+                    .as_ref()
+                    .is_none_or(|admission| admission.members.len() != member_count))
+        {
+            return Err(invalid_submission_record(
+                "completed launch does not cover every member",
             ));
         }
         Ok(())
@@ -1331,36 +1431,8 @@ impl SubmissionRecord {
     /// Returns an invalid-record error for an unknown member or an attempt
     /// before launch-ready.
     pub fn mark_member_launched(&mut self, member_id: &str) -> Result<(), AuthorityError> {
-        if !self.member_ids.iter().any(|member| member.id == member_id) {
-            return Err(invalid_submission_record(
-                "launched member is not in the submission",
-            ));
-        }
-        if self.progress.launch == SubmissionLaunchPhase::Completed {
-            if self
-                .progress
-                .launched_members
-                .iter()
-                .any(|id| id == member_id)
-            {
-                return Ok(());
-            }
-            return Err(invalid_submission_record(
-                "completed launch is missing the observed member",
-            ));
-        }
-        if self.progress.launch != SubmissionLaunchPhase::Ready {
-            return Err(invalid_submission_record("member launch is not ready"));
-        }
-        if !self.admission.as_ref().is_some_and(|admission| {
-            admission
-                .members
-                .iter()
-                .any(|member| member.id == member_id)
-        }) {
-            return Err(invalid_submission_record(
-                "member launch has no pinned admission",
-            ));
+        if self.member_launch_already_complete(member_id)? {
+            return Ok(());
         }
         if !self
             .progress
@@ -1380,6 +1452,43 @@ impl SubmissionRecord {
             self.progress.launch = SubmissionLaunchPhase::Completed;
         }
         self.validate()
+    }
+
+    /// Checks that `member_id` may record a launch now, returning whether a
+    /// completed launch already observed it.
+    fn member_launch_already_complete(&self, member_id: &str) -> Result<bool, AuthorityError> {
+        if !self.member_ids.iter().any(|member| member.id == member_id) {
+            return Err(invalid_submission_record(
+                "launched member is not in the submission",
+            ));
+        }
+        if self.progress.launch == SubmissionLaunchPhase::Completed {
+            if self
+                .progress
+                .launched_members
+                .iter()
+                .any(|id| id == member_id)
+            {
+                return Ok(true);
+            }
+            return Err(invalid_submission_record(
+                "completed launch is missing the observed member",
+            ));
+        }
+        if self.progress.launch != SubmissionLaunchPhase::Ready {
+            return Err(invalid_submission_record("member launch is not ready"));
+        }
+        if !self.admission.as_ref().is_some_and(|admission| {
+            admission
+                .members
+                .iter()
+                .any(|member| member.id == member_id)
+        }) {
+            return Err(invalid_submission_record(
+                "member launch has no pinned admission",
+            ));
+        }
+        Ok(false)
     }
 
     /// Returns true only when the hook and every planned member are complete.

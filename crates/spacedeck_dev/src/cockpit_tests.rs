@@ -384,6 +384,53 @@ fn relative_explicit_output_is_resolved_from_the_callers_working_directory() {
     );
 }
 
+/// An absolute `--out` is used as given, so a build started from a directory
+/// that has since been removed still bundles.
+#[test]
+fn absolute_output_does_not_need_a_working_directory() {
+    const MARKER: &str = "absolute-out-child.marker";
+    let child_cwd = env::current_dir().expect("read the test's working directory");
+    if child_cwd.join(MARKER).is_file() {
+        let fixture = Fixture::new("__VALID_METADATA__", 0, BuildMode::CreateArtifact, false);
+        let out = fixture.root.join("absolute bundle");
+        fs::remove_file(child_cwd.join(MARKER)).expect("remove child marker");
+        fs::remove_dir(&child_cwd).expect("remove the child's working directory");
+        super::build_at(
+            &fixture.root,
+            Some(out.clone()),
+            &fixture.cargo,
+            &fixture.wasm_bindgen,
+        )
+        .expect("an absolute output needs no working directory");
+        assert!(out.join("cockpit.js").is_file(), "bundle missing");
+        return;
+    }
+
+    let owner = Fixture::new("__VALID_METADATA__", 0, BuildMode::CreateArtifact, false);
+    let cwd = owner.root.join("removed cwd");
+    fs::create_dir(&cwd).expect("create child cwd");
+    fs::write(cwd.join(MARKER), b"").expect("mark the child's working directory");
+    let output = Command::new(env::current_exe().expect("locate current test binary"))
+        .args([
+            "--exact",
+            "cockpit::tests::absolute_output_does_not_need_a_working_directory",
+            "--nocapture",
+        ])
+        .current_dir(&cwd)
+        .output()
+        .expect("run child with removable cwd");
+    assert!(
+        output.status.success(),
+        "child test failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !cwd.exists(),
+        "the child did not remove its working directory"
+    );
+}
+
 #[test]
 fn failed_or_malformed_metadata_cannot_bundle_a_stale_default_artifact() {
     for (name, metadata, status) in [

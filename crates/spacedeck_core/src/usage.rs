@@ -312,27 +312,40 @@ fn tally_lines(text: &str, since: &str) -> Tally {
 /// as strings orders them as days.
 #[cfg(feature = "system")]
 fn valid_date(date: &str) -> bool {
-    let shaped = date.len() == 10
+    if !date_shaped(date) {
+        return false;
+    }
+    let number = |range: Range<usize>| date[range].parse::<u32>().unwrap_or(0);
+    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    let Some(days) = days_in_month(year, month) else {
+        return false;
+    };
+    (1..=days).contains(&day)
+}
+
+/// Whether the text is ten bytes of `DDDD-DD-DD`.
+#[cfg(feature = "system")]
+fn date_shaped(date: &str) -> bool {
+    date.len() == 10
         && date.as_bytes()[4] == b'-'
         && date.as_bytes()[7] == b'-'
         && date
             .bytes()
             .enumerate()
-            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
-    if !shaped {
-        return false;
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+}
+
+/// The Gregorian month's length, or `None` for a month that does not exist.
+#[cfg(feature = "system")]
+fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if leap => Some(29),
+        2 => Some(28),
+        _ => None,
     }
-    let number = |range: Range<usize>| date[range].parse::<u32>().unwrap_or(0);
-    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return false,
-    };
-    (1..=days).contains(&day)
 }
 
 /// One usage row: exactly a calendar date, a face and a non-empty verb,

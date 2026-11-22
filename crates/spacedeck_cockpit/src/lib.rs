@@ -84,6 +84,7 @@ use crate::plans::take_watch_plan;
 use crate::requests::RequestSlot;
 use spacedeck::inventory::Theme;
 use spacedeck_tui::app::Face;
+use spacedeck_tui::ops::WatchControlId;
 use std::panic;
 use web_sys::console;
 
@@ -185,32 +186,46 @@ pub fn start() -> Result<(), wasm_bindgen::JsValue> {
 
 fn create_initial_app(token: &str) -> (Rc<RefCell<App>>, bool) {
     let mut initial_app = App::new(Vec::new());
+    let control_id = browser_watch_control_id().ok();
+    let eink = eink_requested();
+    let status = initial_status(!token.is_empty(), browser_storage_problem());
+    configure_initial_app(
+        &mut initial_app,
+        control_id.as_ref().map(WatchControlId::as_str),
+        eink,
+        status,
+    );
+    (Rc::new(RefCell::new(initial_app)), eink)
+}
+
+/// Applies the page's startup values to the shared cockpit app.
+fn configure_initial_app(
+    initial_app: &mut App,
+    control_id: Option<&str>,
+    eink: bool,
+    status: Option<String>,
+) {
     initial_app.face = Face::Browser;
     // The browser has no native process id or filesystem from which to derive
     // a session nonce. The shell creates one with WebCrypto before importing
     // this module; reuse it for idempotency tokens and watch ownership.
-    if let Ok(control_id) = browser_watch_control_id() {
-        control_id
-            .as_str()
-            .clone_into(&mut initial_app.session_nonce);
+    if let Some(control_id) = control_id {
+        control_id.clone_into(&mut initial_app.session_nonce);
     }
-    let eink = eink_requested();
     if eink {
         // No colour roles at all: the e-ink stylesheet draws every cell black
         // on white, and a selected row as white on black. The view already
         // carries every state in words, so nothing is lost with the colour.
         initial_app.theme = Theme::Mono;
     }
-    let app = Rc::new(RefCell::new(initial_app));
     // A browser has no server-side path picker. The page's text/file controls
     // provide bytes explicitly; this label only makes the shared submit modal
     // reachable and is never sent as a path.
-    app.borrow_mut().manifests = vec![BROWSER_MANIFEST.to_owned()];
-    if let Some(message) = initial_status(!token.is_empty(), browser_storage_problem()) {
-        app.borrow_mut().status = message;
+    initial_app.manifests = vec![BROWSER_MANIFEST.to_owned()];
+    if let Some(message) = status {
+        initial_app.status = message;
     }
-    app.borrow_mut().inventory_is_readable = false;
-    (app, eink)
+    initial_app.inventory_is_readable = false;
 }
 
 fn create_ops(base: &str, token: &str) -> Result<Option<Rc<dyn FleetOps>>, wasm_bindgen::JsValue> {
@@ -346,6 +361,41 @@ fn console_error_panic_hook() {
             console::error_1(&wasm_bindgen::JsValue::from_str(&info.to_string()));
         }));
     });
+}
+
+/// Writes one `FleetOps` method of a test fake as a forward to the fake's
+/// `canned` field, for the fakes that change only a few answers.
+#[cfg(test)]
+macro_rules! forward_to_canned {
+    (logs) => {
+        fn logs<'a>(
+            &'a self,
+            job: &'a str,
+            offset: u64,
+            stderr: bool,
+        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
+            self.canned.logs(job, offset, stderr)
+        }
+    };
+    (run) => {
+        fn run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+            cwd: Option<&'a str>,
+            env: &'a [String],
+        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+            self.canned.run(host_set, command, cwd, env)
+        }
+    };
+    (cancel) => {
+        fn cancel<'a>(
+            &'a self,
+            request: &'a CancelRequest,
+        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
+            self.canned.cancel(request)
+        }
+    };
 }
 
 // The cockpit's own tests, in a browser, because what is being tested is the

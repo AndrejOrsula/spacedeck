@@ -615,33 +615,9 @@ impl RunArgs {
                  see `spacedeck run --help` for the flags"
             ));
         }
-        // clap swallows a `--` only when it comes before the first word; after
-        // the set it is one more word, and here it means what it always means.
-        let argv = match argv.first() {
-            Some(word) if word == "--" => &argv[1..],
-            // `parse_from` has already lifted every `run` flag that followed
-            // the set, so a dash here is a word spacedeck does not know. Sent
-            // on, a misspelt `--dif` would reach the remote shell, which is
-            // exactly what closes: a command that starts with a
-            // dash says so with `--`.
-            Some(word) if word.starts_with('-') => {
-                return Err(super::dash_command_refusal(word, set));
-            }
-            _ => argv,
-        };
+        let argv = command_after_set(argv, set)?;
         if argv.is_empty() && self.script.is_none() {
-            let example = if set.starts_with(['@', '%']) || set.contains('[') {
-                set
-            } else {
-                // A bare word may itself have been meant as the command
-                // (`run uptime`), and echoing it back as both halves read as
-                // `spacedeck run uptime uptime`.
-                "<set>"
-            };
-            return Err(format!(
-                "nothing to run: `{set}` names the hosts, and the command comes after it, \
-                 as in `spacedeck run {example} uptime`"
-            ));
+            return Err(nothing_to_run(set));
         }
         Ok((set, argv))
     }
@@ -686,6 +662,41 @@ impl RunArgs {
             None => command.to_vec(),
         }
     }
+}
+
+/// The command words after the set, without the `--` that may separate them,
+/// refusing an unseparated word that starts with a dash.
+fn command_after_set<'a>(argv: &'a [String], set: &str) -> Result<&'a [String], String> {
+    // clap swallows a `--` only when it comes before the first word; after
+    // the set it is one more word, and here it means what it always means.
+    Ok(match argv.first() {
+        Some(word) if word == "--" => &argv[1..],
+        // `parse_from` has already lifted every `run` flag that followed
+        // the set, so a dash here is a word spacedeck does not know. Sent
+        // on, a misspelt `--dif` would reach the remote shell, which is
+        // exactly what closes: a command that starts with a
+        // dash says so with `--`.
+        Some(word) if word.starts_with('-') => {
+            return Err(super::dash_command_refusal(word, set));
+        }
+        _ => argv,
+    })
+}
+
+/// The refusal for a set with no command after it.
+fn nothing_to_run(set: &str) -> String {
+    let example = if set.starts_with(['@', '%']) || set.contains('[') {
+        set
+    } else {
+        // A bare word may itself have been meant as the command
+        // (`run uptime`), and echoing it back as both halves read as
+        // `spacedeck run uptime uptime`.
+        "<set>"
+    };
+    format!(
+        "nothing to run: `{set}` names the hosts, and the command comes after it, \
+         as in `spacedeck run {example} uptime`"
+    )
 }
 
 /// Arguments for `tui`.

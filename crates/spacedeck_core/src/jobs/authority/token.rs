@@ -251,34 +251,55 @@ impl JobClient<'_> {
         };
 
         match self.claim_token(home, &digest, owner).await {
-            Ok(TokenClaim::Pending) => {
-                // The winner is mid-claim. Bounded backoff, because the gap
-                // between the two `mkdir`s is one round trip at most.
-                for _ in 0..5 {
-                    time::sleep(Duration::from_millis(200)).await;
-                    match self.lookup_token(home, &digest).await {
-                        Ok(TokenClaim::Pending) => {}
-                        other => return other,
-                    }
-                }
-                Ok(TokenClaim::Pending)
-            }
+            Ok(TokenClaim::Pending) => self.await_pending_token(home, &digest).await,
             Ok(claim) => Ok(claim),
             Err(home_error) => {
-                // The home host is unreachable. Sweep the rest before deciding:
-                // a token claimed earlier, when the fleet looked different, may
-                // live elsewhere, and assuming absence launches the duplicate.
-                for host in hosts {
-                    if host.name == home.name {
-                        continue;
-                    }
-                    if let Ok(TokenClaim::Lost { owner }) = self.lookup_token(host, &digest).await {
-                        return Ok(TokenClaim::Lost { owner });
-                    }
-                }
-                Err(home_error)
+                self.sweep_for_token_holder(hosts, home, &digest, home_error)
+                    .await
             }
         }
+    }
+
+    /// Rereads a token whose winner is mid-claim until it settles or the
+    /// bounded backoff ends.
+    async fn await_pending_token(
+        &self,
+        home: &Host,
+        digest: &str,
+    ) -> Result<TokenClaim, JobClientError> {
+        // The winner is mid-claim. Bounded backoff, because the gap
+        // between the two `mkdir`s is one round trip at most.
+        for _ in 0..5 {
+            time::sleep(Duration::from_millis(200)).await;
+            match self.lookup_token(home, digest).await {
+                Ok(TokenClaim::Pending) => {}
+                other => return other,
+            }
+        }
+        Ok(TokenClaim::Pending)
+    }
+
+    /// Looks for the token on every host but the unreachable home before
+    /// returning the home host's error.
+    async fn sweep_for_token_holder(
+        &self,
+        hosts: &[Host],
+        home: &Host,
+        digest: &str,
+        home_error: JobClientError,
+    ) -> Result<TokenClaim, JobClientError> {
+        // The home host is unreachable. Sweep the rest before deciding:
+        // a token claimed earlier, when the fleet looked different, may
+        // live elsewhere, and assuming absence launches the duplicate.
+        for host in hosts {
+            if host.name == home.name {
+                continue;
+            }
+            if let Ok(TokenClaim::Lost { owner }) = self.lookup_token(host, digest).await {
+                return Ok(TokenClaim::Lost { owner });
+            }
+        }
+        Err(home_error)
     }
 }
 
@@ -381,8 +402,19 @@ fn validate_legacy_digest(digest: &str) -> Result<(), JobClientError> {
 /// responses still reach scheduling callers, so a target supplied owner must
 /// satisfy the old path-component grammar before it is returned to any face.
 fn parse_legacy_token_claim(stdout: &str, host: &Host) -> Result<TokenClaim, JobClientError> {
-    use crate::token::TokenClaim;
+    let (result, owner) = read_legacy_token_fields(stdout, host)?;
+    let Some(result) = result else {
+        return Ok(TokenClaim::Pending);
+    };
+    legacy_token_claim(result, owner, host)
+}
 
+/// Reads the single `result` and `owner` fields of a compatibility token
+/// response, refusing malformed, duplicate, and unknown lines.
+fn read_legacy_token_fields<'a>(
+    stdout: &'a str,
+    host: &Host,
+) -> Result<(Option<&'a str>, Option<&'a str>), JobClientError> {
     let mut result = None;
     let mut owner = None;
     for line in stdout.lines() {
@@ -403,9 +435,17 @@ fn parse_legacy_token_claim(stdout: &str, host: &Host) -> Result<TokenClaim, Job
             }
         }
     }
-    let Some(result) = result else {
-        return Ok(TokenClaim::Pending);
-    };
+    Ok((result, owner))
+}
+
+/// Maps a compatibility token `result` and its optional owner to a claim.
+fn legacy_token_claim(
+    result: &str,
+    owner: Option<&str>,
+    host: &Host,
+) -> Result<TokenClaim, JobClientError> {
+    use crate::token::TokenClaim;
+
     match result {
         "won" if owner.is_none() => Ok(TokenClaim::Won),
         "lost" => {
@@ -798,16 +838,33 @@ fn authority_token_lookup_script(state_root: &StateRoot, identity: &TokenIdentit
 /// Parses a complete, versioned authority response.
 // Keep the field grammar and result-state checks together: a parser split by
 // result would make duplicate/unknown fields easy to handle inconsistently.
-#[allow(
-    clippy::too_many_lines,
-    reason = "field grammar and result-state checks must remain one strict parser"
-)]
 fn parse_authority_claim(
     stdout: &str,
     identity: &TokenIdentity,
     requested: &TokenOwner,
     host: &Host,
 ) -> Result<AuthorityClaim, JobClientError> {
+    let fields = read_authority_claim_fields(stdout, host)?;
+    verify_authority_claim_identity(&fields, identity, host)?;
+    let result = authority_claim_field(&fields, "result", host)?;
+    match result {
+        "pending" | "absent" => parse_ownerless_authority_claim(result, &fields, host),
+        "unavailable" => parse_unavailable_authority_claim(&fields, host),
+        "won" | "existing" | "conflict" => {
+            parse_owned_authority_claim(result, &fields, requested, host)
+        }
+        other => Err(JobClientError::TokenProtocol {
+            host: host.name.clone(),
+            message: format!("unknown result {other:?}"),
+        }),
+    }
+}
+
+/// Reads the response fields, rejecting malformed, unknown, and duplicate keys.
+fn read_authority_claim_fields<'a>(
+    stdout: &'a str,
+    host: &Host,
+) -> Result<BTreeMap<&'a str, &'a str>, JobClientError> {
     let mut fields = BTreeMap::<&str, &str>::new();
     for line in stdout.lines() {
         let Some((key, value)) = line.trim().split_once('=') else {
@@ -840,153 +897,213 @@ fn parse_authority_claim(
             });
         }
     }
-    let required = |key: &'static str| {
-        fields
-            .get(key)
-            .copied()
-            .ok_or_else(|| JobClientError::TokenProtocol {
+    Ok(fields)
+}
+
+/// Reads a mandatory field with the protocol's missing-field diagnostic.
+fn authority_claim_field<'a>(
+    fields: &BTreeMap<&str, &'a str>,
+    key: &str,
+    host: &Host,
+) -> Result<&'a str, JobClientError> {
+    fields
+        .get(key)
+        .copied()
+        .ok_or_else(|| JobClientError::TokenProtocol {
+            host: host.name.clone(),
+            message: format!("response is missing {key:?}"),
+        })
+}
+
+/// Verifies the echoed token identity in protocol field order.
+fn verify_authority_claim_identity(
+    fields: &BTreeMap<&str, &str>,
+    identity: &TokenIdentity,
+    host: &Host,
+) -> Result<(), JobClientError> {
+    for (key, expected) in [
+        ("protocol", identity.protocol.as_str()),
+        ("digest_version", identity.digest_version.as_str()),
+        ("namespace", identity.namespace.as_str()),
+        ("digest", identity.digest.as_str()),
+    ] {
+        if authority_claim_field(fields, key, host)? != expected {
+            return Err(JobClientError::TokenProtocol {
                 host: host.name.clone(),
-                message: format!("response is missing {key:?}"),
-            })
-    };
-    if required("protocol")? != identity.protocol
-        || required("digest_version")? != identity.digest_version
-        || required("namespace")? != identity.namespace
-        || required("digest")? != identity.digest
-    {
+                message: "response identity does not match the requested authority token"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the response contains exactly the fields allowed for an outcome.
+fn authority_claim_fields_exact(fields: &BTreeMap<&str, &str>, keys: &[&str]) -> bool {
+    fields.len() == keys.len() && keys.iter().all(|key| fields.contains_key(key))
+}
+
+/// Parses a pending or absent response, which carries only the token identity.
+fn parse_ownerless_authority_claim(
+    result: &str,
+    fields: &BTreeMap<&str, &str>,
+    host: &Host,
+) -> Result<AuthorityClaim, JobClientError> {
+    if !authority_claim_fields_exact(
+        fields,
+        &[
+            "protocol",
+            "digest_version",
+            "namespace",
+            "digest",
+            "result",
+        ],
+    ) {
         return Err(JobClientError::TokenProtocol {
             host: host.name.clone(),
-            message: "response identity does not match the requested authority token".to_owned(),
+            message: format!("{result} response has an unexpected field"),
         });
     }
-    let result = required("result")?;
-    let fields_exact = |keys: &[&str]| {
-        fields.len() == keys.len() && keys.iter().all(|key| fields.contains_key(key))
-    };
+    if result == "pending" {
+        Ok(AuthorityClaim::Pending)
+    } else {
+        Ok(AuthorityClaim::Absent)
+    }
+}
+
+/// Validates and propagates an unavailable response from the authority.
+fn parse_unavailable_authority_claim(
+    fields: &BTreeMap<&str, &str>,
+    host: &Host,
+) -> Result<AuthorityClaim, JobClientError> {
+    if !authority_claim_fields_exact(
+        fields,
+        &[
+            "protocol",
+            "digest_version",
+            "namespace",
+            "digest",
+            "result",
+            "reason",
+        ],
+    ) {
+        return Err(JobClientError::TokenProtocol {
+            host: host.name.clone(),
+            message: "unavailable response has an unexpected field".to_owned(),
+        });
+    }
+    authority_claim_field(fields, "reason", host)
+        .and_then(|reason| Err(authority_unavailable_error(reason, host)))
+}
+
+/// Maps a nonempty refusal reason to the typed authority error.
+fn authority_unavailable_error(reason: &str, host: &Host) -> JobClientError {
+    if reason.is_empty() {
+        return JobClientError::TokenProtocol {
+            host: host.name.clone(),
+            message: "unavailable response has an empty reason".to_owned(),
+        };
+    }
+    JobClientError::TokenAuthorityUnavailable {
+        host: host.name.clone(),
+        message: reason.to_owned(),
+    }
+}
+
+/// Decodes an owned response and verifies that its outcome agrees with the request.
+fn parse_owned_authority_claim(
+    result: &str,
+    fields: &BTreeMap<&str, &str>,
+    requested: &TokenOwner,
+    host: &Host,
+) -> Result<AuthorityClaim, JobClientError> {
+    let record = parse_authority_claim_owner(fields, host)?;
+    classify_authority_claim_owner(result, record, requested, host)
+}
+
+/// Decodes the persisted owner and its fingerprint and creation time.
+fn parse_authority_claim_owner(
+    fields: &BTreeMap<&str, &str>,
+    host: &Host,
+) -> Result<TokenOwner, JobClientError> {
+    if !authority_claim_fields_exact(
+        fields,
+        &[
+            "protocol",
+            "digest_version",
+            "namespace",
+            "digest",
+            "result",
+            "owner",
+            "fingerprint",
+            "created_at_ms",
+        ],
+    ) {
+        return Err(JobClientError::TokenProtocol {
+            host: host.name.clone(),
+            message: "owner response has an unexpected field".to_owned(),
+        });
+    }
+    let owner = authority_claim_field(fields, "owner", host)?;
+    let fingerprint = authority_claim_field(fields, "fingerprint", host)?;
+    let created_at_ms = authority_claim_field(fields, "created_at_ms", host)?
+        .parse::<u64>()
+        .map_err(|_| JobClientError::TokenProtocol {
+            host: host.name.clone(),
+            message: "owner response creation time is invalid".to_owned(),
+        })?;
+    TokenOwner::from_frame_at(owner, Some(fingerprint), Some(created_at_ms)).map_err(|error| {
+        JobClientError::TokenProtocol {
+            host: host.name.clone(),
+            message: error.to_string(),
+        }
+    })
+}
+
+/// Classifies the returned owner against the request and checks it agrees with the outcome.
+fn classify_authority_claim_owner(
+    result: &str,
+    record: TokenOwner,
+    requested: &TokenOwner,
+    host: &Host,
+) -> Result<AuthorityClaim, JobClientError> {
     match result {
-        "pending" => {
-            if !fields_exact(&[
-                "protocol",
-                "digest_version",
-                "namespace",
-                "digest",
-                "result",
-            ]) {
+        "won" => validate_won_authority_claim(record, requested, host),
+        "existing" => Ok(AuthorityClaim::for_existing(
+            record,
+            requested.fingerprint.as_deref().unwrap_or_default(),
+        )),
+        "conflict" => {
+            let classified = AuthorityClaim::for_existing(
+                record,
+                requested.fingerprint.as_deref().unwrap_or_default(),
+            );
+            if matches!(&classified, AuthorityClaim::Existing(_)) {
                 return Err(JobClientError::TokenProtocol {
                     host: host.name.clone(),
-                    message: "pending response has an unexpected field".to_owned(),
+                    message: "conflict response owner matches the request".to_owned(),
                 });
             }
-            Ok(AuthorityClaim::Pending)
-        }
-        "absent" => {
-            if !fields_exact(&[
-                "protocol",
-                "digest_version",
-                "namespace",
-                "digest",
-                "result",
-            ]) {
-                return Err(JobClientError::TokenProtocol {
-                    host: host.name.clone(),
-                    message: "absent response has an unexpected field".to_owned(),
-                });
-            }
-            Ok(AuthorityClaim::Absent)
-        }
-        "unavailable" => {
-            if !fields_exact(&[
-                "protocol",
-                "digest_version",
-                "namespace",
-                "digest",
-                "result",
-                "reason",
-            ]) {
-                return Err(JobClientError::TokenProtocol {
-                    host: host.name.clone(),
-                    message: "unavailable response has an unexpected field".to_owned(),
-                });
-            }
-            let reason = required("reason")?;
-            if reason.is_empty() {
-                return Err(JobClientError::TokenProtocol {
-                    host: host.name.clone(),
-                    message: "unavailable response has an empty reason".to_owned(),
-                });
-            }
-            Err(JobClientError::TokenAuthorityUnavailable {
-                host: host.name.clone(),
-                message: reason.to_owned(),
-            })
-        }
-        "won" | "existing" | "conflict" => {
-            if !fields_exact(&[
-                "protocol",
-                "digest_version",
-                "namespace",
-                "digest",
-                "result",
-                "owner",
-                "fingerprint",
-                "created_at_ms",
-            ]) {
-                return Err(JobClientError::TokenProtocol {
-                    host: host.name.clone(),
-                    message: "owner response has an unexpected field".to_owned(),
-                });
-            }
-            let owner = required("owner")?;
-            let fingerprint = required("fingerprint")?;
-            let created_at_ms = required("created_at_ms")?.parse::<u64>().map_err(|_| {
-                JobClientError::TokenProtocol {
-                    host: host.name.clone(),
-                    message: "owner response creation time is invalid".to_owned(),
-                }
-            })?;
-            let record = TokenOwner::from_frame_at(owner, Some(fingerprint), Some(created_at_ms))
-                .map_err(|error| JobClientError::TokenProtocol {
-                host: host.name.clone(),
-                message: error.to_string(),
-            })?;
-            match result {
-                "won" => {
-                    if record.owner != requested.owner
-                        || record.fingerprint != requested.fingerprint
-                    {
-                        return Err(JobClientError::TokenProtocol {
-                            host: host.name.clone(),
-                            message: "won response owner does not match the request".to_owned(),
-                        });
-                    }
-                    Ok(AuthorityClaim::Won(record))
-                }
-                "existing" => Ok(AuthorityClaim::for_existing(
-                    record,
-                    requested.fingerprint.as_deref().unwrap_or_default(),
-                )),
-                "conflict" => {
-                    let classified = AuthorityClaim::for_existing(
-                        record,
-                        requested.fingerprint.as_deref().unwrap_or_default(),
-                    );
-                    if matches!(&classified, AuthorityClaim::Existing(_)) {
-                        return Err(JobClientError::TokenProtocol {
-                            host: host.name.clone(),
-                            message: "conflict response owner matches the request".to_owned(),
-                        });
-                    }
-                    Ok(classified)
-                }
-                other => Err(JobClientError::TokenProtocol {
-                    host: host.name.clone(),
-                    message: format!("unknown owner result {other:?}"),
-                }),
-            }
+            Ok(classified)
         }
         other => Err(JobClientError::TokenProtocol {
             host: host.name.clone(),
-            message: format!("unknown result {other:?}"),
+            message: format!("unknown owner result {other:?}"),
         }),
     }
+}
+
+/// Requires a winning claim to echo the requested owner and fingerprint.
+fn validate_won_authority_claim(
+    record: TokenOwner,
+    requested: &TokenOwner,
+    host: &Host,
+) -> Result<AuthorityClaim, JobClientError> {
+    if record.owner != requested.owner || record.fingerprint != requested.fingerprint {
+        return Err(JobClientError::TokenProtocol {
+            host: host.name.clone(),
+            message: "won response owner does not match the request".to_owned(),
+        });
+    }
+    Ok(AuthorityClaim::Won(record))
 }

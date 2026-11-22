@@ -7,6 +7,8 @@ use super::{
     WatchSurvivorCancellation, WatchWorkerExit,
 };
 #[cfg(feature = "system")]
+use crate::capability::Capabilities;
+#[cfg(feature = "system")]
 use crate::contract;
 #[cfg(feature = "system")]
 use crate::gang::GangPlan;
@@ -23,17 +25,35 @@ use crate::job::JobStatus;
 #[cfg(feature = "system")]
 use crate::job::PollReport;
 #[cfg(feature = "system")]
+use crate::job::StateRoot;
+#[cfg(feature = "system")]
+use crate::jobs::HostContext;
+#[cfg(feature = "system")]
 use crate::jobs::JobClient;
 #[cfg(feature = "system")]
 use crate::launch::PollScope;
 #[cfg(feature = "system")]
 use crate::manifest::Manifest;
 #[cfg(feature = "system")]
+use crate::manifest::ManifestKind;
+#[cfg(feature = "system")]
 use crate::render;
+#[cfg(feature = "system")]
+use crate::run::RunAuthorityPin;
+#[cfg(feature = "system")]
+use crate::run::RunBackend;
 #[cfg(feature = "system")]
 use crate::run::RunId;
 #[cfg(feature = "system")]
+use crate::run::RunRecord;
+#[cfg(feature = "system")]
 use crate::token;
+#[cfg(feature = "system")]
+use crate::token::SubmissionCandidateHost;
+#[cfg(feature = "system")]
+use crate::token::SubmissionMember;
+#[cfg(feature = "system")]
+use crate::token::SubmissionOptions;
 #[cfg(feature = "system")]
 use crate::transport::BoxFuture;
 #[cfg(feature = "system")]
@@ -48,6 +68,8 @@ use base64::engine::general_purpose;
 use std::collections::BTreeMap;
 #[cfg(feature = "system")]
 use std::collections::HashMap;
+#[cfg(feature = "system")]
+use std::fmt::Debug;
 #[cfg(feature = "system")]
 use std::fs;
 #[cfg(feature = "system")]
@@ -82,6 +104,84 @@ use tokio::sync::Barrier;
 use tokio::sync::watch;
 #[cfg(feature = "system")]
 use tokio::time;
+
+#[cfg(feature = "system")]
+#[test]
+fn empty_fully_read_gang_membership_is_rejected() {
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "empty-gang".to_owned(),
+        run_id: None,
+        found_on: "authority".to_owned(),
+        members: Vec::new(),
+        policy: super::WatchPolicy::Notify,
+        grace_secs: 1,
+    };
+
+    assert!(matches!(
+        super::ensure_gang_watch_members_observed(&snapshot, &[], &[]),
+        Err(super::GangWatchError::EmptyMembership { gang_id }) if gang_id == "empty-gang"
+    ));
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn detach_during_gang_poll_returns_detached_result() {
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "detach-gang".to_owned(),
+        run_id: None,
+        found_on: "authority".to_owned(),
+        members: Vec::new(),
+        policy: super::WatchPolicy::Notify,
+        grace_secs: 1,
+    };
+    let (tx, mut cancel) = watch::channel(false);
+    tx.send(true).unwrap();
+    let mut history = super::WatchEventLog::default();
+    let mut emitted = Vec::new();
+
+    let result = super::wait_gang_watch_next(
+        &snapshot,
+        Duration::from_secs(60),
+        &mut cancel,
+        &mut history,
+        &mut |event| {
+            emitted.push(event);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap()
+    .expect("detach produces a completed watch result");
+
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Detached);
+    assert!(emitted.iter().any(|event| event.kind == "detached"));
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn gang_policy_publication_emits_policy_and_survivor_count() {
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "policy-gang".to_owned(),
+        run_id: None,
+        found_on: "authority".to_owned(),
+        members: Vec::new(),
+        policy: super::WatchPolicy::Notify,
+        grace_secs: 1,
+    };
+    let mut history = super::WatchEventLog::default();
+    let mut emitted = Vec::new();
+
+    super::publish_gang_watch_policy(&snapshot, 3, &mut history, &mut |event| {
+        emitted.push(event);
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].kind, "policy");
+    assert!(emitted[0].text.contains("3 survivor(s)"));
+    assert!(emitted[0].text.contains("Notify"));
+}
 
 /// Answers each host like an idle target whose job directory is gone, and
 /// holds every cancel until as many hosts have reached their own.
@@ -2037,4 +2137,367 @@ fn gang_policy_defers_for_blocking_evidence_or_unexplained_absence() {
     assert!(!deferred(1, &[], false, false, true));
     assert!(deferred(0, &unread, false, false, true));
     assert!(!deferred(0, &unread, true, false, true));
+}
+
+#[cfg(feature = "system")]
+fn coordinated_member_row(id: &str, run_id: &RunId, gang: &str) -> JobObservation {
+    let mut observation = poll_observation(id, "running", "");
+    observation.run_id = Some(run_id.clone());
+    observation.manifest = Some(gang.to_owned());
+    observation.gang = Some(gang.to_owned());
+    observation
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn coordinated_host_poll_reconciles_only_approved_rows_with_the_run_identity() {
+    let run_id = RunId::parse("f".repeat(64)).unwrap();
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "gang".to_owned(),
+        run_id: Some(run_id.clone()),
+        found_on: "authority".to_owned(),
+        members: Vec::new(),
+        policy: super::WatchPolicy::Notify,
+        grace_secs: 1,
+    };
+    let host = approved_test_host();
+    let seen = "sd-00000000000000000000000001";
+    let hidden = "sd-00000000000000000000000002";
+    let member = |id: &str| {
+        (
+            GangWatchMember {
+                job_id: id.to_owned(),
+                host: host.name.clone(),
+                rank: Some(0),
+            },
+            JobId::parse(id).unwrap(),
+        )
+    };
+    let members = [member(seen), member(hidden)];
+    let report = |jobs| PollReport {
+        boot_id: "boot-test".to_owned(),
+        jobs,
+    };
+    let unrelated = coordinated_member_row("sd-00000000000000000000000009", &run_id, "other");
+
+    let mut unread = Vec::new();
+    let jobs = super::reconcile_coordinated_host_poll(
+        &snapshot,
+        &run_id,
+        &host,
+        &members,
+        report(vec![
+            coordinated_member_row(seen, &run_id, "gang"),
+            unrelated,
+        ]),
+        &mut unread,
+    )
+    .unwrap();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].0, host.name);
+    assert_eq!(jobs[0].1.to_string(), seen);
+    assert_eq!(
+        unread,
+        vec![format!(
+            "approved member {hidden} on approved-host was not visible; policy deferred"
+        )]
+    );
+
+    let conflict = poll_observation(seen, "exited:1", "");
+    let refused = |rows| {
+        let mut unread = Vec::new();
+        match super::reconcile_coordinated_host_poll(
+            &snapshot,
+            &run_id,
+            &host,
+            &members,
+            report(rows),
+            &mut unread,
+        ) {
+            Err(super::GangWatchError::MembershipUncertain { reason, .. }) => reason,
+            other => panic!("expected uncertain membership, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        refused(vec![
+            coordinated_member_row(seen, &run_id, "gang"),
+            conflict
+        ]),
+        "pinned host approved-host reported conflicting rows for a member"
+    );
+    let other_run = RunId::parse("e".repeat(64)).unwrap();
+    assert_eq!(
+        refused(vec![coordinated_member_row(seen, &other_run, "gang")]),
+        format!("member {seen} poll identity differs from the approved run")
+    );
+    let mut invalid = coordinated_member_row(seen, &run_id, "gang");
+    invalid.run_id_error = Some("bad run id".to_owned());
+    assert_eq!(
+        refused(vec![invalid]),
+        format!("member {seen} has invalid run metadata (bad run id)")
+    );
+}
+
+#[cfg(feature = "system")]
+fn uncertain_reason(result: Result<impl Debug, super::GangWatchError>) -> String {
+    match result {
+        Err(super::GangWatchError::MembershipUncertain { reason, .. }) => reason,
+        other => panic!("expected uncertain membership, got {other:?}"),
+    }
+}
+
+/// A coordinated gang run over `members` on the one candidate `host-a`.
+#[cfg(feature = "system")]
+fn gang_run(members: &[(&str, u32)]) -> RunRecord {
+    let authority = RunAuthorityPin {
+        namespace: "fleet".to_owned(),
+        locator: "authority".to_owned(),
+        endpoint: "authority.example:22".to_owned(),
+        backend: RunBackend::Ssh,
+        machine_id: "authority-machine".to_owned(),
+        physical_state_root: "/var/lib/spacedeck".to_owned(),
+        execution_uid: 1000,
+        transport_identity_digest: "a".repeat(64),
+    };
+    let options = SubmissionOptions {
+        allow_degraded: false,
+        drain_to_completion: true,
+        max_parallel: 4,
+        max_tenants: None,
+        retention_days: 7,
+        log_cap_bytes: 4096,
+        env_passthrough: Vec::new(),
+    };
+    RunRecord::try_new(
+        RunId::parse("b".repeat(64)).unwrap(),
+        "gang",
+        ManifestKind::Gang,
+        "c".repeat(64),
+        1,
+        options,
+        "d".repeat(64),
+        authority,
+        vec![
+            SubmissionCandidateHost::try_new("host-a", "a.example:22", "machine-a", "/state/a")
+                .unwrap(),
+        ],
+        members
+            .iter()
+            .map(|(id, ordinal)| SubmissionMember::new(*id, *ordinal))
+            .collect(),
+        None,
+    )
+    .unwrap()
+}
+
+/// Reserves `member` on `host-a` under its stable job identity.
+#[cfg(feature = "system")]
+fn reserve_stable(record: &mut RunRecord, member: &str) {
+    let job_id = token::stable_job_id(record.run_id.as_str(), member, record.created_at_ms);
+    record
+        .reserve_member(member, &job_id.to_string(), "host-a", 4)
+        .unwrap();
+}
+
+#[cfg(feature = "system")]
+fn gang_spec(record: &RunRecord) -> super::GangWatchSpec {
+    super::GangWatchSpec {
+        gang_id: "gang".to_owned(),
+        run_id: Some(record.run_id.clone()),
+        on: "@all".to_owned(),
+        interval_secs: 2,
+        grace_secs: 1,
+    }
+}
+
+#[cfg(feature = "system")]
+const FOUR_RANKS: [(&str, u32); 4] = [
+    ("gang-rank:0", 0),
+    ("gang-rank:1", 1),
+    ("gang-rank:2", 2),
+    ("gang-rank:3", 3),
+];
+
+#[cfg(feature = "system")]
+#[test]
+fn watched_run_members_must_be_the_plan_ranks_and_hold_a_permit() {
+    let plan = gang_plan();
+    let check = |members: &[(&str, u32)], permit: bool| {
+        let mut record = gang_run(members);
+        if permit {
+            reserve_stable(&mut record, members[0].0);
+        }
+        super::validate_gang_watch_members(&gang_spec(&record), &record, &plan)
+    };
+    check(&FOUR_RANKS, true).unwrap();
+    assert_eq!(
+        uncertain_reason(check(&FOUR_RANKS[..3], true)),
+        "run records 3 members for a 4-rank gang"
+    );
+    assert!(matches!(
+        check(&FOUR_RANKS, false),
+        Err(super::GangWatchError::EmptyMembership { .. })
+    ));
+    let renamed = [FOUR_RANKS[0], FOUR_RANKS[1], FOUR_RANKS[2], ("worker-3", 3)];
+    assert_eq!(
+        uncertain_reason(check(&renamed, true)),
+        "run contains unexpected gang member \"worker-3\""
+    );
+    let beyond = [
+        FOUR_RANKS[0],
+        FOUR_RANKS[1],
+        FOUR_RANKS[2],
+        ("gang-rank:7", 7),
+    ];
+    assert_eq!(
+        uncertain_reason(check(&beyond, true)),
+        "run contains unexpected gang member \"gang-rank:7\""
+    );
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn a_watched_member_needs_its_pinned_permit_and_stable_job_identity() {
+    let mut record = gang_run(&FOUR_RANKS);
+    reserve_stable(&mut record, "gang-rank:0");
+    let spec = gang_spec(&record);
+    let member = record.members[0].clone();
+    let permit = record.permits[0].clone();
+    super::check_member_permit(&spec, &record, &member, &permit).unwrap();
+
+    let mut moved = permit.clone();
+    moved.host = "host-b".to_owned();
+    assert_eq!(
+        uncertain_reason(super::check_member_permit(&spec, &record, &member, &moved)),
+        "run member \"gang-rank:0\" has no pinned permit"
+    );
+    let mut foreign = permit;
+    foreign.job_id =
+        token::stable_job_id(record.run_id.as_str(), "gang-rank:1", record.created_at_ms)
+            .to_string();
+    assert_eq!(
+        uncertain_reason(super::check_member_permit(
+            &spec, &record, &member, &foreign
+        )),
+        "run member \"gang-rank:0\" has an unexpected job identity"
+    );
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn a_pinned_member_target_changes_with_its_machine_or_its_state_root() {
+    let transport = ApprovedRowsTransport {
+        rows: String::new(),
+        row_count: 0,
+        hold_membership_scan: false,
+        metadata: None,
+        cancel_requests: AtomicUsize::new(0),
+    };
+    let client = JobClient::new(&transport);
+    let host = approved_test_host();
+    let root = StateRoot::under("/state", "machine-a");
+    let candidate =
+        SubmissionCandidateHost::try_new(&host.name, &host.addr, "machine-a", root.path()).unwrap();
+    let context = |machine: &str, base: &str| HostContext {
+        capabilities: Capabilities {
+            machine_id: Some(machine.to_owned()),
+            ..Capabilities::default()
+        },
+        state_root: StateRoot::under(base, "machine-a"),
+        wire: render::WireCommand::default(),
+    };
+    let changed = |context: &HostContext| {
+        super::member_target_changed(&client, &host, &candidate, context).unwrap()
+    };
+    assert!(
+        !changed(&context("machine-a", "/state")),
+        "the admitted target"
+    );
+    assert!(changed(&context("machine-b", "/state")), "another machine");
+    assert!(
+        changed(&context("machine-a", "/elsewhere")),
+        "another state root"
+    );
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn a_member_row_from_another_gang_is_not_the_approved_member() {
+    let run_id = RunId::parse("f".repeat(64)).unwrap();
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "gang".to_owned(),
+        run_id: Some(run_id.clone()),
+        found_on: "authority".to_owned(),
+        members: Vec::new(),
+        policy: super::WatchPolicy::Notify,
+        grace_secs: 1,
+    };
+    let id = "sd-00000000000000000000000001";
+    let member = GangWatchMember {
+        job_id: id.to_owned(),
+        host: "approved-host".to_owned(),
+        rank: Some(0),
+    };
+    let check = |observation: &JobObservation| {
+        super::check_member_observation_identity(&snapshot, &run_id, &member, observation)
+    };
+    check(&coordinated_member_row(id, &run_id, "gang")).unwrap();
+    let mut other_gang = coordinated_member_row(id, &run_id, "gang");
+    other_gang.gang = Some("other".to_owned());
+    assert_eq!(
+        uncertain_reason(check(&other_gang)),
+        format!("member {id} poll identity differs from the approved run")
+    );
+}
+
+#[cfg(feature = "system")]
+fn resumed_one(
+    rank: u32,
+    world_size: &str,
+) -> Result<super::GangResumeMembers, super::GangWatchError> {
+    let meta = gang_meta(
+        "sd-01M1HCZPRJTK0RXK0JM3BKNJQ0",
+        Some("gang"),
+        Some(rank),
+        Some(&rank.to_string()),
+        Some(world_size),
+    );
+    super::validate_gang_resume_members(
+        "gang",
+        &gang_plan(),
+        vec![("edge".to_owned(), meta, JobStatus::Running)],
+    )
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn a_resumed_world_size_must_lie_within_the_plan_quorum() {
+    // gang_plan(): min_workers = 2, workers = 4.
+    for world_size in ["2", "4"] {
+        let resumed = resumed_one(0, world_size).unwrap();
+        assert_eq!(resumed.world_size.to_string(), world_size);
+    }
+    for world_size in ["1", "5"] {
+        let reason = uncertain_reason(resumed_one(0, world_size));
+        assert_eq!(
+            reason,
+            format!(
+                "job sd-01M1HCZPRJTK0RXK0JM3BKNJQ0 stores admitted world_size {world_size}, outside plan quorum 2..4"
+            )
+        );
+    }
+}
+
+#[cfg(feature = "system")]
+#[test]
+fn a_resumed_rank_must_lie_within_its_admitted_world() {
+    resumed_one(1, "2").unwrap();
+    for rank in [2, 3] {
+        assert_eq!(
+            uncertain_reason(resumed_one(rank, "2")),
+            format!(
+                "job sd-01M1HCZPRJTK0RXK0JM3BKNJQ0 stores rank {rank}, outside admitted world_size 2"
+            )
+        );
+    }
 }

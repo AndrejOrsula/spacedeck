@@ -26,13 +26,13 @@ use spacedeck::contract::Summary;
 use spacedeck::doctor::LocalStores;
 use spacedeck::exec::RunOptions;
 use spacedeck::hostset::Usage;
-use spacedeck::job::{JobId, JobStatus};
+use spacedeck::job::{JobId, JobMeta, JobStatus};
 use spacedeck::job_diagnostics::TelemetryContext;
 use spacedeck::jobs::{
     CancelOutcome, CancelResolution, CancelSelector, CancelTarget, ContextCache, JobClientError,
     UnreachableCancelHost,
 };
-use spacedeck::launch::PollScope;
+use spacedeck::launch::{JobOutcomeRecord, PollScope};
 use spacedeck::ledger::{By, Ledger};
 use spacedeck::listing::Retention;
 use spacedeck::manifest::{JobPreview, PlannedJob};
@@ -274,6 +274,29 @@ struct NativeWatchStatus {
     error: Option<String>,
     snapshot: Option<GangWatchSnapshot>,
     events: WatchEventLog,
+}
+
+impl NativeWatchStatus {
+    /// Whether the lease has nothing left to renew or expire: the watch ended,
+    /// detached, or runs unsupervised. [`WatchLifecycle::is_terminal`] counts
+    /// detached and unsupervised watches as terminal, so it answers alone.
+    fn lease_is_over(&self) -> bool {
+        self.lifecycle.is_terminal()
+    }
+
+    /// Ends a lease that has reached its deadline and records `note`; false
+    /// while the lease still has time.
+    fn expire_if_due(&mut self, note: &str) -> bool {
+        if Instant::now() < self.deadline {
+            return false;
+        }
+        self.lifecycle = match self.kind {
+            WatchKind::Gang => WatchLifecycle::Unsupervised,
+            WatchKind::Sync => WatchLifecycle::Expired,
+        };
+        self.events.push("lease_expired", note);
+        true
+    }
 }
 
 /// Resolved sync profile, host list, watched paths, and transfers for a sync watch.
@@ -549,22 +572,10 @@ fn spawn_watch_reaper(status: &Arc<Mutex<NativeWatchStatus>>, cancel: watch::Sen
             let Ok(mut state) = status.lock() else {
                 return;
             };
-            if state.lifecycle.is_terminal()
-                || matches!(
-                    state.lifecycle,
-                    WatchLifecycle::Detached | WatchLifecycle::Unsupervised
-                )
-            {
+            if state.lease_is_over() {
                 return;
             }
-            if Instant::now() >= state.deadline {
-                state.lifecycle = match state.kind {
-                    WatchKind::Gang => WatchLifecycle::Unsupervised,
-                    WatchKind::Sync => WatchLifecycle::Expired,
-                };
-                state
-                    .events
-                    .push("lease_expired", "client lease expired; operation detached");
+            if state.expire_if_due("client lease expired; operation detached") {
                 let _ = cancel.send(true);
                 return;
             }
@@ -1799,58 +1810,18 @@ impl NativeOps {
     > {
         let mut spec = spec.clone();
         let coordinated_requested = spec.run_id.is_some() || self.config.token_authority.is_some();
-        let hosts = if coordinated_requested {
-            self.exec_hosts(&spec.on).map_err(OpsError::refused)?
-        } else {
-            self.resolve_hosts(&spec.on)
-        };
-        if hosts.is_empty() {
-            return Err(OpsError::not_found(format!("{} matched no hosts", spec.on)));
-        }
+        let hosts = self.gang_watch_hosts(&spec.on, coordinated_requested)?;
         let client = self.job_client();
-        let snapshot = if coordinated_requested {
-            let authority = self.coordinated_authority()?;
-            match ops::snapshot_gang_watch_with_authority(
+        let snapshot = self
+            .gang_watch_snapshot(
                 &client,
-                authority,
-                self.inventory.hosts(),
                 &hosts,
-                &spec,
-                self.read_bounds(),
+                &mut spec,
+                approved_snapshot,
+                coordinated_requested,
             )
-            .await
-            {
-                Ok(snapshot) => {
-                    spec.run_id.clone_from(&snapshot.run_id);
-                    snapshot
-                }
-                Err(GangWatchError::NoCoordinatedRun { .. }) if spec.run_id.is_none() => {
-                    if approved_snapshot.is_some_and(|snapshot| snapshot.run_id.is_some()) {
-                        return Err(OpsError::refused(
-                            "the coordinated gang run from the watch plan no longer exists",
-                        ));
-                    }
-                    ops::snapshot_gang_watch(&client, &hosts, &spec, self.read_bounds())
-                        .await
-                        .map_err(gang_watch_error)?
-                }
-                Err(error) => return Err(gang_watch_error(error)),
-            }
-        } else {
-            ops::snapshot_gang_watch(&client, &hosts, &spec, self.read_bounds())
-                .await
-                .map_err(gang_watch_error)?
-        };
-        if snapshot.manifest_id != spec.gang_id || snapshot.members.is_empty() {
-            return Err(OpsError::refused(
-                "the gang snapshot does not match the requested operation",
-            ));
-        }
-        if approved_snapshot.is_some_and(|approved| approved != &snapshot) {
-            return Err(OpsError::refused(
-                "gang membership changed after planning; create a new watch plan",
-            ));
-        }
+            .await?;
+        Self::check_gang_snapshot(&spec, &snapshot, approved_snapshot)?;
         let summary = format!(
             "watch gang {:?} across {} member(s), policy {:?}",
             spec.gang_id,
@@ -1858,6 +1829,103 @@ impl NativeOps {
             snapshot.policy
         );
         Ok((hosts, spec, snapshot, summary))
+    }
+
+    /// The hosts a gang watch reads: the exec-checked set when a coordinated
+    /// run is asked for, the plain resolution otherwise; never an empty set.
+    fn gang_watch_hosts(
+        &self,
+        on: &str,
+        coordinated_requested: bool,
+    ) -> Result<Vec<Host>, OpsError> {
+        let hosts = if coordinated_requested {
+            self.exec_hosts(on).map_err(OpsError::refused)?
+        } else {
+            self.resolve_hosts(on)
+        };
+        if hosts.is_empty() {
+            return Err(OpsError::not_found(format!("{on} matched no hosts")));
+        }
+        Ok(hosts)
+    }
+
+    /// Takes the membership snapshot a gang watch starts from, through the
+    /// run authority when a coordinated run is asked for.
+    async fn gang_watch_snapshot(
+        &self,
+        client: &JobClient<'_>,
+        hosts: &[Host],
+        spec: &mut super::GangWatchSpec,
+        approved_snapshot: Option<&super::GangWatchSnapshot>,
+        coordinated_requested: bool,
+    ) -> Result<super::GangWatchSnapshot, OpsError> {
+        if coordinated_requested {
+            return self
+                .coordinated_gang_snapshot(client, hosts, spec, approved_snapshot)
+                .await;
+        }
+        ops::snapshot_gang_watch(client, hosts, spec, self.read_bounds())
+            .await
+            .map_err(gang_watch_error)
+    }
+
+    /// Snapshots a gang through the run authority and binds the spec to the
+    /// run it found; a gang with no coordinated run is read as a legacy one
+    /// unless the approved plan named a run.
+    async fn coordinated_gang_snapshot(
+        &self,
+        client: &JobClient<'_>,
+        hosts: &[Host],
+        spec: &mut super::GangWatchSpec,
+        approved_snapshot: Option<&super::GangWatchSnapshot>,
+    ) -> Result<super::GangWatchSnapshot, OpsError> {
+        let authority = self.coordinated_authority()?;
+        match ops::snapshot_gang_watch_with_authority(
+            client,
+            authority,
+            self.inventory.hosts(),
+            hosts,
+            spec,
+            self.read_bounds(),
+        )
+        .await
+        {
+            Ok(snapshot) => {
+                spec.run_id.clone_from(&snapshot.run_id);
+                Ok(snapshot)
+            }
+            Err(GangWatchError::NoCoordinatedRun { .. }) if spec.run_id.is_none() => {
+                if approved_snapshot.is_some_and(|snapshot| snapshot.run_id.is_some()) {
+                    return Err(OpsError::refused(
+                        "the coordinated gang run from the watch plan no longer exists",
+                    ));
+                }
+                ops::snapshot_gang_watch(client, hosts, spec, self.read_bounds())
+                    .await
+                    .map_err(gang_watch_error)
+            }
+            Err(error) => Err(gang_watch_error(error)),
+        }
+    }
+
+    /// Refuses a snapshot that is not the requested gang, or that differs
+    /// from the one the plan approved.
+    fn check_gang_snapshot(
+        spec: &super::GangWatchSpec,
+        snapshot: &super::GangWatchSnapshot,
+        approved_snapshot: Option<&super::GangWatchSnapshot>,
+    ) -> Result<(), OpsError> {
+        if snapshot.manifest_id != spec.gang_id || snapshot.members.is_empty() {
+            return Err(OpsError::refused(
+                "the gang snapshot does not match the requested operation",
+            ));
+        }
+        if approved_snapshot.is_some_and(|approved| approved != snapshot) {
+            return Err(OpsError::refused(
+                "gang membership changed after planning; create a new watch plan",
+            ));
+        }
+        Ok(())
     }
 
     async fn prepare_watch(&self, request: &WatchStartRequest) -> Result<PreparedWatch, OpsError> {
@@ -2017,7 +2085,7 @@ impl NativeOps {
             summary,
         } = prepared;
         if let Some(token) = plan_token.as_deref() {
-            self.consume_watch_plan(
+            self.spend_watch_plan(
                 token,
                 &request,
                 &hosts,
@@ -2025,28 +2093,13 @@ impl NativeOps {
                 snapshot.as_ref(),
                 &summary,
             )?;
-            self.watch_plans
-                .lock()
-                .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
-                .remove(token);
         }
         let mut watches = self
             .watches
             .lock()
             .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch registry lock poisoned"))?;
-        for (operation_id, entry) in watches.iter() {
-            if entry.control_id == request.control_id {
-                let mut prior = entry.request.clone();
-                prior.plan_only = false;
-                prior.plan_token = None;
-                if prior == request {
-                    return Self::public_watch_started(operation_id, entry)
-                        .map(WatchStartAnswer::Started);
-                }
-                return Err(OpsError::refused(
-                    "watch control identity is already bound to different effective inputs",
-                ));
-            }
+        if let Some(answer) = Self::bound_watch_answer(&watches, &request) {
+            return answer;
         }
         self.check_watch_capacity(&watches)?;
         forget_old_finished_watches(&mut watches);
@@ -2085,11 +2138,77 @@ impl NativeOps {
         Self::public_watch_started(&operation_id, entry).map(WatchStartAnswer::Started)
     }
 
+    /// Consumes the approved plan a watch start confirms and forgets its
+    /// pending record.
+    fn spend_watch_plan(
+        &self,
+        token: &str,
+        request: &WatchStartRequest,
+        hosts: &[Host],
+        sync_data: Option<&SyncWatchData>,
+        snapshot: Option<&GangWatchSnapshot>,
+        summary: &str,
+    ) -> Result<(), OpsError> {
+        self.consume_watch_plan(token, request, hosts, sync_data, snapshot, summary)?;
+        self.watch_plans
+            .lock()
+            .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
+            .remove(token);
+        Ok(())
+    }
+
+    /// The answer for a control identity that already owns a watch: that
+    /// watch again for the same inputs, a refusal for different ones.
+    fn bound_watch_answer(
+        watches: &BTreeMap<String, NativeWatch>,
+        request: &WatchStartRequest,
+    ) -> Option<Result<WatchStartAnswer, OpsError>> {
+        for (operation_id, entry) in watches {
+            if entry.control_id == request.control_id {
+                let mut prior = entry.request.clone();
+                prior.plan_only = false;
+                prior.plan_token = None;
+                if &prior == request {
+                    return Some(
+                        Self::public_watch_started(operation_id, entry)
+                            .map(WatchStartAnswer::Started),
+                    );
+                }
+                return Some(Err(OpsError::refused(
+                    "watch control identity is already bound to different effective inputs",
+                )));
+            }
+        }
+        None
+    }
+
     /// The inventory entry for a name, refused the same way everywhere.
     fn host_named(&self, host: &str) -> Result<&Host, OpsError> {
         self.inventory.get(host).ok_or_else(|| {
             OpsError::not_found(format!("{host} is not in the inventory")).on_host(host)
         })
+    }
+
+    /// The host a job was last found on, while the inventory still has it; a
+    /// binding to a host that has left the inventory is dropped.
+    fn cached_job_host(&self, id: &JobId) -> Result<Option<&Host>, OpsError> {
+        let cached = self
+            .job_hosts
+            .lock()
+            .map_err(|_| OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned"))?
+            .hosts
+            .get(id)
+            .cloned();
+        if let Some(host_name) = cached {
+            if let Some(host) = self.inventory.get(&host_name) {
+                return Ok(Some(host));
+            }
+            self.job_hosts
+                .lock()
+                .map_err(|_| OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned"))?
+                .remove(id);
+        }
+        Ok(None)
     }
 
     /// Finds the host holding a job, so a per-job read does not fan out
@@ -2100,21 +2219,8 @@ impl NativeOps {
     /// walked the fleet one host at a time, so opening a log with one
     /// machine switched off waited for its whole `connect_timeout` first.
     async fn host_of(&self, id: &JobId) -> Result<&Host, OpsError> {
-        let cached = self
-            .job_hosts
-            .lock()
-            .map_err(|_| OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned"))?
-            .hosts
-            .get(id)
-            .cloned();
-        if let Some(host_name) = cached {
-            if let Some(host) = self.inventory.get(&host_name) {
-                return Ok(host);
-            }
-            self.job_hosts
-                .lock()
-                .map_err(|_| OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned"))?
-                .remove(id);
+        if let Some(host) = self.cached_job_host(id)? {
+            return Ok(host);
         }
         let client = self.job_client();
         match ops::lookup_job(&client, &self.hosts, id, self.read_bounds()).await {
@@ -2135,6 +2241,58 @@ impl NativeOps {
                 Err(evidence.unavailable_error(&id.to_string()))
             }
         }
+    }
+
+    /// Appends an accepted proposal to the configuration and records the
+    /// grant; a proposal that would only be written commented out is refused.
+    fn append_proposed_host(
+        &self,
+        path: &Path,
+        alias: &str,
+        proposal: &Proposal,
+    ) -> Result<String, OpsError> {
+        if proposal.accepted == 0 {
+            return Err(OpsError::refused(format!(
+                "{alias} is not something to add unreviewed; edit the file by hand"
+            )));
+        }
+        // Appended, never rewritten. The configuration is the operator's
+        // file and holds comments this has no business reflowing, so the
+        // block goes on the end exactly as `config init --write` renders
+        // it and the operator moves it if they care where it sits.
+        append_host_block(path, alias, &proposal.rendered)?;
+        // A grant of access is the one thing the trail must never miss.
+        self.record(
+            &AuditEntry::new(Face::Tui, "config add-host")
+                .hosts([alias.to_owned()])
+                .argv([alias.to_owned(), path.display().to_string()]),
+        );
+        Ok(format!(
+            "{alias} added to {} — restart the cockpit to load it",
+            path.display()
+        ))
+    }
+
+    /// Plans one host's wake, refusing a request that also carries a token
+    /// and a host no packet can be built for.
+    fn plan_wake(&self, entry: &Host, request: &WakeRequest) -> Result<WakeAnswer, OpsError> {
+        if request.plan_token.is_some() {
+            return Err(OpsError::refused(
+                "a wake plan request cannot also consume a plan token",
+            ));
+        }
+        // A plan for a packet that cannot be built is refused as
+        // the send would be, before a confirmation offers it: a
+        // host with no `mac` used to be asked "wake it?" and only
+        // refused after `y`.
+        wake::packets_for(slice::from_ref(entry))
+            .map_err(|e| OpsError::refused(e.to_string()).on_host(&request.host))?;
+        Ok(Gated::Plan(self.make_plan(
+            "wake",
+            format!("wake host {}", request.host),
+            vec![entry.name.clone()],
+            request.clone(),
+        )?))
     }
 
     async fn prepare_submit(&self, request: &SubmitRequest) -> Result<PreparedSubmit, OpsError> {
@@ -2238,6 +2396,27 @@ impl NativeOps {
     ) -> Result<(SubmitOptions, TokenAuthority), OpsError> {
         let request = &prepared.request;
         let token = request.plan_token.as_deref();
+        let selected_run_id = Self::selected_submit_run_id(request)?;
+        let authority = self.coordinated_authority()?;
+        if token.is_some() {
+            self.check_submit_authority_pin(authority, prepared).await?;
+        }
+        let mut options =
+            self.submit_options(Some(request.idempotency_token.clone()), request.drain);
+        options.run_id.clone_from(&selected_run_id);
+        let expected_run_id =
+            Self::expected_submit_run_id(prepared, &options, selected_run_id.as_ref())?;
+        options.run_id = Some(expected_run_id.clone());
+        if let Some(token) = token {
+            self.consume_submit_plan(token, prepared, &expected_run_id)?;
+        }
+        Ok((options, authority.clone()))
+    }
+
+    /// The run a submit confirmation names, refused when the run ID and the
+    /// plan token do not come together.
+    fn selected_submit_run_id(request: &SubmitRequest) -> Result<Option<RunId>, OpsError> {
+        let token = request.plan_token.as_deref();
         if request.run_id.is_some() && token.is_none() {
             return Err(OpsError::refused(
                 "a submit run ID is accepted only while confirming its plan",
@@ -2248,56 +2427,74 @@ impl NativeOps {
                 "the coordinated run ID from the submit plan is required for confirmation",
             ));
         }
-        let selected_run_id = request
+        request
             .run_id
             .as_deref()
             .map(|value| {
                 RunId::parse(value.to_owned()).map_err(|error| OpsError::refused(error.to_string()))
             })
-            .transpose()?;
-        let authority = self.coordinated_authority()?;
-        if token.is_some() {
-            let current_pin = self
-                .job_client()
-                .measure_run_authority_pin(Some(authority), self.inventory.hosts())
-                .await
-                .map_err(|error| OpsError::refused(error.to_string()))?;
-            if current_pin != prepared.authority_pin {
-                return Err(OpsError::refused(
-                    "the coordinated-run authority changed after the submit plan; create a new plan",
-                ));
-            }
-        }
-        let mut options =
-            self.submit_options(Some(request.idempotency_token.clone()), request.drain);
-        options.run_id.clone_from(&selected_run_id);
-        let submission = PreparedSubmission::Matrix(prepared.prepared.clone());
-        let expected_run_id = schedule::submission_run_id(&submission, &options)
+            .transpose()
+    }
+
+    /// Refuses a confirmation whose run authority is no longer the one its
+    /// plan measured.
+    async fn check_submit_authority_pin(
+        &self,
+        authority: &TokenAuthority,
+        prepared: &PreparedSubmit,
+    ) -> Result<(), OpsError> {
+        let current_pin = self
+            .job_client()
+            .measure_run_authority_pin(Some(authority), self.inventory.hosts())
+            .await
             .map_err(|error| OpsError::refused(error.to_string()))?;
-        if selected_run_id
-            .as_ref()
-            .is_some_and(|selected| selected != &expected_run_id)
-        {
+        if current_pin != prepared.authority_pin {
+            return Err(OpsError::refused(
+                "the coordinated-run authority changed after the submit plan; create a new plan",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The run ID this submission derives now, refused when it is not the
+    /// one the confirmation selected.
+    fn expected_submit_run_id(
+        prepared: &PreparedSubmit,
+        options: &SubmitOptions,
+        selected_run_id: Option<&RunId>,
+    ) -> Result<RunId, OpsError> {
+        let submission = PreparedSubmission::Matrix(prepared.prepared.clone());
+        let expected_run_id = schedule::submission_run_id(&submission, options)
+            .map_err(|error| OpsError::refused(error.to_string()))?;
+        if selected_run_id.is_some_and(|selected| selected != &expected_run_id) {
             return Err(OpsError::refused(
                 "the coordinated run ID changed after the submit plan; create a new plan",
             ));
         }
-        options.run_id = Some(expected_run_id.clone());
-        if let Some(token) = token {
-            let mut canonical_request = request.clone();
-            canonical_request.run_id = Some(expected_run_id.as_str().to_owned());
-            let payload = self.submit_approval_payload(&canonical_request, prepared)?;
-            let binding = NativePlanBinding {
-                action: "submit".to_owned(),
-                summary: "native submit confirmation".to_owned(),
-                on: prepared.prepared.expression.clone(),
-                argv: Self::submit_gate_argv(request, &prepared.prepared.manifest.manifest.name),
-                hosts: prepared.names.clone(),
-                payload,
-            };
-            self.consume_bound_plan(token, &binding)?;
-        }
-        Ok((options, authority.clone()))
+        Ok(expected_run_id)
+    }
+
+    /// Consumes the plan a submit confirmation carries, bound to the request
+    /// with its derived run ID.
+    fn consume_submit_plan(
+        &self,
+        token: &str,
+        prepared: &PreparedSubmit,
+        expected_run_id: &RunId,
+    ) -> Result<(), OpsError> {
+        let request = &prepared.request;
+        let mut canonical_request = request.clone();
+        canonical_request.run_id = Some(expected_run_id.as_str().to_owned());
+        let payload = self.submit_approval_payload(&canonical_request, prepared)?;
+        let binding = NativePlanBinding {
+            action: "submit".to_owned(),
+            summary: "native submit confirmation".to_owned(),
+            on: prepared.prepared.expression.clone(),
+            argv: Self::submit_gate_argv(request, &prepared.prepared.manifest.manifest.name),
+            hosts: prepared.names.clone(),
+            payload,
+        };
+        self.consume_bound_plan(token, &binding)
     }
 
     async fn execute_submit(
@@ -2826,6 +3023,55 @@ fn unreachable_cancel_error(
         error = error.on_host(host.clone());
     }
     Some(error)
+}
+
+/// The labelled facts a job's detail pane lists under its fixed fields:
+/// owner and submission time, then start, end, rank and axes when known.
+fn job_detail_extra(meta: &JobMeta, outcome: &JobOutcomeRecord) -> Vec<(String, String)> {
+    let mut extra: Vec<(String, String)> = vec![
+        ("owner".to_owned(), meta.owner.clone()),
+        ("submitted".to_owned(), meta.submitted_at.clone()),
+    ];
+    if let Some(started) = &outcome.started_at {
+        extra.push(("started".to_owned(), started.clone()));
+    }
+    if let Some(ended) = &outcome.ended_at {
+        extra.push(("ended".to_owned(), ended.clone()));
+    }
+    if let Some(rank) = meta.rank {
+        extra.push(("rank".to_owned(), rank.to_string()));
+    }
+    extra.extend(meta.axes.iter().map(|(k, v)| (k.clone(), v.clone())));
+    extra
+}
+
+/// The answer for one host's wake from what the local broadcast reported.
+fn wake_answer(requested: &str, sent: &[(String, Option<String>)]) -> Result<WakeAnswer, OpsError> {
+    match sent.first() {
+        Some((host, None)) => Ok(Gated::Completed(Woken {
+            schema: "spacedeck/v1".to_owned(),
+            ok: true,
+            sent: vec![WakeSent {
+                host: host.clone(),
+                sent: true,
+                error: None,
+            }],
+            relayed: Vec::new(),
+            summary: Summary {
+                total: 1,
+                ok: 1,
+                failed: 0,
+                unreachable: 0,
+                cancelled: 0,
+            },
+        })),
+        Some((host, Some(error))) => {
+            Err(OpsError::transport(format!("{host}: {error}"), false).on_host(host))
+        }
+        None => Err(
+            OpsError::transport(format!("{requested}: nothing to send"), false).on_host(requested),
+        ),
+    }
 }
 
 /// A gang watch that could not take its snapshot. A read that did not
@@ -3422,20 +3668,7 @@ impl FleetOps for NativeOps {
                 })
                 .await
                 .unwrap_or_else(|error| TelemetryContext::unavailable("native", error));
-            let mut extra: Vec<(String, String)> = vec![
-                ("owner".to_owned(), meta.owner.clone()),
-                ("submitted".to_owned(), meta.submitted_at.clone()),
-            ];
-            if let Some(started) = &outcome.started_at {
-                extra.push(("started".to_owned(), started.clone()));
-            }
-            if let Some(ended) = &outcome.ended_at {
-                extra.push(("ended".to_owned(), ended.clone()));
-            }
-            if let Some(rank) = meta.rank {
-                extra.push(("rank".to_owned(), rank.to_string()));
-            }
-            extra.extend(meta.axes.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let extra = job_detail_extra(&meta, &outcome);
             Ok(JobDetail {
                 id: job.to_owned(),
                 run_id: meta.run_id.as_ref().map(ToString::to_string),
@@ -3736,22 +3969,12 @@ impl FleetOps for NativeOps {
                 .status
                 .lock()
                 .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch state lock poisoned"))?;
-            if state.lifecycle.is_terminal()
-                || matches!(
-                    state.lifecycle,
-                    WatchLifecycle::Detached | WatchLifecycle::Unsupervised
-                )
-            {
+            if state.lease_is_over() {
                 return Err(OpsError::refused(
                     "watch lease is no longer active and cannot be revived",
                 ));
             }
-            if Instant::now() >= state.deadline {
-                state.lifecycle = match state.kind {
-                    WatchKind::Gang => WatchLifecycle::Unsupervised,
-                    WatchKind::Sync => WatchLifecycle::Expired,
-                };
-                state.events.push("lease_expired", "watch lease expired");
+            if state.expire_if_due("watch lease expired") {
                 let _ = entry.cancel.send(true);
                 return Err(OpsError::refused("watch lease expired; start a new watch"));
             }
@@ -3906,56 +4129,14 @@ impl FleetOps for NativeOps {
                 .on_host(&request.host));
             };
             if request.plan_only {
-                if request.plan_token.is_some() {
-                    return Err(OpsError::refused(
-                        "a wake plan request cannot also consume a plan token",
-                    ));
-                }
-                // A plan for a packet that cannot be built is refused as
-                // the send would be, before a confirmation offers it: a
-                // host with no `mac` used to be asked "wake it?" and only
-                // refused after `y`.
-                wake::packets_for(slice::from_ref(entry))
-                    .map_err(|e| OpsError::refused(e.to_string()).on_host(&request.host))?;
-                return Ok(Gated::Plan(self.make_plan(
-                    "wake",
-                    format!("wake host {}", request.host),
-                    vec![entry.name.clone()],
-                    request.clone(),
-                )?));
+                return self.plan_wake(entry, request);
             }
             if let Some(token) = request.plan_token.as_deref() {
                 self.consume_plan(token, "wake")?;
             }
             let packets = wake::packets_for(slice::from_ref(entry)).map_err(|e| e.to_string())?;
             let sent = wake::send_locally(&packets);
-            match sent.first() {
-                Some((host, None)) => Ok(Gated::Completed(Woken {
-                    schema: "spacedeck/v1".to_owned(),
-                    ok: true,
-                    sent: vec![WakeSent {
-                        host: host.clone(),
-                        sent: true,
-                        error: None,
-                    }],
-                    relayed: Vec::new(),
-                    summary: Summary {
-                        total: 1,
-                        ok: 1,
-                        failed: 0,
-                        unreachable: 0,
-                        cancelled: 0,
-                    },
-                })),
-                Some((host, Some(error))) => {
-                    Err(OpsError::transport(format!("{host}: {error}"), false).on_host(host))
-                }
-                None => Err(OpsError::transport(
-                    format!("{}: nothing to send", request.host),
-                    false,
-                )
-                .on_host(&request.host)),
-            }
+            wake_answer(&request.host, &sent)
         })
     }
 
@@ -4118,21 +4299,7 @@ impl FleetOps for NativeOps {
                     SubmitError::RunCoordinationRequired.to_string(),
                 ));
             }
-            if request.plan_only && request.plan_token.is_some() {
-                return Err(OpsError::refused(
-                    "a submit plan request cannot also consume a plan token",
-                ));
-            }
-            if request.run_id.is_some() && request.plan_token.is_none() {
-                return Err(OpsError::refused(
-                    "a submit run ID is accepted only while confirming its plan",
-                ));
-            }
-            if request.plan_token.is_some() && request.run_id.is_none() {
-                return Err(OpsError::refused(
-                    "the coordinated run ID from the submit plan is required for confirmation",
-                ));
-            }
+            request.check_plan_fields("a submit plan request cannot also consume a plan token")?;
             let prepared = self.prepare_submit(request).await?;
             if request.plan_only {
                 self.plan_submit(prepared)
@@ -4201,31 +4368,25 @@ impl FleetOps for NativeOps {
                 return Err(OpsError::not_found("no configuration file to write to"));
             };
             let proposal = proposal_for(user_ssh_config(), alias)?;
-            if proposal.accepted == 0 {
-                return Err(OpsError::refused(format!(
-                    "{alias} is not something to add unreviewed; edit the file by hand"
-                )));
-            }
-            // Appended, never rewritten. The configuration is the operator's
-            // file and holds comments this has no business reflowing, so the
-            // block goes on the end exactly as `config init --write` renders
-            // it and the operator moves it if they care where it sits.
-            append_host_block(&path, alias, &proposal.rendered)?;
-            // A grant of access is the one thing the trail must never miss.
-            self.record(
-                &AuditEntry::new(Face::Tui, "config add-host")
-                    .hosts([alias.to_owned()])
-                    .argv([alias.to_owned(), path.display().to_string()]),
-            );
-            Ok(format!(
-                "{alias} added to {} — restart the cockpit to load it",
-                path.display()
-            ))
+            self.append_proposed_host(&path, alias, &proposal)
         })
     }
 
     fn refresh_interval(&self) -> time::Duration {
         self.config.tui.refresh
+    }
+}
+
+/// The configuration's text, empty when the file does not exist yet; a file
+/// that exists and cannot be read is an error, never an empty file.
+fn read_configuration(path: &Path) -> Result<String, OpsError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(OpsError::from(format!(
+            "could not read {}: {e}; nothing was written",
+            path.display()
+        ))),
     }
 }
 
@@ -4242,16 +4403,7 @@ impl FleetOps for NativeOps {
 fn append_host_block(path: &Path, alias: &str, rendered: &str) -> Result<(), OpsError> {
     let _lock =
         StateLock::acquire(path).map_err(|e| format!("could not lock {}: {e}", path.display()))?;
-    let mut current = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(OpsError::from(format!(
-                "could not read {}: {e}; nothing was written",
-                path.display()
-            )));
-        }
-    };
+    let mut current = read_configuration(path)?;
     let header = format!("[hosts.{alias:?}]");
     if current.lines().any(|line| line.trim_end() == header) {
         return Err(OpsError::refused(format!(
@@ -4312,10 +4464,16 @@ mod tests {
         NativeWatchStatus, NativeWatchWorker, PreparedResume, PreparedSync, ResumeRequest,
         SubmitRequest, SyncRequest, SyncWatchData,
     };
+    use crate::ops::{
+        GangWatchSnapshot, GangWatchSpec, Gated, OpsError, OpsErrorKind, SubmitAnswer, WakeRequest,
+        WatchControlRequest, WatchKind, WatchLifecycle, WatchSpec, WatchStartAnswer,
+        WatchStartRequest,
+    };
     use crate::{FleetOps, adapter, ops as spacedeck_tui_ops};
     use spacedeck::audit::{AuditEntry, AuditLog, Face};
     use spacedeck::capability::JobSupport;
-    use spacedeck::job::{JobId, JobStatus};
+    use spacedeck::contract::StreamEvent;
+    use spacedeck::job::{JobId, JobStatus, StateRoot};
     use spacedeck::jobs::{ContextCache, JobClientError, UnreachableCancelHost};
     use spacedeck::ledger::{Ledger, LedgerEntry};
     use spacedeck::manifest::Manifest;
@@ -4324,14 +4482,18 @@ mod tests {
         WatchPolicy,
     };
     use spacedeck::plan::PlanStore;
+    use spacedeck::propose::Proposal;
+    use spacedeck::ring::Ring;
     use spacedeck::run::RunId;
     use spacedeck::schedule::{
         CoordinatedResumeError, DrainReport, JobOutcome, ResumeError, Resumption, SubmitReport,
         SubmittedSubmission,
     };
+    use spacedeck::session::Backend;
     use spacedeck::ssh::{SshConfigFile, SshTransport};
     use spacedeck::statedir::StateLock;
     use spacedeck::sync::{SyncProfile, Transfer};
+    use spacedeck::telemetry::{GpuSample, HostSample};
     use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
     use spacedeck::{fanout, ops, plan, ring, schedule, statedir, telemetry};
     use std::collections::BTreeMap;
@@ -4345,7 +4507,7 @@ mod tests {
     use std::{fs, process, sync, thread, time};
     use tokio::net::TcpListener;
     use tokio::sync::watch;
-    use tokio::time as tokio_time;
+    use tokio::{task, time as tokio_time};
 
     #[test]
     fn ambiguous_resume_diagnostic_keeps_every_run_selector() {
@@ -4969,6 +5131,173 @@ command = ["true"]
             assert!(error.message.contains("may still be running"), "{error}");
             assert!(!error.message.contains("no job"), "{error}");
         }
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[tokio::test]
+    async fn native_cancel_unreachable_path_returns_without_hanging() {
+        let (ops, state) =
+            native_plan_ops_with_transport("cancel-unreachable-bounded", refusing_transport());
+        let request = CancelRequest::new("sd-01JQZ000000000000000000000");
+        let result = tokio_time::timeout(time::Duration::from_secs(3), ops.cancel(&request)).await;
+        let error = result
+            .expect("cancel must resolve instead of leaving its future pending")
+            .expect_err("an unanswered host must fail the cancel");
+        assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[tokio::test]
+    async fn native_cancel_reports_a_confirmed_local_job_as_stopped() {
+        let (ops, state) = native_plan_ops("cancel-completed");
+        let manifest = r#"
+[manifest]
+name = "native-cancel-completed"
+on = "edge"
+
+[job]
+command = ["sleep", "30"]
+"#;
+        let mut request = SubmitRequest::text(manifest, "");
+        request.plan_only = true;
+        let plan = match ops.submit(&request).await.unwrap() {
+            super::super::Gated::Plan(plan) => plan,
+            super::super::Gated::Completed(_) => panic!("plan-only submit executed"),
+        };
+        let mut confirmation = plan.request;
+        confirmation.plan_only = false;
+        confirmation.plan_token = Some(plan.token);
+        let submitted = match ops.submit(&confirmation).await.unwrap() {
+            super::super::Gated::Completed(super::super::SubmitAnswer::Placed(submitted)) => {
+                submitted
+            }
+            other => panic!("local fixture did not place a job: {other:?}"),
+        };
+        let [job] = submitted.running.as_slice() else {
+            panic!("sleep job should still be running: {submitted:?}");
+        };
+
+        let mut request = CancelRequest::new(&job.job_id);
+        request.plan_only = true;
+        let plan = match ops.cancel(&request).await.unwrap() {
+            Gated::Plan(plan) => plan,
+            Gated::Completed(_) => {
+                fs::remove_dir_all(&state).unwrap();
+                panic!("plan-only cancel stopped the job");
+            }
+        };
+        assert!(!plan.token.is_empty());
+        assert!(plan.summary.contains(&job.job_id));
+        let mut request = plan.request;
+        request.plan_only = false;
+        request.plan_token = Some(plan.token);
+        let cancelled = match ops.cancel(&request).await.unwrap() {
+            Gated::Completed(cancelled) => cancelled,
+            Gated::Plan(_) => panic!("approved cancel returned another plan"),
+        };
+        assert!(cancelled.ok, "{cancelled:?}");
+        assert_eq!(cancelled.summary.not_stopped, 0, "{cancelled:?}");
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[tokio::test]
+    async fn native_cancel_does_not_confirm_a_job_with_an_invalid_start_key() {
+        let (ops, state) = native_plan_ops("cancel-indeterminate");
+        let manifest = r#"
+[manifest]
+name = "native-cancel-indeterminate"
+on = "edge"
+
+[job]
+command = ["sleep", "30"]
+"#;
+        let mut request = SubmitRequest::text(manifest, "");
+        request.plan_only = true;
+        let plan = match ops.submit(&request).await.unwrap() {
+            super::super::Gated::Plan(plan) => plan,
+            super::super::Gated::Completed(_) => panic!("plan-only submit executed"),
+        };
+        let mut confirmation = plan.request;
+        confirmation.plan_only = false;
+        confirmation.plan_token = Some(plan.token);
+        let submitted = match ops.submit(&confirmation).await.unwrap() {
+            super::super::Gated::Completed(super::super::SubmitAnswer::Placed(submitted)) => {
+                submitted
+            }
+            other => panic!("local fixture did not place a job: {other:?}"),
+        };
+        let [job] = submitted.running.as_slice() else {
+            panic!("sleep job should still be running: {submitted:?}");
+        };
+        let machine_id = fs::read_to_string("/etc/machine-id").unwrap();
+        let state_root = StateRoot::under(&state.display().to_string(), machine_id.trim());
+        let job_id = JobId::parse(&job.job_id).unwrap();
+        let job_dir = PathBuf::from(state_root.job_dir(&job_id));
+        fs::write(job_dir.join("start_key"), "invalid\n").unwrap();
+
+        let cancelled = match ops.cancel(&CancelRequest::new(&job.job_id)).await.unwrap() {
+            super::super::Gated::Completed(cancelled) => cancelled,
+            super::super::Gated::Plan(_) => panic!("unplanned cancel returned a plan"),
+        };
+        assert!(!cancelled.ok, "{cancelled:?}");
+        assert_eq!(cancelled.summary.not_stopped, 1, "{cancelled:?}");
+
+        let pgid = fs::read_to_string(job_dir.join("pgid")).unwrap();
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", pgid.trim())])
+            .status();
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn native_sync_watch_selects_profile_hosts_and_builds_each_transfer() {
+        let (ops, state) = native_plan_ops("sync-watch-selection");
+        let profile = &ops.config.sync["push"];
+        let spec = SyncWatchSpec {
+            profile: "push".to_owned(),
+            on: None,
+        };
+        let hosts = ops.sync_watch_hosts(&spec, profile).unwrap();
+        assert_eq!(
+            hosts
+                .iter()
+                .map(|host| host.name.as_str())
+                .collect::<Vec<_>>(),
+            ["edge"]
+        );
+
+        let transfers = NativeOps::sync_watch_transfers(&spec, profile, &hosts).unwrap();
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].host, "edge");
+        assert_eq!(transfers[0].destination, "/tmp");
+        assert!(!transfers[0].destination_is_remote);
+        assert!(transfers[0].local.is_some());
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn native_cancel_attempt_is_audited_with_answered_and_unanswered_hosts() {
+        let (mut ops, state) = native_plan_ops("cancel-audit");
+        let audit_path = state.join("audit.jsonl");
+        let audit = AuditLog::at(audit_path.clone());
+        ops.audit = Some(audit.clone());
+        let request = CancelRequest::new("sd-01JQZ000000000000000000000");
+        let prepared = super::CancelPreparation {
+            targets: Vec::new(),
+            unreachable: Vec::new(),
+            unanswered: vec!["silent".to_owned()],
+            names: vec!["edge".to_owned()],
+            summary: "cancel fixture".to_owned(),
+        };
+
+        ops.record_cancel_attempt(&request, &prepared);
+
+        let entries = audit.read(16, &|_| true).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].action, "cancel");
+        assert_eq!(entries[0].on.as_deref(), Some("edge"));
+        assert_eq!(entries[0].hosts, ["edge", "silent"]);
+        assert_eq!(entries[0].argv, [request.job]);
         let _ = fs::remove_dir_all(state);
     }
 
@@ -6289,5 +6618,855 @@ tags = ["no-exec"]
                 .collect::<Vec<_>>(),
             vec!["attached", "detached"]
         );
+    }
+
+    /// The lease reaper ends a watch whose client stopped renewing it: a sync
+    /// watch expires, a gang watch is left unsupervised, and each worker is
+    /// told to stop. A watch that already detached is left as it is.
+    #[tokio::test]
+    async fn the_lease_reaper_expires_an_unrenewed_watch_and_stops_its_worker() {
+        let sync_watch = watch_in(WatchLifecycle::Starting, "reaper-sync");
+        let gang_watch = watch_in(WatchLifecycle::Starting, "reaper-gang");
+        gang_watch.status.lock().unwrap().kind = WatchKind::Gang;
+        let detached = watch_in(WatchLifecycle::Detached, "reaper-detached");
+        let stops = [&sync_watch, &gang_watch, &detached].map(|entry| entry.cancel.subscribe());
+        for entry in [&sync_watch, &gang_watch, &detached] {
+            super::spawn_watch_reaper(&entry.status, entry.cancel.clone());
+        }
+        tokio_time::timeout(time::Duration::from_secs(20), async {
+            while !(*stops[0].borrow() && *stops[1].borrow()) {
+                tokio_time::sleep(time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both expired leases stop their workers");
+
+        assert_eq!(
+            sync_watch.status.lock().unwrap().lifecycle,
+            WatchLifecycle::Expired
+        );
+        assert_eq!(
+            gang_watch.status.lock().unwrap().lifecycle,
+            WatchLifecycle::Unsupervised
+        );
+        let events = sync_watch.status.lock().unwrap().events.snapshot().events;
+        let last = events.last().expect("the expiry is recorded");
+        assert_eq!(last.kind, "lease_expired");
+        assert_eq!(last.text, "client lease expired; operation detached");
+        assert_eq!(
+            detached.status.lock().unwrap().lifecycle,
+            WatchLifecycle::Detached
+        );
+        assert!(
+            !*stops[2].borrow(),
+            "a detached watch has no worker to stop"
+        );
+        assert!(
+            detached
+                .status
+                .lock()
+                .unwrap()
+                .events
+                .snapshot()
+                .events
+                .is_empty()
+        );
+    }
+
+    fn control_of(operation: &str, entry: &NativeWatch) -> WatchControlRequest {
+        WatchControlRequest {
+            operation_id: operation.to_owned(),
+            control_id: entry.control_id.clone(),
+        }
+    }
+
+    /// A heartbeat renews the lease of the watch its control identity owns
+    /// and nothing else: not an unknown operation, not another client's
+    /// watch, and not one that already detached.
+    #[tokio::test]
+    async fn a_heartbeat_renews_only_a_live_lease_its_own_control_holds() {
+        let ops = ops();
+        let live = watch_in(WatchLifecycle::Starting, "beat-live");
+        let renewed_after = Instant::now() + time::Duration::from_secs(10);
+        live.status.lock().unwrap().deadline = renewed_after;
+        let live_control = control_of("op-live", &live);
+        let status = sync::Arc::clone(&live.status);
+        let detached = watch_in(WatchLifecycle::Detached, "beat-detached");
+        let detached_control = control_of("op-detached", &detached);
+        ops.watches.lock().unwrap().extend([
+            ("op-live".to_owned(), live),
+            ("op-detached".to_owned(), detached),
+        ]);
+
+        let beat = ops.watch_heartbeat(&live_control).await.unwrap();
+        assert_eq!(beat.operation_id, "op-live");
+        assert_eq!(beat.lifecycle, WatchLifecycle::Starting);
+        assert_eq!(beat.lease_secs, super::WATCH_LEASE_SECS);
+        assert!(status.lock().unwrap().deadline > renewed_after);
+
+        let mut unknown = live_control.clone();
+        unknown.operation_id = "op-none".to_owned();
+        let missing = ops.watch_heartbeat(&unknown).await.unwrap_err();
+        assert_eq!(missing.kind, OpsErrorKind::NotFound);
+        assert_eq!(missing.message, "watch op-none does not exist");
+
+        let mut foreign = live_control.clone();
+        foreign.operation_id = "op-detached".to_owned();
+        let foreign = ops.watch_heartbeat(&foreign).await.unwrap_err();
+        assert_eq!(foreign.kind, OpsErrorKind::Refused);
+        assert_eq!(
+            foreign.message,
+            "watch control identity does not own this operation"
+        );
+
+        let over = ops.watch_heartbeat(&detached_control).await.unwrap_err();
+        assert_eq!(
+            over.message,
+            "watch lease is no longer active and cannot be revived"
+        );
+    }
+
+    /// A heartbeat that arrives after the deadline cannot revive the lease:
+    /// the watch expires, the expiry is recorded and its worker is stopped.
+    #[tokio::test]
+    async fn a_heartbeat_after_the_deadline_expires_the_lease_and_stops_the_worker() {
+        let ops = ops();
+        // `watch_in` leases until now, so the lease is already due.
+        let late = watch_in(WatchLifecycle::Starting, "beat-late");
+        let control = control_of("op-late", &late);
+        let status = sync::Arc::clone(&late.status);
+        let stop = late.cancel.subscribe();
+        ops.watches
+            .lock()
+            .unwrap()
+            .insert("op-late".to_owned(), late);
+
+        let error = ops.watch_heartbeat(&control).await.unwrap_err();
+
+        assert_eq!(error.kind, OpsErrorKind::Refused);
+        assert_eq!(error.message, "watch lease expired; start a new watch");
+        assert_eq!(status.lock().unwrap().lifecycle, WatchLifecycle::Expired);
+        assert!(*stop.borrow(), "the worker of an expired lease is stopped");
+        let events = status.lock().unwrap().events.snapshot().events;
+        let last = events.last().expect("the expiry is recorded");
+        assert_eq!(last.kind, "lease_expired");
+        assert_eq!(last.text, "watch lease expired");
+    }
+
+    fn push_watch_request(control: &str) -> WatchStartRequest {
+        let mut request = sync_watch_request(control);
+        request.spec = WatchSpec::Sync(SyncWatchSpec {
+            profile: "push".to_owned(),
+            on: None,
+        });
+        request
+    }
+
+    /// A watch plan binds the profile and hosts it names. Confirming it for
+    /// a control identity that already holds that watch spends the plan and
+    /// answers with the watch it has, rather than starting a second worker.
+    #[tokio::test]
+    async fn a_confirmed_watch_plan_is_spent_and_answers_with_the_watch_already_held() {
+        let (ops, state) = native_plan_ops("watch-plan-held");
+        let mut request = push_watch_request("plan-held");
+        request.plan_only = true;
+        let WatchStartAnswer::Planned {
+            plan_token,
+            summary,
+            request: planned,
+            ..
+        } = ops.watch_start(&request).await.unwrap()
+        else {
+            panic!("a plan-only watch start attached a watch");
+        };
+        assert_eq!(
+            summary,
+            "watch sync push profile \"push\" across 1 host(s): edge"
+        );
+        assert!(!planned.plan_only);
+        assert!(ops.watch_plans.lock().unwrap().contains_key(&plan_token));
+        assert!(ops.watches.lock().unwrap().is_empty());
+
+        let mut held = watch_in(WatchLifecycle::Starting, "plan-held");
+        held.request = planned.clone();
+        ops.watches
+            .lock()
+            .unwrap()
+            .insert("op-held".to_owned(), held);
+        let mut confirmation = planned;
+        confirmation.plan_token = Some(plan_token.clone());
+        let WatchStartAnswer::Started(started) = ops.watch_start(&confirmation).await.unwrap()
+        else {
+            panic!("a confirmed watch start returned another plan");
+        };
+        assert_eq!(started.operation_id, "op-held");
+        assert_eq!(started.summary, "sync watch attached");
+        assert!(!ops.watch_plans.lock().unwrap().contains_key(&plan_token));
+        assert_eq!(ops.watches.lock().unwrap().len(), 1);
+
+        let spent = ops.watch_start(&confirmation).await.unwrap_err();
+        assert_eq!(spent.kind, OpsErrorKind::Refused);
+        assert_eq!(spent.message, "unknown, spent or expired watch plan");
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// One control identity owns one set of inputs: starting a different
+    /// watch under it is refused, and no second watch is registered.
+    #[tokio::test]
+    async fn a_control_identity_bound_to_other_inputs_is_refused() {
+        let (ops, state) = native_plan_ops("watch-bound-other");
+        // The held watch is bound to profile `test`; the request asks `push`.
+        ops.watches.lock().unwrap().insert(
+            "op-held".to_owned(),
+            watch_in(WatchLifecycle::Starting, "bound-other"),
+        );
+
+        let error = ops
+            .watch_start(&push_watch_request("bound-other"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind, OpsErrorKind::Refused);
+        assert_eq!(
+            error.message,
+            "watch control identity is already bound to different effective inputs"
+        );
+        assert_eq!(ops.watches.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    fn gang_watch_spec(gang: &str, on: &str) -> GangWatchSpec {
+        GangWatchSpec {
+            gang_id: gang.to_owned(),
+            run_id: None,
+            on: on.to_owned(),
+            interval_secs: 1,
+            grace_secs: 1,
+        }
+    }
+
+    fn gang_watch_plan_request(control: &str, gang: &str, on: &str) -> WatchStartRequest {
+        let mut request = sync_watch_request(control);
+        request.spec = WatchSpec::Gang(gang_watch_spec(gang, on));
+        request.plan_only = true;
+        request
+    }
+
+    fn gang_snapshot(gang: &str) -> GangWatchSnapshot {
+        GangWatchSnapshot {
+            manifest_id: gang.to_owned(),
+            run_id: None,
+            found_on: "edge".to_owned(),
+            members: vec![GangWatchMember {
+                job_id: "job-1".to_owned(),
+                host: "edge".to_owned(),
+                rank: Some(0),
+            }],
+            policy: WatchPolicy::Kill,
+            grace_secs: 1,
+        }
+    }
+
+    /// With a run authority configured, a gang nobody submitted has neither
+    /// a coordinated run nor a legacy record: the watch is refused with the
+    /// fleet's own sentence, and a plan that named a run is told it is gone.
+    #[tokio::test]
+    async fn a_gang_watch_refuses_a_gang_the_fleet_has_no_record_of() {
+        let (ops, state) = native_plan_ops("gang-missing");
+        let request = gang_watch_plan_request("gang-missing", "no-such-gang", "edge");
+
+        let error = ops.watch_start(&request).await.unwrap_err();
+        assert_eq!(error.kind, OpsErrorKind::Refused, "{error}");
+        assert_eq!(
+            error.message,
+            "no stored gang manifest \"no-such-gang\" on the requested hosts"
+        );
+        assert!(ops.watch_plans.lock().unwrap().is_empty());
+
+        let mut approved = gang_snapshot("no-such-gang");
+        approved.run_id = Some(RunId::parse("0".repeat(64)).unwrap());
+        let Err(gone) = ops
+            .prepare_gang_watch(&gang_watch_spec("no-such-gang", "edge"), Some(&approved))
+            .await
+        else {
+            panic!("a plan for a run that no longer exists is refused");
+        };
+        assert_eq!(gone.kind, OpsErrorKind::Refused);
+        assert_eq!(
+            gone.message,
+            "the coordinated gang run from the watch plan no longer exists"
+        );
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// Without a run authority the gang is read from the hosts themselves:
+    /// a set that names no host is said so, and a host that did not answer
+    /// stays a typed transport failure on that host, not a missing gang.
+    #[tokio::test]
+    async fn a_gang_watch_names_an_empty_host_set_and_keeps_an_unanswered_read_typed() {
+        let (ops, state) = native_plan_ops_with_transport("gang-unread", refusing_transport());
+
+        let empty = ops
+            .watch_start(&gang_watch_plan_request("gang-empty", "gang-1", "%nobody"))
+            .await
+            .unwrap_err();
+        assert_eq!(empty.kind, OpsErrorKind::NotFound);
+        assert_eq!(empty.message, "%nobody matched no hosts");
+
+        let unread = ops
+            .watch_start(&gang_watch_plan_request("gang-unread", "gang-1", "edge"))
+            .await
+            .unwrap_err();
+        assert_eq!(unread.kind, OpsErrorKind::Transport, "{unread}");
+        assert_eq!(unread.host.as_deref(), Some("edge"), "{unread}");
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// A snapshot starts a watch only when it is the requested gang with at
+    /// least one member, and the same snapshot the plan approved.
+    #[test]
+    fn a_gang_snapshot_must_be_the_requested_gang_and_the_one_the_plan_approved() {
+        let spec = gang_watch_spec("gang-1", "edge");
+        let snapshot = gang_snapshot("gang-1");
+        assert!(NativeOps::check_gang_snapshot(&spec, &snapshot, None).is_ok());
+        assert!(NativeOps::check_gang_snapshot(&spec, &snapshot, Some(&snapshot)).is_ok());
+
+        let mismatch = "the gang snapshot does not match the requested operation";
+        let other = gang_snapshot("gang-2");
+        let error = NativeOps::check_gang_snapshot(&spec, &other, None).unwrap_err();
+        assert_eq!(error.kind, OpsErrorKind::Refused);
+        assert_eq!(error.message, mismatch);
+        let mut empty = snapshot.clone();
+        empty.members.clear();
+        let error = NativeOps::check_gang_snapshot(&spec, &empty, None).unwrap_err();
+        assert_eq!(error.message, mismatch);
+
+        let mut regrown = snapshot.clone();
+        regrown.members.push(GangWatchMember {
+            job_id: "job-2".to_owned(),
+            host: "edge".to_owned(),
+            rank: Some(1),
+        });
+        let error = NativeOps::check_gang_snapshot(&spec, &regrown, Some(&snapshot)).unwrap_err();
+        assert_eq!(
+            error.message,
+            "gang membership changed after planning; create a new watch plan"
+        );
+    }
+
+    /// A local job still running on the fixture host, placed through the
+    /// plan and its confirmation as the cockpit places one.
+    async fn place_sleeping_job(ops: &NativeOps) -> String {
+        let manifest = r#"
+[manifest]
+name = "native-job-lookup"
+on = "edge"
+
+[job]
+command = ["sleep", "30"]
+"#;
+        let mut request = SubmitRequest::text(manifest, "");
+        request.plan_only = true;
+        let Gated::Plan(plan) = ops.submit(&request).await.unwrap() else {
+            panic!("plan-only submit executed");
+        };
+        let mut confirmation = plan.request;
+        confirmation.plan_only = false;
+        confirmation.plan_token = Some(plan.token);
+        let Gated::Completed(SubmitAnswer::Placed(submitted)) =
+            ops.submit(&confirmation).await.unwrap()
+        else {
+            panic!("the local fixture did not place a job");
+        };
+        submitted.running[0].job_id.clone()
+    }
+
+    async fn stop_job(ops: &NativeOps, job: &str) {
+        let mut request = CancelRequest::new(job);
+        request.plan_only = true;
+        let Gated::Plan(plan) = ops.cancel(&request).await.unwrap() else {
+            panic!("plan-only cancel stopped the job");
+        };
+        let mut request = plan.request;
+        request.plan_only = false;
+        request.plan_token = Some(plan.token);
+        let Gated::Completed(cancelled) = ops.cancel(&request).await.unwrap() else {
+            panic!("approved cancel returned another plan");
+        };
+        assert!(cancelled.ok, "{cancelled:?}");
+    }
+
+    /// A job is looked up across the fleet once; the host it was found on
+    /// is remembered, and the detail pane reads the job from that host.
+    #[tokio::test]
+    async fn a_placed_job_is_found_on_its_host_and_its_placement_remembered() {
+        let (ops, state) = native_plan_ops("job-lookup-found");
+        let job = place_sleeping_job(&ops).await;
+        let id = JobId::parse(&job).unwrap();
+        ops.job_hosts.lock().unwrap().remove(&id);
+
+        let found = ops.host_of(&id).await.map(|host| host.name.clone());
+        let remembered = ops.job_hosts.lock().unwrap().hosts.get(&id).cloned();
+        let detail = ops.job_detail(&job).await;
+        stop_job(&ops, &job).await;
+
+        assert_eq!(found.unwrap(), "edge");
+        assert_eq!(remembered.as_deref(), Some("edge"));
+        let detail = detail.unwrap();
+        assert_eq!(detail.id, job);
+        assert_eq!(detail.host, "edge");
+        assert_eq!(detail.manifest.as_deref(), Some("native-job-lookup"));
+        let labels: Vec<&str> = detail
+            .extra
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect();
+        assert_eq!(labels[..2], ["owner", "submitted"], "{labels:?}");
+        assert!(!labels.contains(&"rank"), "{labels:?}");
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// A job no host holds is not found, and a remembered placement on a
+    /// host that has left the inventory is forgotten rather than trusted.
+    #[tokio::test]
+    async fn a_job_no_host_holds_is_not_found_and_a_stale_placement_is_forgotten() {
+        let (ops, state) = native_plan_ops("job-lookup-missing");
+        let id = JobId::mint();
+        ops.job_hosts
+            .lock()
+            .unwrap()
+            .insert(id.clone(), "retired".to_owned());
+
+        let Err(error) = ops.host_of(&id).await else {
+            panic!("no host holds the job");
+        };
+
+        assert_eq!(error.kind, OpsErrorKind::NotFound, "{error}");
+        assert_eq!(error.message, format!("no job {id} on any host"));
+        assert!(!ops.job_hosts.lock().unwrap().hosts.contains_key(&id));
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// A lookup no host answered is a transport failure on that host: the
+    /// job may well exist, so it is not reported as missing.
+    #[tokio::test]
+    async fn a_job_lookup_no_host_answered_is_unavailable_rather_than_missing() {
+        let (ops, state) =
+            native_plan_ops_with_transport("job-lookup-unread", refusing_transport());
+        let id = JobId::mint();
+
+        let Err(error) = ops.host_of(&id).await else {
+            panic!("the only host is down");
+        };
+
+        assert_eq!(error.kind, OpsErrorKind::Transport, "{error}");
+        assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
+        assert!(ops.job_hosts.lock().unwrap().hosts.is_empty());
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// A peek through a named multiplexer refuses a host outside the
+    /// inventory before any connection, and names the host it could not
+    /// reach.
+    #[tokio::test]
+    async fn a_backend_peek_names_an_unknown_host_and_one_it_could_not_reach() {
+        let (ops, state) = native_plan_ops_with_transport("peek-backend", refusing_transport());
+
+        let unknown = ops
+            .peek_for_backend("ghost", "main", Backend::Tmux)
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.kind, OpsErrorKind::NotFound);
+        assert_eq!(unknown.message, "ghost is not in the inventory");
+        assert_eq!(unknown.host.as_deref(), Some("ghost"));
+
+        let unreachable = ops
+            .peek_for_backend("edge", "main", Backend::Tmux)
+            .await
+            .unwrap_err();
+        assert_eq!(unreachable.kind, OpsErrorKind::Transport, "{unreachable}");
+        assert_eq!(unreachable.host.as_deref(), Some("edge"), "{unreachable}");
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// The idle column counts, per host, the GPUs whose recent samples all
+    /// sat at or under the idle threshold; with the ring off it is blank.
+    #[tokio::test]
+    async fn idle_gpus_count_the_quiet_gpus_the_ring_holds_for_each_host() {
+        let (mut ops, state) = native_plan_ops("idle-gpus");
+        ops.ring = None;
+        assert_eq!(ops.idle_gpus().await.unwrap(), BTreeMap::new());
+
+        let ring = Ring::at(state.join("ring"), 4);
+        let gpu = |index, utilization_pct| GpuSample {
+            index,
+            name: "NVIDIA A100".to_owned(),
+            memory_total_mb: None,
+            memory_used_mb: None,
+            memory: None,
+            utilization_pct,
+            utilization_unknown: false,
+            temperature_c: 40,
+            temperature_unknown: false,
+            uuid: None,
+        };
+        ring.record(&HostSample {
+            host: "edge".to_owned(),
+            reachable: true,
+            gpus: vec![gpu(0, 0), gpu(1, 97)],
+            ..HostSample::default()
+        })
+        .unwrap();
+        ops.ring = Some(ring);
+
+        assert_eq!(
+            ops.idle_gpus().await.unwrap(),
+            BTreeMap::from([("edge".to_owned(), 1)])
+        );
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// The Run view's live run streams the host's output and its end, and
+    /// leaves the same audit record a one-shot run leaves; a host set the
+    /// inventory does not have is refused before anything starts.
+    #[tokio::test]
+    async fn a_live_run_streams_its_host_and_is_audited_once() {
+        let (mut ops, state) = native_plan_ops("live-run");
+        let audit = AuditLog::at(state.join("audit.jsonl"));
+        ops.audit = Some(audit.clone());
+        let command = ["echo".to_owned(), "live-run-line".to_owned()];
+
+        let refused = ops.run_live("ghost", &command, None, &[]).unwrap_err();
+        assert!(refused.contains("ghost"), "{refused}");
+
+        let events = ops
+            .run_live("edge", &command, None, &[])
+            .expect("the local host accepts the run")
+            .expect("the native face streams a run");
+        // The channel closes when the run's task ends, after its audit record.
+        let drain = task::spawn_blocking(move || events.iter().collect::<Vec<_>>());
+        let seen = tokio_time::timeout(time::Duration::from_secs(60), drain)
+            .await
+            .expect("the run ends")
+            .unwrap();
+
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                StreamEvent::Line { host, text, .. } if host == "edge" && text == "live-run-line"
+            )),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                StreamEvent::HostDone { host, exit: Some(0), .. } if host == "edge"
+            )),
+            "{seen:?}"
+        );
+        let entries = audit.read(16, &|_| true).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].action, "run");
+        assert_eq!(entries[0].on.as_deref(), Some("edge"));
+        assert_eq!(entries[0].hosts, ["edge"]);
+        assert_eq!(entries[0].argv, command);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// A cockpit over one host that can be woken and one that cannot, with
+    /// a private plan store and no audit trail.
+    fn wake_ops(label: &str) -> (NativeOps, PathBuf) {
+        let state = spacedeck_test_support::scratch_root().join(format!(
+            "spacedeck-tui-native-wake-{}-{label}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&state);
+        let (config, inventory) =
+            Inventory::from_toml("[hosts.edge]\nmac = \"aa:bb:cc:dd:ee:ff\"\n[hosts.nas]\n")
+                .unwrap();
+        let transport = SshTransport::new(SshConfigFile::default(), "nobody".to_owned());
+        let mut ops = NativeOps::try_new_with_ledger(config, inventory, transport, None).unwrap();
+        ops.plans = Some(PlanStore::at(&state));
+        ops.audit = None;
+        (ops, state)
+    }
+
+    /// A wake is planned for a host a packet can be built for. Every
+    /// refusal below is decided before a packet exists: a host outside the
+    /// inventory, a plan request carrying a token, a token the store never
+    /// minted, and a host with no `mac`.
+    #[tokio::test]
+    async fn a_wake_is_planned_for_a_host_with_a_mac_and_refused_before_any_packet_otherwise() {
+        let (ops, state) = wake_ops("plan");
+
+        let unknown = ops.wake(&WakeRequest::new("ghost")).await.unwrap_err();
+        assert_eq!(unknown.kind, OpsErrorKind::NotFound);
+        assert_eq!(unknown.message, "ghost is not in the inventory");
+        assert_eq!(unknown.host.as_deref(), Some("ghost"));
+
+        let mut request = WakeRequest::new("edge");
+        request.plan_only = true;
+        let Gated::Plan(plan) = ops.wake(&request).await.unwrap() else {
+            panic!("a plan-only wake sent a packet");
+        };
+        assert_eq!(plan.action, "wake");
+        assert_eq!(plan.summary, "wake host edge");
+        assert_eq!(plan.hosts, ["edge"]);
+
+        request.plan_token = Some(plan.token);
+        let both = ops.wake(&request).await.unwrap_err();
+        assert_eq!(both.kind, OpsErrorKind::Refused);
+        assert_eq!(
+            both.message,
+            "a wake plan request cannot also consume a plan token"
+        );
+
+        let mut forged = WakeRequest::new("edge");
+        forged.plan_token = Some("not-a-minted-plan-token".to_owned());
+        let forged = ops.wake(&forged).await.unwrap_err();
+        assert_eq!(forged.kind, OpsErrorKind::Refused, "{forged}");
+
+        let bare = ops.wake(&WakeRequest::new("nas")).await.unwrap_err();
+        assert!(bare.message.contains("mac"), "{bare}");
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// What the local broadcast reported becomes the wake's answer: the
+    /// packet that left, the send that failed on its host, or nothing sent.
+    #[test]
+    fn a_wake_answer_reports_the_packet_sent_the_failed_send_and_nothing_to_send() {
+        let sent = [("edge".to_owned(), None)];
+        let Gated::Completed(woken) = super::wake_answer("edge", &sent).unwrap() else {
+            panic!("a sent packet is a completed wake");
+        };
+        assert!(woken.ok);
+        assert_eq!(woken.sent.len(), 1);
+        assert_eq!(woken.sent[0].host, "edge");
+        assert!(woken.sent[0].sent);
+        assert_eq!((woken.summary.total, woken.summary.ok), (1, 1));
+
+        let failed = [("edge".to_owned(), Some("network is down".to_owned()))];
+        let failed = super::wake_answer("edge", &failed).unwrap_err();
+        assert_eq!(failed.kind, OpsErrorKind::Transport);
+        assert_eq!(failed.message, "edge: network is down");
+        assert_eq!(failed.host.as_deref(), Some("edge"));
+        assert!(!failed.retryable);
+
+        let nothing = super::wake_answer("edge", &[]).unwrap_err();
+        assert_eq!(nothing.kind, OpsErrorKind::Transport);
+        assert_eq!(nothing.message, "edge: nothing to send");
+        assert_eq!(nothing.host.as_deref(), Some("edge"));
+    }
+
+    /// A submit's plan flag, plan token and run ID come together or not at
+    /// all; each mismatch is refused with its own sentence before anything
+    /// is prepared.
+    #[tokio::test]
+    async fn a_native_submit_refuses_plan_fields_that_do_not_belong_together() {
+        let (ops, state) = native_plan_ops("submit-fields");
+
+        let mut both = SubmitRequest::text(PLAN_MANIFEST, "");
+        both.plan_only = true;
+        both.plan_token = Some("token".to_owned());
+        let both = ops.submit(&both).await.unwrap_err();
+        assert_eq!(both.kind, OpsErrorKind::Refused);
+        assert_eq!(
+            both.message,
+            "a submit plan request cannot also consume a plan token"
+        );
+
+        let mut run_only = SubmitRequest::text(PLAN_MANIFEST, "");
+        run_only.run_id = Some("0".repeat(64));
+        let run_only = ops.submit(&run_only).await.unwrap_err();
+        assert_eq!(
+            run_only.message,
+            "a submit run ID is accepted only while confirming its plan"
+        );
+
+        let mut token_only = SubmitRequest::text(PLAN_MANIFEST, "");
+        token_only.plan_token = Some("token".to_owned());
+        let token_only = ops.submit(&token_only).await.unwrap_err();
+        assert_eq!(
+            token_only.message,
+            "the coordinated run ID from the submit plan is required for confirmation"
+        );
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// Authorizing a prepared submit checks the confirmation again at the
+    /// point of use: a run ID without its token, a token without its run
+    /// ID, a run ID that is not one, and a token no plan minted are each
+    /// refused before anything is placed.
+    #[tokio::test]
+    async fn authorizing_a_prepared_submit_refuses_a_confirmation_no_plan_backs() {
+        let (ops, state) = native_plan_ops("authorize-submit");
+        let request = SubmitRequest::text(PLAN_MANIFEST, "");
+        let mut prepared = ops.prepare_submit(&request).await.unwrap();
+        let refusal = |result: Result<_, OpsError>| -> OpsError {
+            let Err(error) = result else {
+                panic!("the confirmation is refused");
+            };
+            error
+        };
+
+        prepared.request.run_id = Some("0".repeat(64));
+        let error = refusal(ops.authorize_submit(&prepared).await);
+        assert_eq!(
+            error.message,
+            "a submit run ID is accepted only while confirming its plan"
+        );
+
+        prepared.request.run_id = None;
+        prepared.request.plan_token = Some("token".to_owned());
+        let error = refusal(ops.authorize_submit(&prepared).await);
+        assert_eq!(
+            error.message,
+            "the coordinated run ID from the submit plan is required for confirmation"
+        );
+
+        prepared.request.run_id = Some("not-a-run-id".to_owned());
+        let error = refusal(ops.authorize_submit(&prepared).await);
+        assert_eq!(error.kind, OpsErrorKind::Refused, "{error}");
+
+        prepared.request.run_id = Some("0".repeat(64));
+        let error = refusal(ops.authorize_submit(&prepared).await);
+        assert_eq!(error.kind, OpsErrorKind::Refused, "{error}");
+        assert_eq!(
+            error.message,
+            "plan token is unknown, already used, or revoked"
+        );
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// An accepted proposal is appended to the configuration and the grant
+    /// is recorded; one that would only be written commented out is refused
+    /// and the file is left as it was.
+    #[test]
+    fn an_accepted_host_proposal_is_appended_and_recorded_and_a_commented_one_refused() {
+        let path = scratch_config("append-proposed");
+        let (mut ops, state) = native_plan_ops("append-proposed");
+        let audit = AuditLog::at(state.join("audit.jsonl"));
+        ops.audit = Some(audit.clone());
+        let ssh = path.with_file_name("ssh-config");
+        fs::write(&ssh, "Host pi\n  HostName 192.0.2.50\n").unwrap();
+        let proposal = super::proposal_for(SshConfigFile::load_lenient(&ssh).ok(), "pi").unwrap();
+
+        let message = ops.append_proposed_host(&path, "pi", &proposal).unwrap();
+
+        assert_eq!(
+            message,
+            format!(
+                "pi added to {} — restart the cockpit to load it",
+                path.display()
+            )
+        );
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("[hosts.\"pi\"]"), "{written}");
+        let entries = audit.read(16, &|_| true).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].action, "config add-host");
+        assert_eq!(entries[0].hosts, ["pi"]);
+        assert_eq!(
+            entries[0].argv,
+            ["pi".to_owned(), path.display().to_string()]
+        );
+
+        let commented = Proposal {
+            rendered: "# [hosts.\"odd\"]\n".to_owned(),
+            accepted: 0,
+            skipped: 1,
+        };
+        let error = ops
+            .append_proposed_host(&path, "odd", &commented)
+            .unwrap_err();
+        assert_eq!(error.kind, OpsErrorKind::Refused);
+        assert_eq!(
+            error.message,
+            "odd is not something to add unreviewed; edit the file by hand"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
+        assert_eq!(audit.read(16, &|_| true).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// Adding a host needs a configuration file to write to and an alias
+    /// the account's SSH configuration names. The alias here is one no SSH
+    /// configuration names, so the refusal holds whichever account's file
+    /// is read, and nothing is written or offered.
+    #[tokio::test]
+    async fn adding_a_host_needs_a_configuration_file_and_an_alias_ssh_knows() {
+        let (mut ops, state) = native_plan_ops("write-host");
+        let alias = "spacedeck-fixture-alias-no-ssh-config-names";
+
+        let unwritable = ops.write_host(alias).await.unwrap_err();
+        assert_eq!(unwritable.kind, OpsErrorKind::NotFound);
+        assert_eq!(unwritable.message, "no configuration file to write to");
+
+        let path = scratch_config("write-host");
+        ops.config_path = Some(path.clone());
+        let unknown = ops.write_host(alias).await.unwrap_err();
+        assert!(unknown.message.contains("~/.ssh/config"), "{unknown}");
+        assert!(!path.exists(), "a refused host must not create the file");
+        assert!(!ops.candidate_hosts().contains(&alias.to_owned()));
+        let _ = fs::remove_dir_all(state);
+    }
+
+    /// A manifest with only legacy state cannot be placed again: the
+    /// refusal says the record is inspection-only.
+    #[test]
+    fn a_resume_from_legacy_state_is_refused_as_inspection_only() {
+        let error = super::resume_error(&ResumeError::LegacyPlacementRefused {
+            name: "matrix".to_owned(),
+        });
+
+        assert_eq!(error.kind, OpsErrorKind::Refused);
+        assert_eq!(
+            error.message,
+            "manifest \"matrix\" has no coordinated run record; legacy state is \
+             inspection-only and cannot authorize placement"
+        );
+    }
+
+    /// A resume that could not read a host names it, keeps the transport's
+    /// retry verdict and says nothing was started twice; any other failure
+    /// keeps the sentence the core already wrote for it.
+    #[test]
+    fn a_resume_with_an_unread_host_names_it_and_other_failures_keep_their_sentence() {
+        let unread = ResumeError::Unreachable {
+            name: "matrix".to_owned(),
+            hosts: vec!["edge".to_owned()],
+            source: JobClientError::Transport(TransportError::Unreachable {
+                host: "edge".to_owned(),
+                message: "connection refused".to_owned(),
+            }),
+            retryable: Some(true),
+        };
+        let error = super::resume_error(&unread);
+        assert_eq!(error.kind, OpsErrorKind::Transport, "{error}");
+        assert!(error.retryable, "{error}");
+        assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
+        assert!(
+            error
+                .message
+                .starts_with("resume \"matrix\" refused: 1 host(s) could not be read (edge)"),
+            "{error}"
+        );
+        assert!(
+            error.message.contains("nothing was started twice"),
+            "{error}"
+        );
+        assert!(
+            error
+                .message
+                .contains("`spacedeck resume matrix --on <set>`"),
+            "{error}"
+        );
+
+        let missing = ResumeError::NotStored {
+            name: "matrix".to_owned(),
+        };
+        let error = super::resume_error(&missing);
+        assert_eq!(error.message, "no stored manifest \"matrix\" on any host");
+        assert_eq!(error.host, None);
     }
 }

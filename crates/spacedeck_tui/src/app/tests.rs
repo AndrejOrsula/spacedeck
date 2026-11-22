@@ -385,6 +385,43 @@ fn selection_identity_tracks_only_the_active_rows_cursor() {
 }
 
 #[test]
+fn selection_identity_captures_each_active_view_and_shared_state() {
+    let mut app = App::new(Vec::new());
+    app.filter = "needle".to_owned();
+    app.input = Some(Input {
+        kind: InputKind::Run(RunField::Command),
+        buffer: "hostname".to_owned(),
+    });
+    app.overlay = Overlay::Help;
+    let identity = app.selection_identity();
+    assert_eq!(identity.view, View::Fleet);
+    assert_eq!(identity.filter, "needle");
+    assert_eq!(identity.input, app.input);
+    assert_eq!(identity.overlay, super::OverlayKind::Help);
+
+    for (view, set_active_cursor) in [
+        (
+            View::Fleet,
+            Box::new(|app: &mut App| app.host_cursor = 3) as Box<dyn Fn(&mut App)>,
+        ),
+        (View::Jobs, Box::new(|app: &mut App| app.job_cursor = 3)),
+        (View::Logs, Box::new(|app: &mut App| app.log_stderr = true)),
+        (View::Run, Box::new(|app: &mut App| app.result_cursor = 3)),
+        (View::Sync, Box::new(|app: &mut App| app.profile_cursor = 3)),
+        (
+            View::Sessions,
+            Box::new(|app: &mut App| app.session_cursor = 3),
+        ),
+        (View::Config, Box::new(|app: &mut App| app.config_pane = 3)),
+    ] {
+        app.view = view;
+        let before = app.selection_identity();
+        set_active_cursor(&mut app);
+        assert_ne!(app.selection_identity(), before, "{view:?}");
+    }
+}
+
+#[test]
 fn browser_environment_debug_redacts_form_and_effect_values() {
     let mut app = App::new(Vec::new());
     app.face = Face::Browser;
@@ -520,6 +557,171 @@ fn browser_environment_debug_redacts_cwd_and_inline_submit() {
             assert!(!debug.contains(private), "{debug}");
         }
     }
+}
+
+/// A field-less effect prints as its bare name, which is what a failed
+/// assertion or a debug line shows for the request the cockpit asked for.
+#[test]
+fn effect_debug_names_every_field_less_effect() {
+    for (effect, name) in [
+        (Effect::None, "None"),
+        (Effect::Quit, "Quit"),
+        (Effect::RefreshFleet, "RefreshFleet"),
+        (Effect::RefreshJobs, "RefreshJobs"),
+        (Effect::RefreshSessions, "RefreshSessions"),
+        (Effect::FetchLogs, "FetchLogs"),
+        (Effect::FreeSlots, "FreeSlots"),
+        (Effect::IdleGpus, "IdleGpus"),
+        (Effect::Ledger, "Ledger"),
+        (Effect::Checks, "Checks"),
+        (Effect::History, "History"),
+        (Effect::WatchHeartbeat, "WatchHeartbeat"),
+        (Effect::WatchStatus, "WatchStatus"),
+        (Effect::WatchStop, "WatchStop"),
+        (Effect::Plans, "Plans"),
+    ] {
+        assert_eq!(format!("{effect:?}"), name);
+    }
+}
+
+/// An effect that names one job, host or alias prints that name: none of
+/// them is private, and it is the only thing that tells two apart.
+#[test]
+fn effect_debug_prints_the_job_host_or_alias_an_effect_names() {
+    let name = || "queue3".to_owned();
+    for (effect, text) in [
+        (Effect::Cancel { job: name() }, "Cancel { job: \"queue3\" }"),
+        (Effect::Ping { host: name() }, "Ping { host: \"queue3\" }"),
+        (Effect::Wake { host: name() }, "Wake { host: \"queue3\" }"),
+        (
+            Effect::HostDetail { host: name() },
+            "HostDetail { host: \"queue3\" }",
+        ),
+        (
+            Effect::JobDetail { job: name() },
+            "JobDetail { job: \"queue3\" }",
+        ),
+        (
+            Effect::ProposeHost { alias: name() },
+            "ProposeHost { alias: \"queue3\" }",
+        ),
+        (
+            Effect::WriteHost { alias: name() },
+            "WriteHost { alias: \"queue3\" }",
+        ),
+    ] {
+        assert_eq!(format!("{effect:?}"), text);
+    }
+}
+
+/// The effects with nothing private print every field as it is, a nested
+/// confirmation included.
+#[test]
+fn effect_debug_prints_plain_fields_as_they_are() {
+    for (effect, text) in [
+        (
+            Effect::Exec {
+                what: ExecTarget::Shell {
+                    host: "edge".to_owned(),
+                },
+                how: Placement::Tab,
+            },
+            "Exec { what: Shell { host: \"edge\" }, how: Tab }",
+        ),
+        (
+            Effect::Confirm {
+                plan: "wake edge".to_owned(),
+                then: Box::new(Effect::Wake {
+                    host: "edge".to_owned(),
+                }),
+            },
+            "Confirm { plan: \"wake edge\", then: Wake { host: \"edge\" } }",
+        ),
+        (Effect::Yank("job-7".to_owned()), "Yank(\"job-7\")"),
+        (
+            Effect::Sync {
+                profile: "code".to_owned(),
+                on: Some("%queue".to_owned()),
+                plan: true,
+            },
+            "Sync { profile: \"code\", on: Some(\"%queue\"), plan: true }",
+        ),
+        (
+            Effect::WatchStart {
+                profile: "code".to_owned(),
+                on: None,
+                plan: false,
+            },
+            "WatchStart { profile: \"code\", on: None, plan: false }",
+        ),
+        (
+            Effect::WatchGangStart {
+                gang_id: "gang-1".to_owned(),
+                run_id: Some("run-2".to_owned()),
+                on: "@all".to_owned(),
+                plan: true,
+            },
+            "WatchGangStart { gang_id: \"gang-1\", run_id: Some(\"run-2\"), on: \"@all\", plan: true }",
+        ),
+    ] {
+        assert_eq!(format!("{effect:?}"), text);
+    }
+}
+
+/// The effects that launch work show where and what, and never the manifest,
+/// the tokens, the working directory or an environment value.
+#[test]
+fn effect_debug_keeps_the_public_fields_of_a_launch_beside_the_redactions() {
+    let run = Effect::Run {
+        host_set: "@all".to_owned(),
+        command: vec!["true".to_owned()],
+        cwd: Some("/private".to_owned()),
+        env: vec!["TOKEN=secret".to_owned(), "NAME".to_owned()],
+    };
+    assert_eq!(
+        format!("{run:?}"),
+        "Run { host_set: \"@all\", command: [\"true\"], cwd: Some(\"[redacted]\"), \
+         env: [\"TOKEN=[redacted]\", \"NAME\"] }"
+    );
+    let confirm_run = Effect::ConfirmRun {
+        host_set: "@all".to_owned(),
+        command: vec!["true".to_owned()],
+        cwd: None,
+        env: Vec::new(),
+        plan_token: "plan-token".to_owned(),
+    };
+    assert_eq!(
+        format!("{confirm_run:?}"),
+        "ConfirmRun { host_set: \"@all\", command: [\"true\"], cwd: None, env: [], \
+         plan_token: \"[redacted]\" }"
+    );
+    let submit = Effect::Submit {
+        manifest: "[env]".to_owned(),
+        token: "submission-token".to_owned(),
+        on: Some("%queue".to_owned()),
+        plan: true,
+    };
+    assert_eq!(
+        format!("{submit:?}"),
+        "Submit { manifest: \"[redacted]\", token: \"[redacted]\", on: Some(\"%queue\"), \
+         plan: true }"
+    );
+    let resume = Effect::Resume {
+        manifest: "sweep.toml".to_owned(),
+        run_id: Some("run-2".to_owned()),
+        on: None,
+    };
+    assert_eq!(
+        format!("{resume:?}"),
+        "Resume { manifest: \"sweep.toml\", run_id: Some(\"run-2\"), on: None }"
+    );
+    let revoke = Effect::RevokePlan {
+        token: "plan-token".to_owned(),
+    };
+    assert_eq!(
+        format!("{revoke:?}"),
+        "RevokePlan { token: \"[redacted]\" }"
+    );
 }
 
 #[test]
@@ -912,6 +1114,33 @@ fn submit_picker_edits_invalidate_an_old_preview() {
     assert!(app.submit_plan_lines.is_empty());
     assert!(app.submit_plan_token.is_none());
     assert!(app.pending_plan.is_none());
+}
+
+#[test]
+fn submit_picker_supports_up_token_and_guarded_inline_edit_keys() {
+    let mut app = app();
+    app.overlay = Overlay::Submit;
+    app.manifests = vec!["a.toml".to_owned(), "b.toml".to_owned()];
+    app.manifest_cursor = 1;
+    assert_eq!(app.on_key(Key::Up), Effect::None);
+    assert_eq!(app.manifest_cursor, 0);
+
+    app.on_key(Key::Char('t'));
+    assert_eq!(
+        app.input.as_ref().map(|input| input.kind.clone()),
+        Some(InputKind::SubmitToken)
+    );
+    app.input = None;
+
+    app.submit_text_mode = false;
+    assert_eq!(app.on_key(Key::Char('i')), Effect::None);
+    assert!(app.input.is_none(), "inline editor opened in file mode");
+    app.submit_text_mode = true;
+    app.on_key(Key::Char('i'));
+    assert_eq!(
+        app.input.as_ref().map(|input| input.kind.clone()),
+        Some(InputKind::SubmitText)
+    );
 }
 
 #[test]
@@ -1916,6 +2145,18 @@ fn run_command_line_preserves_cli_argv_fields() {
             env: Vec::new(),
         }
     );
+    assert!(
+        parse("run @one @two -- true").is_err(),
+        "multiple shorthand hosts"
+    );
+    assert!(
+        parse("run --on @one @two -- true").is_err(),
+        "explicit host plus positional"
+    );
+    assert_eq!(
+        parse("run --unsupported -- true").unwrap_err(),
+        "run option --unsupported is unavailable in the cockpit"
+    );
     // `--on` defaults the way the CLI's does.
     assert_eq!(
         parse("run -- df -h").unwrap(),
@@ -1939,6 +2180,12 @@ fn the_command_line_reaches_the_same_seam_the_cli_verb_does() {
     let parse = parse_command_line;
     assert_eq!(parse("status").unwrap(), Effect::RefreshFleet);
     assert_eq!(parse("jobs").unwrap(), Effect::RefreshJobs);
+    assert_eq!(parse("gpus").unwrap(), Effect::RefreshFleet);
+    assert_eq!(parse("sessions").unwrap(), Effect::RefreshSessions);
+    assert_eq!(parse("history").unwrap(), Effect::History);
+    assert_eq!(parse("config").unwrap(), Effect::Plans);
+    assert_eq!(parse("plans").unwrap(), Effect::Plans);
+    assert_eq!(parse("ping").unwrap(), Effect::RefreshFleet);
     assert_eq!(
         parse("ping nova").unwrap(),
         Effect::Ping {
@@ -2002,6 +2249,18 @@ fn the_command_line_reaches_the_same_seam_the_cli_verb_does() {
         parse("cancel sd-01M1HCZPRJTK0RXK0JM3BKNJQ0").unwrap(),
         Effect::Confirm { .. }
     ));
+    assert_eq!(
+        parse("job sd-01M1HCZPRJTK0RXK0JM3BKNJQ0").unwrap(),
+        Effect::JobDetail {
+            job: "sd-01M1HCZPRJTK0RXK0JM3BKNJQ0".to_owned()
+        }
+    );
+    assert!(parse("job").unwrap_err().contains("job needs an id"));
+    assert!(
+        parse("cancel")
+            .unwrap_err()
+            .contains("cancel needs a job id")
+    );
 
     // Refused by name rather than accepted and ignored.
     assert!(parse("frobnicate").is_err());
@@ -2776,6 +3035,103 @@ fn a_rotated_log_draws_a_divider_rather_than_splicing() {
     assert!(app.status.contains("trimmed"), "{}", app.status);
 }
 
+fn chunk(text: &str, next_offset: u64, generation: u64) -> LogChunk {
+    LogChunk {
+        text: text.to_owned(),
+        next_offset,
+        generation,
+    }
+}
+
+const RESET_DIVIDER: &str = "the log was trimmed or the job relaunched";
+
+#[test]
+fn a_log_whose_offset_goes_back_starts_over_behind_a_divider() {
+    let mut app = app();
+    app.absorb_logs(&chunk("abc\n", 4, 0));
+    app.absorb_logs(&chunk("xy\n", 3, 0));
+    assert!(
+        app.log_text.contains(RESET_DIVIDER),
+        "{}",
+        app.log_text.as_str()
+    );
+    assert!(app.log_text.ends_with("xy\n"));
+    assert!(!app.log_text.contains("abc"));
+    assert_eq!(app.log_offset, 3);
+}
+
+#[test]
+fn a_replayed_log_chunk_is_ignored_rather_than_shown_twice() {
+    let mut app = app();
+    app.absorb_logs(&chunk("a\n", 2, 0));
+    app.absorb_logs(&chunk("a\n", 2, 0));
+    assert_eq!(app.log_text, "a\n");
+    assert_eq!(app.log_offset, 2);
+    assert!(app.status.contains("duplicate log chunk"), "{}", app.status);
+}
+
+#[test]
+fn the_first_log_of_a_later_generation_has_no_divider() {
+    let mut app = app();
+    app.absorb_logs(&chunk("start\n", 6, 3));
+    assert_eq!(app.log_text, "start\n");
+}
+
+#[test]
+fn an_empty_earlier_generation_still_counts_as_previous_state() {
+    let mut app = app();
+    app.absorb_logs(&chunk("", 0, 1));
+    assert_eq!(app.log_text, "");
+    app.absorb_logs(&chunk("next\n", 5, 2));
+    assert!(
+        app.log_text.contains(RESET_DIVIDER),
+        "{}",
+        app.log_text.as_str()
+    );
+}
+
+#[test]
+fn an_advanced_offset_without_text_still_counts_as_previous_state() {
+    let mut app = app();
+    app.absorb_logs(&chunk("", 4, 0));
+    assert_eq!(app.log_text, "");
+    app.absorb_logs(&chunk("new\n", 4, 1));
+    assert!(
+        app.log_text.contains(RESET_DIVIDER),
+        "{}",
+        app.log_text.as_str()
+    );
+}
+
+#[test]
+fn shown_text_alone_counts_as_previous_state() {
+    let mut app = app();
+    app.absorb_logs(&chunk("a\n", 2, 0));
+    // Back to offset zero: the text restarts as the divider alone.
+    app.absorb_logs(&chunk("", 0, 0));
+    assert_eq!(app.log_offset, 0);
+    app.absorb_logs(&chunk("b\n", 2, 1));
+    assert!(
+        app.log_text.contains(RESET_DIVIDER),
+        "{}",
+        app.log_text.as_str()
+    );
+    assert!(app.log_text.ends_with("b\n"));
+}
+
+/// An idle redraw of a searched log costs nothing, also after the text
+/// started over: the cache must remember the restarted buffer it scanned.
+#[test]
+fn an_unchanged_search_after_a_restart_scans_nothing() {
+    let mut buffer = LogBuffer::from("old error\n");
+    buffer.clear();
+    buffer.push_str("error one\nfine\nerror two\n");
+    assert_eq!(buffer.with_matches("error", <[usize]>::to_vec), [0, 2]);
+    let before = buffer.touched();
+    assert_eq!(buffer.with_matches("error", <[usize]>::to_vec), [0, 2]);
+    assert_eq!(buffer.touched(), before, "an unchanged search rescanned");
+}
+
 /// The line index and the cached search agree with recomputing from
 /// scratch, however the text arrived.
 ///
@@ -3345,6 +3701,41 @@ fn in_flight_live_drain_matches_sequential_event_absorption() {
 }
 
 #[test]
+fn live_stream_summary_and_disconnect_have_distinct_completion_outcomes() {
+    use spacedeck::contract::{StreamEvent, Summary};
+
+    let mut completed = App::new(Vec::new());
+    let (sender, receiver) = mpsc::channel();
+    completed.begin_live_run(receiver);
+    sender
+        .send(StreamEvent::summary(Summary::default()))
+        .unwrap();
+    drop(sender);
+    completed.drain_live();
+    assert!(completed.live.is_none());
+    assert!(
+        completed.failure.is_none(),
+        "a summary is successful completion"
+    );
+
+    let mut disconnected = App::new(Vec::new());
+    let (sender, receiver) = mpsc::channel();
+    disconnected.begin_live_run(receiver);
+    drop(sender);
+    disconnected.drain_live();
+    assert!(disconnected.live.is_none());
+    assert!(
+        disconnected.failure.is_some(),
+        "a closed stream without summary is unknown"
+    );
+    assert!(
+        disconnected
+            .status
+            .contains("disconnected before its summary")
+    );
+}
+
+#[test]
 fn poisoned_log_search_cache_is_bypassed_after_joined_panic() {
     let buffer = LogBuffer::from("first\nNeedle\nlast");
     let search = &buffer.search;
@@ -3389,4 +3780,99 @@ fn poisoned_diff_cache_is_bypassed_after_joined_panic() {
     let actual = app.with_diff(&from, &to, |text, hunks| (text.to_owned(), hunks));
     let expected = diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
     assert_eq!(actual, (expected.text, expected.hunks));
+}
+
+/// `k` and `Up` scroll a confirmation back rather than declining it: a
+/// reviewer reading a long plan must be able to go back up without losing the
+/// approval on screen.
+#[test]
+fn scrolling_a_confirmation_back_up_keeps_it_pending() {
+    let mut app = app();
+    app.show_confirmation(
+        "run with a long public preview".to_owned(),
+        Effect::RefreshFleet,
+        Some("plan-1".to_owned()),
+        Some(9_999),
+        Some("run".to_owned()),
+    );
+    for key in [Key::Char('j'), Key::Down, Key::Down] {
+        assert_eq!(app.on_key(key), Effect::None);
+    }
+    assert_eq!(app.confirmation_scroll, 3);
+    assert_eq!(app.on_key(Key::Char('k')), Effect::None);
+    assert_eq!(app.on_key(Key::Up), Effect::None);
+    assert_eq!(app.confirmation_scroll, 1);
+    assert!(matches!(app.overlay, Overlay::Confirm { .. }));
+    assert_eq!(app.on_key(Key::Char('y')), Effect::RefreshFleet);
+}
+
+/// The help overlay scrolls up by a line and by a page without closing.
+#[test]
+fn scrolling_help_back_up_keeps_it_open() {
+    let mut app = App::new(Vec::new());
+    app.on_key(Key::Char('?'));
+    assert_eq!(app.overlay, Overlay::Help);
+    for key in [Key::Char('d'), Key::Char('d'), Key::Down] {
+        app.on_key(key);
+    }
+    assert_eq!(app.help_scroll, 17);
+    app.on_key(Key::Char('k'));
+    app.on_key(Key::Up);
+    assert_eq!(app.help_scroll, 15);
+    assert_eq!(app.overlay, Overlay::Help);
+    app.on_key(Key::Char('u'));
+    assert_eq!(app.help_scroll, 7);
+    assert_eq!(app.overlay, Overlay::Help);
+    app.on_key(Key::Esc);
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(app.help_scroll, 0);
+}
+
+/// An assignment needs a name and an `=`: a bare word is not one.
+#[test]
+fn browser_environment_parser_rejects_a_word_without_an_assignment() {
+    for invalid in ["TOKEN", "A=1 BARE", "=value", "BARE A=1"] {
+        assert_eq!(
+            super::parse_browser_environment(invalid),
+            Err(BROWSER_ENV_INVALID),
+            "{invalid:?}"
+        );
+    }
+}
+
+/// A host that failed without an exit status keeps its failure as the row's
+/// outcome; a host that failed with an exit status is shown by that exit and
+/// drops the outcome an earlier event left for it.
+#[test]
+fn only_a_failure_without_an_exit_is_kept_as_a_host_outcome() {
+    use spacedeck::contract::{HostStatus, StreamEvent};
+    let done = |host: &str, status, exit| StreamEvent::HostDone {
+        schema: "spacedeck/v1".to_owned(),
+        host: host.to_owned(),
+        exit,
+        status,
+        duration_ms: 1,
+        error: Some("lost".to_owned()),
+        retryable: None,
+    };
+    let outcome_of = |app: &App, host: &str| {
+        let row = app
+            .run_results
+            .iter()
+            .find(|row| row.hosts == host)
+            .unwrap_or_else(|| panic!("no row for {host}: {:?}", app.run_results));
+        app.row_outcome(row).map(|outcome| outcome.status)
+    };
+
+    let mut app = App::new(Vec::new());
+    app.absorb_stream_event(&done("lost", HostStatus::Failed, None));
+    app.absorb_stream_event(&done("exited", HostStatus::Failed, Some(3)));
+    app.absorb_stream_event(&done("fine", HostStatus::Ok, Some(0)));
+    assert_eq!(outcome_of(&app, "lost"), Some(HostStatus::Failed));
+    assert_eq!(outcome_of(&app, "exited"), None);
+    assert_eq!(outcome_of(&app, "fine"), None);
+
+    // A later exit for the same host replaces the outcome kept before it.
+    app.absorb_stream_event(&done("lost", HostStatus::Failed, Some(1)));
+    assert_eq!(outcome_of(&app, "lost"), None);
 }

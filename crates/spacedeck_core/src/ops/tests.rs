@@ -3,10 +3,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{FleetError, FleetErrorKind, JobLookup, JobLookupEvidence, JobLookupFailure};
+use super::{
+    FleetError, FleetErrorKind, JobLookup, JobLookupEvidence, JobLookupFailure, WatchKind,
+};
 use crate::capability::JobSupport;
+use crate::exec::ExecError;
 use crate::job::{JobId, JobStatus};
 use crate::jobs::{CancelSelector, GangRankAcknowledgement, JobClientError, SubmitOrigin};
+use crate::render::RenderError;
 use crate::run::RunId;
 use crate::session::{Backend, SessionError};
 use crate::telemetry::Sampler;
@@ -1678,4 +1682,38 @@ async fn a_ping_row_says_whether_the_probe_ran_separately_from_whether_to_retry(
     assert!(row.ok && row.ran, "{row:?}");
     let json = serde_json::to_value(&row).unwrap();
     assert!(json.get("kind").is_none(), "{json}");
+}
+
+#[test]
+fn fan_out_start_errors_keep_their_fleet_class() {
+    let none = FleetError::from(ExecError::NoHosts);
+    assert_eq!(none.kind, FleetErrorKind::NotFound);
+    assert_eq!(none.message, "no hosts matched");
+    assert_eq!(none.host, None);
+
+    let capped = FleetError::from(ExecError::TooManyHosts { count: 9, cap: 4 });
+    assert_eq!(capped.kind, FleetErrorKind::Refused);
+    assert!(
+        capped
+            .message
+            .starts_with("9 hosts exceeds the configured limit of 4")
+    );
+
+    let render = FleetError::from(ExecError::Render(RenderError::EmptyArgv));
+    assert_eq!(render.kind, FleetErrorKind::Other);
+    assert_eq!(
+        render.message,
+        "cannot render a script with an empty argv array"
+    );
+    assert!(!render.retryable);
+}
+
+#[test]
+fn watch_kinds_display_as_their_wire_names() {
+    assert_eq!(WatchKind::Sync.to_string(), "sync");
+    assert_eq!(WatchKind::Gang.to_string(), "gang");
+    for kind in [WatchKind::Sync, WatchKind::Gang] {
+        let wire = serde_json::to_value(kind).unwrap();
+        assert_eq!(wire.as_str(), Some(kind.to_string().as_str()));
+    }
 }

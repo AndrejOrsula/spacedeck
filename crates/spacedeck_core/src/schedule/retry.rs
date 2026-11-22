@@ -4,14 +4,14 @@
 use std::collections::BTreeMap;
 
 use crate::inventory::Host;
-use crate::job::{JobId, JobStatus};
+use crate::job::{JobId, JobMeta, JobObservation, JobStatus, PollReport};
 use crate::jobs::{JobClient, JobClientError};
 
 use super::{PreparedGang, SubmitError, SubmitOptions};
 
 #[cfg(test)]
 use super::Prepared;
-use crate::gang::Admission;
+use crate::gang::{Admission, Assignment};
 use crate::jobs::{ExistingJobState, run};
 use crate::launch::PollScope;
 #[cfg(test)]
@@ -38,26 +38,7 @@ pub(super) fn validate_coordinated_retry(
             requested: requested_cap,
         });
     }
-    let mut actual_options = actual.options.clone();
-    let proposed_options = proposed.options.clone();
-    actual_options.max_parallel = proposed_options.max_parallel;
-    if actual.run_id != proposed.run_id
-        || actual.manifest_id != proposed.manifest_id
-        || actual.kind != proposed.kind
-        || actual.fingerprint != proposed.fingerprint
-        || actual_options != proposed_options
-        || actual.snapshot_digest != run::run_snapshot_digest(actual_snapshot)
-        || actual.snapshot_digest != run::run_snapshot_digest(proposed_snapshot)
-        || actual.authority != proposed.authority
-        || proposed.candidates.iter().any(|candidate| {
-            !actual
-                .candidates
-                .iter()
-                .any(|original| original == candidate)
-        })
-        || !coordinated_members_match(&actual.members, &proposed.members)
-        || actual.token_identity != proposed.token_identity
-    {
+    if !retry_keeps_run_identity(actual, proposed, actual_snapshot, proposed_snapshot) {
         return Err(SubmitError::Client(JobClientError::RunSidecarProtocol {
             host: actual.authority.locator.clone(),
             message: "retry differs from the immutable coordinated run identity".to_owned(),
@@ -71,6 +52,41 @@ pub(super) fn validate_coordinated_retry(
         return Err(SubmitError::RunIdNotSelectable);
     }
     Ok(())
+}
+
+/// Whether a retry's proposed record keeps every immutable fact of the
+/// existing run, apart from a cap that may only have been lowered.
+fn retry_keeps_run_identity(
+    actual: &RunRecord,
+    proposed: &RunRecord,
+    actual_snapshot: &[u8],
+    proposed_snapshot: &[u8],
+) -> bool {
+    let mut actual_options = actual.options.clone();
+    let proposed_options = proposed.options.clone();
+    actual_options.max_parallel = proposed_options.max_parallel;
+    !(actual.run_id != proposed.run_id
+        || actual.manifest_id != proposed.manifest_id
+        || actual.kind != proposed.kind
+        || actual.fingerprint != proposed.fingerprint
+        || actual_options != proposed_options
+        || actual.snapshot_digest != run::run_snapshot_digest(actual_snapshot)
+        || actual.snapshot_digest != run::run_snapshot_digest(proposed_snapshot)
+        || !retry_keeps_run_membership(actual, proposed))
+}
+
+/// Whether a retry keeps the run's authority, original candidates, members
+/// and token identity.
+fn retry_keeps_run_membership(actual: &RunRecord, proposed: &RunRecord) -> bool {
+    !(actual.authority != proposed.authority
+        || proposed.candidates.iter().any(|candidate| {
+            !actual
+                .candidates
+                .iter()
+                .any(|original| original == candidate)
+        })
+        || !coordinated_members_match(&actual.members, &proposed.members)
+        || actual.token_identity != proposed.token_identity)
 }
 
 /// Compares immutable member facts while allowing a target to be pinned after
@@ -240,45 +256,67 @@ async fn unrecorded_gang_acknowledgements(
         if recorded.contains(&assignment.rank) {
             continue;
         }
-        let id = format!("gang-rank:{}", assignment.rank);
-        let Some(permit) = run.permits.iter().find(|permit| permit.member_id == id) else {
-            // Gang permits are reserved in one transaction before any launch,
-            // so an unreserved rank cannot have reached its target.
+        let Some((host, expected_job)) = reserved_rank_probe(hosts, run, assignment, run_id)?
+        else {
             continue;
         };
-        if permit.state != RunPermitState::Reserved {
-            continue;
-        }
-        let expected_job = token::stable_job_id(run_id.as_str(), &id, run.created_at_ms);
-        if permit.job_id != expected_job.to_string() || permit.host != assignment.host {
-            return Err(format!(
-                "reserved rank {} does not match its durable job and host pin",
-                assignment.rank
-            ));
-        }
-        let Some(host) = hosts.iter().find(|host| host.name == assignment.host) else {
-            return Err(format!("pinned host {:?} is unavailable", assignment.host));
-        };
-        match client.deterministic_job_state(host, &expected_job).await {
-            Ok(ExistingJobState::Absent) => {}
-            Ok(ExistingJobState::Present) => {
-                unrecorded.insert(assignment.rank);
-            }
-            Ok(ExistingJobState::Indeterminate { reason }) => {
-                return Err(format!(
-                    "cannot establish whether reserved rank {} launched on {:?}: {reason}",
-                    assignment.rank, host.name
-                ));
-            }
-            Err(error) => {
-                return Err(format!(
-                    "cannot probe reserved rank {} on {:?}: {error}",
-                    assignment.rank, host.name
-                ));
-            }
+        let state = client.deterministic_job_state(host, &expected_job).await;
+        if reserved_rank_launched(state, assignment.rank, host)? {
+            unrecorded.insert(assignment.rank);
         }
     }
     Ok(unrecorded)
+}
+
+/// The pinned host and deterministic job of a rank that holds only a
+/// Reserved permit, or `None` when there is nothing to probe.
+fn reserved_rank_probe<'h>(
+    hosts: &'h [Host],
+    run: &RunRecord,
+    assignment: &Assignment,
+    run_id: &RunId,
+) -> Result<Option<(&'h Host, JobId)>, String> {
+    let id = format!("gang-rank:{}", assignment.rank);
+    let Some(permit) = run.permits.iter().find(|permit| permit.member_id == id) else {
+        // Gang permits are reserved in one transaction before any launch,
+        // so an unreserved rank cannot have reached its target.
+        return Ok(None);
+    };
+    if permit.state != RunPermitState::Reserved {
+        return Ok(None);
+    }
+    let expected_job = token::stable_job_id(run_id.as_str(), &id, run.created_at_ms);
+    if permit.job_id != expected_job.to_string() || permit.host != assignment.host {
+        return Err(format!(
+            "reserved rank {} does not match its durable job and host pin",
+            assignment.rank
+        ));
+    }
+    let Some(host) = hosts.iter().find(|host| host.name == assignment.host) else {
+        return Err(format!("pinned host {:?} is unavailable", assignment.host));
+    };
+    Ok(Some((host, expected_job)))
+}
+
+/// Whether a reserved rank's probe proves it launched; an indeterminate or
+/// failed probe refuses.
+fn reserved_rank_launched(
+    state: Result<ExistingJobState, JobClientError>,
+    rank: u32,
+    host: &Host,
+) -> Result<bool, String> {
+    match state {
+        Ok(ExistingJobState::Absent) => Ok(false),
+        Ok(ExistingJobState::Present) => Ok(true),
+        Ok(ExistingJobState::Indeterminate { reason }) => Err(format!(
+            "cannot establish whether reserved rank {} launched on {:?}: {reason}",
+            rank, host.name
+        )),
+        Err(error) => Err(format!(
+            "cannot probe reserved rank {} on {:?}: {error}",
+            rank, host.name
+        )),
+    }
 }
 
 fn pinned_gang_retry_peers<'a>(
@@ -350,14 +388,7 @@ async fn validate_gang_retry_metadata(
 ) -> Result<(), String> {
     // One framed metadata batch per host, as the liveness check polls once per
     // host: a packed gang otherwise paid one exec per acknowledged rank.
-    let mut by_host: BTreeMap<&str, (&Host, Vec<&AcknowledgedGangPeer<'_>>)> = BTreeMap::new();
-    for peer in peers {
-        by_host
-            .entry(&peer.host.name)
-            .or_insert_with(|| (peer.host, Vec::new()))
-            .1
-            .push(peer);
-    }
+    let by_host = peers_by_host(peers);
     for (host_name, (host, expected)) in by_host {
         let ids: Vec<JobId> = expected.iter().map(|peer| peer.job_id.clone()).collect();
         // `check` sees each judged record in `ids` order, so the number seen
@@ -371,14 +402,7 @@ async fn validate_gang_retry_metadata(
                     return Ok(());
                 };
                 seen += 1;
-                if !meta.is_supported_version()
-                    || meta.job_id.as_str() != peer.job_id.as_str()
-                    || meta.run_id.as_ref() != Some(run_id)
-                    || meta.manifest_id.as_deref() != Some(run.manifest_id.as_str())
-                    || meta.gang_id.as_deref() != Some(gang_id)
-                    || meta.rank != Some(peer.rank)
-                    || meta.host != peer.host.name
-                {
+                if !meta_matches_peer(&meta, peer, run, run_id, gang_id) {
                     mismatch = Some(peer.rank);
                     return Err(jobs::JobClientError::CorruptMetadata {
                         id: id.to_string(),
@@ -411,6 +435,24 @@ async fn validate_gang_retry_liveness(
     run_id: &RunId,
     peers: &[AcknowledgedGangPeer<'_>],
 ) -> Result<(), String> {
+    let by_host = peers_by_host(peers);
+    for (host_name, (host, expected)) in by_host {
+        let extra: Vec<JobId> = expected.iter().map(|peer| peer.job_id.clone()).collect();
+        let poll = client
+            .poll_scoped(host, &extra, PollScope::Active)
+            .await
+            .map_err(|error| format!("cannot poll acknowledged peers on {host_name:?}: {error}"))?;
+        for peer in expected {
+            check_peer_poll(&poll, peer, host_name, run_id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Groups acknowledged peers by host name, keeping each host's peer order.
+fn peers_by_host<'p, 'h>(
+    peers: &'p [AcknowledgedGangPeer<'h>],
+) -> BTreeMap<&'h str, (&'h Host, Vec<&'p AcknowledgedGangPeer<'h>>)> {
     let mut by_host: BTreeMap<&str, (&Host, Vec<&AcknowledgedGangPeer<'_>>)> = BTreeMap::new();
     for peer in peers {
         by_host
@@ -419,44 +461,70 @@ async fn validate_gang_retry_liveness(
             .1
             .push(peer);
     }
-    for (host_name, (host, expected)) in by_host {
-        let extra: Vec<JobId> = expected.iter().map(|peer| peer.job_id.clone()).collect();
-        let poll = client
-            .poll_scoped(host, &extra, PollScope::Active)
-            .await
-            .map_err(|error| format!("cannot poll acknowledged peers on {host_name:?}: {error}"))?;
-        for peer in expected {
-            let matches: Vec<_> = poll
-                .jobs
-                .iter()
-                .filter(|observation| observation.id.as_str() == peer.job_id.as_str())
-                .collect();
-            if matches.is_empty() {
-                return Err(format!(
-                    "acknowledged rank {} is missing from poll on {host_name:?}",
-                    peer.rank
-                ));
-            }
-            if matches.len() > 2
-                || matches.iter().any(|observation| {
-                    observation.run_id_error.is_some()
-                        || observation.run_id.as_ref() != Some(run_id)
-                        || observation.liveness_error.is_some()
-                        || match &observation.status {
-                            JobStatus::Running => !observation.group_alive,
-                            JobStatus::Launching => !observation.supervisor_alive,
-                            _ => true,
-                        }
-                })
-            {
-                return Err(format!(
-                    "acknowledged rank {} on {host_name:?} is terminal, diagnostic, mismatched, or not affirmatively live",
-                    peer.rank
-                ));
-            }
-        }
+    by_host
+}
+
+/// Whether a retained record still describes this acknowledged peer of the
+/// saved run.
+fn meta_matches_peer(
+    meta: &JobMeta,
+    peer: &AcknowledgedGangPeer<'_>,
+    run: &RunRecord,
+    run_id: &RunId,
+    gang_id: &str,
+) -> bool {
+    meta.is_supported_version()
+        && meta.job_id.as_str() == peer.job_id.as_str()
+        && meta.run_id.as_ref() == Some(run_id)
+        && meta.manifest_id.as_deref() == Some(run.manifest_id.as_str())
+        && meta.gang_id.as_deref() == Some(gang_id)
+        && meta.rank == Some(peer.rank)
+        && meta.host == peer.host.name
+}
+
+/// Requires the poll to show this peer, at most twice, attributable to the
+/// run and affirmatively live.
+fn check_peer_poll(
+    poll: &PollReport,
+    peer: &AcknowledgedGangPeer<'_>,
+    host_name: &str,
+    run_id: &RunId,
+) -> Result<(), String> {
+    let matches: Vec<_> = poll
+        .jobs
+        .iter()
+        .filter(|observation| observation.id.as_str() == peer.job_id.as_str())
+        .collect();
+    if matches.is_empty() {
+        return Err(format!(
+            "acknowledged rank {} is missing from poll on {host_name:?}",
+            peer.rank
+        ));
+    }
+    if matches.len() > 2
+        || matches
+            .iter()
+            .any(|observation| !observation_is_live_member(observation, run_id))
+    {
+        return Err(format!(
+            "acknowledged rank {} on {host_name:?} is terminal, diagnostic, mismatched, or not affirmatively live",
+            peer.rank
+        ));
     }
     Ok(())
+}
+
+/// Whether an observation is attributable to the run, carries no diagnostic
+/// and is affirmatively live.
+fn observation_is_live_member(observation: &JobObservation, run_id: &RunId) -> bool {
+    !(observation.run_id_error.is_some()
+        || observation.run_id.as_ref() != Some(run_id)
+        || observation.liveness_error.is_some()
+        || match &observation.status {
+            JobStatus::Running => !observation.group_alive,
+            JobStatus::Launching => !observation.supervisor_alive,
+            _ => true,
+        })
 }
 
 /// Refuses a pending or partially admitted gang retry whose durable rank pin

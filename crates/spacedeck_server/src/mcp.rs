@@ -458,17 +458,7 @@ impl Spacedeck {
             .host_set(&args.profile)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let (_expression, hosts) = self.sync_hosts(&expression, args.hosts.as_deref())?;
-        let mut planned = Vec::with_capacity(hosts.len());
-        for host in &hosts {
-            planned.push(
-                profile
-                    .transfer_for_host(&args.profile, host, true)
-                    .map_err(|e| match e {
-                        SyncError::HostWindowClosed { .. } => state::transfer_error(&e).into(),
-                        _ => ErrorData::invalid_params(e.to_string(), None),
-                    })?,
-            );
-        }
+        let planned = dry_run_transfers(profile, &args.profile, &hosts)?;
         // `execute_all` decides for itself whether these can overlap: a pull
         // whose `into` has no `{host}` writes every machine into one directory,
         // and running those at once would interleave them.
@@ -503,14 +493,12 @@ impl Spacedeck {
         &self,
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<Json<answers::Gated<answers::Run>>, ErrorData> {
-        let (script, recorded) = state::run_payload(&args.command, args.script.as_deref())?;
-        let mut script = script;
-        if let Some(cwd) = &args.cwd {
-            script = script.with_cwd(cwd);
-        }
-        for (name, value) in args.env.iter() {
-            script = script.with_secret_env(name, value);
-        }
+        let (script, recorded) = state::run_script(
+            &args.command,
+            args.script.as_deref(),
+            args.cwd.as_ref(),
+            &args.env,
+        )?;
         let RunTargets {
             hosts,
             reserved,
@@ -890,6 +878,68 @@ fn watch_scope(deck: &Spacedeck, hosts: &[spacedeck::Host], grant: Option<Grant>
     ResourceScope::for_hosts(hosts, grant)
 }
 
+/// Pushes a legacy subscriber its resource's changes until its transport
+/// closes or it stops draining notifications.
+async fn notify_legacy_subscriber(
+    deck: Spacedeck,
+    peer: Peer<RoleServer>,
+    uri: String,
+    poller: Arc<ResourcePoller>,
+    scope: ResourceScope,
+) {
+    let mut watch = Watch::over_with(vec![uri], poller, scope);
+    loop {
+        // A cloned peer keeps the request's handle alive, but its
+        // channel reports the owning MCP service's disconnect. Check
+        // before every cadence so an idle subscription is reaped even
+        // when no resource changed to trigger a notification error.
+        if peer.is_transport_closed() {
+            return;
+        }
+        time::sleep(resources::WATCH_INTERVAL).await;
+        if peer.is_transport_closed() {
+            return;
+        }
+        for changed in watch.tick(&deck).await {
+            if !legacy_update_delivered(&peer, changed).await {
+                return;
+            }
+        }
+    }
+}
+
+/// Whether one change notification reached the subscriber within its bound.
+async fn legacy_update_delivered(peer: &Peer<RoleServer>, changed: String) -> bool {
+    let param = ResourceUpdatedNotificationParam::new(changed);
+    // The peer's notification channel is finite. A client
+    // that stops draining it must not retain a watcher and its
+    // polling work forever.
+    matches!(
+        time::timeout(Duration::from_secs(1), peer.notify_resource_updated(param)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// The MCP error a refused legacy watcher registration answers with.
+fn legacy_watcher_error(error: LegacyWatcherError) -> ErrorData {
+    match error {
+        LegacyWatcherError::Unavailable => {
+            ErrorData::from(watch::registry_error(WatchError::Unavailable))
+        }
+        LegacyWatcherError::Capacity => ErrorData::internal_error(
+            format!(
+                "resource subscription limit reached ({})",
+                state::MAX_LEGACY_WATCHERS
+            ),
+            None,
+        ),
+        LegacyWatcherError::GenerationExhausted => ErrorData::internal_error(
+            "resource subscription generation exhausted",
+            Some(serde_json::json!({"code": "internal"})),
+        ),
+    }
+}
+
 /// Whether a tool declares itself read-only.
 ///
 /// Absent annotations mean mutating, as the reference page's own rule does: an
@@ -907,33 +957,34 @@ pub(crate) fn profile_lookup_error(error: &SyncError) -> ErrorData {
     operations::profile_lookup_error(error).into()
 }
 
+/// The dry-run transfer a profile makes for each host, or its first refusal.
+fn dry_run_transfers(
+    profile: &SyncProfile,
+    name: &str,
+    hosts: &[spacedeck::Host],
+) -> Result<Vec<Transfer>, ErrorData> {
+    let mut planned = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        planned.push(
+            profile
+                .transfer_for_host(name, host, true)
+                .map_err(|e| match e {
+                    SyncError::HostWindowClosed { .. } => state::transfer_error(&e).into(),
+                    _ => ErrorData::invalid_params(e.to_string(), None),
+                })?,
+        );
+    }
+    Ok(planned)
+}
+
 /// Keeps the compatibility `argv` field useful in a public plan without
 /// exposing profile escape hatches or a generated remote wrapper. Paths remain
 /// concrete for review; arbitrary rsync options stay represented by bounded
 /// placeholders.
 fn public_transfer_argv(profile: &SyncProfile, transfer: &Transfer, dry_run: bool) -> Vec<String> {
-    let path_count = match profile.direction {
-        Direction::Push => profile.sources.len().checked_add(1),
-        Direction::Pull => Some(2),
-    };
-    let Some(path_count) = path_count else {
+    let Some((separator, private_count)) = private_rsync_span(profile, transfer) else {
         return vec!["<redacted-transfer-argv>".to_owned()];
     };
-    let Some(suffix_count) = path_count.checked_add(1) else {
-        return vec!["<redacted-transfer-argv>".to_owned()];
-    };
-    let Some(separator) = transfer.argv.len().checked_sub(suffix_count) else {
-        return vec!["<redacted-transfer-argv>".to_owned()];
-    };
-    if transfer.argv.get(separator).map(String::as_str) != Some("--") {
-        return vec!["<redacted-transfer-argv>".to_owned()];
-    }
-    let private_count = profile.rsync_args.len();
-    if private_count > separator
-        || transfer.argv[separator - private_count..separator] != profile.rsync_args
-    {
-        return vec!["<redacted-transfer-argv>".to_owned()];
-    }
     let mut argv = transfer.argv.clone();
     for argument in &mut argv[separator - private_count..separator] {
         "<redacted-rsync-arg>".clone_into(argument);
@@ -953,6 +1004,27 @@ fn public_transfer_argv(profile: &SyncProfile, transfer: &Transfer, dry_run: boo
     argv
 }
 
+/// Where the `--` separator sits and how many profile rsync arguments precede
+/// it, or `None` when the argv does not have the shape the profile implies.
+fn private_rsync_span(profile: &SyncProfile, transfer: &Transfer) -> Option<(usize, usize)> {
+    let path_count = match profile.direction {
+        Direction::Push => profile.sources.len().checked_add(1),
+        Direction::Pull => Some(2),
+    }?;
+    let suffix_count = path_count.checked_add(1)?;
+    let separator = transfer.argv.len().checked_sub(suffix_count)?;
+    if transfer.argv.get(separator).map(String::as_str) != Some("--") {
+        return None;
+    }
+    let private_count = profile.rsync_args.len();
+    if private_count > separator
+        || transfer.argv[separator - private_count..separator] != profile.rsync_args
+    {
+        return None;
+    }
+    Some((separator, private_count))
+}
+
 /// Every prompt this face advertises, without starting a server.
 pub use crate::prompts::prompt_manifest;
 /// The URI of the schema resource.
@@ -961,7 +1033,7 @@ pub use crate::resources::SCHEMA_URI as SCHEMA_RESOURCE_URI;
 pub use crate::resources::resource_manifest;
 /// Every resource template this face advertises.
 pub use crate::resources::template_manifest;
-use crate::resources::{ResourceScope, Watch};
+use crate::resources::{ResourcePoller, ResourceScope, Watch};
 use crate::state::{FaceErrorKind, Grant, LegacyWatcherError, RunTargets};
 use crate::watch::{
     WatchControlRequest, WatchError, WatchStartAnswer, WatchStartRequest, WatchStatus,
@@ -979,7 +1051,7 @@ use rmcp::model::{
     InitializeRequestParams, JsonObject, ListPromptsResult, ListToolsResult,
     ResourceUpdatedNotificationParam, ResultType, Tool,
 };
-use rmcp::service::{RequestContext, SubscriptionContext};
+use rmcp::service::{Peer, RequestContext, SubscriptionContext};
 use rmcp::{RoleServer, model};
 use serde::Serialize;
 use spacedeck::audit::ClientRecord;
@@ -1247,51 +1319,10 @@ impl ServerHandler for Spacedeck {
         let peer = context.peer;
         let uri = request.uri.clone();
         let poller = self.resource_poller();
-        let handle = tokio::spawn(async move {
-            let mut watch = Watch::over_with(vec![uri], poller, scope);
-            loop {
-                // A cloned peer keeps the request's handle alive, but its
-                // channel reports the owning MCP service's disconnect. Check
-                // before every cadence so an idle subscription is reaped even
-                // when no resource changed to trigger a notification error.
-                if peer.is_transport_closed() {
-                    return;
-                }
-                time::sleep(resources::WATCH_INTERVAL).await;
-                if peer.is_transport_closed() {
-                    return;
-                }
-                for changed in watch.tick(&deck).await {
-                    let param = ResourceUpdatedNotificationParam::new(changed);
-                    // The peer's notification channel is finite. A client
-                    // that stops draining it must not retain a watcher and its
-                    // polling work forever.
-                    match time::timeout(Duration::from_secs(1), peer.notify_resource_updated(param))
-                        .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) | Err(_) => return,
-                    }
-                }
-            }
-        });
-        match self.try_add_watcher_checked(key, request.uri, handle) {
-            Ok(_) => Ok(()),
-            Err(LegacyWatcherError::Unavailable) => Err(ErrorData::from(watch::registry_error(
-                WatchError::Unavailable,
-            ))),
-            Err(LegacyWatcherError::Capacity) => Err(ErrorData::internal_error(
-                format!(
-                    "resource subscription limit reached ({})",
-                    state::MAX_LEGACY_WATCHERS
-                ),
-                None,
-            )),
-            Err(LegacyWatcherError::GenerationExhausted) => Err(ErrorData::internal_error(
-                "resource subscription generation exhausted",
-                Some(serde_json::json!({"code": "internal"})),
-            )),
-        }
+        let handle = tokio::spawn(notify_legacy_subscriber(deck, peer, uri, poller, scope));
+        self.try_add_watcher_checked(key, request.uri, handle)
+            .map(|_| ())
+            .map_err(legacy_watcher_error)
     }
 
     async fn unsubscribe(
@@ -1762,7 +1793,7 @@ mod schema_check;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "mcp/tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

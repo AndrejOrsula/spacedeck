@@ -1,5 +1,6 @@
 use super::{
-    LEGACY_SUBMISSION_RECORD_VERSION, LegacyClaim, SUBMISSION_RECORD_VERSION, SubmissionMember,
+    LEGACY_SUBMISSION_RECORD_VERSION, LegacyClaim, SUBMISSION_RECORD_VERSION, SubmissionAdmission,
+    SubmissionCandidateHost, SubmissionHookPhase, SubmissionLaunchPhase, SubmissionMember,
     SubmissionOptions, SubmissionRecord, SubmissionRecordVersion, TokenAuthority, TokenOwner,
 };
 use crate::inventory::Host;
@@ -237,4 +238,297 @@ fn unknown_submission_record_version_is_not_classified_or_validated() {
     assert_eq!(record.version_classification(), None);
     assert!(!record.is_coordinated());
     assert!(record.validate().is_err());
+}
+
+/// The reason an owner frame was refused, or `None` when it decoded.
+fn owner_refusal(frame: &str) -> Option<&'static str> {
+    match super::unframe_owner(frame) {
+        Ok(_) => None,
+        Err(super::AuthorityError::InvalidOwner { reason }) => Some(reason),
+        Err(other) => panic!("{frame:?}: unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn an_owner_frame_decodes_only_in_its_exact_canonical_form() {
+    let framed = super::frame_owner("alice").unwrap();
+    assert_eq!(super::unframe_owner(&framed).unwrap(), "alice");
+    let too_long = format!("owner-v1.{}.YQ", super::MAX_OWNER_BYTES + 1);
+    let cases = [
+        ("owner-v1", "owner frame has no byte length"),
+        ("owner-v1.5", "owner frame has no payload"),
+        (
+            "owner-v2.5.YWxpY2U",
+            "owner frame has an unsupported version or extra fields",
+        ),
+        (
+            "owner-v1.5.YWxpY2U.x",
+            "owner frame has an unsupported version or extra fields",
+        ),
+        (
+            "owner-v1.five.YWxpY2U",
+            "owner frame length is not a number",
+        ),
+        (
+            "owner-v1.0.YQ",
+            "owner frame length is outside the size limit",
+        ),
+        (
+            too_long.as_str(),
+            "owner frame length is outside the size limit",
+        ),
+        (
+            "owner-v1.3.@@@@",
+            "owner frame payload is not URL-safe base64",
+        ),
+        (
+            "owner-v1.4.YWxpY2U",
+            "owner frame length does not match its payload",
+        ),
+        ("owner-v1.1._w", "owner frame payload is not UTF-8"),
+    ];
+    for (frame, expected) in cases {
+        assert_eq!(owner_refusal(frame), Some(expected), "{frame:?}");
+    }
+}
+
+#[test]
+fn a_token_identity_must_carry_this_protocol_and_a_hex_digest() {
+    let authority = TokenAuthority::try_new("authority", "machine-a", "fleet-v1").unwrap();
+    let identity = authority.token("token").unwrap();
+    identity.validate().unwrap();
+
+    let mut protocol = identity.clone();
+    protocol.protocol = "spacedeck/token-v2".to_owned();
+    assert!(matches!(
+        protocol.validate(),
+        Err(super::AuthorityError::UnsupportedProtocol { .. })
+    ));
+    let mut digest_version = identity.clone();
+    digest_version.digest_version = "md5".to_owned();
+    assert!(matches!(
+        digest_version.validate(),
+        Err(super::AuthorityError::UnsupportedDigest { .. })
+    ));
+    let mut namespace = identity.clone();
+    namespace.namespace = "../fleet".to_owned();
+    assert!(namespace.validate().is_err());
+    for digest in ["abc".to_owned(), "g".repeat(64)] {
+        let mut malformed = identity.clone();
+        malformed.digest = digest;
+        assert!(matches!(
+            malformed.validate(),
+            Err(super::AuthorityError::InvalidDigest { .. })
+        ));
+    }
+}
+
+fn record_refusal(result: Result<(), super::AuthorityError>) -> Option<&'static str> {
+    match result {
+        Ok(()) => None,
+        Err(super::AuthorityError::InvalidSubmissionRecord { reason }) => Some(reason),
+        Err(other) => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn submission_options_refuse_zero_limits_and_unusable_environment_names() {
+    let valid = SubmissionOptions {
+        allow_degraded: false,
+        drain_to_completion: false,
+        max_parallel: 2,
+        max_tenants: Some(1),
+        retention_days: 1,
+        log_cap_bytes: 1,
+        env_passthrough: vec!["HOME".to_owned(), "CUDA_VISIBLE_2".to_owned()],
+    };
+    assert_eq!(record_refusal(valid.validate()), None);
+    let with = |change: &dyn Fn(&mut SubmissionOptions)| {
+        let mut options = valid.clone();
+        change(&mut options);
+        record_refusal(options.validate())
+    };
+    let names =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
+    assert_eq!(
+        with(&|o| o.max_parallel = 0),
+        Some("max_parallel must be positive")
+    );
+    assert_eq!(
+        with(&|o| o.max_tenants = Some(0)),
+        Some("max_tenants must be positive when set")
+    );
+    assert_eq!(
+        with(&|o| o.log_cap_bytes = 0),
+        Some("log_cap_bytes must be positive")
+    );
+    for bad in [
+        names(&["2FAST"]),
+        names(&["__sd_secret"]),
+        names(&["A", "A"]),
+    ] {
+        assert_eq!(
+            with(&|o| o.env_passthrough.clone_from(&bad)),
+            Some("env_passthrough has an invalid or duplicate name"),
+            "{bad:?}"
+        );
+    }
+}
+
+/// A member pinned to `host`.
+fn on(id: &str, ordinal: u32, host: &str) -> SubmissionMember {
+    SubmissionMember::on_host(id, ordinal, host)
+}
+
+#[test]
+fn an_admission_needs_unique_members_pinned_inside_its_hosts() {
+    let fingerprint = "c".repeat(64);
+    let admit = |members: Vec<SubmissionMember>| {
+        record_refusal(
+            super::SubmissionAdmission::try_new(
+                vec!["a".to_owned(), "b".to_owned()],
+                members,
+                fingerprint.clone(),
+            )
+            .map(|_| ()),
+        )
+    };
+    assert_eq!(admit(vec![on("m0", 0, "a"), on("m1", 1, "b")]), None);
+    assert_eq!(
+        admit(Vec::new()),
+        Some("admission member list is empty or oversized")
+    );
+    assert_eq!(
+        admit(vec![on("m0", 0, "a"), on("m0", 1, "b")]),
+        Some("admission member identity is duplicated")
+    );
+    assert_eq!(
+        admit(vec![on("m0", 0, "a"), on("m1", 0, "b")]),
+        Some("admission member identity is duplicated")
+    );
+    assert_eq!(
+        admit(vec![SubmissionMember::new("m0", 0)]),
+        Some("admitted member has no pinned host")
+    );
+    assert_eq!(
+        admit(vec![on("m0", 0, "elsewhere")]),
+        Some("member host is outside the admission host list")
+    );
+    assert!(
+        super::SubmissionAdmission::try_new(
+            vec!["a".to_owned()],
+            vec![on("", 0, "a")],
+            fingerprint.clone()
+        )
+        .is_err()
+    );
+}
+
+/// A pending record with two members, admitted as `members` on host `a` and
+/// ready to launch.
+fn admitted_record(members: Vec<SubmissionMember>) -> SubmissionRecord {
+    let mut record = pending_submission_record();
+    record.member_ids = vec![
+        SubmissionMember::new("m0", 0),
+        SubmissionMember::new("m1", 1),
+    ];
+    record.admission = Some(SubmissionAdmission {
+        hosts: vec!["a".to_owned()],
+        world_size: u32::try_from(members.len()).unwrap(),
+        members,
+        fingerprint: "c".repeat(64),
+        coord_addr: String::new(),
+        coord_port: 0,
+        peers: Vec::new(),
+    });
+    record.progress.launch = SubmissionLaunchPhase::Ready;
+    record
+}
+
+/// Each immutable part of a submission record refuses its own malformation:
+/// the digest-shaped id, the candidate hosts, their captured identities, and
+/// the admission's members, which must name an immutable member exactly.
+#[test]
+fn a_submission_record_refuses_each_malformed_immutable_part() {
+    let refusal = |record: SubmissionRecord| record_refusal(record.validate());
+    let changed = |change: &dyn Fn(&mut SubmissionRecord)| {
+        let mut record = pending_submission_record();
+        change(&mut record);
+        refusal(record)
+    };
+    assert_eq!(changed(&|_| {}), None);
+    assert_eq!(
+        changed(&|record| record.submission_id = "g".repeat(64)),
+        Some("submission id is not a 64-character digest")
+    );
+    assert_eq!(
+        changed(&|record| record.candidate_hosts = vec!["a".to_owned(), "a".to_owned()]),
+        Some("submission candidate host list contains a duplicate")
+    );
+    assert_eq!(
+        changed(&|record| {
+            record.candidate_hosts = vec!["a".to_owned(), "b".to_owned()];
+            record.candidate_host_identities = vec![
+                SubmissionCandidateHost::try_new("a", "a:22", "machine-a", "/state/a").unwrap(),
+            ];
+        }),
+        Some("candidate host identities do not cover the candidate snapshot")
+    );
+    assert_eq!(
+        refusal(admitted_record(vec![SubmissionMember::on_host(
+            "m0", 0, "a"
+        )])),
+        None
+    );
+    assert_eq!(
+        refusal(admitted_record(vec![SubmissionMember::on_host(
+            "m0", 5, "a"
+        )])),
+        Some("admission contains an unknown immutable member")
+    );
+}
+
+/// A member launch is recorded only for a known member of a ready, pinned
+/// admission; once the launch is complete only an already observed member is
+/// accepted, and that changes nothing.
+#[test]
+fn a_member_launch_is_recorded_only_where_it_may_happen() {
+    let launch = |mut record: SubmissionRecord, member: &str| {
+        let outcome = record.mark_member_launched(member);
+        (record_refusal(outcome), record.progress.launched_members)
+    };
+    let ready = admitted_record(vec![SubmissionMember::on_host("m0", 0, "a")]);
+    assert_eq!(
+        launch(ready.clone(), "ghost"),
+        (Some("launched member is not in the submission"), Vec::new())
+    );
+    assert_eq!(
+        launch(ready.clone(), "m1"),
+        (Some("member launch has no pinned admission"), Vec::new())
+    );
+    let mut pending = ready.clone();
+    pending.admission = None;
+    pending.progress.launch = SubmissionLaunchPhase::Pending;
+    assert_eq!(
+        launch(pending, "m0"),
+        (Some("member launch is not ready"), Vec::new())
+    );
+    // A gang completes once its admitted members launched, below full
+    // strength too.
+    let mut completed = ready;
+    completed.kind = ManifestKind::Gang;
+    completed.progress.hook = SubmissionHookPhase::Completed;
+    completed.mark_member_launched("m0").unwrap();
+    assert_eq!(completed.progress.launch, SubmissionLaunchPhase::Completed);
+    assert_eq!(
+        launch(completed.clone(), "m0"),
+        (None, vec!["m0".to_owned()])
+    );
+    assert_eq!(
+        launch(completed, "m1"),
+        (
+            Some("completed launch is missing the observed member"),
+            vec!["m0".to_owned()]
+        )
+    );
 }

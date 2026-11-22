@@ -24,7 +24,7 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 use std::{env, fs, io, process, str, time as std_time};
-use tokio::process::{Child, ChildStdin};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::time;
 
@@ -952,18 +952,7 @@ impl LocalTransport {
                 host: host.name.clone(),
                 message,
             };
-            let input = child
-                .stdin
-                .take()
-                .ok_or_else(|| failed("local stdin pipe was not available".to_owned()))?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| failed("local stdout pipe was not available".to_owned()))?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| failed("local stderr pipe was not available".to_owned()))?;
+            let (input, stdout, stderr) = local_pipes(&mut child).map_err(failed)?;
             // A child may fill either output pipe before it reads input.
             // Start all three directions together; each reader keeps draining
             // after its retention cap or receiver closes.
@@ -978,13 +967,7 @@ impl LocalTransport {
                     // try_join drops the pipe futures before cleanup. Retain
                     // the Child handle through wait instead of leaving a live
                     // command or zombie after a failed environment write.
-                    let _ = child.start_kill();
-                    let cleanup = child.wait().await;
-                    let message = match cleanup {
-                        Ok(_) => error.to_string(),
-                        Err(wait) => format!("{error}; could not reap local child: {wait}"),
-                    };
-                    return Err(failed(message));
+                    return Err(failed(reap_after_io_failure(&mut child, &error).await));
                 }
             };
             let status = child.wait().await.map_err(|e| failed(e.to_string()))?;
@@ -995,6 +978,33 @@ impl LocalTransport {
                 truncated: stdout.1 || stderr.1,
             })
         })
+    }
+}
+
+/// Takes the child's three pipes, naming the first one that is missing.
+fn local_pipes(child: &mut Child) -> Result<(ChildStdin, ChildStdout, ChildStderr), String> {
+    let input = child
+        .stdin
+        .take()
+        .ok_or_else(|| "local stdin pipe was not available".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "local stdout pipe was not available".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "local stderr pipe was not available".to_owned())?;
+    Ok((input, stdout, stderr))
+}
+
+/// Kills and reaps a child whose I/O failed, and returns the failure message.
+async fn reap_after_io_failure(child: &mut Child, error: &io::Error) -> String {
+    let _ = child.start_kill();
+    let cleanup = child.wait().await;
+    match cleanup {
+        Ok(_) => error.to_string(),
+        Err(wait) => format!("{error}; could not reap local child: {wait}"),
     }
 }
 

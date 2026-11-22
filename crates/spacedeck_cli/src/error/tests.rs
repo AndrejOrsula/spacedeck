@@ -261,3 +261,50 @@ fn peek_remote_failure_retains_its_host_in_the_cli_error() {
     assert_eq!(error.host.as_deref(), Some("local"));
     assert_eq!(error.retryable, Some(false));
 }
+
+/// A legacy scan refused over its declaration ran nothing (exit 2); one that
+/// reached an authority and could not read it names that authority (exit 3).
+#[test]
+fn a_legacy_scan_failure_is_classed_by_whether_an_authority_was_contacted() {
+    use spacedeck::token_migration::LegacyScanError;
+
+    let unavailable = CliError::from(LegacyScanError::AuthorityUnavailable {
+        authority: "old_a".to_owned(),
+        message: "connection refused".to_owned(),
+    });
+    assert_eq!(unavailable.exit, ExitCode::TotalFailure);
+    assert_eq!(unavailable.code, Some(ErrorCode::Unreachable));
+    assert_eq!(unavailable.host.as_deref(), Some("old_a"));
+    assert_eq!(unavailable.retryable, Some(true));
+    assert!(
+        unavailable.message.contains("connection refused"),
+        "{unavailable}"
+    );
+
+    for unread in [
+        LegacyScanError::ReadFailed {
+            authority: "old_b".to_owned(),
+            exit: Some(1),
+            message: "denied".to_owned(),
+        },
+        LegacyScanError::OutputTruncated {
+            authority: "old_b".to_owned(),
+        },
+        LegacyScanError::MissingTokenRoot {
+            authority: "old_b".to_owned(),
+        },
+    ] {
+        let error = CliError::from(unread);
+        assert_eq!(error.exit, ExitCode::TotalFailure, "{error}");
+        assert_eq!(error.code, Some(ErrorCode::Unreachable), "{error}");
+        assert_eq!(error.host.as_deref(), Some("old_b"), "{error}");
+        assert_eq!(error.retryable, None, "{error}");
+    }
+
+    let declared = CliError::from(LegacyScanError::DuplicateAuthority {
+        authority: "old_a".to_owned(),
+    });
+    assert_eq!(declared.exit, ExitCode::Usage);
+    assert_eq!(declared.code, Some(ErrorCode::InvalidArguments));
+    assert_eq!(declared.host, None);
+}

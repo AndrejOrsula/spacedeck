@@ -458,15 +458,23 @@ impl BoundedWriter {
 
 /// The edit script from `old` to `new`, as a longest common subsequence.
 fn edit_script(old: &[&str], new: &[&str]) -> Vec<Op> {
-    if old.len() > MAX_LINES
-        || new.len() > MAX_LINES
-        || old
-            .len()
-            .checked_mul(new.len())
-            .is_none_or(|cells| cells > MAX_LCS_CELLS)
-    {
+    if too_large_to_align(old, new) {
         return positional(old, new);
     }
+    let table = lcs_table(old, new);
+    walk_lcs(old, new, &table)
+}
+
+/// Whether aligning the inputs would exceed the table budget. Both inputs are
+/// already capped at [`MAX_LINES`] by `bounded_lines`.
+fn too_large_to_align(old: &[&str], new: &[&str]) -> bool {
+    old.len()
+        .checked_mul(new.len())
+        .is_none_or(|cells| cells > MAX_LCS_CELLS)
+}
+
+/// The LCS table, `cols + 1` cells per row.
+fn lcs_table(old: &[&str], new: &[&str]) -> Vec<u32> {
     // `table[row][col]` is the LCS length of `old[row..]` and `new[col..]`.
     let (rows, cols) = (old.len(), new.len());
     let width = cols + 1;
@@ -480,6 +488,13 @@ fn edit_script(old: &[&str], new: &[&str]) -> Vec<Op> {
             };
         }
     }
+    table
+}
+
+/// The edit script that follows the LCS table from the start of both inputs.
+fn walk_lcs(old: &[&str], new: &[&str], table: &[u32]) -> Vec<Op> {
+    let (rows, cols) = (old.len(), new.len());
+    let width = cols + 1;
     let mut ops = Vec::with_capacity(rows + cols);
     let (mut row, mut col) = (0, 0);
     while row < rows && col < cols {
@@ -632,5 +647,38 @@ mod tests {
         let to = from.replace("\n7\n", "\nseven\n");
         let diff = unified(&from, &to, "a", "b");
         assert_eq!(diff.hunks, 1);
+    }
+
+    fn added_lines(text: &str) -> usize {
+        text.lines()
+            .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+            .count()
+    }
+
+    fn numbered(count: usize) -> String {
+        (0..count).map(|n| format!("line {n}\n")).collect()
+    }
+
+    #[test]
+    fn inputs_within_the_alignment_budget_are_aligned_and_larger_ones_compared_by_position() {
+        // MAX_LINES lines against their own last line: aligned, nothing added.
+        let last = format!("line {}\n", MAX_LINES - 1);
+        assert_eq!(
+            added_lines(&unified(&numbered(MAX_LINES), &last, "a", "b").text),
+            0
+        );
+
+        // One inserted line at the top of a table of exactly MAX_LCS_CELLS.
+        let side = 2000;
+        assert_eq!(side * side, MAX_LCS_CELLS);
+        let shifted = format!("new\n{}", numbered(side - 1));
+        assert_eq!(
+            added_lines(&unified(&numbered(side), &shifted, "a", "b").text),
+            1
+        );
+
+        // One more row is over the budget: every shifted line differs by position.
+        let over = unified(&numbered(side + 1), &shifted, "a", "b");
+        assert_eq!(added_lines(&over.text), side);
     }
 }

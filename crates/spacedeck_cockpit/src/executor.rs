@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use spacedeck_tui::adapter::Freshness;
-use spacedeck_tui::app::RevokeRetries;
+use spacedeck_tui::app::{RequestTicket as SharedRequestTicket, RevokeRetries};
 use spacedeck_tui::{App, Effect, FleetOps, HttpOps, Key, RequestAccess, RequestCompletion, View};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -23,11 +23,13 @@ use crate::requests::{
 use crate::{absorb, execute, frame, plans, requests};
 #[cfg(all(target_arch = "wasm32", test))]
 use futures::channel::oneshot;
-use futures::future::{AbortHandle, Abortable};
+use futures::future::{AbortHandle, AbortRegistration, Abortable};
 use spacedeck_tui::app;
 use spacedeck_tui::app::Overlay;
-use spacedeck_tui::ops::{WatchControlRequest, WatchLifecycle, WatchStartAnswer};
-use std::future;
+use spacedeck_tui::ops::{
+    OpsError, WatchControlRequest, WatchLifecycle, WatchStartAnswer, WatchStopped,
+};
+use std::future::{self, Future};
 use std::time::Duration;
 use web_sys::HtmlElement;
 
@@ -210,23 +212,25 @@ impl EffectExecutor {
         HttpOps::try_new(&self.base.borrow(), &token).ok()
     }
 
+    /// Returns whether `r` on Sync should retry a failed profile load.
+    fn can_retry_failed_profiles(&self, key: Key) -> bool {
+        let app = self.app.borrow();
+        key == Key::Char('r')
+            && app.view == View::Sync
+            && app.input.is_none()
+            && matches!(app.overlay, Overlay::None)
+            && app.watch_operation.is_none()
+            && app.load_errors.contains_key(&View::Sync)
+    }
+
     /// `r` on Sync after the profile read failed.
     ///
     /// The profiles are read once, at start, so the shared app says there is
     /// nothing to re-read — true of a list that arrived, but a failed read then
     /// stayed failed until the page was reloaded. Returns whether it asked.
     fn retry_failed_profiles(&self, key: Key) -> bool {
-        {
-            let app = self.app.borrow();
-            let failed_sync = key == Key::Char('r')
-                && app.view == View::Sync
-                && app.input.is_none()
-                && matches!(app.overlay, Overlay::None)
-                && app.watch_operation.is_none()
-                && app.load_errors.contains_key(&View::Sync);
-            if !failed_sync {
-                return false;
-            }
+        if !self.can_retry_failed_profiles(key) {
+            return false;
         }
         let Some(http) = self.current_http() else {
             return false;
@@ -244,47 +248,39 @@ impl EffectExecutor {
         true
     }
 
-    pub(super) fn key(&self, key: Key) {
-        self.mark_dirty();
-        if self.retry_failed_profiles(key) {
-            return;
-        }
-        let overlay = self.app.borrow().overlay.clone();
-        let plan_expired = self.app.borrow().confirmation_expired();
-        // `q` on a view is the shared app's: with `Face::Browser` it says a
-        // tab has nothing to quit (`app::BROWSER_QUIT*`) and returns no effect.
-        // A focused inline field takes Esc and `q` for itself: Esc leaves the
-        // field (the terminal keeps the typed TOML) and `q` is a letter. Only
-        // a key that reaches the modal itself dismisses it.
-        let had_field = self.app.borrow().input.is_some();
-        let scroll = matches!(key, Key::Up | Key::Down | Key::Char('j' | 'k' | 'u' | 'd'));
-        let discard_plan = match &overlay {
-            Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
+    /// Returns whether `key` scrolls a confirmation overlay without dismissing it.
+    fn is_confirmation_scroll(key: Key) -> bool {
+        matches!(key, Key::Up | Key::Down | Key::Char('j' | 'k' | 'u' | 'd'))
+    }
+
+    /// Returns whether `key` discards a pending plan held under `overlay`.
+    pub(super) fn key_discards_plan(overlay: &Overlay, key: Key, had_field: bool) -> bool {
+        match overlay {
+            Overlay::Confirm { .. } => {
+                !(key == Key::Char('y') || Self::is_confirmation_scroll(key))
+            }
             // A submit plan remains valid only while the modal is untouched.
             // Enter moves it to the ordinary confirmation overlay; every other
             // key edits or dismisses the modal and must discard its token.
             // Leaving a field without typing edits nothing.
             Overlay::Submit => !(key == Key::Enter || (had_field && key == Key::Esc)),
             _ => false,
-        };
-        let effect = self.app.borrow_mut().on_key(key);
-        // `App::on_key` observes the shared native fence, but the browser has
-        // its own per-slot book. Record even keys that return `Effect::None`:
-        // moving away and back before a reply arrives must not make that old
-        // reply current again merely because the cursor landed on the same row.
-        {
-            let mut app = self.app.borrow_mut();
-            app.observe_selection();
-            self.book.borrow_mut().observe(&app);
         }
-        // Scrolling a confirmation keeps it — plan, token and expiry — as the
-        // terminal does. Discarding on `j` meant a long plan could not be read
-        // and then approved: the `y` after it re-planned or found no plan.
-        let dismisses_private = match overlay {
-            Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
+    }
+
+    /// Returns whether `key` dismisses browser-private inputs under `overlay`.
+    pub(super) fn key_dismisses_private(overlay: &Overlay, key: Key, had_field: bool) -> bool {
+        match overlay {
+            Overlay::Confirm { .. } => {
+                !(key == Key::Char('y') || Self::is_confirmation_scroll(key))
+            }
             Overlay::Submit => !had_field && matches!(key, Key::Esc | Key::Char('q')),
             _ => false,
-        };
+        }
+    }
+
+    /// Clears discarded or expired plans and private inputs after a key press.
+    fn finish_key_plans(&self, discard_plan: bool, dismisses_private: bool, plan_expired: bool) {
         // The shared app revokes the submit plan its own key handling drops.
         // A discarding key it has no revoke for — a fresh preview, the editor,
         // an unbound key — leaves the token here, and the server would keep it
@@ -303,6 +299,42 @@ impl EffectExecutor {
         if let Some(token) = unrevoked {
             self.dispatch(Effect::RevokePlan { token });
         }
+    }
+
+    pub(super) fn key(&self, key: Key) {
+        self.mark_dirty();
+        if self.retry_failed_profiles(key) {
+            return;
+        }
+        let (overlay, plan_expired, had_field) = {
+            let app = self.app.borrow();
+            (
+                app.overlay.clone(),
+                app.confirmation_expired(),
+                app.input.is_some(),
+            )
+        };
+        // `q` on a view is the shared app's: with `Face::Browser` it says a
+        // tab has nothing to quit (`app::BROWSER_QUIT*`) and returns no effect.
+        // A focused inline field takes Esc and `q` for itself: Esc leaves the
+        // field (the terminal keeps the typed TOML) and `q` is a letter. Only
+        // a key that reaches the modal itself dismisses it.
+        let discard_plan = Self::key_discards_plan(&overlay, key, had_field);
+        let effect = self.app.borrow_mut().on_key(key);
+        // `App::on_key` observes the shared native fence, but the browser has
+        // its own per-slot book. Record even keys that return `Effect::None`:
+        // moving away and back before a reply arrives must not make that old
+        // reply current again merely because the cursor landed on the same row.
+        {
+            let mut app = self.app.borrow_mut();
+            app.observe_selection();
+            self.book.borrow_mut().observe(&app);
+        }
+        // Scrolling a confirmation keeps it — plan, token and expiry — as the
+        // terminal does. Discarding on `j` meant a long plan could not be read
+        // and then approved: the `y` after it re-planned or found no plan.
+        let dismisses_private = Self::key_dismisses_private(&overlay, key, had_field);
+        self.finish_key_plans(discard_plan, dismisses_private, plan_expired);
         self.dispatch(effect);
     }
 
@@ -506,37 +538,69 @@ impl EffectExecutor {
     /// With `retry`, for a wipe that keeps its source, each outcome goes to
     /// the shared retry policy as a revocation through the book would, so a
     /// transient failure is sent again rather than left to the TTL.
-    fn revoke_tokens(&self, mut tokens: Vec<String>, retry: bool) {
-        let Some(ops) = self.ops.borrow().as_ref().cloned() else {
-            // No credential authority remains after logout or token refusal.
+    fn revoke_tokens(&self, tokens: Vec<String>, retry: bool) {
+        let Some((ops, tokens)) = self.prepare_revocations(tokens) else {
             return;
         };
-        tokens.sort();
-        tokens.dedup();
-        if tokens.is_empty() {
-            return;
-        }
         let runtime = self.clone();
         let epoch = self.epoch.get();
-        wasm_bindgen_futures::spawn_local(async move {
-            for token in tokens.drain(..) {
-                let answer =
-                    execute::browser_timeout(ops.revoke_plan(&token), WATCH_CLEANUP_TIMEOUT_MS)
-                        .await;
-                if retry && runtime.epoch.get() == epoch {
-                    // A timeout says nothing about the token; it may be retried.
-                    let failure = match answer {
-                        Some(Ok(_)) => None,
-                        Some(Err(error)) => Some(error.retryable),
-                        None => Some(true),
-                    };
-                    runtime.record_revocation(token, failure);
-                }
-            }
-            if runtime.epoch.get() == epoch {
-                runtime.mark_dirty();
-            }
-        });
+        wasm_bindgen_futures::spawn_local(runtime.send_revocations(ops, tokens, retry, epoch));
+    }
+
+    /// Captures the current credential authority and orders each distinct token once.
+    fn prepare_revocations(
+        &self,
+        mut tokens: Vec<String>,
+    ) -> Option<(Rc<dyn FleetOps>, Vec<String>)> {
+        // No credential authority remains after logout or token refusal.
+        let ops = self.ops.borrow().as_ref().cloned()?;
+        tokens.sort();
+        tokens.dedup();
+        (!tokens.is_empty()).then_some((ops, tokens))
+    }
+
+    /// Sends a captured batch serially, even if its source is dropped during logout.
+    async fn send_revocations(
+        self,
+        ops: Rc<dyn FleetOps>,
+        mut tokens: Vec<String>,
+        retry: bool,
+        epoch: u64,
+    ) {
+        for token in tokens.drain(..) {
+            let answer =
+                execute::browser_timeout(ops.revoke_plan(&token), WATCH_CLEANUP_TIMEOUT_MS).await;
+            self.record_direct_revocation(token, answer, retry, epoch);
+        }
+        self.mark_dirty_if_current(epoch);
+    }
+
+    /// Requests repaint only for the credential epoch that issued the work.
+    fn mark_dirty_if_current(&self, epoch: u64) {
+        if self.epoch.get() == epoch {
+            self.mark_dirty();
+        }
+    }
+
+    /// Feeds direct revocations into the retry policy while their source is current.
+    fn record_direct_revocation(
+        &self,
+        token: String,
+        answer: Option<Result<String, OpsError>>,
+        retry: bool,
+        epoch: u64,
+    ) {
+        if retry && self.epoch.get() == epoch {
+            self.record_revocation(token, Self::direct_revocation_failure(answer));
+        }
+    }
+
+    /// Treats a missing reply as retryable because the server outcome is unknown.
+    fn direct_revocation_failure(answer: Option<Result<String, OpsError>>) -> Option<bool> {
+        match answer {
+            Some(answer) => answer.err().map(|error| error.retryable),
+            None => Some(true),
+        }
     }
 
     /// Clears an old completed Run without touching a newer form edit.
@@ -604,10 +668,17 @@ impl EffectExecutor {
     }
 
     fn dispatch_request(&self, effect: Effect) {
+        if let Some(task) = self.prepare_dispatch(effect) {
+            wasm_bindgen_futures::spawn_local(task);
+        }
+    }
+
+    /// Admits an effect and captures the state its asynchronous request must use.
+    fn prepare_dispatch(&self, effect: Effect) -> Option<impl Future<Output = ()> + use<>> {
         let RequestKindInfo { slot, access } = requests::request_kind(&effect);
         let Some(ops) = self.ops.borrow().as_ref().cloned() else {
             NO_TOKEN_STATUS.clone_into(&mut self.app.borrow_mut().status);
-            return;
+            return None;
         };
         let Some(mut ticket) = self
             .book
@@ -615,7 +686,7 @@ impl EffectExecutor {
             .begin(&self.app.borrow(), slot, access)
         else {
             self.refuse_request(effect, access);
-            return;
+            return None;
         };
         ticket.approved_plan_token = self.approved_plan_token(&effect);
         let shared = self
@@ -627,42 +698,13 @@ impl EffectExecutor {
             Effect::WatchStart { .. } | Effect::WatchGangStart { .. }
         );
 
-        if !self
-            .book
-            .borrow_mut()
-            .attach_shared(&ticket, shared.clone())
-        {
-            self.book.borrow_mut().finish(&ticket);
-            self.app
-                .borrow_mut()
-                .finish_request(&shared, RequestCompletion::Unchanged);
-            return;
-        }
-        ticket.shared = Some(shared);
-        let (abort_handle, abort_registration) = AbortHandle::new_pair();
-        if !self
-            .book
-            .borrow_mut()
-            .attach_abort(&ticket, abort_handle.clone())
-        {
-            abort_handle.abort();
-            if let Some(shared) = &ticket.shared {
-                let _ = self
-                    .app
-                    .borrow_mut()
-                    .finish_request(shared, RequestCompletion::Unchanged);
-            }
-            self.book.borrow_mut().finish(&ticket);
-            return;
-        }
+        let abort_registration = self.attach_request(&mut ticket, shared)?;
         if let Effect::RevokePlan { token } = &effect {
             *self.in_flight_revoke.borrow_mut() = Some(InFlightRevoke {
                 ticket_id: ticket.id,
                 token: token.clone(),
             });
         }
-        let ops_for_answer = Rc::clone(&ops);
-        let effect_for_answer = effect.clone();
         let runtime = self.clone();
         let context = {
             let app = self.app.borrow();
@@ -677,91 +719,129 @@ impl EffectExecutor {
             }
         };
         let epoch = self.epoch.get();
-        wasm_bindgen_futures::spawn_local(async move {
-            if runtime.epoch.get() != epoch {
-                return;
-            }
-            let answer = Abortable::new(
-                execute::execute_effect(ops_for_answer, effect_for_answer, context),
-                abort_registration,
-            )
-            .await;
-            let Ok(answer) = answer else {
-                return;
-            };
-            if runtime.epoch.get() == epoch {
-                runtime.finish(&ticket, answer);
-            } else if let BrowserAnswer::WatchStart {
-                request,
-                result: Ok(WatchStartAnswer::Started(started)),
-            } = answer
-            {
-                // Logout already cleared the app. Only this bounded task owns
-                // the old source/identity; no stale answer may restore them.
-                if let Ok(control) =
-                    WatchControlRequest::new(started.operation_id, request.control_id)
-                {
-                    runtime.cleanup_watch(ops, control, WATCH_CLEANUP_TIMEOUT_MS);
-                }
-            }
-        });
+        Some(runtime.run_dispatched_request(
+            ticket,
+            ops,
+            effect,
+            context,
+            abort_registration,
+            epoch,
+        ))
     }
 
-    pub(super) fn load_profiles(&self, http: HttpOps) {
-        let Some(mut ticket) = self.book.borrow_mut().begin(
-            &self.app.borrow(),
-            RequestSlot::Profiles,
-            RequestAccess::ReadOnly,
-        ) else {
-            return;
-        };
-        let shared = self.app.borrow_mut().begin_request(
-            requests::shared_request_kind(RequestSlot::Profiles),
-            RequestAccess::ReadOnly,
-        );
-        if !self
-            .book
-            .borrow_mut()
-            .attach_shared(&ticket, shared.clone())
-        {
-            self.book.borrow_mut().finish(&ticket);
+    /// Attaches the shared fence and cancellation handle, releasing admission on failure.
+    fn attach_request(
+        &self,
+        ticket: &mut RequestTicket,
+        shared: SharedRequestTicket,
+    ) -> Option<AbortRegistration> {
+        if !self.book.borrow_mut().attach_shared(ticket, shared.clone()) {
+            self.book.borrow_mut().finish(ticket);
             self.app
                 .borrow_mut()
                 .finish_request(&shared, RequestCompletion::Unchanged);
-            return;
+            return None;
         }
-        ticket.shared = Some(shared);
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         if !self
             .book
             .borrow_mut()
-            .attach_abort(&ticket, abort_handle.clone())
+            .attach_abort(ticket, abort_handle.clone())
         {
             abort_handle.abort();
-            if let Some(shared) = &ticket.shared {
-                let _ = self
-                    .app
-                    .borrow_mut()
-                    .finish_request(shared, RequestCompletion::Unchanged);
-            }
-            self.book.borrow_mut().finish(&ticket);
+            self.app
+                .borrow_mut()
+                .finish_request(&shared, RequestCompletion::Unchanged);
+            self.book.borrow_mut().finish(ticket);
+            return None;
+        }
+        ticket.shared = Some(shared);
+        Some(abort_registration)
+    }
+
+    /// Executes an admitted effect and fences its answer against credential changes.
+    async fn run_dispatched_request(
+        self,
+        ticket: RequestTicket,
+        ops: Rc<dyn FleetOps>,
+        effect: Effect,
+        context: EffectContext,
+        abort_registration: AbortRegistration,
+        epoch: u64,
+    ) {
+        if self.epoch.get() != epoch {
             return;
         }
-        let epoch = self.epoch.get();
-        let runtime = self.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            let answer = Abortable::new(
-                async { BrowserAnswer::Profiles(http.fetch_sync_profiles().await) },
+        let answer = Abortable::new(
+            execute::execute_effect(Rc::clone(&ops), effect, context),
+            abort_registration,
+        )
+        .await;
+        let Ok(answer) = answer else {
+            return;
+        };
+        if self.epoch.get() == epoch {
+            self.finish(&ticket, answer);
+        } else {
+            self.cleanup_late_watch(ops, answer);
+        }
+    }
+
+    /// Stops a watch acknowledged after logout with its old source and identity.
+    fn cleanup_late_watch(&self, ops: Rc<dyn FleetOps>, answer: BrowserAnswer) {
+        if let BrowserAnswer::WatchStart {
+            request,
+            result: Ok(WatchStartAnswer::Started(started)),
+        } = answer
+            && let Ok(control) = WatchControlRequest::new(started.operation_id, request.control_id)
+        {
+            // Logout already cleared the app. Only this bounded task owns
+            // the old source/identity; no stale answer may restore them.
+            self.cleanup_watch(ops, control, WATCH_CLEANUP_TIMEOUT_MS);
+        }
+    }
+
+    pub(super) fn load_profiles(&self, http: HttpOps) {
+        if let Some((ticket, abort_registration)) = self.prepare_profiles_request() {
+            let epoch = self.epoch.get();
+            wasm_bindgen_futures::spawn_local(self.clone().fetch_profiles(
+                http,
+                ticket,
                 abort_registration,
-            )
-            .await;
-            let Ok(answer) = answer else {
-                return;
-            };
-            if runtime.epoch.get() == epoch {
-                runtime.finish(&ticket, answer);
-            }
-        });
+                epoch,
+            ));
+        }
+    }
+
+    /// Reserves a profile read alongside other startup requests.
+    fn prepare_profiles_request(&self) -> Option<(RequestTicket, AbortRegistration)> {
+        let mut ticket = self.book.borrow_mut().begin(
+            &self.app.borrow(),
+            RequestSlot::Profiles,
+            RequestAccess::ReadOnly,
+        )?;
+        let shared = self.app.borrow_mut().begin_request(
+            requests::shared_request_kind(RequestSlot::Profiles),
+            RequestAccess::ReadOnly,
+        );
+        let abort_registration = self.attach_request(&mut ticket, shared)?;
+        Some((ticket, abort_registration))
+    }
+
+    /// Fetches profiles once and applies the result only to the same connection.
+    async fn fetch_profiles(
+        self,
+        http: HttpOps,
+        ticket: RequestTicket,
+        abort_registration: AbortRegistration,
+        epoch: u64,
+    ) {
+        let answer = Abortable::new(http.fetch_sync_profiles(), abort_registration).await;
+        if let Ok(result) = answer
+            && self.epoch.get() == epoch
+        {
+            self.finish(&ticket, BrowserAnswer::Profiles(result));
+        }
     }
 
     fn yank(&self, text: &str) {
@@ -1053,29 +1133,39 @@ impl EffectExecutor {
         let epoch = self.epoch.get();
         wasm_bindgen_futures::spawn_local(async move {
             let result = execute::browser_timeout(ops.watch_stop(&request), timeout_ms).await;
-            if runtime.epoch.get() != epoch || runtime.ops.borrow().is_some() {
-                return;
-            }
-            let message = match result {
-                Some(Ok(stopped)) if stopped.operation_id == request.operation_id => {
-                    if stopped.detached {
-                        "watch supervision detached; jobs remain running"
-                    } else {
-                        "watch stop acknowledged"
-                    }
-                }
-                _ => "watch cleanup unconfirmed; the server lease remains the fallback",
-            };
-            runtime.mark_dirty();
-            let mut app = runtime.app.borrow_mut();
-            let status = format!(
-                "{}; {message}",
-                app.status.replace(WATCH_CLEANUP_PENDING, "")
-            );
-            app.fail(status);
-            drop(app);
-            runtime.apply_storage_warning();
+            runtime.finish_watch_cleanup(epoch, &request, result);
         });
+    }
+
+    /// Reports cleanup only while the page is still disconnected in the same epoch.
+    fn finish_watch_cleanup(
+        &self,
+        epoch: u64,
+        request: &WatchControlRequest,
+        result: Option<Result<WatchStopped, OpsError>>,
+    ) {
+        if self.epoch.get() != epoch || self.ops.borrow().is_some() {
+            return;
+        }
+        let message = match result {
+            Some(Ok(stopped)) if stopped.operation_id == request.operation_id => {
+                if stopped.detached {
+                    "watch supervision detached; jobs remain running"
+                } else {
+                    "watch stop acknowledged"
+                }
+            }
+            _ => "watch cleanup unconfirmed; the server lease remains the fallback",
+        };
+        self.mark_dirty();
+        let mut app = self.app.borrow_mut();
+        let status = format!(
+            "{}; {message}",
+            app.status.replace(WATCH_CLEANUP_PENDING, "")
+        );
+        app.fail(status);
+        drop(app);
+        self.apply_storage_warning();
     }
 
     pub(super) fn install_visibility_refresh(&self) {
@@ -1156,37 +1246,28 @@ impl EffectExecutor {
         self.refresh_due_at(mode, frame::wall_clock_ms());
     }
 
-    pub(super) fn refresh_due_at(&self, mode: RefreshMode, now: Option<u64>) {
-        // The interval and a tab becoming visible both arrive here.
-        self.mark_dirty();
-        // Nothing to refresh from, and nothing to say beyond the no-token
-        // sentence already on the status line: a tick used to replace it.
-        if self.ops.borrow().is_none() {
-            return;
-        }
+    /// Updates the refresh deadline according to `mode` and returns whether a refresh is due.
+    fn refresh_deadline_ready(&self, mode: RefreshMode, now: Option<u64>) -> bool {
         match mode {
-            RefreshMode::Force => self.schedule_refresh_clock_at(now),
+            RefreshMode::Force => {
+                self.schedule_refresh_clock_at(now);
+                true
+            }
             RefreshMode::IfDue => {
                 if let Some(now) = now {
                     let due = self.app.borrow().refresh_deadline_ms;
                     if due.is_some_and(|deadline| now < deadline) {
-                        return;
+                        return false;
                     }
-                    self.app.borrow_mut().schedule_refresh(
-                        now,
-                        Duration::from_millis(u64::try_from(REFRESH_INTERVAL_MS).unwrap_or(0)),
-                    );
+                    self.schedule_refresh_clock_at(Some(now));
                 }
+                true
             }
         }
-        let Some(effect) = self.refresh_effect() else {
-            return;
-        };
-        let watch_effect = if matches!(&effect, Effect::RefreshJobs) {
-            self.jobs_watch_effect()
-        } else {
-            None
-        };
+    }
+
+    /// Dispatches refresh effects immediately when visible, or defers them while hidden.
+    fn dispatch_or_defer_refresh(&self, effect: Effect, watch_effect: Option<Effect>) {
         let visible = self.book.borrow().visible;
         if !visible {
             let mut book = self.book.borrow_mut();
@@ -1207,6 +1288,74 @@ impl EffectExecutor {
         }
     }
 
+    pub(super) fn refresh_due_at(&self, mode: RefreshMode, now: Option<u64>) {
+        // The interval and a tab becoming visible both arrive here.
+        self.mark_dirty();
+        // Nothing to refresh from, and nothing to say beyond the no-token
+        // sentence already on the status line: a tick used to replace it.
+        let no_source = self.ops.borrow().is_none();
+        if no_source || !self.refresh_deadline_ready(mode, now) {
+            return;
+        }
+        let Some(effect) = self.refresh_effect() else {
+            return;
+        };
+        let watch_effect = if matches!(&effect, Effect::RefreshJobs) {
+            self.jobs_watch_effect()
+        } else {
+            None
+        };
+        self.dispatch_or_defer_refresh(effect, watch_effect);
+    }
+
+    /// Returns the refresh effect for an open detail overlay.
+    fn detail_refresh_effect(app: &App) -> Option<Effect> {
+        // `repeek`, not `follow`: pausing a peek must not pause a log
+        // follow on another tab, and the reverse (TUI parity).
+        if app.view == View::Sessions && app.repeek {
+            app.last_peek
+                .as_ref()
+                .map(|(host, session, backend)| Effect::Peek {
+                    host: host.clone(),
+                    session: session.clone(),
+                    backend: *backend,
+                })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the watch heartbeat effect for the Sync view when a watch is active.
+    fn sync_watch_refresh_effect(app: &App) -> Option<Effect> {
+        if app.watch_operation.is_some()
+            && app.watch_lifecycle.is_some_and(|lifecycle| {
+                matches!(
+                    lifecycle,
+                    WatchLifecycle::Starting | WatchLifecycle::Running
+                )
+            })
+        {
+            Some(Effect::WatchHeartbeat)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the periodic refresh effect for the active top-level view.
+    ///
+    /// Only reached with no overlay open: [`Self::refresh_effect`] answers
+    /// for every overlay first.
+    fn view_refresh_effect(app: &App) -> Option<Effect> {
+        match app.view {
+            View::Fleet => Some(Effect::RefreshFleet),
+            View::Jobs => Some(Effect::RefreshJobs),
+            View::Logs if app.follow && app.log_job.is_some() => Some(Effect::FetchLogs),
+            View::Sessions => Some(Effect::RefreshSessions),
+            View::Sync => Self::sync_watch_refresh_effect(app),
+            _ => None,
+        }
+    }
+
     pub(super) fn refresh_effect(&self) -> Option<Effect> {
         let app = self.app.borrow();
         if app.input.is_some() {
@@ -1224,39 +1373,9 @@ impl EffectExecutor {
             return None;
         }
         if matches!(app.overlay, Overlay::Detail { .. }) {
-            // `repeek`, not `follow`: pausing a peek must not pause a log
-            // follow on another tab, and the reverse (TUI parity).
-            return if app.view == View::Sessions && app.repeek {
-                app.last_peek
-                    .as_ref()
-                    .map(|(host, session, backend)| Effect::Peek {
-                        host: host.clone(),
-                        session: session.clone(),
-                        backend: *backend,
-                    })
-            } else {
-                None
-            };
+            return Self::detail_refresh_effect(&app);
         }
-        match app.view {
-            View::Fleet => Some(Effect::RefreshFleet),
-            View::Jobs => Some(Effect::RefreshJobs),
-            View::Logs if app.follow && app.log_job.is_some() => Some(Effect::FetchLogs),
-            View::Sessions if matches!(app.overlay, Overlay::None) => Some(Effect::RefreshSessions),
-            View::Sync
-                if app.watch_operation.is_some()
-                    && app.watch_lifecycle.is_some_and(|lifecycle| {
-                        matches!(
-                            lifecycle,
-                            WatchLifecycle::Starting | WatchLifecycle::Running
-                        )
-                    }) =>
-            {
-                Some(Effect::WatchHeartbeat)
-            }
-            View::Sync if app.watch_operation.is_some() => None,
-            _ => None,
-        }
+        Self::view_refresh_effect(&app)
     }
 
     /// Jobs are the one view whose rows identify a gang watch target. Keep the
@@ -1534,5 +1653,256 @@ impl EffectExecutor {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used)]
+mod host_tests {
+    use super::EffectExecutor;
+    use crate::requests::RequestSlot;
+    use futures::executor::block_on;
+    use spacedeck_tui::ops::{
+        CannedOps, OpsError, WatchControlId, WatchControlRequest, WatchLifecycle, WatchStopped,
+    };
+    use spacedeck_tui::{
+        App, Effect, FleetOps, RequestAccess, RequestCompletion, RequestKind, View,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn dispatched_fleet_request_reports_source_failure_and_releases_both_slots() {
+        let app = Rc::new(RefCell::new(App::new(Vec::new())));
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+        runtime.dispatch(Effect::RefreshFleet);
+        assert_eq!(app.borrow().status, super::NO_TOKEN_STATUS);
+
+        runtime.replace_source(Some(Rc::new(CannedOps {
+            failure: Some("fixture fleet failure".to_owned()),
+            ..CannedOps::default()
+        })));
+        let task = runtime
+            .prepare_dispatch(Effect::RefreshFleet)
+            .expect("fleet request admitted");
+        assert!(app.borrow().requests_busy());
+        assert!(
+            runtime
+                .book
+                .borrow()
+                .active
+                .contains_key(&RequestSlot::Fleet)
+        );
+        block_on(task);
+        let app = app.borrow();
+        assert!(!app.requests_busy());
+        assert!(runtime.book.borrow().active.is_empty());
+        assert!(
+            app.load_errors
+                .get(&View::Fleet)
+                .is_some_and(|error| error.contains("fixture fleet failure"))
+        );
+    }
+
+    #[test]
+    fn profile_read_admission_coalesces_duplicate_requests() {
+        let app = Rc::new(RefCell::new(App::new(Vec::new())));
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+        runtime.replace_source(Some(Rc::new(CannedOps::default())));
+        let (ticket, _) = runtime
+            .prepare_profiles_request()
+            .expect("profiles admitted");
+        assert_eq!(ticket.slot, RequestSlot::Profiles);
+        assert!(ticket.shared.is_some());
+        assert!(runtime.prepare_profiles_request().is_none());
+        assert_eq!(runtime.book.borrow().active.len(), 1);
+    }
+
+    #[test]
+    fn revocation_batch_keeps_the_source_and_sends_sorted_distinct_tokens() {
+        let app = Rc::new(RefCell::new(App::new(Vec::new())));
+        let runtime = EffectExecutor::new(app, Rc::new(RefCell::new(None)));
+        let tokens = || ["z", "a", "z", "b"].map(str::to_owned).to_vec();
+        assert!(runtime.prepare_revocations(tokens()).is_none());
+
+        let ops: Rc<dyn FleetOps> = Rc::new(CannedOps::default());
+        runtime.replace_source(Some(Rc::clone(&ops)));
+        assert!(runtime.prepare_revocations(Vec::new()).is_none());
+        let (source, tokens) = runtime
+            .prepare_revocations(tokens())
+            .expect("revocations queued");
+        assert!(Rc::ptr_eq(&source, &ops));
+        assert_eq!(tokens, ["a", "b", "z"]);
+    }
+
+    #[test]
+    fn direct_revocation_uses_retry_policy_only_for_the_current_source() {
+        let app = Rc::new(RefCell::new(App::new(Vec::new())));
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+        let token = || "plan-token".to_owned();
+        let refused = || Some(Err(OpsError::refused("no longer authorized")));
+        let epoch = runtime.epoch.get();
+        let _ = runtime.revoke_retries.borrow_mut().failed(&token(), true);
+        let initial = app.borrow().status.clone();
+        runtime.record_direct_revocation(token(), refused(), false, epoch);
+        runtime.record_direct_revocation(token(), refused(), true, epoch + 1);
+        assert_eq!(app.borrow().status, initial);
+        assert!(runtime.revoke_retries.borrow().waiting(&token()));
+
+        runtime.record_direct_revocation(token(), refused(), true, epoch);
+        assert!(!runtime.revoke_retries.borrow().waiting(&token()));
+        assert_eq!(
+            app.borrow().status,
+            "plan revocation failed; the plan expires on its own"
+        );
+
+        let _ = runtime.revoke_retries.borrow_mut().failed(&token(), true);
+        runtime.record_direct_revocation(token(), Some(Ok("revoked".to_owned())), true, epoch);
+        assert!(!runtime.revoke_retries.borrow().waiting(&token()));
+        assert_eq!(EffectExecutor::direct_revocation_failure(None), Some(true));
+    }
+
+    #[test]
+    fn watch_cleanup_reports_matching_replies_and_fences_reconnected_sources() {
+        let app = Rc::new(RefCell::new(App::new(Vec::new())));
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+        let request = WatchControlRequest::new(
+            "original-watch",
+            WatchControlId::try_new("browser-test-control").expect("valid identity"),
+        )
+        .expect("valid watch");
+        let epoch = runtime.epoch.get();
+        for (id, detached, expected) in [
+            ("original-watch", false, "watch stop acknowledged"),
+            (
+                "original-watch",
+                true,
+                "watch supervision detached; jobs remain running",
+            ),
+            (
+                "different-watch",
+                false,
+                "watch cleanup unconfirmed; the server lease remains the fallback",
+            ),
+        ] {
+            app.borrow_mut().status = format!("signed out{}", super::WATCH_CLEANUP_PENDING);
+            runtime.dirty.set(false);
+            let outcome = Some(Ok(WatchStopped {
+                operation_id: id.to_owned(),
+                lifecycle: WatchLifecycle::Cancelled,
+                detached,
+                summary: "fixture stop".to_owned(),
+            }));
+            runtime.finish_watch_cleanup(epoch, &request, outcome);
+            assert_eq!(app.borrow().status, format!("signed out; {expected}"));
+            assert!(runtime.dirty.get());
+        }
+
+        runtime.replace_source(Some(Rc::new(CannedOps::default())));
+        "reconnected".clone_into(&mut app.borrow_mut().status);
+        runtime.dirty.set(false);
+        runtime.finish_watch_cleanup(runtime.epoch.get(), &request, None);
+        assert_eq!(app.borrow().status, "reconnected");
+        assert!(!runtime.dirty.get());
+    }
+
+    #[test]
+    fn logout_status_reports_storage_failure_and_unknown_mutation_outcome() {
+        let status = EffectExecutor::forgotten_token_message(
+            Some("browser storage refused the change"),
+            2,
+            true,
+            true,
+        );
+        assert!(
+            status.starts_with("token forgotten for this page; browser storage refused the change")
+        );
+        assert!(status.contains("clear the saved token in browser settings"));
+        assert!(status.contains("cancelled 2 active request(s)"));
+        assert!(status.contains("server-side effect is unknown"));
+        assert!(status.ends_with(super::WATCH_CLEANUP_PENDING));
+    }
+
+    #[test]
+    fn a_cancelled_browser_request_releases_its_shared_action_slot() {
+        let app = Rc::new(RefCell::new(App::new(Vec::new())));
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+        runtime.book.borrow_mut().enabled = true;
+        {
+            let mut book = runtime.book.borrow_mut();
+            let ticket = book
+                .begin(&app.borrow(), RequestSlot::Action, RequestAccess::Mutating)
+                .expect("a browser action starts");
+            let shared = app
+                .borrow_mut()
+                .begin_request(RequestKind::Action, RequestAccess::Mutating);
+            assert!(book.attach_shared(&ticket, shared));
+        }
+        let read = app
+            .borrow_mut()
+            .begin_request(RequestKind::Fleet, RequestAccess::ReadOnly);
+        assert!(app.borrow().mutation_in_flight());
+        let (cancelled, _) = runtime.cancel_forgotten_requests();
+        runtime.finish_cancelled_requests(cancelled);
+
+        let mut app = app.borrow_mut();
+        assert!(!app.mutation_in_flight());
+        assert!(
+            app.accepts_request(&read),
+            "unrelated app read remains valid"
+        );
+        assert!(app.finish_request(&read, RequestCompletion::Unchanged));
+        assert!(!app.requests_busy());
+    }
+
+    #[test]
+    fn replace_source_finishes_cancelled_tickets_and_requeues_revokes() {
+        let app = Rc::new(RefCell::new(App::new(Vec::new())));
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+        runtime.book.borrow_mut().enabled = true;
+        {
+            let mut book = runtime.book.borrow_mut();
+            let mut ticket = book
+                .begin(&app.borrow(), RequestSlot::Action, RequestAccess::Mutating)
+                .expect("action starts");
+            ticket.approved_plan_token = Some("approved-tok".to_owned());
+            let shared = app
+                .borrow_mut()
+                .begin_request(RequestKind::Action, RequestAccess::Mutating);
+            assert!(book.attach_shared(&ticket, shared));
+        }
+        *runtime.in_flight_revoke.borrow_mut() = Some(super::InFlightRevoke {
+            ticket_id: 99,
+            token: "in-flight-tok".to_owned(),
+        });
+
+        runtime.replace_source(None);
+        assert!(!app.borrow().busy);
+        assert!(!app.borrow().mutation_in_flight());
+        assert_eq!(
+            runtime.queued_revokes.borrow().front().map(String::as_str),
+            Some("in-flight-tok")
+        );
+        assert!(
+            runtime
+                .queued_revokes
+                .borrow()
+                .contains(&"approved-tok".to_owned())
+        );
+
+        runtime.queued_revokes.borrow_mut().clear();
+        for i in 0..super::MAX_QUEUED_REVOKES {
+            runtime
+                .queued_revokes
+                .borrow_mut()
+                .push_back(format!("q-{i}"));
+        }
+        *runtime.in_flight_revoke.borrow_mut() = Some(super::InFlightRevoke {
+            ticket_id: 100,
+            token: "overflow-tok".to_owned(),
+        });
+        runtime.replace_source(None);
+        assert!(runtime.revoke_queue_dropped.get());
+        assert_eq!(app.borrow().status, super::REVOKE_QUEUE_DROPPED);
     }
 }

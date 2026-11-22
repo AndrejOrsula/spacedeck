@@ -46,7 +46,7 @@ use axum::{Json, Router, routing};
 use serde::Deserialize;
 use serde_json::json;
 use spacedeck::audit::{AuditEntry, Face};
-use spacedeck::job::JobId;
+use spacedeck::job::{JobId, LogSlice};
 
 use crate::state::{FaceError, Grant, Spacedeck};
 
@@ -83,6 +83,7 @@ use serde::{Deserializer, Serialize, de};
 use sha2::Sha256;
 use spacedeck::contract::{Envelope, ErrorCode, StreamEvent, Summary};
 use spacedeck::env::SecretEnvironment;
+use spacedeck::jobs::JobClientError;
 use spacedeck::launch::PollScope;
 use spacedeck::listing::{JobRecord, Retention, UnreachableHost};
 use spacedeck::manifest::{Prefer, Unattended, Window};
@@ -269,22 +270,7 @@ struct Api {
 
 impl IntoResponse for FaceError {
     fn into_response(self) -> Response {
-        let status = match self.code {
-            // A read that could not establish an authoritative answer is a
-            // gateway failure even when the shared operation reports an
-            // internal error. The code is the structured contract;
-            // flattening it to 500 makes a retryable unavailable fleet look
-            // like a broken server.
-            ErrorCode::Unreachable => StatusCode::SERVICE_UNAVAILABLE,
-            // What was asked for is not there: the catalog's own word for it
-            // is "HTTP 404", and a missing sync profile, replay record or job
-            // answered 400 beside a `not_found` code.
-            ErrorCode::NotFound => StatusCode::NOT_FOUND,
-            _ => match self.kind {
-                FaceErrorKind::Refused => StatusCode::BAD_REQUEST,
-                FaceErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            },
-        };
+        let status = face_error_status(&self);
         let mut body = serde_json::Map::from_iter([
             (
                 "schema".to_owned(),
@@ -314,6 +300,26 @@ impl IntoResponse for FaceError {
             }
         }
         (status, Json(serde_json::Value::Object(body))).into_response()
+    }
+}
+
+/// The HTTP status a typed face error answers with.
+fn face_error_status(error: &FaceError) -> StatusCode {
+    match error.code {
+        // A read that could not establish an authoritative answer is a
+        // gateway failure even when the shared operation reports an
+        // internal error. The code is the structured contract;
+        // flattening it to 500 makes a retryable unavailable fleet look
+        // like a broken server.
+        ErrorCode::Unreachable => StatusCode::SERVICE_UNAVAILABLE,
+        // What was asked for is not there: the catalog's own word for it
+        // is "HTTP 404", and a missing sync profile, replay record or job
+        // answered 400 beside a `not_found` code.
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        _ => match error.kind {
+            FaceErrorKind::Refused => StatusCode::BAD_REQUEST,
+            FaceErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        },
     }
 }
 
@@ -482,64 +488,93 @@ impl<'de> Deserialize<'de> for FreeQueryInput {
     where
         D: Deserializer<'de>,
     {
-        struct FreeQueryVisitor;
-
-        impl<'de> Visitor<'de> for FreeQueryVisitor {
-            type Value = FreeQueryInput;
-
-            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-                formatter.write_str("free-capacity query parameters")
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut hosts = None;
-                let mut hosts_seen = false;
-                let mut require = None;
-                let mut min_free_mem_mb = None;
-                let mut min_free_mem_seen = false;
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "hosts" | "on" => {
-                            if hosts_seen {
-                                return Err(de::Error::duplicate_field("hosts"));
-                            }
-                            hosts_seen = true;
-                            hosts = Some(map.next_value()?);
-                        }
-                        "require" => {
-                            let value = map.next_value::<String>()?;
-                            append_comma_list(&mut require, &value);
-                        }
-                        "min_free_mem_mb" => {
-                            if min_free_mem_seen {
-                                return Err(de::Error::duplicate_field("min_free_mem_mb"));
-                            }
-                            min_free_mem_seen = true;
-                            min_free_mem_mb = Some(map.next_value()?);
-                        }
-                        _ => {
-                            return Err(de::Error::unknown_field(
-                                &key,
-                                &["hosts", "on", "require", "min_free_mem_mb"],
-                            ));
-                        }
-                    }
-                }
-
-                Ok(FreeQueryInput {
-                    hosts,
-                    require,
-                    min_free_mem_mb,
-                })
-            }
-        }
-
         deserializer.deserialize_map(FreeQueryVisitor)
     }
+}
+
+/// Reads [`FreeQueryInput`] from a query map, merging repeated `require` keys.
+struct FreeQueryVisitor;
+
+impl<'de> Visitor<'de> for FreeQueryVisitor {
+    type Value = FreeQueryInput;
+
+    fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("free-capacity query parameters")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        let mut fields = FreeQueryFields::default();
+        while let Some(key) = map.next_key::<String>()? {
+            fields.read(&key, &mut map)?;
+        }
+        Ok(FreeQueryInput {
+            hosts: fields.hosts,
+            require: fields.require,
+            min_free_mem_mb: fields.min_free_mem_mb,
+        })
+    }
+}
+
+/// The free-capacity query fields read so far, and which single keys were seen.
+#[derive(Default)]
+struct FreeQueryFields {
+    hosts: Option<String>,
+    hosts_seen: bool,
+    require: Option<Vec<String>>,
+    min_free_mem_mb: Option<u64>,
+    min_free_mem_seen: bool,
+}
+
+impl FreeQueryFields {
+    /// Reads one key's value into its field, refusing an unknown key or a repeat.
+    fn read<'de, M>(&mut self, key: &str, map: &mut M) -> Result<(), M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        match key {
+            "hosts" | "on" => {
+                self.hosts = Some(next_single_value(map, &mut self.hosts_seen, "hosts")?);
+            }
+            "require" => {
+                let value = map.next_value::<String>()?;
+                append_comma_list(&mut self.require, &value);
+            }
+            "min_free_mem_mb" => {
+                self.min_free_mem_mb = Some(next_single_value(
+                    map,
+                    &mut self.min_free_mem_seen,
+                    "min_free_mem_mb",
+                )?);
+            }
+            _ => {
+                return Err(de::Error::unknown_field(
+                    key,
+                    &["hosts", "on", "require", "min_free_mem_mb"],
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads the value of a key that may appear once, refusing a repeat as `field`.
+fn next_single_value<'de, M, T>(
+    map: &mut M,
+    seen: &mut bool,
+    field: &'static str,
+) -> Result<T, M::Error>
+where
+    M: MapAccess<'de>,
+    T: Deserialize<'de>,
+{
+    if *seen {
+        return Err(de::Error::duplicate_field(field));
+    }
+    *seen = true;
+    map.next_value()
 }
 
 /// Adds one comma-separated query value to the merged `require` list.
@@ -1341,7 +1376,30 @@ async fn json_refusals(request: extract::Request, next: Next) -> Response {
         .await
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
         .unwrap_or_default();
-    let (code, error) = match status {
+    let (code, error) = refusal_code_and_text(status, &method, &path, &parts.headers, text);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let body = json!({
+        "schema": contract::SCHEMA,
+        "ok": false,
+        "code": code,
+        "error": error,
+    });
+    Response::from_parts(parts, body::Body::from(body.to_string()))
+}
+
+/// The envelope `code` and `error` for a framework refusal's status and text.
+fn refusal_code_and_text(
+    status: StatusCode,
+    method: &http::Method,
+    path: &str,
+    headers: &HeaderMap,
+    text: String,
+) -> (ErrorCode, String) {
+    match status {
         StatusCode::NOT_FOUND if text.is_empty() => (
             ErrorCode::NotFound,
             format!(
@@ -1350,8 +1408,7 @@ async fn json_refusals(request: extract::Request, next: Next) -> Response {
             ),
         ),
         StatusCode::METHOD_NOT_ALLOWED => {
-            let allowed = parts
-                .headers
+            let allowed = headers
                 .get(header::ALLOW)
                 .and_then(|value| value.to_str().ok())
                 .filter(|value| !value.is_empty())
@@ -1377,19 +1434,7 @@ async fn json_refusals(request: extract::Request, next: Next) -> Response {
                 text
             },
         ),
-    };
-    parts.headers.remove(header::CONTENT_LENGTH);
-    parts.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    let body = json!({
-        "schema": contract::SCHEMA,
-        "ok": false,
-        "code": code,
-        "error": error,
-    });
-    Response::from_parts(parts, body::Body::from(body.to_string()))
+    }
 }
 
 /// Refuses a query string on any `/api/v1` request that is not a read, before
@@ -1955,29 +2000,35 @@ async fn logs(
         // Under the same deadline as the lookup: the host answered
         // its poll, which does not mean it will finish this read.
         let read = client.log(host, &job, query.stderr.unwrap_or(false), offset, max_bytes);
-        return match transport::within(&host.name, bounds.deadline, read).await {
-            Ok(slice) => Json(json!({
-                "schema": contract::SCHEMA,
-                "ok": true,
-                "command": "logs",
-                "job_id": job,
-                "host": host.name,
-                "text": slice.text(),
-                "next_offset": slice.next_offset,
-                "size": slice.size,
-                "generation": slice.generation,
-            }))
-            .into_response(),
-            // Typed, like the lookup above: a read that timed out is a 503
-            // with its host and retryability, not a bare 500.
-            Err(error) => state::coordinated_job_client_error(error).into_response(),
-        };
+        let read = transport::within(&host.name, bounds.deadline, read).await;
+        return log_slice_response(&job, &host.name, read);
     }
     FaceError::coded(
         ErrorCode::NotFound,
         format!("no job {job} on any host in that set"),
     )
     .into_response()
+}
+
+/// One log read as the `logs` answer: the slice, or the read's typed failure.
+fn log_slice_response(job: &JobId, host: &str, read: Result<LogSlice, JobClientError>) -> Response {
+    match read {
+        Ok(slice) => Json(json!({
+            "schema": contract::SCHEMA,
+            "ok": true,
+            "command": "logs",
+            "job_id": job,
+            "host": host,
+            "text": slice.text(),
+            "next_offset": slice.next_offset,
+            "size": slice.size,
+            "generation": slice.generation,
+        }))
+        .into_response(),
+        // Typed, like the lookup above: a read that timed out is a 503
+        // with its host and retryability, not a bare 500.
+        Err(error) => state::coordinated_job_client_error(error).into_response(),
+    }
 }
 
 fn unavailable_job_lookup(job: &JobId, evidence: &JobLookupEvidence) -> Response {
@@ -2009,36 +2060,33 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
         return *response;
     }
     api.deck.note_usage(Face::Server, "run");
-    let (script, recorded) = match state::run_payload(&body.command, body.script.as_deref()) {
-        Ok(payload) => payload,
-        Err(error) => return error.into_response(),
-    };
-    let mut script = script;
-    if let Some(cwd) = &body.cwd {
-        script = script.with_cwd(cwd);
+    match run_authorised(&api, &body).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
     }
-    for (name, value) in body.env.iter() {
-        script = script.with_secret_env(name, value);
-    }
+}
+
+/// What [`run`] answers once the caller may mutate: the plan, or the results.
+async fn run_authorised(api: &Api, body: &RunBody) -> Result<Response, FaceError> {
+    let (script, recorded) = state::run_script(
+        &body.command,
+        body.script.as_deref(),
+        body.cwd.as_ref(),
+        &body.env,
+    )?;
     let RunTargets {
         hosts,
         reserved,
         pick,
         placement,
-    } = match api.deck.run_targets(&body.hosts, body.pick_keys()).await {
-        Ok(targets) => targets,
-        Err(error) => return error.into_response(),
-    };
+    } = api.deck.run_targets(&body.hosts, body.pick_keys()).await?;
     let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
     let options = api.deck.run_options(body.max_concurrent, body.timeout_secs);
-    let identities = match hosts
+    let identities = hosts
         .iter()
         .map(|host| Transport::approval_identity(api.deck.transport(), host))
         .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(identities) => identities,
-        Err(error) => return FaceError::internal(error.to_string()).into_response(),
-    };
+        .map_err(|error| FaceError::internal(error.to_string()))?;
     let approval = spacedeck::plan::RunApproval::new(
         &script,
         &options,
@@ -2048,7 +2096,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     .with_pick(pick.as_ref());
     let summary = approval.summary(&recorded, &names);
     // HTTP, MCP and CLI bind the same effective private run material.
-    match api.deck.gate_with_plan(
+    if let Some(plan) = api.deck.gate_with_plan(
         &crate::state::Gate {
             // `Face::Server`, not `Face::Mcp`. The gate hardcoded the MCP face, so
             // every plan the cockpit or a browser produced over HTTP was filed
@@ -2064,16 +2112,12 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
             plan_only: false,
         },
         body.plan.unwrap_or(false),
-    ) {
-        Ok(Some(plan)) => {
-            let plan = plan.placed(placement.as_ref());
-            return (StatusCode::ACCEPTED, Json(plan)).into_response();
-        }
-        Ok(None) => {}
-        Err(error) => return error.into_response(),
+    )? {
+        let plan = plan.placed(placement.as_ref());
+        return Ok((StatusCode::ACCEPTED, Json(plan)).into_response());
     }
 
-    let results = match exec::run(
+    let results = exec::run(
         api.deck.transport(),
         &hosts,
         &script,
@@ -2081,10 +2125,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
         &options,
     )
     .await
-    {
-        Ok(results) => results,
-        Err(error) => return FaceError::internal(error.to_string()).into_response(),
-    };
+    .map_err(|error| FaceError::internal(error.to_string()))?;
     api.deck.record(
         &AuditEntry::new(Face::Server, "run")
             .on(&body.hosts)
@@ -2095,7 +2136,11 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
             .picked(placement.is_some())
             .summary(Summary::of(&results)),
     );
-    run_response(Envelope::new("run", results), &reserved, placement.as_ref())
+    Ok(run_response(
+        Envelope::new("run", results),
+        &reserved,
+        placement.as_ref(),
+    ))
 }
 
 /// The run envelope, with the hosts a weekday reservation kept out as an
@@ -2827,12 +2872,7 @@ async fn events(
         // peer is known only when the listener is `serve_listener`, which
         // stamps it on the request; a router served some other way keeps the
         // global ceiling and nothing finer.
-        let peer = match (peer, quota) {
-            (Some(Extension(ConnectInfo(peer))), Some(Extension(PendingSocketQuota(quota)))) => {
-                Some((peer.ip(), quota))
-            }
-            _ => None,
-        };
+        let peer = pending_socket_peer(peer, quota);
         match admit_pending_socket(&api.pending_peers, &api.unauthenticated_sockets, peer) {
             Ok(permit) => Some(permit),
             Err(reason) => return unauthenticated_socket_refused(&reason),
@@ -2853,6 +2893,19 @@ async fn events(
         .on_upgrade(move |socket| {
             stream_events(api, socket, pre_authorised, authenticated, unauthenticated)
         })
+}
+
+/// The peer address and its pending-socket quota, when the listener stamped both.
+fn pending_socket_peer(
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    quota: Option<Extension<PendingSocketQuota>>,
+) -> Option<(IpAddr, usize)> {
+    match (peer, quota) {
+        (Some(Extension(ConnectInfo(peer))), Some(Extension(PendingSocketQuota(quota)))) => {
+            Some((peer.ip(), quota))
+        }
+        _ => None,
+    }
 }
 
 /// The most a client may send on the event socket in one message or frame.
