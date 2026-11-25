@@ -5,26 +5,26 @@ use clap::{Args, Subcommand};
 /// `spacedeck workflow` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum WorkflowCommand {
-    /// Read target identity and current ownership without changing state.
+    /// Read target identity and ownership without changing state.
     Query(WorkflowQueryArgs),
-    /// Acquire ownership from a bounded private request file.
+    /// Acquire ownership using a private request file.
     Acquire(WorkflowAcquireArgs),
     /// Extend the matching ownership lease.
     Renew(WorkflowRenewArgs),
-    /// Revoke the generation and wait for guarded writers to stop.
+    /// Revoke ownership and wait for guarded writers to stop.
     Fence(WorkflowLeaseArgs),
-    /// Release ownership after all guarded stages have finished.
+    /// Release ownership after guarded stages finish.
     Release(WorkflowLeaseArgs),
-    /// Submit one zero-slot detached job under a workflow lease.
+    /// Submit one detached, zero-slot job under a workflow lease.
     Submit(WorkflowSubmitArgs),
-    /// Push one immutable workflow source directory under a workflow lease.
+    /// Push an immutable workflow source directory under a lease.
     Copy(WorkflowCopyArgs),
 }
 
 /// Arguments shared by the read-only query.
 #[derive(Debug, Args)]
 pub struct WorkflowQueryArgs {
-    /// Exact inventory host name. Host sets and external names are refused.
+    /// Exact inventory host name; host sets and external names are refused.
     #[arg(long, value_name = "HOST")]
     pub on: String,
 }
@@ -32,7 +32,7 @@ pub struct WorkflowQueryArgs {
 /// Arguments for `workflow acquire`.
 #[derive(Debug, Args)]
 pub struct WorkflowAcquireArgs {
-    /// Exact inventory host name. Host sets and external names are refused.
+    /// Exact inventory host name; host sets and external names are refused.
     #[arg(long, value_name = "HOST")]
     pub on: String,
     /// Private JSON acquisition request, capped at 64 KiB.
@@ -49,7 +49,7 @@ pub struct WorkflowAcquireArgs {
 /// Arguments for lease operations that have no additional scalar.
 #[derive(Debug, Args)]
 pub struct WorkflowLeaseArgs {
-    /// Exact inventory host name. Host sets and external names are refused.
+    /// Exact inventory host name; host sets and external names are refused.
     #[arg(long, value_name = "HOST")]
     pub on: String,
     /// Public JSON `Context`, capped at 64 KiB.
@@ -66,7 +66,7 @@ pub struct WorkflowLeaseArgs {
 /// Arguments for `workflow renew`.
 #[derive(Debug, Args)]
 pub struct WorkflowRenewArgs {
-    /// Exact inventory host name. Host sets and external names are refused.
+    /// Exact inventory host name; host sets and external names are refused.
     #[arg(long, value_name = "HOST")]
     pub on: String,
     /// Public JSON `Context`, capped at 64 KiB.
@@ -90,7 +90,7 @@ pub struct WorkflowRenewArgs {
 /// Arguments for `workflow submit`.
 #[derive(Debug, Args)]
 pub struct WorkflowSubmitArgs {
-    /// Exact inventory host name. Host sets and external names are refused.
+    /// Exact inventory host name; host sets and external names are refused.
     #[arg(long, value_name = "HOST")]
     pub on: String,
     /// Public JSON `Context`, capped at 64 KiB.
@@ -102,10 +102,9 @@ pub struct WorkflowSubmitArgs {
     /// Optional preassigned job id for lost-response reconciliation.
     #[arg(long, value_name = "JOB_ID")]
     pub job_id: Option<String>,
-    /// Mark this stage as external work. The target proves completion only
-    /// after a normal exit 0 and descendant-tree quiescence; failure,
-    /// interruption, controller loss, or reboot stays indeterminate until a
-    /// daemon-specific terminal proof exists.
+    /// Mark external work. Completion requires exit 0 and a quiet descendant
+    /// tree; failures, interruption, controller loss, or reboot remain
+    /// indeterminate without daemon-specific proof.
     #[arg(long)]
     pub external_work: bool,
     /// Command argv. Put `--` before a command whose first word starts `-`.
@@ -128,7 +127,7 @@ pub struct WorkflowSubmitArgs {
 /// Arguments for `workflow copy`.
 #[derive(Debug, Args)]
 pub struct WorkflowCopyArgs {
-    /// Exact inventory host name. Host sets and external names are refused.
+    /// Exact inventory host name; host sets and external names are refused.
     #[arg(long, value_name = "HOST")]
     pub on: String,
     /// Public JSON `Context`, capped at 64 KiB.

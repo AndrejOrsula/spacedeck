@@ -1,26 +1,16 @@
 # Errors and exit codes
 
-What `spacedeck` returns to a script, and what each error variant says.
+What `spacedeck` returns to scripts, including each error variant.
 
-**This page is generated** from the enums themselves — their `thiserror`
-messages and their doc comments — by `cargo dev generate-all --mode write`. It is
-a source parse rather than reflection because a `#[error("…")]` message is a
-compile-time template: at run time only its rendered form exists, and a catalog
-has to print `{host}`, not the one host somebody happened to construct it with.
+**Generated source:** `cargo dev generate-all --mode write` parses the error enums, messages and doc comments. Parsing preserves message templates such as `{host}` instead of rendering one runtime value.
 
 ## How to read the message column
 
-The messages are templates. `{host}` and `{pattern:?}` are filled in at the point
-of failure; `{0}` is the wrapped error. A variant marked *(the wrapped error's
-own message)* is `#[error(transparent)]` and adds no text of its own.
+`{host}` and `{pattern:?}` are substituted at failure; `{0}` is the wrapped error. “The wrapped error's own message” marks a transparent error.
 
 ## Partial failure is normal
 
-A fleet operation reports per-host results and folds the identical ones. The
-process exit code classifies the whole fan-out — see the first table — while each
-host's own exit code stays in the results, where a script can read it per host.
-A job's exit status is data too, never the CLI's exit code: `job`, `jobs` and
-`tail` exit 0 whenever the *query* succeeded, whatever the job did.
+The CLI folds identical host results. The process exit code classifies the fleet operation; each host's exit code remains in its result. A job's status is data: `job`, `jobs` and `tail` exit 0 when the query succeeds, even if the job failed. See the [CLI reference](cli.md) for commands and shapes.
 
 <!-- Begin auto-generated errors -->
 
@@ -38,7 +28,7 @@ The exit code classifies the *fan-out*, never a remote command's own status: a r
 
 ## Refusal codes
 
-A machine-readable classification of a refusal.<br><br>The exit code classifies the fan-out and nothing else, so an agent deciding what to do about a refusal had only the English sentence to go on — and a sentence is not an interface: "host \"sprak1\" is not in the inventory (did you mean \"queue1\"?)" and "the host set matched no hosts" call for different actions and differ only in prose. The MCP face sends one in an error's `data`, the HTTP face as `code` in the failure envelope, and the command line's `--json` error envelope as `code` whenever the failing operation named one; a failure written only for a person carries the sentence alone rather than a guessed classification.<br><br>The wire form is the variant name in `snake_case`, which a test pins.
+A machine-readable classification of a refusal.<br><br>Carried in MCP error data, HTTP failure envelopes, and CLI `--json` error envelopes when the operation provides a classification. Human-only errors may omit it. Wire names use `snake_case`.
 
 | Code | Meaning |
 |------|---------|
@@ -47,15 +37,15 @@ A machine-readable classification of a refusal.<br><br>The exit code classifies 
 | `matched_nothing` | The expression parsed but named nothing. |
 | `too_many_hosts` | The expression named more hosts than `limits.max_hosts_per_op`. |
 | `no_exec` | A host in the set is tagged `no-exec` and the verb runs something. |
-| `no_eligible_host` | Nothing in the resolved set may take the work now: every host was kept out by a weekday reservation, a closed inventory window, or by placement, and nothing ran. |
-| `identity_mismatch` | A host is not the machine its inventory entry describes: the probe contradicted its `machine_id` or `hostname` expectation, and nothing ran there. |
+| `no_eligible_host` | No resolved host could take the work; nothing ran. |
+| `identity_mismatch` | A probe contradicted the host's configured `machine_id` or `hostname`; nothing ran there. |
 | `invalid_host_set` | The host-set expression does not parse, or names a host outside the inventory that a job path cannot hold as one component. |
 | `invalid_manifest` | The manifest does not parse, or does not expand. |
 | `invalid_arguments` | The arguments are wrong: missing, contradictory, or unparseable. |
 | `plan_required` | The call needs a plan token it did not carry. |
 | `plan_refused` | The plan token was unknown, spent, expired, or minted for another call. |
-| `not_found` | What was asked for is not there: a job, a manifest, a profile, a session. The caller's error on every face — MCP `invalid_params`, HTTP 404, command-line exit 2 — because nothing ran on its behalf. |
-| `unreachable` | A host could not be reached, or the command could not be run on it. Retryable when the transport says so — MCP `internal_error` with `retryable` in `data`, or an `isError` result for a listing no host answered; HTTP 503, beside the row for a ping; command-line exit 3 when no host answered (or 1 for a partial failure in other fan-outs). `jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`. `jobs` also names each host it could not poll in an `unreachable` array of `host`, `error` and `retryable` rows. |
+| `not_found` | The requested job, manifest, profile, or session does not exist. |
+| `unreachable` | A host could not be reached, or the command could not be run on it. MCP reports `internal_error` with retryability or an `isError` listing when no host answers. HTTP uses 503 or a per-host ping result. The CLI exits 3 if no host answers and 1 on partial failure in other fan-outs. `jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`. `jobs` also names each host it could not poll in an `unreachable` array of `host`, `error` and `retryable` rows. |
 | `internal` | Something went wrong that is not the caller's fault, including a host that answered with malformed pane data. |
 
 ## `AuditLookupError`

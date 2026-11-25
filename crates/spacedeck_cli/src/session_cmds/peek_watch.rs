@@ -145,10 +145,7 @@ pub struct PeekArgs {
     #[arg(long, value_name = "N", default_value_t = DEFAULT_PEEK_LINES)]
     pub lines: u32,
 
-    /// Which multiplexer, when a host has the same name in both.
-    ///
-    /// Rarely needed: the session is found by listing, and a name that is
-    /// unambiguous needs no help.
+    /// Choose a multiplexer when both backends have this session name.
     #[arg(long, value_name = "NAME")]
     pub backend: Option<String>,
 }
@@ -164,7 +161,7 @@ pub struct WatchSessionArgs {
     #[arg(long, value_name = "N", default_value_t = DEFAULT_PEEK_LINES)]
     pub lines: u32,
 
-    /// Which multiplexer, when a host has the same name in both.
+    /// Choose a multiplexer when both backends have this session name.
     #[arg(long, value_name = "NAME")]
     pub backend: Option<String>,
 }

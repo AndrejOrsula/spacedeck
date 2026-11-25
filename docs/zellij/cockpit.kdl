@@ -1,34 +1,18 @@
-// A zellij layout for driving a fleet: the cockpit, a drain, and a log.
-//
-// Copy this to ~/.config/zellij/layouts/cockpit.kdl and start it with
-//
-//     zellij --layout cockpit
-//
-// spacedeck never applies this and never reads it. It asks zellij for a pane
-// when it needs one (`tui.open_in`) and stops there; managing layouts is not
-// something a fleet tool should be doing, and a layout somebody can read and
-// change beats one a program writes.
-//
-// The shape is the one the design recommends: a long-lived cockpit, a place to
-// drain a manifest where its output can be watched, and a log that follows
-// whatever is running. Edit it — the point of shipping it as documentation is
-// that it is a starting position rather than a contract.
+// Copy to ~/.config/zellij/layouts/cockpit.kdl, then run `zellij --layout cockpit`.
+// spacedeck does not apply layouts. This starting layout has a long-lived
+// cockpit, a shell for draining jobs, and an optional log-follow pane.
 layout {
     tab name="hosts" focus=true {
         pane split_direction="vertical" {
-            // The cockpit itself, and the pane an editor replaces when `E` or
-            // `e` is pressed (`--in-place --blocking --close-replaced-pane`).
+            // E/e opens an editor with `--in-place --blocking --close-replaced-pane`.
             pane name="cockpit" size="60%" {
                 command "spacedeck"
                 args "tui"
             }
             pane split_direction="horizontal" size="40%" {
-                // A shell for `submit --drain`, `sync`, and everything the
-                // cockpit's `:` line deliberately does not do in-process.
+                // Run `submit --drain`, `sync`, or other shell commands here.
                 pane name="jobs"
-                // `tail --follow` on whichever job matters; left empty so it
-                // starts as a shell rather than failing on a job id that does
-                // not exist yet.
+                // Start empty; choose a job before following its log.
                 pane name="tail"
             }
         }

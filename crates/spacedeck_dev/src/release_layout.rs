@@ -18,16 +18,22 @@ mod tests {
 
     #[test]
     fn release_preparation_checks_version_and_renders_revision_links() {
-        let guard = RELEASE_WORKFLOW
-            .find("python3 .github/scripts/check-release-version.py")
-            .expect("release version must be checked before the shared gate");
-        let gate = RELEASE_WORKFLOW
-            .find("bash .github/scripts/ci-gates.sh all")
-            .expect("release uses the shared gate");
-        assert!(
-            guard < gate,
-            "a mismatched release must refuse before building"
-        );
+        let preflight = "python3 .github/scripts/check-release-version.py --version \"$version\"";
+        let guards: Vec<usize> = RELEASE_WORKFLOW
+            .match_indices(preflight)
+            .map(|(index, _)| index)
+            .collect();
+        let [gate_preflight, build_preflight] = guards.as_slice() else {
+            panic!("release validation and build must each check the package version");
+        };
+        let native_or_wasm_gate = RELEASE_WORKFLOW
+            .find("run: bash .github/scripts/ci-gates.sh ${{ matrix.suite }}")
+            .expect("release validation must run a selected native or wasm gate");
+        let cockpit_build = RELEASE_WORKFLOW
+            .find("cargo run --locked -p spacedeck_dev -- build-cockpit")
+            .expect("release build must generate the cockpit");
+        assert!(*gate_preflight < native_or_wasm_gate);
+        assert!(*build_preflight < cockpit_build);
         assert!(RELEASE_WORKFLOW.contains("needs: gate"));
 
         let render = RELEASE_WORKFLOW
@@ -75,15 +81,10 @@ mod tests {
 
         let staging_template = shell_assignment(RELEASE_WORKFLOW, "staging");
         let archive_template = shell_assignment(RELEASE_WORKFLOW, "archive");
-        let (binary_name, destination_template) = workflow_binary_copy(RELEASE_WORKFLOW);
+        let binary_name = workflow_binary_copy(RELEASE_WORKFLOW);
         let staging = render_workflow(staging_template, VERSION, TARGET, "");
         let archive = render_workflow(archive_template, VERSION, TARGET, &staging);
-        let destination = render_workflow(destination_template, VERSION, TARGET, &staging);
-        let archive_member = if destination.ends_with('/') {
-            format!("{destination}{binary_name}")
-        } else {
-            destination
-        };
+        let archive_member = format!("{staging}/{binary_name}");
 
         let manifest_binary = manifest
             .get("bin")
@@ -153,12 +154,14 @@ mod tests {
         assert!(RELEASE_WORKFLOW.contains("--target \"$TARGET\""));
         assert!(RELEASE_WORKFLOW.contains("--revision \"$revision\""));
         assert!(RELEASE_WORKFLOW.contains("test \"$revision\" = \"$GITHUB_SHA\""));
-        assert!(RELEASE_WORKFLOW.contains("native=(--run-native)"));
         assert!(RELEASE_WORKFLOW.contains("spacedeck-*.verification.json"));
-        assert!(
-            RELEASE_WORKFLOW.contains("verify downloaded archives before release creation"),
-            "the publish job must verify downloaded artifacts too"
-        );
+        let downloaded_verification = RELEASE_WORKFLOW
+            .find("python3 -B .github/scripts/check-release-artifacts.py artifacts")
+            .expect("downloaded archives must be checked before publication");
+        let create_release = RELEASE_WORKFLOW
+            .find("gh release create \"$GITHUB_REF_NAME\"")
+            .expect("the publish job must create a draft release");
+        assert!(downloaded_verification < create_release);
         assert!(
             RELEASE_WORKFLOW.contains(
                 "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
@@ -184,52 +187,53 @@ mod tests {
 
     #[test]
     fn release_workflow_actions_are_immutable_refs() {
-        for (workflow_name, workflow) in [
+        for (source_name, source) in [
             ("release.yml", RELEASE_WORKFLOW),
             ("rust.yml", RUST_WORKFLOW),
         ] {
             let mut action_count = 0;
-            let mut local_isolation_action_count = 0;
-            for line in workflow.lines() {
+            let mut local_action_count = 0;
+            for line in source.lines() {
                 let Some(action) = line.trim().strip_prefix("- uses: ") else {
                     continue;
                 };
                 if action.starts_with("./") {
-                    assert_eq!(
-                        action, "./.github/actions/ci-environment",
-                        "{workflow_name}: only the repository-owned isolation action may be local"
+                    let allowed = matches!(
+                        action,
+                        "./.github/actions/setup-rust" | "./.github/actions/ci-environment"
                     );
-                    local_isolation_action_count += 1;
+                    assert!(allowed, "{source_name}: unexpected local action {action}");
+                    local_action_count += 1;
                     continue;
                 }
                 let (name, reference) = action
                     .split_once('@')
-                    .unwrap_or_else(|| panic!("{workflow_name}: each action must have a ref"));
+                    .unwrap_or_else(|| panic!("{source_name}: each action must have a ref"));
                 let sha = reference.split_whitespace().next().unwrap_or_else(|| {
-                    panic!("{workflow_name}: action {name} ref must not be empty")
+                    panic!("{source_name}: action {name} ref must not be empty")
                 });
                 assert!(
                     !name.is_empty(),
-                    "{workflow_name}: action name must not be empty"
+                    "{source_name}: action name must not be empty"
                 );
                 assert_eq!(
                     sha.len(),
                     40,
-                    "{workflow_name}: action {name} ref must be a commit SHA"
+                    "{source_name}: action {name} ref must be a commit SHA"
                 );
                 assert!(
                     sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                    "{workflow_name}: action {name} ref must contain only hexadecimal digits"
+                    "{source_name}: action {name} ref must contain only hexadecimal digits"
                 );
                 action_count += 1;
             }
             assert!(
                 action_count >= 1,
-                "{workflow_name}: workflow must use at least one remotely pinned action"
+                "{source_name}: source must use pinned actions"
             );
             assert!(
-                local_isolation_action_count >= 1,
-                "{workflow_name}: workflow must use the private path bootstrap"
+                local_action_count >= 1,
+                "{source_name}: workflow must use local setup"
             );
         }
     }
@@ -265,54 +269,30 @@ mod tests {
     }
 
     #[test]
-    fn cross_build_overrides_runner_only_host_settings() {
+    fn release_native_build_and_archive_verification_match() {
         assert!(
-            RELEASE_WORKFLOW.contains("--config 'build.rustc-wrapper=\"\"'"),
-            "cross builds must not require a host-only rustc wrapper"
-        );
-        assert!(
-            RELEASE_WORKFLOW.contains("--config 'target.x86_64-unknown-linux-gnu.linker=\"cc\"'"),
-            "cross host build scripts must use the image compiler"
-        );
-        assert!(
-            RELEASE_WORKFLOW.contains("--config 'target.x86_64-unknown-linux-gnu.rustflags=[]'"),
-            "cross host build scripts must not inherit host-only flags"
-        );
-        let release_build_target_dir =
-            "--target-dir \"$SPACEDECK_CI_ROOT/cross/${{ matrix.target }}\"";
-        assert_eq!(
-            RELEASE_WORKFLOW.matches(release_build_target_dir).count(),
-            1,
-            "release cross output must live under its private job root"
-        );
-        assert_eq!(
             RELEASE_WORKFLOW
-                .matches("CROSS_TARGET_DIR=\"$SPACEDECK_CI_ROOT/cross/$TARGET\"")
-                .count(),
-            1,
-            "release packaging must resolve the matching private cross output"
+                .contains("cargo build --release --locked -p spacedeck_cli --target \"$TARGET\"")
         );
-        assert!(
-            !job_header(RELEASE_WORKFLOW, "build").contains("CROSS_TARGET_DIR:"),
-            "release target directory must be step-scoped"
-        );
-        assert!(
-            RELEASE_WORKFLOW.contains("test -x \"$CROSS_TARGET_DIR/${TARGET}/release/spacedeck\"")
-                && RELEASE_WORKFLOW
-                    .contains("cp \"$CROSS_TARGET_DIR/${TARGET}/release/spacedeck\""),
-            "release cross build and packaging must use the isolated target directory"
-        );
-        let termux_target_dir =
-            "--target-dir \"$SPACEDECK_CI_ROOT/cross/aarch64-unknown-linux-musl\"";
         assert_eq!(
-            RUST_WORKFLOW.matches(termux_target_dir).count(),
-            1,
-            "Termux cross output must live under its private job root"
+            RELEASE_WORKFLOW.matches("--target \"$TARGET\"").count(),
+            2,
+            "build and archive verifier must use the same selected target"
+        );
+        assert!(RELEASE_WORKFLOW.contains("--target-dir \"$SPACEDECK_CI_ROOT/musl/$TARGET\""));
+        assert!(
+            RELEASE_WORKFLOW.contains("--evidence \"${staging}.verification.json\" --run-native"),
+            "both native release runners must execute the archive binary during verification"
         );
         assert!(
-            !job_header(RUST_WORKFLOW, "termux").contains("CROSS_TARGET_DIR:"),
-            "Termux target directory must be step-scoped"
+            RELEASE_WORKFLOW.contains("$SPACEDECK_CI_ROOT/musl/$TARGET")
+                && RELEASE_WORKFLOW.contains("$MUSL_TARGET_DIR/${TARGET}/release/spacedeck"),
+            "packaging must consume the matching private native target output"
         );
+
+        assert!(RUST_WORKFLOW.contains(
+            "cargo build --release --locked -p spacedeck_cli --target aarch64-unknown-linux-musl"
+        ));
     }
 
     fn value_string<'a>(table: &'a Map<String, toml::Value>, key: &str) -> &'a str {
@@ -338,35 +318,27 @@ mod tests {
         value
     }
 
-    fn job_header<'a>(workflow: &'a str, job: &str) -> &'a str {
-        let marker = format!("\n  {job}:\n");
-        let (_, job_body) = workflow
-            .split_once(&marker)
-            .unwrap_or_else(|| panic!("workflow must define the {job} job"));
-        job_body.split_once("\n    steps:\n").map_or_else(
-            || panic!("{job} job must define steps"),
-            |(header, _)| header,
-        )
-    }
-
-    fn workflow_binary_copy(workflow: &str) -> (&str, &str) {
-        let prefix = "cp \"$CROSS_TARGET_DIR/${TARGET}/release/";
-        let suffix = r#"" ""#;
-        let matches: Vec<(&str, &str)> = workflow
+    fn workflow_binary_copy(workflow: &str) -> &str {
+        let matches: Vec<&str> = workflow
             .lines()
             .filter_map(|line| {
                 let line = line.trim();
-                let rest = line.strip_prefix(prefix)?;
-                let (binary, destination) = rest
-                    .strip_suffix('"')
-                    .and_then(|rest| rest.split_once(suffix))?;
-                Some((binary, destination))
+                if !line.starts_with("cp \"") || !line.contains("/release/") {
+                    return None;
+                }
+                let (source, destination) = line.rsplit_once(' ')?;
+                if destination != "\"$staging/\"" {
+                    return None;
+                }
+                source
+                    .rsplit_once("/release/")
+                    .and_then(|(_, binary)| binary.strip_suffix('"'))
             })
             .collect();
-        let [copy] = matches.as_slice() else {
+        let [binary] = matches.as_slice() else {
             panic!("release workflow must copy one target binary into the staging directory");
         };
-        *copy
+        binary
     }
 
     fn render_workflow(template: &str, version: &str, target: &str, staging: &str) -> String {

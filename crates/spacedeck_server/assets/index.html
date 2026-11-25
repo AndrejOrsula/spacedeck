@@ -59,6 +59,7 @@
         color: #d8d8e0;
         line-height: normal;
       }
+      #cockpit:empty { background: var(--page-bg); }
       /* A browser's default `pre` margin made every row half as tall again as
          the cell the backend measured. */
       #cockpit pre { margin: 0; }
@@ -182,6 +183,7 @@
       #fallback {
         position: fixed;
         inset: 3rem 0 0 0;
+        background: var(--page-bg);
         overflow: auto;
         margin: 0 1rem;
         max-width: 46rem;
@@ -225,28 +227,17 @@
     <input id="softkey" autocapitalize="off" autocorrect="off" autocomplete="off"
            spellcheck="false" aria-hidden="true" tabindex="-1" />
     <nav id="keypad" aria-label="cockpit keys"></nav>
-    <noscript><p>The cockpit needs JavaScript. The CLI does not.</p></noscript>
-    <div class="note" id="fallback">
-      <p>
-        The cockpit bundle did not load from this server. The API it would use
-        is running: <code>/api/v1/fleet</code>, <code>/api/v1/jobs</code>,
-        <code>/api/v1/run</code>, and <code>/mcp</code> for agents. Every one
-        needs <code>Authorization: Bearer &lt;token&gt;</code>.
-      </p>
-      <p>
-        To serve it, start the server with
-        <code>spacedeck serve --cockpit &lt;dir&gt;</code>: release tarballs
-        ship the bundle as <code>./cockpit</code>, and a source checkout builds
-        it with <code>cargo dev build-cockpit</code>. If it is already started
-        that way, the browser console says why the bundle failed to load.
-      </p>
-      <p>
-        Meanwhile the same views run in a terminal:
-        <code>spacedeck tui --remote &lt;this url&gt;</code> — the same code,
-        drawing from the same API.
+    <div class="note" id="fallback" aria-live="polite">
+      <noscript><p>The cockpit needs JavaScript. Use <code>spacedeck tui --remote &lt;this url&gt;</code>.</p></noscript>
+      <p id="fallback-status"></p>
+      <p id="fallback-help" hidden>
+        Check the browser console. Run <code>spacedeck serve --cockpit ./cockpit</code>
+        for a shipped bundle, or build from source with
+        <code>cargo dev build-cockpit</code>, then reload.
       </p>
     </div>
     <script>
+      document.getElementById('fallback-status').textContent = 'Loading cockpit…';
       // A soft keyboard and a keypad, so a phone is a cockpit rather than a
       // monitor. Both dispatch ordinary `keydown` events on the terminal grid,
       // which is where the WASM backend listens — so there is one input path
@@ -429,7 +420,7 @@
               sessionStorage.setItem('spacedeck.pending-token', value);
             } catch {
               if (fileStatus) {
-                fileStatus.textContent = 'browser storage refused the token; open this page once with ?token=… instead';
+                fileStatus.textContent = 'Could not pass the token safely. Allow browser storage, or open this page once with ?token=….';
               }
               return;
             }
@@ -496,6 +487,10 @@
         // The fallback text stays. It cannot tell an absent bundle from one
         // that failed to start, so the reason goes where it can be read.
         document.documentElement.removeAttribute('data-spacedeck-pending-token');
+        const status = document.getElementById('fallback-status');
+        if (status) status.textContent = 'Cockpit failed to load.';
+        const help = document.getElementById('fallback-help');
+        if (help) help.hidden = false;
         console.error('spacedeck: the cockpit bundle did not start', error);
       }
       if ('serviceWorker' in navigator) {

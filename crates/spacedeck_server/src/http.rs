@@ -1771,19 +1771,10 @@ async fn sync_profiles(
     .into_response()
 }
 
-/// A telemetry sweep of a host set: reachability, load, memory, disk, GPUs and
-/// measured detached-job support and the fresh GPU-recovery capacity policy.
-/// Each GPU keeps an optional wire memory marker (`supported`, `unsupported`
-/// or `unknown`); human output renders the exact unsupported pair as `n/a` and
-/// malformed or mixed readings as `unknown`. A reachable row preserves the
-/// recovery state and warning beside its configured slots.
-///
-/// The same sample `status` and `gpus` print, in the envelope. It is a live
-/// sweep and costs a connection per host, which is why the cockpit polls it on
-/// a timer rather than per keystroke. A successful capability probe adds
-/// `job_support` (`supported`, `degraded` or `unsupported`) to each row; a
-/// failed or timed-out probe leaves telemetry intact and reports its uncertainty
-/// in `job_support_error`.
+/// Live per-host reachability, load, memory, disk, GPU and detached-job
+/// support. GPU memory is `supported`, `unsupported` or `unknown`; job support
+/// is `supported`, `degraded` or `unsupported`. Probe failures leave telemetry
+/// intact and report `job_support_error`.
 async fn fleet(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2200,10 +2191,9 @@ where
     }
 }
 
-/// Free capacity per host: a lease fact, with the effective capacity policy
-/// carried beside it when the host answered. A failed recovery probe remains a
-/// normal candidate with an `unknown` policy; only an occupancy transport
-/// failure becomes an unreachable row.
+/// Free capacity slots per host, with effective capacity policy. A failed
+/// recovery probe remains a reachable candidate with an `unknown` policy;
+/// occupancy transport failure makes the row unreachable.
 async fn free(
     State(api): State<Api>,
     headers: HeaderMap,

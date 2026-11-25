@@ -61,23 +61,20 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     let mut skipped = 0;
 
     out.push_str(
-        "# Proposed by `spacedeck config init` from ~/.ssh/config.\n\
-         #\n\
-         # This file is also the allowlist: spacedeck refuses to operate on a host\n\
-         # that is not described here. Entries that could not be vouched for are\n\
-         # commented out with the reason. Read them before uncommenting.\n\n",
+        "# Proposed from ~/.ssh/config by `spacedeck config init`.\n\
+         # Review before enabling: this file is the host allowlist.\n\
+         # Skipped entries stay commented out.\n\n",
     );
 
     out.push_str(
-        "# Local execution is opt-in. Add a separate block, omit addr, and review its\n# account-level filesystem and process authority before uncommenting:\n# [hosts.\"local\"]\n# local = true\n\n",
+        "# Local is opt-in; omit addr. Review account-level file and process access:\n# [hosts.\"local\"]\n# local = true\n\n",
     );
 
     for diagnostic in &parsed.diagnostics {
         if let SshConfigDiagnostic::Include(error) = diagnostic {
             let _ = writeln!(
                 out,
-                "# skipped: {error}; hosts defined in that include are not proposed, and \
-                 spacedeck will not connect to any host while this include is unreadable\n"
+                "# skipped: {error}; spacedeck will not connect until fixed. Fix the include, then rerun `config init`.\n"
             );
         }
     }
@@ -114,9 +111,8 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     if accepted > cap {
         let _ = write!(
             out,
-            "# {accepted} hosts are proposed, and an operation on more than {cap} at once is\n\
-             # refused by default — including `ping @all`. Name a smaller set, or raise the\n\
-             # cap deliberately; it is the blast radius of every command.\n\
+            "# {accepted} hosts exceed the default per-operation cap of {cap}.\n\
+             # Name a smaller set or raise the cap deliberately.\n\
              # [limits]\n\
              # max_hosts_per_op = {accepted}\n\n"
         );
@@ -203,9 +199,9 @@ fn shared_login_node(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
         .iter()
         .find(|h| host.contains(**h) || pattern.contains(**h))?;
     Some(format!(
-        "{hint:?} says this is probably a shared login node, so it is proposed no-exec: \
-         visible to sync and status, refused by run and submit, outside @all. \
-         Delete the tag if it is really yours to run commands on."
+        "{hint:?}: likely shared login node; no-exec keeps it out of @all and blocks run/submit. \
+         Still visible to sync/status. \
+         Remove the tag only if you own this host."
     ))
 }
 
@@ -241,9 +237,9 @@ fn jump_hosts(parsed: &SshConfigFile) -> BTreeSet<String> {
 fn jump_host(pattern: &str, jumps: &BTreeSet<String>) -> Option<String> {
     jumps.contains(&pattern.to_ascii_lowercase()).then(|| {
         format!(
-            "{pattern:?} is the ProxyJump of another entry, so it is proposed no-exec: \
-             visible to sync, status and ping, refused by run and submit, outside @all. \
-             Delete the tag if you really run commands on the bastion itself."
+            "{pattern:?} is the ProxyJump of another entry; no-exec keeps it out of @all and blocks run/submit. \
+             Still visible to sync/status/ping. \
+             Remove the tag only if you own this host."
         )
     })
 }
@@ -255,12 +251,12 @@ fn suspicious(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
     // the host-set exclusion operator — and `ping @all` dialled `!web-prod:22`.
     if pattern.starts_with('!') {
         return Some(format!(
-            "skipped: {pattern:?} is a negated pattern, which excludes hosts from a block rather than naming one"
+            "skipped: {pattern:?} excludes a host; it does not name one"
         ));
     }
     if pattern.contains('*') || pattern.contains('?') {
         return Some(format!(
-            "skipped: {pattern:?} is a wildcard, and a wildcard in the allowlist is not an allowlist"
+            "skipped: {pattern:?} is a wildcard; add specific host names instead"
         ));
     }
     let host = entry.hostname.as_deref().unwrap_or(pattern);
@@ -268,7 +264,7 @@ fn suspicious(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
     let lowered = host.to_ascii_lowercase();
     if FORGES.iter().any(|f| lowered.contains(f)) {
         return Some(format!(
-            "skipped: {host:?} looks like a code forge rather than a machine you run commands on"
+            "skipped: {host:?} looks like a code forge; add it only if it is a host you run commands on"
         ));
     }
     None
@@ -405,7 +401,7 @@ Host queue1
         assert!(
             proposal
                 .rendered
-                .contains("looks like a code forge rather than a machine"),
+                .contains("looks like a code forge; add it only"),
             "{}",
             proposal.rendered
         );
@@ -421,7 +417,7 @@ Host queue1
         assert!(
             proposal
                 .rendered
-                .contains("looks like a code forge rather than a machine"),
+                .contains("looks like a code forge; add it only"),
             "{}",
             proposal.rendered
         );
@@ -589,7 +585,7 @@ Host queue1
         assert!(
             proposal
                 .rendered
-                .contains("# skipped: \"!web-prod\" is a negated pattern"),
+                .contains("# skipped: \"!web-prod\" excludes a host"),
             "{}",
             proposal.rendered
         );

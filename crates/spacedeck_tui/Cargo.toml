@@ -13,26 +13,18 @@ categories.workspace = true
 
 [features]
 default = ["native"]
-# The direct-SSH data source. A WASM build selects neither and supplies its own
-# `FleetOps` over HTTP — which is why the trait exists at all.
-# The WASM cockpit takes none of this: it gets the types-only core and an HTTP
-# data source. A member cannot turn off an inherited dependency's default
-# features, which is why `spacedeck` is default-features-off at the workspace
-# level and `system` is named here instead.
+# Native SSH source; the browser supplies `FleetOps` over HTTP.
+# Workspace defaults are off so this member can select `system` explicitly.
 native = ["dep:tokio", "dep:base64", "dep:serde_json", "ratatui/crossterm", "spacedeck/system"]
-# Talk to a `spacedeck serve` over HTTP instead of over SSH. This is what the
-# web cockpit uses, and it is equally useful natively: `tui --remote <url>`
-# drives a fleet the local machine has no SSH reach into.
+# HTTP source for the browser and `tui --remote <url>`.
 http = ["dep:reqwest", "dep:serde_json", "dep:js-sys"]
 
 [dependencies]
 spacedeck.workspace = true
-# For OSC 52, which is how a yank reaches the terminal a person is actually
-# sitting at rather than the fleet host's own clipboard.
+# OSC 52 sends copied text to the local terminal clipboard.
 base64 = { workspace = true, optional = true }
 ratatui.workspace = true
-# `stream` is what lets a response body be read and bounded chunk by chunk
-# instead of buffered whole before its size is known.
+# Stream responses so size limits apply before the body is fully buffered.
 reqwest = { workspace = true, optional = true, features = ["stream"] }
 futures.workspace = true
 serde.workspace = true
@@ -41,13 +33,11 @@ tokio = { workspace = true, optional = true }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
-# The browser's wall clock, for a plan's remaining lifetime. A wasm32 build has
-# no `SystemTime`: calling it panics, which left the Config tab of the browser
-# cockpit busy forever. Already in the graph through reqwest's wasm client.
+# Browser wall clock for plan expiry; wasm32 has no `SystemTime`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { version = "0.3.107", optional = true }
 
-# Native HTTPS uses platform certificate verification. Browser builds use fetch.
+# Native HTTPS uses platform certificate verification; browsers use fetch.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { workspace = true, optional = true, features = ["rustls"] }
 
@@ -57,9 +47,7 @@ axum.workspace = true
 spacedeck_server = { workspace = true, features = ["http"] }
 tokio = { workspace = true }
 
-# A pseudo-terminal for the terminal-lifecycle tests: the cockpit's
-# raw mode, alternate screen and cursor are checked on a private PTY, never on
-# the terminal running the tests.
+# Private PTY for terminal lifecycle tests.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["pty", "termios", "std"] }
 

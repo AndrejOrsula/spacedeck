@@ -7,51 +7,33 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Internal tooling: this crate generates the repository's reference pages and is
-# never released. It is reached through the `cargo dev` alias in
-# `.cargo/config.toml`, never as a dependency of anything shipped.
+# Internal reference generator, invoked through the `cargo dev` alias.
 publish = false
 
 [[bin]]
 name = "spacedeck_dev"
 path = "src/main.rs"
-# Documented, deliberately. This crate is nothing but its binary, so `doc =
-# false` would put the `GeneratedDoc` contract — the thing every future
-# generator is written against — outside `cargo doc --workspace -D warnings`,
-# and a broken link in it would never be caught.
+# Keep the binary documented so workspace rustdoc checks `GeneratedDoc`.
 doc = true
 
 [dependencies]
-# The CLI reference walks the *real* command line through
-# `clap::CommandFactory`, which is why `spacedeck_cli` has a library target at
-# all. A path dependency rather than a workspace one, because nothing published
-# depends on `spacedeck_cli` — but with a version requirement even so: a
-# path-only dependency is a wildcard, and `cargo deny` refuses those because a
-# wildcard is a dependency nobody has decided the bounds of.
+# Walk the real CLI through `CommandFactory`; keep a version bound because
+# cargo-deny rejects wildcard path dependencies.
 spacedeck_cli = { path = "../spacedeck_cli", version = "0.2.0" }
 
-# The configuration reference serialises `Config::default()` rather than
-# transcribing the numbers, so it needs the type itself. Types only — the
-# `system` feature is not wanted here.
+# Serialize `Config::default()` without enabling the `system` feature.
 spacedeck = { workspace = true }
 
-# The MCP reference reads the same tool router as `tools/list`.
 spacedeck_server = { workspace = true, features = ["mcp"] }
-# Reading the `schemars`-derived argument schemas out of that manifest.
 rmcp = { workspace = true }
 serde_json = { workspace = true }
 
-# This crate's own command line — and, more importantly, the same `clap` the CLI
-# resolves to. `CommandFactory` hands back a `clap::Command`, so a mismatched
-# major would be a type error rather than a silent bug; the requirement is
-# `spacedeck_cli`'s verbatim through the workspace entry.
+# Match the CLI's clap version for the shared `CommandFactory` type.
 clap = { workspace = true }
 serde = { workspace = true }
 syn = { workspace = true }
 thiserror = { workspace = true }
-# The environment catalog: descriptions cannot be recovered from a call site, so
-# they are curated in `environment.toml` and cross-checked against what the
-# source actually reads.
+# Curated env descriptions are cross-checked against source reads.
 toml = { workspace = true }
 
 [dev-dependencies]

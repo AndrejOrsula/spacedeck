@@ -98,7 +98,7 @@ pub fn verify(mut render: impl FnMut(&App, u16, u16) -> String) {
         let (mut app, request, hosts) = fixture();
         let first = render(&app, width, 20);
         assert_eq!(first, render(&app, width, 20));
-        assert!(first.contains("y to go ahead"), "{first}");
+        assert!(first.contains("y: approve · other: cancel"), "{first}");
         assert!(!first.contains(PRIVATE_VALUE), "{first}");
 
         let mut visible = first;

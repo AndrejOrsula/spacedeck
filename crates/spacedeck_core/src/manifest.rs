@@ -1,27 +1,12 @@
-//! Job manifests: the declarative form of a job matrix.
+//! Declarative job matrices: a manifest expands parameter axes into planned
+//! jobs for the scheduler.
 //!
-//! A manifest is a TOML document describing *one* command template, a set of
-//! parameter axes, and the constraints under which the resulting jobs may be
-//! placed. Expanding it yields the cartesian product of the axes — one
-//! [`PlannedJob`] per point — which the scheduler then places onto hosts.
+//! Commands use argv arrays by default: substitutions stay within each
+//! argument and are never re-split. String commands explicitly invoke a remote
+//! shell, and `--plan` flags them. Manifests support substitution only, without
+//! conditionals, arithmetic or nesting. String substitutions are shell syntax,
+//! so their quoting is the manifest author's responsibility.
 //!
-//! Two rules run through everything here and are worth stating before the types.
-//!
-//! **Argv is canonical.** A `command` is an array, each element is one
-//! argv item, and a `{param}` renders *within* an element and is never
-//! re-split. A parameter value containing a space, a quote, or a `;` therefore
-//! cannot become a second argument or a second command, whether it came from a
-//! human or — the case this exists for — from an agent. The string form is
-//! accepted, but it is an explicit opt-in to the remote shell and `--plan`
-//! flags it.
-//!
-//! **No logic in manifests.** Substitution is the whole language: no
-//! conditionals, no arithmetic, no nesting. Anything more belongs in the script
-//! the manifest invokes. That restraint, with the argv form, is what makes a
-//! manifest safe to render from an untrusted axis value, and what makes
-//! `--plan` output exhaustive rather than indicative. The string form
-//! substitutes values into shell text verbatim, so a value there is shell
-//! syntax; quoting it is the manifest author's job.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

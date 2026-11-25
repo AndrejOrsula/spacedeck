@@ -280,7 +280,9 @@ function main() {
   const attempt = safePart(process.env.GITHUB_RUN_ATTEMPT, "GITHUB_RUN_ATTEMPT");
   const job = safePart(process.env.GITHUB_JOB, "GITHUB_JOB");
   const suffix = process.env.INPUT_SUFFIX ? `-${safePart(process.env.INPUT_SUFFIX, "suffix")}` : "";
-  const root = path.join(runnerTemp, `spacedeck-ci-${runId}-${attempt}-${job}${suffix}`);
+  // Hosted jobs get a fresh VM. Stable paths let Cargo caches match across runs.
+  const prefix = process.env.RUNNER_ENVIRONMENT === "github-hosted" ? "" : `${runId}-${attempt}-`;
+  const root = path.join(runnerTemp, `spacedeck-ci-${prefix}${job}${suffix}`);
   const owner = crypto.randomUUID();
 
   fs.mkdirSync(root, { mode: 0o700 });

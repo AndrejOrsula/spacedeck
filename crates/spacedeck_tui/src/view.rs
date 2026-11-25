@@ -1,10 +1,4 @@
-//! Rendering: [`App`] in, widgets out.
-//!
-//! Every function here is a pure read of the state, so a test can render into a
-//! `TestBackend` buffer and assert on what an operator would actually see. That
-//! matters more for a cockpit than for most code: the whole product is what is
-//! on the screen, and "it compiles" says nothing about whether a host that is
-//! down looks any different from one that is idle.
+//! Render [`App`] into terminal cells. Tests read those cells with `TestBackend`.
 
 use std::fmt::Write as _;
 
@@ -202,10 +196,8 @@ fn draw_confirm(frame: &mut Frame, area: Rect, app: &App, plan: &str) {
     // The approve and cancel keys go first in the title *and* last in the
     // body: a title is cut at the terminal's width, and at 60 columns the
     // one key that approves used to be the part that was cut.
-    let content = Paragraph::new(format!(
-        "{plan}\n\ny to go ahead — j/k/u/d scroll — any other key cancels"
-    ))
-    .wrap(Wrap { trim: false });
+    let content = Paragraph::new(format!("{plan}\n\ny approves; any other key cancels"))
+        .wrap(Wrap { trim: false });
     let expiry = app
         .confirmation
         .as_ref()
@@ -226,8 +218,7 @@ fn draw_confirm(frame: &mut Frame, area: Rect, app: &App, plan: &str) {
     } else {
         format!(" — offset {}", app.confirmation_scroll)
     };
-    let title =
-        format!("confirm: y to go ahead, other keys cancel{expiry}{offset} — j/k scroll, u/d page");
+    let title = format!("y: approve · other: cancel{expiry}{offset} · j/k scroll · u/d page");
     let paragraph = content
         .scroll((
             u16::try_from(app.confirmation_scroll).unwrap_or(u16::MAX),
@@ -309,9 +300,29 @@ fn wrapped_rows(line: &str, width: usize) -> usize {
     rows
 }
 
-// Three panes of one modal whose titles carry its legend; split up, the two
-// modes' legends would drift apart.
-#[allow(clippy::too_many_lines)]
+fn submit_manifest_rows(app: &App) -> Vec<Row<'static>> {
+    app.manifests
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let recent = app.history.iter().any(|record| {
+                record.action == "submit" && record.argv.iter().any(|argument| argument == path)
+            });
+            let label = if recent {
+                format!("recent  {path}")
+            } else {
+                path.clone()
+            };
+            let row = Row::new(vec![label]);
+            if index == app.manifest_cursor {
+                row.style(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                row
+            }
+        })
+        .collect()
+}
+
 fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
     let area = modal(area, 82, 75);
     frame.render_widget(Clear, area);
@@ -324,31 +335,25 @@ fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
         .constraints(constraints)
         .split(area);
 
+    let drain = if app.submit_drain { "on" } else { "off" };
     if app.submit_text_mode {
+        let (text, title) = match &app.input {
+            Some(app::Input {
+                kind: InputKind::SubmitText,
+                buffer,
+            }) => (buffer.as_str(), "TOML · enter: newline  esc: done"),
+            _ => (
+                app.submit_text.as_str(),
+                "TOML · enter: submit  p: plan  ?: help",
+            ),
+        };
         frame.render_widget(
-            Paragraph::new(
-                if matches!(
-                    app.input.as_ref().map(|input| &input.kind),
-                    Some(InputKind::SubmitText)
-                ) {
-                    app.input
-                        .as_ref()
-                        .map_or_else(String::new, |input| input.buffer.clone())
-                } else {
-                    app.submit_text.clone()
-                },
-            )
-            .wrap(Wrap { trim: false })
-            // The keys that submit lead the title, and the sequence is the
-            // bottom legend: at 80 columns the old single title was cut before
-            // `p: plan  enter: queue`.
-            .block(
+            Paragraph::new(text).wrap(Wrap { trim: false }).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("inline TOML — enter: submit  p: plan  i: edit  ?: keys  esc: close")
+                    .title(title)
                     .title_bottom(format!(
-                        "i, type, esc, enter, y, y — m: file  t: token  drain {} (d)",
-                        if app.submit_drain { "on" } else { "off" }
+                        "i: edit · m: file · t: token · d: drain {drain} · esc: close"
                     )),
             ),
             inner[0],
@@ -356,43 +361,21 @@ fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.manifests.is_empty() {
         frame.render_widget(
             placeholder_titled(
-                "submit — m: inline TOML  t: token  esc: close",
-                "no manifest files found in [tui] manifest_dirs (by default \
-                 ~/.config/spacedeck/manifests). m types one inline; \
-                 `:submit <file>` plans any file",
+                "submit · m: inline TOML · t: token · esc: close",
+                "No files in [tui] manifest_dirs (default \
+                 ~/.config/spacedeck/manifests). m: inline TOML; \
+                 :submit FILE: plan any file",
             ),
             inner[0],
         );
     } else {
-        let rows: Vec<Row> = app
-            .manifests
-            .iter()
-            .enumerate()
-            .map(|(index, path)| {
-                let recent = app.history.iter().any(|record| {
-                    record.action == "submit" && record.argv.iter().any(|argument| argument == path)
-                });
-                let label = if recent {
-                    format!("recent  {path}")
-                } else {
-                    path.clone()
-                };
-                let row = Row::new(vec![label]);
-                if index == app.manifest_cursor {
-                    row.style(Style::default().add_modifier(Modifier::REVERSED))
-                } else {
-                    row
-                }
-            })
-            .collect();
         frame.render_widget(
-            Table::new(rows, [Constraint::Min(10)]).block(
+            Table::new(submit_manifest_rows(app), [Constraint::Min(10)]).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("submit — enter: submit  p: plan  e: edit  ?: keys  esc: close")
+                    .title("submit · enter: queue  p: plan  ?: help  esc: close")
                     .title_bottom(format!(
-                        "j/k, enter, y, y — m: inline  t: token  drain {} (d)",
-                        if app.submit_drain { "on" } else { "off" }
+                        "j/k: select · m: inline · t: token · d: drain {drain} · e: edit file"
                     )),
             ),
             inner[0],
@@ -402,7 +385,7 @@ fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(app.submit_token.clone()).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("idempotency token — t to edit"),
+                .title("token · t: edit"),
         ),
         inner[1],
     );
@@ -420,7 +403,7 @@ fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(
             Paragraph::new(body.join("\n"))
                 .wrap(Wrap { trim: false })
-                .block(Block::default().borders(Borders::ALL).title("plan preview")),
+                .block(Block::default().borders(Borders::ALL).title("plan")),
             plan_area,
         );
     }
@@ -484,7 +467,7 @@ fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
 #[allow(clippy::too_many_lines)]
 fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
     let palette = Palette::of(app);
-    let hint = "enter: detail  s: ssh  u: fold  W: wake  i: idle  ?: keys";
+    let hint = "enter: detail  s: shell  u: fold  W: wake  i: idle  ?: help";
     let visible = app.visible_hosts();
     if visible.is_empty() {
         draw_fleet_empty(frame, area, app, hint);
@@ -517,7 +500,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
 /// The Fleet view with no visible host: why, or the inventory being probed.
 fn draw_fleet_empty(frame: &mut Frame, area: Rect, app: &App, hint: &str) {
     let message = if let Some(error) = app.load_errors.get(&View::Fleet) {
-        format!("could not read the fleet: {error}")
+        format!("Fleet read failed: {error}")
     } else if app.hosts.is_empty()
         && !app.fleet_loaded
         && app.expected_hosts.iter().any(|host| {
@@ -530,11 +513,11 @@ fn draw_fleet_empty(frame: &mut Frame, area: Rect, app: &App, hint: &str) {
         draw_probing(frame, area, app, hint);
         return;
     } else if app.hosts.is_empty() {
-        no_answer_yet(app, "no hosts sampled yet")
+        no_answer_yet(app, "No hosts sampled")
     } else if app.gpus_only {
-        "no host in this fleet has a GPU — g shows every host again".to_owned()
+        "No GPU hosts. g: show all".to_owned()
     } else {
-        "nothing matches this filter — esc clears it".to_owned()
+        "No filter matches. esc: clear".to_owned()
     };
     frame.render_widget(
         placeholder_titled(&title_for("Fleet", app, hint), &message),
@@ -1159,7 +1142,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
     let area = draw_jobs_refresh_failure(frame, area, app, visible.is_empty());
     let area = draw_jobs_unreachable(frame, area, app);
     let area = draw_jobs_retention_warning(frame, area, app);
-    let hint = "enter: logs  d: detail  c: cancel  n: submit  ?: keys";
+    let hint = "enter: logs  d: detail  c: cancel  n: submit  ?: help";
     if visible.is_empty() {
         frame.render_widget(
             placeholder_titled(&title_for("Jobs", app, hint), &empty_jobs_message(app)),
@@ -1202,17 +1185,17 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
 /// it could not ask.
 fn empty_jobs_message(app: &App) -> String {
     if let Some(error) = app.load_errors.get(&View::Jobs) {
-        format!("could not list jobs: {error}")
+        format!("Job listing failed: {error}")
     } else if !app.jobs_loaded {
-        no_answer_yet(app, "no job listing yet")
+        no_answer_yet(app, "No job listing yet")
     } else if !app.filter.is_empty() {
-        "nothing matches this filter — esc clears it".to_owned()
+        "No filter matches. esc: clear".to_owned()
     } else {
         listing_gap(
             if app.jobs_all {
-                "no jobs — n submits a manifest"
+                "No jobs. n: submit manifest"
             } else {
-                "no active jobs — a includes the finished ones, n submits a manifest"
+                "No active jobs. a: include finished · n: submit manifest"
             },
             "job",
             app.jobs_unreachable,
@@ -1497,26 +1480,23 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
     let palette = Palette::of(app);
     let visible = app.visible_sessions();
     let area = draw_sessions_unreachable(frame, area, app);
-    let hint = "enter: peek  d: detail  a: attach  ?: keys";
+    let hint = "enter: peek  d: detail  a: attach  ?: help";
     if visible.is_empty() {
         let message = if let Some(error) = app.load_errors.get(&View::Sessions) {
-            format!("could not list sessions: {error}")
+            format!("Session listing failed: {error}")
         } else if !app.sessions_loaded {
-            no_answer_yet(app, "no session listing yet")
+            no_answer_yet(app, "No session listing yet")
         } else if !app.filter.is_empty() {
             // Said with the filter, because `S` on a host sets one and a
             // placeholder without a title used to hide that it had.
             listing_gap(
-                &format!(
-                    "no terminal session matches /{} — esc clears it",
-                    app.filter
-                ),
+                &format!("No sessions match /{}. esc: clear", app.filter),
                 "session",
                 app.sessions_unreachable,
             )
         } else {
             listing_gap(
-                "no terminal sessions on this fleet",
+                "No sessions on this fleet",
                 "session",
                 app.sessions_unreachable,
             )
@@ -1702,9 +1682,9 @@ fn draw_config(frame: &mut Frame, area: Rect, app: &App) {
 
     if rows.is_empty() {
         let message = match app.config_pane {
-            2 => "no plan tokens are waiting",
-            3 => "every ~/.ssh/config alias is already in the inventory",
-            _ => "nothing configured",
+            2 => "No plan tokens waiting",
+            3 => "All ~/.ssh/config aliases are in the inventory",
+            _ => "Nothing configured",
         };
         frame.render_widget(placeholder(message), area);
         return;
@@ -1723,7 +1703,7 @@ fn draw_config(frame: &mut Frame, area: Rect, app: &App) {
     let table = Table::new(rows, widths)
         .header(Row::new(header_cells).style(header()))
         .block(Block::default().borders(Borders::ALL).title(format!(
-            "Config/{title} — h: hosts  s: sets  p: plans  n: new host  d: doctor  e: edit"
+            "Config/{title} · h hosts  s sets  p plans  n new host  d checks  e edit"
         )));
     frame.render_widget(table, area);
 }
@@ -1763,7 +1743,7 @@ fn draw_checks(frame: &mut Frame, area: Rect, app: &App) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Doctor — this machine, not the fleet"),
+            .title("Checks · this machine"),
     );
     frame.render_widget(table, area);
 }
@@ -1825,7 +1805,7 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
         })
     };
     let body = if shown.is_empty() && !app.log_search.is_empty() {
-        format!("no line matches {:?}", app.log_search)
+        format!("No matches for {:?}", app.log_search)
     } else {
         shown.join("\n")
     };
@@ -2026,7 +2006,7 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
     }
     if app.run_results.is_empty() {
         frame.render_widget(
-            placeholder("no results yet — i types a command, enter runs it, : run also works"),
+            placeholder("Press i to type. Run with Enter or :run."),
             areas[3],
         );
         return;
@@ -2235,8 +2215,8 @@ fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
         // A profiles read that failed is not an empty configuration: say it
         // could not be read, as the other empty panes do.
         let message = app.load_errors.get(&View::Sync).map_or_else(
-            || "no sync profiles configured; add [sync.<name>] blocks".to_owned(),
-            |error| format!("could not read sync profiles: {error}"),
+            || "No sync profiles. Add [sync.<name>] to config.toml".to_owned(),
+            |error| format!("Sync profile read failed: {error}"),
         );
         frame.render_widget(placeholder(&message), area);
         return;
@@ -2292,7 +2272,7 @@ fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Sync — enter: plan, then y to run  d: last run  o: narrow  w: watch"),
+            .title("Sync · enter plan, y run  d last run  o narrow  w watch"),
     );
     frame.render_widget(table, area);
 }

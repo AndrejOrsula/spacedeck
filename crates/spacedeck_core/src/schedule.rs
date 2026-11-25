@@ -1,22 +1,10 @@
-//! Placement and the queue drain loop.
+//! Client-side job placement and queue draining.
 //!
-//! The scheduler is client-side and in-process. Nothing runs on any target, so
-//! the queue exists only while a client is draining it — a limitation stated
-//! rather than hidden, and the reason the standard operating mode is
-//! `spacedeck submit --drain` inside a session on an always-on host. Jobs
-//! already launched survive the client's death; the *queue* pauses, and
-//! `resume` picks it up, possibly from a different machine.
+//! The queue lives in the draining client; launched jobs survive client exit,
+//! and `resume` continues queued work from any machine.
 //!
-//! Two facts shape everything here.
-//!
-//! **Capacity is read from targets, never remembered.** A client that counts
-//! only the jobs it launched double-books the moment a second client exists,
-//! and the documented topology has several. Every placement round re-reads
-//! occupancy from the hosts themselves.
-//!
-//! **Placement is a decision about slots and labels, not about GPUs.** A GPU is
-//! a capability that *feeds* the slot count; a fleet with no GPUs at all
-//! schedules exactly the same way.
+//! Each placement round reads occupancy from targets. Selection uses slots
+//! and labels; GPU count may determine slots but is not required.
 
 mod drain_loop;
 mod error;

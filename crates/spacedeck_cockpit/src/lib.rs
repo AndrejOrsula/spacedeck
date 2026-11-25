@@ -1,33 +1,19 @@
-//! The cockpit, compiled for the browser.
+//! Browser entry point for the shared cockpit UI.
 //!
-//! This crate is deliberately thin, and its thinness is the feature. Every view
-//! and every state transition comes from `spacedeck_tui` unchanged; what is here
-//! is a DOM backend, a key-event translation, and the loop that connects them.
-//! If this file ever grows a rendering decision, the "one UI codebase, two
-//! targets" promise has started to rot and the divergence is the bug.
+//! Views and state transitions come from `spacedeck_tui`; this crate supplies
+//! the DOM backend, key translation and event loop.
 //!
-//! # Where the two targets genuinely differ
+//! # Browser behavior
 //!
-//! Three things, all of them consequences of the browser rather than choices:
+//! Data comes from the REST API through `spacedeck_tui::HttpOps`. Futures use
+//! the page executor, and rendering runs through `requestAnimationFrame`.
 //!
-//! * **The data source.** No SSH from a browser tab, so this uses the REST API
-//!   through `spacedeck_tui::HttpOps` — the same implementation `tui --remote`
-//!   uses natively.
-//! * **Threading.** A browser is single-threaded, so futures are spawned onto
-//!   the page's own executor rather than a runtime.
-//! * **The event loop.** Rendering happens inside `requestAnimationFrame`
-//!   rather than on a poll timer, so pausing a hidden tab is the browser's
-//!   decision; whether a frame is drawn at all is a change or half a second passing.
+//! # Authentication
 //!
-//! # The token
-//!
-//! Read from `localStorage` under `spacedeck.token`; typed into the page's
-//! token field; or taken from the `token` query parameter as a convenience —
-//! which the page immediately strips from the URL, because a bearer token
-//! sitting in an address bar ends up in history, in a screenshot, and in the
-//! referrer of the next link somebody follows. A typed or URL token is written
-//! to storage only once the server has accepted it, so a mistyped one is not
-//! replayed on every reload until somebody finds "Forget token".
+//! The token comes from `localStorage` (`spacedeck.token`), the page field, or
+//! the `token` query parameter. An inline script removes the query value from
+//! the URL before this module loads, keeping it out of history and referrers.
+//! Typed and query tokens are saved only after server acceptance.
 
 mod absorb;
 mod execute;

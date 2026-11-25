@@ -288,9 +288,9 @@ fn assert_token_storage_warning(app: &App) {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            normalized.contains("browser storage")
-                && normalized.contains("usable on this page")
-                && normalized.contains("lost on reload"),
+            normalized.contains("storage could not save it")
+                && normalized.contains("token works here")
+                && normalized.contains("enter it again after reload"),
             "{width}x20 rendered status must explain storage failure and reload loss:\n{frame}"
         );
         for token in [
@@ -700,9 +700,7 @@ async fn accepted_token_survives_storage_write_failure_for_this_page_and_reports
         "a later accepted token is persisted after storage recovers"
     );
     assert!(
-        !app.borrow()
-            .status
-            .contains("browser storage could not save the accepted token"),
+        !app.borrow().status.contains("storage could not save it"),
         "successful persistence clears the obsolete warning"
     );
 
@@ -729,9 +727,7 @@ async fn accepted_token_survives_storage_write_failure_for_this_page_and_reports
         "forget-token clears the previously stored token bytes"
     );
     assert!(
-        !app.borrow()
-            .status
-            .contains("browser storage could not save the accepted token"),
+        !app.borrow().status.contains("storage could not save it"),
         "forget-token clears the stale persistence warning"
     );
 }

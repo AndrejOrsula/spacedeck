@@ -1,28 +1,12 @@
 # Configuration reference
 
-Every key `config.toml` accepts, and what leaving it out means.
+Every `config.toml` key and its default.
 
-**This page is generated.** The key names, their types and their descriptions
-are read out of the structs that parse the file; the default values are read out
-of `Config::default()` itself, serialised rather than transcribed. A key that
-gains a field without gaining a doc comment fails the generator, so this page
-cannot fall behind the parser.
-
-## Why this one is generated rather than written
-
-`Config` and every struct beneath it carry `#[serde(deny_unknown_fields)]`. That
-is deliberate — a typo in a key name should be an error and not a silently
-ignored line — but it means the only two outcomes for a key are "documented
-here" and "an operator meets it as a parse error". A hand-written list of keys
-gets one addition behind and starts producing the second outcome.
+**Generated source:** parser structs supply keys and doc comments; `Config::default()` supplies defaults. Missing field documentation stops generation. Config structs reject unknown fields, so typos fail instead of being ignored.
 
 ## Where the file lives
 
-`$XDG_CONFIG_HOME/spacedeck/config.toml`, or `~/.config/spacedeck/config.toml`
-when `XDG_CONFIG_HOME` is unset. `SPACEDECK_CONFIG` overrides both, and
-`--config` overrides that. `spacedeck config init` writes a first draft from
-`~/.ssh/config`; `spacedeck config check` parses what is there and says what it
-found.
+`$XDG_CONFIG_HOME/spacedeck/config.toml`, or `~/.config/spacedeck/config.toml` when unset. `SPACEDECK_CONFIG` overrides that path; `--config` takes precedence over both. `spacedeck config init` writes a draft from `~/.ssh/config`; `spacedeck config check` validates it.
 
 <!-- Begin auto-generated configuration -->
 
@@ -83,13 +67,13 @@ Parsed by `Defaults` (`crates/spacedeck_core/src/inventory.rs`).
 | `user` | `String` | no | Login user, when neither the inventory nor `~/.ssh/config` says. |
 | `max_concurrent` | `usize` | no | In-flight SSH operations per command. |
 | `connect_timeout` | `Duration` | no | How long to wait for the TCP dial before calling a host unreachable.<br><br>The dial alone, which is what OpenSSH's `ConnectTimeout` bounds too. A host that does not answer it is off, so this can be short. |
-| `handshake_timeout` | `Duration` | no | How long the SSH handshake may take after the dial succeeded.<br><br>Its own bound because a loaded machine accepts instantly and then takes its time over key exchange. Sharing `connect_timeout` made a busy host report as unreachable, and the memo then held that verdict for three times the timeout. |
+| `handshake_timeout` | `Duration` | no | How long the SSH handshake may take after the dial succeeded.<br><br>Separate from the TCP dial timeout: a busy host can accept the connection before key exchange finishes. |
 | `command_timeout` | `Duration` | no | How long a remote command may run; zero means unlimited. |
 | `sampler_ttl` | `Duration` | no | Telemetry cache lifetime. |
-| `telemetry_timeout` | `Duration` | no | How long one host's telemetry probe may take before that host is reported unreachable with the reason; zero means unlimited.<br><br>Every face that samples the fleet — `status`, `gpus`, the served fleet and event stream, `fleet_status`, placement preferences — waits on its slowest host, and a GPU whose driver has faulted hangs `nvidia-smi` with no end: without a bound the sweep, and every caller queued behind the same host, hung with it. This client-side deadline is what keeps those faces responsive. On the target the GPU tool is also sent TERM at the same bound, and KILL after a grace where `timeout -k` is understood, when the target's `timeout` runs the plain `timeout N` spelling, so a slow tool does not collect one process per sweep. A driver fault that leaves the tool in uninterruptible kernel sleep survives both signals, so that bound cannot promise that no stuck process accumulates.<br><br>The bound covers the whole exec, and on a host with no pooled session that includes the connection. `config check` measures the deadline against one formula: `connect_timeout` plus `handshake_timeout` — the dial and the key exchange, 25 s by default — doubled when a host's SSH configuration names a `ProxyJump`, because a cold path through a bastion dials and exchanges keys twice (50 s by default). It warns when the deadline is below that, so the 60 s default never warns, and it leaves the probe itself, well under a second on a healthy machine, the rest. Authentication is not in the formula: it is normally quick and has its own `handshake_timeout` bound, so a host that is slow to authenticate on top of a slow dial and key exchange can still exceed the deadline without a warning. Such a host reads as unreachable until its session is pooled, after which a sweep pays none of the connection; raise this with those bounds, or set zero for no bound. The verdict is cached for `sampler_ttl` like any other unreachable sample, so repeated refreshes do not each pay the whole wait again. The same bound applies to each host's session listing and pane read (`sessions`, `peek`, `watch-session`, `attach`), so a host whose multiplexer never answers reads as unreachable rather than holding the face. |
-| `ring_samples` | `u32` | no | Samples kept per host in the telemetry ring under the state directory.<br><br>Every fresh probe — a `status` or `gpus` call, the cockpit's refresh, a placement preference's sample — appends one point per host, and the ring keeps the last this many. There is no daemon, so the window is as dense as those calls make it; `gpus --idle` says how many samples it judged from. The default of 288 spans a day only at one probe per host every five minutes; frequent probing, such as an open cockpit, spans far less. Zero keeps nothing. |
+| `telemetry_timeout` | `Duration` | no | How long one host's telemetry probe may take before that host is reported unreachable with the reason; zero means unlimited.<br><br>The deadline covers each telemetry, session-list and pane-read request, so one slow host cannot hold the whole face. A cold SSH connection also spends `connect_timeout` plus `handshake_timeout`, or twice that through a `ProxyJump`; `config check` warns when this deadline is shorter. Authentication may still push a probe past that estimate. The target tool gets TERM at the bound and KILL after a grace period when `timeout -k` is supported; uninterruptible kernel sleep can survive both. Unreachable results are cached for `sampler_ttl`; raise the timeout for slow hosts or set it to zero for no deadline. |
+| `ring_samples` | `u32` | no | Samples kept per host in the telemetry ring under the state directory.<br><br>Fresh probes append samples; `gpus --idle` reports how many it used. With no daemon, the time window depends on probe frequency. The default 288 spans one day at five-minute intervals; zero disables retention. |
 | `env_passthrough` | `Vec<String>` | no | Environment variable names lifted from the client environment into job environments.<br><br>Values travel as channel data on stdin, never in argv. |
-| `job_retention_days` | `u32` | no | Days a finished job's directory is kept on the target. Zero never prunes.<br><br>The architecture promises that "job dirs older than a retention window are garbage-collected on next contact", and for a long time there was no window and no collection: every target accumulated every job it had ever run, logs and all — and each directory holds the mode-0600 `env` file, so a forwarded secret sat at rest indefinitely on every machine.<br><br>Collection happens on `submit` and on `jobs`. Submit alone was not enough: a fleet nobody submits to any more is precisely the one where directories sit untouched, which is the case the window exists for. Not on the drain's own poll loop, which runs every few seconds and would pay for a sweep each time.<br><br>Whole days because the check is `find -mtime`, which is POSIX where `-mmin` is not. |
+| `job_retention_days` | `u32` | no | Days a finished job's directory is kept on the target. Zero never prunes.<br><br>Pruning runs on `submit` and `jobs`, not on every drain poll. Job directories include the mode-0600 `env` file; choose a retention period that limits how long forwarded secrets remain at rest. Whole days match portable `find -mtime` behavior. |
 | `state_root` | `String` | no | Fleet-wide base directory for job state, overriding `~/.local/state`.<br><br>A per-host `state_root` wins over this. |
 
 

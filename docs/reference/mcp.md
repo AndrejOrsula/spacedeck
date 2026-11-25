@@ -1,75 +1,34 @@
 # MCP reference
 
-Every tool the MCP face advertises, and every argument it accepts.
+Every MCP tool and accepted argument.
 
-**This page is generated.** It is rendered from the same tool router the server
-answers `tools/list` from, so the names, the argument names, the types and the
-required/optional split are the ones a client will be validated against rather
-than a description of them. A tool or an argument without a doc comment fails
-the generator.
+**Generated source:** the server renders this page from the tool router used by `tools/list`. Missing tool or argument documentation stops generation.
 
 ## Reaching it
 
-`spacedeck mcp --stdio` for an agent on this machine, or `/mcp` on a running
-`spacedeck serve` for one somewhere else. Stdio and full-grant HTTP expose
-the same tools; a read-only HTTP grant exposes only tools marked read-only.
+Use `spacedeck mcp --stdio` locally or `/mcp` on `spacedeck serve`. Both expose the same tools with a full grant; a read-only HTTP grant exposes only read-only tools.
 
 ## Shared controls
 
-The tool schemas describe individual inputs. These controls apply across the face.
+### Plan then confirm
 
-**Plan then confirm.** Workload mutation tools expose their approval fields in
-the schemas below. An explicit plan request previews without executing, even
-below `limits.autoconfirm_max_hosts`. When confirmation is required, the answer
-contains a one-shot token; repeat the same effective request with `plan_token`
-to execute. The token binds the action, options and target identities, so a
-changed command or wider host set is refused. Watch heartbeats and stopping an
-existing watch use its operation identity and control credential rather than
-minting another workload approval.
+Mutation tools accept an explicit plan request that previews without execution, even below `limits.autoconfirm_max_hosts`. When confirmation is required, repeat the same effective request with its one-shot `plan_token`; it binds the action, options and target identities. Existing watch heartbeat and stop calls use the operation identity and control credential instead.
 
-**The inventory is the allowlist.** A host that is not in `config.toml` is
-refused, and there is no override — `--unsafe-any-host` exists on the CLI and
-deliberately has no counterpart here.
+### Inventory allowlist
 
-**What the trail records about you.** Audit records from this face carry what the
-client declared at `initialize`: its name and version, the protocol version the
-two sides settled on, and the extension identifiers it listed under
-`capabilities.extensions`, sorted — under a `client` key, absent on records
-from the other faces. That is how "does the user's client support
-`io.modelcontextprotocol/tasks`" is answered from `spacedeck history --json`
-rather than from a vendor's announcement. These declarations record client
-capabilities; they do not enable task or elicitation support in spacedeck.
-A client that declares no extension has no `extensions` key.
+Hosts must be in `config.toml`. MCP has no equivalent of CLI `--unsafe-any-host`.
 
-The record also carries what the client declared it can be *asked* to do, as a
-sorted `capabilities` list beside `extensions`: `elicitation`,
-`elicitation.form`, `elicitation.url`, `roots` and `sampling`, dotted where the
-capability has a shape beneath it, and absent when the client declared none. A
-capability is negotiated at `initialize` rather than listed as an extension,
-but a reader of the trail asks the same question of both, and
-`elicitation.form` is the one that decides whether the plan gate can become a
-dialog rather than a second call. Over streamable HTTP the peer is rebuilt from
-each request's `_meta`, which carries the protocol version and the capabilities
-but not the client's identity, so a record from `/mcp` names the SDK rather
-than the client. Reading the schema resource is not an action and leaves no
-record.
+### Client declarations in the audit trail
 
-**Resources, and what a subscription buys.** The fleet, the active jobs and a
-job's log are resources as well as tools: `resources/read` of
-`spacedeck://fleet/status`, `spacedeck://jobs` or `spacedeck://jobs/<id>/log`
-answers what `fleet_status`, `job_status` and `job_logs` answer with their
-defaults, from the same code. Subscribing provides notifications of a
-job reaching a terminal state, a host changing reachability, a watched log
-growing — through `subscriptions/listen` under 2026-07-28 and
-`resources/subscribe` before it. Subscriptions belong to the connection and end
-when it closes; the bounded polling implementation and its current verification
-are recorded in the architecture document and PLAN.
+MCP audit records put the client's declared name, version, negotiated protocol, sorted extensions and sorted capabilities (`elicitation`, `elicitation.form`, `elicitation.url`, `roots`, `sampling`) under `client`; other faces omit it, and empty extensions and capabilities are omitted. These are declarations, not enabled task or elicitation support. HTTP rebuilds the peer from each request's `_meta`, which omits client identity, so HTTP records name the SDK. Reading the schema resource is not audited. A declared `elicitation.form` lets clients present plan approval as a dialog.
 
-`watch_start` attaches a bounded sync watch or gang supervisor. Keep its lease
-alive with `watch_heartbeat`, read progress with `watch_status`, and detach with
-`watch_stop`. Gang policy applies while that supervisor remains attached.
-Stopping or expiring its lease detaches supervision without cancelling the gang
-merely because the watching client disappeared.
+### Resources and subscriptions
+
+`spacedeck://fleet/status`, `spacedeck://jobs` and `spacedeck://jobs/<id>/log` mirror `fleet_status`, `job_status` and `job_logs`. Subscriptions report terminal jobs, reachability changes and log growth; polling is bounded, and subscriptions end with the connection. Use `subscriptions/listen` from 2026-07-28, or `resources/subscribe` in earlier protocol versions.
+
+### Watches
+
+`watch_start` attaches a bounded sync watch or gang supervisor. Renew with `watch_heartbeat`, read with `watch_status`, and detach with `watch_stop`. Gang policy applies while the supervisor is attached. Detaching or lease expiry stops supervision; it does not cancel the gang.
 
 <!-- Begin auto-generated mcp -->
 
@@ -89,30 +48,30 @@ The served mount (`/mcp`) checks the `Origin` header before the token. A client 
 
 | Tool | Reads or writes | What it does |
 |------|-----------------|--------------|
-| [`config_check`](#config_check) | read-only | Whether each host can carry detached jobs, and what it is missing. |
-| [`copy`](#copy) | mutating | Send local files to a host set, without a profile. |
-| [`doctor`](#doctor) | read-only | Why this machine cannot do what it is being asked to do. |
-| [`fetch`](#fetch) | mutating | Bring a path back from each host, without a profile. |
-| [`fleet_status`](#fleet_status) | read-only | Per-host reachability, load, memory, disk, GPU and measured job-support snapshot. |
-| [`free_slots`](#free_slots) | read-only | Placement candidates: hosts and how many effective capacity slots each has free. |
-| [`gpus_idle`](#gpus_idle) | read-only | The GPUs the telemetry ring saw idle for a whole window. |
-| [`history`](#history) | read-only | What was run against this fleet, newest first. |
+| [`config_check`](#config_check) | read-only | Check whether hosts support detached jobs and required transfer tools. |
+| [`copy`](#copy) | mutating | Send files from the server machine to a host set, without a profile. |
+| [`doctor`](#doctor) | read-only | Diagnose this machine's state, SSH agent and local stores. |
+| [`fetch`](#fetch) | mutating | Fetch a path from each host without a profile. |
+| [`fleet_status`](#fleet_status) | read-only | Per-host reachability, load, memory, disk, GPU and job-support snapshot. |
+| [`free_slots`](#free_slots) | read-only | Placement candidates and their free capacity slots, using current host occupancy. |
+| [`gpus_idle`](#gpus_idle) | read-only | GPUs whose every telemetry sample stayed at or below the threshold for the window. |
+| [`history`](#history) | read-only | Read the audit history, newest first. |
 | [`job_cancel`](#job_cancel) | mutating | Stop a job, killing its whole process group. |
-| [`job_logs`](#job_logs) | read-only | A slice of one job's log, with the offset to ask for next. |
+| [`job_logs`](#job_logs) | read-only | Read a log slice. |
 | [`job_status`](#job_status) | read-only | Lifecycle state, placement, timing and `result_line` for jobs. |
-| [`ledger`](#ledger) | read-only | Who ran what, where, and for how long, over the last few days. |
-| [`list_sessions`](#list_sessions) | read-only | Terminal sessions per host: who is working where, and on what. |
+| [`ledger`](#ledger) | read-only | Observed work totals by manifest, actor or host. |
+| [`list_sessions`](#list_sessions) | read-only | Interactive terminal sessions per host. |
 | [`peek_session`](#peek_session) | read-only | The text a session is currently showing, without attaching to it. |
-| [`ping`](#ping) | read-only | A fresh round trip to every host of a set, and whether to try again. |
-| [`plans_list`](#plans_list) | read-only | The plan tokens this fleet has minted and not yet consumed. |
+| [`ping`](#ping) | read-only | Probe each selected host once and report reachability. |
+| [`plans_list`](#plans_list) | read-only | List this fleet's unconsumed plan tokens. |
 | [`plans_revoke`](#plans_revoke) | mutating | Withdraw a plan token before it is used or expires. |
-| [`replay`](#replay) | mutating | Run an earlier record again, exactly as it ran. |
-| [`resume`](#resume) | mutating | Re-adopt a coordinated run and place what is left. |
+| [`replay`](#replay) | mutating | Replay a `run` or `submit` record with its recorded host set, command, working directory and environment. |
+| [`resume`](#resume) | mutating | Re-adopt a coordinated run and place remaining work. |
 | [`run`](#run) | mutating | Run one command across a host set and fold identical answers together. |
-| [`submit`](#submit) | mutating | Queue a manifest's jobs onto the fleet. |
+| [`submit`](#submit) | mutating | Queue a manifest's jobs. |
 | [`sync`](#sync) | mutating | Execute a named sync profile. |
-| [`sync_plan`](#sync_plan) | read-only | What a sync profile would transfer, without transferring it. |
-| [`wake`](#wake) | mutating | Wake hosts that are off, by wake-on-LAN. |
+| [`sync_plan`](#sync_plan) | read-only | Preview a sync profile's transfers without transferring files. |
+| [`wake`](#wake) | mutating | Send wake-on-LAN packets to hosts with inventory MAC addresses. |
 | [`watch_heartbeat`](#watch_heartbeat) | mutating | Renew an attached watch lease. |
 | [`watch_start`](#watch_start) | mutating | Start an owned, bounded sync or gang watch. |
 | [`watch_status`](#watch_status) | read-only | Read an owned watch's lifecycle and bounded event history. |
@@ -124,16 +83,12 @@ The served mount (`/mcp`) checks the `Origin` header before the token. A client 
 
 ### `config_check`
 
-Whether each host can carry detached jobs, and what it is missing.
-The `config check` verb, which had no tool at all — so an agent could
-place work on a host and only then discover that it has no `setsid`, or
-push to one that has no `rsync`. Read-only, and it answers before a
-transfer rather than during one.
+Check whether hosts support detached jobs and required transfer tools.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 
 Answers:
 
@@ -144,18 +99,14 @@ Answers:
 
 ### `copy`
 
-Send local files to a host set, without a profile.
-The one-off half of `sync`: a model file to every Queue, where writing
-a `[sync.<name>]` block first would be ceremony. It builds the same
-profile type in memory and hands it to the same transfer, so the bytes
-move exactly as a written profile's would.
+Send files from the server machine to a host set, without a profile.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `destination` | `string` | yes | The destination directory on each host. |
-| `exclude` | `array of string` | no | Patterns to skip, as `rsync` spells them. |
+| `exclude` | `array of string` | no | `rsync` exclude patterns. |
 | `hosts` | `string` | yes | Host-set expression: where the files go. |
-| `mkpath` | `boolean` | no | Create missing remote destination parents before a push.  The mode is opt-in and is part of the approval binding. Omitted wire values remain the historical `false` default. |
+| `mkpath` | `boolean` | no | Create missing remote destination parents before a push. Defaults to false and is included in approval binding. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without transferring files. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `sources` | `array of string` | yes | Local paths to send. |
@@ -185,17 +136,12 @@ Answers one of these shapes:
 
 ### `doctor`
 
-Why this machine cannot do what it is being asked to do.
-The same report `spacedeck doctor` prints, from the same checks: the
-state directory and whether `$HOME` is shared, the SSH agent, the
-audit trail, the counter, the ring, the ledger, the plan store, and —
-unless `probe` is false — every host as the first-contact probe
-measures it. An agent that is refused by a host should be able to ask
-why without a human reading a terminal.
+Diagnose this machine's state, SSH agent and local stores. Unless
+`probe` is false, also probe every host.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `probe` | `boolean` | no | Probe every host as well, which costs one connection each. Defaults to true; false reports this machine only. |
+| `probe` | `boolean` | no | Probe every host as well. Defaults to true; false reports this machine only. |
 
 Answers:
 
@@ -209,17 +155,14 @@ Answers:
 
 ### `fetch`
 
-Bring a path back from each host, without a profile.
-`{host}` in `into` is what keeps the hosts apart, and a set of more
-than one host without it is refused: the shape this is used for is
-`~/runs` from every machine, where the file names are the same on all
-of them and the last one would win.
+Fetch a path from each host without a profile. For multiple hosts,
+include `{host}` in `into` to keep destinations separate.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `exclude` | `array of string` | no | Patterns to skip, as `rsync` spells them. |
+| `exclude` | `array of string` | no | `rsync` exclude patterns. |
 | `hosts` | `string` | yes | Host-set expression: where the files come from. |
-| `into` | `string` | yes | Local destination. Put `{host}` in it to keep the hosts apart; a set of more than one host is refused without it. |
+| `into` | `string` | yes | Local destination. Include `{host}` for multiple hosts; otherwise the request is refused. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without transferring files. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `remote` | `string` | yes | The path on each host. |
@@ -249,17 +192,15 @@ Answers one of these shapes:
 
 ### `fleet_status`
 
-Per-host reachability, load, memory, disk, GPU and measured job-support
-snapshot. Each GPU may carry an optional `memory` marker with
-`supported`, `unsupported` or `unknown`; its numeric memory fields stay
-unchanged. A successful capability probe reports `supported`,
-`degraded` or `unsupported`; a failed or timed-out probe keeps the
-telemetry row and reports the uncertainty in `job_support_error`.
+Per-host reachability, load, memory, disk, GPU and job-support snapshot.
+GPU memory is `supported`, `unsupported` or `unknown`; job support is
+`supported`, `degraded` or `unsupported`, with probe failures in
+`job_support_error` and telemetry retained.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `hosts` | `string` | no | Host-set expression such as `@queues`, `queue[1-10]` or `%gpu!edge`. Defaults to every inventory host that is not tagged `no-exec`. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `hosts` | `string` | no | Host-set expression, such as `@queues` or `queue[1-10]`. Defaults to inventory hosts not tagged `no-exec`. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 
 Answers:
 
@@ -271,20 +212,15 @@ Answers:
 
 ### `free_slots`
 
-Placement candidates: hosts and how many effective capacity slots each
-has free. Reachable rows preserve the fresh GPU-recovery policy and any
-warning beside that count.
-Named for capacity rather than GPUs, so it answers a fleet with none.
-Occupancy is read from the hosts, not remembered here, so a
-second operator's jobs are visible. Recovery uncertainty remains a
-reachable `Free` row with its policy diagnostic; it is not rewritten as
-`Unreachable`.
+Placement candidates and their free capacity slots, using current host
+occupancy. Recovery policy and any uncertainty appear on reachable
+rows; a failed recovery probe does not make a host unreachable.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
-| `min_free_mem_mb` | `integer` | no | Mebibytes of memory a candidate must have available.  A slot says how many jobs a host will take, not how much memory each one needs. A host with a free slot and 400 MiB left will accept a job and then have it OOM-killed, which spacedeck reports faithfully as a job that died — true, and not the answer that helps. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `min_free_mem_mb` | `integer` | no | Minimum available memory for each candidate, in MiB. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 | `require` | `array of string` | no | Tags every candidate must carry, as bare names. |
 
 Answers:
@@ -296,17 +232,14 @@ Answers:
 
 ### `gpus_idle`
 
-The GPUs the telemetry ring saw idle for a whole window.
-What `gpus --idle` answers, from the same ring and the same rule: a
-card counts as idle only when every sample in the window is at or under
-the threshold, so one busy minute disqualifies it. A host the sweep
-could not reach contributes no samples and therefore no verdict — the
-`samples` count is what says whether a row rests on anything.
+GPUs whose every telemetry sample stayed at or below the threshold for
+the window. `samples` shows how many readings support each result;
+unreachable hosts have no samples or verdict.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 | `threshold` | `integer` | no | The utilisation, in percent, a card must have stayed at or under for every sample in the window. Defaults to 5. |
 | `window` | `string` | no | How far back to look, as a duration such as `30m`, `2h` or `1d`. Defaults to `1h`. |
 
@@ -322,19 +255,14 @@ Answers:
 
 ### `history`
 
-What was run against this fleet, newest first.
-Reads the audit log rather than a second store: every mutating action is
-already one line there, and the design guarantees no secret is, because values
-that must not be readable travel as channel data and never enter argv.
-The question it answers is "what did I run on that host yesterday",
-which an agent otherwise has no way to ask at all.
+Read the audit history, newest first. Secret values are not recorded.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `action` | `string` | no | Only this verb. |
-| `all_actors` | `boolean` | no | Every actor, not only the one running this server. Off by default, as the CLI verb's `--all-actors` is. |
-| `host` | `string` | no | Only records naming this host among the ones an action reached. |
-| `limit` | `integer` | no | How many records to return. Defaults to 20, capped at 200. |
+| `all_actors` | `boolean` | no | Include every actor, not just this server's actor. Defaults to false. |
+| `host` | `string` | no | Only records for actions that reached this host. |
+| `limit` | `integer` | no | Maximum records to return. Defaults to 20; capped at 200. |
 | `plans` | `boolean` | no | Include actions that were only planned. Off by default. |
 
 Answers one of these shapes:
@@ -357,11 +285,11 @@ Stop a job, killing its whole process group.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `gang_id` | `string` | no | Every rank of one gang. Ranks are co-scheduled, so they stop together. |
+| `gang_id` | `string` | no | Stop every co-scheduled rank of this gang. |
 | `grace_secs` | `integer` | no | Seconds between `SIGTERM` and `SIGKILL`. |
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
-| `job_id` | `string` | no | One job to stop. Give exactly one of this, `manifest_id` or `gang_id`. |
-| `manifest_id` | `string` | no | Every job of one manifest. A sweep is stopped as a unit. |
+| `job_id` | `string` | no | One job to stop. Provide exactly one of `job_id`, `manifest_id` or `gang_id`. |
+| `manifest_id` | `string` | no | Stop every job of this manifest as a unit. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without signalling jobs. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 
@@ -391,18 +319,16 @@ Answers one of these shapes:
 
 ### `job_logs`
 
-A slice of one job's log, with the offset to ask for next.
-The offset is the whole point: an agent following a two-hour run pays
-for new bytes only. A slice that would end inside a multi-byte character
-holds the partial sequence back rather than returning a broken one.
+Read a log slice. Pass back `next_offset` to read only new bytes; slices
+do not split multi-byte characters.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `job_id` | `string` | yes | The job. |
-| `max_bytes` | `integer` | no | Most log bytes to read. Defaults to 65536; larger requests are capped at 262144. Pass back `next_offset` for subsequent slices. |
-| `offset` | `integer` | no | Byte offset to read from. Pass back `next_offset` to pay only for new output. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `max_bytes` | `integer` | no | Maximum log bytes. Defaults to 65536; capped at 262144. Use `next_offset` for the next slice. |
+| `offset` | `integer` | no | Byte offset. Pass back `next_offset` to read only new output. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 | `stderr` | `boolean` | no | Read the error stream instead of the output stream. |
 
 Answers:
@@ -426,8 +352,8 @@ Lifecycle state, placement, timing and `result_line` for jobs.
 | `gang_id` | `string` | no | Every rank of one gang, with its supervision state. |
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `job_id` | `string` | no | One job. Omit to list what is active. |
-| `manifest_id` | `string` | no | Every job from one manifest. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `manifest_id` | `string` | no | Every job belonging to this manifest. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 
 Answers one of these shapes:
 
@@ -480,14 +406,12 @@ Answers one of these shapes:
 
 ### `ledger`
 
-Who ran what, where, and for how long, over the last few days.
-The totals `spacedeck ledger` prints, from the same file: the ledger is
-written by whichever client watched a job to its end, so it is
-a record of observed work rather than of every job ever placed.
+Observed work totals by manifest, actor or host. The ledger records jobs
+watched to completion, not every job placed.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `by` | `string` | no | What to total by: `manifest`, `actor` or `host`. Defaults to `manifest`. |
+| `by` | `string` | no | Group totals by `manifest`, `actor` or `host`. Defaults to `manifest`. |
 | `days` | `integer` | no | How many days back to total. Defaults to 30. |
 
 Answers:
@@ -503,16 +427,14 @@ Answers:
 
 ### `list_sessions`
 
-Terminal sessions per host: who is working where, and on what.
-Sessions are a person's interactive presence, not spacedeck jobs. This
-is how an agent answers "is somebody already on that machine" before
-asking for its GPUs.
+Interactive terminal sessions per host. These are separate from
+spacedeck jobs.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `include_exited` | `boolean` | no | Include sessions that have already exited. Defaults to false.  zellij keeps an exited session listed so it can be resurrected, and they accumulate: on the reference fleet 151 of 154 were dead. An agent asking "is somebody working here" is answered wrongly by those, and pays for them in context. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 
 Answers:
 
@@ -529,19 +451,14 @@ Answers:
 ### `peek_session`
 
 The text a session is currently showing, without attaching to it.
-Read-only in both backends, which is what makes it safe to hand an
-agent with no plan-then-confirm rail: it cannot move the focus of
-whoever is sitting at that machine, and it cannot send it a key.
-What comes back is the session's *focused pane*, not its whole layout —
-neither multiplexer offers a version-independent way to ask for one
-pane, and getting there by sending focus commands would stop this being
-read-only.
+Returns the focused pane, not the full layout. It does not change the
+session or send keys.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `backend` | `string` | no | Which multiplexer, `tmux` or `zellij`, when one name exists in both. Usually unnecessary. |
 | `host` | `string` | yes | The host the session is on. |
-| `lines` | `integer` | no | How many lines of the pane to return. Defaults to 200. |
+| `lines` | `integer` | no | Pane lines to return. Defaults to 200. |
 | `session` | `string` | yes | The session name, as `list_sessions` reported it. |
 
 Answers:
@@ -556,26 +473,16 @@ Answers:
 
 ### `ping`
 
-A fresh round trip to every host of a set, and whether to try again.
-Cheap: one literal `true` per host over the fleet's contact
-concurrency, nothing cached, no telemetry, no job supervisor. The
-answer an agent wants after a launch fails or a host goes quiet,
-without paying for a full `fleet_status`. Each row carries `host`,
-`ok`, `ran` and `elapsed_ms`; a row that did not answer carries
-`kind`, `error` and `retryable`, which is the transport's own
-classification — `true` means the host was never reached, or gave no
-answer within the contact `connect_timeout`, and asking again could
-plausibly succeed; `false` means a repeat would say the same thing (a
-refused authentication, a probe that ran and failed). `ran` is whether
-the literal probe executed at all: false for every transport failure,
-true for a probe that ran and returned a failure, which is how the CLI
-tells `unreachable` from `failed`. `elapsed_ms` on a row that did not
-answer is how long it took to find out. `hosts` defaults to `@all`.
+Probe each selected host once and report reachability. `retryable` is
+the transport's classification: true means retry may succeed; false
+means it will not (for example, refused authentication or a failed
+probe). `ran` distinguishes a transport failure from a probe that ran
+and failed. `hosts` defaults to `@all`.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `hosts` | `string` | no | Host-set expression such as `@queues`, `queue[1-10]` or `%gpu!edge`. Defaults to every inventory host that is not tagged `no-exec`. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `hosts` | `string` | no | Host-set expression, such as `@queues` or `queue[1-10]`. Defaults to inventory hosts not tagged `no-exec`. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 
 Answers:
 
@@ -586,10 +493,7 @@ Answers:
 
 ### `plans_list`
 
-The plan tokens this fleet has minted and not yet consumed.
-An agent that issued a plan and changed its mind had no way to see it,
-let alone withdraw it — so the token sat until it expired, still able to
-authorise the call.
+List this fleet's unconsumed plan tokens.
 
 Takes no arguments.
 
@@ -623,17 +527,14 @@ Answers:
 
 ### `replay`
 
-Run an earlier record again, exactly as it ran.
-The record is the plan: its host set, its command or script path, its
-working directory and its environment. Only `run` and `submit` records
-replay, and a `run` whose script arrived as a body over a face that
-does not keep bodies is refused by name rather than replayed as
-something else.
+Replay a `run` or `submit` record with its recorded host set, command,
+working directory and environment. A run with an unrecorded script
+body is refused.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression to run it on instead of the one the record names. |
-| `idempotency_token` | `string` | no | Required when the record is a `submit`: submitting twice with the same token submits once, and the token is the caller's to choose. |
+| `idempotency_token` | `string` | no | Required for a replayed `submit`; repeated requests with this token return the original submission. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without replaying the record. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `record_id` | `string` | yes | The record's id, or enough of its start to name one record. |
@@ -657,20 +558,18 @@ Answers:
 
 ### `resume`
 
-Re-adopt a coordinated run and place what is left. An explicit
+Re-adopt a coordinated run and place remaining work. When supplied,
 `run_id` selects exactly that run; it is required only when the
-manifest name matches more than one, since omission succeeds only for
-one catalog match. Legacy state is readable but cannot authorize
-placement. A partial gang restart remains refused because its original
-admission and peer world must remain fixed.
+manifest name matches multiple runs. Legacy state cannot authorize
+placement; partial gang restarts are refused.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `hosts` | `string` | no | Host-set expression narrowing a matrix resume: the rest is placed only on hosts in both this set and each job's own `on`, never outside it. Unanswered excluded hosts are reported in `unread_excluded`, but that does not free uncertain permits or authorize replacements. Missing records for submitted permits can still refuse resume. |
+| `hosts` | `string` | no | Narrow a matrix resume to hosts also allowed by each job's `on` field. Unanswered excluded hosts appear in `unread_excluded`; uncertain permits remain held and missing submitted records may still refuse resume. |
 | `manifest_id` | `string` | yes | The manifest's name, as its `[manifest] name` gives it. |
 | `plan` | `boolean` | no | Report what is left and place nothing. |
 | `plan_token` | `string` | no | A token from a previous `resume` answer, to confirm it. |
-| `run_id` | `string` | no | The coordinated run to re-adopt: when given, it selects exactly that run. Required only when the manifest name matches more than one run; omit it only when the authority catalog contains exactly one. |
+| `run_id` | `string` | no | Select this coordinated run. Required when the manifest name matches multiple runs; may be omitted when exactly one matches. |
 
 Answers:
 
@@ -696,18 +595,18 @@ Run one command across a host set and fold identical answers together.
 |----------|------|----------|--------------|
 | `command` | `array of string` | no | The command, as an argv array. Element zero is the program. Omit it when `script` carries the payload. |
 | `cwd` | `string` | no | Working directory on the target. A leading `~` is not expanded. |
-| `env` | `object` | no | Explicit secret environment values delivered on stdin. The server does not look up these names in its own environment. |
+| `env` | `object` | no | Secret environment values delivered over stdin; values are not read from the server's environment. |
 | `hosts` | `string` | yes | Host-set expression. |
-| `max_concurrent` | `integer` | no | Hosts to operate on at once. May lower the configured cap, never raise. |
-| `min_disk_avail` | `string` | no | With `pick`, the free disk space a host needs where the command runs (`cwd`, else the home directory), as `200G` or `512M`. |
-| `pick` | `boolean` | no | Run on one host chosen from the set instead of on all of them, as `spacedeck run --pick` does. A weekday reservation and `window` come first, then a pinned identity, then `min_disk_avail` and `unattended`, then a free slot; among the hosts left the one with the fewest free slots wins, `prefer` breaking a tie and then the host name. The answer names the choice and every excluded host in `placement`; with no host admitted nothing runs, and the refusal is `no_eligible_host` with the exclusions as `excluded`. A run holds no slot lease, so two picks at once can choose the same host. |
+| `max_concurrent` | `integer` | no | Maximum concurrent hosts. May lower, but not raise, the configured cap. |
+| `min_disk_avail` | `string` | no | With `pick`, minimum free disk space at `cwd` (or home), such as `200G` or `512M`. |
+| `pick` | `boolean` | no | Select one eligible host instead of running on all hosts. The answer reports the choice and exclusions in `placement`; if none qualify, nothing runs and `no_eligible_host` includes the exclusions. A pick does not reserve a slot, so concurrent picks may choose the same host. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without running anything. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
-| `prefer` | `string` | no | With `pick`, which of equally free hosts to take: `most-disk`, `least-loaded`, `coolest` or `fewest-jobs`. |
+| `prefer` | `string` | no | With `pick`, tie-break equally free hosts by `most-disk`, `least-loaded`, `coolest` or `fewest-jobs`. |
 | `script` | `string` | no | A shell script to run instead of a command: the body itself, not a path. It runs under `sh` with `set -e`, so the first failing line ends it and is the host's exit status. At most 65536 bytes. One of `command` and `script`, never both. |
-| `timeout_secs` | `integer` | no | Seconds before a host is given up on. Zero means no limit. |
-| `unattended` | `object` | no | With `pick`, exclude a host where another account's interactive session has been idle for less than `idle_hours`; `0` excludes a host with any such session. |
-| `window` | `object` | no | With `pick`, a local-time window the pick must fall in, as a manifest writes it: `{"tz": "Europe/Paris", "open": "22:00", "close": "06:00"}`. Optional `"all_day": ["sat", "sun"]` also opens those entire local weekdays; the daily hours and whole days form a union. Outside it every host is excluded and none is contacted. |
+| `timeout_secs` | `integer` | no | Host timeout in seconds. Zero means no limit. |
+| `unattended` | `object` | no | With `pick`, exclude hosts with another account's interactive session idle for less than `idle_hours`; zero excludes any such session. |
+| `window` | `object` | no | With `pick`, require this local-time window, using the manifest shape: `{"tz": "Europe/Paris", "open": "22:00", "close": "06:00"}`. Optional `all_day` weekdays are added to the window. Outside it, hosts are excluded without contact. |
 
 Answers one of these shapes:
 
@@ -736,16 +635,14 @@ Answers one of these shapes:
 
 ### `submit`
 
-Queue a manifest's jobs onto the fleet.
-`idempotency_token` is required rather than optional: an agent that
-retries after a timeout is the ordinary case, and without a token the
-retry launches a second copy of work that is already running.
+Queue a manifest's jobs. `idempotency_token` is required so retrying a
+timed-out request does not submit duplicate work.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `drain` | `boolean` | no | Run the queue to completion rather than placing what fits and returning. |
+| `drain` | `boolean` | no | Drain the queue to completion instead of returning after placement. |
 | `hosts` | `string` | no | Host-set expression, overriding the manifest's own. |
-| `idempotency_token` | `string` | yes | Required. Submitting twice with the same token submits once. |
+| `idempotency_token` | `string` | yes | Required idempotency key. Repeating it returns the original submission. |
 | `manifest` | `string` | yes | The manifest, as inline TOML. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without storing or launching the manifest. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
@@ -773,7 +670,7 @@ Execute a named sync profile.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `on` | `string` | no | Optional host set narrowed from the profile's endpoint. |
+| `on` | `string` | no | Optional host set narrowing the profile's endpoint. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without running rsync. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `profile` | `string` | yes | Profile name, as declared under `[sync.<name>]`. |
@@ -806,12 +703,12 @@ Answers one of these shapes:
 
 ### `sync_plan`
 
-What a sync profile would transfer, without transferring it.
+Preview a sync profile's transfers without transferring files.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `hosts` | `string` | no | Optional host set narrowed from the profile's endpoint. |
-| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+| `hosts` | `string` | no | Optional host set narrowing the profile's endpoint. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
 | `profile` | `string` | yes | Profile name, as declared under `[sync.<name>]`. |
 
 Answers:
@@ -827,14 +724,9 @@ Answers:
 
 ### `wake`
 
-Wake hosts that are off, by wake-on-LAN.
-Every target needs a `mac` in the inventory, and a set containing one
-without is refused whole rather than half done. The packet is UDP to
-the broadcast address and is harmless where it cannot reach, so the
-local send is attempted whenever the wake goes ahead; `via` names peers
-to send it from as well, for a fleet this machine has no broadcast
-route to. Each relay is checked first, within the connect timeout, and
-the first unusable one refuses the wake with nothing sent.
+Send wake-on-LAN packets to hosts with inventory MAC addresses. A host
+without one refuses the request. Use `via` for relays; unusable relays
+refuse the request before packets are sent.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
@@ -896,7 +788,8 @@ Answers:
 
 ### `watch_start`
 
-Start an owned, bounded sync or gang watch.
+Start an owned, bounded sync or gang watch. Confirmation uses the
+workload plan rail; the returned control identity owns the watch.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|

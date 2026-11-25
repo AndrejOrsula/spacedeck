@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# The single quality gate used by push/PR CI and by release builds.
-#
-# Keep this script free of runner-specific state.  The workflows select the
-# toolchain and WASM target; this script owns the commands and the browser
-# inputs so a release cannot accidentally run a smaller gate than CI.
+# Shared native and browser checks for CI and releases.
 
 set -euo pipefail
 
@@ -14,6 +10,7 @@ readonly ROOT
 readonly CARGO_DENY_VERSION="0.21.0"
 readonly CARGO_AUDIT_VERSION="0.23.0"
 readonly CARGO_MACHETE_VERSION="0.9.2"
+# Digests come from Mozilla SHA256SUMS and the geckodriver release assets.
 readonly FIREFOX_VERSION="161.0"
 readonly GECKODRIVER_VERSION="0.37.1"
 case "$(uname -m)" in
@@ -268,6 +265,7 @@ setup_ci_environment() {
         # A caller may opt into another target explicitly with SPACEDECK_CI_TARGET_DIR.
         export CARGO_TARGET_DIR="${SPACEDECK_CI_TARGET_DIR:-$CI_ROOT/target}"
     fi
+    # An inherited sccache daemon keeps the storage it started with.
     export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
     # A checkout below an account's HOME also inherits that account's
     # `.cargo/config.toml`: Cargo finds it by walking up from the working
@@ -411,6 +409,7 @@ prepare_browser() {
     download_verified "$firefox_url" "$FIREFOX_SHA256" "$firefox_archive"
     download_verified "$geckodriver_url" "$GECKODRIVER_SHA256" "$geckodriver_archive"
 
+    # Replace prior extracts with the verified archives.
     rm -rf -- "$browser_root/firefox" "$browser_root/geckodriver"
     tar -xJf "$firefox_archive" -C "$browser_root"
     tar -xzf "$geckodriver_archive" -C "$browser_root"
@@ -458,6 +457,7 @@ browser_processes() {
     return 0
 }
 
+# Firefox helpers can outlive geckodriver. Reap the processes owned by this run.
 reap_browser_processes() {
     local -a pids
     local signal attempt

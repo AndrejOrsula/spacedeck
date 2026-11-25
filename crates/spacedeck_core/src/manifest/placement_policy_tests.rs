@@ -602,46 +602,45 @@ fn whole_weekdays_open_and_close_at_civil_day_boundaries() {
 #[cfg(feature = "system")]
 #[test]
 fn a_whole_weekday_spans_a_repeated_local_midnight() {
-    // Cuba leaves DST at 01:00 daylight time, back to 00:00: Sunday
-    // 2026-11-01 has two midnights (04:00Z and 05:00Z) and lasts 25 hours.
+    // In Havana, 2020-11-01 had two midnights (04:00Z and 05:00Z).
     let ts = |text: &str| text.parse::<jiff::Timestamp>().unwrap();
     let mut day = window("08:00", "17:00");
     day.tz = "America/Havana".to_owned();
     day.all_day = vec![Weekday::Sun];
     // Sunday opens at its first midnight and stays open through the second.
     assert_eq!(
-        day.next_open(ts("2026-10-31T21:00Z")).unwrap().timestamp(),
-        ts("2026-11-01T04:00Z")
+        day.next_open(ts("2020-10-31T21:00Z")).unwrap().timestamp(),
+        ts("2020-11-01T04:00Z")
     );
     for inside in [
-        "2026-11-01T04:30Z",
-        "2026-11-01T05:00Z",
-        "2026-11-01T05:30Z",
+        "2020-11-01T04:30Z",
+        "2020-11-01T05:00Z",
+        "2020-11-01T05:30Z",
     ] {
         assert!(day.contains(ts(inside)).unwrap(), "{inside}");
     }
     // It closes at Monday's midnight, not at the repeated one.
     assert_eq!(
-        day.next_close(ts("2026-11-01T04:00Z"))
+        day.next_close(ts("2020-11-01T04:00Z"))
             .unwrap()
             .unwrap()
             .timestamp(),
-        ts("2026-11-02T05:00Z")
+        ts("2020-11-02T05:00Z")
     );
     // Saturday ends at Sunday's first midnight and does not reopen at the
     // second, although the wall clock reads 00:00 twice.
     day.all_day = vec![Weekday::Sat];
     assert_eq!(
-        day.next_close(ts("2026-10-31T21:00Z"))
+        day.next_close(ts("2020-10-31T21:00Z"))
             .unwrap()
             .unwrap()
             .timestamp(),
-        ts("2026-11-01T04:00Z")
+        ts("2020-11-01T04:00Z")
     );
-    assert!(!day.contains(ts("2026-11-01T05:30Z")).unwrap());
+    assert!(!day.contains(ts("2020-11-01T05:30Z")).unwrap());
     assert_eq!(
-        day.next_open(ts("2026-11-01T04:00Z")).unwrap().timestamp(),
-        ts("2026-11-01T13:00Z"),
+        day.next_open(ts("2020-11-01T04:00Z")).unwrap().timestamp(),
+        ts("2020-11-01T13:00Z"),
         "the next opening is the daily 08:00 (UTC-5), not the second midnight"
     );
 }

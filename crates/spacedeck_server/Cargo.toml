@@ -13,16 +13,11 @@ categories.workspace = true
 
 [features]
 default = ["mcp", "http", "mcp-http"]
-# HTTP and MCP compile independently; shared requests and operations use no RMCP types.
-# The stdio MCP face.
-# `schemars` is not optional: the answer types in `answers` are the output
-# schema every MCP tool publishes, and `state`'s gate returns one of them, so
-# it is needed wherever this crate is.
+# HTTP and MCP compile independently; shared operations use no RMCP types.
+# MCP answers publish JSON schemas, so `schemars` is required.
 mcp = ["dep:rmcp"]
-# The REST/WebSocket API and the cockpit bundle.
-# `hyper`, `hyper-util` and `tower` serve the router one connection at a time,
-# so the listener can set a header-read deadline, bound connections per peer,
-# tell each connection its peer address and drain on SIGINT/SIGTERM.
+# REST/WebSocket API and cockpit bundle. Direct connection handling supports
+# header deadlines, per-peer bounds, peer addresses, and signal draining.
 http = [
     "dep:axum",
     "dep:futures",
@@ -33,16 +28,13 @@ http = [
     "dep:rustix",
     "dep:sha2",
 ]
-# MCP over streamable HTTP at `/mcp`, so a remote agent gets the same tool
-# catalog a local one gets over stdio.
+# Streamable HTTP MCP exposes the stdio tool catalog at `/mcp`.
 mcp-http = ["mcp", "http", "rmcp/transport-streamable-http-server"]
 
 [dependencies]
 spacedeck = { workspace = true, features = ["system", "schema"] }
 axum = { workspace = true, optional = true }
-# The event stream's socket is split so it can be read and written at once: a
-# subscription that never reads is a subscription that cannot be closed, and
-# cannot take the token a browser has no other way to send.
+# Split socket I/O lets the server close unread subscriptions and revoke tokens.
 futures = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
@@ -50,8 +42,7 @@ rmcp = { workspace = true, optional = true, features = ["server", "transport-io"
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# Bearer tokens are compared as digests, so the comparison takes the same time
-# whatever the offered token's length.
+# Digest comparison avoids token-length timing differences.
 sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
@@ -59,18 +50,14 @@ tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# `serve` raises its open-file soft limit and fits its connection cap under it;
-# a safe `getrlimit`/`setrlimit` is what `unsafe_code = "forbid"`
-# allows. Already locked through crossterm, so this adds no crate to the build.
+# Raise the file limit to fit the connection cap; rustix is already
+# in the lockfile.
 rustix = { version = "1.1.6", optional = true, default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
 spacedeck_test_support.workspace = true
 http-body-util = "0.1.5"
-# The stdio test speaks to the server as a client over an in-memory pipe, so
-# what a client declared at `initialize` can be seen in the audit record. The
-# streamable-HTTP test drives `/mcp` the way an agent on another machine
-# does, which needs the client half of that transport as well.
+# Tests exercise stdio audit metadata and streamable HTTP as a remote client.
 rmcp = { workspace = true, features = [
     "client",
     "server",
@@ -85,8 +72,7 @@ tokio = { workspace = true, features = [
     "net",
     "test-util",
 ] }
-# The event stream is a WebSocket, and its token check is the one thing on that
-# route that must not be taken on trust: a client is needed to test it.
+# WebSocket client tests the event-stream token check.
 tokio-tungstenite = "0.30.0"
 
 [lints]

@@ -1,13 +1,5 @@
-# The local half of the baseline.  The Rust hooks run before a commit;
-# `.github/scripts/ci-gates.sh` is the complete native/WASM gate CI runs after a
-# push.  The local hook set includes rustdoc so its documentation claim is
-# true, while the expensive deny and browser checks stay in CI.
-#
-# Every hook is a command a person can run by hand.  CI repeats the important
-# checks through the shared script, so a local `--no-verify` does not remove a
-# check that CI never enforces.
-#
-#     pip install pre-commit && pre-commit install
+# Install hooks with `pip install pre-commit && pre-commit install`.
+# CI also runs dependency and browser checks via `.github/scripts/ci-gates.sh`.
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -30,11 +22,7 @@ repos:
         types: [rust]
         pass_filenames: false
 
-      # The Google Rust Style Guide's import, hex-literal and macro-matcher
-      # rules are nightly-only rustfmt options; stable `cargo fmt`
-      # above and in CI keeps their result but cannot restore it. The pinned
-      # nightly is never installed from here: a missing toolchain
-      # fails the hook instead.
+      # Cargo formatting needs the pinned nightly already installed.
       - id: cargo-fmt-guide
         name: cargo fmt guide options (write)
         entry: env RUSTUP_AUTO_INSTALL=0 cargo +nightly-2026-07-26 fmt --all -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true
@@ -63,8 +51,6 @@ repos:
         types: [rust]
         pass_filenames: false
 
-      # The generated reference pages, in check mode. A page that drifts from
-      # the code is worse than no page: it reads as current.
       - id: generated-docs
         name: generated reference pages are current
         entry: cargo dev generate-all --mode check

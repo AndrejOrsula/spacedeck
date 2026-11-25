@@ -7,8 +7,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Test-only: every member reaches it as a path-only dev-dependency, which Cargo
-# strips when it packages a published crate, so nothing shipped depends on it.
+# Test-only path dev dependency; Cargo strips it from published packages.
 publish = false
 
 [lints]

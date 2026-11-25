@@ -1,16 +1,12 @@
 //! Fleet model, transport and execution core for spacedeck.
 //!
-//! This crate holds everything that is not a user interface: the host-set
-//! algebra, the inventory model, the command-rendering layer, the SSH
-//! transport, and the fan-out executor. Every face — CLI, MCP server, TUI —
-//! is a thin adapter over these types.
+//! Provides host sets, inventory, command rendering, transport and execution
+//! for the CLI, MCP server and cockpit adapters.
 //!
 //! # Features
 //!
-//! Anything that touches the operating system — `russh`, `tokio` networking,
-//! process handling — sits behind the `system` feature. Without it the crate is
-//! types only, which keeps it clean for `wasm32-unknown-unknown` so a browser
-//! frontend can render the same model types it would receive over HTTP.
+//! OS access, networking and process handling require `system`. Without it,
+//! the crate exposes types only and builds for `wasm32-unknown-unknown`.
 
 pub mod alias_root;
 pub mod audit;

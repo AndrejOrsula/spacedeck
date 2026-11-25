@@ -1,17 +1,8 @@
-//! The terminal cockpit.
+//! Terminal cockpit with shared fleet views and native or HTTP data sources.
 //!
-//! Seven views over one fleet: hosts, jobs, one job's log, an interactive
-//! fan-out, the sync profiles, terminal sessions and the configuration. The
-//! crate is split three ways on purpose — [`ops`] is where data comes from,
-//! [`app`] is what the cockpit knows, and [`view`] is what it draws — so that
-//! the parts a person judges the product by can be tested without a terminal
-//! or a fleet.
-//!
-//! That split is also what the web cockpit needs: under
-//! `wasm32-unknown-unknown` the core is types only and the data source becomes
-//! an HTTP API, so `ops` gains a second implementation and `app` and `view` are
-//! reused untouched. One UI codebase, two targets; view-layer divergence would
-//! be a bug rather than a feature.
+//! [`ops`] supplies data, [`app`] owns state and transitions, and [`view`]
+//! renders hosts, jobs, logs, fan-out, sync, sessions and configuration. Native
+//! and browser builds share the app and views; the browser uses HTTP ops.
 
 pub mod adapter;
 pub mod app;

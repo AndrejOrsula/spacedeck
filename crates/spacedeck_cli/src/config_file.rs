@@ -113,7 +113,7 @@ Host *
     fn a_wildcard_entry_is_never_imported_as_a_grant() {
         let p = propose_inventory(SSH);
         assert!(p.rendered.contains("# [hosts.\"*\"]"));
-        assert!(p.rendered.contains("not an allowlist"));
+        assert!(p.rendered.contains("add specific host names instead"));
     }
 
     #[test]

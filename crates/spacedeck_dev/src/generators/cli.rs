@@ -83,7 +83,7 @@ fn render_schema(schema: &Schema) -> Result<String> {
     let mut out = String::new();
     render_root(&mut out, schema);
     for verb in &schema.verbs {
-        render_verb(&mut out, verb);
+        render_verb(&mut out, verb, &schema.global_options);
     }
     render_output_kinds(&mut out, schema);
     render_drain_events(&mut out);
@@ -145,6 +145,7 @@ fn render_root(out: &mut String, schema: &Schema) {
         .unwrap_or(&usage)
         .trim()
         .to_owned();
+    let about = format!("{about}\n\nGlobal options listed here apply to every command.");
     let section = Section {
         name: &schema.binary,
         about: &about,
@@ -159,21 +160,30 @@ fn render_root(out: &mut String, schema: &Schema) {
 }
 
 /// One verb's section, then its subcommands'.
-fn render_verb(out: &mut String, verb: &Verb) {
+fn render_verb(out: &mut String, verb: &Verb, global_options: &[Argument]) {
     let depth = verb.name.split(' ').count() + 1;
+    let arguments: Vec<Argument> = verb
+        .arguments
+        .iter()
+        .filter(|argument| !global_options.contains(argument))
+        .cloned()
+        .collect();
     let section = Section {
         name: &verb.name,
         about: &verb.about,
         usage: &verb.usage,
         aliases: &verb.aliases,
-        arguments: &verb.arguments,
+        arguments: &arguments,
         output: verb.output.as_ref(),
         example: verb.example.as_deref(),
         subcommands: &verb.subcommands,
     };
     render_section(out, &section, depth);
+    if arguments.len() < verb.arguments.len() {
+        out.push_str("Global options: [see `spacedeck`](#spacedeck).\n\n");
+    }
     for sub in &verb.subcommands {
-        render_verb(out, sub);
+        render_verb(out, sub, global_options);
     }
 }
 

@@ -1,24 +1,11 @@
-//! Fixtures shared by every spacedeck test suite.
+//! Shared test fixtures for private environments, scratch paths, state
+//! sentinels and `/proc` process inspection.
 //!
-//! Four things the suites used to rebuild by hand, each slightly differently:
-//!
-//! - [`scratch_root`] and [`scratch`]: where test scratch lives. The root is
-//!   the process's temporary directory, refused when it is relative or inside
-//!   the repository's tracked tree: a `TMPDIR` pointing into a crate once
-//!   committed 27 scratch roots, one carrying the operator's real audit
-//!   identity.
-//! - [`PrivateEnv`]: a child environment in which `HOME`, `TMPDIR` and every
-//!   XDG directory is a private mode-0700 directory, so a code path that
-//!   consults an inherited root cannot reach the operator's.
-//! - [`Sentinels`]: byte snapshots of the state files a refused or read-only
-//!   operation must leave alone, and [`assert_audited`], the
-//!   proof that a redirected run wrote its state where it was sent.
-//! - [`process_gone`] and [`ProcStat`]: one reading of a `/proc` scan. Three
-//!   suites each parsed `stat` themselves, and each failed on a process
-//!   that went away or was being reaped mid-scan.
-//!
-//! Test code: a failure here is a broken fixture, and panicking with the
-//! reason is how a fixture reports it.
+//! [`PrivateEnv`] isolates child `HOME`, `TMPDIR` and XDG roots. [`Sentinels`]
+//! checks state that an operation must leave unchanged, while [`assert_audited`]
+//! confirms redirected writes. [`scratch_root`] and [`scratch`] provide safe
+//! private scratch directories; [`process_gone`] and [`ProcStat`] support
+//! process scans. Fixture failures panic with their cause.
 
 #![allow(clippy::panic, clippy::expect_used)]
 

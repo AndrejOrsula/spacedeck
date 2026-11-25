@@ -86,7 +86,7 @@ pub fn verify(mut render: impl FnMut(&App) -> String) {
     let mut visible = first;
     for _ in 0..40 {
         let rows = render(&app);
-        assert!(rows.contains("y to go ahead"), "{rows}");
+        assert!(rows.contains("y: approve · other: cancel"), "{rows}");
         assert!(!rows.contains(PRIVATE_OPTION));
         assert_eq!(
             app.pending_plan,

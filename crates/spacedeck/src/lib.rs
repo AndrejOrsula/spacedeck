@@ -1,7 +1,7 @@
 //! Command deck for a personal compute fleet.
 //!
-//! This is the facade crate. It re-exports [`spacedeck_core`] and wires its
-//! features, so a dependant names one crate rather than several.
+//! Facade for [`spacedeck_core`]: re-exports its API and wires its features so
+//! dependants can use one crate.
 
 pub use spacedeck_core::*;
 

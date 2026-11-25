@@ -1,37 +1,13 @@
-//! The target-side scripts that start, observe and stop a job.
+//! Generates target-side scripts to start, observe and stop jobs.
 //!
-//! Everything here is string generation. No host is contacted, nothing is
-//! spawned, and the whole module is testable by reading what it produced — which
-//! matters, because these few hundred lines of `sh` are where the job engine's
-//! correctness actually lives. Every non-obvious line below was a defect first.
+//! The generator contacts no hosts. It writes an environment payload through
+//! stdin and two scripts to the job directory, then starts a detached
+//! supervisor. The supervisor runs the payload in a separate session, records
+//! its terminal status and releases slot leases after the payload ends.
 //!
-//! # The recipe, in one paragraph
-//!
-//! A launch writes a job directory, an *env payload read from stdin*, and two
-//! generated scripts; then it starts the **supervisor** under `setsid` with its
-//! standard descriptors detached and returns immediately. The supervisor puts
-//! itself in its own session, starts the **payload** in a *second* session, and
-//! waits. When the payload ends, the supervisor — which is not in the payload's
-//! process group and therefore survives its destruction — writes the terminal
-//! status, extracts the result line, and releases the slot leases.
-//!
-//! # Why two sessions
-//!
-//! The obvious single-session recipe is wrong. Cancellation escalates to
-//! `kill -KILL -<pgid>`, `SIGKILL` cannot be trapped, and a status writer inside
-//! that group dies with the payload it was meant to report on. Every escalated
-//! cancel and every OOM group-kill would leave the job pinned `running` forever.
-//! Splitting the sessions is what makes cancellation survivable by its own
-//! bookkeeping.
-//!
-//! # Why the scripts are files rather than nested `sh -c`
-//!
-//! The alternative is three levels of quoting inside one command string, where
-//! the innermost level carries user-supplied argv. Writing the scripts to the
-//! job directory instead means each level is plain text, the payload is
-//! inspectable on the target after the fact, and the only quoting that happens
-//! is [`crate::render::sh_quote`] over argv elements — solved once, in one
-//! place.
+//! Separate sessions let the supervisor survive payload cancellation and
+//! record cleanup. Script files keep shell quoting centralized in
+//! [`crate::render::sh_quote`] and make the target recipe inspectable.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

@@ -13,38 +13,29 @@ use std::path::PathBuf;
 #[derive(Debug, Args)]
 pub struct SubmitArgs {
     /// Path to the manifest, or `-` to read it from standard input.
-    ///
-    /// An agent composing a manifest had to write a file first; `-` is the
-    /// shape every other tool uses for the same thing.
     #[arg(value_name = "MANIFEST")]
     pub manifest: PathBuf,
 
     /// Narrow or replace one matrix axis: `--set seed=3`, `--set algo=ppo,sac`.
     ///
-    /// "5 seeds × 3 algorithms", then "seed 3 again", without editing the
-    /// file. Axes only: `--on` already moves placement, and everything else a
-    /// manifest says is the manifest's. An axis the manifest does not have is
-    /// refused by name — an override that silently added one would run the
-    /// sweep you were narrowing away from.
+    /// Only existing axes can be changed; placement remains `--on` and other
+    /// manifest settings stay intact. Unknown axes are refused to avoid
+    /// silently widening a sweep.
     #[arg(long = "set", value_name = "AXIS=VALUES")]
     pub set: Vec<String>,
 
     /// Run the queue to completion instead of placing what fits and returning.
     ///
-    /// The drain runs in *this* process: jobs already launched survive
-    /// its death, but the queue pauses. Run it inside a session on an always-on
-    /// host, and use `resume` to pick it back up.
+    /// The queue runs in this process. Launched jobs survive process exit, but
+    /// the queue pauses; run it in a persistent session and use `resume` later.
     #[arg(long)]
     pub drain: bool,
 
     /// Print the placement plan and exit without launching anything.
     ///
-    /// A matrix manifest with a disk/session placement policy contacts its hosts
-    /// for current capacity and telemetry. Other matrix plans use only inventory.
-    /// A **gang** does
-    /// contact them, because admission is all-or-nothing up front and the
-    /// answer depends on how many slots are actually free — a plan drawn from
-    /// declared capacity would promise an admission that then fails.
+    /// Disk/session policies and gangs contact hosts for current capacity and
+    /// telemetry. Other matrix plans use inventory only. Gang admission is
+    /// all-or-nothing, so declared capacity cannot predict whether it fits.
     #[arg(long)]
     pub plan: bool,
 
@@ -62,11 +53,9 @@ pub struct SubmitArgs {
 
     /// Idempotency token: submitting twice with the same one submits once.
     ///
-    /// The token's record lives on a target, not here, because the case it
-    /// exists for is a client that died between launching and recording.
-    /// A repeat recovers the same run and its results, and may place
-    /// remaining work within its shared cap. It does not replay completed
-    /// members or completed hooks.
+    /// Stored on a target to recover if the client dies after launch. Repeats
+    /// recover the same run and may place remaining work within its shared cap;
+    /// completed jobs and hooks are not replayed.
     #[arg(long, value_name = "TOKEN")]
     pub token: Option<String>,
 
@@ -90,35 +79,26 @@ pub struct JobsArgs {
 
     /// Include jobs that have already finished.
     ///
-    /// Off by default because finished jobs leave the active index, so listing
-    /// them means reading job directories rather than one index per host.
+    /// Finished jobs are read from job directories; active jobs use one index
+    /// per host.
     #[arg(long)]
     pub all: bool,
 
     /// Do not prune old finished job directories while listing.
     ///
-    /// This is for read-only planning and inspection paths that must not
-    /// mutate target retention. Ordinary `jobs` keeps the configured retention
-    /// sweep.
+    /// Keeps inspection from changing target retention. Ordinary `jobs` still
+    /// applies the configured retention sweep.
     #[arg(long)]
     pub no_prune: bool,
 
     /// Also list jobs belonging to other UNIX users on each host.
     ///
-    /// The slot lease is per user, so on a machine shared under separate
-    /// accounts two people can hold a lease on the same GPU and both be right.
-    /// This is the human answer to "who else is on this box"; the mechanical
-    /// one is `strict_gpu`.
+    /// Slot leases are per user, so separate accounts can hold leases on the
+    /// same GPU. Use `strict_gpu` for the machine-readable view.
     #[arg(long)]
     pub all_users: bool,
 
-    /// Keep listing until interrupted.
-    ///
-    /// `status` has had this since the sampler landed; `jobs` did not, so
-    /// following a drain from a second terminal meant a `watch` loop around the
-    /// verb — which re-resolves the inventory and reopens a connection every
-    /// tick. Same flag, same interval, same NDJSON-per-tick shape under
-    /// `--json`.
+    /// Repeat at `--interval` until interrupted.
     #[arg(long)]
     pub watch: bool,
 
@@ -139,11 +119,8 @@ impl JobsArgs {
 pub struct JobArgs {
     /// The job id, or enough of its start to name one job.
     ///
-    /// A prefix is matched against the jobs the fleet holds, so `sd-01M1EG`
-    /// works where the whole twenty-nine characters were the only accepted
-    /// spelling. The `sd-` is optional and case does not matter. A prefix
-    /// costs a walk of every retained job on every host in the set; a whole id
-    /// costs nothing.
+    /// Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans
+    /// retained jobs on every selected host; a full id does not.
     #[arg(value_name = "ID")]
     pub id: String,
 
@@ -157,11 +134,8 @@ pub struct JobArgs {
 pub struct LogArgs {
     /// The job id, or enough of its start to name one job.
     ///
-    /// A prefix is matched against the jobs the fleet holds, so `sd-01M1EG`
-    /// works where the whole twenty-nine characters were the only accepted
-    /// spelling. The `sd-` is optional and case does not matter. A prefix
-    /// costs a walk of every retained job on every host in the set; a whole id
-    /// costs nothing.
+    /// Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans
+    /// retained jobs on every selected host; a full id does not.
     #[arg(value_name = "ID")]
     pub id: String,
 
@@ -184,11 +158,8 @@ pub struct LogArgs {
 
 /// Arguments for `cancel`.
 ///
-/// One selector, and exactly one. A sweep is fifty jobs and a gang is however
-/// many ranks were admitted, so `cancel <id>` alone meant stopping either of
-/// them one invocation at a time — which is both tedious and, for a gang,
-/// wrong: the ranks are co-scheduled and a deliberate teardown should name the
-/// whole thing.
+/// Exactly one selector: a job, manifest, gang, or all running jobs owned by
+/// the caller.
 #[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("selector").required(true).args(
     ["id", "manifest", "gang", "all_mine"]
@@ -196,11 +167,8 @@ pub struct LogArgs {
 pub struct CancelArgs {
     /// The job id, or enough of its start to name one job.
     ///
-    /// A prefix is matched against the jobs the fleet holds, so `sd-01M1EG`
-    /// works where the whole twenty-nine characters were the only accepted
-    /// spelling. The `sd-` is optional and case does not matter. A prefix
-    /// costs a walk of every retained job on every host in the set; a whole id
-    /// costs nothing.
+    /// Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans
+    /// retained jobs on every selected host; a full id does not.
     #[arg(value_name = "ID")]
     pub id: Option<String>,
 
@@ -214,17 +182,9 @@ pub struct CancelArgs {
 
     /// Every job of yours that is still running.
     ///
-    /// "Yours" is not a filter but a fact about where the state lives: the job
-    /// tree is under your own `$HOME` on each host, so another operator's jobs
-    /// are not reachable from here at all. `jobs --all-users` is what sees
-    /// theirs, and it cannot stop them either.
-    ///
-    /// That reasoning holds for the default location and only for it. A
-    /// configured `state_root` — the escape hatch, whose stated use is
-    /// pointing the tree at local scratch on an NFS-home fleet — is one path
-    /// two accounts can share, and then "everything under it is mine" stops
-    /// being true. This warns when it is about to sweep such a host rather
-    /// than repeating the claim.
+    /// Normally jobs live under your own `$HOME`. A configured `state_root`
+    /// can be shared by accounts, so this warns before sweeping hosts that use
+    /// that shared path.
     #[arg(long)]
     pub all_mine: bool,
 
@@ -258,10 +218,7 @@ pub struct SyncArgs {
     #[arg(long, value_name = "SET")]
     pub on: Option<String>,
 
-    /// Show the `rsync --dry-run` invocations, without moving anything.
-    ///
-    /// A local source that does not exist is named, because the real run
-    /// would fail on it.
+    /// Show `rsync --dry-run` commands without transferring files.
     #[arg(long)]
     pub plan: bool,
 
@@ -289,11 +246,8 @@ pub struct CopyArgs {
     /// The host set unless `--on` named it, then one or more local sources,
     /// then the remote destination directory.
     ///
-    /// The last path is the destination, which is `cp` and `scp`'s order and
-    /// `rsync`'s: a shape nobody has to look up. One positional list rather
-    /// than a set and a list, because the set is optional here: two
-    /// positionals would have handed the first source to the set whenever
-    /// `--on` was given.
+    /// The final path is the destination. The optional host set shares the
+    /// positional list with sources so `--on` cannot consume the first source.
     #[arg(value_names = ["[SET] SRC...", "DEST"], required = true, num_args = 2..)]
     pub words: Vec<String>,
 
@@ -301,10 +255,8 @@ pub struct CopyArgs {
     #[arg(long, value_name = "PATTERN")]
     pub exclude: Vec<String>,
 
-    /// Show the `rsync --dry-run` invocations, without moving anything.
-    ///
-    /// A local source that does not exist is named, because the real run
-    /// would fail on it.
+    /// Show `rsync --dry-run` commands without transferring files. Missing
+    /// local sources are reported because the real run would fail.
     #[arg(long)]
     pub plan: bool,
 
@@ -340,9 +292,8 @@ pub struct FetchArgs {
     #[arg(long = "on", value_name = "SET")]
     pub on_flag: Option<String>,
 
-    /// The host set unless `--on` named it, the path on each host, and the
-    /// local destination. Put `{host}` in the destination to keep the hosts
-    /// apart.
+    /// The host set unless `--on` named it, the remote path, and the local
+    /// destination. Use `{host}` to keep results from hosts separate.
     #[arg(value_names = ["[SET] REMOTE", "INTO"], required = true, num_args = 2..=3)]
     pub words: Vec<String>,
 
@@ -350,10 +301,7 @@ pub struct FetchArgs {
     #[arg(long, value_name = "PATTERN")]
     pub exclude: Vec<String>,
 
-    /// Show the `rsync --dry-run` invocations, without moving anything.
-    ///
-    /// A local source that does not exist is named, because the real run
-    /// would fail on it.
+    /// Show `rsync --dry-run` commands without transferring files.
     #[arg(long)]
     pub plan: bool,
 }
@@ -415,9 +363,8 @@ pub struct ResumeArgs {
     /// full membership. Uncertain held permits remain counted when SET omits
     /// their pinned host.
     ///
-    /// Coordinated runs load their immutable snapshot from the configured
-    /// authority. Legacy name-path state remains available to `resume --plan`
-    /// within the selected host set, but cannot authorize placement.
+    /// Coordinated runs use their immutable snapshot. Legacy state supports
+    /// `resume --plan` only and cannot authorize placement.
     #[arg(long, value_name = "SET")]
     pub on: Option<String>,
 

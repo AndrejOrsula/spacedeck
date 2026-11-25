@@ -1,27 +1,13 @@
-//! Idempotency tokens: how a retried submit stays one submit.
+//! Target-side idempotency tokens keep retried submissions from launching a
+//! second job.
 //!
-//! The case this exists for is narrow and unavoidable. A client launches a job,
-//! the launch succeeds on the target, and the client dies — or the connection
-//! drops — before it records the id. The operator, or more likely the agent,
-//! retries. Without a token the retry launches a second copy of a job that is
-//! already running, on a fleet where the first copy holds a GPU.
+//! The token's home is derived from the token and sorted inventory, not job
+//! placement, so retries find the same claim if placement changes.
 //!
-//! Two details make the difference between a token that works and one that
-//! looks like it does.
-//!
-//! **The token's home is derived from the token, never from placement.** If the
-//! home were "the host the job landed on", a retry would re-run placement,
-//! land somewhere else, find no token there, and launch exactly the duplicate
-//! the mechanism exists to prevent. Hashing the token over the sorted inventory
-//! makes the home a property of the token alone, so both attempts look in the
-//! same place.
-//!
-//! **The claim is two `mkdir`s, not a `mkdir` and a write.** `mkdir` is atomic,
-//! so the first one settles who won — but the winner then has to record *which
-//! job* it launched, and a file write is not atomic with respect to a reader.
-//! The record is therefore a uniquely-named child directory, and a loser that
-//! finds the parent still empty retries with bounded backoff rather than
-//! concluding anything.
+//! Claims use two atomic `mkdir`s: the first elects a winner, and the second
+//! records the job in a unique child directory. A loser that finds the parent
+//! empty retries with bounded backoff rather than treating it as a completed
+//! claim.
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};

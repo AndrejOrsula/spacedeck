@@ -14,480 +14,396 @@
 [vars.SPACEDECK_CONFIG]
 scope = "user"
 origin = "read"
-summary = """
-Path to the configuration file. Checked before `$XDG_CONFIG_HOME/spacedeck/config.toml`, \
-and overridden by `--config`. An empty value counts as unset."""
+summary = "Configuration file path. Checked before `$XDG_CONFIG_HOME/spacedeck/config.toml`; `--config` overrides it. Empty means unset."
 
 [vars.XDG_CONFIG_HOME]
 scope = "user"
 origin = "read"
-summary = """
-Where the configuration lives, when `$SPACEDECK_CONFIG` is unset. Falls back to \
-`$HOME/.config`. An empty or relative value counts as unset, as the XDG Base \
-Directory specification requires."""
+summary = "Config directory used when `$SPACEDECK_CONFIG` is unset. Defaults to `$HOME/.config`; empty or relative values mean unset."
 
 [vars.XDG_STATE_HOME]
 scope = "user"
 origin = "read"
-summary = """
-Where the audit log (`spacedeck/audit.jsonl`), the plan store, the read-path \
-counter (`spacedeck/usage.tsv`), the telemetry ring (`spacedeck/telemetry/`) \
-and the ledger (`spacedeck/ledger.jsonl`) live. Falls back to \
-`$HOME/.local/state`. An empty or relative value counts as unset, as the XDG \
-Base Directory specification requires."""
+summary = "State root for `spacedeck/audit.jsonl`, the plan store, `spacedeck/usage.tsv`, `spacedeck/telemetry/` and `spacedeck/ledger.jsonl`. Defaults to `$HOME/.local/state`; empty or relative values mean unset."
 
 [vars.SSH_AUTH_SOCK]
 scope = "user"
 origin = "read"
-summary = """
-Read by `doctor` only, to say whether an agent is reachable before the first \
-fan-out; the transport itself asks `russh` for the agent the way `ssh` would. \
-Unset, `doctor` warns that every host will need a key file or a prompt, which \
-the MCP face cannot answer."""
+summary = "`doctor` checks this before fan-out to report agent availability; transport uses `russh` agent auth. When unset, `doctor` warns that hosts need key files or prompts, which MCP cannot answer."
 
 [vars.HOME]
 scope = "user"
 origin = "read"
-summary = """
-Resolves `~` in the configuration, `~/.ssh/config` for host resolution, the \
-local side of a sync profile's paths, and the XDG fallbacks above. Nothing is \
-read from `$HOME` when it is unset; the paths that need it are simply \
-unavailable. The XDG fallbacks and `~/.ssh/config` also ignore an empty or \
-relative HOME, so no SSH configuration is read from the working directory. \
-Explicit local hosts require an absolute HOME and start their sanitized child \
-processes there."""
+summary = "Expands `~` in config, SSH config, sync-local paths and XDG fallbacks. Unset disables paths that need HOME; empty or relative HOME disables XDG fallbacks and `~/.ssh/config`. Explicit local hosts require absolute HOME and start sanitized children there."
 
 [vars.USER]
 scope = "user"
 origin = "read"
-summary = """
-The SSH login name, when neither `defaults.user` nor the host's `ssh_config` \
-entry supplies one. Also the actor recorded in the audit log, and what `attach` \
-compares against to decide whether its printed `ssh` line has to state a login \
-name of its own. Also copied into the minimal local-host environment; kernel \
-UID and hostname, rather than USER, establish local approval identity."""
+summary = "SSH login fallback when host config has no user; audit actor and `attach` login comparison. Copied to sanitized local children. Local approval identity uses kernel UID and hostname."
 
 [vars.LANG]
 scope = "user"
 origin = "read"
-summary = "Locale copied into sanitized local-host children; defaults to C when absent."
+summary = "Locale for sanitized local-host children; defaults to `C`."
 
 [vars.TERM]
 scope = "user"
 origin = "read"
-summary = "Terminal type retained only for foreground local attachment after length and character validation. Local payloads and discovery do not inherit it."
+summary = "Validated terminal type for foreground local attachment only; excluded from local payloads and discovery."
 
 [vars.LOGNAME]
 scope = "user"
 origin = "read"
-summary = "The acting user recorded in the audit log and matched by own-actor history filters, when `$USER` is unset or empty; `unknown` when both are."
+summary = "Audit actor and own-actor history fallback when `$USER` is unset or empty; `unknown` if both are."
 
 [vars.SPACEDECK_SCRIPT_B64]
 scope = "user"
 origin = "set"
 declared_by = "crates/spacedeck_core/src/render.rs"
-summary = """
-The wire protocol carries the base64-encoded `sh` script to the remote \
-host in the exec environment, because SSH exec is `$SHELL -c` and a login shell \
-parses the command string before `sh` ever sees it. Set on the remote process, \
-never read from spacedeck's own environment. Secret values never travel here — \
-argv is world-readable through `/proc/<pid>/cmdline`, so they go on stdin."""
+summary = "Remote exec variable carrying the base64 `sh` script; spacedeck does not read it from its own environment. Pass secrets on stdin, never argv."
 
 [vars.PATH]
 scope = "user"
 origin = "read"
-summary = """
-Baseline executable search path for sanitized local-host children. A configured \
-host path replaces it. Private local approvals bind the effective value. Also \
-read by fixtures to prepend fake tools while retaining required system tools."""
+summary = "Baseline executable path for sanitized local children, replaced by a configured host path. Private approvals bind the effective path; fixtures prepend fake tools while retaining system tools."
 
 [vars.SPACEDECK_LIVE_GANG]
 scope = "developer"
 origin = "read"
-summary = """
-A host-set expression to launch the live gang test against, in the shape \
-`--on` takes. The test is `#[ignore]` by default; when explicitly selected, an \
-unset or blank value fails its prerequisite. A gang needs several real hosts \
-that can reach each other, which a loopback cannot stand in for. The fixture \
-also requires an explicit `SPACEDECK_CONFIG` and private local state; its \
-copied inventory isolates the selected hosts' target state."""
+summary = "Selects hosts for an explicitly enabled live gang test (`--on` syntax). Blank or unset fails prerequisites. Requires reachable real hosts, explicit `SPACEDECK_CONFIG` and private local state; copied inventory isolates target state."
 
 [vars.XDG_CONFIG_DIRS]
 scope = "developer"
 origin = "read"
-summary = "Explicit private configuration search directory required by selected live fixtures. It must exist beneath the same owned mode-0700 ancestor as HOME and the other fixture roots; directory lists are not accepted."
+summary = "Required by selected live fixtures: one private config directory beneath the owned mode-0700 root; directory lists are rejected."
 
 [vars.XDG_CACHE_HOME]
 scope = "developer"
 origin = "read"
-summary = "Explicit private cache directory required by selected live fixtures, beneath the same owned mode-0700 ancestor as HOME and the other fixture roots."
+summary = "Required private cache directory for selected live fixtures, beneath their owned mode-0700 root."
 
 [vars.XDG_DATA_HOME]
 scope = "developer"
 origin = "read"
-summary = "Explicit private data directory required by selected live fixtures, beneath the same owned mode-0700 ancestor as HOME and the other fixture roots."
+summary = "Required private data directory for selected live fixtures, beneath their owned mode-0700 root."
 
 [vars.XDG_DATA_DIRS]
 scope = "developer"
 origin = "read"
-summary = "Explicit private data search directory required by selected live fixtures. It must exist beneath the same owned mode-0700 ancestor as HOME and the other fixture roots; directory lists are not accepted."
+summary = "Required by selected live fixtures: one private data search directory beneath the owned mode-0700 root; directory lists are rejected."
 
 [vars.XDG_RUNTIME_DIR]
 scope = "developer"
 origin = "read"
-summary = "Explicit private runtime directory required by selected live fixtures, beneath the same owned mode-0700 ancestor as HOME and the other fixture roots."
+summary = "Required private runtime directory for selected live fixtures, beneath their owned mode-0700 root."
 
 [vars.LC_ALL]
 scope = "developer"
 origin = "read"
-summary = "Optional locale override retained in the live gang fixture's otherwise cleared CLI child environment."
+summary = "Optional locale override kept in the live gang fixture’s otherwise cleared CLI child environment."
 
 [vars.SPACEDECK_HOSTFILE]
 scope = "user"
 origin = "set"
 declared_by = "crates/spacedeck_core/src/gang.rs"
-summary = """
-Set on rank 0 of a gang and on no other rank: the path of the mpirun hostfile \
-inside that rank's own job directory. Only rank 0 gets it, because handing \
-every worker a path that one of them has invites a confusing failure, and it \
-lives inside the job directory so two gangs launched together cannot overwrite \
-each other's. The rendezvous set beside it — `SPACEDECK_RANK`, \
-`SPACEDECK_WORLD_SIZE`, `SPACEDECK_COORD_ADDR`, `SPACEDECK_COORD_PORT`, \
-`SPACEDECK_ROLE`, `SPACEDECK_PEERS` and the rest — is generated from the \
-admission rather than named in the code; the gang schema and \
-`crates/spacedeck_core/src/gang.rs` own those fields."""
+summary = "Set only on gang rank 0 to its mpirun hostfile inside that rank’s job directory. Rendezvous variables are generated from admission; their schema is owned by `gang.rs`."
 
 [vars.SPACEDECK_LIVE_HOST]
 scope = "developer"
 origin = "read"
-summary = """
-An SSH alias for explicitly selected `#[ignore]` live tests. An unset or blank \
-value fails their prerequisite. Use authorized host/workload scope and private \
-HOME, every XDG root and TMPDIR; the TUI fixtures require these paths beneath \
-one owned mode-0700 ancestor. Read each test's additional prerequisites before \
-selection, including prepared sessions where required."""
+summary = "SSH alias for explicitly selected ignored live tests; blank or unset fails prerequisites. Use authorized scope and private HOME, XDG roots and TMPDIR. TUI fixtures require one owned mode-0700 ancestor; check each test’s remaining prerequisites."
 
 [vars.SPACEDECK_SERVE_TOKEN]
 scope = "user"
 origin = "read"
-summary = """
-The bearer token every `spacedeck serve` request must carry, and the one \
-`spacedeck tui --remote` sends. Preferred over `--token`: an argument is \
-visible in `/proc/<pid>/cmdline` to every other user on the machine, which is \
-the same reason to keep job secrets out of argv. Set both ways \
-with different values, `serve` and `tui --remote` refuse with exit 2 before \
-anything is bound or sent, rather than letting either one win silently \
-."""
+summary = "Bearer token required by `serve` and sent by `tui --remote`. Preferred to `--token` to keep it out of process argv. Different values supplied both ways make both commands exit 2 before binding or sending."
 
 [vars.SPACEDECK_SERVE_READONLY_TOKEN]
 scope = "user"
 origin = "read"
-summary = """
-A second bearer token for `spacedeck serve` that opens the reads and nothing else: the `GET` routes, `resources/read` and the tools that declare themselves read-only. Every mutating route answers it 403 with the reason, and every mutating tool refuses it by name. This is the token to give a phone — the listener reaches every host in the inventory, and a device that installed the cockpit from a QR code should not be able to `run` on twenty machines. The audit trail records which of the two tokens acted, so the phone can be told from the operator. Set with a different value \
-from `--readonly-token`, `serve` refuses with exit 2."""
+summary = "Second `serve` token for GET routes, `resources/read` and read-only tools. Mutations return 403 or refuse by name. Audit records which token acted. A different `--readonly-token` value makes `serve` exit 2."
 
 [vars.EDITOR]
 scope = "user"
 origin = "read"
-summary = """
-The editor the cockpit opens for `E` on a log, `e` on the configuration, and \
-`e` on a manifest in the submit modal. `$VISUAL` is preferred where both are \
-set, which is the convention every other terminal tool follows; neither set \
-falls back to `vi`. Inside zellij the editor replaces the cockpit's own pane \
-and blocks, so that "on return, re-validate" means something."""
+summary = "Fallback editor for cockpit log, config and manifest actions. `$VISUAL` takes precedence; if neither is set, uses `vi`. In zellij it replaces the cockpit pane and blocks until return, then inputs are revalidated."
 
 [vars.VISUAL]
 scope = "user"
 origin = "read"
-summary = """
-Preferred over `$EDITOR` for the cockpit's editor bindings, per the usual \
-convention: `$VISUAL` names a full-screen editor and `$EDITOR` may name a line \
-editor."""
+summary = "Preferred editor for cockpit bindings; `$EDITOR` is the fallback. Use this for a full-screen editor."
 
 [vars.ZELLIJ]
 scope = "user"
 origin = "read"
-summary = """
-Set by zellij inside a session, and read to decide where the cockpit opens a \
-shell, an attach or an editor. With it set, `tui.open_in = "auto"` means a pane \
-beside the cockpit; without it, the cockpit suspends and hands the terminal \
-over. A placement naming a pane falls back to suspending outside zellij rather \
-than failing, because the operator asked to open a shell and where it lands is \
-the smaller half of that."""
+summary = "Detected inside zellij to choose shell, attach or editor placement. `tui.open_in = \"auto\"` opens a pane when set and suspends the cockpit otherwise. Pane-specific placement also suspends outside zellij."
 
 [vars.NO_COLOR]
 scope = "user"
 origin = "read"
-summary = """
-Set and non-empty, this forces the cockpit's `mono` theme whatever \
-`tui.theme` says — the cross-program convention at <https://no-color.org>. \
-It costs nothing here because colour is never the only carrier of state: a \
-job's status is a word, an unreachable host says "unreachable", an exited \
-session says "exited". An *empty* value is deliberately not honoured, per the \
-convention, so a bare `export NO_COLOR=` in a shell profile does not silently \
-drop every colour."""
+summary = "A non-empty value forces the cockpit `mono` theme over `tui.theme`; empty is ignored. Status remains textual (`unreachable`, `exited`), following <https://no-color.org>."
 
 [vars.SPACEDECK_LOG_PRIVACY_WORKER]
 scope = "developer"
 origin = "read"
-summary = "Selects the isolated child of the log-fixture permission regression; the parent sets umask 022 before starting it."
+summary = "Selects the child process for the log-permission regression; parent sets umask 022."
 
 [vars.SPACEDECK_APPROVAL_STORE]
 scope = "developer"
 origin = "read"
-summary = "Private temporary plan-store path passed only to approval subprocess tests; not an operator configuration setting."
+summary = "Private temporary plan-store path for approval subprocess tests; not an operator setting."
 
 [vars.SPACEDECK_APPROVAL_TOKEN]
 scope = "developer"
 origin = "read"
-summary = "Synthetic approval token passed only to approval subprocess tests; never use an operator token."
+summary = "Synthetic approval token for subprocess tests; never use an operator token."
 
 [vars.SPACEDECK_ATOMIC_REPLACE_FAULT_PATH]
 scope = "developer"
 origin = "read"
-summary = "Temporary state path passed to the atomic-publication fault-injection worker."
+summary = "Temporary state path for the atomic-publication fault worker."
 
 [vars.SPACEDECK_ATOMIC_REPLACE_FAULT_READY]
 scope = "developer"
 origin = "read"
-summary = "Temporary readiness marker used by the paused atomic-publication fault worker."
+summary = "Readiness marker for the paused atomic-publication fault worker."
 
 [vars.SPACEDECK_ATOMIC_REPLACE_FAULT_GO]
 scope = "developer"
 origin = "read"
-summary = "Temporary start marker used to release the paused atomic-publication fault worker."
+summary = "Start marker that releases the paused atomic-publication fault worker."
 
 [vars.SPACEDECK_ATOMIC_REPLACE_FAULT_DONE]
 scope = "developer"
 origin = "read"
-summary = "Temporary completion marker written by the paused atomic-publication fault worker."
+summary = "Completion marker written by the paused atomic-publication fault worker."
 
 [vars.SPACEDECK_ATOMIC_REPLACE_FAULT_RELEASE]
 scope = "developer"
 origin = "read"
-summary = "Temporary release marker used after the atomic-publication fault tracer detaches."
+summary = "Release marker written after the atomic-publication fault tracer detaches."
 
 [vars.SPACEDECK_STATE_LOCK_HOLDER]
 scope = "developer"
 origin = "read"
-summary = "Temporary data path passed to the child process in the interprocess lock regression."
+summary = "Temporary data path for the interprocess-lock test child."
 
 [vars.SPACEDECK_AUDIT_APPEND_PATH]
 scope = "developer"
 origin = "read"
-summary = "Temporary audit path passed to the child process in concurrent append/prune tests."
+summary = "Temporary audit path for concurrent append/prune test children."
 
 [vars.SPACEDECK_AUDIT_APPEND_COUNT]
 scope = "developer"
 origin = "read"
-summary = "Synthetic record count for the audit subprocess regression."
+summary = "Synthetic record count for the audit subprocess test."
 
 [vars.SPACEDECK_LEDGER_APPEND_PATH]
 scope = "developer"
 origin = "read"
-summary = "Temporary ledger path passed to the child process in concurrent append/prune tests."
+summary = "Temporary ledger path for concurrent append/prune test children."
 
 [vars.SPACEDECK_LEDGER_APPEND_COUNT]
 scope = "developer"
 origin = "read"
-summary = "Synthetic record count for the ledger subprocess regression."
+summary = "Synthetic record count for the ledger subprocess test."
 
 [vars.SPACEDECK_RING_APPEND_DIR]
 scope = "developer"
 origin = "read"
-summary = "Temporary telemetry directory passed to child processes in concurrent append/compact tests."
+summary = "Temporary telemetry directory for concurrent append/compact test children."
 
 [vars.SPACEDECK_RING_APPEND_HOST]
 scope = "developer"
 origin = "read"
-summary = "Synthetic host name passed to child processes in the concurrent telemetry regression."
+summary = "Synthetic host name for the concurrent telemetry test."
 
 [vars.SPACEDECK_RING_APPEND_BASE]
 scope = "developer"
 origin = "read"
-summary = "Synthetic timestamp base passed to a telemetry append worker."
+summary = "Synthetic timestamp base for a telemetry append worker."
 
 [vars.SPACEDECK_RING_APPEND_COUNT]
 scope = "developer"
 origin = "read"
-summary = "Synthetic record count passed to a telemetry append worker."
+summary = "Synthetic record count for a telemetry append worker."
 
 [vars.SPACEDECK_NOCLOBBER_PATH]
 scope = "developer"
 origin = "read"
-summary = "Temporary destination passed to child processes in the private no-clobber publication regression."
+summary = "Temporary destination for private no-clobber publication test children."
 
 [vars.SPACEDECK_NOCLOBBER_CONTENT]
 scope = "developer"
 origin = "read"
-summary = "Synthetic competing contents passed to a private no-clobber publication worker."
+summary = "Synthetic competing content for a private no-clobber publication worker."
 
 [vars.SPACEDECK_RELATIVE_PUBLICATION]
 scope = "developer"
 origin = "read"
-summary = "Enables the child-process test of relative private-file publication in an owned temporary directory."
+summary = "Enables the child-process test for relative private-file publication under an owned temporary directory."
 
 [vars.SPACEDECK_RECORDER_REGRESSION_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the isolated child of the recorder regression; its real drain must leave private XDG state empty without an injected ledger."
+summary = "Selects the recorder regression child; its real drain must leave private XDG state empty without an injected ledger."
 
 [vars.SPACEDECK_RECORDER_CHILD_MARKER]
 scope = "developer"
 origin = "read"
-summary = "Private temporary completion-marker path for the recorder subprocess regression, proving its child assertions ran."
+summary = "Private completion-marker path proving recorder subprocess assertions ran."
 
 [vars.SPACEDECK_Z5_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the isolated server submission regression child with private HOME/XDG/TMPDIR and no injected ledger."
+summary = "Selects the server submission regression child with private HOME, XDG and TMPDIR, without an injected ledger."
 
 [vars.SPACEDECK_Z5_CHILD_MARKER]
 scope = "developer"
 origin = "read"
-summary = "Private temporary completion-marker path for isolated server submission parity regressions, proving child assertions ran."
+summary = "Private completion-marker path proving server submission parity assertions ran."
 
 [vars.SPACEDECK_SCRATCH_LABEL_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the child branch of the scratch path-label regression under its private temporary root."
+summary = "Selects the scratch path-label test child under its private temporary root."
 
 [vars.SPACEDECK_SCRATCH_CLEANUP_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the isolated child of the scratch cleanup regression under its private TMPDIR."
+summary = "Selects the scratch cleanup test child under private TMPDIR."
 
 [vars.SPACEDECK_SSH_TEST_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the isolated child of the loopback SSH tests (local-bastion streaming, rejected agent and file keys), each run with a private HOME and a fixture SSH agent socket."
+summary = "Selects a loopback SSH test child (local-bastion streaming, rejected agent or file key) with private HOME and fixture agent socket."
 
 [vars.SPACEDECK_LOCAL_SUCCESS_MARKER]
 scope = "developer"
 origin = "read"
-summary = "Private temporary result-marker path for isolated server local-success regressions; records whether child assertions passed or skipped for a fixture capability."
+summary = "Result marker for isolated server local-success tests; records pass or fixture-capability skip."
 
 [vars.SPACEDECK_LOCAL_REMOTE_MARKER]
 scope = "developer"
 origin = "read"
-summary = "Private temporary result-marker path for the isolated remote-TUI success regression; records whether child assertions passed or skipped for a fixture capability."
+summary = "Result marker for the isolated remote-TUI success test; records pass or fixture-capability skip."
 
 [vars.SPACEDECK_TUI_NATIVE_LOCAL_MARKER]
 scope = "developer"
 origin = "read"
-summary = "Private temporary completion-marker path for the isolated native TUI local-success regression, proving child assertions ran."
+summary = "Completion marker proving isolated native TUI local-success assertions ran."
 
 [vars.TMPDIR]
 scope = "user"
 origin = "read"
-summary = "Caller-owned absolute temporary root for production local-host children; falls back to the platform temporary directory. Transport teardown never removes it. Fixtures set private roots separately from client XDG state."
+summary = "Caller-owned absolute temp root for production local children; defaults to the platform temp directory and is never removed by transport teardown. Fixtures use separate private roots from client XDG state."
 
 [vars.SPACEDECK_PRINT_FRAMES]
 scope = "developer"
 origin = "read"
-summary = "Prints deterministic native recovery and command-confirmation TestBackend frames when running their tests with --nocapture."
+summary = "Prints deterministic native TestBackend recovery and confirmation frames under `--nocapture`."
 
 [vars.SPACEDECK_TUI_EDITOR_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the editor-choice test child, which reports the editor it would open given VISUAL and EDITOR; the value is the editor it is expected to choose."
+summary = "Selects the editor-choice test child; value must match the editor chosen from `VISUAL` and `EDITOR`."
 
 [vars.SPACEDECK_TUI_NATIVE_LOCAL_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the native local-success test child under its private HOME/XDG/TMPDIR environment."
+summary = "Selects the native local-success test child with private HOME, XDG and TMPDIR."
 
 [vars.LLVM_PROFILE_FILE]
 scope = "developer"
 origin = "read"
-summary = "Coverage profile path that `cargo llvm-cov` sets. Tests that clear a child's environment forward it, when set, through `spacedeck_test_support::coverage_profile`, so the child's `.profraw` files land beside the parent's rather than in the crate directory."
+summary = "Coverage profile path set by `cargo llvm-cov`; cleared-environment tests forward it via `coverage_profile` so child profiles stay beside the parent."
 
 [vars.SPACEDECK_TUI_PTY_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Test-only switch that makes the terminal-lifecycle test binary act as its own child on a private pseudo-terminal: `setup-error`, `panic` or `panic-unguarded`."
+summary = "Makes the terminal-lifecycle test binary run as a child on a private PTY: `setup-error`, `panic` or `panic-unguarded`."
 
 [vars.SPACEDECK_TUI_RESTORE_MARKER]
 scope = "developer"
 origin = "read"
-summary = "Test-only path to which the terminal-lifecycle child records its terminal restore after a hangup, because the closed pseudo-terminal can no longer report it."
+summary = "Marker path where the terminal-lifecycle child records restore after hangup, when the closed PTY cannot report it."
 
 [vars.SPACEDECK_TUI_WATCH_LEASE_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the isolated child of the TUI watch-lease test, which runs with a private HOME/XDG/TMPDIR environment."
+summary = "Selects the TUI watch-lease test child with private HOME, XDG and TMPDIR."
 
 [vars.SPACEDECK_LOCAL_SUCCESS_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the isolated REST/MCP successful-operation test child with private HOME/XDG/TMPDIR and a scrubbed inherited environment."
+summary = "Selects the isolated REST/MCP success-test child with private HOME, XDG, TMPDIR and scrubbed inherited environment."
 
 [vars.SPACEDECK_LOCAL_REMOTE_CHILD]
 scope = "developer"
 origin = "read"
-summary = "Selects the isolated remote-TUI successful-operation test child with private HOME/XDG/TMPDIR and a scrubbed inherited environment."
+summary = "Selects the isolated remote-TUI success-test child with private HOME, XDG, TMPDIR and scrubbed inherited environment."
 
 [vars.SPACEDECK_LOCAL_SUCCESS_UPDATE]
 scope = "developer"
 origin = "read"
-summary = "Explicitly regenerates the shared success recording after a real isolated LocalTransport job succeeds through HTTP/HttpOps; ordinary tests only compare the recorded facts."
+summary = "Rewrites the shared success recording after a real isolated LocalTransport job through HTTP/HttpOps; normal tests compare recorded facts."
 
 [vars.SPACEDECK_UPDATE_RUN_ENVELOPE_V1]
 scope = "developer"
 origin = "read"
-summary = "Explicitly rewrites the checked-in run envelope fixtures (lossless and truncated) from the real serialized contract types; ordinary tests compare the generated bytes to the fixtures."
+summary = "Rewrites checked-in lossless and truncated run-envelope fixtures from serialized contract types; normal tests compare generated bytes."
 
 [vars.SPACEDECK_PACKAGED_MCP_BINARY]
 scope = "developer"
 origin = "read"
-summary = "Selects the exact spacedeck executable used by the official-SDK packaged MCP acceptance test. Unset, Cargo's test binary is used for local calibration."
+summary = "Selects the executable for official-SDK packaged MCP acceptance; unset uses Cargo’s test binary for local calibration."
 
 [vars.SPACEDECK_PACKAGED_MCP_MODE]
 scope = "developer"
 origin = "read"
-summary = "Selects `local-calibration` (the default) or `archive` MCP acceptance. Archive mode requires the release-verifier evidence record and matching archive, source archive, and selected binary SHA-256 values."
+summary = "Chooses `local-calibration` (default) or `archive`; archive mode requires verifier evidence and matching archive, source-archive and binary SHA-256 values."
 
 [vars.SPACEDECK_PACKAGED_MCP_ARCHIVE]
 scope = "developer"
 origin = "read"
-summary = "Exact downloaded release archive whose SHA-256 is checked in archive-bound packaged MCP acceptance."
+summary = "Downloaded release archive whose SHA-256 is checked by archive-mode MCP acceptance."
 
 [vars.SPACEDECK_PACKAGED_MCP_VERIFICATION_RECORD]
 scope = "developer"
 origin = "read"
-summary = "JSON evidence emitted by .github/scripts/verify-release.py for the exact release archive and extracted CLI binary used in archive-bound packaged MCP acceptance."
+summary = "Verifier JSON for the release archive and extracted CLI binary used by archive-mode MCP acceptance."
 
 [vars.SPACEDECK_PACKAGED_MCP_SOURCE_ARCHIVE]
 scope = "developer"
 origin = "read"
-summary = "Source archive whose bytes are checked against the expected source SHA-256; the verifier's repository/revision identity label and external build provenance remain separate evidence."
+summary = "Source archive checked against expected SHA-256; repository/revision labels and external build provenance remain separate evidence."
 
 [vars.SPACEDECK_PACKAGED_MCP_EXPECTED_ARCHIVE_SHA256]
 scope = "developer"
 origin = "read"
-summary = "Expected SHA-256 of the exact downloaded release archive used by archive-bound packaged MCP acceptance."
+summary = "Expected SHA-256 of the downloaded release archive for archive-mode MCP acceptance."
 
 [vars.SPACEDECK_PACKAGED_MCP_EXPECTED_SOURCE_SHA256]
 scope = "developer"
 origin = "read"
-summary = "Expected SHA-256 of the source archive recorded with packaged MCP results; local calibration may report this when supplied."
+summary = "Expected SHA-256 of the source archive; local calibration may report it when supplied."
 
 [vars.SPACEDECK_PACKAGED_MCP_EXPECTED_BINARY_SHA256]
 scope = "developer"
 origin = "read"
-summary = "Expected SHA-256 of the selected unpacked spacedeck executable used by archive-bound packaged MCP acceptance."
+summary = "Expected SHA-256 of the selected unpacked spacedeck executable for archive-mode MCP acceptance."
 
 [vars.SPACEDECK_PACKAGED_MCP_EVIDENCE]
 scope = "developer"
 origin = "read"
-summary = "Caller-selected directory for durable packaged MCP acceptance JSON and transcript evidence. Unset, the test writes them beneath its private fixture root, which is removed during cleanup."
+summary = "Directory for durable MCP acceptance JSON and transcripts; unset writes under the private fixture root, removed during cleanup."
 
 [vars.SPACEDECK_BOUNDED_CHILD_SLEEP]
 scope = "developer"
 origin = "read"
-summary = "Test-only delay used by the bounded subprocess fixture to exercise deadline cleanup without launching external work."
+summary = "Test-only delay for exercising subprocess deadline cleanup without external work."
 
 [vars.SPACEDECK_BOUNDED_CHILD_PID]
 scope = "developer"
 origin = "read"
-summary = "Test-only path where the bounded subprocess fixture records its child PID for timeout cleanup verification."
+summary = "Test-only path where the bounded subprocess fixture records its child PID for timeout cleanup checks."

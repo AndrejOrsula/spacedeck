@@ -159,7 +159,7 @@ impl EffectExecutor {
         *self.saved_token.borrow_mut() = token;
         if let Some(problem) = storage_problem {
             *self.storage_warning.borrow_mut() = Some(format!(
-                "browser storage could not save the accepted token ({problem}); it remains usable on this page but will be lost on reload"
+                "token works here but storage could not save it ({problem}); enter it again after reload"
             ));
         } else {
             self.clear_storage_warning();
@@ -1084,10 +1084,10 @@ impl EffectExecutor {
     ) -> String {
         let mut message = if let Some(error) = storage_error {
             format!(
-                "token forgotten for this page; {error}; clear the saved token in browser settings"
+                "token forgotten on this page. A saved copy may remain ({error}). Clear site data in browser settings."
             )
         } else {
-            "token forgotten; reload with a new token to reconnect".to_owned()
+            "token forgotten; reload and enter a token to reconnect".to_owned()
         };
         if cancelled_count > 0 {
             message.push_str("; cancelled ");
@@ -1814,10 +1814,10 @@ mod host_tests {
             true,
             true,
         );
-        assert!(
-            status.starts_with("token forgotten for this page; browser storage refused the change")
-        );
-        assert!(status.contains("clear the saved token in browser settings"));
+        assert!(status.starts_with(
+            "token forgotten on this page. A saved copy may remain (browser storage refused the change)."
+        ));
+        assert!(status.contains("Clear site data in browser settings"));
         assert!(status.contains("cancelled 2 active request(s)"));
         assert!(status.contains("server-side effect is unknown"));
         assert!(status.ends_with(super::WATCH_CLEANUP_PENDING));

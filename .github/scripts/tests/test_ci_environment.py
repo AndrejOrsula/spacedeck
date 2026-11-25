@@ -159,12 +159,33 @@ class CiEnvironmentActionTests(unittest.TestCase):
 
     @staticmethod
     def job_lines(source: str, job_name: str) -> list[str]:
-        jobs = source.split("jobs:", 1)[1].splitlines()
-        start = next(index for index, line in enumerate(jobs)
-                     if re.fullmatch(rf"  {re.escape(job_name)}:\s*", line))
-        end = next((index for index in range(start + 1, len(jobs))
-                    if re.fullmatch(r"  [a-zA-Z0-9_-]+:\s*", jobs[index])), len(jobs))
-        return jobs[start:end]
+        return CiEnvironmentActionTests.workflow_jobs(source)[job_name]
+
+    @staticmethod
+    def workflow_jobs(source: str) -> dict[str, list[str]]:
+        lines = source.split("jobs:", 1)[1].splitlines()
+        starts = [(index, match.group(1)) for index, line in enumerate(lines)
+                  if (match := re.fullmatch(r"  ([A-Za-z0-9_-]+):", line))]
+        return {
+            name: lines[start:starts[offset + 1][0] if offset + 1 < len(starts) else len(lines)]
+            for offset, (start, name) in enumerate(starts)
+        }
+
+    @staticmethod
+    def composite_run_script(source: str, step_id: str) -> str:
+        lines = source.splitlines()
+        step = next(index for index, line in enumerate(lines)
+                    if re.fullmatch(rf"\s+id:\s*{re.escape(step_id)}\s*", line))
+        end = next((index for index in range(step + 1, len(lines))
+                    if re.match(r"\s+- (?:name|uses):", lines[index])), len(lines))
+        run = next(index for index in range(step + 1, end)
+                   if re.fullmatch(r"\s+run:\s*\|\s*", lines[index]))
+        body = []
+        for line in lines[run + 1:]:
+            if line and not line.startswith("        "):
+                break
+            body.append(line[8:] if line else "")
+        return "\n".join(body)
 
     def test_bootstrap_is_private_and_post_removes_only_owned_roots(self) -> None:
         temporary, root, environment = self.fixture()
@@ -289,6 +310,69 @@ class CiEnvironmentActionTests(unittest.TestCase):
             self.assertFalse(ci_root.exists())
             self.assertFalse(short_tmp.exists())
             self.assertEqual((root / "caller-home" / "sentinel").read_text(), "keep\n")
+        finally:
+            temporary.cleanup()
+
+    def test_github_hosted_cargo_and_rustup_paths_are_stable_across_runs(self) -> None:
+        temporary, _, environment = self.fixture()
+        try:
+            def run_and_cleanup(
+                run_id: str,
+                attempt: str,
+                runner_environment: str,
+                collide_with: tuple[str, str] | None = None,
+            ) -> dict[str, str]:
+                run_environment = environment | {
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": attempt,
+                    "RUNNER_ENVIRONMENT": runner_environment,
+                }
+                setup = self.invoke(run_environment)
+                self.assertEqual(setup.returncode, 0, setup.stderr)
+                values = self.records(Path(run_environment["GITHUB_ENV"]))
+                state = self.records(Path(run_environment["GITHUB_STATE"]))
+                root = Path(state["CI_ROOT"])
+                short_tmp = Path(state["CI_TMPDIR"])
+                owner = state["CI_OWNER"]
+                self.assertEqual((root / ".spacedeck-ci-owned").read_text(encoding="utf-8"), owner + "\n")
+                self.assertEqual((short_tmp / ".spacedeck-ci-owned").read_text(encoding="utf-8"), owner + "\n")
+                if collide_with is not None:
+                    collision = self.invoke(run_environment | {
+                        "GITHUB_RUN_ID": collide_with[0],
+                        "GITHUB_RUN_ATTEMPT": collide_with[1],
+                    })
+                    self.assertNotEqual(collision.returncode, 0, collision.stdout)
+                    self.assertTrue(root.exists())
+                    self.assertEqual((root / ".spacedeck-ci-owned").read_text(encoding="utf-8"), owner + "\n")
+                post_environment = run_environment | {
+                    "STATE_CI_ROOT": state["CI_ROOT"],
+                    "STATE_CI_TMPDIR": state["CI_TMPDIR"],
+                    "STATE_CI_OWNER": owner,
+                }
+                post = self.invoke(post_environment)
+                self.assertEqual(post.returncode, 0, post.stderr)
+                self.assertFalse(root.exists())
+                self.assertFalse(short_tmp.exists())
+                return {
+                    "cargo": values["CARGO_HOME"],
+                    "rustup": values["RUSTUP_HOME"],
+                    "owner": owner,
+                }
+
+            hosted = [
+                run_and_cleanup("401", "1", "github-hosted", ("402", "2")),
+                run_and_cleanup("402", "2", "github-hosted"),
+            ]
+            self.assertNotEqual(hosted[0]["owner"], hosted[1]["owner"])
+            self.assertEqual(hosted[0]["cargo"], hosted[1]["cargo"])
+            self.assertEqual(hosted[0]["rustup"], hosted[1]["rustup"])
+
+            other = [
+                run_and_cleanup("501", "1", "self-hosted"),
+                run_and_cleanup("502", "2", "self-hosted"),
+            ]
+            self.assertNotEqual(other[0]["cargo"], other[1]["cargo"])
+            self.assertNotEqual(other[0]["rustup"], other[1]["rustup"])
         finally:
             temporary.cleanup()
 
@@ -488,75 +572,179 @@ class CiEnvironmentActionTests(unittest.TestCase):
             self.assertEqual(caller_sentinel.read_bytes(), caller_before)
             temporary.cleanup()
 
-    def test_workflows_bootstrap_before_toolchain_and_cache_actions(self) -> None:
+    def test_all_workflow_jobs_use_hosted_runners_with_read_only_checkouts(self) -> None:
         repo = ACTION.parents[3]
-        for name in ("rust.yml", "release.yml"):
-            source = (repo / ".github" / "workflows" / name).read_text(encoding="utf-8")
-            lines = source.splitlines()
-            runners = [line.strip() for line in lines if "runs-on:" in line]
-            approved = {"runs-on: ubuntu-24.04", "runs-on: ubuntu-latest", "runs-on: macos-latest"}
-            self.assertIn("runs-on: ubuntu-24.04", runners, name)
-            self.assertTrue(all(line in approved for line in runners), runners)
-            if name == "rust.yml":
-                self.assertTrue(any(line.strip() == "runs-on: macos-latest" for line in lines))
-                # No macOS runner can start a job: the lane is dispatch-only.
-                macos = lines.index("  macos:")
-                macos_if = next(line.strip() for line in lines[macos:] if line.strip().startswith("if:"))
-                self.assertEqual(macos_if, "if: github.event_name == 'workflow_dispatch'")
-            action_lines = [i for i, line in enumerate(lines) if "uses: ./.github/actions/ci-environment" in line]
-            tool_lines = [i for i, line in enumerate(lines)
-                          if "uses: dtolnay/rust-toolchain@" in line
-                          or "uses: Swatinem/rust-cache@" in line]
-            self.assertTrue(action_lines, name)
-            self.assertTrue(tool_lines, name)
-            for tool_line in tool_lines:
-                preceding = [line for line in action_lines if line < tool_line]
-                self.assertTrue(preceding, f"{name}:{tool_line + 1} tool/cache precedes private path setup")
-            for index, line in enumerate(lines):
-                if "- uses: " not in line or "actions/checkout@" in line or "./.github/actions/ci-environment" in line:
-                    continue
-                preceding = [line for line in action_lines if line < index]
-                self.assertTrue(preceding, f"{name}:{index + 1} action precedes private path setup")
+        workflow_dir = repo / ".github" / "workflows"
+        workflows = sorted((*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")))
+        self.assertTrue(workflows, "workflow contract scan found no .yml files")
+        fixed_runners = {"ubuntu-24.04", "ubuntu-24.04-arm", "macos-latest"}
+        external_uses = []
+        for workflow in workflows:
+            source = workflow.read_text(encoding="utf-8")
+            jobs = self.workflow_jobs(source)
+            self.assertTrue(jobs, workflow.name)
+            self.assertIn("permissions:\n  contents: read", source, workflow.name)
+            for job, block in jobs.items():
+                lines = "\n".join(block)
+                runner_lines = re.findall(r"(?m)^[ \t]+runs-on:[ \t]*(.*?)[ \t]*$", lines)
+                self.assertEqual(len(runner_lines), 1, f"{workflow.name}:{job} needs one runner")
+                runner = runner_lines[0]
+                if runner == "${{ matrix.runner }}":
+                    self.assertIn("matrix:\n        include:", lines, f"{workflow.name}:{job}")
+                    allowed = set(re.findall(
+                        r"(?m)^[ \t]*(?:- )?runner:\s*([^\s#]+)", lines
+                    ))
+                    self.assertTrue(allowed, f"{workflow.name}:{job} has no runner matrix")
+                    self.assertLessEqual(allowed, fixed_runners, f"{workflow.name}:{job}: {allowed}")
+                else:
+                    self.assertIn(runner, fixed_runners, f"{workflow.name}:{job}: {runner}")
 
-    def test_workflow_verifiers_use_only_the_bootstrap_owned_node(self) -> None:
+                steps = re.split(r"(?m)^\s+- (?=uses:|name:)", lines)
+                checkouts = [step for step in steps if re.search(r"(?m)^\s*uses: actions/checkout@", step)]
+                for checkout in checkouts:
+                    self.assertRegex(checkout, r"(?m)^\s*uses: actions/checkout@[0-9a-f]{40}\b")
+                    self.assertRegex(checkout, r"(?m)^\s+persist-credentials:\s*false\s*$")
+            external_uses.extend(re.findall(r"(?m)^\s*-?\s*uses:\s*(\S+)", source))
+
+        setup = (repo / ".github" / "actions" / "setup-rust" / "action.yml").read_text(encoding="utf-8")
+        external_uses.extend(re.findall(r"(?m)^\s*-?\s*uses:\s*(\S+)", setup))
+        for reference in external_uses:
+            if reference.startswith("./"):
+                continue
+            self.assertRegex(reference, r"^[^@]+@[0-9a-f]{40}$",
+                             f"external action must be pinned to a full commit: {reference}")
+
+    def test_hosted_rust_matrix_macos_and_phone_lane_are_accepted(self) -> None:
         repo = ACTION.parents[3]
-        bootstrap = ACTION.read_text(encoding="utf-8")
-        self.assertIn("fs.copyFileSync(process.execPath, verifyNode, fs.constants.COPYFILE_EXCL)", bootstrap)
-        self.assertIn("SPACEDECK_VERIFY_NODE: verifyNode", bootstrap)
-        self.assertIn("append(process.env.GITHUB_PATH, `${root}/tools/bin`)", bootstrap)
-        cases = (
-            ("rust.yml", "gate", "name: run the common gate"),
-            ("release.yml", "gate", "name: run the common gate"),
-            ("release.yml", "build", "name: package and verify the rehearsal artifact"),
+        source = (repo / ".github" / "workflows" / "rust.yml").read_text(encoding="utf-8")
+        self.assertIn("  pull_request:\n", source)
+        self.assertNotIn("contents: write", source)
+        gate = "\n".join(self.job_lines(source, "gate"))
+        matrix = {
+            (runner, suite)
+            for runner, suite in re.findall(
+                r"- runner:\s*([^\s#]+)\s*\n\s+suite:\s*([^\s#]+)", gate
+            )
+        }
+        self.assertEqual(matrix, {
+            ("ubuntu-24.04", "native"),
+            ("ubuntu-24.04", "wasm"),
+            ("ubuntu-24.04-arm", "native"),
+        })
+        for workflow in ("rust.yml", "release.yml"):
+            gate_source = (repo / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+            gate = "\n".join(self.job_lines(gate_source, "gate"))
+            self.assertIn("native-tests: ${{ matrix.suite == 'native' }}", gate, workflow)
+        self.assertIn("targets: wasm32-unknown-unknown", gate)
+        self.assertIn("ci-gates.sh ${{ matrix.suite }}", gate)
+        self.assertIn("contents: read", source)
+        macos = self.job_lines(source, "macos")
+        self.assertIn("runs-on: macos-latest", "\n".join(macos))
+        self.assertNotRegex("\n".join(macos), r"(?m)^\s+if:", "macOS acceptance must be active")
+        self.assertIn("cargo build --release --locked -p spacedeck_cli", "\n".join(macos))
+        phone = "\n".join(self.job_lines(source, "termux"))
+        self.assertIn("runs-on: ubuntu-24.04-arm", phone)
+        self.assertIn("github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'", phone)
+        self.assertIn("aarch64-unknown-linux-musl", phone)
+        self.assertIn("musl: true", phone)
+        self.assertIn("test -x \"$binary\"", phone)
+        self.assertIn("file -- \"$binary\"", phone)
+        self.assertIn("sha256sum -- \"$binary\"", phone)
+
+    def test_release_is_read_only_until_tag_only_publish_and_verifies_both_musl_targets(self) -> None:
+        repo = ACTION.parents[3]
+        source = (repo / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(source, r"(?m)^  push:\n    tags:\n      - [\"']v\*\.\*\.\*[\"']")
+        self.assertIn("  workflow_dispatch:", source)
+        self.assertIn("permissions:\n  contents: read", source)
+        publish = "\n".join(self.job_lines(source, "publish"))
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", publish)
+        self.assertIn("permissions:\n      contents: write", publish)
+        self.assertNotIn("contents: write", "\n".join(self.job_lines(source, "gate")))
+        self.assertNotIn("contents: write", "\n".join(self.job_lines(source, "build")))
+        build = "\n".join(self.job_lines(source, "build"))
+        target_runners = set(re.findall(
+            r"- target:\s*([^\s#]+)\s*\n\s+runner:\s*([^\s#]+)", build
+        ))
+        self.assertEqual(target_runners, {
+            ("x86_64-unknown-linux-musl", "ubuntu-24.04"),
+            ("aarch64-unknown-linux-musl", "ubuntu-24.04-arm"),
+        })
+        self.assertIn("musl: true", build)
+        self.assertIn("--run-native", build)
+        self.assertEqual(build.count("TARGET: ${{ matrix.target }}"), 2)
+        self.assertIn("--target \"$TARGET\"", build)
+        self.assertIn("--evidence \"${staging}.verification.json\"", build)
+
+    def test_shared_rust_setup_checks_private_node_and_uses_the_repository_toolchain(self) -> None:
+        repo = ACTION.parents[3]
+        setup = repo / ".github" / "actions" / "setup-rust" / "action.yml"
+        self.assertTrue(setup.is_file(), "shared setup-rust composite action is required")
+        source = setup.read_text(encoding="utf-8")
+        call_sites = (
+            ("rust.yml", ("gate", "macos", "termux")),
+            ("release.yml", ("gate", "build")),
         )
-        for workflow, job, consumer in cases:
-            with self.subTest(workflow=workflow, job=job):
-                source = (repo / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
-                lines = self.job_lines(source, job)
-                self.assertFalse(any("actions/setup-node@" in line for line in lines))
-                bootstrap_index = next(index for index, line in enumerate(lines)
-                                       if "uses: ./.github/actions/ci-environment" in line)
-                check = next(index for index, line in enumerate(lines)
-                             if "name: verify private Node for release verification" in line)
-                check_end = next((index for index in range(check + 1, len(lines))
-                                  if lines[index].lstrip().startswith("- ")), len(lines))
-                check_step = "\n".join(lines[check:check_end])
-                consumer_index = next(index for index, line in enumerate(lines) if consumer in line)
-                self.assertLess(bootstrap_index, check,
-                                "private Node checks must follow this job's bootstrap")
-                self.assertLess(check, consumer_index,
-                                "private Node checks must precede the verifier consumer")
-                for assertion in (
-                    'test "$SPACEDECK_CI_TOOLS" = "$SPACEDECK_CI_ROOT/tools"',
-                    'node_path="$SPACEDECK_CI_TOOLS/bin/node"',
-                    'test "$SPACEDECK_VERIFY_NODE" = "$node_path"',
-                    'test -f "$node_path"',
-                    'test -x "$node_path"',
-                    'test ! -L "$node_path"',
-                    'test "$(command -v node)" = "$node_path"',
-                    "v24.*)",
-                ):
-                    self.assertIn(assertion, check_step)
+        for workflow, jobs in call_sites:
+            workflow_source = (repo / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+            for job in jobs:
+                self.assertIn("uses: ./.github/actions/setup-rust", "\n".join(
+                    self.job_lines(workflow_source, job)
+                ), f"{workflow}:{job} must use the shared Rust setup")
+        bootstrap = source.index("uses: ./.github/actions/ci-environment")
+        preflight = source.index("id: rust-toolchain")
+        toolchain = source.index("uses: dtolnay/rust-toolchain@")
+        cache = source.index("uses: Swatinem/rust-cache@")
+        self.assertLess(bootstrap, preflight)
+        self.assertLess(preflight, toolchain)
+        self.assertLess(toolchain, cache)
+        self.assertIn("toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}", source)
+        script = self.composite_run_script(source, "rust-toolchain")
+        self.assertTrue(script.strip(), "toolchain preflight script missing")
+
+        with tempfile.TemporaryDirectory(prefix="setup-rust-preflight-") as temporary:
+            root = Path(temporary)
+            private_bin = root / "owned" / "tools" / "bin"
+            other_bin = root / "other" / "bin"
+            private_bin.mkdir(parents=True)
+            other_bin.mkdir(parents=True)
+            private_node = private_bin / "node"
+            other_node = other_bin / "node"
+            for node in (private_node, other_node):
+                node.write_text("#!/bin/sh\nprintf '%s\\n' 'v24.12.0'\n", encoding="utf-8")
+                node.chmod(0o755)
+            output = root / "github-output"
+            github_env = root / "github-env"
+            output.touch()
+            github_env.touch()
+            shutil.copyfile(repo / "rust-toolchain.toml", root / "rust-toolchain.toml")
+            environment = os.environ.copy()
+            environment.update({
+                "SPACEDECK_VERIFY_NODE": str(private_node),
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_ENV": str(github_env),
+                "PATH": os.pathsep.join((str(private_bin), environment["PATH"])),
+            })
+            accepted = subprocess.run(
+                ["bash", "-c", script], cwd=root, env=environment,
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(Path(environment["SPACEDECK_VERIFY_NODE"]), root / "owned/tools/bin/node")
+            channel = re.search(
+                r'(?m)^channel\s*=\s*["\']([^"\']+)["\']\s*$',
+                (root / "rust-toolchain.toml").read_text(encoding="utf-8"),
+            )
+            self.assertIsNotNone(channel)
+            self.assertEqual(output.read_text(encoding="utf-8"), f"toolchain={channel.group(1)}\n")
+
+            environment["PATH"] = os.pathsep.join((str(other_bin), environment["PATH"]))
+            mismatch = subprocess.run(
+                ["bash", "-c", script], cwd=root, env=environment,
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+            self.assertNotEqual(mismatch.returncode, 0, mismatch.stdout)
+            self.assertIn("PATH Node does not select SPACEDECK_VERIFY_NODE", mismatch.stderr)
 
 
 if __name__ == "__main__":

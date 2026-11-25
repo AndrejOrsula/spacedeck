@@ -320,8 +320,23 @@ async fn the_page_offers_a_token_field_and_hides_controls_until_the_bundle_runs(
 #[tokio::test]
 async fn the_page_without_a_bundle_says_how_to_serve_one() {
     let page = page().await;
-    assert!(page.contains("spacedeck serve --cockpit"), "{page}");
-    assert!(!page.contains("Until the bundle ships"), "{page}");
+    assert!(page.contains("The cockpit needs JavaScript."), "{page}");
+    assert!(page.contains("textContent = 'Loading cockpit…'"), "{page}");
+    assert!(page.contains("aria-live=\"polite\""), "{page}");
+    assert!(page.contains("id=\"fallback-help\" hidden"), "{page}");
+    assert!(page.contains("Cockpit failed to load."), "{page}");
+    assert!(page.contains("help.hidden = false"), "{page}");
+    for guidance in [
+        "Check the browser console.",
+        "spacedeck serve --cockpit ./cockpit",
+        "cargo dev build-cockpit",
+    ] {
+        assert!(page.contains(guidance), "missing {guidance}");
+    }
+    assert!(
+        page.contains("Could not pass the token safely. Allow browser storage, or open this page once with ?token=…."),
+        "storage refusal has a one-time URL alternative"
+    );
     assert!(
         page.contains("console.error"),
         "an import failure is logged"

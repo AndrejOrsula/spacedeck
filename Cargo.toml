@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/spacedeck_core", # fleet model, transport, exec — no UI deps
-    "crates/spacedeck",      # facade: re-exports, feature wiring
-    "crates/spacedeck_cli",  # binary `spacedeck`
-    "crates/spacedeck_dev",  # `cargo dev`: writes and drift-checks docs/reference/
-    "crates/spacedeck_server", # The MCP face
-    "crates/spacedeck_tui",    # The ratatui cockpit
-    "crates/spacedeck_cockpit", # The same cockpit, for the browser
-    "crates/spacedeck_test_support", # test fixtures only; never published
+    "crates/spacedeck_core",
+    "crates/spacedeck",
+    "crates/spacedeck_cli",
+    "crates/spacedeck_dev",
+    "crates/spacedeck_server",
+    "crates/spacedeck_tui",
+    "crates/spacedeck_cockpit",
+    "crates/spacedeck_test_support",
 ]
 
 [workspace.package]
@@ -23,35 +23,20 @@ keywords = ["ssh", "fleet", "cluster", "orchestration"]
 categories = ["command-line-utilities"]
 
 [workspace.dependencies]
-# Default features off at the workspace level, because a member cannot turn off
-# an inherited dependency's defaults — Cargo ignores `default-features = false`
-# on the member side. The WASM cockpit needs the types-only core, so the
-# crates that want `system` name it.
+# WASM needs defaults off here. Native crates opt into `system`.
 spacedeck = { path = "crates/spacedeck", version = "0.2.0", default-features = false }
 spacedeck_core = { path = "crates/spacedeck_core", version = "0.2.0" }
 spacedeck_server = { path = "crates/spacedeck_server", version = "0.2.0", default-features = false }
-# Default features off for the same reason as `spacedeck` and `ratatui`: a
-# member cannot disable an inherited dependency's defaults, and the browser
-# build needs `native` gone.
 spacedeck_tui = { path = "crates/spacedeck_tui", version = "0.2.0", default-features = false }
-# Path only, and only ever a dev-dependency: Cargo strips a path-only
-# dev-dependency when it packages a crate, so the published crates never name
-# it. `deny.toml` allows exactly that wildcard (`allow-wildcard-paths`).
+# Cargo omits this path-only dev dependency on publish. See `deny.toml` for its exception.
 spacedeck_test_support = { path = "crates/spacedeck_test_support" }
 
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
-# Static completion scripts only. The dynamic engine is behind
-# `unstable-dynamic`, and an unstable API is not what a release should rest on
-# for a convenience; the parts a person cannot remember — host sets and sync
-# profile names — are completed by a hand-written overlay that asks the binary,
-# which stays correct as the inventory changes rather than as the crate does.
+# Host and profile completions come from the live inventory.
 clap_complete = "4.6.12"
-# ratatui-core's layout cache uses `critical_section`, which has no
-# implementation on a bare wasm32 target — the browser build links with three
-# undefined symbols and no hint about where they came from. The `std` feature
-# supplies one. Ratzilla carries the same line for its own tests.
+# The WASM linker needs the `std` critical-section implementation.
 critical-section = { version = "1.2.0", features = ["std"] }
 futures = "0.3.34"
 hmac = "0.13.0"
@@ -59,21 +44,14 @@ hmac = "0.13.0"
 jiff = "0.2.46"
 sha2 = "0.11.1"
 sigpipe = "0.1.3"
-# Watch mode for sync profiles. Replaces the fswatch/inotifywait pair the
-# current shell scripts use — two tools, two spellings, neither portable.
 notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }
-# Default features off for the same reason as `spacedeck`: the crossterm
-# backend is a default, and a WASM cockpit has no terminal to drive.
+# The browser cockpit runs without a crossterm backend.
 ratatui = { version = "0.30.2", default-features = false }
 ratzilla = "0.3.1"
-# Display width for cutting table cells; already in ratatui's graph.
 unicode-width = "0.2.3"
-# Grapheme boundaries, so that cut never splits a flag or an emoji sequence;
-# already in ratatui's graph.
+# Measure cell width and truncate on grapheme boundaries.
 unicode-segmentation = "1.13.3"
-# The cockpit's remote data source. Default features off because they pull a
-# native TLS stack that does not exist under wasm32, where the same code has to
-# compile against the browser's fetch instead.
+# WASM uses browser fetch.
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 rmcp = { version = "3.11.0", default-features = false }
 russh = "0.65.4"
@@ -81,29 +59,20 @@ rustix = { version = "1.1.6", default-features = false, features = ["process", "
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# Source parsing for the generated reference pages. A `#[error("…")]` message is
-# a compile-time attribute template — `Display` renders it, nothing recovers it —
-# so the error catalog reads the enums rather than reflecting over them. `visit`
-# is for the environment generator: an `env::var` call sits inside a function
-# body, so collecting call sites means walking expressions, not items.
+# Reference generation reads error attributes and visits environment lookups.
 syn = { version = "3.0.10", features = ["full", "extra-traits", "visit"] }
 thiserror = "2.0.21"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 wasm-bindgen-test = "0.3.80"
 web-sys = "0.3.107"
-# `serve` drives hyper's HTTP/1 connection itself rather than through
-# `axum::serve`, which sets no header-read timer and has no per-connection
-# shutdown hook. Both are already in the graph through axum with these
-# features; naming them directly is what lets the listener set the timer.
+# Direct hyper access gives `serve` a header timeout and per-connection shutdown.
 hyper = { version = "1.13.0", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "service"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["fs", "set-header", "trace"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process", "signal"] }
-# `serve` prints the cockpit's URL as a QR code, so the phone installs the PWA
-# without typing a tailnet address. Default features off: the image and SVG
-# renderers pull dependencies a terminal never uses.
+# Terminal QR codes need neither the image nor SVG renderer.
 qrcode = { version = "0.15.0", default-features = false }
 toml = "1.2.2"
 tracing = "0.1.44"
@@ -123,11 +92,7 @@ unimplemented = "warn"
 unreachable = "warn"
 exit = "warn"
 panic_in_result_fn = "warn"
-# Google Rust Style Guide: types and traits are imported and named
-# bare, free functions are called as `module::function`, so no path in code
-# has more than two segments.
+# Keep Rust paths to two segments. Import types and qualify free functions.
 absolute_paths = "warn"
-# Guide: name the cheap reference-count increment as such, and index with a
-# pattern or `get` rather than `get().unwrap()`.
 clone_on_ref_ptr = "warn"
 get_unwrap = "warn"

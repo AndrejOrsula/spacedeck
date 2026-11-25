@@ -488,24 +488,6 @@ fn render_error_codes(out: &mut String) -> Result<()> {
                 format!("{name}::{} has no doc comment", variant.ident),
             )
         })?;
-        // The source comment gives exit 1 when some hosts answered. Listing
-        // commands are the intentional exception: their query succeeded and
-        // preserve unreachable hosts in the answer's summary instead.
-        let meaning = if variant.ident == "Unreachable" {
-            let clarified = meaning.replace(
-                "command-line exit 3 (or 1 when some hosts answered).",
-                "command-line exit 3 when no host answered (or 1 for a partial failure in other fan-outs). `jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`. `jobs` also names each host it could not poll in an `unreachable` array of `host`, `error` and `retryable` rows.",
-            );
-            if clarified == meaning {
-                return Err(Error::unclassifiable(
-                    GENERATOR,
-                    "ErrorCode::Unreachable exit wording changed without a matching documentation update",
-                ));
-            }
-            clarified
-        } else {
-            meaning
-        };
         let _ = writeln!(
             out,
             "| `{}` | {} |",

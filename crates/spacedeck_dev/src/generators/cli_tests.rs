@@ -60,6 +60,49 @@ fn a_default_value_is_carried_onto_the_page() {
 }
 
 #[test]
+fn global_options_are_listed_once_and_linked_from_commands() {
+    let rendered = page();
+    let json = "| `--json` | Emit machine-readable output<br><br>Default: `false` |";
+    assert_eq!(rendered.matches(json).count(), 1);
+    assert!(rendered.contains("Global options listed here apply to every command."));
+    let run = rendered
+        .split("### `spacedeck run`")
+        .nth(1)
+        .unwrap()
+        .split("\n### ")
+        .next()
+        .unwrap();
+    assert!(run.contains("Global options: [see `spacedeck`](#spacedeck)."));
+}
+
+#[test]
+fn same_name_argument_with_different_help_and_default_stays_in_its_command() {
+    let mut schema = schema::current();
+    let run = schema
+        .verbs
+        .iter_mut()
+        .find(|verb| verb.name == "run")
+        .unwrap();
+    let json = run
+        .arguments
+        .iter_mut()
+        .find(|argument| argument.name == "json")
+        .unwrap();
+    json.help = "Run-specific JSON detail.".to_owned();
+    json.defaults = vec!["true".to_owned()];
+
+    let rendered = super::render_schema(&schema).unwrap();
+    let run = rendered
+        .split("### `spacedeck run`")
+        .nth(1)
+        .unwrap()
+        .split("\n### ")
+        .next()
+        .unwrap();
+    assert!(run.contains("| `--json` | Run-specific JSON detail.<br><br>Default: `true` |"));
+}
+
+#[test]
 fn every_leaf_says_what_it_prints_and_shows_an_example() {
     let rendered = page();
     let prints = rendered.matches("Prints: ").count();

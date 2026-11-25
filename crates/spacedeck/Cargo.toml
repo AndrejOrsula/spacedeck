@@ -13,7 +13,7 @@ categories.workspace = true
 
 [features]
 default = ["system"]
-# Re-exported from spacedeck_core; see that crate for what it gates.
+# Re-exported from `spacedeck_core`.
 system = ["spacedeck_core/system"]
 schema = ["spacedeck_core/schema"]
 

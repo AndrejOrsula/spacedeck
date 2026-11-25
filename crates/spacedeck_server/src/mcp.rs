@@ -183,12 +183,10 @@ impl Spacedeck {
         workflow::copy(self, args).await
     }
 
-    /// Per-host reachability, load, memory, disk, GPU and measured job-support
-    /// snapshot. Each GPU may carry an optional `memory` marker with
-    /// `supported`, `unsupported` or `unknown`; its numeric memory fields stay
-    /// unchanged. A successful capability probe reports `supported`,
-    /// `degraded` or `unsupported`; a failed or timed-out probe keeps the
-    /// telemetry row and reports the uncertainty in `job_support_error`.
+    /// Per-host reachability, load, memory, disk, GPU and job-support snapshot.
+    /// GPU memory is `supported`, `unsupported` or `unknown`; job support is
+    /// `supported`, `degraded` or `unsupported`, with probe failures in
+    /// `job_support_error` and telemetry retained.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn fleet_status(
         &self,
@@ -220,22 +218,11 @@ impl Spacedeck {
         }))
     }
 
-    /// A fresh round trip to every host of a set, and whether to try again.
-    ///
-    /// Cheap: one literal `true` per host over the fleet's contact
-    /// concurrency, nothing cached, no telemetry, no job supervisor. The
-    /// answer an agent wants after a launch fails or a host goes quiet,
-    /// without paying for a full `fleet_status`. Each row carries `host`,
-    /// `ok`, `ran` and `elapsed_ms`; a row that did not answer carries
-    /// `kind`, `error` and `retryable`, which is the transport's own
-    /// classification — `true` means the host was never reached, or gave no
-    /// answer within the contact `connect_timeout`, and asking again could
-    /// plausibly succeed; `false` means a repeat would say the same thing (a
-    /// refused authentication, a probe that ran and failed). `ran` is whether
-    /// the literal probe executed at all: false for every transport failure,
-    /// true for a probe that ran and returned a failure, which is how the CLI
-    /// tells `unreachable` from `failed`. `elapsed_ms` on a row that did not
-    /// answer is how long it took to find out. `hosts` defaults to `@all`.
+    /// Probe each selected host once and report reachability. `retryable` is
+    /// the transport's classification: true means retry may succeed; false
+    /// means it will not (for example, refused authentication or a failed
+    /// probe). `ran` distinguishes a transport failure from a probe that ran
+    /// and failed. `hosts` defaults to `@all`.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn ping(
         &self,
@@ -256,13 +243,9 @@ impl Spacedeck {
         }))
     }
 
-    /// The GPUs the telemetry ring saw idle for a whole window.
-    ///
-    /// What `gpus --idle` answers, from the same ring and the same rule: a
-    /// card counts as idle only when every sample in the window is at or under
-    /// the threshold, so one busy minute disqualifies it. A host the sweep
-    /// could not reach contributes no samples and therefore no verdict — the
-    /// `samples` count is what says whether a row rests on anything.
+    /// GPUs whose every telemetry sample stayed at or below the threshold for
+    /// the window. `samples` shows how many readings support each result;
+    /// unreachable hosts have no samples or verdict.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn gpus_idle(
         &self,
@@ -274,14 +257,8 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Why this machine cannot do what it is being asked to do.
-    ///
-    /// The same report `spacedeck doctor` prints, from the same checks: the
-    /// state directory and whether `$HOME` is shared, the SSH agent, the
-    /// audit trail, the counter, the ring, the ledger, the plan store, and —
-    /// unless `probe` is false — every host as the first-contact probe
-    /// measures it. An agent that is refused by a host should be able to ask
-    /// why without a human reading a terminal.
+    /// Diagnose this machine's state, SSH agent and local stores. Unless
+    /// `probe` is false, also probe every host.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn doctor(
         &self,
@@ -293,11 +270,8 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Who ran what, where, and for how long, over the last few days.
-    ///
-    /// The totals `spacedeck ledger` prints, from the same file: the ledger is
-    /// written by whichever client watched a job to its end, so it is
-    /// a record of observed work rather than of every job ever placed.
+    /// Observed work totals by manifest, actor or host. The ledger records jobs
+    /// watched to completion, not every job placed.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn ledger(
         &self,
@@ -309,15 +283,9 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Placement candidates: hosts and how many effective capacity slots each
-    /// has free. Reachable rows preserve the fresh GPU-recovery policy and any
-    /// warning beside that count.
-    ///
-    /// Named for capacity rather than GPUs, so it answers a fleet with none.
-    /// Occupancy is read from the hosts, not remembered here, so a
-    /// second operator's jobs are visible. Recovery uncertainty remains a
-    /// reachable `Free` row with its policy diagnostic; it is not rewritten as
-    /// `Unreachable`.
+    /// Placement candidates and their free capacity slots, using current host
+    /// occupancy. Recovery policy and any uncertainty appear on reachable
+    /// rows; a failed recovery probe does not make a host unreachable.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn free_slots(
         &self,
@@ -329,11 +297,8 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Terminal sessions per host: who is working where, and on what.
-    ///
-    /// Sessions are a person's interactive presence, not spacedeck jobs. This
-    /// is how an agent answers "is somebody already on that machine" before
-    /// asking for its GPUs.
+    /// Interactive terminal sessions per host. These are separate from
+    /// spacedeck jobs.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn list_sessions(
         &self,
@@ -347,14 +312,8 @@ impl Spacedeck {
 
     /// The text a session is currently showing, without attaching to it.
     ///
-    /// Read-only in both backends, which is what makes it safe to hand an
-    /// agent with no plan-then-confirm rail: it cannot move the focus of
-    /// whoever is sitting at that machine, and it cannot send it a key.
-    ///
-    /// What comes back is the session's *focused pane*, not its whole layout —
-    /// neither multiplexer offers a version-independent way to ask for one
-    /// pane, and getting there by sending focus commands would stop this being
-    /// read-only.
+    /// Returns the focused pane, not the full layout. It does not change the
+    /// session or send keys.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn peek_session(
         &self,
@@ -378,11 +337,8 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// A slice of one job's log, with the offset to ask for next.
-    ///
-    /// The offset is the whole point: an agent following a two-hour run pays
-    /// for new bytes only. A slice that would end inside a multi-byte character
-    /// holds the partial sequence back rather than returning a broken one.
+    /// Read a log slice. Pass back `next_offset` to read only new bytes; slices
+    /// do not split multi-byte characters.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn job_logs(
         &self,
@@ -446,7 +402,7 @@ impl Spacedeck {
         .into())
     }
 
-    /// What a sync profile would transfer, without transferring it.
+    /// Preview a sync profile's transfers without transferring files.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn sync_plan(
         &self,
@@ -574,7 +530,8 @@ impl Spacedeck {
         })))
     }
 
-    /// Start an owned, bounded sync or gang watch.
+    /// Start an owned, bounded sync or gang watch. Confirmation uses the
+    /// workload plan rail; the returned control identity owns the watch.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn watch_start(
         &self,
@@ -625,12 +582,7 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Send local files to a host set, without a profile.
-    ///
-    /// The one-off half of `sync`: a model file to every Queue, where writing
-    /// a `[sync.<name>]` block first would be ceremony. It builds the same
-    /// profile type in memory and hands it to the same transfer, so the bytes
-    /// move exactly as a written profile's would.
+    /// Send files from the server machine to a host set, without a profile.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn copy(
         &self,
@@ -642,12 +594,8 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Bring a path back from each host, without a profile.
-    ///
-    /// `{host}` in `into` is what keeps the hosts apart, and a set of more
-    /// than one host without it is refused: the shape this is used for is
-    /// `~/runs` from every machine, where the file names are the same on all
-    /// of them and the last one would win.
+    /// Fetch a path from each host without a profile. For multiple hosts,
+    /// include `{host}` in `into` to keep destinations separate.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn fetch(
         &self,
@@ -659,15 +607,9 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Wake hosts that are off, by wake-on-LAN.
-    ///
-    /// Every target needs a `mac` in the inventory, and a set containing one
-    /// without is refused whole rather than half done. The packet is UDP to
-    /// the broadcast address and is harmless where it cannot reach, so the
-    /// local send is attempted whenever the wake goes ahead; `via` names peers
-    /// to send it from as well, for a fleet this machine has no broadcast
-    /// route to. Each relay is checked first, within the connect timeout, and
-    /// the first unusable one refuses the wake with nothing sent.
+    /// Send wake-on-LAN packets to hosts with inventory MAC addresses. A host
+    /// without one refuses the request. Use `via` for relays; unusable relays
+    /// refuse the request before packets are sent.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = false))]
     pub(crate) async fn wake(
         &self,
@@ -679,13 +621,9 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Run an earlier record again, exactly as it ran.
-    ///
-    /// The record is the plan: its host set, its command or script path, its
-    /// working directory and its environment. Only `run` and `submit` records
-    /// replay, and a `run` whose script arrived as a body over a face that
-    /// does not keep bodies is refused by name rather than replayed as
-    /// something else.
+    /// Replay a `run` or `submit` record with its recorded host set, command,
+    /// working directory and environment. A run with an unrecorded script
+    /// body is refused.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn replay(
         &self,
@@ -697,11 +635,8 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Queue a manifest's jobs onto the fleet.
-    ///
-    /// `idempotency_token` is required rather than optional: an agent that
-    /// retries after a timeout is the ordinary case, and without a token the
-    /// retry launches a second copy of work that is already running.
+    /// Queue a manifest's jobs. `idempotency_token` is required so retrying a
+    /// timed-out request does not submit duplicate work.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn submit(
         &self,
@@ -713,12 +648,7 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Whether each host can carry detached jobs, and what it is missing.
-    ///
-    /// The `config check` verb, which had no tool at all — so an agent could
-    /// place work on a host and only then discover that it has no `setsid`, or
-    /// push to one that has no `rsync`. Read-only, and it answers before a
-    /// transfer rather than during one.
+    /// Check whether hosts support detached jobs and required transfer tools.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn config_check(
         &self,
@@ -730,13 +660,7 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// What was run against this fleet, newest first.
-    ///
-    /// Reads the audit log rather than a second store: every mutating action is
-    /// already one line there, and the design guarantees no secret is, because values
-    /// that must not be readable travel as channel data and never enter argv.
-    /// The question it answers is "what did I run on that host yesterday",
-    /// which an agent otherwise has no way to ask at all.
+    /// Read the audit history, newest first. Secret values are not recorded.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn history(
         &self,
@@ -748,11 +672,7 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// The plan tokens this fleet has minted and not yet consumed.
-    ///
-    /// An agent that issued a plan and changed its mind had no way to see it,
-    /// let alone withdraw it — so the token sat until it expired, still able to
-    /// authorise the call.
+    /// List this fleet's unconsumed plan tokens.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn plans_list(
         &self,
@@ -781,12 +701,10 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Re-adopt a coordinated run and place what is left. An explicit
+    /// Re-adopt a coordinated run and place remaining work. When supplied,
     /// `run_id` selects exactly that run; it is required only when the
-    /// manifest name matches more than one, since omission succeeds only for
-    /// one catalog match. Legacy state is readable but cannot authorize
-    /// placement. A partial gang restart remains refused because its original
-    /// admission and peer world must remain fixed.
+    /// manifest name matches multiple runs. Legacy state cannot authorize
+    /// placement; partial gang restarts are refused.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn resume(
         &self,
@@ -1413,40 +1331,29 @@ impl ServerHandler for Spacedeck {
         info.capabilities = capabilities;
         info.server_info = identity;
         info.instructions = Some(
-            "Command deck for a personal compute fleet.\n\n\
-                 Mutating tools that act on the fleet (run, submit, resume, replay, \
-                 job_cancel, sync, copy, fetch, wake, watch_start, workflow_control, \
-                 workflow_submit and workflow_copy) support explicit plan=true. That mode \
-                 always returns a typed plan and makes no workload claim, store, sync, launch \
-                 or cancellation; call the same tool again with plan_token to execute. \
-                 Host-count confirmation still applies when plan is omitted. A token is valid \
-                 for one call, for one verb, and expires. watch_heartbeat, watch_stop and \
-                 plans_revoke also change state, but only a watch or an approval the caller \
-                 already holds, and take no plan.\n\n\
-                 Safety versions and features are advertised in the machine-readable \
-                 capabilities.experimental[spacedeck/safety] object. REST clients get the \
-                 same object from GET /api/v1/capabilities. Before sending a mutation, a \
-                 client must check that its features include plan_only, narrowed_sync and \
-                 typed_mutations before mutations; before submit, resume, or gang watch, it \
-                 must also check coordinated_runs. That check is the negotiation; no request field or \
-                 method replaces it.\n\n\
-                 An argument that does not parse is a tool result with isError whose text \
-                 begins \"invalid_arguments: \" and names the problem: correct the call. Every \
-                 other refusal is a JSON-RPC error whose data.code is one of the documented \
-                 codes (not_found, unknown_host, unreachable, plan_refused, ...); unreachable \
-                 carries retryable. A listing no host answered is an isError result with \
-                 ok: false and code: unreachable.\n\n\
-                 submit requires an idempotency_token: a retry with the same one returns \
-                 the original submission rather than launching the work twice.\n\n\
-                 Workflow tools advertise spacedeck/workflow-v1. workflow_query is read-only; \
-                 workflow_control uses acquire, renew, fence and release under the same grant \
-                 and plan rail; workflow_submit launches a zero-slot guarded job; and \
-                 workflow_copy accepts only a prepared source below a configured non-deleting \
-                 push profile root; use a dedicated snapshot profile/root when ordinary sources \
-                 do not contain it.\n\n\
-                 job_logs takes an offset and returns next_offset — pass it back to read \
-                 only what is new, rather than re-reading a growing log.\n\n\
-                 Hosts outside the configured inventory are refused. There is no override."
+            "Fleet tools for reads and controlled operations.\n\n\
+                 Tools with a plan field: run, submit, resume, replay, job_cancel, sync, copy, \
+                 fetch, wake, watch_start, workflow_control, workflow_submit and workflow_copy. \
+                 Set plan=true to preview without changing fleet state, then confirm with the \
+                 one-shot plan_token for that action and request. It expires after its configured \
+                 lifetime. If plan is omitted, the configured host-count confirmation still \
+                 applies. watch_heartbeat and watch_stop use the watch control identity; \
+                 plans_revoke needs its token. Neither needs a workload plan.\n\n\
+                 Check capabilities.experimental[spacedeck/safety] before mutations; REST exposes \
+                 the same contract at GET /api/v1/capabilities. Required features are plan_only, \
+                 narrowed_sync and typed_mutations; submit, resume and gang watches also require \
+                 coordinated_runs.\n\n\
+                 Invalid arguments return an isError tool result prefixed with \"invalid_arguments: \". \
+                 Other refusals are JSON-RPC errors with data.code; \
+                 unreachable errors include retryable. A listing with no responding host returns \
+                 isError with ok=false and code=unreachable.\n\n\
+                 submit requires idempotency_token. Retry with the same token and inputs. Changed inputs can conflict. \
+                 Workflow tools advertise spacedeck/workflow-v1: workflow_query is read-only, \
+                 workflow_control uses the grant and plan rail, workflow_submit launches a guarded \
+                 zero-slot job, and workflow_copy uses a prepared source below a non-deleting \
+                 push profile root; use a snapshot root when needed. job_logs returns next_offset; \
+                 pass it back to read new output. \
+                 Hosts outside the configured inventory are refused."
                 .to_owned(),
         );
         info

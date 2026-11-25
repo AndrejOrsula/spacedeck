@@ -24,7 +24,7 @@ fn list_on_alias(schema: &mut schemars::Schema) {
             "on".to_owned(),
             json!({
                 "type": ["string", "null"],
-                "description": "The same as `hosts`, as the command line spells it. Give one or the other.",
+                "description": "Alias for `hosts`; provide only one.",
             }),
         );
     }
@@ -41,8 +41,8 @@ fn list_on_alias(schema: &mut schemars::Schema) {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = list_on_alias)]
 pub struct HostsArgs {
-    /// Host-set expression such as `@queues`, `queue[1-10]` or `%gpu!edge`.
-    /// Defaults to every inventory host that is not tagged `no-exec`.
+    /// Host-set expression, such as `@queues` or `queue[1-10]`. Defaults to
+    /// inventory hosts not tagged `no-exec`.
     #[serde(alias = "on")]
     pub hosts: Option<String>,
 }
@@ -67,8 +67,8 @@ pub struct GpusIdleArgs {
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DoctorArgs {
-    /// Probe every host as well, which costs one connection each. Defaults to
-    /// true; false reports this machine only.
+    /// Probe every host as well. Defaults to true; false reports this machine
+    /// only.
     pub probe: Option<bool>,
 }
 
@@ -121,8 +121,7 @@ pub enum PeekBackend {
 pub struct LedgerArgs {
     /// How many days back to total. Defaults to 30.
     pub days: Option<u32>,
-    /// What to total by: `manifest`, `actor` or `host`. Defaults to
-    /// `manifest`.
+    /// Group totals by `manifest`, `actor` or `host`. Defaults to `manifest`.
     pub by: Option<LedgerBy>,
 }
 
@@ -136,12 +135,7 @@ pub struct FreeSlotsArgs {
     pub hosts: Option<String>,
     /// Tags every candidate must carry, as bare names.
     pub require: Option<Vec<String>>,
-    /// Mebibytes of memory a candidate must have available.
-    ///
-    /// A slot says how many jobs a host will take, not how much memory each
-    /// one needs. A host with a free slot and 400 MiB left will accept a job
-    /// and then have it OOM-killed, which spacedeck reports faithfully as a
-    /// job that died — true, and not the answer that helps.
+    /// Minimum available memory for each candidate, in MiB.
     pub min_free_mem_mb: Option<u64>,
 }
 
@@ -152,7 +146,7 @@ pub struct FreeSlotsArgs {
 pub struct JobStatusArgs {
     /// One job. Omit to list what is active.
     pub job_id: Option<String>,
-    /// Every job from one manifest.
+    /// Every job belonging to this manifest.
     pub manifest_id: Option<String>,
     /// Every rank of one gang, with its supervision state.
     pub gang_id: Option<String>,
@@ -186,7 +180,7 @@ pub struct PeekSessionArgs {
     pub host: String,
     /// The session name, as `list_sessions` reported it.
     pub session: String,
-    /// How many lines of the pane to return. Defaults to 200.
+    /// Pane lines to return. Defaults to 200.
     pub lines: Option<u32>,
     /// Which multiplexer, `tmux` or `zellij`, when one name exists in both.
     /// Usually unnecessary.
@@ -200,11 +194,10 @@ pub struct PeekSessionArgs {
 pub struct JobLogsArgs {
     /// The job.
     pub job_id: String,
-    /// Byte offset to read from. Pass back `next_offset` to pay only for new
-    /// output.
+    /// Byte offset. Pass back `next_offset` to read only new output.
     pub offset: Option<u64>,
-    /// Most log bytes to read. Defaults to 65536; larger requests are capped at
-    /// 262144. Pass back `next_offset` for subsequent slices.
+    /// Maximum log bytes. Defaults to 65536; capped at 262144. Use
+    /// `next_offset` for the next slice.
     pub max_bytes: Option<u64>,
     /// Read the error stream instead of the output stream.
     pub stderr: Option<bool>,
@@ -228,14 +221,14 @@ pub struct RunArgs {
     /// it and is the host's exit status. At most 65536 bytes. One of
     /// `command` and `script`, never both.
     pub script: Option<String>,
-    /// Seconds before a host is given up on. Zero means no limit.
+    /// Host timeout in seconds. Zero means no limit.
     pub timeout_secs: Option<u64>,
-    /// Hosts to operate on at once. May lower the configured cap, never raise.
+    /// Maximum concurrent hosts. May lower, but not raise, the configured cap.
     pub max_concurrent: Option<usize>,
     /// Working directory on the target. A leading `~` is not expanded.
     pub cwd: Option<String>,
-    /// Explicit secret environment values delivered on stdin. The server does
-    /// not look up these names in its own environment.
+    /// Secret environment values delivered over stdin; values are not read
+    /// from the server's environment.
     #[serde(default)]
     pub env: SecretEnvironment,
     /// Preview and mint a confirmation token without running anything.
@@ -243,30 +236,23 @@ pub struct RunArgs {
     pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
-    /// Run on one host chosen from the set instead of on all of them, as
-    /// `spacedeck run --pick` does. A weekday reservation and
-    /// `window` come first, then a pinned identity, then `min_disk_avail` and
-    /// `unattended`, then a free slot; among the hosts left the one with the
-    /// fewest free slots wins, `prefer` breaking a tie and then the host
-    /// name. The answer names the choice and every excluded host in
-    /// `placement`; with no host admitted nothing runs, and the refusal is
-    /// `no_eligible_host` with the exclusions as `excluded`. A run holds no
-    /// slot lease, so two picks at once can choose the same host.
+    /// Select one eligible host instead of running on all hosts. The answer
+    /// reports the choice and exclusions in `placement`; if none qualify,
+    /// nothing runs and `no_eligible_host` includes the exclusions. A pick
+    /// does not reserve a slot, so concurrent picks may choose the same host.
     pub pick: Option<bool>,
-    /// With `pick`, a local-time window the pick must fall in, as a
-    /// manifest writes it: `{"tz": "Europe/Paris", "open": "22:00",
-    /// "close": "06:00"}`. Optional `"all_day": ["sat", "sun"]` also opens
-    /// those entire local weekdays; the daily hours and whole days form a
-    /// union. Outside it every host is excluded and none is contacted.
+    /// With `pick`, require this local-time window, using the manifest shape:
+    /// `{"tz": "Europe/Paris", "open": "22:00", "close": "06:00"}`.
+    /// Optional `all_day` weekdays are added to the window. Outside it, hosts
+    /// are excluded without contact.
     pub window: Option<Window>,
-    /// With `pick`, the free disk space a host needs where the command runs
-    /// (`cwd`, else the home directory), as `200G` or `512M`.
+    /// With `pick`, minimum free disk space at `cwd` (or home), such as `200G`
+    /// or `512M`.
     pub min_disk_avail: Option<String>,
-    /// With `pick`, exclude a host where another account's interactive
-    /// session has been idle for less than `idle_hours`; `0` excludes a host
-    /// with any such session.
+    /// With `pick`, exclude hosts with another account's interactive session
+    /// idle for less than `idle_hours`; zero excludes any such session.
     pub unattended: Option<Unattended>,
-    /// With `pick`, which of equally free hosts to take: `most-disk`,
+    /// With `pick`, tie-break equally free hosts by `most-disk`,
     /// `least-loaded`, `coolest` or `fewest-jobs`.
     pub prefer: Option<Prefer>,
 }
@@ -292,9 +278,9 @@ impl RunArgs {
 pub struct SubmitArgs {
     /// The manifest, as inline TOML.
     pub manifest: String,
-    /// Run the queue to completion rather than placing what fits and returning.
+    /// Drain the queue to completion instead of returning after placement.
     pub drain: Option<bool>,
-    /// Required. Submitting twice with the same token submits once.
+    /// Required idempotency key. Repeating it returns the original submission.
     pub idempotency_token: String,
     /// Run ID returned by a pending submit plan, required when confirming it.
     /// A caller cannot choose the identity on an initial submit.
@@ -335,8 +321,8 @@ pub struct ReplayArgs {
     pub record_id: String,
     /// Host-set expression to run it on instead of the one the record names.
     pub hosts: Option<String>,
-    /// Required when the record is a `submit`: submitting twice with the same
-    /// token submits once, and the token is the caller's to choose.
+    /// Required for a replayed `submit`; repeated requests with this token
+    /// return the original submission.
     pub idempotency_token: Option<String>,
     /// Run ID returned by a pending replayed-submit plan.
     pub run_id: Option<String>,
@@ -351,11 +337,12 @@ pub struct ReplayArgs {
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JobCancelArgs {
-    /// One job to stop. Give exactly one of this, `manifest_id` or `gang_id`.
+    /// One job to stop. Provide exactly one of `job_id`, `manifest_id` or
+    /// `gang_id`.
     pub job_id: Option<String>,
-    /// Every job of one manifest. A sweep is stopped as a unit.
+    /// Stop every job of this manifest as a unit.
     pub manifest_id: Option<String>,
-    /// Every rank of one gang. Ranks are co-scheduled, so they stop together.
+    /// Stop every co-scheduled rank of this gang.
     pub gang_id: Option<String>,
     /// Host-set expression to search. Defaults to `@all`.
     pub hosts: Option<String>,
@@ -374,7 +361,7 @@ pub struct JobCancelArgs {
 pub struct SyncArgs {
     /// Profile name, as declared under `[sync.<name>]`.
     pub profile: String,
-    /// Optional host set narrowed from the profile's endpoint.
+    /// Optional host set narrowing the profile's endpoint.
     #[serde(alias = "hosts")]
     pub on: Option<String>,
     /// Preview and mint a confirmation token without running rsync.
@@ -396,7 +383,7 @@ pub struct SyncArgs {
 pub struct SyncPlanArgs {
     /// Profile name, as declared under `[sync.<name>]`.
     pub profile: String,
-    /// Optional host set narrowed from the profile's endpoint.
+    /// Optional host set narrowing the profile's endpoint.
     #[serde(alias = "on")]
     pub hosts: Option<String>,
 }
@@ -411,12 +398,10 @@ pub struct CopyArgs {
     pub sources: Vec<String>,
     /// The destination directory on each host.
     pub destination: String,
-    /// Patterns to skip, as `rsync` spells them.
+    /// `rsync` exclude patterns.
     pub exclude: Option<Vec<String>>,
-    /// Create missing remote destination parents before a push.
-    ///
-    /// The mode is opt-in and is part of the approval binding. Omitted wire
-    /// values remain the historical `false` default.
+    /// Create missing remote destination parents before a push. Defaults to
+    /// false and is included in approval binding.
     #[serde(default)]
     pub mkpath: bool,
     /// Preview and mint a confirmation token without transferring files.
@@ -434,10 +419,10 @@ pub struct FetchArgs {
     pub hosts: String,
     /// The path on each host.
     pub remote: String,
-    /// Local destination. Put `{host}` in it to keep the hosts apart; a set of
-    /// more than one host is refused without it.
+    /// Local destination. Include `{host}` for multiple hosts; otherwise the
+    /// request is refused.
     pub into: String,
-    /// Patterns to skip, as `rsync` spells them.
+    /// `rsync` exclude patterns.
     pub exclude: Option<Vec<String>>,
     /// Preview and mint a confirmation token without transferring files.
     #[serde(alias = "plan_only")]
@@ -460,16 +445,15 @@ pub struct ConfigCheckArgs {
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryArgs {
-    /// How many records to return. Defaults to 20, capped at 200.
+    /// Maximum records to return. Defaults to 20; capped at 200.
     pub limit: Option<usize>,
-    /// Only records naming this host among the ones an action reached.
+    /// Only records for actions that reached this host.
     pub host: Option<String>,
     /// Only this verb.
     pub action: Option<String>,
     /// Include actions that were only planned. Off by default.
     pub plans: Option<bool>,
-    /// Every actor, not only the one running this server. Off by default,
-    /// as the CLI verb's `--all-actors` is.
+    /// Include every actor, not just this server's actor. Defaults to false.
     pub all_actors: Option<bool>,
 }
 
@@ -496,15 +480,12 @@ pub struct PlansRevokeArgs {
 pub struct ResumeArgs {
     /// The manifest's name, as its `[manifest] name` gives it.
     pub manifest_id: String,
-    /// The coordinated run to re-adopt: when given, it selects exactly that
-    /// run. Required only when the manifest name matches more than one run;
-    /// omit it only when the authority catalog contains exactly one.
+    /// Select this coordinated run. Required when the manifest name matches
+    /// multiple runs; may be omitted when exactly one matches.
     pub run_id: Option<String>,
-    /// Host-set expression narrowing a matrix resume: the rest is placed only
-    /// on hosts in both this set and each job's own `on`, never outside it.
-    /// Unanswered excluded hosts are reported in `unread_excluded`, but that
-    /// does not free uncertain permits or authorize replacements. Missing
-    /// records for submitted permits can still refuse resume.
+    /// Narrow a matrix resume to hosts also allowed by each job's `on` field.
+    /// Unanswered excluded hosts appear in `unread_excluded`; uncertain permits
+    /// remain held and missing submitted records may still refuse resume.
     pub hosts: Option<String>,
     /// Report what is left and place nothing.
     #[serde(alias = "plan_only")]

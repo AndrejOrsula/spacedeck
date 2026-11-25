@@ -220,10 +220,7 @@ fn jobs_retention_warning_survives_empty_and_filter_empty_states() {
     }
     assert!(filtered.contains("retention warning"), "{filtered}");
     assert!(filtered.contains("retention-host"), "{filtered}");
-    assert!(
-        filtered.contains("nothing matches this filter"),
-        "{filtered}"
-    );
+    assert!(filtered.contains("No filter matches"), "{filtered}");
 
     app.filter.clear();
     app.absorb_jobs_with_diagnostics(JobListing {
@@ -496,6 +493,7 @@ fn a_failed_jobs_refresh_says_so_above_the_rows_it_kept() {
     // The refresh that reached no host kept the earlier rows and
     // said why only on the status line, which an earlier failure may hold.
     let mut app = jobs_app(1, vec![unpolled("old", "connection refused", true)]);
+    app.jobs[0].id = "sweep".to_owned();
     app.load_failed(
         View::Jobs,
         "no host answered the jobs listing: 2 of 2 host(s) could not be asked\n\
@@ -526,7 +524,7 @@ fn a_failed_jobs_refresh_says_so_above_the_rows_it_kept() {
     empty.view = View::Jobs;
     empty.load_failed(View::Jobs, "no host answered");
     let rendered = flat(&screen_sized(&empty, 110, 20));
-    assert!(rendered.contains("could not list jobs"), "{rendered}");
+    assert!(rendered.contains("Job listing failed"), "{rendered}");
     assert!(!rendered.contains("jobs not refreshed"), "{rendered}");
 }
 
@@ -1158,7 +1156,8 @@ fn empty_fleet_keeps_the_read_state_visible() {
     let mut app = App::new(Vec::new());
     app.view = View::Fleet;
     let rendered = screen_sized(&app, 40, 20);
-    assert!(rendered.contains("no hosts sampled yet"), "{rendered}");
+    assert!(rendered.contains("No hosts sampled"), "{rendered}");
+    assert!(rendered.contains("r reads it"), "{rendered}");
 }
 
 #[test]
@@ -1534,7 +1533,7 @@ fn the_confirmation_modal_states_the_plan_and_the_one_key_that_approves() {
     let rendered = screen(&app);
     assert!(rendered.contains("sd-1"), "{rendered}");
     assert!(rendered.contains("worker01"), "{rendered}");
-    assert!(rendered.contains("y to go ahead"), "{rendered}");
+    assert!(rendered.contains("y: approve"), "{rendered}");
 }
 
 #[test]
@@ -1636,12 +1635,19 @@ fn the_inline_submit_picker_renders_text_and_drain_state() {
     app.overlay = Overlay::Submit;
     let screen = screen_sized(&app, 110, 20);
     assert!(screen.contains("name = 'matrix'"), "{screen}");
-    assert!(screen.contains("inline TOML"), "{screen}");
+    assert!(screen.contains("TOML · enter: submit"), "{screen}");
     assert!(screen.contains("drain on"), "{screen}");
-    // At 80 columns the keys that submit, and the sequence, stay on screen;
-    // the old single title was cut before them.
+    // At 80 columns, submit, plan, help, and picker controls remain visible.
     let narrow = screen_sized(&app, 80, 24);
-    for needle in ["enter: submit", "p: plan", "?: keys", "enter, y, y"] {
+    for needle in [
+        "enter: submit",
+        "p: plan",
+        "?: help",
+        "i: edit",
+        "m: file",
+        "t: token",
+        "drain on",
+    ] {
         assert!(narrow.contains(needle), "{needle}: {narrow}");
     }
 }
@@ -1855,7 +1861,7 @@ fn the_config_view_shows_what_this_machine_says_about_itself() {
         },
     ];
     let screen = screen(&app);
-    assert!(screen.contains("Doctor"), "{screen}");
+    assert!(screen.contains("Checks"), "{screen}");
     assert!(screen.contains("ssh-agent"), "{screen}");
     assert!(screen.contains("warn"), "{screen}");
     // And the table it sits under is still there.
@@ -1902,7 +1908,7 @@ fn the_config_view_names_its_panes_and_lists_the_inventory() {
     }];
     let screen = screen(&app);
     assert!(screen.contains("queue1"), "{screen}");
-    assert!(screen.contains("n: new host"), "{screen}");
+    assert!(screen.contains("n new host"), "{screen}");
 }
 
 /// `mono` loses colour and no information.
@@ -2068,12 +2074,12 @@ fn a_failed_profiles_read_is_not_drawn_as_none_configured() {
     app.view = View::Sync;
     app.load_failed(View::Sync, "the server refused the token");
     let screen = screen(&app);
-    assert!(!screen.contains("no sync profiles configured"), "{screen}");
-    assert!(screen.contains("could not read sync profiles"), "{screen}");
+    assert!(!screen.contains("No sync profiles."), "{screen}");
+    assert!(screen.contains("Sync profile read failed"), "{screen}");
     assert!(screen.contains("the server refused the token"), "{screen}");
 
     app.load_errors.remove(&View::Sync);
-    assert!(screen_sized(&app, 100, 20).contains("no sync profiles configured"));
+    assert!(screen_sized(&app, 100, 20).contains("No sync profiles."));
 }
 
 #[test]
@@ -2174,7 +2180,7 @@ fn a_narrow_confirmation_still_says_which_key_approves() {
     );
     for (width, height) in [(60, 20), (40, 15)] {
         let screen = screen_sized(&app, width, height);
-        assert!(screen.contains("y to go ahead"), "{width}: {screen}");
+        assert!(screen.contains("y: approve"), "{width}: {screen}");
         assert!(!screen.contains("token expiry unknown"), "{screen}");
     }
 }
@@ -2234,12 +2240,12 @@ fn an_unanswered_listing_is_not_drawn_as_an_empty_one() {
     app.load_failed(View::Sessions, "no host answered");
     app.on_key(Key::Char('j'));
     let screen = screen_sized(&app, 100, 20);
-    assert!(screen.contains("could not list sessions"), "{screen}");
+    assert!(screen.contains("Session listing failed"), "{screen}");
     assert!(screen.contains("Sessions —"), "the title stays: {screen}");
 
     let mut app = App::new(Vec::new());
     app.load_failed(View::Fleet, "server gone");
-    assert!(screen_sized(&app, 100, 20).contains("could not read the fleet"));
+    assert!(screen_sized(&app, 100, 20).contains("Fleet read failed"));
 }
 
 /// The fleet lists the inventory as probing before any host answers.
@@ -2368,9 +2374,9 @@ fn the_submit_picker_lists_manifests_or_says_where_none_were_found() {
     app.view = View::Jobs;
     app.overlay = Overlay::Submit;
     let empty = screen_sized(&app, 110, 24);
-    assert!(empty.contains("no manifest files found"), "{empty}");
+    assert!(empty.contains("No files in [tui] manifest_dirs"), "{empty}");
     assert!(empty.contains("m: inline TOML"), "{empty}");
-    assert!(empty.contains("idempotency token"), "{empty}");
+    assert!(empty.contains("t: token"), "{empty}");
     assert!(!empty.contains("plan preview"), "{empty}");
 
     app.manifests = vec!["sweep.toml".to_owned(), "nightly.toml".to_owned()];
@@ -2386,8 +2392,11 @@ fn the_submit_picker_lists_manifests_or_says_where_none_were_found() {
     assert!(listed.contains("recent  sweep.toml"), "{listed}");
     assert!(listed.contains("nightly.toml"), "{listed}");
     assert!(!listed.contains("recent  nightly.toml"), "{listed}");
-    assert!(listed.contains("drain off (d)"), "{listed}");
-    assert!(!listed.contains("no manifest files found"), "{listed}");
+    assert!(listed.contains("drain off"), "{listed}");
+    assert!(
+        !listed.contains("No files in [tui] manifest_dirs"),
+        "{listed}"
+    );
     assert_eq!(row_is_reversed(&app, "nightly.toml"), Some(true));
     assert_eq!(row_is_reversed(&app, "sweep.toml"), Some(false));
 }
@@ -2403,7 +2412,7 @@ fn the_submit_plan_preview_shows_its_token_expiry_and_lines() {
     app.manifests = vec!["sweep.toml".to_owned()];
     app.submit_plan_lines = vec!["gang matrix: 2 job(s)".to_owned(), "hosts: edge".to_owned()];
     let bare = screen_sized(&app, 110, 30);
-    assert!(bare.contains("plan preview"), "{bare}");
+    assert!(bare.contains("plan"), "{bare}");
     assert!(bare.contains("token: -  expiry: -"), "{bare}");
     assert!(bare.contains("gang matrix: 2 job(s)"), "{bare}");
     assert!(bare.contains("hosts: edge"), "{bare}");
@@ -2428,13 +2437,14 @@ fn inline_toml_being_typed_is_shown_in_place_of_the_kept_text() {
     app.submit_text = "name = 'kept'".to_owned();
     app.input = Some(Input {
         kind: InputKind::SubmitText,
-        buffer: "name = 'typed'".to_owned(),
+        buffer: "  name = 'typed'".to_owned(),
     });
     let screen = screen_sized(&app, 110, 24);
-    assert!(screen.contains("name = 'typed'"), "{screen}");
+    assert!(screen.contains("│  name = 'typed'"), "{screen}");
     assert!(!screen.contains("name = 'kept'"), "{screen}");
-    assert!(screen.contains("manifest:name = 'typed'▏"), "{screen}");
-    assert!(screen.contains("enter: new line  esc: done"), "{screen}");
+    assert!(screen.contains("manifest:  name = 'typed'▏"), "{screen}");
+    assert!(screen.contains("enter: newline"), "{screen}");
+    assert!(screen.contains("esc: done"), "{screen}");
 }
 
 /// The status line names the field being typed into, so the same letters

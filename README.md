@@ -1,105 +1,80 @@
 # spacedeck
 
-Parallel SSH execution, detached job queues, telemetry and file transfers for a
-personal fleet, with CLI, MCP, terminal and browser interfaces in one Rust
-workspace. GPU-less hosts are first-class. No spacedeck agent is installed on
-targets; operations probe the system tools they require.
+Run commands, queue jobs and transfer files over SSH using one inventory.
+Use the CLI, terminal cockpit, browser or MCP with the tools on each host.
 
 ## Install
 
-Public release is pending; build from source with Rust 1.92 (edition 2024):
+Public release is pending. From a Linux source checkout with Rust 1.92 and a
+native C toolchain, install the CLI:
 
 ```console
-$ git clone git@github.com:AndrejOrsula/spacedeck.git
-$ cd spacedeck
-$ cargo build --release -p spacedeck_cli
-$ install -m755 target/release/spacedeck ~/.local/bin/
+$ cargo install --locked --path crates/spacedeck_cli --root "$HOME/.local"
+$ "$HOME/.local/bin/spacedeck" --version
 ```
 
-Adjust the output path if your Cargo configuration overrides the target directory.
-The executable is `spacedeck`; the `sd` shell alias is user-defined. The facade
-crate `spacedeck` has no binary; the binary package is `spacedeck_cli`.
+Add `$HOME/.local/bin` to `PATH` to run `spacedeck` anywhere.
 
-The release workflow packages x86_64 and aarch64 Linux musl archives, checksums
-and the browser bundle. Published download/binstall installation and additional
-platform runtime checks remain in the [release plan].
+<details>
+<summary>Install from a release or rehearsal archive</summary>
 
-## First fleet operation
-
-Start with an SSH key and hosts reachable through `~/.ssh/config`:
+The first release targets fresh x86_64 Linux installations. The aarch64 rehearsal
+checked startup and `--help`. Place your archive and its matching `.sha256` file
+in an empty directory. Verify it before installing:
 
 ```console
-$ spacedeck config init            # inspect the proposed inventory
-$ spacedeck config init --write    # write it when the proposal is right
-$ spacedeck ping @all --accept-new
-$ spacedeck config check
-$ spacedeck run @all -- uptime
-$ spacedeck status
-$ spacedeck doctor
-$ spacedeck                       # cockpit when stdin/stdout are terminals
+$ archive="spacedeck-0.2.0-$(uname -m)-unknown-linux-musl.tar.gz"
+$ sha256sum --check "$archive.sha256" && tar -xzf "$archive"
+$ cd "${archive%.tar.gz}"
+$ install -d "$HOME/.local/bin"
+$ install -m755 spacedeck "$HOME/.local/bin/spacedeck"
 ```
 
-The inventory is the allowlist. Review it before writing: adding a host grants
-fleet operations access to it. `@all` excludes hosts tagged `no-exec`.
-`--accept-new` records only absent host keys; changed keys and keys that cannot
-be saved are refused. Detached jobs need the reported Linux process capabilities;
-transfers need rsync. Unsupported hosts fail explicitly.
+Keep `cockpit/` to serve the bundled browser interface. Set
+`SPACEDECK_SERVE_TOKEN` to your bearer token and run
+`spacedeck serve --cockpit ./cockpit` from the extracted directory.
 
-An inventory entry with `local = true` and no `addr` runs as the executing
-client/server account, with a sanitized environment and the same planning,
-job and audit rules. Local transfers use filesystem paths; local hosts require
-an explicit `peer_addr` for gangs. `config init` offers this only as a commented
-example. Older binaries reject the new inventory key.
+</details>
 
-Use groups (`@work`), tags (`%gpu`), ranges (`queue[1-10]`), comma unions and
-`!` exclusions. Commands are argv; invoke `sh -c` explicitly for shell syntax.
+## First host
+
+Configure key-based SSH access and a reachable alias in `~/.ssh/config`.
+Preview the host allowlist before saving it.
 
 ```console
-$ spacedeck run --diff @work -- cat /etc/os-release
-$ spacedeck submit sweep.toml --plan
-$ spacedeck submit sweep.toml --drain
-$ spacedeck jobs --json
-$ spacedeck logs <job> --stderr
-$ spacedeck tail <job> --follow
-$ spacedeck sync pull-logs --plan
-$ spacedeck completions fish
+$ spacedeck config init
 ```
 
-[Manifest examples] cover matrices, backup,
-architecture-specific tests and gangs. Matrix and gang submissions, plus
-placement-capable resume, require a configured `[token_authority]` and an
-explicit absolute effective `state_root` on its host. Coordinated submissions
-and resumes return a run ID; use `resume MANIFEST --run-id ID` to select one, or
-omit it only when that manifest name has exactly one coordinated run. Stable
-`--token` retries reuse a run; untokened submissions create independent runs.
-Legacy job records remain readable for inspection but cannot authorize
-placement. See [agent guidance](docs/automation.md) for configuration and
-remote-client rules.
-Jobs survive client loss; queue draining and gang supervision require a live
-client. Cancellation reports uncertainty rather than claiming an unconfirmed stop.
+After review, save the inventory and list its hosts.
 
-## Interfaces
+```console
+$ spacedeck config init --write
+$ spacedeck config hosts
+```
 
-- CLI: `--json` envelopes/NDJSON and `schema`; payload exit codes remain data.
-- Agents: `mcp --stdio`, or authenticated `/mcp` on `serve`.
-- Terminal: `tui`, with Fleet, Jobs, Logs, Run, Sync, Sessions and Config;
-  `?` shows bindings. `tui --remote` uses a server instead of local SSH keys.
-- Browser: the same views through WASM, served with `serve --cockpit <bundle>`.
-  Token entry, touch keypad and e-ink mode are included. Use an HTTPS frontend
-  for PWA deployment; select a read-only token when only observation is needed.
-- Sessions: tmux/zellij list, peek and attach. The optional
-  [zellij layout](docs/zellij/cockpit.kdl) is user configuration.
+Replace `lab` with a listed host. `--accept-new` records new keys and refuses
+changed keys or keys it cannot save.
 
-## Documentation
+```console
+$ spacedeck ping lab --accept-new
+$ spacedeck run lab -- uptime
+```
 
-- [Automation guide](docs/automation.md): machine output, retries and safety.
-- Generated references: [CLI](docs/reference/cli.md),
-  [configuration](docs/reference/configuration.md), [environment](docs/reference/environment.md),
-  [errors](docs/reference/errors.md), [MCP](docs/reference/mcp.md), [HTTP](docs/reference/http.md).
+## Next steps
 
-Reference sections are generated by `cargo dev generate-all` and drift-checked
-in CI.
+- `spacedeck status` shows the fleet. `spacedeck doctor` diagnoses setup.
+- `spacedeck run @all -- uptime` skips hosts tagged `no-exec`. Use `sh -c` for shell syntax.
+- `spacedeck tui` opens the terminal cockpit. `spacedeck mcp --stdio` starts MCP. For browser monitoring, use HTTPS and a read-only token.
+
+Transfers need rsync. Detached Linux jobs survive client loss. Queue draining
+and gang supervision need a live client.
+
+[CLI reference](docs/reference/cli.md) ·
+[Configuration](docs/reference/configuration.md) ·
+[Automation guide](docs/automation.md) ·
+[Backup example](docs/manifests/backup-matrix.toml)
 
 ## License
 
-[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
+Spacedeck is available under [MIT](LICENSE-MIT) OR
+[Apache-2.0](LICENSE-APACHE).

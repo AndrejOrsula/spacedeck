@@ -1,23 +1,10 @@
-# Cargo configuration for this workspace.
-#
-# The `dev` alias is the whole entry point to `crates/spacedeck_dev`, the crate
-# that writes and drift-checks the generated reference pages:
-#
-#   cargo dev generate-all --mode write     # regenerate (developer)
-#   cargo dev generate-all --mode check     # fail on drift (CI)
-#   cargo dev generate-all --mode dry-run   # print to stdout
-#
-# `--bin spacedeck_dev` is explicit so the alias keeps working when the crate
-# grows a second binary, and `--` separates cargo's arguments from the tool's.
+# `cargo dev` writes or checks generated references. `--bin` keeps the
+# alias specific if the crate gains another binary; `--` separates arguments.
+# Modes: `write` regenerates, `check` fails on drift, `dry-run` prints output.
 [alias]
 dev = "run --package spacedeck_dev --bin spacedeck_dev --"
 
-# The cockpit's tests are compiled to wasm and run in a browser: what they
-# test — `localStorage`, the address bar, `performance` — exists nowhere else.
-# With this runner selected, `cargo test -p spacedeck_cockpit --target
-# wasm32-unknown-unknown` is the whole command, locally and in CI alike. It
-# needs `wasm-bindgen-cli` at the version the lockfile pins and a browser with
-# its driver on `PATH`: `geckodriver` with Firefox, or `chromedriver` with
-# Chrome.
+# Browser APIs require the wasm-bindgen runner and a browser driver. The
+# lockfile pins the required CLI version; use geckodriver or chromedriver.
 [target.wasm32-unknown-unknown]
 runner = "wasm-bindgen-test-runner"

@@ -9,23 +9,52 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  # Must agree with rust-toolchain.toml.  The shared gate uses that file for
-  # Cargo, while this value lets the action install the same toolchain first.
-  MSRV: "1.92"
   CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
 
 jobs:
   gate:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            suite: native
+            cache-key: linux-x64-native
+          - runner: ubuntu-24.04
+            suite: wasm
+            targets: wasm32-unknown-unknown
+            cache-key: linux-x64-wasm
+          - runner: ubuntu-24.04-arm
+            suite: native
+            cache-key: linux-arm64-native
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy, rustfmt
+          targets: ${{ matrix.targets }}
+          native-tests: ${{ matrix.suite == 'native' }}
+          cache-key: ${{ matrix.cache-key }}
+
+      - name: Check ${{ matrix.suite }}
+        run: bash .github/scripts/ci-gates.sh ${{ matrix.suite }}
+
+  macos:
+    runs-on: macos-latest
     timeout-minutes: 45
 
     steps:
@@ -33,77 +62,24 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/ci-environment
-
-      - name: verify private Node for release verification
-        run: |
-          set -euo pipefail
-          test "$SPACEDECK_CI_TOOLS" = "$SPACEDECK_CI_ROOT/tools"
-          node_path="$SPACEDECK_CI_TOOLS/bin/node"
-          test "$SPACEDECK_VERIFY_NODE" = "$node_path"
-          test -f "$node_path"
-          test -x "$node_path"
-          test ! -L "$node_path"
-          test "$(command -v node)" = "$node_path"
-          node_version="$("$node_path" --version)"
-          case "$node_version" in
-            v24.*) ;;
-            *) echo "Expected Node 24 at $node_path, found $node_version" >&2; exit 1 ;;
-          esac
-          printf 'Private Node: %s (%s)\n' "$node_path" "$node_version"
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master @ 2026-11-15
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ env.MSRV }}
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
+          cache-key: macos
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-
-      # The same script is called from release.yml.  It owns the complete
-      # quality gate: native checks, isolated state sentinels, docs and deny,
-      # all three WASM feature checks, WASM clippy and browser tests.
-      - name: run the common gate
-        run: bash .github/scripts/ci-gates.sh all
-
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 25
-    if: github.event_name == 'workflow_dispatch'
-
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/ci-environment
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master @ 2026-11-15
-        with:
-          toolchain: ${{ env.MSRV }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-
-      - name: the client builds on macOS
+      - name: Build CLI
         run: cargo build --release --locked -p spacedeck_cli
 
-      - name: the client starts
+      - name: Check CLI startup
         run: |
           ./target/release/spacedeck --version
           ./target/release/spacedeck --help >/dev/null
 
-      - name: the fleet-free tests pass on macOS
+      - name: Test core
         run: cargo test --locked -p spacedeck_core --all-features
 
   termux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    # The aarch64 and cockpit evidence changes when their inputs change, not
-    # on every development push.  Keep the expensive lane on demand and main.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
 
     steps:
@@ -111,44 +87,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/ci-environment
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master @ 2026-11-15
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ env.MSRV }}
           targets: aarch64-unknown-linux-musl, wasm32-unknown-unknown
+          cache-key: linux-arm64-termux
+          musl: true
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name == 'push' }}
+      - name: Build Termux binary
+        run: cargo build --release --locked -p spacedeck_cli --target aarch64-unknown-linux-musl
 
-      - name: install cross at its pinned version
+      - name: Identify Termux binary
         run: |
           set -euo pipefail
-          expected=0.2.5
-          tool_root="$SPACEDECK_CI_TOOLS"
-          mkdir -p "$tool_root/bin"
-          if "$tool_root/bin/cross" --version 2>/dev/null | awk 'NR == 1 { print; exit }' | grep -Fqx "cross $expected"; then
-            echo "cross $expected"
-          else
-            cargo install cross --root "$tool_root" --locked --version "$expected" --force
-          fi
-          printf '%s\n' "$tool_root/bin" >> "$GITHUB_PATH"
+          binary=target/aarch64-unknown-linux-musl/release/spacedeck
+          test -x "$binary"
+          file -- "$binary"
+          sha256sum -- "$binary"
 
-      - name: the phone target builds a real binary
-        # The self-host's Cargo config names its native sccache and clang.
-        # Neither is present in cross's pinned image, so override host-only
-        # build settings at the command boundary.  The target linker comes
-        # from the image's target environment.
-        run: >-
-          cross build --config 'build.rustc-wrapper=""'
-          --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
-          --config 'target.x86_64-unknown-linux-gnu.rustflags=[]'
-          --release --locked -p spacedeck_cli --target aarch64-unknown-linux-musl
-          --target-dir "$SPACEDECK_CI_ROOT/cross/aarch64-unknown-linux-musl"
-
-      - name: install wasm-bindgen at the lockfile version
+      - name: Install wasm-bindgen
         run: bash .github/scripts/ci-gates.sh wasm-bindgen
 
-      - name: the browser cockpit bundles
+      - name: Build cockpit
         run: cargo run --locked -p spacedeck_dev -- build-cockpit

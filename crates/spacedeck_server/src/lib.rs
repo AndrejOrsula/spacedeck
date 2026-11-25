@@ -1,28 +1,19 @@
-//! The server faces: MCP over stdio, and the HTTP API the web cockpit uses.
+//! MCP over stdio and the HTTP API used by the web cockpit.
 //!
-//! The thesis this implements is that a coding agent is a fleet operator, and
-//! that its current best option — raw `ssh` strings through a shell tool — is
-//! stateless, token-hungry and unsafe. Everything here is a thin adapter over
-//! [`spacedeck::jobs::JobClient`] and the other core types; no behaviour is
-//! defined in this crate that the CLI does not also get.
+//! These adapters use [`spacedeck::jobs::JobClient`] and shared core types.
 //!
-//! # The rails, and why they are here rather than in the tools
+//! # Safety rules
 //!
-//! **Plan then confirm.** Every mutating tool returns a plan and a one-shot
-//! token unless it is given one. The check is [`spacedeck::plan`], shared with
-//! the CLI, so the rule cannot drift between faces.
+//! Mutating tools return a plan and one-shot token unless given one; the CLI
+//! shares the [`spacedeck::plan`] check.
 //!
-//! **No allowlist bypass.** The CLI has `--unsafe-any-host`; this face
-//! deliberately has no equivalent, and there is no argument that produces one.
-//! An agent operates on the inventory or on nothing.
+//! Tools operate only on inventory hosts; there is no unsafe-host bypass.
 //!
-//! **Caps lower, never raise.** A tool call may ask for a smaller
-//! `max_concurrent` than the configuration allows. It cannot ask for a larger
-//! one, however it phrases the request.
+//! A request may lower configured `max_concurrent`, never raise it.
 //!
-//! Interactive watch tools use the bounded registry in [`crate::watch`].
-//! Start captures sync or gang inputs through the shared approval rail;
-//! heartbeat, status and stop use the caller's private control identity.
+//! Interactive watches use the bounded [`crate::watch`] registry. Sync and
+//! gang starts use shared approval; heartbeat, status and stop use the caller's
+//! private control identity.
 
 pub mod answers;
 #[cfg(feature = "http")]

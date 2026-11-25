@@ -1,22 +1,10 @@
 //! The `spacedeck` binary, as a library.
 //!
-//! Machine-readable commands expose `--json` output using the core API's serde
-//! types. [`schema`] describes each command's output mode, including terminal
-//! handoffs and commands without a JSON result. No command prompts when stdout
-//! is not a terminal.
-//!
-//! # Why this is a library and not only a binary
-//!
-//! The generated CLI reference (`docs/reference/cli.md`) walks the *real*
-//! command line through [`clap::CommandFactory`], which needs [`Cli`] to be a
-//! reachable type. A binary crate exposes no types, so the only alternative
-//! would be scraping recursive `--help` text — a parser for output that was
-//! written to be read, not parsed. The library target is what buys the page its
-//! source of truth; `src/main.rs` is the thin shim that calls [`run`].
-//!
-//! Besides [`run`], [`Cli`] and the [`schema`], [`parse_from`] is public, so the
-//! documentation tests read an example exactly as the binary does. [`Cli`]'s fields are private, so the argument
-//! structs stay crate-internal even though clap builds a `Command` from them.
+//! [`run`] executes commands; [`Cli`] and [`parse_from`] expose the parser to
+//! callers and the generated CLI reference. Machine-readable output uses core
+//! serde types, and commands do not prompt when stdout is not a terminal.
+//! [`schema`] describes each command's output mode, including terminal handoffs
+//! and commands without a JSON result.
 
 mod args;
 mod completions;

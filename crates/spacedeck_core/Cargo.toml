@@ -13,9 +13,8 @@ categories.workspace = true
 
 [features]
 default = []
-# OS-dependent code — russh, tokio networking, process handling — lives behind
-# this feature, so the crate without it is wasm32-unknown-unknown-clean and can
-# still supply the model types a WASM frontend renders.
+# OS-dependent transport and process code stays out of the WASM-clean model
+# build.
 system = [
     "dep:jiff",
     "dep:tokio",
@@ -26,10 +25,8 @@ system = [
     "dep:hmac",
     "dep:rustix",
 ]
-# JSON Schema for the machine-readable contracts, for `spacedeck schema`. A
-# derive rather than a hand-written document, so the shape an agent validates
-# against is the serde type itself. Off by default: the browser build
-# renders these types and never describes them.
+# Derive JSON Schema from contract types for `spacedeck schema`; off for
+# the browser, which renders but does not describe them.
 schema = ["dep:schemars"]
 
 [dependencies]
@@ -48,12 +45,7 @@ sha2.workspace = true
 russh = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-# Job IDs, and gated because *minting* one needs randomness: `ulid` pulls
-# `rand` and then `getrandom`, which refuses to build for
-# wasm32-unknown-unknown without an explicitly chosen backend. Ungated, this one
-# unused dependency made the whole wasm-clean claim false — the CI job that
-# builds the core for wasm is what found it. A browser renders job IDs it
-# received as strings; it never mints one.
+# Only native code mints IDs; `ulid` pulls randomness unavailable on bare WASM.
 ulid = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -1,8 +1,6 @@
 name: Release
 
-# Tag pushes build and create a draft release.  A manual run is a harmless
-# rehearsal: it packages the same archives and uploads only workflow artifacts;
-# the publish job is restricted to a tag push below.
+# Manual runs upload rehearsal artifacts. Version tags also create a draft release.
 on:
   push:
     tags:
@@ -10,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version to rehearse, for example 0.2.0 (no release is created)"
+        description: "Version to rehearse (e.g. 0.2.0)"
         required: false
         default: "0.2.0"
         type: string
@@ -19,55 +17,43 @@ concurrency:
   group: "${{ github.workflow }} @ ${{ github.ref }}"
   cancel-in-progress: false
 
-# Build and artifact jobs only need to read the repository.  Write access exists
-# on the publish job alone, and that job cannot run from workflow_dispatch.
 permissions:
   contents: read
 
 env:
-  MSRV: "1.92"
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  # Native and WASM commands use the checked-out workspace target. Each build
-  # matrix target has a private cross-output directory below its job root.
   CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
 
 jobs:
   gate:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            suite: native
+            cache-key: linux-x64-native
+          - runner: ubuntu-24.04
+            suite: wasm
+            targets: wasm32-unknown-unknown
+            cache-key: linux-x64-wasm
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/ci-environment
-
-      - name: verify private Node for release verification
-        run: |
-          set -euo pipefail
-          test "$SPACEDECK_CI_TOOLS" = "$SPACEDECK_CI_ROOT/tools"
-          node_path="$SPACEDECK_CI_TOOLS/bin/node"
-          test "$SPACEDECK_VERIFY_NODE" = "$node_path"
-          test -f "$node_path"
-          test -x "$node_path"
-          test ! -L "$node_path"
-          test "$(command -v node)" = "$node_path"
-          node_version="$("$node_path" --version)"
-          case "$node_version" in
-            v24.*) ;;
-            *) echo "Expected Node 24 at $node_path, found $node_version" >&2; exit 1 ;;
-          esac
-          printf 'Private Node: %s (%s)\n' "$node_path" "$node_version"
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master @ 2026-11-15
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ env.MSRV }}
           components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
+          targets: ${{ matrix.targets }}
+          native-tests: ${{ matrix.suite == 'native' }}
+          cache-key: ${{ matrix.cache-key }}
 
-      - name: verify release version before validation or build
+      - name: Check release version
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -75,95 +61,64 @@ jobs:
           cargo metadata --locked --offline --no-deps --format-version 1 |
             python3 .github/scripts/check-release-version.py --version "$version"
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      # Keep release acceptance identical to push/PR acceptance.  This also
-      # installs and checks the exact wasm-bindgen CLI selected by Cargo.lock.
-      - name: run the common gate
-        run: bash .github/scripts/ci-gates.sh all
+      - name: Check ${{ matrix.suite }}
+        run: bash .github/scripts/ci-gates.sh ${{ matrix.suite }}
 
   build:
     needs: gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            cache-key: linux-x64-release-musl
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            cache-key: linux-arm64-release-musl
+
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/ci-environment
+      - uses: ./.github/actions/setup-rust
         with:
+          targets: ${{ matrix.target }}, wasm32-unknown-unknown
+          cache-key: ${{ matrix.cache-key }}
+          musl: true
           suffix: ${{ matrix.target }}
 
-      - name: verify private Node for release verification
+      - name: Check release version
         run: |
           set -euo pipefail
-          test "$SPACEDECK_CI_TOOLS" = "$SPACEDECK_CI_ROOT/tools"
-          node_path="$SPACEDECK_CI_TOOLS/bin/node"
-          test "$SPACEDECK_VERIFY_NODE" = "$node_path"
-          test -f "$node_path"
-          test -x "$node_path"
-          test ! -L "$node_path"
-          test "$(command -v node)" = "$node_path"
-          node_version="$("$node_path" --version)"
-          case "$node_version" in
-            v24.*) ;;
-            *) echo "Expected Node 24 at $node_path, found $node_version" >&2; exit 1 ;;
-          esac
-          printf 'Private Node: %s (%s)\n' "$node_path" "$node_version"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version="${RELEASE_TAG#v}"
+          cargo metadata --locked --offline --no-deps --format-version 1 |
+            python3 .github/scripts/check-release-version.py --version "$version"
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master @ 2026-11-15
-        with:
-          toolchain: ${{ env.MSRV }}
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-
-      - name: install cross at its pinned version
-        run: |
-          set -euo pipefail
-          expected=0.2.5
-          tool_root="$SPACEDECK_CI_TOOLS"
-          mkdir -p "$tool_root/bin"
-          if "$tool_root/bin/cross" --version 2>/dev/null | awk 'NR == 1 { print; exit }' | grep -Fqx "cross $expected"; then
-            echo "cross $expected"
-          else
-            cargo install cross --root "$tool_root" --locked --version "$expected" --force
-          fi
-          printf '%s\n' "$tool_root/bin" >> "$GITHUB_PATH"
-
-      - name: install wasm-bindgen at the lockfile version
+      - name: Install wasm-bindgen
         run: bash .github/scripts/ci-gates.sh wasm-bindgen
 
-      - name: build the cockpit
+      - name: Build cockpit
         run: cargo run --locked -p spacedeck_dev -- build-cockpit --out cockpit
 
-      - name: build the release binary
-        # The self-host's Cargo config names its native sccache and clang.
-        # Neither is present in cross's pinned image, so override host-only
-        # build settings at the command boundary.  The target linker comes
-        # from the image's target environment.
-        run: >-
-          cross build --config 'build.rustc-wrapper=""'
-          --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
-          --config 'target.x86_64-unknown-linux-gnu.rustflags=[]'
-          --release --locked -p spacedeck_cli --target ${{ matrix.target }}
-          --target-dir "$SPACEDECK_CI_ROOT/cross/${{ matrix.target }}"
-
-      - name: package and verify the rehearsal artifact
+      - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          CROSS_TARGET_DIR="$SPACEDECK_CI_ROOT/cross/$TARGET"
+          cargo build --release --locked -p spacedeck_cli --target "$TARGET" \
+            --target-dir "$SPACEDECK_CI_ROOT/musl/$TARGET"
+
+      - name: Package and verify archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          MUSL_TARGET_DIR="$SPACEDECK_CI_ROOT/musl/$TARGET"
           version="${RELEASE_TAG#v}"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "invalid release version: $version" >&2
@@ -172,7 +127,7 @@ jobs:
           staging="spacedeck-${version}-${TARGET}"
           archive="${staging}.tar.gz"
           umask 022
-          test -x "$CROSS_TARGET_DIR/${TARGET}/release/spacedeck"
+          test -x "$MUSL_TARGET_DIR/${TARGET}/release/spacedeck"
           test -s cockpit/cockpit.js
           test -s cockpit/cockpit_bg.wasm
           webpki_license="$(
@@ -181,7 +136,7 @@ jobs:
           )"
           test -s "$webpki_license"
           mkdir "$staging"
-          cp "$CROSS_TARGET_DIR/${TARGET}/release/spacedeck" "$staging/"
+          cp "$MUSL_TARGET_DIR/${TARGET}/release/spacedeck" "$staging/"
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$GITHUB_SHA"
           repository="$(
@@ -202,16 +157,11 @@ jobs:
           sha256sum "$archive" > "${archive}.sha256"
 
           python3 -B .github/scripts/check-release-artifacts.py . --expected-count 1
-
-          native=()
-          if [[ "$TARGET" == x86_64-unknown-linux-musl ]]; then
-            native=(--run-native)
-          fi
           python3 -B .github/scripts/verify-release.py \
             --archive "$archive" --checksum "${archive}.sha256" \
             --target "$TARGET" --repository "$repository" \
             --revision "$revision" --version "$version" \
-            --evidence "${staging}.verification.json" "${native[@]}"
+            --evidence "${staging}.verification.json" --run-native
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -224,8 +174,6 @@ jobs:
 
   publish:
     needs: build
-    # A release is created only by a pushed version tag.  Manual dispatch is
-    # intentionally unable to reach this job, even when run on a tag ref.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -237,21 +185,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/ci-environment
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: verify downloaded archives before release creation
-        run: |
-          set -euo pipefail
-          python3 -B .github/scripts/check-release-artifacts.py artifacts
+      - name: Verify downloaded archives
+        run: python3 -B .github/scripts/check-release-artifacts.py artifacts
 
-      # The notes come from the hand-written changelog.  A draft is the last
-      # review point before an operator publishes it.
-      - name: create the draft release
+      - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

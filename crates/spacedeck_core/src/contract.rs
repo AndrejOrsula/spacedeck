@@ -293,17 +293,9 @@ impl Summary {
 
 /// A machine-readable classification of a refusal.
 ///
-/// The exit code classifies the fan-out and nothing else, so an agent deciding
-/// what to do about a refusal had only the English sentence to go on — and a
-/// sentence is not an interface: "host \"sprak1\" is not in the inventory (did
-/// you mean \"queue1\"?)" and "the host set matched no hosts" call for
-/// different actions and differ only in prose. The MCP face sends one in an
-/// error's `data`, the HTTP face as `code` in the failure envelope, and the
-/// command line's `--json` error envelope as `code` whenever the failing
-/// operation named one; a failure written only for a person carries
-/// the sentence alone rather than a guessed classification.
-///
-/// The wire form is the variant name in `snake_case`, which a test pins.
+/// Carried in MCP error data, HTTP failure envelopes, and CLI `--json` error
+/// envelopes when the operation provides a classification. Human-only
+/// errors may omit it. Wire names use `snake_case`.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -318,12 +310,9 @@ pub enum ErrorCode {
     TooManyHosts,
     /// A host in the set is tagged `no-exec` and the verb runs something.
     NoExec,
-    /// Nothing in the resolved set may take the work now: every host was kept
-    /// out by a weekday reservation, a closed inventory window,
-    /// or by placement, and nothing ran.
+    /// No resolved host could take the work; nothing ran.
     NoEligibleHost,
-    /// A host is not the machine its inventory entry describes: the probe
-    /// contradicted its `machine_id` or `hostname` expectation, and
+    /// A probe contradicted the host's configured `machine_id` or `hostname`;
     /// nothing ran there.
     IdentityMismatch,
     /// The host-set expression does not parse, or names a host outside the
@@ -337,15 +326,16 @@ pub enum ErrorCode {
     PlanRequired,
     /// The plan token was unknown, spent, expired, or minted for another call.
     PlanRefused,
-    /// What was asked for is not there: a job, a manifest, a profile, a
-    /// session. The caller's error on every face — MCP `invalid_params`,
-    /// HTTP 404, command-line exit 2 — because nothing ran on its behalf.
+    /// The requested job, manifest, profile, or session does not exist.
     NotFound,
     /// A host could not be reached, or the command could not be run on it.
-    /// Retryable when the transport says so — MCP `internal_error` with
-    /// `retryable` in `data`, or an `isError` result for a listing no host
-    /// answered; HTTP 503, beside the row for a ping; command-line exit 3 (or
-    /// 1 when some hosts answered).
+    /// MCP reports `internal_error` with retryability or an `isError` listing
+    /// when no host answers. HTTP uses 503 or a per-host ping result. The CLI
+    /// exits 3 if no host answers and 1 on partial failure in other fan-outs.
+    /// `jobs` and `sessions` listings exit 0 when any host answers; remaining
+    /// unreachable hosts stay in `summary.unreachable`. `jobs` also names each
+    /// host it could not poll in an `unreachable` array of `host`, `error` and
+    /// `retryable` rows.
     Unreachable,
     /// Something went wrong that is not the caller's fault, including a host
     /// that answered with malformed pane data.
@@ -380,11 +370,6 @@ impl FromStr for ErrorCode {
     type Err = ();
 
     /// Reads a code back from its wire form.
-    ///
-    /// The inverse of [`ErrorCode::as_str`], for a face that receives a
-    /// refusal as text — the HTTP face wraps the MCP face's tools, so a code
-    /// that crossed that boundary as a string has to survive the crossing
-    /// rather than flatten to "something went wrong".
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         [
             Self::UnknownHost,

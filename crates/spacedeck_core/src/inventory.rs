@@ -1,9 +1,7 @@
-//! The inventory: what the fleet is, and what each host may be asked to do.
+//! Fleet hosts, their capabilities and permitted operations.
 //!
-//! The inventory is also the allowlist (03, security model), so a host that is
-//! not described here cannot be operated on without an explicit override. That
-//! is why `config init` imports `~/.ssh/config` as *proposals* rather than
-//! grants: an uncurated import would put `github.com` inside `@all`.
+//! It is also the allowlist: unlisted hosts require an explicit override.
+//! `config init` imports SSH hosts as proposals, not grants.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -289,10 +287,8 @@ pub struct Defaults {
     pub connect_timeout: Duration,
     /// How long the SSH handshake may take after the dial succeeded.
     ///
-    /// Its own bound because a loaded machine accepts instantly and then takes
-    /// its time over key exchange. Sharing `connect_timeout` made a busy host
-    /// report as unreachable, and the memo then held that verdict for three
-    /// times the timeout.
+    /// Separate from the TCP dial timeout: a busy host can accept the
+    /// connection before key exchange finishes.
     #[serde(default = "default_handshake_timeout", with = "duration_str")]
     pub handshake_timeout: Duration,
     /// How long a remote command may run; zero means unlimited.
@@ -304,50 +300,22 @@ pub struct Defaults {
     /// How long one host's telemetry probe may take before that host is
     /// reported unreachable with the reason; zero means unlimited.
     ///
-    /// Every face that samples the fleet — `status`, `gpus`, the served fleet
-    /// and event stream, `fleet_status`, placement preferences — waits on its
-    /// slowest host, and a GPU whose driver has faulted hangs `nvidia-smi` with
-    /// no end: without a bound the sweep, and every caller queued behind the
-    /// same host, hung with it. This client-side deadline is what
-    /// keeps those faces responsive. On the target the GPU tool is also sent
-    /// TERM at the same bound, and KILL after a grace where `timeout -k` is
-    /// understood, when the target's `timeout` runs the plain `timeout N`
-    /// spelling, so a slow tool does not collect one process per sweep. A
-    /// driver fault that leaves the tool in uninterruptible kernel sleep
-    /// survives both signals, so that bound cannot promise that no stuck
-    /// process accumulates.
-    ///
-    /// The bound covers the whole exec, and on a host with no pooled session
-    /// that includes the connection. `config check` measures the deadline
-    /// against one formula: `connect_timeout` plus `handshake_timeout` — the
-    /// dial and the key exchange, 25 s by default — doubled when a host's SSH
-    /// configuration names a `ProxyJump`, because a cold path through a
-    /// bastion dials and exchanges keys twice (50 s by default). It warns when
-    /// the deadline is below that, so the 60 s default never warns, and it
-    /// leaves the probe itself, well under a second on a healthy machine, the
-    /// rest. Authentication is not in the formula: it is normally quick and
-    /// has its own `handshake_timeout` bound, so a host that is slow to
-    /// authenticate on top of a slow dial and key exchange can still exceed
-    /// the deadline without a warning. Such a host reads as unreachable until
-    /// its session is pooled, after which a sweep pays none of the
-    /// connection; raise this with those bounds, or set zero for no bound. The
-    /// verdict is cached for `sampler_ttl` like any other unreachable sample,
-    /// so repeated refreshes do not each pay the whole wait again. The same
-    /// bound applies to each host's session listing and pane read
-    /// (`sessions`, `peek`, `watch-session`, `attach`), so a host whose
-    /// multiplexer never answers reads as unreachable rather than holding
-    /// the face.
+    /// The deadline covers each telemetry, session-list and pane-read request,
+    /// so one slow host cannot hold the whole face. A cold SSH
+    /// connection also spends `connect_timeout` plus `handshake_timeout`, or
+    /// twice that through a `ProxyJump`; `config check` warns when this
+    /// deadline is shorter. Authentication may still push a probe past that
+    /// estimate. The target tool gets TERM at the bound and KILL after a grace
+    /// period when `timeout -k` is supported; uninterruptible kernel sleep can
+    /// survive both. Unreachable results are cached for `sampler_ttl`; raise
+    /// the timeout for slow hosts or set it to zero for no deadline.
     #[serde(default = "default_telemetry_timeout", with = "duration_str")]
     pub telemetry_timeout: Duration,
     /// Samples kept per host in the telemetry ring under the state directory.
     ///
-    /// Every fresh probe — a `status` or `gpus` call, the cockpit's refresh,
-    /// a placement preference's sample — appends one point per host, and the
-    /// ring keeps the last this many. There is no daemon, so the window is
-    /// as dense as those calls make it; `gpus --idle` says how many samples
-    /// it judged from. The default of 288 spans a day only at one probe per
-    /// host every five minutes; frequent probing, such as an open cockpit,
-    /// spans far less. Zero keeps nothing.
+    /// Fresh probes append samples; `gpus --idle` reports how many it used.
+    /// With no daemon, the time window depends on probe frequency. The default
+    /// 288 spans one day at five-minute intervals; zero disables retention.
     #[serde(default = "default_ring_samples")]
     pub ring_samples: u32,
     /// Environment variable names lifted from the client environment into job
@@ -358,20 +326,10 @@ pub struct Defaults {
     pub env_passthrough: Vec<String>,
     /// Days a finished job's directory is kept on the target. Zero never prunes.
     ///
-    /// The architecture promises that "job dirs older than a retention window are
-    /// garbage-collected on next contact", and for a long time there was no
-    /// window and no collection: every target accumulated every job it had ever
-    /// run, logs and all — and each directory holds the mode-0600 `env` file,
-    /// so a forwarded secret sat at rest indefinitely on every machine.
-    ///
-    /// Collection happens on `submit` and on `jobs`. Submit alone was not
-    /// enough: a fleet nobody submits to any more is precisely the one where
-    /// directories sit untouched, which is the case the window exists for. Not
-    /// on the drain's own poll loop, which runs every few seconds and would pay
-    /// for a sweep each time.
-    ///
-    /// Whole days because the check is `find -mtime`, which is POSIX where
-    /// `-mmin` is not.
+    /// Pruning runs on `submit` and `jobs`, not on every drain poll. Job
+    /// directories include the mode-0600 `env` file; choose a retention period
+    /// that limits how long forwarded secrets remain at rest. Whole days match
+    /// portable `find -mtime` behavior.
     #[serde(default = "default_job_retention_days")]
     pub job_retention_days: u32,
     /// Fleet-wide base directory for job state, overriding `~/.local/state`.

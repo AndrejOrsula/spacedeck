@@ -22,11 +22,8 @@ pub struct SessionsArgs {
 
     /// Include sessions that have already exited.
     ///
-    /// zellij keeps an exited session listed so it can be resurrected, and
-    /// they accumulate: on the reference fleet 151 of 154 rows were dead ones,
-    /// which buries the two a person is actually looking for. `jobs` already
-    /// answers about the running fleet and names `--all` for the rest; this is
-    /// the same bargain.
+    /// Exited sessions remain listed by zellij and can accumulate. Use `--all`
+    /// to include them, as with `jobs`.
     #[arg(long)]
     pub all: bool,
 }

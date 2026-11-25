@@ -1,10 +1,5 @@
-//! The transport seam: how a rendered command reaches a host.
-//!
-//! This is a trait rather than a concrete SSH client for two reasons. The
-//! stated one is testing: every implementation inherits one identical
-//! conformance suite, so an in-process mock is the fast path and a real sshd
-//! passing the same suite unchanged is the proof. The unstated one is that the
-//! fan-out engine above it should not know what SSH is.
+//! Transport trait for sending rendered commands to hosts. Implementations
+//! share one conformance suite, and the fan-out engine remains transport-agnostic.
 
 use std::future::Future;
 use std::pin::Pin;
