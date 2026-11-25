@@ -29,7 +29,7 @@ categories = ["command-line-utilities"]
 # crates that want `system` name it.
 spacedeck = { path = "crates/spacedeck", version = "0.2.0", default-features = false }
 spacedeck_core = { path = "crates/spacedeck_core", version = "0.2.0" }
-spacedeck_server = { path = "crates/spacedeck_server", version = "0.2.0" }
+spacedeck_server = { path = "crates/spacedeck_server", version = "0.2.0", default-features = false }
 # Default features off for the same reason as `spacedeck` and `ratatui`: a
 # member cannot disable an inherited dependency's defaults, and the browser
 # build needs `native` gone.
@@ -39,74 +39,75 @@ spacedeck_tui = { path = "crates/spacedeck_tui", version = "0.2.0", default-feat
 # it. `deny.toml` allows exactly that wildcard (`allow-wildcard-paths`).
 spacedeck_test_support = { path = "crates/spacedeck_test_support" }
 
-axum = { version = "0.8", features = ["ws"] }
-base64 = { version = "0.23", default-features = false, features = ["std"] }
-clap = { version = "4.6", features = ["derive", "wrap_help"] }
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
 # Static completion scripts only. The dynamic engine is behind
 # `unstable-dynamic`, and an unstable API is not what a release should rest on
 # for a convenience; the parts a person cannot remember — host sets and sync
 # profile names — are completed by a hand-written overlay that asks the binary,
 # which stays correct as the inventory changes rather than as the crate does.
-clap_complete = "4.6"
+clap_complete = "4.6.12"
 # ratatui-core's layout cache uses `critical_section`, which has no
 # implementation on a bare wasm32 target — the browser build links with three
 # undefined symbols and no hint about where they came from. The `std` feature
 # supplies one. Ratzilla carries the same line for its own tests.
-critical-section = { version = "1.2", features = ["std"] }
-crossterm = "0.29"
-futures = "0.3"
-hmac = "0.13"
-sha2 = "0.11"
-sigpipe = "0.1"
+critical-section = { version = "1.2.0", features = ["std"] }
+futures = "0.3.34"
+hmac = "0.13.0"
+# Window and Reservation expose Jiff 0.2 types in the public Rust API.
+jiff = "0.2.46"
+sha2 = "0.11.1"
+sigpipe = "0.1.3"
 # Watch mode for sync profiles. Replaces the fswatch/inotifywait pair the
 # current shell scripts use — two tools, two spellings, neither portable.
-notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }
 # Default features off for the same reason as `spacedeck`: the crossterm
 # backend is a default, and a WASM cockpit has no terminal to drive.
-ratatui = { version = "0.30", default-features = false }
-ratzilla = "0.3"
+ratatui = { version = "0.30.2", default-features = false }
+ratzilla = "0.3.1"
 # Display width for cutting table cells; already in ratatui's graph.
-unicode-width = "0.2"
+unicode-width = "0.2.3"
 # Grapheme boundaries, so that cut never splits a flag or an emoji sequence;
 # already in ratatui's graph.
-unicode-segmentation = "1.13"
+unicode-segmentation = "1.13.3"
 # The cockpit's remote data source. Default features off because they pull a
 # native TLS stack that does not exist under wasm32, where the same code has to
 # compile against the browser's fetch instead.
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
-rmcp = { version = "3.2", default-features = false }
-russh = "0.65.1"
-rustix = { version = "1.1.4", default-features = false, features = ["process", "system"] }
-schemars = "1.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+rmcp = { version = "3.11.0", default-features = false }
+russh = "0.65.4"
+rustix = { version = "1.1.6", default-features = false, features = ["process", "system"] }
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 # Source parsing for the generated reference pages. A `#[error("…")]` message is
 # a compile-time attribute template — `Display` renders it, nothing recovers it —
 # so the error catalog reads the enums rather than reflecting over them. `visit`
 # is for the environment generator: an `env::var` call sits inside a function
 # body, so collecting call sites means walking expressions, not items.
-syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }
-thiserror = "2.0"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-wasm-bindgen-test = "0.3"
-web-sys = "0.3"
+syn = { version = "3.0.10", features = ["full", "extra-traits", "visit"] }
+thiserror = "2.0.21"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+wasm-bindgen-test = "0.3.80"
+web-sys = "0.3.107"
 # `serve` drives hyper's HTTP/1 connection itself rather than through
 # `axum::serve`, which sets no header-read timer and has no per-connection
 # shutdown hook. Both are already in the graph through axum with these
 # features; naming them directly is what lets the listener set the timer.
-hyper = { version = "1.11", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "0.1.20", default-features = false, features = ["tokio", "service"] }
-tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["fs", "set-header", "trace"] }
-tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process", "signal"] }
+hyper = { version = "1.13.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "service"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["fs", "set-header", "trace"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process", "signal"] }
 # `serve` prints the cockpit's URL as a QR code, so the phone installs the PWA
 # without typing a tailnet address. Default features off: the image and SVG
 # renderers pull dependencies a terminal never uses.
-qrcode = { version = "0.14", default-features = false }
-toml = "1.1"
-tracing = "0.1"
-ulid = "3.0"
+qrcode = { version = "0.15.0", default-features = false }
+toml = "1.2.2"
+tracing = "0.1.44"
+ulid = "3.0.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

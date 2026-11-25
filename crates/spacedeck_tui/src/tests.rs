@@ -121,7 +121,7 @@ mod placement_tests {
 
 #[cfg(all(test, feature = "native"))]
 mod key_tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use crate::app::Key;
 
@@ -243,7 +243,7 @@ use crate::ops::WatchStartAnswer;
 use crate::ops::WatchStartRequest;
 use crate::ops::WatchStatus;
 use crate::view;
-use crossterm::event;
+use ratatui::crossterm::event;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Cell;
 use spacedeck::contract::HostResult;
@@ -538,7 +538,7 @@ use tokio::time;
     /// release is not a key.
     #[tokio::test]
     async fn ctrl_c_abandons_a_mutation_and_revokes_its_approval_before_it_quits() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
         let ops = ForegroundOps {
             canned: CannedOps::default(),
@@ -654,7 +654,7 @@ use tokio::time;
     /// run view to its next field, and the loop goes on to the next key.
     #[tokio::test]
     async fn the_event_loop_switches_the_run_field_on_ctrl_t() {
-        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
         let ops = CannedOps::default();
         let mut app = App::new(Vec::new());
@@ -682,7 +682,7 @@ use tokio::time;
     /// ends on `q`, on a hangup, and with the error of a failed read.
     #[tokio::test]
     async fn the_event_loop_reads_scripted_keys_until_it_is_told_to_stop() {
-        use crossterm::event::KeyCode;
+        use ratatui::crossterm::event::KeyCode;
 
         let ops = CannedOps::default();
         let mut app = App::new(Vec::new());
@@ -2987,10 +2987,10 @@ mod terminal_lifecycle_tests {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
 use crate::runtime as spacedeck_tui_runtime;
-use crossterm::cursor::Hide;
-use crossterm::event;
-use crossterm::terminal;
-use crossterm::terminal::EnterAlternateScreen;
+use ratatui::crossterm::cursor::Hide;
+use ratatui::crossterm::event;
+use ratatui::crossterm::terminal;
+use ratatui::crossterm::terminal::EnterAlternateScreen;
 use rustix::fs as rustix_fs;
 use spacedeck::inventory;
 use spacedeck::telemetry::HostSample;
@@ -3111,7 +3111,7 @@ use tokio::time as tokio_time;
             "setup-error" => {
                 let entered = TerminalGuard::enter_with(|| {
                     raw_on();
-                    crossterm::execute!(
+                    ratatui::crossterm::execute!(
                         io::stdout(),
                         EnterAlternateScreen
                     )?;
@@ -3122,7 +3122,7 @@ use tokio::time as tokio_time;
             "panic" | "panic-unguarded" => {
                 let guard = TerminalGuard::enter().unwrap();
                 raw_on();
-                crossterm::execute!(io::stdout(), Hide).unwrap();
+                ratatui::crossterm::execute!(io::stdout(), Hide).unwrap();
                 if mode == "panic-unguarded" {
                     // Nothing unwinds past the guard, as under `panic =
                     // "abort"` or in a thread that never reaches it: only the
@@ -3657,7 +3657,7 @@ mod effect_tests {
     use crate::{
         Effect, ExecTarget, Key, Placement, RequestAccess, RequestCompletion, RequestKind, View,
     };
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use spacedeck::contract::Summary;
     use spacedeck::session::Backend;
     use spacedeck::telemetry::HostSample;

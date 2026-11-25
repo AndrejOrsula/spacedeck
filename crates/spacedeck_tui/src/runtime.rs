@@ -95,29 +95,29 @@ use crate::ops::WatchStopped;
 #[cfg(feature = "native")]
 use base64::engine::general_purpose;
 #[cfg(feature = "native")]
-use crossterm::cursor::Show;
-#[cfg(feature = "native")]
-use crossterm::event;
-#[cfg(feature = "native")]
-use crossterm::event::Event;
-#[cfg(feature = "native")]
-use crossterm::event::KeyCode;
-#[cfg(feature = "native")]
-use crossterm::event::KeyEvent;
-#[cfg(feature = "native")]
-use crossterm::event::KeyEventKind;
-#[cfg(feature = "native")]
-use crossterm::event::KeyModifiers;
-#[cfg(feature = "native")]
-use crossterm::execute;
-#[cfg(feature = "native")]
-use crossterm::terminal;
-#[cfg(feature = "native")]
-use crossterm::terminal::EnterAlternateScreen;
-#[cfg(feature = "native")]
-use crossterm::terminal::LeaveAlternateScreen;
-#[cfg(feature = "native")]
 use ratatui::backend::CrosstermBackend;
+#[cfg(feature = "native")]
+use ratatui::crossterm::cursor::Show;
+#[cfg(feature = "native")]
+use ratatui::crossterm::event;
+#[cfg(feature = "native")]
+use ratatui::crossterm::event::Event;
+#[cfg(feature = "native")]
+use ratatui::crossterm::event::KeyCode;
+#[cfg(feature = "native")]
+use ratatui::crossterm::event::KeyEvent;
+#[cfg(feature = "native")]
+use ratatui::crossterm::event::KeyEventKind;
+#[cfg(feature = "native")]
+use ratatui::crossterm::event::KeyModifiers;
+#[cfg(feature = "native")]
+use ratatui::crossterm::execute;
+#[cfg(feature = "native")]
+use ratatui::crossterm::terminal;
+#[cfg(feature = "native")]
+use ratatui::crossterm::terminal::EnterAlternateScreen;
+#[cfg(feature = "native")]
+use ratatui::crossterm::terminal::LeaveAlternateScreen;
 #[cfg(feature = "native")]
 use spacedeck::audit::AuditLog;
 #[cfg(feature = "native")]

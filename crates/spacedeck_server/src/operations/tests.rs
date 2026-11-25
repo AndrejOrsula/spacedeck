@@ -4,7 +4,9 @@ mod coordinated_run_tests {
     use super::super::{DrainWarnings, Spacedeck};
     use crate::state;
     use crate::state::FaceErrorKind;
+    #[cfg(feature = "mcp")]
     use rmcp::model;
+    #[cfg(feature = "mcp")]
     use serde_json::json;
     use spacedeck::gang::{GangPlan, OnWorkerExit, Placement};
     use spacedeck::job::{JobId, JobStatus};
@@ -254,15 +256,19 @@ mod coordinated_run_tests {
         assert_eq!(data["host"], "authority.example");
         assert_eq!(data["retryable"], false);
 
-        let rpc = rmcp::ErrorData::from(error);
-        assert_eq!(rpc.code, model::ErrorCode::INTERNAL_ERROR);
-        let rpc_data = rpc.data.expect("typed failure details in the RPC envelope");
-        assert_eq!(rpc_data["code"], json!(contract::ErrorCode::Unreachable));
-        assert_eq!(rpc_data["host"], "authority.example");
-        assert_eq!(rpc_data["retryable"], false);
-        assert!(rpc.message.contains("rank 0 on worker.example"));
+        #[cfg(feature = "mcp")]
+        {
+            let rpc = rmcp::ErrorData::from(error);
+            assert_eq!(rpc.code, model::ErrorCode::INTERNAL_ERROR);
+            let rpc_data = rpc.data.expect("typed failure details in the RPC envelope");
+            assert_eq!(rpc_data["code"], json!(contract::ErrorCode::Unreachable));
+            assert_eq!(rpc_data["host"], "authority.example");
+            assert_eq!(rpc_data["retryable"], false);
+            assert!(rpc.message.contains("rank 0 on worker.example"));
+        }
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn strict_submit_job_failures_are_rpc_internal_errors_with_details() {
         let direct =
@@ -314,9 +320,12 @@ mod coordinated_run_tests {
         });
         assert_eq!(conflict.code, contract::ErrorCode::InvalidArguments);
         assert_eq!(conflict.kind, FaceErrorKind::Refused);
-        let rpc = rmcp::ErrorData::from(conflict);
-        assert_eq!(rpc.code, model::ErrorCode::INVALID_PARAMS);
-        assert!(rpc.data.unwrap().get("retryable").is_none());
+        #[cfg(feature = "mcp")]
+        {
+            let rpc = rmcp::ErrorData::from(conflict);
+            assert_eq!(rpc.code, model::ErrorCode::INVALID_PARAMS);
+            assert!(rpc.data.unwrap().get("retryable").is_none());
+        }
     }
 
     /// A submit refused over its run selection says which rule refused it,

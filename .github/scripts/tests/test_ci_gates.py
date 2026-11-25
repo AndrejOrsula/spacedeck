@@ -183,7 +183,7 @@ directory="$4"
 case "${archive##*/}" in
     firefox-*)
         mkdir -p "$directory/firefox"
-        printf '#!/usr/bin/env bash\necho "Mozilla Firefox 155.0.1"\n' > "$directory/firefox/firefox"
+        printf '#!/usr/bin/env bash\necho "Mozilla Firefox 161.0"\n' > "$directory/firefox/firefox"
         chmod +x "$directory/firefox/firefox"
         ;;
     *)
@@ -208,8 +208,8 @@ def running(pid: int) -> bool:
 BROWSER_PINS = {
     "x86_64": (
         (
-            "https://ftp.mozilla.org/pub/firefox/releases/155.0.1/linux-x86_64/en-US/firefox-155.0.1.tar.xz",
-            "642ab731354a5ca790b894d4556dfb5028c61d0c24eb10d10e10a111a69c89bf",
+            "https://ftp.mozilla.org/pub/firefox/releases/161.0/linux-x86_64/en-US/firefox-161.0.tar.xz",
+            "3e9b1e5132d7b53b1ad968c7300281e90e6a0ef57d0656b1516202d686d25733",
         ),
         (
             "https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-linux64.tar.gz",
@@ -218,8 +218,8 @@ BROWSER_PINS = {
     ),
     "aarch64": (
         (
-            "https://ftp.mozilla.org/pub/firefox/releases/155.0.1/linux-aarch64/en-US/firefox-155.0.1.tar.xz",
-            "4130e5d8c015c043b3f5309cad9fb1b305f9a41949db04e7d12bf6961d464385",
+            "https://ftp.mozilla.org/pub/firefox/releases/161.0/linux-aarch64/en-US/firefox-161.0.tar.xz",
+            "b3c2992292efc4a2f7ab6abe2de0ba6e15a482d41813e469c255a2528cacf10a",
         ),
         (
             "https://github.com/mozilla/geckodriver/releases/download/v0.37.1/geckodriver-v0.37.1-linux-aarch64.tar.gz",
@@ -259,7 +259,7 @@ class CiGatesTests(unittest.TestCase):
                         self.assertNotIn("call=deny --all-features check", calls)
                         self.assertIn("git-call=diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904", calls)
                         self.assertNotIn("git-call=diff --check", calls)
-                        self.assertIn("cargo-audit: 0.22.2", result.stdout)
+                        self.assertIn("cargo-audit: 0.23.0", result.stdout)
                         self.assertIn("cargo-machete: 0.9.2", result.stdout)
                 finally:
                     self.cleanup_fixture(temporary, root)
@@ -295,8 +295,8 @@ class CiGatesTests(unittest.TestCase):
             fake_bin,
             {
                 "cargo": FAKE_CARGO,
-                "cargo-deny": version_stub("cargo-deny 0.20.2"),
-                "cargo-audit": version_stub("cargo-audit 0.22.2"),
+                "cargo-deny": version_stub("cargo-deny 0.21.0"),
+                "cargo-audit": version_stub("cargo-audit 0.23.0"),
                 "cargo-machete": version_stub("0.9.2"),
                 # The service-worker test runs the real sw.js; the fixture
                 # tree has none, so node is stubbed like every other tool.

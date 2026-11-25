@@ -4,20 +4,14 @@
 # deny.toml's, with the same reasons; anything else fails the native gate.
 [advisories]
 ignore = [
-    # RUSTSEC-2023-0071 (rsa, Marvin timing side channel): no fixed version
-    # exists. spacedeck is an SSH client that tries ed25519 first; the RSA
-    # fallback stays supported. Re-judge when rsa ships a constant-time
-    # implementation, or when the fleet is known to be ed25519-only.
-    "RUSTSEC-2023-0071",
     # RUSTSEC-2026-0253 (lru 0.16.4, unsound `pop()`): reached only through
     # ratzilla -> beamterm in the wasm cockpit, which never calls `pop()`, and
     # wasm aborts rather than unwinding. Re-judge when the renderer's locked
     # dependency reaches lru >= 0.18.2, or its target, panic strategy or cache
     # call paths change.
     "RUSTSEC-2026-0253",
-    # RUSTSEC-2026-0543 (chrono, unmaintained; no vulnerability): required
-    # unconditionally by rmcp, the MCP SDK, on every target. Re-judge when
-    # rmcp drops or replaces chrono, or when an advisory names a
-    # vulnerability in it.
+    # RUSTSEC-2026-0543 (chrono, unmaintained): rmcp requires it and
+    # enables schemars' chrono support. russh-util also declares it for
+    # wasm32. Recheck both upstream paths and any new vulnerability.
     "RUSTSEC-2026-0543",
 ]

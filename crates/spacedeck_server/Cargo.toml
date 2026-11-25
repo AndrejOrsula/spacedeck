@@ -62,12 +62,11 @@ tower-http = { workspace = true, optional = true }
 # `serve` raises its open-file soft limit and fits its connection cap under it;
 # a safe `getrlimit`/`setrlimit` is what `unsafe_code = "forbid"`
 # allows. Already locked through crossterm, so this adds no crate to the build.
-rustix = { version = "1.1", optional = true, default-features = false, features = ["std", "process"] }
+rustix = { version = "1.1.6", optional = true, default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
 spacedeck_test_support.workspace = true
-http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1.5"
 # The stdio test speaks to the server as a client over an in-memory pipe, so
 # what a client declared at `initialize` can be seen in the audit record. The
 # streamable-HTTP test drives `/mcp` the way an agent on another machine
@@ -88,8 +87,7 @@ tokio = { workspace = true, features = [
 ] }
 # The event stream is a WebSocket, and its token check is the one thing on that
 # route that must not be taken on trust: a client is needed to test it.
-tokio-tungstenite = "0.30"
-futures = { workspace = true }
+tokio-tungstenite = "0.30.0"
 
 [lints]
 workspace = true

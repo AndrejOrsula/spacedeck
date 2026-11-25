@@ -35,26 +35,8 @@ spacedeck_cli = { path = "../spacedeck_cli", version = "0.2.0" }
 # `system` feature is not wanted here.
 spacedeck = { workspace = true }
 
-# The MCP reference asks the tool router what it advertises, which is the same
-# list the server answers `tools/list` from. Only the `mcp` feature is asked
-# for, because that is all this crate uses.
-#
-# It does not keep axum out of the build, and the comment here used to claim it
-# did: `spacedeck_cli` is a dependency of this crate — the CLI reference walks
-# its `CommandFactory` — and it takes `spacedeck_server` with default features,
-# so the HTTP face arrives that way regardless. Feature unification would merge
-# the two in a workspace build even if it did not. The narrow list says what
-# this crate uses; it is not an exclusion.
-#
-# A path dependency rather than `workspace = true`, because `default-features`
-# is *ignored* on an inherited dependency whose workspace entry does not set it.
-# Cargo says so out loud and calls it a future hard error, and it was saying so
-# on every build of this crate. The version requirement is here for the same
-# reason as `spacedeck_cli`'s above: a path-only dependency is a wildcard and
-# `cargo deny` refuses those.
-spacedeck_server = { path = "../spacedeck_server", version = "0.2.0", default-features = false, features = [
-    "mcp",
-] }
+# The MCP reference reads the same tool router as `tools/list`.
+spacedeck_server = { workspace = true, features = ["mcp"] }
 # Reading the `schemars`-derived argument schemas out of that manifest.
 rmcp = { workspace = true }
 serde_json = { workspace = true }

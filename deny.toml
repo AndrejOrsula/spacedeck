@@ -23,49 +23,14 @@ all-features = true
 
 [advisories]
 version = 2
+# Preserve the former all-graph policy across cargo-deny versions. In 0.22.0,
+# the default changed to workspace-direct dependencies only.
+unmaintained = "all"
 yanked = "deny"
 # No blanket ignores. An advisory that genuinely does not apply gets an entry
 # here with the reason and a date, so the next reader can re-judge it rather
 # than inherit a decision nobody remembers making.
 ignore = [
-    # RUSTSEC-2023-0071 — the Marvin timing attack on the `rsa` crate, reached
-    # through russh's `rsa` feature. There is no patched version: upstream's own
-    # advisory says "no safe upgrade is available".
-    #
-    # What it means here, precisely. spacedeck is an SSH *client*, so the RSA
-    # operation whose timing leaks is a signature made with the operator's own
-    # private key, and the party positioned to measure it is the server being
-    # authenticated to. On a fleet of machines the operator controls that is a
-    # bad trade to worry about; on a shared university login node — which this
-    # inventory has — the host's operator is a different person.
-    #
-    # The mitigation is a key type, not a patch: an ed25519 key never touches
-    # this code path. The alternative, dropping russh's `rsa` feature, silently
-    # breaks authentication for anyone whose key is RSA, which is a decision
-    # about *this deployment* rather than a build detail.
-    #
-    # What the mitigation actually is, corrected 2026-09-07 after an audit read
-    # the code rather than this note: ed25519 is *tried first*, not required.
-    # `default_identity_files` offers `id_ed25519`, then `id_ecdsa`, then
-    # `id_rsa` (`crates/spacedeck_core/src/ssh.rs`), so a host that refuses the
-    # first falls through to the third without saying so. The entry stands —
-    # the threat is a server measuring the client's own signature, and this is
-    # a fleet the operator owns — but it is a preference, not a guarantee, and
-    # a note that claimed otherwise would be the kind of inherited decision the
-    # paragraph at the top of this list exists to prevent.
-    #
-    # `cargo audit` 0.22.2 reported this exact `rsa 0.10.0-rc.18` on 2026-09-08,
-    # so its release-candidate version is affected despite the advisory's older
-    # 0.9-era wording. This entry is still needed until a patched version exists.
-    #
-    # Rechecked 2026-09-27 against the locked all-features core graph and
-    # https://rustsec.org/advisories/RUSTSEC-2023-0071.html: the advisory still
-    # names rsa 0.10.0-rc.18 as affected and lists no patched version. The
-    # default identity order in ssh.rs still permits RSA fallback.
-    # Re-judge when the `rsa` crate ships a constant-time
-    # implementation, or when the fleet is known to be ed25519-only.
-    { id = "RUSTSEC-2023-0071", reason = "no patched version exists; ed25519 is tried first but not required — see the note above" },
-
     # RUSTSEC-2026-0253 — `LruCache::pop()` in `lru` 0.16.4 is not panic-safe
     # and can leave a dangling reference behind. The locked path is ratzilla
     # 0.3.1 -> beamterm-renderer/core 1.0.0 -> lru 0.16.4. It ships in the WASM
@@ -88,14 +53,10 @@ ignore = [
     # renderer's locked dependency reaches `lru >= 0.18.2`, or its target,
     # panic strategy or cache call paths change.
     { id = "RUSTSEC-2026-0253", reason = "unsound `pop` on the wasm-only ratzilla path; the cockpit does not call it and wasm does not unwind — see the note above" },
-    # RUSTSEC-2026-0543 — `chrono` is unmaintained (informational, no
-    # vulnerability). It is reached only through `rmcp`, the MCP SDK, which
-    # depends on it unconditionally on every target (rmcp 3.9.0 Cargo.toml,
-    # both the wasm and non-wasm `chrono` dependency tables), so no feature
-    # choice here removes it. Added 2026-11-18 when the advisory first failed
-    # the gate. Re-judge when rmcp drops or replaces chrono, or when an
-    # advisory names a vulnerability in it.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; required unconditionally by rmcp — see the note above" },
+    # rmcp requires chrono on every target and enables schemars/chrono04.
+    # The lockfile also includes russh-util's wasm32 dependency on chrono.
+    # Added 2026-11-18. Recheck both upstream paths and any new vulnerability.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained; required by rmcp and by russh-util on wasm32" },
 ]
 
 [licenses]

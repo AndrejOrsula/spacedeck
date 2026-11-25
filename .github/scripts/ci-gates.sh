@@ -11,21 +11,21 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 readonly ROOT
-readonly CARGO_DENY_VERSION="0.20.2"
-readonly CARGO_AUDIT_VERSION="0.22.2"
+readonly CARGO_DENY_VERSION="0.21.0"
+readonly CARGO_AUDIT_VERSION="0.23.0"
 readonly CARGO_MACHETE_VERSION="0.9.2"
-readonly FIREFOX_VERSION="155.0.1"
+readonly FIREFOX_VERSION="161.0"
 readonly GECKODRIVER_VERSION="0.37.1"
 case "$(uname -m)" in
     x86_64)
         readonly FIREFOX_PLATFORM="linux-x86_64"
-        readonly FIREFOX_SHA256="642ab731354a5ca790b894d4556dfb5028c61d0c24eb10d10e10a111a69c89bf"
+        readonly FIREFOX_SHA256="3e9b1e5132d7b53b1ad968c7300281e90e6a0ef57d0656b1516202d686d25733"
         readonly GECKODRIVER_PLATFORM="linux64"
         readonly GECKODRIVER_SHA256="e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e"
         ;;
     aarch64)
         readonly FIREFOX_PLATFORM="linux-aarch64"
-        readonly FIREFOX_SHA256="4130e5d8c015c043b3f5309cad9fb1b305f9a41949db04e7d12bf6961d464385"
+        readonly FIREFOX_SHA256="b3c2992292efc4a2f7ab6abe2de0ba6e15a482d41813e469c255a2528cacf10a"
         readonly GECKODRIVER_PLATFORM="linux-aarch64"
         readonly GECKODRIVER_SHA256="8fd90b951422fbad5b56539fb344dff66eb3f986d615d8d6fde9f1f62dad610c"
         ;;

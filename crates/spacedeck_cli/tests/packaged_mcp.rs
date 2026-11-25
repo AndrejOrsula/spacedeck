@@ -1633,12 +1633,13 @@ async fn sdk_acceptance() {
         &transcript_bytes,
     )
     .expect("write SDK request/answer transcript");
+    let sdk = Implementation::from_build_env();
     let report = json!({
         "schema":"spacedeck/packaged-mcp-acceptance/v1",
         "provenance":provenance,
         "harness_sha256":harness_hash,
         "harness_sources_sha256":harness_sources,
-        "sdk":"rmcp 3.9.0",
+        "sdk":format!("{} {}",sdk.name,sdk.version),
         "limits":"RMCP defaults; no transport override",
         "case_count":outcomes.len(),
         "transcript_file":"packaged-mcp-transcript.json",

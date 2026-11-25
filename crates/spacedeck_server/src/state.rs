@@ -2149,8 +2149,7 @@ fn gate_error(error: plan::GateError) -> FaceError {
 mod tests {
     use super::*;
     #[cfg(any(feature = "http", feature = "mcp"))]
-    use crate::requests::GpusIdleArgs;
-    use crate::requests::{CopyArgs, FetchArgs, WakeArgs};
+    use crate::requests::{CopyArgs, FetchArgs, GpusIdleArgs, WakeArgs};
     #[cfg(unix)]
     use spacedeck::exec::RunOptions;
     use spacedeck::ring::Ring;
@@ -2696,6 +2695,7 @@ addr = "10.254.0.3"
     /// A served push, a wake of a host and a wake through it all refuse a
     /// host outside its window with `no_eligible_host`, plans included and
     /// before any transport, while a pull still plans.
+    #[cfg(any(feature = "http", feature = "mcp"))]
     #[tokio::test]
     async fn pushes_and_wakes_refuse_a_host_outside_its_window_before_any_plan() {
         let now = SystemTime::now()
