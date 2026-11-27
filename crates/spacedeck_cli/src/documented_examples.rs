@@ -6,7 +6,7 @@ use crate::args::{Command, RunArgs};
 use std::iter;
 use std::path::Path;
 
-const AGENT_SCRIPT_EXAMPLE: &str = "$ spacedeck run --script - --on @queues";
+const AGENT_SCRIPT_EXAMPLE: &str = "$ spacedeck run --script - --on lab";
 
 fn run_args<const N: usize>(words: [&str; N]) -> RunArgs {
     let mut argv = Vec::with_capacity(N + 1);
@@ -29,13 +29,13 @@ fn documented_stdin_script_example_has_script_intent_in_typed_args() {
             .any(|line| line.trim_start().starts_with(AGENT_SCRIPT_EXAMPLE))
     );
 
-    let args = run_args(["run", "--script", "-", "--on", "@queues"]);
-    assert_eq!(args.on.as_deref(), Some("@queues"));
+    let args = run_args(["run", "--script", "-", "--on", "lab"]);
+    assert_eq!(args.on.as_deref(), Some("lab"));
     assert_eq!(args.script.as_deref(), Some(Path::new("-")));
     assert!(args.argv.is_empty());
 
     let (host_set, payload) = args.target().expect("script intent");
-    assert_eq!(host_set, "@queues");
+    assert_eq!(host_set, "lab");
     assert!(payload.is_empty());
 }
 
@@ -149,6 +149,7 @@ fn the_documented_diff_example_diffs_whichever_side_the_flag_is_on() {
     }
     assert!(
         include_str!("../../../docs/automation.md")
-            .contains("`run --diff @work -- cat /etc/os-release`")
+            .lines()
+            .any(|line| line == "$ spacedeck run --diff @work -- cat /etc/os-release")
     );
 }

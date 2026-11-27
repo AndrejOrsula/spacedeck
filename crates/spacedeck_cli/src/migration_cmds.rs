@@ -13,10 +13,10 @@ use spacedeck::{contract, token, token_migration};
 
 #[derive(Debug, Args)]
 pub(crate) struct MigrationArgs {
-    /// Exact inventory name of an old authority; repeat for the complete old authority set.
+    /// Exact inventory name of a legacy authority; repeat for every authority.
     #[arg(long = "legacy-authority", required = true, value_name = "HOST")]
     authorities: Vec<String>,
-    /// Existing namespace of the legacy claims; must match the configured destination.
+    /// Legacy claim namespace; must match the configured destination.
     #[arg(long, value_name = "NAMESPACE")]
     namespace: String,
     /// Attest that every legacy writer has already been fenced by the operator.

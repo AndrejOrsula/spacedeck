@@ -1,80 +1,95 @@
 # spacedeck
 
-Run commands, queue jobs and transfer files over SSH using one inventory.
-Use the CLI, terminal cockpit, browser or MCP with the tools on each host.
+Run commands, queue jobs and transfer files across SSH hosts from one inventory.
+
+`spacedeck run @build -- python3 -V` checks three workers.
+
+```text
+worker[1-2]: Python 3.12.12
+worker3: Python 3.11.13
+```
+
+Identical output shares a line. Stderr reports `3 host(s): 3 ok, 0 failed, 0 unreachable`.
 
 ## Install
 
-Public release is pending. From a Linux source checkout with Rust 1.92 and a
-native C toolchain, install the CLI:
+On Linux, build from the repository root with Rust 1.92 and a C toolchain.
 
-```console
-$ cargo install --locked --path crates/spacedeck_cli --root "$HOME/.local"
-$ "$HOME/.local/bin/spacedeck" --version
+```sh
+cargo install --locked --path crates/spacedeck_cli --root "$HOME/.local"
 ```
-
-Add `$HOME/.local/bin` to `PATH` to run `spacedeck` anywhere.
 
 <details>
-<summary>Install from a release or rehearsal archive</summary>
+<summary>Install from a Linux archive</summary>
 
-The first release targets fresh x86_64 Linux installations. The aarch64 rehearsal
-checked startup and `--help`. Place your archive and its matching `.sha256` file
-in an empty directory. Verify it before installing:
+The first release targets x86_64 Linux. The aarch64 archive is experimental.
+Place the archive and its `.sha256` file in an empty directory.
 
-```console
-$ archive="spacedeck-0.2.0-$(uname -m)-unknown-linux-musl.tar.gz"
-$ sha256sum --check "$archive.sha256" && tar -xzf "$archive"
-$ cd "${archive%.tar.gz}"
-$ install -d "$HOME/.local/bin"
-$ install -m755 spacedeck "$HOME/.local/bin/spacedeck"
+```sh
+cpu=$(uname -m)
+target="$cpu-unknown-linux-musl"
+name="spacedeck-0.2.0-$target"
+sha256sum --check "$name.tar.gz.sha256" &&
+  tar -xzf "$name.tar.gz" &&
+  cd "$name" &&
+  install -Dm755 spacedeck "$HOME/.local/bin/spacedeck"
 ```
-
-Keep `cockpit/` to serve the bundled browser interface. Set
-`SPACEDECK_SERVE_TOKEN` to your bearer token and run
-`spacedeck serve --cockpit ./cockpit` from the extracted directory.
 
 </details>
 
+Add `$HOME/.local/bin` to `PATH` and run `spacedeck --version`.
+
 ## First host
 
-Configure key-based SSH access and a reachable alias in `~/.ssh/config`.
-Preview the host allowlist before saving it.
+1. Add a key-based SSH alias to `~/.ssh/config`. Preview hosts with
+   `spacedeck config init`.
+2. `spacedeck config init --write` creates `~/.config/spacedeck/config.toml`
+   by default. It refuses overwrites. List aliases with `spacedeck config hosts`.
+3. Replace `lab` with your alias. `spacedeck ping lab --accept-new` saves new
+   keys and rejects changed keys or keys it cannot save. Run
+   `spacedeck run lab -- uptime`.
 
-```console
-$ spacedeck config init
-```
+Define `@build` in the inventory.
 
-After review, save the inventory and list its hosts.
-
-```console
-$ spacedeck config init --write
-$ spacedeck config hosts
-```
-
-Replace `lab` with a listed host. `--accept-new` records new keys and refuses
-changed keys or keys it cannot save.
-
-```console
-$ spacedeck ping lab --accept-new
-$ spacedeck run lab -- uptime
+```toml
+[groups]
+build = ["worker[1-3]"]
 ```
 
 ## Next steps
 
-- `spacedeck status` shows the fleet. `spacedeck doctor` diagnoses setup.
-- `spacedeck run @all -- uptime` skips hosts tagged `no-exec`. Use `sh -c` for shell syntax.
-- `spacedeck tui` opens the terminal cockpit. `spacedeck mcp --stdio` starts MCP. For browser monitoring, use HTTPS and a read-only token.
+- Check reachability, load and capacity with `spacedeck status`. Diagnose setup
+  with `spacedeck doctor`.
+- `spacedeck run @all -- uptime` skips `no-exec` hosts. Use `sh -c` for remote
+  pipes and redirection.
+- `copy` sends files and `fetch` retrieves them. Both ends need rsync.
+- Detached Linux jobs survive disconnects. Keep the client running to dispatch
+  queued work and supervise multi-host gang jobs.
+- Open `spacedeck tui` or start MCP with `spacedeck mcp --stdio`.
 
-Transfers need rsync. Detached Linux jobs survive client loss. Queue draining
-and gang supervision need a live client.
+<details id="browser-cockpit">
+<summary>Open the browser cockpit</summary>
 
-[CLI reference](docs/reference/cli.md) ·
-[Configuration](docs/reference/configuration.md) ·
-[Automation guide](docs/automation.md) ·
-[Backup example](docs/manifests/backup-matrix.toml)
+1. Use the archive's `cockpit/` or run `cargo dev build-cockpit --out cockpit`
+   from the repository root. Building needs the `wasm32-unknown-unknown` target
+   and the `wasm-bindgen` CLI version in `Cargo.lock`.
+2. Set `SPACEDECK_SERVE_TOKEN` for control and a distinct
+   `SPACEDECK_SERVE_READONLY_TOKEN` for read-only access.
+3. From the `cockpit/` parent, run `spacedeck serve --cockpit ./cockpit` and
+   open its loopback URL. Use an HTTPS reverse proxy for remote access.
+4. Enter the appropriate token under **Browser controls**.
+
+</details>
+
+## Documentation
+
+- [CLI reference](docs/reference/cli.md) · [Configuration](docs/reference/configuration.md)
+- [Automation guide](docs/automation.md) · [Backup manifest](docs/manifests/backup-matrix.toml)
+- [Release notes](CHANGELOG.md)
+
+The Rust library crate is `spacedeck`.
 
 ## License
 
-Spacedeck is available under [MIT](LICENSE-MIT) OR
-[Apache-2.0](LICENSE-APACHE).
+[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE). Linux archives include
+`THIRD-PARTY-NOTICES.txt` and notices for Rust, musl and bundled certificate data.

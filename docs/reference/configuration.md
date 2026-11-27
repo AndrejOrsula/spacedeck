@@ -1,18 +1,21 @@
 # Configuration reference
 
-Every `config.toml` key and its default.
-
-**Generated source:** parser structs supply keys and doc comments; `Config::default()` supplies defaults. Missing field documentation stops generation. Config structs reject unknown fields, so typos fail instead of being ignored.
+`config.toml` rejects unknown keys.
 
 ## Where the file lives
 
-`$XDG_CONFIG_HOME/spacedeck/config.toml`, or `~/.config/spacedeck/config.toml` when unset. `SPACEDECK_CONFIG` overrides that path; `--config` takes precedence over both. `spacedeck config init` writes a draft from `~/.ssh/config`; `spacedeck config check` validates it.
+`--config` overrides `$SPACEDECK_CONFIG`, which overrides
+`$XDG_CONFIG_HOME/spacedeck/config.toml` (default
+`~/.config/spacedeck/config.toml`). `spacedeck config init` previews
+`~/.ssh/config`. Add `--write` to save it, then run `spacedeck config check`.
 
 <!-- Begin auto-generated configuration -->
 
-## Every default, as spacedeck holds it
+<a id="every-default-as-spacedeck-holds-it"></a>
 
-Serialised from `Config::default()`, so this is what an absent key means rather than a transcription of what it is supposed to mean.
+## Default configuration
+
+Serialized from `Config::default()`. Absent keys use these values.
 
 ```toml
 [defaults]
@@ -54,7 +57,7 @@ theme = "dark"
 enabled = false
 ```
 
-`hosts`, `groups` and `sync` are empty above because a default configuration describes no fleet. The Required column applies when the containing table is present.
+The default has no hosts, groups or sync profiles. “Required” applies only when the table exists.
 
 ## `[defaults]`
 
@@ -70,7 +73,7 @@ Parsed by `Defaults` (`crates/spacedeck_core/src/inventory.rs`).
 | `handshake_timeout` | `Duration` | no | How long the SSH handshake may take after the dial succeeded.<br><br>Separate from the TCP dial timeout: a busy host can accept the connection before key exchange finishes. |
 | `command_timeout` | `Duration` | no | How long a remote command may run; zero means unlimited. |
 | `sampler_ttl` | `Duration` | no | Telemetry cache lifetime. |
-| `telemetry_timeout` | `Duration` | no | How long one host's telemetry probe may take before that host is reported unreachable with the reason; zero means unlimited.<br><br>The deadline covers each telemetry, session-list and pane-read request, so one slow host cannot hold the whole face. A cold SSH connection also spends `connect_timeout` plus `handshake_timeout`, or twice that through a `ProxyJump`; `config check` warns when this deadline is shorter. Authentication may still push a probe past that estimate. The target tool gets TERM at the bound and KILL after a grace period when `timeout -k` is supported; uninterruptible kernel sleep can survive both. Unreachable results are cached for `sampler_ttl`; raise the timeout for slow hosts or set it to zero for no deadline. |
+| `telemetry_timeout` | `Duration` | no | Per-host telemetry, session-list and pane-read deadline; zero is unlimited.<br><br>A cold SSH connect also needs `connect_timeout` + `handshake_timeout`, doubled through `ProxyJump`; `config check` warns if this is shorter. Authentication may add time. The target receives TERM, then KILL after a grace period when `timeout -k` is supported; uninterruptible sleep may survive. Unreachable results stay cached for `sampler_ttl`. |
 | `ring_samples` | `u32` | no | Samples kept per host in the telemetry ring under the state directory.<br><br>Fresh probes append samples; `gpus --idle` reports how many it used. With no daemon, the time window depends on probe frequency. The default 288 spans one day at five-minute intervals; zero disables retention. |
 | `env_passthrough` | `Vec<String>` | no | Environment variable names lifted from the client environment into job environments.<br><br>Values travel as channel data on stdin, never in argv. |
 | `job_retention_days` | `u32` | no | Days a finished job's directory is kept on the target. Zero never prunes.<br><br>Pruning runs on `submit` and `jobs`, not on every drain poll. Job directories include the mode-0600 `env` file; choose a retention period that limits how long forwarded secrets remain at rest. Whole days match portable `find -mtime` behavior. |
@@ -79,17 +82,17 @@ Parsed by `Defaults` (`crates/spacedeck_core/src/inventory.rs`).
 
 ## `[limits]`
 
-Blast-radius caps. A face may lower these, never raise them.
+Operation caps. Faces may lower these limits, never raise them.
 
 Parsed by `Limits` (`crates/spacedeck_core/src/inventory.rs`).
 
 | Key | Type | Required | What it does |
 |-----|------|----------|--------------|
-| `max_hosts_per_op` | `usize` | no | Most hosts one operation may touch.<br><br>Must exceed the fleet size, or `@all` fails by default. |
+| `max_hosts_per_op` | `usize` | no | Most hosts one operation may touch.<br><br>If below the fleet size, `@all` exceeds this cap. |
 | `max_jobs_per_manifest` | `usize` | no | Most jobs a manifest may expand to. |
 | `max_running_per_manifest` | `usize` | no | Most jobs from one manifest that may run at once. |
 | `max_tenants` | `usize` | no | Cap on zero-slot coordinator jobs per host. |
-| `autoconfirm_max_hosts` | `usize` | no | Host count at or below which the MCP face skips plan-then-confirm. |
+| `autoconfirm_max_hosts` | `usize` | no | Host count at or below which MCP skips plan confirmation. |
 | `max_event_connections` | `usize` | no | Most authenticated event sockets this server accepts; zero disables them. |
 | `max_watch_operations` | `usize` | no | Most active interactive watches; zero disables them, with a hard ceiling of 32. |
 
@@ -112,7 +115,7 @@ Parsed by `HostSpec` (`crates/spacedeck_core/src/inventory.rs`).
 | `strict_runner` | `bool` | no | Refuse a slot while a GitHub Actions job runs on the host, and while the runner probe cannot tell. |
 | `path` | `String` | no | PATH for payloads, which run under `sh` and so source no rc file. |
 | `mac` | `String` | no | The MAC address `wake` sends the magic packet to, when the host can be woken over the LAN.<br><br>Six hex pairs, `02:aa:bb:12:34:56`. One NIC per host, so a pattern naming several hosts cannot carry one; give each host its own block. Enabling wake-on-LAN on the NIC (`ethtool -s <if> wol g`) needs `sudo` on the target and is the operator's, not spacedeck's. |
-| `state_root` | `String` | no | Base directory for this host's job state, overriding `~/.local/state`.<br><br>The machine ID keeps each host's state separate, even when home directories are shared. The machine ID is appended to this path. |
+| `state_root` | `String` | no | Base directory for this host's job state, overriding `~/.local/state`. Use local scratch when home directories are shared over NFS. Machine-id scoping keeps roots distinct but does not isolate shared storage. |
 | `reserve` | `Reservation` | no | The weekdays on which a broad request may place work here.<br><br>`reserve = { tz = "Europe/Paris", days = ["sat", "sun"] }` keeps the host out of `@group`, `%tag`, range and `@all` selections on every other local weekday in `tz`, judged on this client's clock at each placement. A host-set term that is exactly this host's name still places work here on any day. Status, listings, logs and syncs ignore it, and work already launched keeps running past midnight. |
 | `window` | `Window` | no | The local hours in which spacedeck may start anything here.<br><br>`window = { tz = "Europe/Paris", open = "22:00", close = "06:00" }` accepts optional `all_day = ["sat", "sun"]` to open those entire local weekdays in addition to the daily hours. It is a manifest `window` for every request: outside it, placement, `run` and workflow stages skip or refuse the host, judged on this client's clock in `tz` at each placement. Unlike `reserve`, naming the host exactly does not override it. Work already launched keeps running past the closing time. Observations, listings, logs, pulls and cancels ignore it; pushes, wake (including relays), shell and attach refuse a closed host. |
 | `machine_id` | `String` | no | The machine id this host must report before anything executes on it.<br><br>Compared, ignoring case and surrounding whitespace, with the `/etc/machine-id` value of a fresh capability probe, the same value that keys the host's state root. A mismatch, or a probe that reports none, refuses with `identity_mismatch`, so an address that now reaches another machine runs nothing there. One machine has one identity: a pattern naming several hosts cannot carry it. |
@@ -162,10 +165,10 @@ Parsed by `SyncProfile` (`crates/spacedeck_core/src/sync/profile.rs`).
 | `include` | `Vec<String>` | no | Patterns to transfer, to the exclusion of everything else. |
 | `exclude` | `Vec<String>` | no | Patterns to skip. |
 | `prune_empty_dirs` | `bool` | no | Drop directories that end up empty after filtering. |
-| `mkpath` | `bool` | no | Create missing parents of a push destination.<br><br>For SSH pushes, the parent is created by a quoted `--rsync-path` wrapper in the same rsync/ssh connection. For local pushes, spacedeck prepares only the local parent before starting rsync. The final destination component remains owned by rsync, so its file-versus-directory and trailing-slash rules do not change. Pull destinations already receive the historical local parent preparation regardless of this flag. |
-| `delete` | `bool` | no | Remove destination files the source no longer has.<br><br>Off by default, and deliberately so: `rsync --delete` is the one flag in this file that destroys data on the far side, and a profile whose `exclude` list has a typo would take the excluded files with it. A profile that opts in is saying the destination is a mirror of the source rather than a place things accumulate.<br><br>Without it, deletion never reaches a target at all. That is a rollback weakness — a file removed from the dotfiles source stays on every host — and, more sharply, a forward hazard: renaming a `run_once_` provisioning wrapper leaves the old one on every machine, still inside the source directory, still hashed, so a later version bump re-runs a script that no longer exists upstream.<br><br>`--plan` prints the `rsync --dry-run` invocation without running it, so it does not list what would go. Run that printed line and read its `*deleting` lines before opting in: this is the flag to have read the dry run for. |
-| `verify` | `Vec<String>` | no | Integrity check to run in the destination after each transfer.<br><br>An argv array like every other command. The `sha256sum` versus `shasum -a 256` spelling is a capability the probe settles, not something to assume — macOS has the second and not the first.<br><br>**Pull profiles only.** The hook is a local process run in the destination directory, so a push has nowhere to run it — see SyncError::VerifyOnPush, which refuses the profile rather than letting it report a verification that never happened. |
-| `rsync_args` | `Vec<String>` | no | Extra flags handed to `rsync` verbatim.<br><br>Appended after the profile's ordinary flags so they can override those settings, but before generated safety guards and the owned path operands. A standalone `--` is refused because spacedeck owns the option separator. |
+| `mkpath` | `bool` | no | Create missing parents of a push destination.<br><br>SSH pushes create the parent with a quoted `--rsync-path` wrapper in the same connection; local pushes prepare the local parent before rsync. Rsync still handles the final destination component and its file-versus-directory and trailing-slash rules. Pulls already prepare local parents, regardless of this flag. |
+| `delete` | `bool` | no | Remove destination files the source no longer has.<br><br>Off by default. Use deletion only to mirror the source. A typo in `exclude` can leave a destination file unprotected. Delete options in `rsync_args` can also enable deletion. With neither option, old files stay on the destination, including obsolete `run_once_` scripts.<br><br>`--preview` lists deletions per host. `--plan` prints an `rsync --dry-run` command whose `*deleting` lines name the files. |
+| `verify` | `Vec<String>` | no | Integrity check to run in the destination after each transfer.<br><br>An argv array. The capability probe selects `sha256sum` or `shasum -a 256`; macOS may have only the latter.<br><br>**Pull only.** The hook runs locally in the destination directory, so push profiles are refused (SyncError::VerifyOnPush). |
+| `rsync_args` | `Vec<String>` | no | Extra flags handed to `rsync` verbatim.<br><br>Appended after profile flags (so they can override them) and before generated safety guards and path operands. A standalone `--` is refused; spacedeck owns the option separator. |
 
 
 ## `[hooks]`
@@ -180,7 +183,7 @@ Parsed by `Hooks` (`crates/spacedeck_core/src/inventory.rs`).
 
 | Key | Type | Required | What it does |
 |-----|------|----------|--------------|
-| `job_done` | `Vec<String>` | no | Run when a job reaches a terminal state.<br><br>An argv array, never a shell string. `{job_id}`, `{host}`, `{tag}`, `{manifest}` and `{status}` are substituted inside each element:<br><br>A hook that fails, or that names a program this machine does not have, is reported once and does not fail the drain: the jobs ran, and a missing `notify-send` is not a reason to report otherwise.<br><br>See the example below. |
+| `job_done` | `Vec<String>` | no | Run when a job reaches a terminal state.<br><br>An argv array, never a shell string. Each element may contain `{job_id}`, `{host}`, `{tag}`, `{manifest}`, or `{status}`.<br><br>A hook that fails, or that names a program this machine does not have, is reported once and does not fail the drain: the jobs ran, and a missing `notify-send` is not a reason to report otherwise.<br><br>See the example below. |
 
 ### `job_done` example
 
@@ -236,9 +239,9 @@ Parsed by `TokenAuthority` (`crates/spacedeck_core/src/token.rs`).
 
 | Key | Type | Required | What it does |
 |-----|------|----------|--------------|
-| `locator` | `String` | yes | The inventory host that stores token metadata. Required when the `[token_authority]` table is present. |
-| `machine_id` | `String` | yes | The immutable machine identity pinned by configuration. Required when the `[token_authority]` table is present. |
-| `namespace` | `String` | yes | The stable namespace shared by every client of this fleet. Required when the `[token_authority]` table is present. |
+| `locator` | `String` | yes | Inventory host that stores token metadata. |
+| `machine_id` | `String` | yes | Immutable machine identity pinned by configuration. |
+| `namespace` | `String` | yes | Stable namespace shared by every client of this fleet. |
 
 
 ## `(the file itself)`
@@ -263,21 +266,16 @@ Parsed by `Config` (`crates/spacedeck_core/src/inventory.rs`).
 
 ## A notification, without a transport
 
-`[hooks] job_done` runs an argv on the client that observed a job reach a
-terminal state — once per job, spawned and not waited for, so a slow or absent
-program never holds up the next job. That argv already reaches a phone: ntfy's
-apps deliver a `POST`, and a self-hosted server keeps it on the tailnet.
+`job_done` runs on the client after each job. This ntfy notification does not
+block job processing.
 
 ```toml
 [hooks]
 job_done = ["curl", "-fsS", "-H", "Title: {job_id} on {host}", "-d", "{status}", "https://ntfy.example/fleet"]
 ```
 
-The placeholders are `{job_id}`, `{host}`, `{tag}` and `{status}`, expanded in
-one pass, so a value that happens to contain a placeholder is data and not
-template. A server that needs a token gets it from a wrapper script that reads
-an environment variable — never from a value in this file, which is committed
-to a dotfiles repository more often than not:
+[Hook placeholders](#hooks), including `{manifest}`, expand once, never
+recursively. The wrapper reads its token from the environment.
 
 ```sh
 #!/bin/sh
@@ -290,4 +288,4 @@ exec curl -fsS -H "Authorization: Bearer $NTFY_TOKEN" -H "Title: $1" -d "$2" htt
 job_done = ["fleet-notify", "{job_id} on {host}", "{status}"]
 ```
 
-A failing hook is reported once per drain and fails nothing; the jobs have run.
+Hook failures are reported once per drain and do not fail completed jobs.

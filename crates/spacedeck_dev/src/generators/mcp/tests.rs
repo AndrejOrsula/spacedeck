@@ -44,6 +44,37 @@ fn every_tool_and_argument_is_documented() {
 }
 
 #[test]
+fn confirmation_preview_table_is_shared_by_every_plan_tool() {
+    let page = McpReference.render().unwrap();
+    assert_eq!(page.matches("## Confirmation preview\n").count(), 1);
+    assert_eq!(page.matches("\n| `confirmation_required` |").count(), 1);
+    let mut linked = 0;
+    for tool in mcp::tool_manifest() {
+        let preview = tool
+            .output_schema
+            .as_deref()
+            .and_then(|schema| schema.get("anyOf"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|shapes| {
+                shapes.iter().any(|shape| {
+                    shape.get("$ref").and_then(serde_json::Value::as_str)
+                        == Some("#/$defs/PlanRequired")
+                })
+            });
+        let (_, rest) = page.split_once(&format!("### `{}`\n", tool.name)).unwrap();
+        let section = rest.split("\n##").next().unwrap();
+        assert_eq!(
+            section.contains("[Confirmation preview](#confirmation-preview)"),
+            preview,
+            "{}",
+            tool.name
+        );
+        linked += usize::from(preview);
+    }
+    assert!(linked > 1, "the same preview applies to multiple tools");
+}
+
+#[test]
 fn the_schema_resource_is_on_the_page() {
     let page = McpReference.render().unwrap();
     assert!(
@@ -136,19 +167,24 @@ fn an_explicit_resume_run_id_is_documented_as_always_selecting_that_run() {
 }
 
 #[test]
-fn an_index_row_is_one_line() {
-    // A doc comment is wrapped for source width, and a table row that kept
-    // those breaks would end the table at the first one.
+fn the_index_links_each_tool_and_shows_its_access() {
     let page = McpReference.render().unwrap();
-    let rows = page.lines().filter(|line| line.starts_with("| [`")).count();
-    // The original 23 tools, four watch controls, four workflow tools,
-    // and the read-only `ping`. Each catalog addition must remain
-    // a complete row rather than being hidden by a multiline description.
-    assert_eq!(rows, 32, "one row per tool, each on its own line:\n{page}");
-    assert_eq!(
-        super::first_sentence("Placement candidates.\nNamed for capacity. Because."),
-        "Placement candidates."
-    );
+    let rows: Vec<_> = page
+        .lines()
+        .filter(|line| line.starts_with("| [`"))
+        .collect();
+    let tools = mcp::tool_manifest();
+    assert_eq!(rows.len(), tools.len());
+    for tool in tools {
+        let access = if super::read_only(&tool) {
+            "read-only"
+        } else {
+            "mutating"
+        };
+        let row = format!("| [`{name}`](#{name}) | {access} |", name = tool.name);
+        assert!(rows.contains(&row.as_str()), "missing row: {row}");
+        assert!(page.contains(&format!("### `{}`", tool.name)));
+    }
 }
 
 #[test]
@@ -181,7 +217,7 @@ fn answer_fields_without_descriptions_stop_generation() {
             .unwrap()
             .clone(),
         ));
-        let error = super::render_tool(&mut String::new(), &tool)
+        let error = super::render_tool(&mut String::new(), &tool, &mut None)
             .expect_err("an undescribed answer field must stop generation");
         let message = error.to_string();
         assert!(
@@ -202,7 +238,7 @@ fn answer_fields_without_descriptions_stop_generation() {
         .clone(),
     ));
     let mut page = String::new();
-    super::render_tool(&mut page, &tool).unwrap();
+    super::render_tool(&mut page, &tool, &mut None).unwrap();
     assert!(page.contains("| `answer` | `string` | The operation result. |"));
 }
 
@@ -230,7 +266,7 @@ fn a_tool_whose_answer_constrains_nothing_stops_generation() {
         ),
     ];
     for (schema, expected) in cases {
-        let error = super::render_tool(&mut String::new(), &run_tool_answering(schema))
+        let error = super::render_tool(&mut String::new(), &run_tool_answering(schema), &mut None)
             .expect_err("an answer without fields must stop generation");
         assert!(error.to_string().contains(expected), "{error}");
     }
@@ -246,8 +282,8 @@ fn answer_shapes_are_followed_through_their_definitions() {
         "$ref": "#/$defs/Plan", "$defs": defs.clone()
     })));
     let mut page = String::new();
-    super::render_tool(&mut page, &single).unwrap();
-    assert!(page.contains("Answers:\n"), "{page}");
+    super::render_tool(&mut page, &single, &mut None).unwrap();
+    assert!(page.contains("**Response**\n"), "{page}");
     assert!(
         page.contains("| `token` | `string` | The plan token. |"),
         "{page}"
@@ -258,8 +294,8 @@ fn answer_shapes_are_followed_through_their_definitions() {
         "$defs": defs,
     })));
     let mut page = String::new();
-    super::render_tool(&mut page, &either).unwrap();
-    assert!(page.contains("Answers one of these shapes:\n"), "{page}");
+    super::render_tool(&mut page, &either, &mut None).unwrap();
+    assert!(page.contains("**Possible responses**\n"), "{page}");
     assert!(
         page.contains("| `token` | `string` | The plan token. |"),
         "{page}"
@@ -268,4 +304,63 @@ fn answer_shapes_are_followed_through_their_definitions() {
         page.contains("| `ok` | `boolean` | Whether it ran. |"),
         "{page}"
     );
+}
+
+fn preview_tool(description: Option<&str>) -> Tool {
+    run_tool_answering(Some(serde_json::json!({
+        "anyOf": [{"$ref": "#/$defs/PlanRequired"}, {"properties": {
+            "ok": {"type": "boolean", "description": "Whether it ran."}
+        }}],
+        "$defs": {"PlanRequired": {"properties": {
+            "confirmation_required": {"type": "boolean", "description": description}
+        }}}
+    })))
+}
+
+#[test]
+fn a_changed_plan_required_definition_keeps_each_answer_table() {
+    let mut shared = None;
+    let mut page = String::new();
+    super::render_tool(
+        &mut page,
+        &preview_tool(Some("Original rule.")),
+        &mut shared,
+    )
+    .unwrap();
+    assert!(page.contains("[Confirmation preview](#confirmation-preview)"));
+
+    let mut changed = String::new();
+    super::render_tool(
+        &mut changed,
+        &preview_tool(Some("Updated rule.")),
+        &mut shared,
+    )
+    .unwrap();
+    assert!(changed.contains("| `confirmation_required` | `boolean` | Updated rule. |"));
+    assert!(changed.contains("| `ok` | `boolean` | Whether it ran. |"));
+    assert!(!changed.contains("#confirmation-preview"));
+    assert!(
+        shared
+            .unwrap()
+            .contains("| `confirmation_required` | `boolean` | Original rule. |")
+    );
+}
+
+#[test]
+fn repeated_plan_previews_still_require_field_descriptions() {
+    let mut shared = None;
+    super::render_tool(
+        &mut String::new(),
+        &preview_tool(Some("Required.")),
+        &mut shared,
+    )
+    .unwrap();
+    for missing in [None, Some(""), Some("   ")] {
+        let error = super::render_tool(&mut String::new(), &preview_tool(missing), &mut shared)
+            .expect_err("a preview field needs a description");
+        assert!(
+            error.to_string().contains("confirmation_required")
+                && error.to_string().contains("description")
+        );
+    }
 }

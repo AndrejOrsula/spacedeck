@@ -47,7 +47,7 @@ fn host(name: &str, slots: u32) -> crate::Host {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum PeekAnswer {
     Empty,
     MalformedBase64,
@@ -59,6 +59,20 @@ struct PeekTransport {
     answer: PeekAnswer,
     listing: &'static str,
     calls: AtomicUsize,
+}
+
+#[cfg(feature = "system")]
+async fn peek(transport: &PeekTransport, session: &str) -> Result<super::Peek, FleetError> {
+    let client = crate::jobs::JobClient::new(transport);
+    super::peek_session(
+        &client,
+        &host("edge", 1),
+        session,
+        Some(Backend::Tmux),
+        20,
+        Duration::ZERO,
+    )
+    .await
 }
 
 impl PeekTransport {
@@ -676,17 +690,9 @@ async fn a_session_nobody_is_holding_is_not_found_rather_than_assumed() {
 #[tokio::test]
 async fn peek_rejects_invalid_session_names_before_any_transport_call() {
     let transport = PeekTransport::new(PeekAnswer::Empty, true);
-    let client = crate::jobs::JobClient::new(&transport);
-    let error = super::peek_session(
-        &client,
-        &host("edge", 1),
-        "bad\nname",
-        Some(Backend::Tmux),
-        20,
-        Duration::ZERO,
-    )
-    .await
-    .expect_err("control characters must be refused before listing");
+    let error = peek(&transport, "bad\nname")
+        .await
+        .expect_err("control characters must be refused before listing");
 
     assert_eq!(error.kind, FleetErrorKind::Refused);
     assert_eq!(error.host, None);
@@ -694,84 +700,34 @@ async fn peek_rejects_invalid_session_names_before_any_transport_call() {
 }
 
 #[tokio::test]
-async fn peek_classifies_an_answered_malformed_pane_as_internal_with_host() {
-    let transport = PeekTransport::new(PeekAnswer::MalformedBase64, true);
-    let client = crate::jobs::JobClient::new(&transport);
-    let error = super::peek_session(
-        &client,
-        &host("edge", 1),
-        "pane",
-        Some(Backend::Tmux),
-        20,
-        Duration::ZERO,
-    )
-    .await
-    .expect_err("malformed pane data must fail");
+async fn peek_reports_why_reading_a_listed_pane_failed() {
+    use PeekAnswer::{MalformedBase64, NonzeroDump, Transport};
 
-    assert_eq!(error.kind, FleetErrorKind::Other);
-    assert_eq!(error.host.as_deref(), Some("edge"));
-    assert!(!error.retryable);
-    assert!(error.message.contains("pane"), "{error:?}");
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
-}
-
-#[tokio::test]
-async fn peek_classifies_a_failed_dump_as_internal_with_host() {
-    let transport = PeekTransport::new(PeekAnswer::NonzeroDump, true);
-    let client = crate::jobs::JobClient::new(&transport);
-    let error = super::peek_session(
-        &client,
-        &host("edge", 1),
-        "pane",
-        Some(Backend::Tmux),
-        20,
-        Duration::ZERO,
-    )
-    .await
-    .expect_err("a nonzero pane dump must fail");
-
-    assert_eq!(error.kind, FleetErrorKind::Other);
-    assert_eq!(error.host.as_deref(), Some("edge"));
-    assert!(!error.retryable);
-    assert!(error.message.contains("exit 70"), "{error:?}");
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
-}
-
-#[tokio::test]
-async fn peek_preserves_retryable_transport_failure_and_host() {
-    let transport = PeekTransport::new(PeekAnswer::Transport, true);
-    let client = crate::jobs::JobClient::new(&transport);
-    let error = super::peek_session(
-        &client,
-        &host("edge", 1),
-        "pane",
-        Some(Backend::Tmux),
-        20,
-        Duration::ZERO,
-    )
-    .await
-    .expect_err("an unanswered pane read must fail");
-
-    assert_eq!(error.kind, FleetErrorKind::Transport);
-    assert_eq!(error.host.as_deref(), Some("edge"));
-    assert!(error.retryable);
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+    for (answer, kind, retryable, detail) in [
+        (MalformedBase64, FleetErrorKind::Other, false, Some("pane")),
+        (NonzeroDump, FleetErrorKind::Other, false, Some("exit 70")),
+        (Transport, FleetErrorKind::Transport, true, None),
+    ] {
+        let transport = PeekTransport::new(answer, true);
+        let error = peek(&transport, "pane")
+            .await
+            .expect_err("pane read must fail");
+        assert_eq!(error.kind, kind, "{answer:?}: {error:?}");
+        assert_eq!(error.host.as_deref(), Some("edge"), "{answer:?}: {error:?}");
+        assert_eq!(error.retryable, retryable, "{answer:?}: {error:?}");
+        if let Some(detail) = detail {
+            assert!(error.message.contains(detail), "{answer:?}: {error:?}");
+        }
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3, "{answer:?}");
+    }
 }
 
 #[tokio::test]
 async fn peek_preserves_a_valid_empty_pane_as_success() {
     let transport = PeekTransport::new(PeekAnswer::Empty, true);
-    let client = crate::jobs::JobClient::new(&transport);
-    let pane = super::peek_session(
-        &client,
-        &host("edge", 1),
-        "pane",
-        Some(Backend::Tmux),
-        20,
-        Duration::ZERO,
-    )
-    .await
-    .expect("an explicitly empty pane is valid");
+    let pane = peek(&transport, "pane")
+        .await
+        .expect("an explicitly empty pane is valid");
 
     assert_eq!(pane.host, "edge");
     assert_eq!(pane.session, "pane");
@@ -783,17 +739,9 @@ async fn peek_preserves_a_valid_empty_pane_as_success() {
 #[tokio::test]
 async fn peek_reports_a_missing_session_as_not_found_with_host() {
     let transport = PeekTransport::new(PeekAnswer::Empty, false);
-    let client = crate::jobs::JobClient::new(&transport);
-    let error = super::peek_session(
-        &client,
-        &host("edge", 1),
-        "missing",
-        Some(Backend::Tmux),
-        20,
-        Duration::ZERO,
-    )
-    .await
-    .expect_err("a session absent from the listing must be missing");
+    let error = peek(&transport, "missing")
+        .await
+        .expect_err("a session absent from the listing must be missing");
 
     assert_eq!(error.kind, FleetErrorKind::NotFound);
     assert_eq!(error.host.as_deref(), Some("edge"));

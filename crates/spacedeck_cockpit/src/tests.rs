@@ -1740,7 +1740,7 @@ fn manifest_submission_reads_explicit_text_and_never_a_native_path() {
 }
 
 #[wasm_bindgen_test]
-async fn browser_executor_runs_effects_through_the_ops_seam() {
+async fn browser_executor_runs_effects_through_fleet_ops() {
     let app = App::new(Vec::new());
     let selection = SelectionSnapshot::from_app(&app);
     let pending = Rc::new(RefCell::new(PendingPlans::default()));
@@ -1942,7 +1942,7 @@ fn the_forget_token_button_forgets_the_token() {
     );
     assert!(runtime.saved_token.borrow().is_empty());
     let status = app.borrow().status.clone();
-    assert!(status.contains("token forgotten"), "{status}");
+    assert!(status.contains("Token forgotten"), "{status}");
 }
 
 #[wasm_bindgen_test]
@@ -2214,7 +2214,7 @@ fn forget_token_summarizes_cancelled_requests_and_clears_shared_busy() {
     {
         let app = app.borrow();
         assert!(
-            app.status.contains("; cancelled 1 active request(s)"),
+            app.status.contains("Active requests cancelled: 1."),
             "{}",
             app.status
         );
@@ -2239,7 +2239,7 @@ fn forget_token_summarizes_cancelled_requests_and_clears_shared_busy() {
     {
         let app = app.borrow();
         assert!(
-            app.status.contains("; cancelled 1 active request(s)"),
+            app.status.contains("Active requests cancelled: 1."),
             "{}",
             app.status
         );

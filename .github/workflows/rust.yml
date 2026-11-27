@@ -21,6 +21,7 @@ env:
 
 jobs:
   gate:
+    name: Build and test ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -50,10 +51,11 @@ jobs:
           native-tests: ${{ matrix.suite == 'native' }}
           cache-key: ${{ matrix.cache-key }}
 
-      - name: Check ${{ matrix.suite }}
+      - name: Build and test ${{ matrix.suite }}
         run: bash .github/scripts/ci-gates.sh ${{ matrix.suite }}
 
   macos:
+    name: Build, start, and test on macOS
     runs-on: macos-latest
     timeout-minutes: 45
 
@@ -78,6 +80,7 @@ jobs:
         run: cargo test --locked -p spacedeck_core --all-features
 
   termux:
+    name: Build the Termux binary and cockpit
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'

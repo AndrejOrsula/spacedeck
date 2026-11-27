@@ -1,26 +1,6 @@
-//! The `cli` generator: `docs/reference/cli.md` from the schema document.
-//!
-//! The source of truth is `spacedeck_cli::schema::current()` — the document
-//! `spacedeck schema` prints — which is itself a walk of `spacedeck_cli::Cli`
-//! through `clap::CommandFactory`, the same type the shipped binary parses
-//! with. A new subcommand, flag, default or possible value appears on the page
-//! because clap knows about it, never because someone remembered to add a row.
-//! This page used to walk clap on its own; rendering the schema
-//! instead makes the page a view of the document rather than a second reading
-//! of the tree, so the two cannot say different things about the same flag.
-//!
-//! Two deliberate omissions, both to keep the page about *spacedeck*, and both
-//! the schema's: the `help` subcommand clap synthesises is not a subcommand of
-//! spacedeck's, and a `hide`-flagged command or argument is absent from
-//! `--help` and absent here.
-//!
-//! `-h, --help` and `-V, --version` *are* documented: they are real flags that
-//! `--help` shows, and filtering them would make the page disagree with the
-//! tool.
-//!
-//! Every `write!` below goes to a `String`, which cannot fail, so the results
-//! are discarded with `let _` rather than unwrapped — the workspace forbids an
-//! `expect` a reader would have to take on trust.
+//! Generate `docs/reference/cli.md` from the same schema as `spacedeck schema`.
+//! Clap's synthetic `help` command and hidden items are omitted;
+//! visible `-h`, `--help`, `-V` and `--version` flags remain in the reference.
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
@@ -90,12 +70,17 @@ fn render_schema(schema: &Schema) -> Result<String> {
     Ok(out.trim_end().to_owned())
 }
 
-/// The output kinds `spacedeck schema` gives each verb and what each means, so
-/// a JSON result without a published shape is visibly so rather than silently
-/// missing.
+/// The output kinds `spacedeck schema` assigns to verbs and their meanings.
+/// A null shape means no JSON Schema is published.
 fn render_output_kinds(out: &mut String, schema: &Schema) {
     out.push_str("## Output kinds\n\n");
-    out.push_str("`spacedeck schema` gives every verb one of these output kinds. A verb's `output.shape` names the key of its JSON Schema in that document's `shapes`, and is null where none is published.\n\n");
+    out.push_str("`spacedeck schema` assigns one output kind to each verb. `output.shape` names a key in `shapes`. A `null` value means no JSON Schema is published.\n\n");
+    let _ = writeln!(
+        out,
+        "In human-readable output, stdout carries the `{}` and stderr carries `{}`. Commands list any exceptions.\n",
+        describe_human_role(HUMAN_DEFAULT.stdout),
+        describe_human_role(HUMAN_DEFAULT.stderr)
+    );
     out.push_str("| Kind | Meaning |\n|------|---------|\n");
     for (kind, description) in &schema.output_kinds {
         let _ = writeln!(
@@ -180,7 +165,7 @@ fn render_verb(out: &mut String, verb: &Verb, global_options: &[Argument]) {
     };
     render_section(out, &section, depth);
     if arguments.len() < verb.arguments.len() {
-        out.push_str("Global options: [see `spacedeck`](#spacedeck).\n\n");
+        out.push_str("[Global options](#spacedeck).\n\n");
     }
     for sub in &verb.subcommands {
         render_verb(out, sub, global_options);
@@ -233,8 +218,14 @@ fn render_section(out: &mut String, section: &Section<'_>, depth: usize) {
     }
 
     if let Some(output) = section.output {
-        let _ = writeln!(out, "Prints: {}.\n", describe_output(output.kind));
-        if let Some(human) = output.human {
+        let _ = writeln!(
+            out,
+            "Output: [{}](#output-kinds).\n",
+            describe_output(output.kind)
+        );
+        if let Some(human) = output.human
+            && human != HUMAN_DEFAULT
+        {
             let _ = writeln!(out, "{}\n", describe_human(human));
         }
     }
@@ -242,41 +233,42 @@ fn render_section(out: &mut String, section: &Section<'_>, depth: usize) {
         let _ = writeln!(out, "```console\n$ {example}\n```\n");
     }
 
-    if !section.subcommands.is_empty() {
-        let _ = writeln!(out, "| Subcommand | Description |");
-        let _ = writeln!(out, "|------------|-------------|");
-        for sub in section.subcommands {
-            let _ = writeln!(
-                out,
-                "| [`spacedeck {name}`](#{anchor}) | {} |",
-                escape(&sub.summary),
-                name = sub.name,
-                anchor = anchor(&format!("spacedeck {}", sub.name))
-            );
-        }
-        out.push('\n');
+    render_subcommands(out, section.subcommands);
+}
+
+fn render_subcommands(out: &mut String, subcommands: &[Verb]) {
+    if subcommands.is_empty() {
+        return;
+    }
+    out.push_str("| Subcommand | Description |\n|------------|-------------|\n");
+    for sub in subcommands {
+        let _ = writeln!(
+            out,
+            "| [`spacedeck {name}`](#{anchor}) | {} |",
+            escape(&sub.summary),
+            name = sub.name,
+            anchor = anchor(&format!("spacedeck {}", sub.name))
+        );
+    }
+    out.push('\n');
+}
+
+const fn describe_output(kind: OutputKind) -> &'static str {
+    match kind {
+        OutputKind::Envelope => "JSON envelope",
+        OutputKind::Ndjson => "NDJSON stream",
+        OutputKind::Either => "JSON or NDJSON",
+        OutputKind::Json => "JSON object",
+        OutputKind::Text => "plain text",
+        OutputKind::None => "no CLI JSON output",
     }
 }
 
-/// What the output kind means, in the page's words.
-fn describe_output(kind: OutputKind) -> &'static str {
-    match kind {
-        OutputKind::Envelope => "one result envelope under `--json`",
-        OutputKind::Ndjson => "an NDJSON stream under `--json`; human-oriented output otherwise",
-        OutputKind::Either => {
-            "a JSON result under `--json`, or NDJSON in machine-readable streaming mode; \
-             `run --stream` selects NDJSON without requiring `--json`"
-        }
-        OutputKind::Json => {
-            "a JSON object under `--json` carrying `schema`, `ok`, `command` and \
-             fields of its own"
-        }
-        OutputKind::Text => "text for a person or a shell; `--json` does not apply",
-        OutputKind::None => {
-            "no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership"
-        }
-    }
-}
+const HUMAN_DEFAULT: HumanStreams = HumanStreams {
+    stdout: HumanStreamRole::Answer,
+    stderr: HumanStreamRole::Narration,
+    terminal_on_exec: false,
+};
 
 /// Names the two human streams and the explicit interactive handoffs.
 fn describe_human(streams: HumanStreams) -> String {

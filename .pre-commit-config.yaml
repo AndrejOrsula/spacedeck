@@ -1,5 +1,5 @@
 # Install hooks with `pip install pre-commit && pre-commit install`.
-# CI also runs dependency and browser checks via `.github/scripts/ci-gates.sh`.
+# Pull requests also run dependency checks and browser tests via `.github/scripts/ci-gates.sh`.
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks

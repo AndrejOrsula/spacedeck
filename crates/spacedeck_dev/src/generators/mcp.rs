@@ -1,18 +1,6 @@
-//! `docs/reference/mcp.md`: every MCP tool, from the router that serves them.
-//!
-//! 05 carries a table of tools and their arguments, and it had drifted in the
-//! ordinary way a hand-written list does: `run` was documented as taking
-//! `timeout` where the schema says `timeout_secs`, `list_sessions` as taking
-//! `host` where it takes `hosts`, `sync` as taking a `watch` argument it does
-//! not have, and `peek_session`'s `session` as optional where the schema
-//! requires it. None of those is dramatic on its own; together they are a page
-//! an agent cannot call from.
-//!
-//! This page is rendered from `tool_manifest()`, which is
-//! `Spacedeck::tool_router().list_all()` — the same list the server answers
-//! `tools/list` from, so the two cannot disagree. The descriptions are the
-//! tools' own doc comments and the arguments are the `schemars`-derived JSON
-//! Schema, which is what a client actually validates against.
+//! Generate `docs/reference/mcp.md` from the server's `tools/list` manifest.
+//! Tool descriptions come from their doc comments and argument shapes from
+//! `schemars`, so the reference follows the contract clients validate.
 
 use std::fmt::Write as _;
 
@@ -44,27 +32,22 @@ impl GeneratedDoc for McpReference {
                 "the tool router advertises nothing, which cannot be right".to_owned(),
             ));
         }
-        // The router's order is whatever the macro produced. Sorting makes the
-        // page stable, so `--mode check` fails on a real change and not on a
-        // reordering.
+        // Keep the index stable across router reorderings.
         tools.sort_by(|a, b| a.name.cmp(&b.name));
-
         let mut out = String::new();
+        let mut shared_preview = None;
         render_index(&mut out, &tools);
         for tool in &tools {
-            render_tool(&mut out, tool)?;
+            render_tool(&mut out, tool, &mut shared_preview)?;
         }
+        render_shared_preview(&mut out, shared_preview.as_deref());
         render_prompts(&mut out)?;
         render_resources(&mut out)?;
         Ok(out)
     }
 }
 
-/// The prompts, from the same function `prompts/list` answers from.
-///
-/// A client that turns prompts into typed commands shows the description, so a
-/// prompt without one is a command with a blank label: fail closed on it, as
-/// this page does for a tool.
+/// List the prompts clients discover via `prompts/list`.
 fn render_prompts(out: &mut String) -> Result<()> {
     let prompts = mcp::prompt_manifest();
     if prompts.is_empty() {
@@ -76,9 +59,7 @@ fn render_prompts(out: &mut String) -> Result<()> {
     let _ = writeln!(out, "## The prompts\n");
     let _ = writeln!(
         out,
-        "Read with `prompts/get`; listed by `prompts/list` from the same table. Each is a \
-         paragraph of instructions naming tools and rails — a client that turns prompts into \
-         commands shows these as the fleet's own verbs.\n"
+        "List prompts with `prompts/list`. Read their instructions with `prompts/get`.\n"
     );
     let _ = writeln!(out, "| Prompt | Arguments | What it asks for |");
     let _ = writeln!(out, "|--------|-----------|------------------|");
@@ -189,47 +170,40 @@ fn render_resources(out: &mut String) -> Result<()> {
 /// In the generated block because the page's hand-written half is not edited,
 /// and this is a contract the server's `call_tool` enforces for every tool.
 const REFUSALS: &str = "## Refusals\n\n\
-Every refusal carries a `code` from `errors.md`. An argument that does not deserialize — a \
-missing field, a misspelled one, a value of the wrong type — is a tool result with \
-`isError: true`, the channel the MCP specification gives input validation so a model can correct \
-its call; its text begins `invalid_arguments: ` and names the problem, and it carries no \
-`structuredContent`, which would have to match the tool's `outputSchema`. Every other refusal is \
-a JSON-RPC error whose \
-`data.code` names it (`not_found`, `unknown_host`, `plan_refused`, `unreachable` with `host` and \
-`retryable`, ...). A `job_status` or `list_sessions` listing that reached no host is an `isError` \
-result carrying its own listing with `ok: false` and `code: \"unreachable\"`; a partial answer is \
-`ok: false` without a `code` and is not an error.\n\n\
+Every refusal has a code from `errors.md`. Invalid arguments (missing, misspelled or wrong-type \
+fields) return a tool result with `isError: true`, text beginning `invalid_arguments: ` and no \
+`structuredContent`, since an invalid call cannot produce a valid result under the tool's \
+`outputSchema`. Other refusals are JSON-RPC errors; `data.code` names the cause. Host failures \
+include `host` and `retryable`. If `job_status` or `list_sessions` reaches no host, \
+its `isError` result carries the listing with `ok: false` and `code: \"unreachable\"`. Partial \
+listings have `ok: false` without a code and are not errors.\n\n\
 ## Large answers\n\n\
-A tool answer carries its JSON twice, as `structuredContent` and as a text block. A result that \
-would pass 15 MiB keeps `structuredContent` whole and replaces the text with the notice \
-`{\"notice\":\"text_omitted\",\"read\":\"structuredContent\",\"result_bytes\":N,\"limit_bytes\":15728640}`, \
-so a `run` whose output reached the 8 MiB bound fits the 16 MiB one message may have in the \
-official SDK clients. An answer whose structured content alone passes that limit does \
-not fit: narrow the hosts, or submit a job and read its log by offset.\n\n\
+A result over 15 MiB of serialized JSON keeps its `structuredContent` and replaces the duplicate \
+text with `{\"notice\":\"text_omitted\",\"read\":\"structuredContent\",\"result_bytes\":N,\"limit_bytes\":15728640}`. \
+If the message still exceeds the SDK's 16 MiB limit, narrow the host set or submit a job and \
+read its log by offset. Text-only results keep their text.\n\n\
 ## Browser origins over HTTP\n\n\
-The served mount (`/mcp`) checks the `Origin` header before the token. A client that \
-sends none, as the SDK clients do, is admitted. A browser page is admitted when its origin is \
-the address the request was sent to (`Origin: https://deck.example` with `Host: deck.example`), \
-or when the operator declared it with `serve --mcp-origin <ORIGIN>`, which a page needs behind a \
-proxy that rewrites `Host`. Any other origin, `null` included, gets 403 with code `refused` and a \
-message naming the origin. The bearer token is required in every case.\n";
+The `/mcp` mount checks `Origin` before the token. Requests without `Origin` are admitted. \
+A browser page is admitted when its origin matches the request address (`Origin: \
+https://deck.example` with `Host: deck.example`); behind a proxy that rewrites `Host`, declare \
+the page's origin with `serve --mcp-origin <ORIGIN>`. Other origins, including `null`, get 403 \
+`refused` with the origin in the message. Every request still needs the bearer token.\n";
 
 /// The table of contents, which is also the answer to "what can this thing do".
 fn render_index(out: &mut String, tools: &[Tool]) {
     let _ = writeln!(out, "{REFUSALS}");
     let _ = writeln!(out, "## The tools\n");
-    let _ = writeln!(out, "| Tool | Reads or writes | What it does |");
-    let _ = writeln!(out, "|------|-----------------|--------------|");
+    let _ = writeln!(out, "| Tool | Access |");
+    let _ = writeln!(out, "|------|--------|");
     for tool in tools {
         let _ = writeln!(
             out,
-            "| [`{name}`](#{name}) | {} | {} |",
+            "| [`{name}`](#{name}) | {} |",
             if read_only(tool) {
                 "read-only"
             } else {
                 "mutating"
             },
-            escape(&first_sentence(description(tool))),
             name = tool.name,
         );
     }
@@ -237,7 +211,7 @@ fn render_index(out: &mut String, tools: &[Tool]) {
 }
 
 /// One tool: its prose, then a row per argument.
-fn render_tool(out: &mut String, tool: &Tool) -> Result<()> {
+fn render_tool(out: &mut String, tool: &Tool, shared_preview: &mut Option<String>) -> Result<()> {
     let _ = writeln!(out, "### `{}`\n", tool.name);
     let doc = description(tool);
     if doc.is_empty() {
@@ -265,7 +239,7 @@ fn render_tool(out: &mut String, tool: &Tool) -> Result<()> {
         .and_then(serde_json::Value::as_object)
     else {
         let _ = writeln!(out, "Takes no arguments.\n");
-        render_answer(out, tool)?;
+        render_answer(out, tool, shared_preview)?;
         return Ok(());
     };
 
@@ -300,22 +274,24 @@ fn render_tool(out: &mut String, tool: &Tool) -> Result<()> {
         );
     }
     out.push('\n');
-    render_answer(out, tool)?;
+    render_answer(out, tool, shared_preview)?;
     Ok(())
 }
 
-/// The shape of what comes back, from the tool's own `outputSchema`.
-///
-/// Every tool published an `outputSchema` of `{}` until that change — a schema that
-/// accepts anything, which is a promise to validate and a refusal to. Now the
-/// schema is derived from the type the server actually builds, and this is that
-/// schema read back: rename a field in `answers.rs` and this table renames with
-/// it, because there is no second document.
-///
-/// A mutating tool's answer is `anyOf` — the plan-then-confirm envelope, or the
-/// result — so its fields are listed per shape. Fails closed on a tool with no
-/// output schema, which is how this stops being true again.
-fn render_answer(out: &mut String, tool: &Tool) -> Result<()> {
+/// Document the preview fields shared by the listed tools.
+fn render_shared_preview(out: &mut String, table: Option<&str>) {
+    if let Some(table) = table {
+        let _ = writeln!(out, "## Confirmation preview\n");
+        let _ = writeln!(
+            out,
+            "Confirm by resending the same request with its `plan_token`.\n"
+        );
+        out.push_str(table);
+    }
+}
+
+/// Document each response listed in the tool's output schema.
+fn render_answer(out: &mut String, tool: &Tool, shared_preview: &mut Option<String>) -> Result<()> {
     let Some(schema) = tool.output_schema.as_deref() else {
         return Err(Error::unclassifiable(
             GENERATOR,
@@ -325,26 +301,13 @@ fn render_answer(out: &mut String, tool: &Tool) -> Result<()> {
             ),
         ));
     };
-    let shapes = schema
-        .get("anyOf")
-        .and_then(serde_json::Value::as_array)
-        .map(|list| list.iter().collect::<Vec<_>>());
+    let shapes = schema.get("anyOf").and_then(serde_json::Value::as_array);
 
     let mut rendered = 0usize;
     let mut body = String::new();
     if let Some(shapes) = shapes {
         for shape in shapes {
-            // An `anyOf` variant is a `$ref` into `$defs`, because that is how
-            // `schemars` renders a named type inside an untagged enum. Following it
-            // is the difference between "one of two shapes" and naming them.
-            let resolved = resolve(schema, shape);
-            let Some(properties) = resolved
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-            else {
-                continue;
-            };
-            rendered += render_answer_fields(&mut body, schema, properties, &tool.name)?;
+            rendered += render_variant(&mut body, schema, shape, &tool.name, shared_preview)?;
         }
     } else {
         let referenced = schema
@@ -374,12 +337,41 @@ fn render_answer(out: &mut String, tool: &Tool) -> Result<()> {
         ));
     }
     if rendered > 1 {
-        let _ = writeln!(out, "Answers one of these shapes:\n");
+        let _ = writeln!(out, "**Possible responses**\n");
     } else {
-        let _ = writeln!(out, "Answers:\n");
+        let _ = writeln!(out, "**Response**\n");
     }
     out.push_str(&body);
     Ok(())
+}
+
+/// Link to the first preview table when this tool documents the same fields.
+fn render_variant(
+    out: &mut String,
+    document: &serde_json::Map<String, serde_json::Value>,
+    shape: &serde_json::Value,
+    tool: &str,
+    shared_preview: &mut Option<String>,
+) -> Result<usize> {
+    let Some(fields) = resolve(document, shape)
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(0);
+    };
+    let reference = shape.get("$ref").and_then(serde_json::Value::as_str);
+    if reference != Some("#/$defs/PlanRequired") || fields.is_empty() {
+        return render_answer_fields(out, document, fields, tool);
+    }
+
+    let mut table = String::new();
+    let count = render_answer_fields(&mut table, document, fields, tool)?;
+    if *shared_preview.get_or_insert_with(|| table.clone()) == table {
+        out.push_str("[Confirmation preview](#confirmation-preview)\n\n");
+    } else {
+        out.push_str(&table);
+    }
+    Ok(count)
 }
 
 /// Writes one answer shape's documented fields and returns whether it rendered.
@@ -429,18 +421,6 @@ fn read_only(tool: &Tool) -> bool {
 
 fn description(tool: &Tool) -> &str {
     tool.description.as_deref().unwrap_or_default().trim()
-}
-
-/// The first sentence, for the index row.
-///
-/// Flattened first, because a doc comment is wrapped for source width: a row
-/// that kept those line breaks would end the Markdown table at the first one.
-fn first_sentence(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.find(". ") {
-        Some(end) => flat.get(..=end).unwrap_or(&flat).trim().to_owned(),
-        None => flat,
-    }
 }
 
 /// A JSON Schema fragment as a type a reader can recognise.

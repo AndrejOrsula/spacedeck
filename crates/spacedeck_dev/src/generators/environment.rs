@@ -1,23 +1,8 @@
-//! The `environment` generator: `docs/reference/environment.md`.
-//!
-//! Two sources of truth, because there are two kinds of environment variable
-//! here and neither can produce the other:
-//!
-//! - **read** — a variable spacedeck reads out of its own environment. The truth
-//!   is the `std::env::var`/`var_os` call sites, collected by walking the
-//!   workspace's expressions with `syn::visit`. An `env::var` call lives inside
-//!   a function body, so nothing that stops at items would see it.
-//! - **set** — a variable spacedeck puts into some *other* process's
-//!   environment. `SPACEDECK_SCRIPT_B64` is the wire protocol's own variable:
-//!   it never appears in a `var` call because the process that reads it
-//!   is the remote `sh`. Its truth is the `const` that names it, cross-checked
-//!   against the file the catalog points at.
-//!
-//! Neither source carries prose. A call site knows the name and nothing else, so
-//! the descriptions are curated in `environment.toml` — and the generator is
-//! fail-closed in both directions: a variable read by the code and missing from
-//! the catalog stops the run, and so does a catalog entry that nothing reads.
-//! Drift can therefore only be a red build, never a quiet omission.
+//! Generate `docs/reference/environment.md` from code and
+//! `.github/scripts/environment.toml`. Collect variables read by spacedeck from
+//! `std::env` calls; collect variables set for other processes from named
+//! constants, including the remote-shell variable name. Require the catalog
+//! and code to match in both directions; descriptions remain curated there.
 
 use crate::error::{Error, Result};
 use crate::generated_doc;
@@ -61,10 +46,9 @@ impl GeneratedDoc for EnvironmentReference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Scope {
-    /// Part of the tool's user-facing surface.
+    /// A setting used by the installed program.
     User,
-    /// A knob for working on spacedeck itself: test gates, and nothing a user
-    /// of the binary would set.
+    /// A setting for building or testing spacedeck.
     Developer,
 }
 
@@ -383,11 +367,7 @@ fn verify_declaration(name: &str, entry: &Entry) -> Result<()> {
             format!("{name} is catalogued as `set` but has no `declared_by` file"),
         ));
     };
-    let text = fs::read_to_string(generated_doc::repo_root().join(source))
-        .map_err(|io| Error::io(source, io))?;
-    let parsed = syn::parse_file(&text).map_err(|error| {
-        Error::unclassifiable(GENERATOR, format!("{source} does not parse: {error}"))
-    })?;
+    let parsed = super::parse_source_file(source, GENERATOR)?;
 
     // Associated consts count, not only free ones: a variable that belongs to
     // one type — the gang's hostfile belongs to `Admission` — reads better as
@@ -417,23 +397,18 @@ fn render_page(catalog: &Catalog, sites: &BTreeMap<String, BTreeSet<String>>) ->
     let mut out = String::new();
 
     let _ = writeln!(out, "## Read by spacedeck\n");
-    let _ = writeln!(out, "| Variable | Description | Read in |");
-    let _ = writeln!(out, "|----------|-------------|---------|");
+    let _ = writeln!(out, "| Variable | Description |");
+    let _ = writeln!(out, "|----------|-------------|");
     for (name, entry) in catalog
         .vars
         .iter()
         .filter(|(_, entry)| entry.origin == Origin::Read && entry.scope == Scope::User)
     {
-        let _ = writeln!(out, "{}", read_row(name, entry, sites));
+        let _ = writeln!(out, "| `{name}` | {} |", entry.summary.trim());
     }
     out.push('\n');
 
     let _ = writeln!(out, "## Set by spacedeck\n");
-    let _ = writeln!(
-        out,
-        "These are put into another process's environment rather than read from \
-         spacedeck's own.\n"
-    );
     let _ = writeln!(out, "| Variable | Description | Declared in |");
     let _ = writeln!(out, "|----------|-------------|-------------|");
     for (name, entry) in catalog
@@ -451,11 +426,7 @@ fn render_page(catalog: &Catalog, sites: &BTreeMap<String, BTreeSet<String>>) ->
     out.push('\n');
 
     let _ = writeln!(out, "## Developer knobs\n");
-    let _ = writeln!(
-        out,
-        "Not part of the tool's surface: these gate tests when working on \
-         spacedeck itself.\n"
-    );
+    let _ = writeln!(out, "Used by tests and project checks.\n");
     let _ = writeln!(out, "| Variable | Description | Read in |");
     let _ = writeln!(out, "|----------|-------------|---------|");
     for (name, entry) in catalog

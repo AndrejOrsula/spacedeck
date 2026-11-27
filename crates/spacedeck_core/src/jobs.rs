@@ -1,12 +1,8 @@
-//! Public job engine declarations and their implementation modules.
+//! Public job engine declarations and implementation modules.
 //!
-//! # Cached host facts and fresh boot identity
-//!
-//! Host capabilities and the context derived from them are kept in the shared
-//! client cache. They describe the host as it was probed, so a poll also reads
-//! the host's current boot id. Reconciliation uses that poll response; when a
-//! valid current id differs from the cached probe's id, the cached context is
-//! forgotten so later operations probe the restarted host again.
+//! Cached capabilities describe the last probe. Poll reconciliation also reads
+//! the current boot id and drops that cache when a valid id shows the host
+//! restarted, forcing later operations to probe again.
 
 pub mod run;
 

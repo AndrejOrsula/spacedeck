@@ -1,30 +1,16 @@
-//! Lifting named variables out of this client's environment.
+//! Forwarding configured variables from the submitter's environment.
 //!
-//! `defaults.env_passthrough` names variables a job should inherit from the
-//! machine that submitted it — an API key being the case it exists for. The
-//! list was parsed, defaulted, and then read by nothing, so a fleet configured
-//! to forward a key forwarded none: jobs ran without it, which for a logging
-//! client means succeeding while recording nothing.
+//! `defaults.env_passthrough` names variables to add to job environments.
 //!
-//! # Why the value never appears anywhere but the job
+//! Values travel over stdin into a mode-0600 file on the target, not in a
+//! command string that may appear in `/proc/<pid>/cmdline`. They are
+//! not logged or included in audit records or `--json` output. They remain
+//! plaintext in the job directory for its retention window; `config check`
+//! reports this.
 //!
-//! These are secrets by assumption. They travel the same channel every other
-//! job environment value does — stdin, into a mode-0600 file on the target —
-//! because a command string becomes a world-readable `/proc/<pid>/cmdline`.
-//! Nothing here logs a value, and nothing puts one in an audit record
-//! or a `--json` result; `config check` is where the honest caveat lives, that
-//! a forwarded secret is plaintext at rest in the job directory for the
-//! retention window.
-//!
-//! # Why the dynamic reads are exempt from the environment catalog
-//!
-//! `cargo dev generate-all` walks the workspace for `env::var("…")` calls and
-//! refuses any whose argument is not a literal, so `docs/reference/environment.md`
-//! cannot silently miss one. The functions here that read names the
-//! *operator* supplied carry its marker in their doc comments: those names are
-//! configuration rather than part of the documented interface — the thing the
-//! page has to name is `defaults.env_passthrough`, which it does. Any other
-//! read in this file is still held to the literal-name rule.
+//! `cargo dev generate-all` catalogs literal `env::var("…")` names for
+//! `docs/reference/environment.md`. Reads of configured names carry the
+//! `env-catalog` marker; other reads must use literals.
 
 use crate::{render, token};
 use serde::de::{MapAccess, Visitor};
@@ -33,12 +19,11 @@ use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::{env, fmt};
 
-/// One captured view of the submitter's passthrough environment.
+/// Captured values from the submitter's passthrough environment.
 ///
-/// The snapshot is taken before an authority claim or gang admission. It is
-/// deliberately opaque: values are used only to build the private job stdin
-/// frame, while the internal fingerprint binds both presence and contents to
-/// the durable submission identity. `Debug` never prints values.
+/// Captured before authority claims or gang admission. Values are used only in
+/// the private job stdin frame; the fingerprint binds names, presence and
+/// contents to submission identity. `Debug` never prints values.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CapturedEnvironment {
     values: BTreeMap<String, Option<String>>,
@@ -119,14 +104,12 @@ impl CapturedEnvironment {
     }
 }
 
-/// Reads the named variables from this process's environment.
+/// Reads named variables from this process's environment.
 ///
 /// env-catalog: names come from configuration
 ///
-/// A name that is not set locally is **skipped**, not exported empty. The two
-/// are different to the program receiving them: an empty `WANDB_API_KEY` looks
-/// like a credential and fails somewhere deep inside a client library, while an
-/// absent one takes the offline path that library already has.
+/// Unset names are omitted, not exported as empty values. A receiving program
+/// can distinguish an absent credential such as `WANDB_API_KEY` from an empty one.
 #[must_use]
 pub fn lift(names: &[String]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -142,9 +125,7 @@ pub fn lift(names: &[String]) -> BTreeMap<String, String> {
 ///
 /// env-catalog: names come from configuration
 ///
-/// For `config check`, which is where a passthrough that will silently do
-/// nothing should be visible — the alternative is discovering it from a job
-/// that ran for six hours and logged nowhere.
+/// Used by `config check` to report configured names missing from this process.
 #[must_use]
 pub fn missing(names: &[String]) -> Vec<String> {
     names
@@ -154,14 +135,8 @@ pub fn missing(names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The values for every name asked for, or the names that are not set here.
-///
-/// The two halves belong together: a face that lifts without checking sends a
-/// command out with a credential silently absent, and the failure that
-/// produces is minutes away from its cause. Returning the missing names rather
-/// than a message lets each face word its own refusal — `--env` on the command
-/// line, a field in the cockpit, a tool argument for an agent — while the rule
-/// stays here.
+/// Returns all requested values, or the names that are unset. Each face can
+/// report missing values in its own way while sharing the same check.
 ///
 /// # Errors
 ///

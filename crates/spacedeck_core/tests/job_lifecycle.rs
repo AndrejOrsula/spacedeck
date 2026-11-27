@@ -64,7 +64,7 @@ impl Drop for Sandbox {
     }
 }
 
-/// Releases a gated payload even when a fixture assertion fails.
+/// Releases the payload marker even when a fixture assertion fails.
 struct ReleaseOnDrop(PathBuf);
 /// A payload's wait for `path`, fenced on this test process: a run that is
 /// killed must not leave a supervised payload polling for a marker nobody
@@ -110,8 +110,8 @@ fn run_wire(script: &str, stdin: &[u8]) -> (String, i32) {
     run_wire_with_path(script, stdin, None)
 }
 
-/// Runs a detached launch with a release-gated payload and bounds the launch
-/// wait. On timeout, release the payload before collecting output so a
+/// Runs a detached launch with a payload waiting on a release marker and
+/// bounds the launch wait. On timeout, release the payload before collecting output so a
 /// synchronous regression cannot strand a test process.
 fn run_wire_detached(script: &str, stdin: &[u8], release: &Path) -> (String, i32, Duration) {
     let wire = WireCommand::default().render(script);
@@ -139,7 +139,7 @@ fn run_wire_detached(script: &str, stdin: &[u8], release: &Path) -> (String, i32
     let out = child.wait_with_output().unwrap();
     assert!(
         detached,
-        "launch did not return within 20s while payload remained gated ({elapsed:?})"
+        "launch did not return within 20s while payload waited for release ({elapsed:?})"
     );
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -228,14 +228,14 @@ fn await_status(
     last
 }
 
-fn assert_running_release_gate(root: &StateRoot, id: &JobId, release: &Path) {
+fn assert_payload_waiting_for_release(root: &StateRoot, id: &JobId, release: &Path) {
     assert_eq!(
         await_status(root, id, &JobStatus::Running, Duration::from_secs(30)),
         JobStatus::Running
     );
     assert!(
         !release.exists(),
-        "payload passed its release gate before launch returned"
+        "payload was released before launch returned"
     );
 }
 
@@ -1114,7 +1114,7 @@ fn a_job_runs_detached_and_records_its_own_outcome() {
 
     // The release file keeps the payload alive while proving launch returned.
     assert!(submit_time < Duration::from_secs(5));
-    assert_running_release_gate(&root, &id, &release);
+    assert_payload_waiting_for_release(&root, &id, &release);
     fs::write(&release, "release").unwrap();
 
     let status = await_terminal(&root, &id, Duration::from_secs(20));
@@ -1165,7 +1165,7 @@ fn a_detached_job_journal_is_versioned_private_and_env_free() {
     assert_eq!(code, 0, "{out}");
 
     let dir = PathBuf::from(root.job_dir(&id));
-    assert_running_release_gate(&root, &id, &release);
+    assert_payload_waiting_for_release(&root, &id, &release);
     let events = dir.join("events.jsonl");
     assert_initial_journal(&events, &id, secret);
 
@@ -1242,7 +1242,7 @@ fn terminal_status_survives_a_detached_journal_write_failure() {
     }
     assert!(
         !release.exists(),
-        "payload passed its release gate before journal fault"
+        "payload was released before the journal fault"
     );
 
     // A directory cannot accept the append redirection used by the journal.
@@ -1291,7 +1291,7 @@ fn detached_journal_retention_stays_bounded() {
     }
     assert!(
         !release.exists(),
-        "payload passed its release gate before retention fixture"
+        "payload was released before the retention fixture"
     );
 
     let events = dir.join("events.jsonl");

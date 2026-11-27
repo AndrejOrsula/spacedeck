@@ -223,30 +223,22 @@ Host *
 ";
 
 #[test]
-fn an_alias_resolves_to_its_hostname_and_user() {
+fn sample_config_resolves_aliases_wildcards_and_first_match_in_order() {
     let cfg = SshConfigFile::parse(SAMPLE);
-    let t = cfg.resolve("edge", "default");
-    assert_eq!(t.hostname, "edge.example");
-    assert_eq!(t.user, "alice");
-    assert_eq!(t.port, 22);
-}
-
-#[test]
-fn a_wildcard_block_matches_a_family_of_hosts() {
-    let cfg = SshConfigFile::parse(SAMPLE);
-    let t = cfg.resolve("queue7", "default");
-    assert_eq!(t.user, "lab");
-    assert_eq!(t.port, 2222);
-    assert_eq!(t.hostname, "queue7");
-}
-
-#[test]
-fn the_first_matching_block_wins_as_openssh_specifies() {
-    let cfg = SshConfigFile::parse(SAMPLE);
-    // `Host *` also sets User, but `Host edge` came first.
-    assert_eq!(cfg.resolve("edge", "x").user, "alice");
-    // Nothing more specific matches, so the wildcard applies.
-    assert_eq!(cfg.resolve("stranger", "x").user, "fallback");
+    for (alias, hostname, user, port) in [
+        ("edge", "edge.example", "alice", 22),
+        ("queue7", "queue7", "lab", 2222),
+        ("stranger", "stranger", "fallback", 22),
+    ] {
+        let target = cfg.resolve(alias, "default");
+        assert_eq!(target.hostname, hostname, "Host {alias}");
+        assert_eq!(target.user, user, "Host {alias}");
+        assert_eq!(target.port, port, "Host {alias}");
+    }
+    // The specific block appears before `Host *`, so it wins even when the
+    // caller supplies another fallback user.
+    assert_eq!(cfg.resolve("edge", "x").user, "alice", "Host edge");
+    assert_eq!(cfg.entries.len(), 3, "unknown SAMPLE keyword is skipped");
 }
 
 #[test]
@@ -255,10 +247,10 @@ fn the_first_value_in_one_block_wins_too() {
         "Host target\n  HostName first.example\n  HostName second.example\n  User first\n  User second\n  Port 2200\n  Port 2201\n  IdentityFile first-key\n  IdentityFile second-key\n",
     );
     let target = cfg.resolve("target", "default");
-    assert_eq!(target.hostname, "first.example");
-    assert_eq!(target.user, "first");
-    assert_eq!(target.port, 2200);
-    assert_eq!(target.identity_files.len(), 2);
+    assert_eq!(target.hostname, "first.example", "Host target");
+    assert_eq!(target.user, "first", "Host target");
+    assert_eq!(target.port, 2200, "Host target");
+    assert_eq!(target.identity_files.len(), 2, "Host target");
 }
 
 #[test]
@@ -650,9 +642,8 @@ fn identity_files_expand_a_leading_tilde() {
     assert!(t.identity_files[0].ends_with(".ssh/id_queue"));
 }
 
-/// Live tests, against a real sshd. Ignored by default and env-gated, per
-/// the testing strategy: the mock is the fast path, a real server is the
-/// proof, and neither should make an offline `cargo test` fail.
+/// Live tests against a real sshd. Run only when `SPACEDECK_LIVE_HOST` is set;
+/// ordinary offline tests use the mock and do not require a server.
 ///
 /// Run with: `SPACEDECK_LIVE_HOST=<alias> cargo test --features system -- --ignored`
 /// TEST-NET-1 (RFC 5737): guaranteed not to route anywhere, so a connect

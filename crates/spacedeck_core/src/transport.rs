@@ -27,20 +27,10 @@ use tokio::time;
 /// a `dyn Transport` without knowing which implementation it has.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// How much of one command's output is kept in memory before it is dropped.
+/// Maximum output retained per command, in bytes.
 ///
-/// The outgoing script has a ceiling (`crate::render::SCRIPT_CEILING`), a log
-/// read has one (the `max_bytes` every caller passes), and a job's on-target
-/// log has one. The output coming *back* from an interactive command had none:
-/// it was collected into a `Vec<u8>` that grew for as long as the command
-/// wrote, so `run @all -- cat /dev/urandom` — or an ordinary mistyped command —
-/// was a memory-exhaustion bug in whatever process issued it, which for
-/// `serve` is a long-lived server holding sixteen of them at once.
-///
-/// Eight mebibytes: far above any output a person reads or an agent parses,
-/// far below what a fan-out can afford to hold per host. A command that
-/// exceeds it keeps its first eight mebibytes and says so, rather than being
-/// silently shortened.
+/// Eight mebibytes bounds memory use during fan-out. Oversized output retains
+/// its prefix and reports truncation.
 pub const OUTPUT_CEILING_BYTES: usize = 8 << 20;
 
 /// Maximum text carried by one streaming transport chunk.
@@ -102,7 +92,7 @@ pub enum TransportError {
     },
     /// The host answered but refused the credentials.
     ///
-    /// Not retryable: retrying an authentication failure just locks accounts.
+    /// Not retryable: retrying an authentication failure locks accounts.
     #[error("authentication failed for {host}: {message}")]
     AuthFailed {
         /// The host that refused.
@@ -110,14 +100,10 @@ pub enum TransportError {
         /// What the underlying client said.
         message: String,
     },
-    /// The session was established but no channel could be opened on it.
+    /// The session was established, but opening a channel failed.
     ///
-    /// Distinct from [`Self::ExecFailed`] because of *when* it happens: no exec
-    /// request has been written, so the remote command demonstrably has not
-    /// started and one retry on a fresh session cannot run anything twice.
-    /// `ExecFailed` used to cover this case too, and the retry that keyed on it
-    /// could therefore re-send a job launch, a `kill` or an rsync whose request
-    /// had already reached the wire.
+    /// No exec request was sent, so the command did not start and may be retried
+    /// on a fresh session. This differs from [`Self::ExecFailed`].
     #[error("could not open a channel on {host}: {message}")]
     ChannelOpenFailed {
         /// The host whose channel could not be opened.
@@ -125,15 +111,11 @@ pub enum TransportError {
         /// What the underlying client said.
         message: String,
     },
-    /// The session was established but the command could not be started.
+    /// The command could not be started.
     ///
-    /// This means the command was *not* started: the exec request
-    /// could not be sent on the channel, the command could not be rendered
-    /// (no supported decoder, an unusable SSH configuration or `ProxyJump`), or
-    /// a local `spawn` failed. A launch path may treat it as proof of a
-    /// non-launch and return capacity. Anything that goes wrong once the
-    /// request has been handed to the session or the child exists is
-    /// [`Self::PostSpawnFailed`], never this.
+    /// Rendering, exec-request or local spawn failure means no launch occurred.
+    /// Failures after the request is accepted or the child exists are
+    /// [`Self::PostSpawnFailed`], not this variant.
     #[error("could not execute on {host}: {message}")]
     ExecFailed {
         /// The host.
@@ -141,14 +123,10 @@ pub enum TransportError {
         /// What went wrong.
         message: String,
     },
-    /// The command was started, and the transport failed afterwards.
+    /// The command started, then the transport failed.
     ///
-    /// Pipe capture, a bounded read, `wait`, or an SSH channel write after the
-    /// exec request was accepted. The child exists — it may be running right
-    /// now — so no launch path may treat this as proof of a non-launch, and
-    /// `run` reports it as `failed` without a replay. `ExecFailed` used to
-    /// cover these too, and a post-spawn plumbing fault could therefore let a
-    /// job launch be retried and start a second copy.
+    /// The child may still be running. Do not treat this as a non-launch or
+    /// replay it. `run` reports `failed`.
     #[error("{host}: command started but the transport failed afterwards: {message}")]
     PostSpawnFailed {
         /// The host.
@@ -166,14 +144,10 @@ pub enum TransportError {
         /// The timeout that elapsed.
         timeout_ms: u64,
     },
-    /// An idempotent read was abandoned at its deadline by [`within`].
+    /// An idempotent read exceeded its deadline in [`within`].
     ///
-    /// Distinct from [`Self::TimedOut`] because of what was abandoned: a
-    /// session listing, a pane dump or a cold host's capability probe in
-    /// front of one, never a command with an effect. The read may still be
-    /// running there too, but running it again changes nothing, so this one
-    /// is retryable. Folding it into `TimedOut` made every face refuse a
-    /// refresh of a listing as though it were a second `git pull`.
+    /// Listings, pane dumps and capability probes may be retried. Mutating
+    /// command timeouts use [`Self::TimedOut`] because their outcome is unknown.
     #[error("read on {host} did not finish within its {timeout_ms} ms deadline")]
     ReadTimedOut {
         /// The host.
@@ -198,34 +172,14 @@ impl TransportError {
         }
     }
 
-    /// Whether retrying could plausibly succeed *and* could not repeat work.
+    /// Whether retrying is safe and may succeed.
     ///
-    /// `Unreachable`, which means no connection was established and so the
-    /// command demonstrably never ran; and `ReadTimedOut`, which only
-    /// [`within`] raises, over reads that are safe to repeat.
-    ///
-    /// **A timeout is deliberately not retryable**, and it used to be. The
-    /// timeout wraps the whole exec — connection *and* execution — so a host
-    /// that took too long may well be one where the command is running right
-    /// now. Retrying then starts a second copy: `--retries 3` on a `git pull`
-    /// that took a moment too long is three of them. The flag's own help has
-    /// always said "retry a host that was **unreachable** this many times", so
-    /// this is the behaviour the documentation already described.
-    ///
-    /// The connection-phase timeout is genuinely safe to retry and is
-    /// indistinguishable from the other kind at this level, so both are
-    /// refused. Failing closed costs a retry that would have worked; failing
-    /// open costs a command that ran twice. A read deadline is the exception
-    /// that can be told apart: the caller declared the operation an
-    /// idempotent read by wrapping it in [`within`], so it is
-    /// [`Self::ReadTimedOut`] and is retryable.
-    ///
-    /// Authentication failures are not retryable either: repeating them
-    /// achieves nothing and, on hosts with lockout policies, achieves something
-    /// worse than nothing.
-    ///
-    /// A [`Self::PostSpawnFailed`] is the timeout's case made explicit: the
-    /// child exists, so a retry is a second copy.
+    /// Only [`Self::Unreachable`] (no connection, so no command ran) and
+    /// [`Self::ReadTimedOut`] (a read explicitly bounded by [`within`]) qualify.
+    /// Exec timeouts may leave a command running, and post-spawn failures mean
+    /// the child exists; retrying either can duplicate work. Connection
+    /// timeouts are indistinguishable from exec timeouts here, so fail closed.
+    /// Authentication retries can trigger host lockouts.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Unreachable { .. } | Self::ReadTimedOut { .. })
@@ -234,26 +188,10 @@ impl TransportError {
 
 /// Awaits a read-only exchange with `host`, abandoning it after `deadline`.
 ///
-/// A host that completes the SSH handshake and then never finishes the
-/// command — a wedged tmux server, a hung filesystem under the probe — holds
-/// the native transport for as long as the channel stays open, which is
-/// forever: it waits for the channel to close and has no bound of its own.
-/// This is that bound for reads that are safe to abandon (session listing and
-/// pane reads), applied to the whole operation, so a cold host's capability
-/// probe and connection count against it too.
-///
-/// The elapsed bound is [`TransportError::ReadTimedOut`]: the host is
-/// classified unreachable, as on a command timeout, but retryable, because
-/// what was abandoned is a read and asking again cannot repeat an effect. It
-/// used to be [`TransportError::TimedOut`], whose refusal is right for a
-/// command that may be running and wrong for a listing a face wants to
-/// refresh. A failure of `operation` itself, a command timeout included,
-/// passes through with its own verdict. `Duration::ZERO` means no bound, as
-/// `RunOptions::timeout` reads it.
-///
-/// Mutating job-engine scripts must not be wrapped in this: abandoning one
-/// leaves an outcome nobody observed, and the retryable verdict this
-/// reports would then invite a second copy.
+/// The deadline covers connection and capability probing. Expiry returns the
+/// retryable [`TransportError::ReadTimedOut`]. Operation errors pass through.
+/// `Duration::ZERO` disables the bound. Do not wrap mutating scripts. Their
+/// outcome would be unknown and retry could duplicate effects.
 ///
 /// # Errors
 ///
@@ -304,12 +242,10 @@ impl ExecOutcome {
 pub trait Transport: Send + Sync {
     /// Returns the effective target identity used when binding an approval.
     ///
-    /// The default is the typed inventory host projection, which gives local
-    /// and test transports a stable identity without asking them to duplicate
-    /// the inventory model. A native transport that resolves aliases or
-    /// applies connection policy overrides this with the values that actually
-    /// select a target. This lookup is synchronous: it must happen before the
-    /// approval gate and must not open a connection or probe a host.
+    /// The default uses the typed inventory host projection. Native transports
+    /// override it when aliases or connection policy change target selection.
+    /// This synchronous lookup runs before approval and must not connect or
+    /// probe the host.
     ///
     /// # Errors
     ///
@@ -373,19 +309,11 @@ pub trait Transport: Send + Sync {
         })
     }
 
-    /// Runs `command`, handing output to `chunks` as it arrives.
+    /// Runs `command`, passing output chunks to `chunks` as they arrive.
     ///
-    /// The default implementation runs to completion and delivers the result in
-    /// one piece. That is correct and it is not a stream, which is exactly what
-    /// `run --stream` did for a long time: it split a *finished* command's
-    /// output into per-line events, so a training run printing an epoch a
-    /// minute produced nothing for an hour and then an hour of lines at once —
-    /// while the page explaining why streaming exists said an envelope "cannot
-    /// express a stream without buffering it to completion".
-    ///
-    /// A transport that can do better overrides this. [`SshTransport`] and a
-    /// production [`LocalTransport`] do; the fixture form keeps its historical
-    /// completion-first behavior so existing conformance tests remain stable.
+    /// The default waits for completion and sends one chunk. Streaming-capable
+    /// transports override it. Fixtures retain completion-first behavior for
+    /// conformance tests.
     ///
     /// [`SshTransport`]: crate::ssh::SshTransport
     fn exec_streaming<'a>(
@@ -491,15 +419,11 @@ pub async fn send_bounded_chunks(chunks: &mpsc::Sender<Chunk>, stream: Stream, t
     }
 }
 
-/// Appends the original byte prefix to a bounded raw-output buffer.
-/// Returns whether input was discarded or the full buffer ends in invalid UTF-8.
+/// Appends a byte prefix and reports truncation or an incomplete UTF-8 suffix.
 ///
-/// A target may split a multi-byte sequence across channel packets. Incomplete
-/// bytes are retained below the cap and become valid when the next packet
-/// arrives. A full buffer stays full until [`finalize_bounded_bytes`] removes
-/// its invalid suffix: trimming earlier would reopen capacity and stitch later
-/// bytes onto a prefix from before the discarded scalar. Callers must finalize
-/// before decoding a capped buffer, and must not append after finalization.
+/// Retain split UTF-8 bytes below the cap for the next packet. Keep a full
+/// buffer full until [`finalize_bounded_bytes`] removes an invalid suffix.
+/// Finalize before decoding and do not append afterwards.
 pub fn retain_bounded_bytes(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize) -> bool {
     if buffer.len() >= max_bytes {
         return !data.is_empty();
@@ -627,25 +551,12 @@ async fn emit_valid_prefix(
     }
 }
 
-/// An in-process transport that runs commands through the local shell.
+/// An in-process transport that runs rendered commands through the local shell.
 ///
-/// This is the conformance suite's fast path, and it is genuinely useful beyond
-/// tests: it executes the same rendered wire command a real host would receive,
-/// so the rendering layer is exercised end to end without a network.
-///
-/// It is not a substitute for the real thing. It cannot produce a partition, a
-/// reboot, or an authentication failure, which is exactly why the design
-/// insists a containerized sshd passes the same suite.
-///
-/// Every command runs with its own `TMPDIR` rather than the one this process
-/// inherited. A supervised run keeps its markers in
-/// `${TMPDIR:-/tmp}/spacedeck-<uid>/`, and a stand-in "host" that is
-/// really this account on this machine would otherwise create, write and
-/// race over the operator's own supervision directory every time a test
-/// suite ran — and a test that plants a hostile directory there would plant
-/// it for the operator. The directory is made on first use, shared by clones,
-/// and removed when the last clone is dropped; [`Self::with_tmpdir`] names one
-/// explicitly instead.
+/// Useful for fast conformance checks, but it cannot model network or
+/// authentication failures. Commands use an isolated `TMPDIR` so supervision
+/// markers do not touch the operator's state. Clones share that directory and
+/// remove it when the last clone drops. [`Self::with_tmpdir`] selects one.
 #[derive(Debug, Clone, Default)]
 pub struct LocalTransport {
     /// Hosts that should behave as though unreachable, by inventory name.

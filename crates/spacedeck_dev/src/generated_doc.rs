@@ -1,20 +1,6 @@
-//! The `GeneratedDoc` contract, and the pragma splice that enforces it.
-//!
-//! A generated page is a hand-written page with one machine-owned region in it.
-//! Everything outside the pragmas belongs to whoever wrote the prose, and this
-//! module's whole job is to leave it alone while replacing what is between them.
-//!
-//! Three properties, and each one exists because its absence is a way for a
-//! reference page to lie:
-//!
-//! - **idempotent** — two `--mode write` runs agree byte for byte, so `--mode
-//!   check` can be a comparison of every byte rather than a fuzzy match;
-//! - **framing-preserving** — the author's prose, headings and the final newline
-//!   survive a regeneration;
-//! - **fail-closed** — a missing page, a missing pragma, a doubled pragma and a
-//!   generator that cannot read its source of truth are all errors, in every
-//!   mode. Silently writing an empty region would produce a page that looks
-//!   maintained and documents nothing.
+//! Replace the text between a reference page's markers and preserve the rest,
+//! including its final newline. Repeated writes produce the same bytes.
+//! Missing pages, invalid markers, and unreadable inputs stop generation.
 
 use crate::error::{Error, Result};
 use std::fs;
@@ -48,10 +34,9 @@ pub trait GeneratedDoc {
 pub enum Mode {
     /// Rewrite each page's generated region in place.
     Write,
-    /// Compare each page against what would be written, and fail on any
-    /// difference. This is the gate.
+    /// Fail if a page differs from its generated text.
     Check,
-    /// Print what each generator produces, touching nothing.
+    /// Print the generated text without writing files.
     DryRun,
 }
 

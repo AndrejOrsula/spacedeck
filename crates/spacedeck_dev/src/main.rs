@@ -26,7 +26,12 @@ use std::process::ExitCode;
 
 /// The developer tool's command line.
 #[derive(Debug, Parser)]
-#[command(name = "cargo dev", version, about, long_about = None)]
+#[command(
+    name = "cargo dev",
+    version,
+    about = "Build the cockpit and maintain generated references",
+    long_about = None
+)]
 struct Dev {
     /// The task to run.
     #[command(subcommand)]
@@ -58,9 +63,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        // The individual failures were already printed by `generate_all`, which
-        // runs every generator before returning, so a single invocation names
-        // every drifted page rather than only the first.
+        // `generate_all` reports each failure before returning.
         Err(_) => ExitCode::FAILURE,
     }
 }

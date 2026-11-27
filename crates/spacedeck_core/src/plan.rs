@@ -1,30 +1,10 @@
-//! Plan tokens: the plan-then-confirm rail behind every mutating verb.
+//! One-use tokens for operations that require confirmation. A request
+//! within `autoconfirm_max_hosts` can proceed without a token.
 //!
-//! An agent asks for something destructive, gets back the fully expanded plan
-//! and a one-shot token, and has to call again with that token to execute. The
-//! round trip is where a human — or the agent's own second thought — gets to
-//! read what is about to happen.
-//!
-//! # What a token actually promises
-//!
-//! It pins the **expansion**: which jobs, which command strings, which caps, and
-//! a bounded lifetime. It deliberately does *not* pin placement for a submit,
-//! because placement is recomputed at drain time by design. Somebody approving
-//! "12 jobs on queue1–8" is approving the job set, and the plan text says so in
-//! those words rather than implying host-level approval it cannot keep.
-//!
-//! # Why tokens live on disk
-//!
-//! `spacedeck mcp --stdio` is one process per conversation. A token held in
-//! memory would not survive the process that minted it, so the confirm step
-//! would have to happen inside a single session — which is exactly the
-//! constraint a human reviewing a plan should not be under. On disk, beside the
-//! audit log, a plan can be approved minutes later or by a different face
-//! entirely, and it can be revoked.
-//!
-//! The store is a directory of one file per token, not a single file, so two
-//! concurrent faces cannot lose each other's writes, and consuming a token is a
-//! `remove_file` — atomic, and therefore genuinely one-shot.
+//! Tokens identify the approved jobs, commands and limits until expiry. Submit
+//! selects hosts when the queue drains. A later client can review, confirm or
+//! revoke a plan stored beside the audit log. Each token has its own file.
+//! Atomic `remove_file` prevents a second confirmation.
 
 use std::path::{Path, PathBuf};
 
@@ -67,11 +47,10 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::{fmt, fs, io, time};
 
-/// How long a minted plan stays valid.
+/// How long a created plan stays valid.
 ///
-/// Long enough for a human to read a twelve-job plan and answer, short enough
-/// that an approval cannot be banked and spent against a fleet that has since
-/// changed underneath it.
+/// Long enough for a human to read a twelve-job plan and answer, but short
+/// enough that approval cannot be saved and used after the fleet changes.
 pub const DEFAULT_TTL_SECS: u64 = 900;
 
 /// Maximum bytes in one private stored approval record.
@@ -123,13 +102,13 @@ impl From<&Limits> for EffectiveRunLimits {
     }
 }
 
-/// Builds the canonical private payload for a `run` plan gate.
+/// Builds the canonical private payload for a `run` plan approval.
 ///
 /// `Script` and `RunOptions` are borrowed so the same effective values can be
-/// passed to rendering and execution after the gate. Target identities are
+/// passed to rendering and execution after approval. Target identities are
 /// copied into the payload because they commonly come from a temporary
 /// transport-resolution result. Their order must match the resolved host
-/// order supplied to the gate.
+/// order supplied for the plan.
 #[cfg(feature = "system")]
 pub struct RunApproval<'a> {
     script: &'a Script,
@@ -209,7 +188,7 @@ impl<'a> RunApproval<'a> {
     /// Returns the private value to assign to [`Gate::payload`].
     ///
     /// The value contains secret environment values by design. Keep it inside
-    /// the gate/check/execute path; public plan projection drops it before
+    /// the approval/check/execute path; public plan projection drops it before
     /// serialization. Per-call supervision nonces are deliberately reduced to
     /// their protocol mode: a fresh nonce is an execution handle, not a change to
     /// the approved operation, and binding it would make independently created
@@ -283,12 +262,12 @@ pub struct Plan {
     /// plan is not a capability worth stealing separately from the file it
     /// lives in.
     pub token: String,
-    /// Which verb this plan is for. A token minted for `run` cannot confirm a
-    /// `submit`.
+    /// Which action this plan is for. A token created for `run` cannot confirm
+    /// a `submit`.
     pub action: String,
     /// Human-readable expansion: exactly what will happen, in words.
     pub summary: String,
-    /// The hosts the expansion resolved to at mint time.
+    /// The hosts the plan resolved to when it was created.
     pub hosts: Vec<String>,
     /// The verb's own arguments, retained as a source-compatible
     /// compatibility slot. It is always `null` in values returned by this
@@ -297,7 +276,7 @@ pub struct Plan {
     #[cfg_attr(feature = "schema", schemars(skip))]
     #[serde(skip)]
     pub payload: serde_json::Value,
-    /// Unix seconds when this was minted.
+    /// Unix seconds when this plan was created.
     pub minted_at: u64,
     /// Unix seconds after which it is refused.
     pub expires_at: u64,
@@ -333,7 +312,7 @@ struct StoredPlan {
     summary: String,
     /// Public resolved target set.
     hosts: Vec<String>,
-    /// Unix seconds when this was minted.
+    /// Unix seconds when this plan was created.
     minted_at: u64,
     /// Unix seconds after which it is refused.
     expires_at: u64,
@@ -656,11 +635,9 @@ fn mint_binding_key() -> Vec<u8> {
 /// Errors from the plan store.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
-    /// No such token, or it has already been spent.
+    /// The token does not exist or has already been used.
     ///
-    /// The two are deliberately one error: a token is one-shot, so "already
-    /// used" and "never existed" are the same answer to the only question that
-    /// matters — this call is not authorised.
+    /// Both cases return one error because neither token authorizes this call.
     #[error("plan token is unknown, already used, or revoked")]
     Unknown {
         /// The token that was offered.
@@ -672,12 +649,12 @@ pub enum PlanError {
         /// The token that was offered.
         token: String,
     },
-    /// The token was minted for a different verb.
-    #[error("plan token was minted for {minted_for:?}, not {offered_for:?}")]
+    /// The token was created for a different action.
+    #[error("plan token was created for {minted_for:?}, not {offered_for:?}")]
     WrongAction {
         /// The token that was offered.
         token: String,
-        /// What it was minted for.
+        /// The action this token was created for.
         minted_for: String,
         /// What it was offered for.
         offered_for: String,
@@ -692,7 +669,7 @@ pub enum PlanError {
         format: String,
     },
     /// The stored record is valid, but the confirming request differs from
-    /// the request that was approved. A confirming call spends this token.
+    /// the approved request. The call uses up this token.
     #[error("plan token does not match the approved request: {difference}")]
     BindingMismatch {
         /// The token that was offered.
@@ -908,7 +885,7 @@ impl PlanStore {
         })
     }
 
-    /// Mints a plan and stores it, returning the stored record.
+    /// Creates a plan and stores it, returning the stored record.
     ///
     /// # Errors
     ///
@@ -956,7 +933,7 @@ impl PlanStore {
         self.persist(&stored)
     }
 
-    /// Reads a plan without spending it.
+    /// Reads a plan without using up its token.
     ///
     /// # Errors
     ///
@@ -978,12 +955,11 @@ impl PlanStore {
         })
     }
 
-    /// Spends a plan: reads it, checks it, and removes it.
+    /// Checks a plan and removes its token so it cannot be used again.
     ///
-    /// The removal happens *before* the caller acts, and that ordering is the
-    /// point. A token spent after a successful action would let a crash between
-    /// action and cleanup leave a live token for work already done — and the
-    /// retry would do it twice.
+    /// The token is removed *before* the caller acts. If removal happened after
+    /// the action, a crash could leave a usable token for work already done. A
+    /// retry would run it twice.
     ///
     /// # Errors
     ///
@@ -1052,8 +1028,8 @@ impl PlanStore {
                 stored.binding_matches_resume(request, autoconfirm_max_hosts)?
             };
             let plan = stored.public();
-            // Spend after checking the action, but before returning a
-            // same-action mismatch. This preserves the one-shot contract: a
+            // Remove the token after checking the action, but before returning a
+            // same-action mismatch. This preserves the one-use rule: a
             // caller cannot try payload variations against one approval.
             self.remove_locked(token)?;
             if !matches {
@@ -1175,7 +1151,7 @@ impl PlanStore {
 }
 
 #[must_use]
-/// One mutating call, as the gate reads it.
+/// One mutating call to check for approval.
 ///
 /// The fields are what a person needs to approve the call and what a token has
 /// to be bound to, which are the same list.
@@ -1220,21 +1196,21 @@ impl Debug for Gate<'_> {
 
 impl Gate<'_> {
     /// Requests a plan without executing, regardless of host count.
-    #[must_use = "use the returned gate when checking the request"]
+    #[must_use = "use the returned request when checking it"]
     pub fn force_plan(mut self) -> Self {
         self.plan_only = true;
         self
     }
 
     /// Sets the explicit plan-only mode.
-    #[must_use = "use the returned gate when checking the request"]
+    #[must_use = "use the returned request when checking it"]
     pub fn with_plan_only(mut self, plan_only: bool) -> Self {
         self.plan_only = plan_only;
         self
     }
 }
 
-/// What the gate decided, with the record the caller should append.
+/// Whether the call may proceed, and the record the caller should append.
 ///
 /// The record comes back rather than being written here because a face may
 /// have more to say about who is calling — the server names the MCP client on
@@ -1257,26 +1233,25 @@ pub enum Gated {
     Confirm {
         /// The plan-only record to append.
         entry: Box<AuditEntry>,
-        /// The minted plan.
+        /// The created plan.
         plan: Box<Plan>,
     },
 }
 
-/// Errors the gate itself raises.
+/// Errors raised while checking plan approval.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GateError {
-    /// The token is unknown, spent, expired, or minted for another verb.
+    /// The token is unknown, already used, expired, or created for another action.
     #[error(transparent)]
     Token(#[from] PlanError),
-    /// The token was valid but was minted for a different call.
+    /// The token was valid but was created for a different call.
     ///
-    /// Spent either way: a token offered for the wrong call must not stay
-    /// usable, or a caller can try variations until one is accepted, which is
-    /// the opposite of what one-shot is for.
+    /// The token is removed even when the call is wrong. Otherwise a caller
+    /// could try different requests until one matches the token.
     #[error(
-        "plan token was minted for a different {action}: it approved {approved} \
-         host(s) and this call has {asked} host(s); {difference}. The token is now spent; \
-         call {action} again without one to get a plan for what you actually want to do"
+        "plan token was created for a different {action}: it approved {approved} \
+         host(s) and this call has {asked} host(s); {difference}. This token cannot be \
+         used again. Call {action} without a token to get a plan for the intended operation"
     )]
     WrongCall {
         /// The token that was offered.
@@ -1292,9 +1267,8 @@ pub enum GateError {
         /// arguments" never said which argument, and the command had changed.
         difference: String,
     },
-    /// A plan token was supplied to a preview request. Preview never spends a
-    /// token and never executes; confirm by sending the token without this
-    /// mode enabled.
+    /// A plan token was supplied to a preview request. Preview never uses a
+    /// token or executes. To confirm, send the token without preview mode.
     #[error("plan-only request cannot also consume a plan token")]
     PlanOnlyToken {
         /// The token that was offered.
@@ -1302,20 +1276,20 @@ pub enum GateError {
     },
 }
 
-/// The plan-then-confirm rail, for every face.
+/// Checks plan approval for every face.
 ///
 /// One function rather than one per face, because the parts that are easy to
 /// leave out are the parts that matter: that a token authorises *this plan*
-/// rather than the verb in general, that it is spent even when it is refused,
-/// and that the plan-only record carries the same identifying fields a
+/// rather than the verb in general, that it is removed even when the call
+/// is refused, and that the plan-only record carries the same identifying fields a
 /// completed one does.
 ///
 /// # Errors
 ///
-/// [`GateError::Token`] for a token that is unknown, spent, expired or minted
-/// for another verb, [`GateError::WrongCall`] for one minted for a different
-/// call, and [`GateError::Token`] wrapping [`PlanError::Io`] when the store
-/// cannot be written.
+/// [`GateError::Token`] for an unknown, used, expired, or differently scoped
+/// token; [`GateError::WrongCall`] when the token names a different call; and
+/// [`GateError::Token`] wrapping [`PlanError::Io`] when the store cannot be
+/// written.
 #[cfg(feature = "system")]
 pub fn check(
     store: &PlanStore,
@@ -1353,7 +1327,7 @@ pub fn check(
     })
 }
 
-/// A `--plan-only` call: mints a plan and never runs, refusing a token.
+/// A `--plan-only` call creates a plan and never runs; it rejects a token.
 #[cfg(feature = "system")]
 fn plan_only_gate(
     store: &PlanStore,
@@ -1378,7 +1352,7 @@ fn plan_only_gate(
     })
 }
 
-/// A confirming call: spends the token and proceeds on its approved hosts.
+/// A confirming call removes the token, then proceeds on the approved hosts.
 #[cfg(feature = "system")]
 fn confirmed_gate(
     store: &PlanStore,
@@ -1423,27 +1397,9 @@ pub fn may_autoconfirm(host_count: usize, autoconfirm_max_hosts: usize) -> bool 
     host_count <= autoconfirm_max_hosts
 }
 
-/// A fresh plan token.
-///
-/// A ULID, minted rather than derived. The previous version hashed the action,
-/// the current second and the payload, which made two plans minted in the same
-/// second for the same action and payload share a token — and therefore share
-/// a file, since the token names it. `mint` writes that file unconditionally,
-/// so the first plan was silently overwritten and the surviving token then
-/// authorised the *other* plan's hosts: the host set is a field of the record,
-/// not of the material the hash was taken over. The `sync` gate's payload omits
-/// hosts entirely, so this was reachable rather than theoretical.
-///
-/// Not a secret even now: the token names a file in the operator's own state
-/// directory, and anything that can read that directory can already run the
-/// CLI. What it has to be is unique, which is what a ULID is for — and it is
-/// the same primitive a job id and a supervision token already use, so there is
-/// no new dependency and no second answer to "how does this project mint an
-/// identifier".
-///
-/// Behind `system` because minting needs randomness: `ulid` reaches `getrandom`,
-/// which refuses to build for `wasm32-unknown-unknown` without a chosen backend.
-/// A browser reads and confirms plans it was handed; it never mints one.
+/// Generate the plan filename from a random ULID. Publishing refuses collisions.
+/// State-directory access already grants CLI access. Creating tokens needs
+/// the `system` randomness backend. Browsers can review and confirm plans.
 #[cfg(feature = "system")]
 #[must_use]
 fn mint_token() -> String {
@@ -1458,8 +1414,8 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-// Every test here mints, and minting is behind `system` because it needs
-// randomness. The wasm build takes neither the feature nor the tests; CI and
+// Every test here creates a token. Token creation requires `system` because
+// it needs randomness. The wasm build takes neither the feature nor the tests; CI and
 // the pre-commit hooks run `--all-features`, so nothing is skipped where it
 // would be missed.
 #[cfg(all(test, feature = "system"))]

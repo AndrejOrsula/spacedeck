@@ -263,7 +263,7 @@ impl DrainReport {
 /// Produced by [`prepare_submit`](crate::schedule::prepare_submit) and consumed by
 /// [`submit_manifest`](crate::schedule::submit_manifest), with the
 /// face's own plan-or-confirm step in between: the CLI's `--plan`, the MCP
-/// face's gate, the cockpit's plan toggle. Each of those wants the same four
+/// face's approval check, or the cockpit's plan toggle. Each needs the same four
 /// facts — which jobs, which candidate hosts, under which expression, how many
 /// at a time — and each used to derive them from its own copy of these steps.
 #[derive(Debug, Clone)]
@@ -276,7 +276,7 @@ pub struct Prepared {
     pub hosts: Vec<Host>,
     /// Which hosts each per-job expression confines its job to.
     pub host_sets: BTreeMap<String, BTreeSet<String>>,
-    /// The host-set expression actually used, override included.
+    /// The host-set expression used, including any override.
     pub expression: String,
     /// Jobs in flight at once, after the configured cap has been applied.
     pub max_parallel: usize,

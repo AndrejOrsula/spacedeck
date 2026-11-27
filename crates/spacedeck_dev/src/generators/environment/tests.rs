@@ -11,6 +11,19 @@ fn the_catalog_and_the_code_agree() {
 }
 
 #[test]
+fn public_read_table_omits_locations_while_developer_table_keeps_them() {
+    let catalog = super::load_catalog().unwrap();
+    let sites = super::discover_read_sites().unwrap();
+    let rendered = super::render_page(&catalog, &sites);
+    let (public, rest) = rendered.split_once("## Set by spacedeck").unwrap();
+    assert!(public.contains("| `HOME` |"));
+    assert!(!public.contains("crates/"));
+    let (_, developer) = rest.split_once("## Developer knobs").unwrap();
+    assert!(developer.contains("| Variable | Description | Read in |"));
+    assert!(developer.contains("`crates/"));
+}
+
+#[test]
 fn the_scan_finds_the_configuration_variable() {
     let sites = super::discover_read_sites().unwrap();
     assert!(

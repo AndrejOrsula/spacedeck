@@ -5,26 +5,26 @@ use clap::{Args, Subcommand};
 /// `spacedeck workflow` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum WorkflowCommand {
-    /// Read target identity and ownership without changing state.
+    /// Read target identity and ownership. Change no state.
     Query(WorkflowQueryArgs),
-    /// Acquire ownership using a private request file.
+    /// Acquire ownership from a private request file.
     Acquire(WorkflowAcquireArgs),
     /// Extend the matching ownership lease.
     Renew(WorkflowRenewArgs),
-    /// Revoke ownership and wait for guarded writers to stop.
+    /// Revoke ownership. Wait for guarded writers to stop.
     Fence(WorkflowLeaseArgs),
     /// Release ownership after guarded stages finish.
     Release(WorkflowLeaseArgs),
-    /// Submit one detached, zero-slot job under a workflow lease.
+    /// Submit a detached, zero-slot job under a lease.
     Submit(WorkflowSubmitArgs),
-    /// Push an immutable workflow source directory under a lease.
+    /// Push an immutable source directory under a lease.
     Copy(WorkflowCopyArgs),
 }
 
 /// Arguments shared by the read-only query.
 #[derive(Debug, Args)]
 pub struct WorkflowQueryArgs {
-    /// Exact inventory host name; host sets and external names are refused.
+    /// Exact inventory host. Refuse host sets and external names.
     #[arg(long, value_name = "HOST")]
     pub on: String,
 }
@@ -32,16 +32,16 @@ pub struct WorkflowQueryArgs {
 /// Arguments for `workflow acquire`.
 #[derive(Debug, Args)]
 pub struct WorkflowAcquireArgs {
-    /// Exact inventory host name; host sets and external names are refused.
+    /// Exact inventory host. Refuse host sets and external names.
     #[arg(long, value_name = "HOST")]
     pub on: String,
     /// Private JSON acquisition request, capped at 64 KiB.
     #[arg(long, value_name = "FILE")]
     pub request: PathBuf,
-    /// Mint a plan token and perform no target mutation.
+    /// Create a plan token without changing target state.
     #[arg(long, conflicts_with = "plan_token")]
     pub plan: bool,
-    /// Spend a plan token minted for this exact request.
+    /// Confirm this request with the plan token.
     #[arg(long, value_name = "TOKEN", conflicts_with = "plan")]
     pub plan_token: Option<String>,
 }
@@ -49,16 +49,16 @@ pub struct WorkflowAcquireArgs {
 /// Arguments for lease operations that have no additional scalar.
 #[derive(Debug, Args)]
 pub struct WorkflowLeaseArgs {
-    /// Exact inventory host name; host sets and external names are refused.
+    /// Exact inventory host. Refuse host sets and external names.
     #[arg(long, value_name = "HOST")]
     pub on: String,
-    /// Public JSON `Context`, capped at 64 KiB.
+    /// Public JSON `Context` file, max 64 KiB.
     #[arg(long, value_name = "FILE")]
     pub lease: PathBuf,
-    /// Mint a plan token and perform no target mutation.
+    /// Create a plan token without changing target state.
     #[arg(long, conflicts_with = "plan_token")]
     pub plan: bool,
-    /// Spend a plan token minted for this exact request.
+    /// Confirm this request with the plan token.
     #[arg(long, value_name = "TOKEN", conflicts_with = "plan")]
     pub plan_token: Option<String>,
 }
@@ -66,10 +66,10 @@ pub struct WorkflowLeaseArgs {
 /// Arguments for `workflow renew`.
 #[derive(Debug, Args)]
 pub struct WorkflowRenewArgs {
-    /// Exact inventory host name; host sets and external names are refused.
+    /// Exact inventory host. Refuse host sets and external names.
     #[arg(long, value_name = "HOST")]
     pub on: String,
-    /// Public JSON `Context`, capped at 64 KiB.
+    /// Public JSON `Context` file, max 64 KiB.
     #[arg(long, value_name = "FILE")]
     pub lease: PathBuf,
     /// New idle lease duration in seconds.
@@ -79,10 +79,10 @@ pub struct WorkflowRenewArgs {
         default_value_t = spacedeck::workflow::DEFAULT_TTL_SECONDS
     )]
     pub ttl_seconds: u32,
-    /// Mint a plan token and perform no target mutation.
+    /// Create a plan token without changing target state.
     #[arg(long, conflicts_with = "plan_token")]
     pub plan: bool,
-    /// Spend a plan token minted for this exact request.
+    /// Confirm this request with the plan token.
     #[arg(long, value_name = "TOKEN", conflicts_with = "plan")]
     pub plan_token: Option<String>,
 }
@@ -90,20 +90,20 @@ pub struct WorkflowRenewArgs {
 /// Arguments for `workflow submit`.
 #[derive(Debug, Args)]
 pub struct WorkflowSubmitArgs {
-    /// Exact inventory host name; host sets and external names are refused.
+    /// Exact inventory host. Refuse host sets and external names.
     #[arg(long, value_name = "HOST")]
     pub on: String,
-    /// Public JSON `Context`, capped at 64 KiB.
+    /// Public JSON `Context` file, max 64 KiB.
     #[arg(long, value_name = "FILE")]
     pub lease: PathBuf,
-    /// Stable stage identity used by target supervision and job attribution.
+    /// Stable stage ID for target supervision and job attribution.
     #[arg(long, value_name = "ID")]
     pub stage: String,
-    /// Optional preassigned job id for lost-response reconciliation.
+    /// Optional job ID for lost-response reconciliation.
     #[arg(long, value_name = "JOB_ID")]
     pub job_id: Option<String>,
     /// Mark external work. Completion requires exit 0 and a quiet descendant
-    /// tree; failures, interruption, controller loss, or reboot remain
+    /// tree. Failures, interruption, controller loss or reboot stay
     /// indeterminate without daemon-specific proof.
     #[arg(long)]
     pub external_work: bool,
@@ -116,10 +116,10 @@ pub struct WorkflowSubmitArgs {
         num_args = 1..
     )]
     pub command: Vec<String>,
-    /// Mint a plan token and perform no target mutation.
+    /// Create a plan token without changing target state.
     #[arg(long, conflicts_with = "plan_token")]
     pub plan: bool,
-    /// Spend a plan token minted for this exact request.
+    /// Confirm this request with the plan token.
     #[arg(long, value_name = "TOKEN", conflicts_with = "plan")]
     pub plan_token: Option<String>,
 }
@@ -127,25 +127,25 @@ pub struct WorkflowSubmitArgs {
 /// Arguments for `workflow copy`.
 #[derive(Debug, Args)]
 pub struct WorkflowCopyArgs {
-    /// Exact inventory host name; host sets and external names are refused.
+    /// Exact inventory host. Refuse host sets and external names.
     #[arg(long, value_name = "HOST")]
     pub on: String,
-    /// Public JSON `Context`, capped at 64 KiB.
+    /// Public JSON `Context` file, max 64 KiB.
     #[arg(long, value_name = "FILE")]
     pub lease: PathBuf,
-    /// Stable stage identity used by target supervision.
+    /// Stable stage ID for target supervision.
     #[arg(long, value_name = "ID")]
     pub stage: String,
-    /// Immutable local workflow source directory.
+    /// Immutable local source directory.
     #[arg(long, value_name = "DIR")]
     pub source: String,
     /// Target destination directory.
     #[arg(long, value_name = "PATH")]
     pub destination: String,
-    /// Mint a plan token and perform no target mutation.
+    /// Create a plan token without changing target state.
     #[arg(long, conflicts_with = "plan_token")]
     pub plan: bool,
-    /// Spend a plan token minted for this exact request.
+    /// Confirm this request with the plan token.
     #[arg(long, value_name = "TOKEN", conflicts_with = "plan")]
     pub plan_token: Option<String>,
 }

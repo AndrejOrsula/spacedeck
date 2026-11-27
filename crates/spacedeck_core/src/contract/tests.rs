@@ -162,7 +162,7 @@ fn an_expression_matching_no_hosts_is_a_usage_error_rather_than_a_success() {
     assert_eq!(Summary::default().exit_code(), ExitCode::Usage);
 }
 
-// ---- golden shapes ----------------------------------------------
+// ---- documented reference shapes ----------------------------------------------
 
 #[test]
 fn the_result_envelope_matches_its_documented_shape() {

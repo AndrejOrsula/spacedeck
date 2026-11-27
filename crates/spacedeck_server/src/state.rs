@@ -885,7 +885,7 @@ use spacedeck::job_diagnostics::TelemetryContext;
 use spacedeck::jobs::{CancelError, CancelSelector, ContextCache, JobClient, JobClientError};
 use spacedeck::manifest::{Prefer, Unattended, Window};
 use spacedeck::ops::ReadBounds;
-/// One mutating call, as the gate reads it.
+/// One mutating call, as the permission check reads it.
 ///
 /// Core's: the rail is a function every face calls rather than a
 /// method on this server, so the command line and the cockpit apply the same
@@ -1385,7 +1385,7 @@ impl Spacedeck {
         }
     }
 
-    /// The plan store this server mints and consumes tokens in.
+    /// The plan store that keeps and checks confirmation tokens.
     #[must_use]
     pub fn plans(&self) -> &PlanStore {
         &self.inner.plans
@@ -1778,7 +1778,7 @@ impl Spacedeck {
         let resolution =
             jobs::resolve_cancel(client, hosts, &selector, ReadBounds::of(self.config())).await;
         // Owned, so the answer does not borrow the host slice the caller
-        // resolved: the tool holds it across the gate and the cancel loop.
+        // resolved: the tool holds it through permission checking and the cancel loop.
         Ok(ResolvedCancel {
             targets: resolution
                 .targets
@@ -1993,7 +1993,7 @@ impl Spacedeck {
         );
     }
 
-    /// The plan-then-confirm gate every mutating tool passes through.
+    /// The plan and confirmation check every mutating tool uses.
     ///
     /// Returns `Ok(None)` when the caller may proceed — either it presented a
     /// valid token, or the blast radius is inside `autoconfirm_max_hosts` — and
@@ -2008,10 +2008,10 @@ impl Spacedeck {
         self.gate_with_plan(request, false)
     }
 
-    /// Runs the approval rail, optionally forcing a plan-only response.
+    /// Checks permission, optionally requiring a plan without performing work.
     ///
     /// Explicit plan mode is a request semantic, not a host-count hint. It
-    /// therefore reaches the shared core gate before any workload operation,
+    /// therefore reaches the shared core permission check before any workload operation,
     /// including calls small enough for automatic confirmation.
     ///
     /// # Errors
@@ -2029,7 +2029,7 @@ impl Spacedeck {
         // configuration and the resolved transport target as part of every
         // server approval so a token cannot be confirmed after an address,
         // SSH alias, connection policy, or safety limit changed underneath
-        // it.  Keeping this at the shared gate also gives HTTP and MCP the
+        // it. Keeping this in the shared permission check also gives HTTP and MCP the
         // same private binding without making every tool remember the fields.
         // `run` has a typed canonical payload shared with the CLI, including
         // the exact rendered script and effective fan-out options. Every
@@ -2134,7 +2134,7 @@ impl Spacedeck {
     }
 }
 
-/// The face error for a refused gate: internal only when the plan store failed.
+/// The face error when permission is refused: internal only when the plan store failed.
 fn gate_error(error: plan::GateError) -> FaceError {
     match error {
         plan::GateError::Token(plan::PlanError::Io { .. }) => {
@@ -2897,7 +2897,7 @@ tags = ["gpu"]
                 };
                 let error = changed_mac.gate(&confirmed).unwrap_err();
                 assert!(
-                    error.to_string().contains("minted for a different wake"),
+                    error.to_string().contains("created for a different wake"),
                     "{error}"
                 );
                 assert!(
@@ -2981,7 +2981,7 @@ tags = ["gpu"]
                     .gate(&confirmed)
                     .expect_err("changed strict_runner must refuse confirmation");
                 assert!(
-                    error.to_string().contains("minted for a different submit"),
+                    error.to_string().contains("created for a different submit"),
                     "{error}"
                 );
                 assert!(before.gate(&confirmed).is_err(), "mismatch spends token");
@@ -3044,7 +3044,7 @@ tags = ["gpu"]
             .gate(&gate_for("run", &hosts, &payload, Some(&token)))
             .unwrap_err();
         assert!(
-            error.to_string().contains("minted for a different run"),
+            error.to_string().contains("created for a different run"),
             "{error}"
         );
         let _ = fs::remove_dir_all(root);
@@ -3107,7 +3107,7 @@ tags = ["gpu"]
                     .gate(&gate_for("run", &hosts, &confirmed_payload, Some(&token)))
                     .unwrap_err();
                 assert!(
-                    error.to_string().contains("minted for a different run"),
+                    error.to_string().contains("created for a different run"),
                     "{error}"
                 );
             }
@@ -3185,7 +3185,7 @@ tags = ["gpu"]
             .gate(&gate_for("run", &three, &other, Some(&token)))
             .unwrap_err();
         assert!(
-            format!("{error:?}").contains("minted for a different run"),
+            format!("{error:?}").contains("created for a different run"),
             "{error:?}"
         );
         let spent = deck
@@ -3263,7 +3263,7 @@ tags = ["gpu"]
             ErrorCode::InvalidHostSet
         );
 
-        // A token that never existed: the gate's own refusal.
+        // A token that never existed: the permission check refuses it.
         let hosts = vec![
             "queue1".to_owned(),
             "queue2".to_owned(),

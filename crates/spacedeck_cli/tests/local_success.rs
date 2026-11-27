@@ -2294,7 +2294,7 @@ command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
     );
     resume_gate
         .release()
-        .expect("release bounded resume job gate");
+        .expect("release bounded resume job barrier");
     let resumed_output = wait_captured(resumed, COMMAND_TIMEOUT, "draining matrix resume");
     assert_eq!(resumed_output.status.code(), Some(0), "resume should drain");
     let resumed_lines = parse_json_lines(&resumed_output, &["--json", "resume", "resume"]);

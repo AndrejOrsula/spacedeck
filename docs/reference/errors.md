@@ -1,22 +1,20 @@
 # Errors and exit codes
 
-What `spacedeck` returns to scripts, including each error variant.
-
-**Generated source:** `cargo dev generate-all --mode write` parses the error enums, messages and doc comments. Parsing preserves message templates such as `{host}` instead of rendering one runtime value.
-
 ## How to read the message column
 
-`{host}` and `{pattern:?}` are substituted at failure; `{0}` is the wrapped error. “The wrapped error's own message” marks a transparent error.
+`{host}` and `{pattern:?}` show actual values. `{0}` means the wrapped
+error's message.
 
 ## Partial failure is normal
 
-The CLI folds identical host results. The process exit code classifies the fleet operation; each host's exit code remains in its result. A job's status is data: `job`, `jobs` and `tail` exit 0 when the query succeeds, even if the job failed. See the [CLI reference](cli.md) for commands and shapes.
+Results are grouped, but each host keeps its exit code. `job`, `jobs`, and
+`tail` report query success even if a job failed. See the [CLI reference](cli.md).
 
 <!-- Begin auto-generated errors -->
 
 ## Exit codes
 
-The exit code classifies the *fan-out*, never a remote command's own status: a remote exit code is per-host data in the results. A query that succeeded exits 0 whatever it found. `jobs` and `sessions` listings succeed when at least one host answered; unreachable hosts remain counted in the summary. They exit 3 only when no host answered.
+Each host reports its command's exit code. Spacedeck exits 0 for a successful query, even if a job failed. `jobs` and `sessions` exit 0 if any host answers and 3 if none do. The summary counts unreachable hosts.
 
 | Code | Name | Meaning |
 |------|------|---------|
@@ -28,7 +26,7 @@ The exit code classifies the *fan-out*, never a remote command's own status: a r
 
 ## Refusal codes
 
-A machine-readable classification of a refusal.<br><br>Carried in MCP error data, HTTP failure envelopes, and CLI `--json` error envelopes when the operation provides a classification. Human-only errors may omit it. Wire names use `snake_case`.
+A `snake_case` refusal code in MCP, HTTP and CLI `--json` errors. Operations without a classified error may omit it.
 
 | Code | Meaning |
 |------|---------|
@@ -41,9 +39,9 @@ A machine-readable classification of a refusal.<br><br>Carried in MCP error data
 | `identity_mismatch` | A probe contradicted the host's configured `machine_id` or `hostname`; nothing ran there. |
 | `invalid_host_set` | The host-set expression does not parse, or names a host outside the inventory that a job path cannot hold as one component. |
 | `invalid_manifest` | The manifest does not parse, or does not expand. |
-| `invalid_arguments` | The arguments are wrong: missing, contradictory, or unparseable. |
-| `plan_required` | The call needs a plan token it did not carry. |
-| `plan_refused` | The plan token was unknown, spent, expired, or minted for another call. |
+| `invalid_arguments` | Arguments are missing, conflict, or cannot be parsed. |
+| `plan_required` | The request needs a plan token. |
+| `plan_refused` | The plan token is unknown, used, expired, or for another request. |
 | `not_found` | The requested job, manifest, profile, or session does not exist. |
 | `unreachable` | A host could not be reached, or the command could not be run on it. MCP reports `internal_error` with retryability or an `isError` listing when no host answers. HTTP uses 503 or a per-host ping result. The CLI exits 3 if no host answers and 1 on partial failure in other fan-outs. `jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`. `jobs` also names each host it could not poll in an `unreachable` array of `host`, `error` and `retryable` rows. |
 | `internal` | Something went wrong that is not the caller's fault, including a host that answered with malformed pane data. |
@@ -52,7 +50,7 @@ A machine-readable classification of a refusal.<br><br>Carried in MCP error data
 
 Why an audit record prefix could not be resolved for replay.
 
-Declared in `spacedeck_core::audit` (`crates/spacedeck_core/src/audit.rs`).
+Source: `spacedeck_core::audit` (`crates/spacedeck_core/src/audit.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -64,7 +62,7 @@ Declared in `spacedeck_core::audit` (`crates/spacedeck_core/src/audit.rs`).
 
 Errors in the shared watch request model.
 
-Declared in `spacedeck_core::ops` (`crates/spacedeck_core/src/ops.rs`).
+Source: `spacedeck_core::ops` (`crates/spacedeck_core/src/ops.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -75,7 +73,7 @@ Declared in `spacedeck_core::ops` (`crates/spacedeck_core/src/ops.rs`).
 
 Errors while attaching a gang watch to target-side state.
 
-Declared in `spacedeck_core::ops` (`crates/spacedeck_core/src/ops.rs`).
+Source: `spacedeck_core::ops` (`crates/spacedeck_core/src/ops.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -93,11 +91,11 @@ Declared in `spacedeck_core::ops` (`crates/spacedeck_core/src/ops.rs`).
 
 Errors from admission and lifecycle controls.
 
-Declared in `spacedeck_server::watch` (`crates/spacedeck_server/src/watch.rs`).
+Source: `spacedeck_server::watch` (`crates/spacedeck_server/src/watch.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
-| `InvalidControl` | `invalid watch control identity: use 16-128 ASCII letters, digits, '.', '_' or '-'` | The configured or requested control identity is not usable.<br><br>The message is the rule, not a guess at which part of it was broken: it said "empty, too long or contains control whitespace", which a two-character identity is none of, and the rule itself was nowhere an agent could read it. It never echoes the identity, which is a credential. |
+| `InvalidControl` | `invalid watch control identity: use 16-128 ASCII letters, digits, '.', '_' or '-'` | The configured or requested control identity is not usable.<br><br>Identity must be 16-128 ASCII letters, digits, `.`, `_` or `-`. The error never echoes the identity. |
 | `Capacity { limit }` | `active watch limit reached ({limit})` | The active watch cap is full. |
 | `ControlConflict` | `watch control identity already owns a different operation` | A control identity already owns another effective operation. |
 | `NotFound` | `watch operation was not found` | The operation does not exist in active or retained terminal state. |
@@ -109,7 +107,7 @@ Declared in `spacedeck_server::watch` (`crates/spacedeck_server/src/watch.rs`).
 
 A refusal of explicit environment input; messages never contain values.
 
-Declared in `spacedeck_core::env` (`crates/spacedeck_core/src/env.rs`).
+Source: `spacedeck_core::env` (`crates/spacedeck_core/src/env.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -122,7 +120,7 @@ Declared in `spacedeck_core::env` (`crates/spacedeck_core/src/env.rs`).
 
 A diagnostic found while reading an SSH configuration.
 
-Declared in `spacedeck_core::ssh` (`crates/spacedeck_core/src/ssh.rs`).
+Source: `spacedeck_core::ssh` (`crates/spacedeck_core/src/ssh.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -134,7 +132,7 @@ Declared in `spacedeck_core::ssh` (`crates/spacedeck_core/src/ssh.rs`).
 
 An error that prevents a checked SSH configuration load from being trusted.
 
-Declared in `spacedeck_core::ssh` (`crates/spacedeck_core/src/ssh.rs`).
+Source: `spacedeck_core::ssh` (`crates/spacedeck_core/src/ssh.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -151,7 +149,7 @@ Declared in `spacedeck_core::ssh` (`crates/spacedeck_core/src/ssh.rs`).
 
 Errors from authority, owner, and token identity validation.
 
-Declared in `spacedeck_core::token` (`crates/spacedeck_core/src/token.rs`).
+Source: `spacedeck_core::token` (`crates/spacedeck_core/src/token.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -174,7 +172,7 @@ Declared in `spacedeck_core::token` (`crates/spacedeck_core/src/token.rs`).
 
 Errors from planning a legacy authority migration.
 
-Declared in `spacedeck_core::token` (`crates/spacedeck_core/src/token.rs`).
+Source: `spacedeck_core::token` (`crates/spacedeck_core/src/token.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -193,7 +191,7 @@ Declared in `spacedeck_core::token` (`crates/spacedeck_core/src/token.rs`).
 
 A legacy scan failed before it could produce complete evidence.
 
-Declared in `spacedeck_core::token_migration` (`crates/spacedeck_core/src/token_migration.rs`).
+Source: `spacedeck_core::token_migration` (`crates/spacedeck_core/src/token_migration.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -219,7 +217,7 @@ Declared in `spacedeck_core::token_migration` (`crates/spacedeck_core/src/token_
 
 Errors produced while building an inventory.
 
-Declared in `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs`).
+Source: `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -231,7 +229,7 @@ Declared in `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs
 | `UnselectableName { kind, name }` | `{kind} {name:?} cannot be selected in a host set: a {kind} cannot be empty, begin or end with whitespace, contain ',' or '!' outside brackets, or leave a bracket open` | A tag or group name the host-set grammar cannot select as one term. |
 | `UnselectableHost { pattern, name }` | `[hosts.{pattern:?}] names host {name:?}, which a host set cannot select: a host name cannot be empty, begin or end with whitespace, begin with '@' or '%', or contain ',' or '!'` | A host name the host-set grammar cannot select as itself. |
 | `PathUnsafeHost { pattern, name }` | `[hosts.{pattern:?}] names host {name:?}, which a job path cannot hold as one component: a host name cannot contain '/' or be '.' or '..'` | A host name a job path cannot hold as one component.<br><br>`{host}` renders into a job's `cwd`, and placement measures disk on the directory above it: a host named `..` would move every job past the directory measured. |
-| `OptionLikeAddress { pattern, field, value }` | `[hosts.{pattern:?}] {field} {value:?} begins with '-', which an SSH client reads as an option rather than as a host; an address that starts with a dash cannot be distinguished from `-oProxyCommand=…` and is refused` | An `addr` or `peer_addr` that an SSH client would read as an option.<br><br>`addr = "-oProxyCommand=…"` is a host that runs a command on the *operator's* machine the first time anything reaches for it. The inventory is the allowlist and adding a host to it is already a grant of access, but a grant of access to a remote machine is not a grant to execute locally, and the two must not be spelled the same way. |
+| `OptionLikeAddress { pattern, field, value }` | `[hosts.{pattern:?}] {field} {value:?} begins with '-', which an SSH client reads as an option rather than as a host; an address that starts with a dash cannot be distinguished from `-oProxyCommand=…` and is refused` | An `addr` or `peer_addr` beginning with `-` could be read as an SSH option such as `-oProxyCommand=…`, which executes on the operator's machine. An inventory grant to reach a remote host does not grant local command execution. |
 | `LocalWithAddress { pattern }` | `[hosts.{pattern:?}] local = true cannot be combined with an explicit addr; omit addr for local hosts` | A local host cannot also configure an explicit SSH address. |
 | `NotAnIpv6Literal { pattern, field, value }` | `[hosts.{pattern:?}] {field} {value:?} is bracketed but is not an IPv6 literal; brackets around an address are only for IPv6 literals such as "[2001:db8::1]" or "[fe80::1%eth0]", with no port, while a numeric rangeset is written inside a name such as "node[1-4]"` | An `addr` or `peer_addr` written in brackets that is not an IPv6 literal.<br><br>Brackets around an address mean exactly one thing: an IPv6 literal, optionally with a `%zone`, as in `[2001:db8::1]` or `[fe80::1%eth0]`. A value that is bracketed but does not parse as one is neither an address nor a rangeset, and guessing which was meant would be worse than saying what the brackets mean. |
 | `BadMac { pattern, reason }` | `[hosts.{pattern:?}] mac: {reason}` | A `mac` that is not a MAC address. |
@@ -247,7 +245,7 @@ Declared in `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs
 
 A read-only alias-root consistency failure.
 
-Declared in `spacedeck_core::alias_root` (`crates/spacedeck_core/src/alias_root.rs`).
+Source: `spacedeck_core::alias_root` (`crates/spacedeck_core/src/alias_root.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -258,28 +256,28 @@ Declared in `spacedeck_core::alias_root` (`crates/spacedeck_core/src/alias_root.
 
 Errors produced while resolving a host-set expression.
 
-Declared in `spacedeck_core::hostset` (`crates/spacedeck_core/src/hostset.rs`).
+Source: `spacedeck_core::hostset` (`crates/spacedeck_core/src/hostset.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
-| `Empty` | `empty host-set expression` | The expression was empty or contained an empty term.<br><br>Usually a stray comma. Nothing was executed. |
+| `Empty` | `empty host-set expression` | The expression or one of its terms was empty, often from a stray comma. |
 | `UnclosedBracket { pattern }` | `unclosed '[' in host-set pattern {pattern:?}` | A rangeset bracket was never closed. |
 | `InvalidRange { range, pattern }` | `invalid range {range:?} in host-set pattern {pattern:?}` | A range bound was not a number, or the range ran backwards. |
-| `TooLarge { pattern, cap }` | `host-set pattern {pattern:?} expands to more than {cap} hosts` | The expression expands to more hosts than the cap allows.<br><br>Almost always a typo such as `node[1-100000]`. Nothing was executed. |
-| `TooManyGroups { pattern, max }` | `host-set pattern {pattern:?} has more than {max} bracket groups` | The pattern has more bracket groups than `MAX_BRACKET_GROUPS`.<br><br>Each group is one level of expansion, so a long run of groups would recurse as deep as the pattern is long. Nothing was executed. |
-| `UnknownGroup { name, hint, known }` | `unknown group {name:?}{hint}{known}` | A group referenced by the expression is not defined in the inventory.<br><br>The known names come with it, and the closest of them when one is close. A mistyped `@group` is the same mistake as a mistyped sync profile, and that one has always answered with the list — leaving the reader to go and find `config sets` themselves was the inconsistency. |
-| `UnknownHost { host, hint }` | `host {host:?} is not in the inventory{hint}` | A host resolved by the expression is not in the inventory allowlist.<br><br>Two different mistakes end here: a typo, which the hint answers, and a host that is deliberately outside the inventory. Only the command line has an answer to the second — `--unsafe-any-host` — so the message does not name it: the MCP and HTTP faces have no override, and an agent told to pass a flag its face does not have retries in a loop or asks a person to relaunch with a flag that changes nothing. The command line appends `UNKNOWN_HOST_OVERRIDE_HINT` itself. |
-| `PathUnsafeHost { host }` | `host {host:?} cannot be used outside the inventory: a job path cannot hold it as one component, because a host name cannot contain '/' or be '.' or '..'` | A host outside the inventory, named under `--unsafe-any-host`, that a job path cannot hold as one component, as the inventory refuses for its own entries. |
-| `OptionLikeHost { host }` | `host {host:?} cannot be used outside the inventory: it begins with '-', which ssh and rsync would read as an option` | A host outside the inventory, named under `--unsafe-any-host`, that begins with a dash. Its name becomes its address, and an address reaches `ssh` and `rsync` argv, where a leading dash is an option, so the inventory refuses such an address for its own entries. |
-| `MatchedNothing { expression }` | `{expression} matched no hosts in the inventory` | The expression parsed but named nothing.<br><br>A group with no members, a tag nothing carries, or a difference that removed everything it unioned. Nothing was executed. |
-| `TooManyHosts { count, cap }` | `{count} hosts exceeds the configured limit of {cap}; lower the host set or raise limits.max_hosts_per_op` | The expression resolved to more hosts than `limits.max_hosts_per_op`.<br><br>The message is `crate::exec::ExecError::TooManyHosts`'s word for word, so the blast-radius refusal reads the same whichever layer produced it. It is written out rather than formatted from that variant because the errors page is generated from these literals; a test compares the two strings, so the copy cannot drift silently. |
+| `TooLarge { pattern, cap }` | `host-set pattern {pattern:?} expands to more than {cap} hosts` | The expansion exceeds the cap, often due to a typo such as `node[1-100000]`. |
+| `TooManyGroups { pattern, max }` | `host-set pattern {pattern:?} has more than {max} bracket groups` | The pattern exceeds `MAX_BRACKET_GROUPS`; each group adds an expansion level. |
+| `UnknownGroup { name, hint, known }` | `unknown group {name:?}{hint}{known}` | The group is undefined; the error includes known names and the closest match, if any. |
+| `UnknownHost { host, hint }` | `host {host:?} is not in the inventory{hint}` | A resolved host is outside the inventory allowlist. The core message stays face-neutral; only the CLI appends `UNKNOWN_HOST_OVERRIDE_HINT` because MCP and HTTP have no such override. |
+| `PathUnsafeHost { host }` | `host {host:?} cannot be used outside the inventory: a job path cannot hold it as one component, because a host name cannot contain '/' or be '.' or '..'` | An out-of-inventory host from `--unsafe-any-host` that cannot be a safe job-path component (`/`, `.` and `..` are forbidden; ). |
+| `OptionLikeHost { host }` | `host {host:?} cannot be used outside the inventory: it begins with '-', which ssh and rsync would read as an option` | An out-of-inventory host from `--unsafe-any-host` that starts with `-`; SSH and rsync would parse its address as an option. |
+| `MatchedNothing { expression }` | `{expression} matched no hosts in the inventory` | A zero-host result is refused: the group or tag is empty, or a difference removed every host. |
+| `TooManyHosts { count, cap }` | `{count} hosts exceeds the configured limit of {cap}; lower the host set or raise limits.max_hosts_per_op` | The expression exceeds `limits.max_hosts_per_op`. Keep this text in sync with `crate::exec::ExecError::TooManyHosts`; generated error docs and a test compare the two messages. |
 | `NoExec { refusal }` | `{refusal}` | A host in the set is tagged `no-exec` and the verb runs something. |
 
 ## `ManifestError`
 
 Errors produced while parsing, validating or expanding a manifest.
 
-Declared in `spacedeck_core::manifest` (`crates/spacedeck_core/src/manifest.rs`).
+Source: `spacedeck_core::manifest` (`crates/spacedeck_core/src/manifest.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -304,7 +302,7 @@ Declared in `spacedeck_core::manifest` (`crates/spacedeck_core/src/manifest.rs`)
 
 Errors produced while rendering a script.
 
-Declared in `spacedeck_core::render` (`crates/spacedeck_core/src/render.rs`).
+Source: `spacedeck_core::render` (`crates/spacedeck_core/src/render.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -312,13 +310,13 @@ Declared in `spacedeck_core::render` (`crates/spacedeck_core/src/render.rs`).
 | `InvalidEnvName { name }` | `environment variable name {name:?} is not a portable POSIX name` | An environment variable name is not a portable POSIX name.<br><br>Fix the manifest or the `--env` flag; the name cannot be escaped into something `export` accepts. |
 | `InvalidEnvValue { name }` | `environment variable {name:?} contains NUL and cannot be exported` | An environment value contains a NUL byte.<br><br>Process environments use NUL as the entry terminator, so there is no representation that preserves this value after decoding on the target. |
 | `ContainsNul` | `the command contains a NUL byte, which the target shell would silently drop` | An argument, the script body or the working directory contains a NUL byte.<br><br>The target decodes the script in a command substitution, which drops NUL, so the command would run with different text than it was given. |
-| `ScriptTooLarge { bytes, ceiling }` | `the rendered script encodes to {bytes} bytes and the most one command-line argument carries is {ceiling} — the wire carries the whole script inside one. Move it with a `sync` profile and `run` it from where it lands` | The rendered script does not fit in one command-line argument.<br><br>`body_refusal` measures the body, which is what a caller writes; this measures what is actually sent, which is the body plus the prologue, the working directory, the environment and the argv. A body just under the ceiling with a large `--env` beside it used to pass that check and then fail on the target as an opaque `E2BIG` from the operating system. |
+| `ScriptTooLarge { bytes, ceiling }` | `the rendered script encodes to {bytes} bytes and the most one command-line argument carries is {ceiling} — the wire carries the whole script inside one. Move it with a `sync` profile and `run` it from where it lands` | The rendered script does not fit in one command-line argument.<br><br>`body_refusal` measures the body, which is what a caller writes; this measures the full command sent: body, prologue, working directory, environment and argv. A body below the ceiling with a large `--env` used to pass that check, then fail on the target with only an `E2BIG` error. |
 
 ## `LaunchError`
 
 Errors produced while rendering the target-side scripts.
 
-Declared in `spacedeck_core::launch` (`crates/spacedeck_core/src/launch.rs`).
+Source: `spacedeck_core::launch` (`crates/spacedeck_core/src/launch.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -334,7 +332,7 @@ Declared in `spacedeck_core::launch` (`crates/spacedeck_core/src/launch.rs`).
 
 Errors from gang planning.
 
-Declared in `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
+Source: `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -348,7 +346,7 @@ Declared in `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
 
 What a wake refused to do, before anything was sent.
 
-Declared in `spacedeck_core::wake` (`crates/spacedeck_core/src/wake.rs`).
+Source: `spacedeck_core::wake` (`crates/spacedeck_core/src/wake.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -364,7 +362,7 @@ Declared in `spacedeck_core::wake` (`crates/spacedeck_core/src/wake.rs`).
 
 Why admission could not place a gang.
 
-Declared in `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
+Source: `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -380,34 +378,34 @@ Declared in `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
 
 Errors from the plan store.
 
-Declared in `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
+Source: `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
-| `Unknown { token }` | `plan token is unknown, already used, or revoked` | No such token, or it has already been spent.<br><br>The two are deliberately one error: a token is one-shot, so "already used" and "never existed" are the same answer to the only question that matters — this call is not authorised. |
+| `Unknown { token }` | `plan token is unknown, already used, or revoked` | The token does not exist or has already been used.<br><br>Both cases return one error because neither token authorizes this call. |
 | `Expired { token }` | `plan token expired; make the plan again and re-read it` | The token was valid but is past its lifetime. |
-| `WrongAction { token, minted_for, offered_for }` | `plan token was minted for {minted_for:?}, not {offered_for:?}` | The token was minted for a different verb. |
+| `WrongAction { token, minted_for, offered_for }` | `plan token was created for {minted_for:?}, not {offered_for:?}` | The token was created for a different action. |
 | `Unsupported { token, format }` | `plan token uses unsupported approval format {format:?}; make the plan again` | The stored record predates the private approval format or uses a format this release does not understand. |
-| `BindingMismatch { token, approved, asked, difference }` | `plan token does not match the approved request: {difference}` | The stored record is valid, but the confirming request differs from the request that was approved. A confirming call spends this token. |
+| `BindingMismatch { token, approved, asked, difference }` | `plan token does not match the approved request: {difference}` | The stored record is valid, but the confirming request differs from the approved request. The call uses up this token. |
 | `Io { path, message }` | `cannot use the plan store at {path}: {message}` | The store could not be read or written. |
 
 ## `GateError`
 
-Errors the gate itself raises.
+Errors raised while checking plan approval.
 
-Declared in `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
+Source: `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
-| `Token(…)` | *(the wrapped error's own message)* | The token is unknown, spent, expired, or minted for another verb. |
-| `WrongCall { token, action, approved, asked, difference }` | `plan token was minted for a different {action}: it approved {approved} host(s) and this call has {asked} host(s); {difference}. The token is now spent; call {action} again without one to get a plan for what you actually want to do` | The token was valid but was minted for a different call.<br><br>Spent either way: a token offered for the wrong call must not stay usable, or a caller can try variations until one is accepted, which is the opposite of what one-shot is for. |
-| `PlanOnlyToken { token }` | `plan-only request cannot also consume a plan token` | A plan token was supplied to a preview request. Preview never spends a token and never executes; confirm by sending the token without this mode enabled. |
+| `Token(…)` | *(the wrapped error's own message)* | The token is unknown, already used, expired, or created for another action. |
+| `WrongCall { token, action, approved, asked, difference }` | `plan token was created for a different {action}: it approved {approved} host(s) and this call has {asked} host(s); {difference}. This token cannot be used again. Call {action} without a token to get a plan for the intended operation` | The token was valid but was created for a different call.<br><br>The token is removed even when the call is wrong. Otherwise a caller could try different requests until one matches the token. |
+| `PlanOnlyToken { token }` | `plan-only request cannot also consume a plan token` | A plan token was supplied to a preview request. Preview never uses a token or executes. To confirm, send the token without preview mode. |
 
 ## `SyncError`
 
 Errors from the sync layer.
 
-Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync/error.rs`).
+Source: `spacedeck_core::sync` (`crates/spacedeck_core/src/sync/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -437,7 +435,7 @@ Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync/error.rs`).
 
 Errors from the job layer.
 
-Declared in `spacedeck_core::job` (`crates/spacedeck_core/src/job.rs`).
+Source: `spacedeck_core::job` (`crates/spacedeck_core/src/job.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -449,7 +447,7 @@ Declared in `spacedeck_core::job` (`crates/spacedeck_core/src/job.rs`).
 
 Typed failures from run identity, sidecar validation and permit transitions.
 
-Declared in `spacedeck_core::run` (`crates/spacedeck_core/src/run.rs`).
+Source: `spacedeck_core::run` (`crates/spacedeck_core/src/run.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -464,11 +462,11 @@ Declared in `spacedeck_core::run` (`crates/spacedeck_core/src/run.rs`).
 
 ## `ExecError`
 
-Errors that stop a fan-out before it starts.
+Errors that stop a multi-host command before it starts.
 
 Anything that happens *per host* is a `HostResult`, not an error — that asymmetry is deliberate, and it is what makes partial failure first class.
 
-Declared in `spacedeck_core::exec` (`crates/spacedeck_core/src/exec.rs`).
+Source: `spacedeck_core::exec` (`crates/spacedeck_core/src/exec.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -482,23 +480,23 @@ Why a host could not be operated on.
 
 These are transport-level failures, distinct from a command that ran and failed. The distinction is the whole reason `crate::contract::HostStatus` has an `Unreachable` variant.
 
-Declared in `spacedeck_core::transport` (`crates/spacedeck_core/src/transport.rs`).
+Source: `spacedeck_core::transport` (`crates/spacedeck_core/src/transport.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
 | `Unreachable { host, message }` | `could not reach {host}: {message}` | The host did not answer within the connect timeout.<br><br>Retryable. The host is classified `unreachable`, and the rest of the fan-out continues. |
-| `AuthFailed { host, message }` | `authentication failed for {host}: {message}` | The host answered but refused the credentials.<br><br>Not retryable: retrying an authentication failure just locks accounts. |
-| `ChannelOpenFailed { host, message }` | `could not open a channel on {host}: {message}` | The session was established but no channel could be opened on it.<br><br>Distinct from `Self::ExecFailed` because of *when* it happens: no exec request has been written, so the remote command demonstrably has not started and one retry on a fresh session cannot run anything twice. `ExecFailed` used to cover this case too, and the retry that keyed on it could therefore re-send a job launch, a `kill` or an rsync whose request had already reached the wire. |
-| `ExecFailed { host, message }` | `could not execute on {host}: {message}` | The session was established but the command could not be started.<br><br>This means the command was *not* started: the exec request could not be sent on the channel, the command could not be rendered (no supported decoder, an unusable SSH configuration or `ProxyJump`), or a local `spawn` failed. A launch path may treat it as proof of a non-launch and return capacity. Anything that goes wrong once the request has been handed to the session or the child exists is `Self::PostSpawnFailed`, never this. |
-| `PostSpawnFailed { host, message }` | `{host}: command started but the transport failed afterwards: {message}` | The command was started, and the transport failed afterwards.<br><br>Pipe capture, a bounded read, `wait`, or an SSH channel write after the exec request was accepted. The child exists — it may be running right now — so no launch path may treat this as proof of a non-launch, and `run` reports it as `failed` without a replay. `ExecFailed` used to cover these too, and a post-spawn plumbing fault could therefore let a job launch be retried and start a second copy. |
+| `AuthFailed { host, message }` | `authentication failed for {host}: {message}` | The host answered but refused the credentials.<br><br>Not retryable: retrying an authentication failure locks accounts. |
+| `ChannelOpenFailed { host, message }` | `could not open a channel on {host}: {message}` | The session was established, but opening a channel failed.<br><br>No exec request was sent, so the command did not start and may be retried on a fresh session. This differs from `Self::ExecFailed`. |
+| `ExecFailed { host, message }` | `could not execute on {host}: {message}` | The command could not be started.<br><br>Rendering, exec-request or local spawn failure means no launch occurred. Failures after the request is accepted or the child exists are `Self::PostSpawnFailed`, not this variant. |
+| `PostSpawnFailed { host, message }` | `{host}: command started but the transport failed afterwards: {message}` | The command started, then the transport failed.<br><br>The child may still be running. Do not treat this as a non-launch or replay it. `run` reports `failed`. |
 | `TimedOut { host, timeout_ms }` | `command on {host} exceeded its {timeout_ms} ms timeout` | The command exceeded its timeout and was abandoned.<br><br>Not retryable: the command may still be running on the host. |
-| `ReadTimedOut { host, timeout_ms }` | `read on {host} did not finish within its {timeout_ms} ms deadline` | An idempotent read was abandoned at its deadline by `within`.<br><br>Distinct from `Self::TimedOut` because of what was abandoned: a session listing, a pane dump or a cold host's capability probe in front of one, never a command with an effect. The read may still be running there too, but running it again changes nothing, so this one is retryable. Folding it into `TimedOut` made every face refuse a refresh of a listing as though it were a second `git pull`. |
+| `ReadTimedOut { host, timeout_ms }` | `read on {host} did not finish within its {timeout_ms} ms deadline` | An idempotent read exceeded its deadline in `within`.<br><br>Listings, pane dumps and capability probes may be retried. Mutating command timeouts use `Self::TimedOut` because their outcome is unknown. |
 
 ## `JobClientError`
 
 Errors from a client-side job operation.
 
-Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs/error.rs`).
+Source: `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -551,7 +549,7 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs/error.rs`).
 
 Why a cancel could not be resolved.
 
-Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs/error.rs`).
+Source: `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -564,7 +562,7 @@ Errors from preparing a manifest for submission.
 
 Three stages, kept apart because a face prefixes them differently: the CLI says which file failed to parse, and the MCP face is holding the text rather than a path.
 
-Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
+Source: `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -576,7 +574,7 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/erro
 
 Errors from a submit that has passed preparation.
 
-Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
+Source: `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -600,7 +598,7 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/erro
 
 Errors from finding a manifest to resume.
 
-Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
+Source: `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -620,7 +618,7 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/erro
 
 Errors after a coordinated run has been selected for placement.
 
-Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
+Source: `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -632,7 +630,7 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule/erro
 
 Errors from the session layer.
 
-Declared in `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
+Source: `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -649,7 +647,7 @@ Declared in `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
 
 Why workflow ownership could not be established or used.
 
-Declared in `spacedeck_core::workflow` (`crates/spacedeck_core/src/workflow/error.rs`).
+Source: `spacedeck_core::workflow` (`crates/spacedeck_core/src/workflow/error.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -663,7 +661,7 @@ Declared in `spacedeck_core::workflow` (`crates/spacedeck_core/src/workflow/erro
 
 Errors that stop the listener before it starts.
 
-Declared in `spacedeck_server::http` (`crates/spacedeck_server/src/http.rs`).
+Source: `spacedeck_server::http` (`crates/spacedeck_server/src/http.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
@@ -679,7 +677,7 @@ Why the `/mcp` mount's session table refused or failed an operation.
 
 Not sent as written: `Full` reaches the client as the 503 `refused` body `guard_mcp` writes, and `Local` as rmcp's own answer for the request.
 
-Declared in `spacedeck_server::mcp_sessions` (`crates/spacedeck_server/src/mcp_sessions.rs`).
+Source: `spacedeck_server::mcp_sessions` (`crates/spacedeck_server/src/mcp_sessions.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|

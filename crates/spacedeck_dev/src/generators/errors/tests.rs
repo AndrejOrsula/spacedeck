@@ -35,7 +35,7 @@ fn the_exit_code_table_carries_the_numbers_a_script_reads() {
 fn exit_codes_explain_partial_listing_success() {
     let rendered = page();
     assert!(rendered.contains(
-            "`jobs` and `sessions` listings succeed when at least one host answered; unreachable hosts remain counted in the summary. They exit 3 only when no host answered."
+            "`jobs` and `sessions` exit 0 if any host answers and 3 if none do. The summary counts unreachable hosts."
         ));
     let unreachable = rendered
         .lines()
@@ -187,19 +187,15 @@ fn inline_error_enums_are_discovered_but_test_only_enums_are_not() {
         super::error_enums_in(source, "fixture.rs").unwrap(),
         ["NestedError", "ShippedError"]
     );
-    assert_eq!(
-        super::find_enum_in(source, "fixture.rs", "NestedError")
-            .unwrap()
-            .ident,
-        "NestedError"
-    );
-    assert!(super::find_enum_in(source, "fixture.rs", "TestOnlyError").is_err());
-    assert!(super::find_enum_in(source, "fixture.rs", "NativeTestError").is_err());
+    let find = |text, name| super::find_enum_in(syn::parse_file(text).unwrap(), "fixture.rs", name);
+    assert_eq!(find(source, "NestedError").unwrap().ident, "NestedError");
+    assert!(find(source, "TestOnlyError").is_err());
+    assert!(find(source, "NativeTestError").is_err());
 
     // One name in two modules is refused rather than rendered from the
     // first declaration found.
     let twice = "enum SameError { A } mod inner { enum SameError { B } }";
-    let error = super::find_enum_in(twice, "fixture.rs", "SameError").unwrap_err();
+    let error = find(twice, "SameError").unwrap_err();
     assert!(error.to_string().contains("more than one enum"), "{error}");
 }
 

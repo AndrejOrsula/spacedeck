@@ -1,6 +1,6 @@
 [package]
 name = "spacedeck_server"
-description = "MCP server face for spacedeck"
+description = "MCP and HTTP server for spacedeck"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

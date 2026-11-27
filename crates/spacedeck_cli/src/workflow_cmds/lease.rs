@@ -42,8 +42,8 @@ pub(super) async fn acquire(
     let transport = crate::transport(&config, false);
 
     // The private request pins machine and boot identity. Querying before the
-    // gate makes a stale file a refusal before any target mutation or approval
-    // token is spent.
+    // confirmation check rejects a stale file before changing the target or
+    // spending an approval token.
     let identity = workflow::query(&transport, &host).await?;
     ensure_same_boot(&identity, &request)?;
 

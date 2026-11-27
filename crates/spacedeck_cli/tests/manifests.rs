@@ -1027,8 +1027,7 @@ fn the_cross_arch_lane_plans_one_job_per_repository_and_only_onto_arm64() {
     );
     assert_eq!(meta.sync_before, ["push-code"]);
 
-    // The compute policy's Queue gates are enabled; the night window is not,
-    // because interactive runs need none.
+    // Interactive runs check disk space and occupancy at any hour.
     assert_eq!(meta.min_disk_avail.as_deref(), Some("200G"));
     assert_eq!(meta.unattended.as_ref().map(|u| u.idle_hours), Some(0));
     assert_eq!(meta.prefer, Some(Prefer::MostDisk));
@@ -1044,8 +1043,6 @@ fn the_release_gate_plans_both_suites_between_a_push_and_a_pull() {
     assert_eq!(jobs.len(), 2);
     assert_eq!(plan["sync_before"], serde_json::json!(["push-code"]));
     assert_eq!(plan["sync_after"], serde_json::json!(["pull-logs"]));
-    // A gate that names a profile this configuration does not define would stop
-    // to say.
     assert_eq!(plan["unknown_sync_profiles"], serde_json::json!([]));
     // Both suites stay, and the qualification host is the only candidate:
     let suites: Vec<&str> = jobs

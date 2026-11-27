@@ -27,6 +27,7 @@ env:
 
 jobs:
   gate:
+    name: Build and test ${{ matrix.suite }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -53,7 +54,7 @@ jobs:
           native-tests: ${{ matrix.suite == 'native' }}
           cache-key: ${{ matrix.cache-key }}
 
-      - name: Check release version
+      - name: Check release tag, commit, and version
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -61,10 +62,11 @@ jobs:
           cargo metadata --locked --offline --no-deps --format-version 1 |
             python3 .github/scripts/check-release-version.py --version "$version"
 
-      - name: Check ${{ matrix.suite }}
+      - name: Build and test ${{ matrix.suite }}
         run: bash .github/scripts/ci-gates.sh ${{ matrix.suite }}
 
   build:
+    name: Build ${{ matrix.target }} release archive
     needs: gate
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -91,7 +93,7 @@ jobs:
           musl: true
           suffix: ${{ matrix.target }}
 
-      - name: Check release version
+      - name: Check release tag, commit, and version
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -103,7 +105,17 @@ jobs:
         run: bash .github/scripts/ci-gates.sh wasm-bindgen
 
       - name: Build cockpit
-        run: cargo run --locked -p spacedeck_dev -- build-cockpit --out cockpit
+        run: |
+          set -euo pipefail
+          export RUSTUP_AUTO_INSTALL=0
+          rust_sysroot="$(rustc --print sysroot)"
+          # Keep checkout, job-private and compiler paths out of the browser artifact.
+          printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=${SPACEDECK_CI_ROOT:?}=/build" \
+            "--remap-path-prefix=${GITHUB_WORKSPACE:?}=/src/spacedeck" \
+            "--remap-path-prefix=${rust_sysroot:?}=/rust"
+          export CARGO_ENCODED_RUSTFLAGS
+          cargo run --locked -p spacedeck_dev -- build-cockpit --out cockpit
 
       - name: Build release binary
         env:
@@ -119,6 +131,7 @@ jobs:
         run: |
           set -euo pipefail
           MUSL_TARGET_DIR="$SPACEDECK_CI_ROOT/musl/$TARGET"
+          rust_sysroot="$(rustc --print sysroot)"
           version="${RELEASE_TAG#v}"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "invalid release version: $version" >&2
@@ -137,6 +150,11 @@ jobs:
           test -s "$webpki_license"
           mkdir "$staging"
           cp "$MUSL_TARGET_DIR/${TARGET}/release/spacedeck" "$staging/"
+          python3 -B .github/scripts/package-notices.py --output "$staging/THIRD-PARTY-NOTICES.txt"
+          rust_std_license="$rust_sysroot/share/doc/rust/COPYRIGHT-library.html"
+          test -s "$rust_std_license"
+          cp "$rust_std_license" "$staging/LICENSE-Rust-std.html"
+          cp .github/scripts/notice-sources/musl-COPYRIGHT "$staging/LICENSE-musl"
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$GITHUB_SHA"
           repository="$(
@@ -151,9 +169,10 @@ jobs:
           chmod 755 "$staging" "$staging/cockpit" "$staging/spacedeck"
           chmod 644 "$staging/README.md" "$staging/CHANGELOG.md" \
             "$staging/LICENSE-APACHE" "$staging/LICENSE-MIT" \
-            "$staging/LICENSE-CDLA-Permissive-2.0" \
+            "$staging/LICENSE-CDLA-Permissive-2.0" "$staging/THIRD-PARTY-NOTICES.txt" \
+            "$staging/LICENSE-Rust-std.html" "$staging/LICENSE-musl" \
             "$staging/cockpit/cockpit.js" "$staging/cockpit/cockpit_bg.wasm"
-          tar czf "$archive" "$staging"
+          tar --owner=0 --group=0 --numeric-owner -czf "$archive" "$staging"
           sha256sum "$archive" > "${archive}.sha256"
 
           python3 -B .github/scripts/check-release-artifacts.py . --expected-count 1
@@ -161,7 +180,8 @@ jobs:
             --archive "$archive" --checksum "${archive}.sha256" \
             --target "$TARGET" --repository "$repository" \
             --revision "$revision" --version "$version" \
-            --evidence "${staging}.verification.json" --run-native
+            --build-root "${SPACEDECK_CI_ROOT:?}" --build-root "${GITHUB_WORKSPACE:?}" \
+            --build-root "${rust_sysroot:?}" --evidence "${staging}.verification.json" --run-native
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -173,6 +193,7 @@ jobs:
             spacedeck-*.verification.json
 
   publish:
+    name: Publish draft release
     needs: build
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
@@ -190,8 +211,11 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify downloaded archives
-        run: python3 -B .github/scripts/check-release-artifacts.py artifacts
+      - name: Check downloaded release archives
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          python3 -B .github/scripts/check-release-artifacts.py artifacts --version "$version"
 
       - name: Create draft release
         env:
@@ -210,5 +234,5 @@ jobs:
             echo "CHANGELOG.md has no section for $version" >&2
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" \
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" \
             --notes-file "$notes" artifacts/*.tar.gz artifacts/*.tar.gz.sha256

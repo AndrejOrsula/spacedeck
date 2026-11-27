@@ -25,6 +25,24 @@ fn sweep() -> Manifest {
     Manifest::from_toml(SWEEP).unwrap()
 }
 
+fn named_manifest(name: &str, body: &str) -> String {
+    format!("[manifest]\nname = \"{name}\"\non = \"edge\"\n{body}")
+}
+
+fn manifest_doc(body: &str) -> String {
+    named_manifest("n", body)
+}
+
+fn render_argv(case: &str, text: &str) -> Vec<String> {
+    let manifest = Manifest::from_toml(text).expect(case);
+    let jobs = manifest.expand(256).expect(case);
+    let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").expect(case);
+    let RenderedCommand::Argv(argv) = rendered.command else {
+        panic!("{case}: expected argv");
+    };
+    argv
+}
+
 #[test]
 fn a_sweep_expands_to_the_product_of_its_axes() {
     let jobs = sweep().expand(256).unwrap();
@@ -63,188 +81,205 @@ fn rendering_substitutes_axes_builtins_and_the_tag() {
 }
 
 #[test]
+fn rendered_argv_cases() {
+    let cases: [(&str, String, &[&str]); 5] = [
+        (
+            "a_tag_is_available_to_the_command_that_follows_it",
+            manifest_doc(
+                r#"[matrix]
+seed = [7]
+[job]
+command = ["run", "--out", "runs/{tag}", "--id", "{job_id}", "--host", "{host}"]
+tag = "s{seed}"
+"#,
+            ),
+            &[
+                "run", "--out", "runs/s7", "--id", "sd-01JX", "--host", "edge",
+            ],
+        ),
+        (
+            // The whole point of an axis value cannot become a second
+            // argument or a second command, however it is spelled.
+            "a_value_with_spaces_and_metacharacters_stays_one_argv_element",
+            manifest_doc(
+                r#"[matrix]
+note = ["a b; rm -rf /  $(whoami) 'quoted'"]
+[job]
+command = ["echo", "{note}"]
+"#,
+            ),
+            &["echo", "a b; rm -rf /  $(whoami) 'quoted'"],
+        ),
+        (
+            "doubled_braces_render_as_literals",
+            manifest_doc(
+                r#"[job]
+command = ["python", "-c", "print(f'{{}}')"]
+"#,
+            ),
+            &["python", "-c", "print(f'{}')"],
+        ),
+        (
+            "axis_values_may_be_numbers_and_render_without_decoration",
+            manifest_doc(
+                r#"[matrix]
+lr = [0.001, 1.0]
+n = [8]
+flag = [true]
+[job]
+command = ["run", "{lr}", "{n}", "{flag}"]
+"#,
+            ),
+            &["run", "0.001", "8", "true"],
+        ),
+        (
+            "a_multibyte_character_survives_the_template_parser",
+            manifest_doc(
+                r#"[matrix]
+who = ["wörld"]
+[job]
+command = ["echo", "héllo {who} ✓"]
+"#,
+            ),
+            &["echo", "héllo wörld ✓"],
+        ),
+    ];
+    for (case, text, expected) in cases {
+        assert_eq!(render_argv(case, &text), expected, "{case}");
+    }
+}
+
+#[test]
 fn a_preference_parses_by_its_kebab_name_and_is_off_by_default() {
     assert_eq!(sweep().manifest.prefer, None);
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-prefer = "least-loaded"
-[job]
-command = ["true"]
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
+    let text = manifest_doc("prefer = \"least-loaded\"\n[job]\ncommand = [\"true\"]\n");
+    let manifest = Manifest::from_toml(&text).unwrap();
     assert_eq!(manifest.manifest.prefer, Some(Prefer::LeastLoaded));
     assert_eq!(Prefer::Coolest.to_string(), "coolest");
     assert!(Manifest::from_toml(&text.replace("least-loaded", "hottest")).is_err());
 }
 
 #[test]
-fn a_tag_is_available_to_the_command_that_follows_it() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[matrix]
-seed = [7]
-[job]
-command = ["run", "--out", "runs/{tag}", "--id", "{job_id}", "--host", "{host}"]
-tag = "s{seed}"
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
-    let jobs = manifest.expand(256).unwrap();
-    let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
-    let RenderedCommand::Argv(argv) = rendered.command else {
-        panic!("expected argv");
-    };
-    assert_eq!(argv[2], "runs/s7");
-    assert_eq!(argv[4], "sd-01JX");
-    assert_eq!(argv[6], "edge");
-}
-
-#[test]
-fn a_value_with_spaces_and_metacharacters_stays_one_argv_element() {
-    // The whole point of an axis value cannot become a second
-    // argument or a second command, however it is spelled.
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[matrix]
-note = ["a b; rm -rf /  $(whoami) 'quoted'"]
-[job]
-command = ["echo", "{note}"]
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
-    let jobs = manifest.expand(256).unwrap();
-    let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
-    let RenderedCommand::Argv(argv) = rendered.command else {
-        panic!("expected argv");
-    };
-    assert_eq!(argv.len(), 2);
-    assert_eq!(argv[1], "a b; rm -rf /  $(whoami) 'quoted'");
-}
-
-#[test]
-fn an_unknown_variable_is_refused_and_the_message_lists_what_would_work() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[matrix]
+fn validation_messages_name_the_problem() {
+    let cases: [(&str, String, &[&str]); 2] = [
+        (
+            "an_unknown_variable_is_refused_and_the_message_lists_what_would_work",
+            manifest_doc(
+                r#"[matrix]
 seed = [1]
 [job]
 command = ["run", "--seed", "{sed}"]
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    let message = err.to_string();
-    assert!(message.contains("{sed}"), "{message}");
-    assert!(message.contains("seed"), "{message}");
-    assert!(message.contains("job_id"), "{message}");
-}
-
-#[test]
-fn a_gang_variable_used_in_a_matrix_says_so_rather_than_unknown() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[job]
+"#,
+            ),
+            &["{sed}", "seed", "job_id"],
+        ),
+        (
+            "a_gang_variable_used_in_a_matrix_says_so_rather_than_unknown",
+            manifest_doc(
+                r#"[job]
 command = ["run", "--rank", "{rank}"]
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    let message = err.to_string();
-    assert!(message.contains("gang variable"), "{message}");
+"#,
+            ),
+            &["gang variable"],
+        ),
+    ];
+    for (case, text, fragments) in cases {
+        let err = Manifest::from_toml(&text)
+            .expect(case)
+            .validate()
+            .expect_err(case);
+        let message = err.to_string();
+        for fragment in fragments {
+            assert!(message.contains(fragment), "{case}: {message}");
+        }
+    }
+}
+
+struct Refusal {
+    case: &'static str,
+    text: String,
+    is_expected: fn(&ManifestError) -> bool,
 }
 
 #[test]
-fn doubled_braces_render_as_literals() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[job]
-command = ["python", "-c", "print(f'{{}}')"]
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
-    let jobs = manifest.expand(256).unwrap();
-    let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
-    let RenderedCommand::Argv(argv) = rendered.command else {
-        panic!("expected argv");
-    };
-    assert_eq!(argv[2], "print(f'{}')");
-}
-
-#[test]
-fn an_unbalanced_brace_is_an_error_rather_than_silent_truncation() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[job]
-command = ["run", "{seed"]
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    assert!(
-        matches!(err, ManifestError::UnbalancedBrace { .. }),
-        "{err}"
-    );
-}
-
-#[test]
-fn an_empty_axis_is_refused_because_it_would_expand_to_nothing() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[matrix]
-seed = []
+fn validation_refusals() {
+    let cases = [
+        Refusal {
+            case: "an_unbalanced_brace_is_an_error_rather_than_silent_truncation",
+            text: manifest_doc("[job]\ncommand = [\"run\", \"{seed\"]\n"),
+            is_expected: |e| matches!(e, ManifestError::UnbalancedBrace { .. }),
+        },
+        Refusal {
+            case: "an_empty_axis_is_refused_because_it_would_expand_to_nothing",
+            text: manifest_doc("[matrix]\nseed = []\n[job]\ncommand = [\"run\"]\n"),
+            is_expected: |e| matches!(e, ManifestError::EmptyAxis { .. }),
+        },
+        Refusal {
+            case: "an_axis_may_not_shadow_a_builtin",
+            text: manifest_doc(
+                "[matrix]\nhost = [\"a\", \"b\"]\n[job]\ncommand = [\"run\", \"{host}\"]\n",
+            ),
+            is_expected: |e| matches!(e, ManifestError::ReservedAxis { .. }),
+        },
+        Refusal {
+            // Silently ignoring `workers` would run one job where nine were
+            // asked for, which looks like a scheduler bug rather than a
+            // manifest one.
+            case: "gang_keys_in_a_matrix_manifest_are_refused_rather_than_ignored",
+            text: manifest_doc("workers = 9\n[job]\ncommand = [\"run\"]\n"),
+            is_expected: |e| matches!(e, ManifestError::GangKeyInMatrix { .. }),
+        },
+        Refusal {
+            case: "a_self_referential_tag_is_refused",
+            text: manifest_doc("[job]\ncommand = [\"run\"]\ntag = \"x-{tag}\"\n"),
+            is_expected: |e| matches!(e, ManifestError::SelfReferentialTag { .. }),
+        },
+        Refusal {
+            case: "an_unexportable_env_name_is_refused_at_parse_time",
+            text: manifest_doc("[job]\ncommand = [\"run\"]\nenv = { \"BAD-NAME\" = \"1\" }\n"),
+            is_expected: |e| matches!(e, ManifestError::InvalidEnvName { .. }),
+        },
+        Refusal {
+            // A rank override's environment reaches the same `export` as the
+            // base job's, so a name the base job could not carry is refused
+            // for a rank too, before any rank is placed.
+            case: "an_unexportable_rank_env_name_is_refused_at_validation",
+            text: named_manifest(
+                "rl",
+                r#"kind = "gang"
+workers = 2
+coord_port = 5555
 [job]
 command = ["run"]
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    assert!(matches!(err, ManifestError::EmptyAxis { .. }), "{err}");
-}
-
-#[test]
-fn an_axis_may_not_shadow_a_builtin() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[matrix]
-host = ["a", "b"]
-[job]
-command = ["run", "{host}"]
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    assert!(matches!(err, ManifestError::ReservedAxis { .. }), "{err}");
+env = { GOOD = "1" }
+[rank.1]
+env = { "BAD-NAME" = "1" }
+"#,
+            ),
+            is_expected: |e| matches!(e, ManifestError::InvalidEnvName { name } if name == "BAD-NAME"),
+        },
+    ];
+    for case in cases {
+        let err = Manifest::from_toml(&case.text)
+            .expect(case.case)
+            .validate()
+            .expect_err(case.case);
+        assert!((case.is_expected)(&err), "{}: {err}", case.case);
+    }
 }
 
 #[test]
 fn a_manifest_with_no_matrix_is_one_job() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[job]
-command = ["sleep", "60"]
-"#;
-    let jobs = Manifest::from_toml(text).unwrap().expand(256).unwrap();
+    let text = manifest_doc("[job]\ncommand = [\"sleep\", \"60\"]\n");
+    let jobs = Manifest::from_toml(&text).unwrap().expand(256).unwrap();
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].axes.is_empty());
 }
 
 #[test]
 fn the_shell_form_is_accepted_and_stays_distinguishable() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[job]
-command = "ls | wc -l"
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
+    let text = manifest_doc("[job]\ncommand = \"ls | wc -l\"\n");
+    let manifest = Manifest::from_toml(&text).unwrap();
     assert!(manifest.job.command.as_ref().unwrap().is_shell());
     let jobs = manifest.expand(256).unwrap();
     let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
@@ -308,153 +343,27 @@ command = ["python", "main.py"]
 }
 
 #[test]
-fn gang_keys_in_a_matrix_manifest_are_refused_rather_than_ignored() {
-    // Silently ignoring `workers` would run one job where nine were asked
-    // for, which looks like a scheduler bug rather than a manifest one.
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-workers = 9
-[job]
-command = ["run"]
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    assert!(
-        matches!(err, ManifestError::GangKeyInMatrix { .. }),
-        "{err}"
-    );
-}
-
-#[test]
 fn a_misspelled_key_is_refused_rather_than_ignored() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-requires = ["gpu"]
-[job]
-command = ["run"]
-"#;
-    let err = Manifest::from_toml(text).unwrap_err();
+    let text = manifest_doc("requires = [\"gpu\"]\n[job]\ncommand = [\"run\"]\n");
+    let err = Manifest::from_toml(&text).unwrap_err();
     assert!(matches!(err, ManifestError::Parse { .. }), "{err}");
 }
 
 #[test]
 fn the_job_count_is_computed_without_building_the_product() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[matrix]
+    let text = manifest_doc(
+        r#"[matrix]
 a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 b = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 c = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 [job]
 command = ["run"]
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
+"#,
+    );
+    let manifest = Manifest::from_toml(&text).unwrap();
     assert_eq!(manifest.job_count(), 1000);
     let err = manifest.expand(256).unwrap_err();
     assert!(matches!(err, ManifestError::TooManyJobs { .. }), "{err}");
-}
-
-#[test]
-fn axis_values_may_be_numbers_and_render_without_decoration() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[matrix]
-lr = [0.001, 1.0]
-n = [8]
-flag = [true]
-[job]
-command = ["run", "{lr}", "{n}", "{flag}"]
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
-    let jobs = manifest.expand(256).unwrap();
-    let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
-    let RenderedCommand::Argv(argv) = rendered.command else {
-        panic!("expected argv");
-    };
-    assert_eq!(argv[1..], ["0.001", "8", "true"]);
-}
-
-#[test]
-fn a_self_referential_tag_is_refused() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[job]
-command = ["run"]
-tag = "x-{tag}"
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    assert!(
-        matches!(err, ManifestError::SelfReferentialTag { .. }),
-        "{err}"
-    );
-}
-
-/// A rank override's environment reaches the same `export` as the base
-/// job's, so a name the base job could not carry is refused for a rank
-/// too, before any rank is placed.
-#[test]
-fn an_unexportable_rank_env_name_is_refused_at_validation() {
-    let text = r#"
-[manifest]
-name = "rl"
-kind = "gang"
-on = "edge"
-workers = 2
-coord_port = 5555
-[job]
-command = ["run"]
-env = { GOOD = "1" }
-[rank.1]
-env = { "BAD-NAME" = "1" }
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    assert!(
-        matches!(&err, ManifestError::InvalidEnvName { name } if name == "BAD-NAME"),
-        "{err}"
-    );
-}
-
-#[test]
-fn an_unexportable_env_name_is_refused_at_parse_time() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[job]
-command = ["run"]
-env = { "BAD-NAME" = "1" }
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
-    assert!(matches!(err, ManifestError::InvalidEnvName { .. }), "{err}");
-}
-
-#[test]
-fn a_multibyte_character_survives_the_template_parser() {
-    let text = r#"
-[manifest]
-name = "n"
-on = "edge"
-[matrix]
-who = ["wörld"]
-[job]
-command = ["echo", "héllo {who} ✓"]
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
-    let jobs = manifest.expand(256).unwrap();
-    let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
-    let RenderedCommand::Argv(argv) = rendered.command else {
-        panic!("expected argv");
-    };
-    assert_eq!(argv[1], "héllo wörld ✓");
 }
 
 #[test]
@@ -479,19 +388,18 @@ require = []
 
 #[test]
 fn matrix_previews_render_a_subset_without_reparsing_axes_or_exposing_env() {
-    let text = r#"
-[manifest]
-name = "preview"
-on = "edge"
-require = ["gpu"]
+    let text = named_manifest(
+        "preview",
+        r#"require = ["gpu"]
 [matrix]
 algo = ["sac"]
 value = ["a b; $(touch /tmp/pwned) {host}"]
 [job]
 command = ["train", "{algo}", "{value}", "{job_id}", "{host}", "{{.ID}}", "{{{{"]
 env = { SECRET = "never in preview" }
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
+"#,
+    );
+    let manifest = Manifest::from_toml(&text).unwrap();
     let planned = manifest.expand(256).unwrap();
     let previews = super::preview_matrix(&manifest, &planned[..1]).unwrap();
     assert_eq!(previews.len(), 1);
@@ -526,18 +434,17 @@ env = { SECRET = "never in preview" }
 
 #[test]
 fn matrix_preview_skips_private_env_and_cwd_templates() {
-    let text = r#"
-[manifest]
-name = "private-preview"
-on = "edge"
-[matrix]
+    let text = named_manifest(
+        "private-preview",
+        r#"[matrix]
 seed = [1]
 [job]
 command = ["run", "{seed}"]
 cwd = "/private/super-secret{"
 env = { TOKEN = "{super-secret-placeholder}" }
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
+"#,
+    );
+    let manifest = Manifest::from_toml(&text).unwrap();
     let planned = vec![PlannedJob {
         index: 0,
         axes: BTreeMap::from([(String::from("seed"), String::from("1"))]),
@@ -556,15 +463,11 @@ env = { TOKEN = "{super-secret-placeholder}" }
 
 #[test]
 fn private_env_planning_redacts_unbalanced_values() {
-    let text = r#"
-[manifest]
-name = "private-env"
-on = "edge"
-[job]
-command = ["run"]
-env = { TOKEN = "super-secret{" }
-"#;
-    let err = Manifest::from_toml(text).unwrap().expand(256).unwrap_err();
+    let text = named_manifest(
+        "private-env",
+        "[job]\ncommand = [\"run\"]\nenv = { TOKEN = \"super-secret{\" }\n",
+    );
+    let err = Manifest::from_toml(&text).unwrap().expand(256).unwrap_err();
     let message = err.to_string();
     assert!(
         matches!(err, ManifestError::UnbalancedBrace { .. }),
@@ -576,15 +479,11 @@ env = { TOKEN = "super-secret{" }
 
 #[test]
 fn private_env_validation_redacts_unknown_placeholders() {
-    let text = r#"
-[manifest]
-name = "private-env"
-on = "edge"
-[job]
-command = ["run"]
-env = { TOKEN = "{super-secret-placeholder}" }
-"#;
-    let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+    let text = named_manifest(
+        "private-env",
+        "[job]\ncommand = [\"run\"]\nenv = { TOKEN = \"{super-secret-placeholder}\" }\n",
+    );
+    let err = Manifest::from_toml(&text).unwrap().validate().unwrap_err();
     let message = err.to_string();
     assert!(
         matches!(err, ManifestError::UnknownVariable { .. }),
@@ -596,14 +495,11 @@ env = { TOKEN = "{super-secret-placeholder}" }
 
 #[test]
 fn shell_previews_keep_the_explicit_shell_form() {
-    let text = r#"
-[manifest]
-name = "shell-preview"
-on = "edge"
-[job]
-command = "printf '%s' '{job_id}' | sed 's/{host}/x/'"
-"#;
-    let manifest = Manifest::from_toml(text).unwrap();
+    let text = named_manifest(
+        "shell-preview",
+        "[job]\ncommand = \"printf '%s' '{job_id}' | sed 's/{host}/x/'\"\n",
+    );
+    let manifest = Manifest::from_toml(&text).unwrap();
     let planned = manifest.expand(256).unwrap();
     let previews = super::preview_matrix(&manifest, &planned).unwrap();
     assert_eq!(

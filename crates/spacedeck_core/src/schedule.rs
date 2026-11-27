@@ -1,10 +1,8 @@
-//! Client-side job placement and queue draining.
+//! Client-side placement and queue draining. The queue stays in the client;
+//! launched jobs survive its exit, and `resume` continues work from any machine.
 //!
-//! The queue lives in the draining client; launched jobs survive client exit,
-//! and `resume` continues queued work from any machine.
-//!
-//! Each placement round reads occupancy from targets. Selection uses slots
-//! and labels; GPU count may determine slots but is not required.
+//! Each round reads target occupancy. Placement uses slots and labels; GPU
+//! count may determine slot count but is optional.
 
 mod drain_loop;
 mod error;
@@ -60,13 +58,9 @@ pub const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the poller runs when nothing is draining.
 pub const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Maximum time a queued job may wait for a capacity change made by another
-/// client while this drain still has one of its own jobs in flight.
-///
-/// A capacity read is normally triggered by a placement or by one of this
-/// drain's jobs finishing. That optimization is safe only for changes made by
-/// this client. Another client can release a lease at any time, so a long job
-/// must not suppress reads forever.
+/// Maximum interval between capacity reads while queued work waits on another
+/// client's lease release. Placements and this drain's completions also trigger
+/// reads, but a long-running job must not hide external capacity changes.
 pub const EXTERNAL_CAPACITY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Consecutive rounds with no answer from any host before a drain gives up.

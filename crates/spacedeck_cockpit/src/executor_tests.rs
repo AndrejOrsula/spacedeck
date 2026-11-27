@@ -3107,7 +3107,10 @@ mod host_coverage {
             },
             how: Placement::Suspend,
         });
-        assert!(app.borrow().status.contains("open a shell"));
+        assert_eq!(
+            app.borrow().status,
+            "Open a shell on edge from the terminal cockpit."
+        );
         runtime.dispatch(Effect::Exec {
             what: ExecTarget::Attach {
                 host: "edge".to_owned(),
@@ -3116,7 +3119,10 @@ mod host_coverage {
             },
             how: Placement::Suspend,
         });
-        assert!(app.borrow().status.contains("attach from"));
+        assert_eq!(
+            app.borrow().status,
+            "Attach to edge/s from the terminal cockpit."
+        );
         runtime.dispatch(Effect::Exec {
             what: ExecTarget::EditConfig,
             how: Placement::Suspend,

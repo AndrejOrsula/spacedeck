@@ -175,8 +175,8 @@ pub struct NativeOps {
     ring: Option<Ring>,
     /// Shared admission for local filesystem reads and sampler ring writes.
     ///
-    /// Every synchronous state operation from this native face shares the
-    /// core gate with the sampler. A single process-wide budget prevents a
+    /// Every synchronous state operation in this native backend shares the
+    /// core lock with the sampler. A single process-wide budget prevents a
     /// refresh burst from retaining an unbounded set of blocking jobs.
     blocking: BlockingAdmission,
     /// Where plan tokens live, so the Config view can show and revoke them.
@@ -691,7 +691,7 @@ impl NativeOps {
     /// The configured bound for concurrent native reads.
     ///
     /// Read sweeps share the same SSH-session budget as telemetry and
-    /// mutations. Keeping the value at the backend seam means a cockpit
+    /// mutations. Keeping the value in this backend means the cockpit
     /// honours `[defaults].max_concurrent` for jobs, sessions, capacity
     /// and per-job lookup instead of silently reverting to the generic
     /// probe default.
@@ -767,7 +767,7 @@ impl NativeOps {
         // Refused rather than sent empty, as `run --env` refuses: a command
         // running with a credential silently absent is the failure the
         // field exists to avoid. The rule is the core's; the wording is
-        // this face's, because the field has a different name here.
+        // this backend's, because the field has a different name here.
         let carried = spacedeck_env::carried(env).map_err(|missing| {
             format!(
                 "env {}: not set in this environment, so there is nothing to carry",
@@ -780,7 +780,7 @@ impl NativeOps {
         Ok((hosts, script))
     }
 
-    /// The bounds every other face applies to a run.
+    /// The same bounds every run client applies.
     ///
     /// Left at the type's default this was *no* bound, and the cockpit had
     /// no way out of a command that hung.
@@ -858,8 +858,8 @@ impl NativeOps {
 
     /// Appends one record to the audit log, if there is one.
     ///
-    /// The cockpit is a face like the other three, and for a while it was
-    /// the one face whose mutating actions left no trace: a `run` typed
+    /// The cockpit is another client, and for a while it was the only one
+    /// whose mutating actions left no trace: a `run` typed
     /// here reached the same fleet as one typed at a shell and was in no
     /// trail. A failure to write is reported on the status line by the
     /// caller if it cares; the action has already happened.
@@ -916,7 +916,7 @@ impl NativeOps {
     }
 
     /// Mints a compatibility one-shot token for actions whose effective
-    /// request is already checked before this adapter reaches the gate.
+    /// request is already checked before this adapter consumes the token.
     /// Submit, resume, sync and watch use [`Self::make_bound_plan`] so
     /// their request and target bindings survive confirmation.
     fn make_plan<R>(
@@ -1042,7 +1042,7 @@ impl NativeOps {
         }))
     }
 
-    /// Uses the shared binding-aware gate for native plans whose effective
+    /// Uses the shared binding check for native plans whose effective
     /// request and target inputs must survive the confirmation round trip.
     fn make_bound_plan<R>(
         &self,
@@ -1065,7 +1065,7 @@ impl NativeOps {
         let plan::Gated::Confirm { plan, .. } = decision else {
             return Err(OpsError::new(
                 OpsErrorKind::Other,
-                "native plan gate did not return a confirmation",
+                "native plan did not require confirmation",
             ));
         };
         Ok(Plan {
@@ -1083,7 +1083,7 @@ impl NativeOps {
 
     /// Recomputes the exact private binding before consuming a native
     /// token. A changed profile, narrowing, transfer route or inventory
-    /// identity spends and refuses the token through the shared gate.
+    /// identity spends and refuses the token through the shared check.
     fn consume_bound_plan(&self, token: &str, binding: &NativePlanBinding) -> Result<(), OpsError> {
         let Some(store) = &self.plans else {
             return Err(OpsError::refused(
@@ -1102,7 +1102,7 @@ impl NativeOps {
             plan::Gated::Proceed { .. } => Ok(()),
             plan::Gated::Confirm { .. } => Err(OpsError::new(
                 OpsErrorKind::Other,
-                "native confirmation gate returned a new plan",
+                "native confirmation returned another plan",
             )),
         }
     }
@@ -2215,7 +2215,7 @@ impl NativeOps {
     /// twice. Successful placement is cached for this cockpit lifetime;
     /// misses are never cached because target state can change.
     ///
-    /// The search itself is the core's, and fanned out there: this face
+    /// The search itself is the core's, and fanned out there: this backend
     /// walked the fleet one host at a time, so opening a log with one
     /// machine switched off waited for its whole `connect_timeout` first.
     async fn host_of(&self, id: &JobId) -> Result<&Host, OpsError> {
@@ -2912,7 +2912,7 @@ fn cancel_plan_summary(job: &str, names: &[String], unanswered: &[String]) -> St
 /// The command line's rule (its row `ok` and exit code) and the server's:
 /// `Unkillable` still holds its slot, `Indeterminate` was not confirmed,
 /// and `StaleBoot`, `NoProcessGroup` and `NoSuchJob` signalled nothing.
-/// This face counted every answered target as signalled, so an
+/// This backend counted every answered target as signalled, so an
 /// `Indeterminate` cancel read as a clean one.
 const fn cancel_stopped(outcome: CancelOutcome) -> bool {
     matches!(
@@ -3239,7 +3239,7 @@ impl FleetOps for NativeOps {
             } else {
                 PollScope::Active
             };
-            // The core listing, like every other face. What this
+            // The core listing, like every other backend. What this
             // loses along with the duplication: a `meta.json` read per job,
             // which cost one round trip each for a label the poll line
             // already carries — sixteen jobs on a loopback host took 1.10 s
@@ -3408,7 +3408,7 @@ impl FleetOps for NativeOps {
                 &self.run_options(),
             )
             .await?;
-            // Every field a replay needs, which this face used to omit:
+            // Every field a replay needs, which this backend used to omit:
             // a cockpit run replayed from `history` ran in the wrong
             // directory and without its credentials.
             let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
@@ -3552,7 +3552,7 @@ impl FleetOps for NativeOps {
     fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let entry = self.host_named(host)?;
-            // The same bound every other face applies: a host
+            // The same bound every other client applies: a host
             // that opens a session and never answers `true` must not hang
             // the cockpit.
             let pong = ops::ping_with_timeout(
@@ -4908,8 +4908,8 @@ command = ["true"]
 
     #[tokio::test]
     async fn native_fleet_uses_shared_core_cache_and_keeps_telemetry_rows() {
-        // NativeOps stores the production routing transport, so this deterministic
-        // seam test uses the exact fleet_samples composition and shared
+        // NativeOps stores the production routing transport, so this test uses
+        // the exact fleet_samples composition and shared
         // ContextCache that NativeOps::fleet uses for each refresh.
         let transport = NativeFleetTransport::default();
         let contexts = ContextCache::default();
@@ -5007,7 +5007,7 @@ command = ["true"]
         .with_handshake_timeout(time::Duration::from_millis(200))
     }
 
-    /// On the native face: a listing that read one host and could not
+    /// On the native backend: a listing that read one host and could not
     /// poll another names the silent one, with core's sentence and its retry
     /// verdict, beside the count, instead of only counting it.
     #[cfg(unix)]
@@ -5756,7 +5756,7 @@ command = ["sleep", "30"]
     }
 
     /// Every host silent is a failure; one host answering nothing is an
-    /// answer, as on the HTTP face.
+    /// answer, as on the HTTP client.
     #[test]
     fn a_listing_no_host_answered_is_a_failure() {
         let error = super::unanswered_listing("jobs", 5, 5, &[]).unwrap();
@@ -5863,7 +5863,7 @@ command = ["sleep", "30"]
         assert!(error.message.contains("expired"), "{error}");
 
         // Resume's preparation normally reads the target before the plan
-        // token is consumed. Exercise its post-preparation seam with an
+        // token is consumed. Exercise its post-preparation path with an
         // empty remaining set so an expired token still proves that no
         // transport work can start.
         let manifest = Manifest::from_toml(PLAN_MANIFEST).unwrap();
@@ -7142,7 +7142,7 @@ command = ["sleep", "30"]
         let events = ops
             .run_live("edge", &command, None, &[])
             .expect("the local host accepts the run")
-            .expect("the native face streams a run");
+            .expect("the native client streams a run");
         // The channel closes when the run's task ends, after its audit record.
         let drain = task::spawn_blocking(move || events.iter().collect::<Vec<_>>());
         let seen = tokio_time::timeout(time::Duration::from_secs(60), drain)

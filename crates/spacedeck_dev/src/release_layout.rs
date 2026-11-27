@@ -28,7 +28,7 @@ mod tests {
         };
         let native_or_wasm_gate = RELEASE_WORKFLOW
             .find("run: bash .github/scripts/ci-gates.sh ${{ matrix.suite }}")
-            .expect("release validation must run a selected native or wasm gate");
+            .expect("release validation must run the selected native or wasm checks");
         let cockpit_build = RELEASE_WORKFLOW
             .find("cargo run --locked -p spacedeck_dev -- build-cockpit")
             .expect("release build must generate the cockpit");
@@ -37,11 +37,16 @@ mod tests {
         assert!(RELEASE_WORKFLOW.contains("needs: gate"));
 
         let render = RELEASE_WORKFLOW
-            .find("python3 .github/scripts/package-docs.py")
+            .lines()
+            .position(|line| line.contains("python3 .github/scripts/package-docs.py"))
             .expect("packaged documentation must render revision-bound links");
         let archive = RELEASE_WORKFLOW
-            .find("tar czf")
-            .expect("release creates an archive");
+            .lines()
+            .position(|line| {
+                let command = line.trim();
+                command.starts_with("tar ") && command.ends_with(r#"czf "$archive" "$staging""#)
+            })
+            .expect("release archives the staging directory");
         assert!(render < archive);
         assert!(RELEASE_WORKFLOW.contains("git rev-parse HEAD"));
         assert!(RELEASE_WORKFLOW.contains("--revision \"$revision\""));

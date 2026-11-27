@@ -234,12 +234,8 @@ impl Spacedeck {
 
     /// Why this machine cannot do what it is being asked to do.
     ///
-    /// The same report `spacedeck doctor` prints, from the same checks: the
-    /// state directory and whether `$HOME` is shared, the SSH agent, the
-    /// audit trail, the counter, the ring, the ledger, the plan store, and —
-    /// unless `probe` is false — every host as the first-contact probe
-    /// measures it. An agent that is refused by a host should be able to ask
-    /// why without a human reading a terminal.
+    /// Matches `spacedeck doctor` with local state, SSH checks and host probes
+    /// unless `probe` is false. Lets clients inspect refusal causes.
     pub(crate) async fn doctor_operation(
         &self,
         args: DoctorArgs,
@@ -376,13 +372,8 @@ impl Spacedeck {
             BTreeMap::new()
         };
 
-        // Filtered first, then asked all at once. The filters are local — tags
-        // come from the inventory and memory from the sweep above — so nothing
-        // here needs a round trip to decide, and a host that survives them is a
-        // host worth dialling in parallel with the others. Serially, an
-        // unreachable machine cost its full `connect_timeout` before the next
-        // was tried, which is the same arithmetic that made the CLI's
-        // `status --free` take 3.0s where it now takes 1.24s.
+        // Apply inventory and memory filters locally, then probe eligible hosts
+        // concurrently to avoid serial `connect_timeout` delays.
         let eligible: Vec<spacedeck::Host> = hosts
             .iter()
             .filter(|host| require.iter().all(|t| host.tags.iter().any(|h| h == t)))
@@ -517,14 +508,8 @@ impl Spacedeck {
 
     /// The text a session is currently showing, without attaching to it.
     ///
-    /// Read-only in both backends, which is what makes it safe to hand an
-    /// agent with no plan-then-confirm rail: it cannot move the focus of
-    /// whoever is sitting at that machine, and it cannot send it a key.
-    ///
-    /// What comes back is the session's *focused pane*, not its whole layout —
-    /// neither multiplexer offers a version-independent way to ask for one
-    /// pane, and getting there by sending focus commands would stop this being
-    /// read-only.
+    /// Read-only in both backends. Returns the focused pane, not the full layout,
+    /// without changing focus or sending keys.
     pub(crate) async fn peek_session_operation(
         &self,
         args: PeekSessionArgs,
@@ -644,15 +629,9 @@ impl Spacedeck {
         hosts: &[spacedeck::Host],
         gang_id: &str,
     ) -> Result<answers::JobStatus, FaceError> {
-        // The MCP spec asks for this and for "the supervision state" beside it. Ranks
-        // are matched on the gang id the launch recorded, falling back to
-        // the manifest name for a gang launched before that was written.
-        //
-        // Each host's poll and its ranks' metadata reads share one
-        // `telemetry_timeout`, so a host that stalls after the handshake is
-        // one unreachable host rather than a request held forever. A host
-        // past its deadline contributes no ranks: a partial rank list would
-        // read as the gang's whole share on it.
+        // Match by recorded gang ID, falling back to manifest name for older
+        // launches. Poll and metadata reads share `telemetry_timeout`. Timed-out
+        // hosts contribute no partial rank list.
         let deadline = self.config().defaults.telemetry_timeout;
         let concurrency = self.config().defaults.max_concurrent.max(1);
         let gang_label = job::poll_label(gang_id);
@@ -702,17 +681,9 @@ impl Spacedeck {
         hosts: &[spacedeck::Host],
         manifest_id: &str,
     ) -> Result<answers::JobStatus, FaceError> {
-        // Counted, so a host that could not be read is said rather than
-        // skipped: the lenient read answered an empty list that looked
-        // complete while the only host running the manifest was down.
-        // Still an answer, not a refusal — this is a listing, and
-        // the jobs that were read are worth having.
-        //
-        // Each host is read under its own `telemetry_timeout`. The core read
-        // is fleet-wide with no deadline, so it is asked one host at a time
-        // and the hosts are fanned out here: a host that stalls is named
-        // unreachable (`ReadTimedOut`) and every other host's jobs survive.
-        // Its read is a poll plus metadata reads, so abandoning it is safe.
+        // Count host read failures instead of presenting an incomplete list as
+        // complete. Fan out per-host reads under `telemetry_timeout`. A timeout
+        // marks that host unreachable while retaining other results.
         let deadline = self.config().defaults.telemetry_timeout;
         let concurrency = self.config().defaults.max_concurrent.max(1);
         let mut reads = Vec::with_capacity(hosts.len());
@@ -919,13 +890,9 @@ impl Spacedeck {
 
     /// Wake hosts that are off, by wake-on-LAN.
     ///
-    /// Every target needs a `mac` in the inventory, and a set containing one
-    /// without is refused whole rather than half done. The packet is UDP to
-    /// the broadcast address and is harmless where it cannot reach, so the
-    /// local send is attempted whenever the wake goes ahead; `via` names peers
-    /// to send it from as well, for a fleet this machine has no broadcast
-    /// route to. Each relay is checked first, within the connect timeout, and
-    /// the first unusable one refuses the wake with nothing sent.
+    /// Every target needs an inventory `mac`. Otherwise the whole request is
+    /// refused. The local broadcast is attempted, and each `via` relay is
+    /// checked within the connect timeout before any wake packet is sent.
     pub(crate) async fn wake_operation(
         &self,
         args: WakeArgs,
@@ -1050,7 +1017,7 @@ impl Spacedeck {
         })
     }
 
-    /// The half `copy` and `fetch` share: check, gate, transfer, record.
+    /// The half `copy` and `fetch` share: check permission, transfer, record.
     ///
     /// A one-off goes through the same `execute_all` a named profile does, so
     /// there is one transfer implementation on this face as there is on the
@@ -1071,7 +1038,7 @@ impl Spacedeck {
         let hosts = self.one_off_transfer_hosts(profile, verb, expression)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
 
-        // Construct the exact transfers before the approval gate. Besides
+        // Construct the exact transfers before checking approval. Besides
         // making the later execution reuse one construction, this binds the
         // local/SSH route and the canonical local paths into the private
         // approval payload. A host alias or backend change cannot confirm a
@@ -1220,7 +1187,7 @@ impl Spacedeck {
         submit_options.run_id = parse_run_selector(args.run_id.as_deref())?;
         // Initial submits have no caller selector and preview the token-derived
         // identity. A confirmation already carries the identity bound by its
-        // plan; let the approval gate consume or refuse that request before the
+        // plan; let the approval check consume or refuse that request before the
         // coordinated submit path validates it against the idempotency token.
         let run_id = planned_run_id(&prepared, &submit_options)?;
         submit_options.run_id = Some(run_id.clone());
@@ -1503,7 +1470,7 @@ impl Spacedeck {
         }))
     }
 
-    /// The plan tokens this fleet has minted and not yet consumed.
+    /// List this fleet's unused confirmation tokens.
     ///
     /// An agent that issued a plan and changed its mind had no way to see it,
     /// let alone withdraw it — so the token sat until it expired, still able to
@@ -1547,8 +1514,7 @@ impl Spacedeck {
     ///
     /// Not destructive in the sense the annotation means: revoking a token
     /// removes an *authorisation*, so the failure mode is that something does
-    /// not happen. That is the safe direction, and it is why this needs no gate
-    /// of its own.
+    /// not happen. That is the safe direction, so no confirmation is needed.
     pub(crate) async fn plans_revoke_operation(
         &self,
         args: PlansRevokeArgs,
@@ -1570,7 +1536,7 @@ impl Spacedeck {
         };
         // The plan token is a bearer credential. Keep it out of the audit
         // trail even after revocation, where it could otherwise be recovered
-        // from history by a caller who cannot spend it.
+        // from history by a caller who cannot use it to confirm an operation.
         self.record(&AuditEntry::new(self.face(), "plans revoke").argv(["revoke"]));
         Ok(answers::PlansRevoke {
             schema: answers::schema(),
@@ -1587,17 +1553,9 @@ impl Spacedeck {
 
     /// Re-adopt a stored manifest and place matrix work that is left.
     ///
-    /// The whole point, reachable from an agent: the manifest's text and
-    /// every job it produced live on the targets, so this works from a process
-    /// that has never seen the file. An agent whose session ended mid-drain had
-    /// no way back before this — the jobs kept running, and nothing would ever
-    /// place the rest of the queue.
-    ///
-    /// It places what fits and returns, rather than draining to completion. A
-    /// tool call that blocked for the length of a sweep is not a tool an agent
-    /// can use; poll `job_status`, and call this again for the rest. A partial
-    /// gang restart is refused because its original admission and peer world
-    /// must remain fixed.
+    /// Re-adopts target-stored state, so callers need not retain the manifest
+    /// file. Places currently available matrix work and returns. Poll
+    /// `job_status` and call again for remaining work. Partial gang restart is refused.
     pub(crate) async fn resume_operation(
         &self,
         args: ResumeArgs,
@@ -1699,9 +1657,9 @@ impl Spacedeck {
         let approval_hosts = self.resume_approval_hosts(inner, args.hosts.as_deref())?;
         let names: Vec<String> = approval_hosts.iter().map(|h| h.name.clone()).collect();
 
-        // Gated like `submit`, because it is a submit: this places work on
-        // machines, and an agent that had a gated `submit` refused must not
-        // find the same placement ungated one verb over.
+        // Requires the same confirmation as `submit`, because this places work
+        // on machines. An agent whose `submit` was refused must not find the
+        // same placement available through `resume` without confirmation.
         let summary =
             matrix_resume_summary(&args.manifest_id, &run_id, inner, &names, &command_previews);
         let mut resume_options = self.submit_options(None, false);
@@ -1835,7 +1793,7 @@ impl Spacedeck {
         } = approval;
         // Discovery and approval-host resolution can take time. Re-measure
         // the configured authority and catalog immediately before consuming
-        // or minting the approval so neither can drift underneath the gate.
+        // or creating approval so neither can change before the check completes.
         let latest = schedule::select_coordinated_run(
             client,
             authority,
@@ -1906,24 +1864,10 @@ impl Spacedeck {
         found: &schedule::Resumption,
         narrowing: Option<&str>,
     ) -> Result<Vec<spacedeck::Host>, FaceError> {
-        // Bind approval to the candidate pool of the complete stored
-        // manifest, rather than the pool for only the points still left.
-        // Finished points can remove a per-job `on` expression from the
-        // recomputed remainder; that is a safe shrink, not permission to
-        // change the approved placement boundary. A later inventory change
-        // that widens this pool still changes the HMAC-bound payload and is
-        // refused at confirmation.
-        //
-        // The narrowing cuts that pool the way it cuts placement: an
-        // intersection, so the bound candidates never name a host the stored
-        // manifest does not, and a different `hosts` binds different ones.
-        //
-        // A job's `on` resolves leniently here, as it does for core's read: a
-        // finished job whose `on` names a host since removed made the plan
-        // fail with a host-set error although nothing will be placed there.
-        // A *remaining* job's `on` has already resolved strictly in
-        // `find_resumption`, so every host placement may use is still bound;
-        // expressions are walked in sorted order, so the pool is deterministic.
+        // Bind approval to the full stored manifest's candidate pool. Narrowing
+        // intersects that pool, and the HMAC-bound payload rejects later widening.
+        // Finished jobs resolve `on` leniently. Remaining jobs were validated
+        // strictly by `find_resumption`. Sorted expressions keep the pool stable.
         let resolve = |on: &str| self.exec_hosts(on);
         let manifest_expression = found.manifest.manifest.on.clone();
         let mut approval_hosts = resolve(&manifest_expression)?;
@@ -2627,7 +2571,7 @@ impl Spacedeck {
         })
     }
 
-    /// The `run` half of a replay: the gate, the run, and a record that says
+    /// The `run` half of a replay: the permission check, the run, and a record that says
     /// which record it came from.
     ///
     /// Not `run`'s own body, because a replay carries a working directory and
@@ -2736,16 +2680,9 @@ pub(crate) fn replay_lookup_error(error: &audit::AuditLookupError) -> FaceError 
 
 /// The folded answers, as the answer type carries them.
 ///
-/// `Fold` keeps the hosts as a list and renders them as a rangeset on demand;
-/// the answer carries the rendered form, because that is what a reader wants
-/// and what this face has always sent.
-///
-/// The core folds on output, exit code and the class of the outcome:
-/// `status` and `retryable`. Not on the error sentence: a transport error names
-/// its host ("could not reach a: ..."), so keying on it gave every down host a
-/// row of its own and fifty down hosts fifty rows. The row carries the first
-/// host's `error`, and `errors` by host when the hosts' sentences differ, so
-/// no reason is lost.
+/// Carries the rendered host rangeset. Rows fold by output, exit code, status
+/// and retryability, not host-specific error text. Differing errors remain in
+/// `errors` by host.
 pub(crate) fn folded(results: &[HostResult], folds: Vec<Fold>) -> Vec<answers::Fold> {
     let by_host: HashMap<&str, &HostResult> = results
         .iter()
@@ -2908,13 +2845,9 @@ pub(crate) fn cancel_answer(
 
 /// The error a resume failure carries, classified from the core's own error.
 ///
-/// Still an internal JSON-RPC error for core discovery failures, but no longer
-/// a bare one: `data` carries the core's code, the host when
-/// there is exactly one, the retryability and, for `unreachable`, every host
-/// that could not be read. A resume that could not read the fleet is
-/// `unreachable` — 503 over HTTP — never an unclassified internal error.
-/// A retained record that could not be read carries `records`, each
-/// with the host, job id and job directory the message sends the operator to.
+/// Preserves core classification in JSON-RPC `data`, including code, retryability,
+/// a single host or all unreachable hosts. HTTP maps fleet discovery failures to
+/// 503. Unread retained records include host, job ID and job directory.
 fn resume_error(error: &schedule::ResumeError) -> FaceError {
     state::resume_error(error)
 }
@@ -3006,7 +2939,7 @@ fn wake_went_out(
     }
 }
 
-/// The exact transfer for every host, built once before the approval gate.
+/// The exact transfer for every host, built once before checking approval.
 fn planned_transfers(
     profile: &SyncProfile,
     name: &str,
@@ -3052,7 +2985,7 @@ fn transfer_results(
 fn refuse_unbound_submit(args: &SubmitArgs) -> Result<(), FaceError> {
     if args.plan_token.is_none() && args.run_id.is_some() {
         return Err(FaceError::refused_with_data(
-            "run_id is server-minted on an initial submit; only echo a planned run_id with plan_token",
+            "the server assigns run_id on an initial submit; send it back with plan_token only when confirming a planned submit",
             Some(json!({
                 "code": ErrorCode::InvalidArguments,
                 "run_error": {
@@ -3083,7 +3016,7 @@ fn refuse_unbound_submit(args: &SubmitArgs) -> Result<(), FaceError> {
     Ok(())
 }
 
-/// A gated answer with its performed half mapped; a plan passes through.
+/// An answer with its completed result mapped; a plan passes through unchanged.
 fn gated_as<T, U>(answer: answers::Gated<T>, done: impl FnOnce(T) -> U) -> answers::Gated<U> {
     match answer {
         answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
@@ -3468,12 +3401,8 @@ async fn cancel_targets(
     grace: u32,
     concurrency: usize,
 ) -> Vec<answers::CancelledJob> {
-    // Every target is asked, whatever the one before it answered: a failure
-    // on the second host used to return an internal error and discard the
-    // rows of jobs already stopped, so a caller could not tell what had
-    // happened. Hosts are asked at once and one host's jobs
-    // one after another, as the command line does: each cancel can wait out
-    // its grace on the target, so a series over the fleet took the sum.
+    // Preserve every result. Ask hosts concurrently and each host's jobs in
+    // order, since cancellation may wait through its grace period.
     let runs = fanout::host_runs(
         targets
             .iter()
@@ -3527,15 +3456,8 @@ async fn cancel_one(
 /// Where a served drain's non-fatal problems go: a failed ledger write or
 /// completion hook, or a lost job whose leases could not be reclaimed.
 ///
-/// Dropping them would hide a slot that stays held. They go to the serving
-/// process's stderr beside its other operator diagnostics, and onto the
-/// answer's note so the client that asked — a browser cockpit, a remote TUI,
-/// an agent — hears too: the answers have no field for them.
-///
-/// Every warning reaches stderr; the note keeps the first
-/// [`DrainWarnings::MAX_ON_NOTE`] and counts the rest, since a failing ledger
-/// warns once per placed job and the answer would otherwise grow with the run.
-/// Kept drain warnings and the count omitted beyond [`DrainWarnings::MAX_ON_NOTE`].
+/// Reports warnings to server stderr and the client note. The note retains the
+/// first [`DrainWarnings::MAX_ON_NOTE`] and counts omitted warnings to stay bounded.
 #[derive(Default)]
 struct DrainWarningState {
     /// Warnings up to [`DrainWarnings::MAX_ON_NOTE`].
@@ -3592,12 +3514,9 @@ impl DrainWarnings {
 /// One host's ranks of a gang: a poll of every retained job, then the
 /// matching jobs' metadata for their rank, one read at a time.
 ///
-/// One at a time because the caller already runs up to `max_concurrent`
-/// hosts at once, and that is the limit on in-flight SSH operations for the
-/// whole command: reading each host's ranks concurrently as well multiplied
-/// it, to 256 operations at the default 16. A rank whose metadata cannot be
-/// read keeps its row without a rank; only the poll failing fails the host.
-/// The caller bounds the whole read.
+/// Metadata reads are sequential within each host because the caller already
+/// bounds concurrent hosts. Failed metadata retains a row without rank. Only
+/// poll failure fails the host. The caller bounds the complete read.
 async fn gang_ranks_on(
     client: &JobClient<'_>,
     host: &spacedeck::Host,

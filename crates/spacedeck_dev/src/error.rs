@@ -1,8 +1,4 @@
-//! This tool's error type.
-//!
-//! Every variant is fatal in every mode. A generator that cannot determine the
-//! truth must not emit a guess: a plausible-looking reference page is worse than
-//! a red build, because nobody re-reads a page that looks fine.
+//! Errors that stop documentation generation in any mode.
 
 use std::fmt::Display;
 use std::{io, result};
@@ -10,9 +6,7 @@ use std::{io, result};
 /// A generator failure.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A page could not be read or written. Fires on a missing `docs/reference/`
-    /// entry, a permissions problem, or a source file the generator reads that
-    /// is not where it expects. The caller should fix the path, not retry.
+    /// A source or reference page could not be read or written.
     #[error("{path}: {source}")]
     Io {
         /// The path the tool was working on, relative to the repository root.
@@ -21,11 +15,8 @@ pub enum Error {
         source: io::Error,
     },
 
-    /// A page's auto-generated pragmas are missing, doubled, reversed, or share
-    /// a line with other text. The page needs the pragma pair restored by hand;
-    /// `--mode write` deliberately will not add one, because guessing where the
-    /// generated region belongs in someone's prose is not a decision a tool
-    /// should make.
+    /// The page needs one start and one end marker, each on its own line.
+    /// Restore the pair by hand so the generator can find the text to replace.
     #[error("{path}: {detail}")]
     Pragma {
         /// The page, relative to the repository root.
@@ -34,9 +25,8 @@ pub enum Error {
         detail: String,
     },
 
-    /// A page on disk does not match what the generator would write. This is
-    /// the gate firing: the fix is `cargo dev generate-all --mode write`
-    /// followed by committing the result.
+    /// A checked-in page is out of date. Run `cargo dev generate-all --mode write`
+    /// and commit the updated page.
     #[error(
         "{path}: the generated region has drifted from the code it describes.\n\
          {first_difference}\n\
@@ -49,9 +39,7 @@ pub enum Error {
         first_difference: String,
     },
 
-    /// A generator could not determine what to write: a source file that does
-    /// not parse, an enum it cannot find, a catalog entry with no matching call
-    /// site. The message names the generator and says what was missing.
+    /// A generator could not read or identify a required input.
     #[error("{generator}: {detail}")]
     Unclassifiable {
         /// Which generator gave up.
@@ -70,7 +58,7 @@ impl Error {
         }
     }
 
-    /// A generator that cannot determine the truth.
+    /// Describe a missing or unreadable input.
     pub fn unclassifiable(generator: impl Display, detail: impl Display) -> Self {
         Self::Unclassifiable {
             generator: generator.to_string(),

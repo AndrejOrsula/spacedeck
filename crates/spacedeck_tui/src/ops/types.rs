@@ -123,7 +123,7 @@ pub const IDLE_WINDOW_MS: u64 = 60 * 60 * 1000;
 /// Rows read from a local state file, with the lines that could not be read.
 ///
 /// A damaged audit trail or ledger is not an empty one: the count is
-/// carried beside the rows so every face can say how much the rows rest on.
+/// carried beside the rows so each client can report how much is missing.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Counted<T> {
     /// What parsed.
@@ -226,7 +226,7 @@ pub struct JobDetail {
     /// Journal lines nothing could read.
     #[serde(default)]
     pub events_skipped: usize,
-    /// Historical observations from this face's selected telemetry ring.
+    /// Historical observations from the selected telemetry ring.
     ///
     /// This is diagnostic context only: it does not attribute host usage to
     /// this job or change the recorded lifecycle state.
@@ -262,7 +262,7 @@ pub struct LogChunk {
 /// worse than one with a gap. But a gap that is not *announced* is a lie by
 /// omission — a job on the rebooted host simply vanishes from the table, and
 /// "3 job(s), 1 active" reads as the whole truth. The count travels with the
-/// rows so every face can say "and 2 host(s) could not be asked" next to them.
+/// rows so each client can report "and 2 host(s) could not be asked" next to them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing<T> {
     /// What the reachable hosts answered.
@@ -345,7 +345,7 @@ pub struct RunRow {
 
 /// What a `run` came back with.
 ///
-/// A face may hold a wide run at its own plan gate rather than performing it,
+/// A client may pause a wide run for confirmation rather than perform it,
 /// and the cockpit has to be able to tell that apart from an answer: over HTTP
 /// this used to arrive as an error saying "confirm from a shell", which made a
 /// run past `autoconfirm_max_hosts` impossible from a phone.
@@ -353,7 +353,7 @@ pub struct RunRow {
 pub enum RunAnswer {
     /// The run happened; these are the folded answers.
     Rows(Vec<RunRow>),
-    /// The face's gate held it. Read the summary, then confirm with the token.
+    /// The server requires confirmation. Read the summary, then use the token.
     NeedsConfirmation {
         /// The token that authorises exactly this call, once.
         token: String,
@@ -367,7 +367,7 @@ pub enum RunAnswer {
 /// Where a submit manifest comes from.
 ///
 /// A native picker supplies a file reference; a browser supplies the bytes it
-/// selected or edited.  Keeping the two cases distinct prevents an HTTP face
+/// selected or edited. Keeping the two cases distinct prevents an HTTP client
 /// from accidentally treating an operator's path as a path on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestInput {
@@ -545,7 +545,7 @@ pub struct Plan<R> {
     /// Safe command previews, when the backend can expand the planned jobs.
     ///
     /// Older backends may omit this additive field. Keeping it optional lets
-    /// the shared face preserve their plan response while newer native and
+    /// the shared cockpit preserve their plan response while newer native and
     /// HTTP paths show the same redacted command matrix.
     pub jobs: Option<Vec<JobPreview>>,
     /// Durable run identity, when the backend has resolved one for the plan.
@@ -953,7 +953,7 @@ pub fn resume_liveness_detail(errors: &[ResumeLivenessError]) -> Option<String> 
 /// A drain that places work can hit problems that do not end it, chiefly a
 /// lost job whose leases could not be reclaimed, so its slots stay held. The
 /// answers have no field for them; they ride on the note instead, each behind
-/// this separator, so a face that otherwise replaces the note with its own
+/// this separator, so a client that otherwise replaces the note with its own
 /// sentence can still find and show them. A served answer uses the same text.
 pub const NOTE_WARNING_SEPARATOR: &str = "; warning: ";
 
@@ -1014,7 +1014,7 @@ pub struct SyncSummary {
     pub total: usize,
     /// Successful transfers, and sources missing while another host had one.
     pub ok: usize,
-    /// Transfers that count against the sync, as every face scores them.
+    /// Transfers included in the sync count.
     pub failed: usize,
 }
 

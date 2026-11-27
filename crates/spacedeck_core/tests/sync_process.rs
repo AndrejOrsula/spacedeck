@@ -634,7 +634,7 @@ fn start_notify_flood_watch(fixture: &NotifyFloodFixture) -> NotifyFloodRun {
             let release_callback = (call == 0).then(|| {
                 release_callback
                     .take()
-                    .expect("first callback release gate")
+                    .expect("first callback release receiver")
             });
             async move {
                 let result = sync::execute_with_cancel(&transfer, &[], &cancellation).await;

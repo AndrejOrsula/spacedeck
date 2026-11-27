@@ -401,7 +401,7 @@ use tokio::time;
         );
         assert!(!stuck.active.load(Ordering::Acquire));
 
-        // A reader that panicked holding the gate has left the terminal.
+        // A reader that panicked while holding the lock has left the terminal.
         let poisoned = input();
         let gate = Arc::clone(&poisoned.gate);
         let _ = thread::spawn(move || {
@@ -3668,7 +3668,7 @@ mod effect_tests {
     use std::sync::{Mutex, mpsc};
     use std::{env, fs, future, process};
 
-    /// Writes one gated `ScriptedOps` mutation that records its request in
+    /// Writes one confirmation-required `ScriptedOps` mutation that records its request in
     /// the field `$sent` and refuses it with `$message`.
     macro_rules! record_and_refuse {
         ($method:ident, $request:ty, $answer:ty, $sent:ident, $message:literal) => {
@@ -4063,7 +4063,7 @@ mod effect_tests {
         assert_eq!(app.failure.as_deref(), Some("login is tagged no-exec"));
     }
 
-    /// A run the remote gate held is confirmed with the token of its plan,
+    /// A run the server paused for confirmation is confirmed with its plan token,
     /// and its rows come back like any other run's.
     #[tokio::test]
     async fn a_confirmed_run_spends_its_plan_token() {
@@ -4350,9 +4350,10 @@ mod effect_tests {
         }
     }
 
-    /// An approval that did not become the mutation is revoked: every gated
+    /// An approval that did not become the mutation is revoked: every mutation
     /// answer that failed or came back as another plan returns its token,
-    /// and an answer that is not a gated mutation returns none.
+    /// requiring confirmation that failed or returned another plan returns its token;
+    /// other answers return none.
     #[test]
     fn an_approval_that_did_not_mutate_is_returned_for_revocation() {
         let unspent = [

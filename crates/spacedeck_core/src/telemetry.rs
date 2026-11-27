@@ -1,19 +1,8 @@
-//! Fleet telemetry.
+//! Collects fleet telemetry with one batched probe per host and tick.
 //!
-//! One batched probe per host per tick, never one per metric: the cost is
-//! O(hosts), and a fleet that grows does not multiply round trips.
-//!
-//! Two design points carried from 03:
-//!
-//! * **Reachability is a fact, not an error.** A host that is down appears in
-//!   the table as unreachable with a timestamp, rather than failing the command.
-//! * **The GPU section is capability-gated.** GPU-less hosts are
-//!   first-class members of the fleet, so they are simply absent from `gpus`
-//!   rather than being an error or a row of zeros.
-//!
-//! Samples are cached with a per-host TTL so several subscribers — a TUI, an
-//! MCP session, a `status --watch` — share one probe stream and the targets
-//! never see fan-out amplification.
+//! Unreachable hosts remain in the result with a timestamp. GPU fields appear
+//! only on hosts with GPU capability. Per-host TTL caching lets
+//! subscribers share a probe stream without multiplying target requests.
 
 #[cfg(feature = "system")]
 use std::collections::HashMap;
@@ -62,9 +51,8 @@ use tokio::time as tokio_time;
 
 /// The telemetry probe, as POSIX `sh`.
 ///
-/// Emits `key=value` lines. Every read is guarded, so a host missing `/proc`
-/// answers with fewer keys instead of failing — the sample is then partial and
-/// says so, which is more useful than an error.
+/// Emits `key=value` lines. Guarded reads let hosts without `/proc` return a
+/// partial sample instead of failing.
 pub const SAMPLE_SCRIPT: &str = r#"
 echo "uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 echo "load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
@@ -154,11 +142,8 @@ fi
 
 /// The GPU tools spacedeck can query, and the tools it can only detect.
 ///
-/// The design says the probe set is a per-capability table so other vendors slot in
-/// without touching the sampler. This is that table. A vendor with `readable =
-/// false` is *detected* — the operator is warned that its GPUs will not appear
-/// — rather than quietly treated as absent, which is what a host with an AMD
-/// card looked like before this existed.
+/// Per-capability probe table. A vendor with `readable = false` is
+/// detected and reported as unreadable, rather than treated as absent.
 pub const GPU_PROBES: &[(&str, bool)] = &[("nvidia", true), ("rocm", false), ("xpu", false)];
 
 /// Whether the sampler can read a detected GPU tool's output.
@@ -170,13 +155,9 @@ pub fn gpu_tool_is_readable(tool: &str) -> bool {
         .is_some_and(|(_, readable)| *readable)
 }
 
-/// How long a telemetry probe may take by default before its host is reported
-/// unreachable. The source of `defaults.telemetry_timeout`'s default.
-///
-/// Sixty seconds so that the dial and key exchange of a cold connection
-/// through a `ProxyJump` bastion with the default connect and handshake bounds
-/// (50 s) fit, and a default configuration with a jump host is not warned
-/// about by `config check`; a wedged probe is still reported within a minute.
+/// Default telemetry deadline. Sixty seconds allows the default 50-second
+/// dial and handshake through a `ProxyJump` bastion, while still reporting a
+/// wedged probe within a minute.
 pub const DEFAULT_PROBE_DEADLINE: time::Duration = time::Duration::from_secs(60);
 
 /// Maximum number of synchronous filesystem operations admitted to the
@@ -186,12 +167,10 @@ pub const DEFAULT_BLOCKING_READS: usize = 32;
 
 /// Shared admission for synchronous filesystem work started from async code.
 ///
-/// `spawn_blocking` moves a closure off the runtime worker, but its submission
-/// queue is otherwise unbounded. Every owner of a sampler or a local state
-/// reader should share one of these so ring writes, history reads and plan
-/// scans consume the same finite budget. The permit lives in the blocking
-/// closure after dispatch; dropping the caller future therefore cannot return
-/// a slot while detached work still uses it.
+/// Limits filesystem work dispatched through `spawn_blocking`, whose queue is
+/// otherwise unbounded. Samplers and local state readers share this budget.
+/// The blocking closure owns its permit, so dropping the caller cannot release
+/// capacity while detached work is still running.
 #[cfg(feature = "system")]
 #[derive(Debug, Clone)]
 pub struct BlockingAdmission {
@@ -200,7 +179,7 @@ pub struct BlockingAdmission {
 
 #[cfg(feature = "system")]
 impl BlockingAdmission {
-    /// Creates an admission gate with `limit` permits. Zero is treated as one
+    /// Limits admitted work to `limit` concurrent operations. Zero becomes one
     /// so a malformed configuration cannot make all progress impossible.
     #[must_use]
     pub fn new(limit: usize) -> Self {
@@ -211,7 +190,7 @@ impl BlockingAdmission {
 
     /// Runs synchronous work on Tokio's blocking pool when a permit is free.
     ///
-    /// A full gate is reported immediately rather than queued. Once a closure
+    /// A full limit returns immediately rather than queuing. Once a closure
     /// is dispatched, its permit is owned by that closure until it returns,
     /// including when the async caller is cancelled and drops its join handle.
     ///
@@ -311,10 +290,8 @@ pub struct GpuSample {
 
 /// One compute process holding a GPU.
 ///
-/// Includes processes spacedeck did not start, which is the whole point: on a
-/// shared machine the question before submitting is "whose job is that, and
-/// how much memory does it hold". `gpu_processes` counted them;
-/// this says who.
+/// Includes processes started outside spacedeck, so users can see who holds a
+/// GPU and how much memory they use on a shared machine.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuProcess {
@@ -815,7 +792,7 @@ pub struct Sampler {
     /// takes the first probe's answer instead of taking its own.
     in_flight: Mutex<HashMap<String, Arc<sync::Mutex<()>>>>,
     /// Shared admission for synchronous ring writes. Owners that also read
-    /// local state can provide the same gate to keep one process-wide budget.
+    /// local state can share the same limit and process-wide budget.
     blocking: BlockingAdmission,
     /// How long one host's probe may take before it is reported unreachable;
     /// zero waits for ever. See [`Sampler::with_deadline`].
@@ -871,7 +848,7 @@ impl Sampler {
         self
     }
 
-    /// Shares a bounded blocking-work gate with the sampler owner.
+    /// Shares the sampler owner's limit for blocking work.
     #[must_use]
     pub fn with_blocking_admission(mut self, blocking: BlockingAdmission) -> Self {
         self.blocking = blocking;
@@ -1251,27 +1228,17 @@ pub(crate) fn display_duration(deadline: Duration) -> String {
 
 /// The probe script with its GPU tools bounded on the target by `deadline`.
 ///
-/// The client's deadline ends the wait, and that is what keeps every face
-/// responsive; a wedged `nvidia-smi` may still be running on the target after
-/// it, because nothing on a channel without a terminal sends it a hangup.
-/// `timeout(1)` sends it TERM at the same bound, and KILL a grace later where
-/// the target's `timeout` understands `-k`, so a tool that is merely slow or
-/// ignores TERM does not pile up one process per sweep. It cannot promise
-/// more than that: a driver fault that leaves the tool in uninterruptible
-/// kernel sleep survives TERM and KILL alike, and such a process stays until
-/// the driver lets go whatever the target-side bound says.
+/// The client deadline bounds the wait, but a wedged `nvidia-smi` may remain on
+/// the target after the channel closes. When supported, target `timeout(1)`
+/// sends TERM at the deadline and KILL after a grace period; a driver process
+/// stuck in uninterruptible kernel sleep can survive both.
 ///
-/// The target's `timeout` is used only after it has been seen to run the
-/// plain `timeout N cmd` spelling — GNU coreutils, `BusyBox` 1.30 and later
-/// and `FreeBSD` do; `BusyBox` before 1.30 wants `-t N`, and stock macOS has
-/// none — and a host where it does not runs the tool unbounded, as before,
-/// rather than not at all.
-///
-/// The target's clock starts after the connection is up, so its bound fires
-/// after the client has already reported the host; it is cleanup, not the
-/// verdict. Whole seconds, rounded up, because `BusyBox` `timeout` takes no
-/// fraction. A zero deadline sets no bound on either side, and the script's
-/// output is the same in every case.
+/// The probe uses `timeout N cmd` only after confirming that spelling works:
+/// GNU coreutils, `BusyBox` 1.30+ and `FreeBSD` support it. Older `BusyBox` uses
+/// `-t N`, and stock macOS has no `timeout`; there the tool runs unbounded.
+/// Target timing starts after connection setup, so this is cleanup rather than
+/// the client's verdict. Seconds are rounded up; zero means unbounded on both
+/// sides.
 #[must_use]
 pub fn sample_script(deadline: time::Duration) -> String {
     let secs = if deadline.is_zero() {
@@ -1500,8 +1467,8 @@ gpu_proc=GPU-aaaa, 4021, 2400, /opt/conda/bin/python, kwame
 
     #[test]
     fn a_host_without_nvidia_smi_samples_exactly_as_it_did() {
-        // The GPU section is capability-gated, and this is the check
-        // that adding a process query did not put a key on a host that has no
+        // GPU fields appear only when the host has GPU capability. This check
+        // ensures that adding a process query did not put a key on a host that has no
         // GPU to run the query on.
         let s = HostSample::parse(&host("vps1", 1, 0), "uptime=100\nmem_total=2048\n");
         assert!(s.gpus.is_empty());

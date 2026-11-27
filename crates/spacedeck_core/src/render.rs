@@ -1,29 +1,10 @@
-//! Turning an argv array into something a remote shell will execute intact.
+//! Renders commands for remote shells.
 //!
-//! This module is the foundation everything else stands on,
-//! and it exists because two separate parsers sit between a spacedeck command
-//! and the process that finally runs it.
-//!
-//! The inner parser is the `sh` that executes the rendered script. It is
-//! handled by [`sh_quote`], which wraps every argv element in single quotes so
-//! that a parameter value containing spaces, `$`, backticks or a semicolon is
-//! data rather than syntax.
-//!
-//! The outer parser is the login shell, and it is the one that is easy to
-//! forget. SSH's `exec` request is defined as running `$SHELL -c '<string>'`,
-//! so the target's login shell always parses the command string first. That
-//! shell is frequently not POSIX: measured against a real fish login shell, a
-//! command containing `\\` came back with the pair silently halved, which
-//! corrupts any regex, Windows path or JSON argument. tcsh — a BSD default —
-//! has no `'\''` idiom at all, so every command containing a quote is a hard
-//! parse error.
-//!
-//! The fix is not more escaping. It is to make the command string contain
-//! nothing any shell disagrees about: the script travels base64-encoded, so the
-//! variable part of the wire command uses only `A-Za-z0-9+/=`, and the fixed
-//! part contains no single quote, no backslash, no backtick and no `!` — the
-//! four things whose meaning differs between sh, bash, zsh, fish and tcsh.
-//! See [`WireCommand`].
+//! SSH `exec` strings are parsed by the target's login shell before the script
+//! reaches `sh`. Since fish and tcsh do not follow POSIX quoting rules, the
+//! encoded wire command uses base64 and a fixed fragment without single quotes,
+//! backslashes, backticks or `!`. Inside the script, [`sh_quote`] protects
+//! each argv element. See [`WireCommand`].
 
 use std::fmt::Write as _;
 
@@ -41,18 +22,14 @@ pub const RESERVED_INTERNAL_ENV_PREFIX: &str = "__sd_";
 
 /// The largest script body a face sends, in bytes.
 ///
-/// The wire carries the whole rendered script base64-encoded inside one
-/// argument of the remote command line, and Linux caps a single argument at
-/// 128 KiB (`MAX_ARG_STRLEN`). Half of that, before encoding, leaves room for
-/// the prologue and the encoding's own third.
+/// Leaves room under Linux's 128 KiB (`MAX_ARG_STRLEN`) argument limit for
+/// base64 expansion and the script prologue.
 pub const SCRIPT_CEILING: usize = 64 * 1024;
 
 /// How long the encoded script may be, as one command-line argument.
 ///
-/// Linux's `MAX_ARG_STRLEN` is 128 KiB for a single argument, and the encoded
-/// script is one argument of the remote command line. The margin below it is
-/// for the rest of that line — `env`, the variable's name, `sh -c` and the
-/// decode fragment — none of which is long, and all of which counts.
+/// The encoded script shares one remote argument with `env`, the variable name,
+/// `sh -c` and the decode fragment; all count toward Linux's 128 KiB limit.
 pub const WIRE_ARG_CEILING: usize = 112 * 1024;
 
 /// Maximum size of one private cancellation frame.
@@ -87,11 +64,8 @@ pub fn body_refusal(body: &str) -> Option<String> {
 
 /// The fixed shell fragment that decodes and runs the script.
 ///
-/// Every character here is deliberate. It is wrapped in single quotes by
-/// [`WireCommand::render`], and it contains no single quote of its own, so
-/// every shell that exists passes it through untouched. It also contains no
-/// `!`, which csh and tcsh would otherwise treat as history expansion *inside*
-/// single quotes.
+/// [`WireCommand::render`] single-quotes this fragment. It contains no single
+/// quote or `!`, so login shells including csh and tcsh pass it unchanged.
 const DECODE_AND_RUN: &str = r#"eval "$(printf %s "$SPACEDECK_SCRIPT_B64" | base64 -d)""#;
 
 /// Quotes one argv element for POSIX `sh`.
@@ -173,70 +147,43 @@ fn is_secret_env_name(name: &str) -> bool {
     is_portable_env_name(name) && !name.starts_with(RESERVED_INTERNAL_ENV_PREFIX)
 }
 
-/// A command to run on a target, before it is encoded for the wire.
-///
-/// Rendering produces a `sh` script rather than a bare command line because the
-/// working directory and the environment have to be established first, and
-/// because `set -e` should abort before the payload runs if any of that fails.
+/// A target command before wire encoding. Rendering adds a `sh` script to set
+/// the working directory and environment; `set -e` stops if setup fails.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Script {
     /// Directory to enter before running the command.
     ///
-    /// Rendered as a quoted `cd`, so a path containing spaces is fine. A
-    /// leading `~` is *not* expanded — quoting defeats tilde expansion, which
-    /// is the intended trade: an unexpanded tilde fails loudly, whereas an
-    /// unquoted path containing a space fails silently and strangely. Callers
-    /// wanting a home-relative path should resolve it against the probed home
-    /// directory first.
+    /// Rendered as a quoted `cd`, so spaces are safe. A leading `~` is not
+    /// expanded; resolve home-relative paths against the probed home directory.
     pub cwd: Option<String>,
     /// Environment assignments applied before the command runs.
     ///
-    /// These are *not* for secrets. An SSH exec's command string becomes the
-    /// remote process's `/proc/<pid>/cmdline`, which is world-readable (mode
-    /// 0444, against 0400 for `environ`), so on a shared host every other user
-    /// can read it. Secret values travel as channel data on stdin instead,
-    /// which the encoding in [`WireCommand`] deliberately leaves free.
+    /// Do not put secrets here. The SSH command string appears in the remote
+    /// process's world-readable `/proc/<pid>/cmdline` (mode 0444). Use
+    /// [`Self::secret_env`] to send secret values on stdin.
     pub env: Vec<(String, String)>,
     /// Environment values delivered on stdin rather than inside the script.
     ///
-    /// This is the path for anything that must not be readable by another user
-    /// on the target. [`Self::env`] is rendered into the script, the
-    /// script is base64-encoded into the SSH exec command string, and that
-    /// string is the remote process's `/proc/<pid>/cmdline` — mode 0444. These
-    /// values travel as channel data instead, are read by a prologue the script
-    /// carries, and never appear in any argv on either machine.
-    ///
-    /// The cost, stated because it is a real one: the command's own stdin is
-    /// consumed up to the terminator, so a payload that reads from stdin gets
-    /// what is left, which is nothing. Every value is base64-encoded on the
-    /// wire, so a value may hold any UTF-8 bytes, including trailing newlines.
-    /// NUL is refused because POSIX process environments cannot represent it.
+    /// Sends values as stdin channel data, not in either machine's argv, so
+    /// other target users cannot read them. The prologue consumes stdin
+    /// through its terminator, leaving none for the payload. Values may contain
+    /// any UTF-8 bytes, including trailing newlines; NUL is refused because
+    /// POSIX environments cannot represent it.
     pub secret_env: Vec<(String, String)>,
     /// The command to run, as an argv array. Element zero is the program.
     pub argv: Vec<String>,
     /// A script body to run in place of `argv`.
     ///
-    /// Rendered verbatim after the prologue, in the same `sh` and under the
-    /// same `set -e`, so it exits at its first failing command and its exit
-    /// status is the job's. It is a body and not a file: nothing is copied to
-    /// the target, and the text travels the way an `argv` does. That puts a
-    /// ceiling on it — the wire carries the whole rendered script inside one
-    /// argument, and Linux caps one at 128 KiB — which the caller enforces,
-    /// because the caller is the one who can say what to do instead.
+    /// Runs verbatim after the prologue in the same `sh` under `set -e`; its
+    /// exit status is the job's. The body is sent in the encoded script, not as
+    /// a file, so callers enforce the one-argument size ceiling.
     pub body: Option<String>,
     /// A token that makes the payload killable from a second connection.
     ///
-    /// `None` renders exactly as before: the payload replaces the shell with
-    /// `exec`, and the only way to stop it is to close the channel — which
-    /// stops nothing, because a process whose SSH channel goes away keeps
-    /// running. That is what made `run --timeout` report `cancelled` over a
-    /// job that ran to completion.
-    ///
-    /// `Some(token)` runs the payload in its own session where the target has
-    /// `setsid`, writes the leader's pid to a file derived from the token, and
-    /// waits — so the exit status is still the payload's, and a second
-    /// connection can find the group and kill it. The token is the client's;
-    /// it is checked for a safe alphabet by [`supervision_path`].
+    /// `None` runs without supervision; closing SSH does not stop the target
+    /// process. `Some(token)` runs the payload in its own session, records its
+    /// leader PID and waits for its exit, allowing a second connection to kill
+    /// the group. [`supervision_path`] validates the token alphabet.
     pub supervise: Option<String>,
 }
 
@@ -468,71 +415,39 @@ impl Script {
     }
 }
 
-/// The per-account directory every supervised-run marker lives in, as a shell
-/// expression the target expands.
+/// Canonical per-account directory for supervised-run markers.
+/// The target expands `${TMPDIR:-/tmp}` and `$(id -u)`, so Termux can use its
+/// configured temporary directory and the target account supplies its own uid.
 ///
-/// `${TMPDIR:-/tmp}` rather than a literal `/tmp`, because Termux — the
-/// tier 1 — has no `/tmp` and sets `TMPDIR`. `$(id -u)` rather than a uid the
-/// client guesses, because the account is the target's: the same rendered
-/// script is right for every login and every host.
-///
-/// The shared temporary directory is where any account may create files, so
-/// no marker lives there directly. The directory one level down is the
-/// security boundary: the launch creates it under `umask 077` and proves it
-/// is a real directory owned by the effective uid and not group- or
-/// other-writable before it writes a marker (see
-/// [`SUPERVISION_DIRECTORY_PROOF`]).
-///
-/// This is the *canonical* location, and the one the public marker-path
-/// functions name. Because another account can create `spacedeck-<uid>` in a
-/// sticky `/tmp` before this account ever does, and nobody but that account
-/// can then remove it, a launch whose canonical directory fails the proof
-/// supervises from a fresh `mktemp -d` sibling `spacedeck-<uid>.XXXXXXXX`
-/// instead, and [`kill_script`] searches both.
+/// The shared temporary directory is unsafe for markers. The child directory
+/// must be a real, non-symlink directory owned by the effective uid and not
+/// group- or other-writable, as checked by [`SUPERVISION_DIRECTORY_PROOF`].
+/// This canonical path is also what the public marker-path functions name.
+/// If another account has pre-created it in a sticky `/tmp`, the launch uses
+/// a fresh `mktemp -d` sibling named `spacedeck-<uid>.XXXXXXXX`.
+/// [`kill_script`] searches both locations.
 const SUPERVISION_DIR: &str = "${TMPDIR:-/tmp}/spacedeck-$(id -u)";
 
-/// Shell that sets `__sd_dir` (and `__sd_canonical`) to the canonical
-/// per-account supervision directory, `__sd_parent` to the temporary directory
-/// it lives in, and defines two tests. `__sd_prove_dir` succeeds only when
-/// whatever `__sd_dir` currently names is a real directory (not a symlink),
-/// owned by the effective uid, and not group- or other-writable; callers point
-/// `__sd_dir` at a fallback candidate and prove it the same way.
-/// `__sd_parent_unsafe` succeeds when the parent is other-writable without the
-/// sticky bit.
+/// Defines the canonical directory variables and two checks. `__sd_prove_dir`
+/// accepts only a real non-symlink directory owned by the effective uid with
+/// no group or other write bit. `__sd_parent_unsafe` detects an other-writable
+/// parent without the sticky bit. Callers use the same proof for fallback
+/// directories. The launch refuses an unsafe parent because another account
+/// could replace a proven child between the check and marker creation.
 ///
-/// The parent matters because the proof is only as durable as the name: in a
-/// sticky directory nobody else can rename or delete a directory this account
-/// owns, but in a directory another account can write without the sticky bit
-/// that account can move a proven directory aside and put their own under the
-/// same name between the proof and the next marker write. No child of such a
-/// parent, canonical or `mktemp`, can be trusted, so the launch refuses there.
-/// A group-writable parent without the sticky bit is accepted on purpose: with
-/// user private groups (Debian, Ubuntu, Fedora) a `TMPDIR` made under
-/// `umask 002` is mode 0775 and its group is the account alone, and refusing it
-/// would refuse every `run` for that person, while mode bits cannot tell a
-/// private group from a shared one. The residual is a group member renaming a
-/// proved directory between the proof and a marker write; the controller's
-/// owner check on the control file still refuses a frame that member forges. The
-/// parent is listed as `"$__sd_parent/."` so a symlinked `/tmp` (macOS's
-/// `/tmp -> private/tmp`) reports the directory's mode and not the link's; a
-/// parent `ls` cannot list is left to the directory proof, which fails on it.
+/// Group-writable parents without the sticky bit are allowed for private-group
+/// setups such as Debian, Ubuntu, and Fedora, where `umask 002` commonly makes
+/// `TMPDIR` mode 0775. Mode bits cannot identify a private group. A group member
+/// could still replace the child after proof, but the controller checks control
+/// file ownership before accepting a frame. ACL grants are not checked.
 ///
-/// The uid is evaluated once, into a variable, so every marker a script
-/// derives from `__sd_dir` names the same directory; a host whose `id` is
-/// missing or prints something other than a number leaves `__sd_uid` empty
-/// and the caller refuses. `[ -O ]` is not POSIX but dash, bash, `BusyBox` ash
-/// (Termux, Alpine) and the BSD/macOS `sh` all implement it; a shell that does
-/// not fails the test and therefore refuses, never accepts.
-///
-/// The mode check parses `ls -ldn`, whose leading mode string POSIX specifies,
-/// rather than `find -perm`: `-maxdepth` is not POSIX, `-perm /mode` is
-/// GNU-only, and a minimal target is likelier to lack `find` than `ls`. The
-/// fifth character after `d` is the group write bit and the eighth is other's;
-/// `-n` avoids name-service lookups. Mode bits are the whole check: an ACL
-/// granting another account write access is not detected. A loose directory
-/// is refused rather than repaired with `chmod 700`: while it was loose another
-/// account may already have placed entries in it, and `chmod` removes none of
-/// them.
+/// Read the target uid once. A missing or nonnumeric `id -u` makes callers
+/// refuse. `[ -O ]` is supported by dash, bash, `BusyBox` ash, and BSD/macOS `sh`.
+/// An unsupported shell fails closed. The proof reads numeric `ls -ldn` mode
+/// bits. It refuses loose directories rather than chmodding them, since they
+/// may already contain attacker-created entries. The parent is listed as
+/// `"$__sd_parent/."` so symlinked `/tmp` (macOS) reports the target directory's
+/// mode. See the launch behavior in [`SUPERVISION_LAUNCH_DIRECTORY`].
 const SUPERVISION_DIRECTORY_PROOF: &str = r#"__sd_uid=$(id -u 2>/dev/null) || __sd_uid=
 case "$__sd_uid" in ''|*[!0-9]*) __sd_uid= ;; esac
 __sd_parent="${TMPDIR:-/tmp}"
@@ -790,40 +705,24 @@ EOF
     s
 }
 
-/// Shell, run after [`SUPERVISION_DIRECTORY_PROOF`], that leaves `__sd_dir`
-/// naming a proved directory for this launch's markers or refuses.
+/// Selects a proved marker directory after [`SUPERVISION_DIRECTORY_PROOF`],
+/// or refuses before starting the payload. `umask` runs in a subshell,
+/// preserving the caller's mask. An existing directory is accepted only by
+/// the proof.
 ///
-/// The `umask` is confined to a subshell so the payload keeps the caller's.
-/// `mkdir` failing because the directory already exists is expected; the
-/// proof decides whether what exists is usable.
+/// Refusal prints `control=unsupported token=<token> reason=<why>` and exits
+/// 125. Reasons are `no_uid`, `unsafe_parent path=<dir>`, `no_setsid`,
+/// `account_directory path=<dir>`, and `marker_exists`. `no_uid` and
+/// `no_setsid` are checked before creating directories. `exec::run` recognizes
+/// its refusal as the last stdout line carrying this launch's token with exit
+/// 125, so payload text resembling the refusal is not mistaken for one. The
+/// token is not secret.
 ///
-/// Every refusal prints one `control=unsupported token=<token> reason=<why>`
-/// line and exits 125 before anything is started. `__sd_token` is set by the
-/// wrapper to this launch's token. The prologue reports on stderr, but a login
-/// shell's banner or a `cd` echoing a `CDPATH` match can reach stdout first,
-/// so `exec::run` recognises a refusal as the *last* stdout line carrying the
-/// row's own token with exit 125 — which tells it from a payload that printed
-/// refusal-shaped text and happened to exit 125 — and reports the row as a
-/// command that was not started. The token is not a secret. The
-/// reasons: `no_uid` (no numeric `id -u`, so no directory to
-/// name; refused before `mkdir` so no `spacedeck-` directory appears),
-/// `unsafe_parent path=<dir>` (see [`SUPERVISION_DIRECTORY_PROOF`]),
-/// `no_setsid`, `account_directory path=<dir>` (neither the canonical
-/// directory nor a `mktemp` sibling could be created and proved), and
-/// `marker_exists` (the wrapper's own check further down). `no_setsid` is
-/// checked before any directory is made, so a host without it is left as it
-/// was found.
-///
-/// A canonical directory that fails the proof is never written into and never
-/// repaired: another account may have created it, and this one cannot remove
-/// it from a sticky `/tmp`. The run uses a fresh `mktemp -d` sibling instead —
-/// created exclusively with a random name, so nobody can have planted it —
-/// proves that too, and the wrapper removes it with `rmdir` once its markers
-/// are gone (`__sd_own_dir` records that it is this run's). `rmdir` removes
-/// only an empty directory, so markers a lost broker left behind keep it, as
-/// they keep themselves. `mktemp -d` is not POSIX but GNU, BSD/macOS and
-/// `BusyBox` all have it; a host without it refuses only when the canonical
-/// directory is unusable.
+/// A canonical directory that fails proof is neither used nor repaired. The
+/// launch tries and proves a random `mktemp -d` sibling, then `rmdir`s it when
+/// its markers are gone. `rmdir` leaves nonempty directories, including ones
+/// with markers left by a lost broker. GNU, BSD/macOS, and `BusyBox` provide
+/// `mktemp -d`. If absent, refusal occurs only when the canonical path fails.
 const SUPERVISION_LAUNCH_DIRECTORY: &str = r#"__sd_own_dir=
 __sd_refuse() {
   if [ -n "$__sd_own_dir" ]; then rmdir "$__sd_dir" 2>/dev/null || :; fi
@@ -1101,30 +1000,19 @@ pub(crate) fn append_process_probe(
 /// generated bytes while the schema remains owned by [`crate::job`].
 const LIFECYCLE_EVENT_SCHEMA_MARKER: &str = "__spacedeck_lifecycle_event_schema__";
 
-/// The launch-owned controller body.
+/// Controller started inside the payload session. It resolves the sender's
+/// current process group when signaling; the supervisor stays outside and
+/// writes terminal status. Arguments: control path, nonce, readiness path,
+/// controller PID path, ack path, payload-done path, state path, event path,
+/// safe job ID and broker PID.
 ///
-/// The controller is started inside the payload session. Its signal syscall
-/// resolves the sender's current process group at the syscall, instead of
-/// trusting a process-group number read from a file earlier. The supervisor
-/// stays outside that session and remains the terminal-status writer.
-///
-/// Arguments: control path, nonce, readiness path, controller pid path, ack
-/// path, payload-done path, state path, event path, safe job id, broker pid.
-///
-/// The controller's own process group is read from `/proc`, else from `ps`.
-/// When neither answers, it exits before publishing readiness rather than
-/// assume its pid names the group: it is a background child of the session
-/// leader, so its pid never does, and a group probe against the wrong number
-/// would find the group "empty" while the payload ran. The launch then stays
-/// indeterminate, which keeps the job and its leases.
-///
-/// `sd_has_payload` skips a `/proc` entry whose `stat` it cannot read: that
-/// is a process that exited mid-scan, or one this user may not inspect. Under
-/// a `hidepid` mount the second includes a group member that changed
-/// credentials, so the group can look empty while it runs. Counting such
-/// entries as members would block every completion on those hosts, where
-/// other users' processes are never readable; the limit is disclosed in the
-/// architecture instead.
+/// The controller reads its process group from `/proc` or `ps`. If neither
+/// works, it exits before readiness; guessing from its PID could mistake a
+/// running payload for an empty group. The launch stays indeterminate and
+/// retains the job and leases. `sd_has_payload` skips unreadable `/proc`
+/// entries. On `hidepid` mounts this can miss a group member that changed
+/// credentials; counting every unreadable entry would prevent completion on
+/// hosts where other users' processes cannot be inspected.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn controller_script() -> String {
     r#"set -u
@@ -1806,31 +1694,18 @@ fn supervision_wrapper_with_controller(
     let _ = writeln!(outer, "exit \"$__sd_status\"");
     Some(outer)
 }
-/// The script that stops a supervised payload, given the same token.
+/// Requests cancellation of a supervised payload using its token. It writes a
+/// cancel frame for the launch-owned controller, which signals the process
+/// group before the leader. TERM gets the configured grace period, then KILL
+/// is sent.
 ///
-/// The group first and the process second, because the group is what a
-/// payload's own children are in and killing only the leader leaves them. TERM
-/// before KILL, with a grace, so a payload that installed a handler gets to
-/// use it — and KILL unconditionally afterwards, because the entire point is
-/// that the caller has stopped waiting.
-///
-/// The script never signals anything itself: it writes a cancel frame for the
-/// launch-owned controller. It runs as a separate exec, so it cannot know
-/// whether the launch used the canonical per-account directory or a `mktemp`
-/// sibling. It searches the canonical directory and then its
-/// `spacedeck-<uid>.*` siblings, skips each candidate that fails the same proof
-/// the launch applies, and uses the first that holds this token's `ready`
-/// marker. A planted candidate — a symlink, a loose directory, one another
-/// account owns — therefore fails the proof and is never written into, even
-/// when it holds a convincing `ready`. Candidates are searched again on every
-/// iteration of the wait for readiness, because a launch that has not become
-/// ready yet may not have created its directory yet either. When the
-/// wait ends with this token's `ready` found only in candidates that failed the
-/// proof, or on a host without a usable `id`, the answer is
-/// `control=unsupported`; when it is found nowhere, `control=indeterminate`.
-///
-/// Prints `killed=yes` or `killed=no`, so the client can say which happened
-/// rather than assuming.
+/// Since this is a separate exec, it searches the canonical account directory
+/// and `spacedeck-<uid>.*` siblings. It skips candidates that fail the
+/// launch's directory proof and selects one with this token's `ready` marker;
+/// the search repeats while waiting for readiness. A marker found only in
+/// unproved directories, or a host without usable `id`, reports
+/// `control=unsupported`. No marker reports `control=indeterminate`. Prints
+/// `killed=yes` or `killed=no` for the client's result.
 #[must_use]
 pub fn kill_script(token: &str, grace_secs: u32) -> Option<String> {
     let name = |suffix: &str| supervision_marker_name(token, suffix);
@@ -1958,10 +1833,10 @@ pub enum RenderError {
     /// The rendered script does not fit in one command-line argument.
     ///
     /// [`body_refusal`] measures the body, which is what a caller writes; this
-    /// measures what is actually sent, which is the body plus the prologue, the
-    /// working directory, the environment and the argv. A body just under the
-    /// ceiling with a large `--env` beside it used to pass that check and then
-    /// fail on the target as an opaque `E2BIG` from the operating system.
+    /// measures the full command sent: body, prologue, working directory,
+    /// environment and argv. A body below the ceiling with a large `--env`
+    /// used to pass that check, then fail on the target with only an `E2BIG`
+    /// error.
     #[error(
         "the rendered script encodes to {bytes} bytes and the most one command-line argument \
          carries is {ceiling} — the wire carries the whole script inside one. Move it with a \
@@ -1977,15 +1852,9 @@ pub enum RenderError {
 
 /// How a rendered script is packaged for the SSH `exec` request.
 ///
-/// The resulting command string is what the *login shell* on the target parses,
-/// so it is built to be parsed identically by every shell rather than to be
-/// correct under POSIX rules that fish and tcsh do not follow.
-///
-/// The delivery deliberately does not use `… | sh`. That form would hand the
-/// script to the shell on file descriptor 0, and fd 0 is spoken for: it is the
-/// SSH channel, which carries the environment payload including any secrets.
-/// Passing the encoded script through the environment instead leaves
-/// stdin free for its real job.
+/// The target's login shell parses the command, so packaging must work in fish
+/// and tcsh as well as POSIX shells. The script travels through the environment
+/// instead of `… | sh`, leaving stdin for secret values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireCommand {
     /// The command that decodes base64 on the target, as an argv array.

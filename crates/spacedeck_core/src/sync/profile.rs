@@ -54,52 +54,38 @@ pub struct SyncProfile {
     pub prune_empty_dirs: bool,
     /// Create missing parents of a push destination.
     ///
-    /// For SSH pushes, the parent is created by a quoted `--rsync-path` wrapper
-    /// in the same rsync/ssh connection. For local pushes, spacedeck prepares
-    /// only the local parent before starting rsync. The final destination
-    /// component remains owned by rsync, so its file-versus-directory and
-    /// trailing-slash rules do not change. Pull destinations already receive
-    /// the historical local parent preparation regardless of this flag.
+    /// SSH pushes create the parent with a quoted `--rsync-path` wrapper in the
+    /// same connection; local pushes prepare the local parent before rsync.
+    /// Rsync still handles the final destination component and its
+    /// file-versus-directory and trailing-slash rules. Pulls already prepare
+    /// local parents, regardless of this flag.
     #[serde(default)]
     pub mkpath: bool,
     /// Remove destination files the source no longer has.
     ///
-    /// Off by default, and deliberately so: `rsync --delete` is the one flag in
-    /// this file that destroys data on the far side, and a profile whose
-    /// `exclude` list has a typo would take the excluded files with it. A
-    /// profile that opts in is saying the destination is a mirror of the source
-    /// rather than a place things accumulate.
+    /// Off by default. Use deletion only to mirror the source. A typo in
+    /// `exclude` can leave a destination file unprotected. Delete options in
+    /// `rsync_args` can also enable deletion. With neither option, old files
+    /// stay on the destination, including obsolete `run_once_` scripts.
     ///
-    /// Without it, deletion never reaches a target at all. That is a rollback
-    /// weakness — a file removed from the dotfiles source stays on every host —
-    /// and, more sharply, a forward hazard: renaming a `run_once_` provisioning
-    /// wrapper leaves the old one on every machine, still inside the source
-    /// directory, still hashed, so a later version bump re-runs a script that
-    /// no longer exists upstream.
-    ///
-    /// `--plan` prints the `rsync --dry-run` invocation without running it, so
-    /// it does not list what would go. Run that printed line and read its
-    /// `*deleting` lines before opting in: this is the flag to have read the
-    /// dry run for.
+    /// `--preview` lists deletions per host. `--plan` prints an
+    /// `rsync --dry-run` command whose `*deleting` lines name the files.
     #[serde(default)]
     pub delete: bool,
     /// Integrity check to run in the destination after each transfer.
     ///
-    /// An argv array like every other command. The `sha256sum` versus
-    /// `shasum -a 256` spelling is a capability the probe settles, not something
-    /// to assume — macOS has the second and not the first.
+    /// An argv array. The capability probe selects `sha256sum` or
+    /// `shasum -a 256`; macOS may have only the latter.
     ///
-    /// **Pull profiles only.** The hook is a local process run in the
-    /// destination directory, so a push has nowhere to run it — see
-    /// [`SyncError::VerifyOnPush`](crate::sync::SyncError::VerifyOnPush), which refuses the profile rather than
-    /// letting it report a verification that never happened.
+    /// **Pull only.** The hook runs locally in the destination directory, so
+    /// push profiles are refused ([`SyncError::VerifyOnPush`](crate::sync::SyncError::VerifyOnPush)).
     #[serde(default)]
     pub verify: Vec<String>,
     /// Extra flags handed to `rsync` verbatim.
     ///
-    /// Appended after the profile's ordinary flags so they can override those
-    /// settings, but before generated safety guards and the owned path operands.
-    /// A standalone `--` is refused because spacedeck owns the option separator.
+    /// Appended after profile flags (so they can override them) and before
+    /// generated safety guards and path operands. A standalone `--` is refused;
+    /// spacedeck owns the option separator.
     #[serde(default)]
     pub rsync_args: Vec<String>,
 }

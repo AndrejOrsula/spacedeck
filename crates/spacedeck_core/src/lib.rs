@@ -1,8 +1,5 @@
 //! Fleet model, transport and execution core for spacedeck.
 //!
-//! Provides host sets, inventory, command rendering, transport and execution
-//! for the CLI, MCP server and cockpit adapters.
-//!
 //! # Features
 //!
 //! OS access, networking and process handling require `system`. Without it,
@@ -25,10 +22,6 @@ pub mod run;
 pub mod wake;
 pub mod workflow;
 
-// The job layer is model-and-strings only: manifests parse and expand, job
-// state is a type, and the target-side recipe is generated text. None of it
-// touches an operating system, which is what makes the whole engine testable
-// by reading what it produced rather than by running it somewhere.
 pub mod gang;
 pub mod job;
 pub mod launch;
@@ -44,18 +37,9 @@ mod test_exec;
 pub mod token;
 #[cfg(feature = "system")]
 pub mod token_migration;
-// `usage` is a mixed module: `Usage` is a configuration field the browser
-// renders, and `UsageCounter` is a file. Only the counter is gated, inside.
 pub mod usage;
 
-// `capability` and `telemetry` are model modules: their types are what a
-// browser frontend renders, so they must exist without the `system` feature.
-// Only the parts that reach a host — the probes themselves — are gated, inside
-// each module. Putting the whole module behind the feature made the types
-// unreachable in exactly the build the split exists for.
 pub mod capability;
-// `ops` is a mixed module: `FleetError` is what a browser face renders, and the
-// operations need a transport.
 pub mod ops;
 pub mod telemetry;
 
@@ -68,24 +52,17 @@ pub mod fanout;
 #[cfg(feature = "system")]
 pub mod jobs;
 #[cfg(feature = "system")]
-pub mod local;
-// One listing for every face: the fan-out, the reconciliation, the
-// order and the retention sweep, in the place all four faces can reach.
-#[cfg(feature = "system")]
 pub mod ledger;
 #[cfg(feature = "system")]
 pub mod listing;
 #[cfg(feature = "system")]
+pub mod local;
+#[cfg(feature = "system")]
 pub mod paths;
 #[cfg(feature = "system")]
-pub mod schedule;
-// Behind the feature because it reads `~/.ssh/config` through `ssh`, which is
-// system-gated. Nothing is lost in the browser build: the cockpit's host
-// proposer is refused there anyway — the inventory is the allowlist and it
-// belongs to the machine holding the keys, not to a phone driving the fleet
-// over HTTP.
-#[cfg(feature = "system")]
 pub mod propose;
+#[cfg(feature = "system")]
+pub mod schedule;
 #[cfg(feature = "system")]
 pub mod ssh;
 #[cfg(feature = "system")]

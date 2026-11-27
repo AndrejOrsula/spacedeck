@@ -1,26 +1,10 @@
-//! The shape of every MCP tool's answer, as a type.
+//! Typed MCP tool responses and their derived output schemas.
 //!
-//! Until this module existed each tool returned `Json<Value>` and advertised an
-//! `outputSchema` of `{}` — a schema that accepts anything, which is a promise
-//! to validate and a refusal to. An agent reading `tools/list` learned the name
-//! of every field it could pass in and nothing at all about what came back, so
-//! the only way to know the shape of an answer was to make a call and look.
-//!
-//! Every type here is `Serialize` and `JsonSchema`, so the schema a client
-//! validates against is derived from the value the server actually builds.
-//! There is no second document to keep in step: rename a field and the
-//! published schema renames with it.
-//!
-//! Two shapes recur and are worth naming before the rest.
-//!
-//! **[`Gated<T>`]** is what a mutating tool returns: either the plan-then-
-//! confirm envelope or the answer. The gate is not an error and not an
-//! exception — it is one of the two things a mutating call means — so it is a
-//! variant rather than a field that is sometimes there.
-//!
-//! **`schema`** is on every answer that carried it before, and absent from the
-//! plan envelope, which never did. This module changed no wire shape; it only
-//! wrote down the shapes that were already being sent.
+//! `Serialize` and `JsonSchema` keep each schema aligned with the response DTO.
+//! Mutating calls return [`Gated<T>`]: `Plan` previews require confirmation;
+//! `Done` carries the result. The `schema` field remains on existing answers
+//! and absent from the plan envelope. These types document the existing wire
+//! shapes without changing them.
 
 use std::collections::BTreeMap;
 
@@ -41,7 +25,7 @@ use spacedeck::ring::IdleHost;
 use spacedeck::schedule::{Exclusion, Pick};
 use spacedeck::telemetry::HostSample;
 
-/// The contract version every answer carries.
+/// Contract version.
 ///
 /// A function rather than a constant field default, because `serde` has no
 /// notion of "always this value" and the tools construct these structs by hand.
@@ -79,7 +63,7 @@ pub struct CapabilitiesFeatures {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Capabilities")]
 pub struct Capabilities {
-    /// The answer contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// REST API version used for endpoint negotiation.
     pub api_version: &'static str,
@@ -89,11 +73,29 @@ pub struct Capabilities {
     pub features: CapabilitiesFeatures,
 }
 
+/// The capability contract shared by the REST endpoint and MCP handshake.
+#[cfg(any(feature = "http", feature = "mcp"))]
+pub(crate) fn capabilities() -> Capabilities {
+    Capabilities {
+        schema: schema(),
+        api_version: API_VERSION,
+        approval_version: APPROVAL_VERSION,
+        features: CapabilitiesFeatures {
+            plan_only: true,
+            narrowed_sync: true,
+            safe_plan_summaries: true,
+            typed_mutations: true,
+            interactive_watches: true,
+            coordinated_runs: true,
+        },
+    }
+}
+
 /// A fresh reachability round trip to one host.
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Ping")]
 pub struct Ping {
-    /// The answer contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Inventory name that was asked.
     pub host: String,
@@ -154,13 +156,13 @@ fn kind_name(kind: FleetErrorKind) -> &'static str {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "PingFleet")]
 pub struct PingFleet {
-    /// The answer contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// One row per host, in the order the host set expanded to.
     pub hosts: Vec<Ping>,
 }
 
-/// What a mutating tool answers: the gate, or the thing itself.
+/// What a mutating tool returns: a plan that needs confirmation or its result.
 ///
 /// Every untagged answer enum here says `type: "object"` beside its `anyOf`:
 /// MCP 2025-06-18 declares a tool's `outputSchema` as an object schema, and
@@ -181,40 +183,35 @@ pub enum Gated<T> {
     Done(T),
 }
 
-/// The plan-then-confirm envelope.
+/// Preview returned before confirmation.
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "PlanRequired")]
 pub struct PlanRequired {
-    /// Always true: it is what distinguishes this from the answer.
+    /// Always `true` for a preview.
     pub confirmation_required: bool,
-    /// The one-shot token that authorises the same call again.
+    /// One-use token for confirming this request.
     pub plan_token: String,
-    /// Unix seconds after which the token is refused.
+    /// Token expiry in Unix seconds.
     pub expires_at: u64,
-    /// The verb this plan is for.
+    /// Command being previewed.
     pub action: String,
-    /// Coordinated run identity to echo when confirming a submit plan.
+    /// Send this ID when confirming a coordinated submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    /// Safe human-readable operation preview; sync includes per-host transfer lines.
+    /// Preview, including transfers per host for sync.
     pub summary: String,
-    /// Every host the call would reach.
+    /// Target hosts.
     pub hosts: Vec<String>,
-    /// What to do with the token.
+    /// How to confirm.
     pub next_step: String,
-    /// Liveness diagnostics found while preparing a resume plan. Absent for
-    /// ordinary plans and when every retained job had definite liveness.
+    /// Present only when a retained job's running status is uncertain on resume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liveness_errors: Vec<ResumeLivenessError>,
-    /// Safe command-only previews for submit and remaining resume work.
-    ///
-    /// Empty for operations without a manifest command projection. The core
-    /// projection excludes environment values, working directories and raw
-    /// manifest text.
+    /// Commands to submit or resume. Omits environment values, working directories
+    /// and raw manifest text. Absent when there are no commands to preview.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<JobPreview>,
-    /// A picked run's choice and exclusions; absent for every other
-    /// plan.
+    /// Chosen and excluded hosts for a picked run only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
 }
@@ -260,7 +257,7 @@ impl Placement {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "PlanSummary")]
 pub struct PlanSummary {
-    /// The answer contract version of the pending plan.
+    /// Contract version.
     pub schema: String,
     /// The one-shot token, or a redaction marker for read-only callers.
     pub token: String,
@@ -270,7 +267,7 @@ pub struct PlanSummary {
     pub summary: String,
     /// Resolved inventory host names.
     pub hosts: Vec<String>,
-    /// Unix seconds when it was minted.
+    /// Unix seconds when it was created.
     pub minted_at: u64,
     /// Unix seconds after which it is refused.
     pub expires_at: u64,
@@ -280,7 +277,7 @@ pub struct PlanSummary {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "FleetStatus")]
 pub struct FleetStatus {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// One sample per host, in inventory order. Each GPU may carry an
     /// optional `memory` marker (`supported`, `unsupported` or `unknown`)
@@ -297,7 +294,7 @@ pub struct FleetStatus {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "GpusIdle")]
 pub struct GpusIdle {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// The window judged, in seconds.
     pub window_s: u64,
@@ -326,7 +323,7 @@ pub struct VerdictCounts {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Doctor")]
 pub struct Doctor {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether every check passed.
     pub ok: bool,
@@ -342,7 +339,7 @@ pub struct Doctor {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "LedgerAnswer")]
 pub struct LedgerAnswer {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// How many days back the totals cover.
     pub days: u32,
@@ -406,7 +403,7 @@ pub enum SlotCandidate {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "FreeSlots")]
 pub struct FreeSlots {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Every host that passed the filters, whether or not it answered.
     pub candidates: Vec<SlotCandidate>,
@@ -448,7 +445,7 @@ pub struct SessionCounts {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Sessions")]
 pub struct Sessions {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// False when the listing reached no host at all: an empty `sessions`
     /// then means "could not look", not "nobody is working". One host
@@ -477,7 +474,7 @@ pub struct Sessions {
 pub struct Peek {
     /// The host the session is on.
     pub host: String,
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// The session's name.
     pub session: String,
@@ -513,7 +510,7 @@ pub struct RankRow {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "GangStatus")]
 pub struct GangStatus {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// The gang asked about.
     pub gang_id: String,
@@ -564,7 +561,7 @@ pub struct ManifestJobRow {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "ManifestStatus")]
 pub struct ManifestStatus {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// The manifest asked about.
     pub manifest_id: String,
@@ -612,7 +609,7 @@ pub struct UnreadableRecord {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "JobDetail")]
 pub struct JobDetail {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// The job asked about.
     pub job_id: JobId,
@@ -689,7 +686,7 @@ pub struct ActiveJobRow {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "ActiveJobs")]
 pub struct ActiveJobs {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// False when the listing reached no host at all.
     pub ok: bool,
@@ -737,7 +734,7 @@ pub enum JobStatus {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "JobLogs")]
 pub struct JobLogs {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// The job.
     pub job_id: JobId,
@@ -773,7 +770,7 @@ pub struct PlannedTransfer {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "SyncPlan")]
 pub struct SyncPlan {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// The profile.
     pub profile: String,
@@ -838,7 +835,7 @@ pub struct Fold {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Run")]
 pub struct Run {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether every host ran it and none failed.
     pub ok: bool,
@@ -884,7 +881,7 @@ impl SkippedHost {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "ReplayRun")]
 pub struct ReplayRun {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether every host ran it and none failed.
     pub ok: bool,
@@ -932,7 +929,7 @@ pub struct TransferResult {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Transfers")]
 pub struct Transfers {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether every host's transfer succeeded, apart from a source missing
     /// on some hosts but not all.
@@ -992,7 +989,7 @@ pub struct SyncCounts {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Sync")]
 pub struct Sync {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether every host's transfer succeeded, apart from a source missing
     /// on some hosts but not all.
@@ -1025,7 +1022,7 @@ pub struct WakeSent {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Wake")]
 pub struct Wake {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether the packets went out. A packet sent is not a host awake.
     pub ok: bool,
@@ -1077,7 +1074,7 @@ pub struct UnplacedJob {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "AlreadySubmitted")]
 pub struct AlreadySubmitted {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Always true: the earlier submit is the outcome.
     pub ok: bool,
@@ -1095,7 +1092,7 @@ pub struct AlreadySubmitted {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Submitted")]
 pub struct Submitted {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether everything was placed and nothing failed.
     pub ok: bool,
@@ -1141,7 +1138,7 @@ pub enum Replay {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "ConfigCheck")]
 pub struct ConfigCheck {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// One report per host.
     pub hosts: Vec<HostCapabilities>,
@@ -1151,7 +1148,7 @@ pub struct ConfigCheck {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "History")]
 pub struct History {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// The records, newest first.
     pub records: Vec<AuditEntry>,
@@ -1164,7 +1161,7 @@ pub struct History {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "NoHistory")]
 pub struct NoHistory {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Always empty.
     pub records: Vec<AuditEntry>,
@@ -1187,9 +1184,9 @@ pub enum HistoryAnswer {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "PlansList")]
 pub struct PlansList {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
-    /// Every token minted and not yet used, revoked or expired.
+    /// Every confirmation token that has not been used, revoked or expired.
     pub plans: Vec<PlanSummary>,
 }
 
@@ -1197,7 +1194,7 @@ pub struct PlansList {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "PlansRevoke")]
 pub struct PlansRevoke {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Always true: the caller has the outcome it wanted either way.
     pub ok: bool,
@@ -1226,7 +1223,7 @@ pub struct ResumeLivenessError {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "ResumePreview")]
 pub struct ResumePreview {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Always true: nothing was attempted, so nothing failed.
     pub ok: bool,
@@ -1275,7 +1272,7 @@ pub enum ResumeAnswer {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Resume")]
 pub struct Resume {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether everything left was placed.
     pub ok: bool,
@@ -1373,7 +1370,7 @@ pub struct CancelCounts {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Cancel")]
 pub struct Cancel {
-    /// The contract version.
+    /// Contract version.
     pub schema: &'static str,
     /// Whether every named job definitely stopped and every host was polled.
     ///

@@ -1,9 +1,7 @@
-//! Fan-out execution: one command, many hosts, bounded concurrency.
+//! Runs one command across hosts with bounded concurrency.
 //!
-//! Partial failure is normal here rather than exceptional. Every host produces
-//! a [`HostResult`] whatever happens to it, the operation as a whole does not
-//! abort because one machine is down, and the process exit code classifies the
-//! fan-out rather than any single payload.
+//! Each host produces a [`HostResult`], including when it is unreachable.
+//! The overall exit code summarizes the fan-out, not an individual payload.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -92,12 +90,10 @@ impl RunOptions {
 
 /// A fresh supervision token.
 ///
-/// A ULID rather than a counter: two clients of one account on one host share
-/// that account's supervision directory and must not pick the same marker
-/// path, and the token is what keeps them apart. It is not a secret — it
-/// travels in the target's argv — and other accounts are kept out by the
-/// per-account directory, not by the token. Its alphabet is Crockford
-/// base32, which is inside what [`crate::render::supervision_path`] accepts.
+/// A ULID keeps marker paths unique when clients share an account's
+/// supervision directory. It is not secret: it appears in the target's argv.
+/// The per-account directory separates accounts. Crockford base32 is
+/// accepted by [`crate::render::supervision_path`].
 #[must_use]
 pub fn mint_supervision_token() -> String {
     Ulid::generate().to_string()
@@ -116,7 +112,7 @@ impl Default for RunOptions {
     }
 }
 
-/// Errors that stop a fan-out before it starts.
+/// Errors that stop a multi-host command before it starts.
 ///
 /// Anything that happens *per host* is a [`HostResult`], not an error — that
 /// asymmetry is deliberate, and it is what makes partial failure first class.
@@ -144,9 +140,8 @@ pub enum ExecError {
 
 /// Delivery facts for a streamed run.
 ///
-/// A caller that drops or stops draining its event receiver does not cancel the
-/// remote command. The command remains under the supervision policy, while
-/// this value records that its observation channel could not carry everything.
+/// Dropping or neglecting the receiver does not cancel the remote command.
+/// This value records when the event channel could not deliver everything.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamStats {
     /// Whether the event receiver was closed or its bounded queue filled.
@@ -230,9 +225,8 @@ impl EventSink {
 
 /// How long a signalled payload has to exit before it is killed outright.
 ///
-/// The same grace the job engine gives a cancel, for the same reason: a
-/// payload that installed a handler should get to use it, and a caller who has
-/// already stopped waiting should not wait much longer.
+/// Gives a payload's signal handler time to run before KILL, while bounding
+/// how long cancellation waits.
 pub const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(3);
 
 /// Default aggregate output budget for one fan-out response.
@@ -242,10 +236,9 @@ const HOST_OUTPUT_CEILING_BYTES: usize = OUTPUT_CEILING_BYTES.saturating_mul(2);
 
 /// Admission state for output retained by one fan-out.
 ///
-/// `remaining` includes both unassigned budget and the unused part of active
-/// host reservations. A completed result consumes its actual retained bytes;
-/// only that result's unused reservation returns to the pool. This makes the
-/// sum of completed output and every active reader's allowance a hard bound.
+/// `remaining` includes unassigned budget and unused active reservations.
+/// Completed output consumes its actual bytes; only unused reservation returns
+/// to the pool. Completed output plus active allowances never exceed the cap.
 struct OutputBudget {
     state: Mutex<OutputBudgetState>,
 }
@@ -393,17 +386,11 @@ fn row_supervision_token(options: &RunOptions, host: &Host) -> Option<String> {
 
 /// Stops whatever this fan-out started on these hosts.
 ///
-/// The counterpart to [`RunOptions::supervision`]: the operation token and
-/// host alias identify each launch-owned controller. Best effort per host;
-/// missing confirmation does not prove that an unreachable payload stopped.
-///
-/// Returns the hosts where something was actually killed, which is what lets
-/// the caller say "signalled" instead of guessing.
-///
-/// The kill runs on its own short deadline, which covers a cold host's
-/// capability probe as well as the kill itself. The reason the caller is here
-/// at all is that something is not answering in time, and a cancel that waits
-/// for the same silent host is a cancel nobody sees.
+/// Uses each launch token and host alias to signal its controller. Cancellation
+/// is best effort: a missing response does not prove the payload stopped. The
+/// result lists hosts where a process was killed. A short deadline covers the
+/// capability probe and signal request, so an unresponsive host cannot stall
+/// cancellation.
 pub async fn cancel_supervised(
     transport: &dyn Transport,
     hosts: &[Host],
@@ -461,9 +448,7 @@ async fn cancel_supervised_within(
 
 /// Runs a command on every host, returning results in host order.
 ///
-/// Results come back in the order the hosts were given rather than the order
-/// they finished, because placement and folding both depend on that order being
-/// the one the user wrote.
+/// Results preserve the input host order, regardless of completion order.
 ///
 /// # Errors
 ///
@@ -546,8 +531,8 @@ pub async fn run(
 
 /// Runs a command on every host, emitting NDJSON-shaped events as they happen.
 ///
-/// The receiver is closed after a final [`StreamEvent::Summary`], so a consumer
-/// can drain until the channel ends and know it has the whole story.
+/// Closes the receiver after a final [`StreamEvent::Summary`], so draining to
+/// channel closure yields the complete event stream.
 ///
 /// # Errors
 ///
@@ -568,9 +553,8 @@ pub async fn run_streamed(
 /// Runs a streamed fan-out and returns observer/backpressure facts alongside
 /// the host results.
 ///
-/// This is the explicit outcome path for adapters that need to distinguish a
-/// user's cancellation from a reader that disappeared. The legacy
-/// [`run_streamed`] wrapper keeps its original return type for existing faces.
+/// Returns whether the user cancelled or the reader disappeared. The legacy
+/// [`run_streamed`] wrapper retains its existing return type.
 ///
 /// # Errors
 ///
@@ -744,11 +728,9 @@ async fn run_streamed_host(
 
 /// Turns chunks into line events until the command is done.
 ///
-/// A chunk ends where the network split it, which is routinely mid-line, so
-/// each stream keeps its own remainder. The remainder is flushed as a final
-/// line when the channel closes: a command whose last write had no newline
-/// still said something, and dropping it would lose the answer of every program
-/// that prints a bare prompt or a progress bar.
+/// Network chunks may split a line, so each stream keeps its own remainder.
+/// On channel close, the remainder is emitted as a final line even without a
+/// trailing newline.
 #[cfg(test)]
 async fn pump_lines(sink: mpsc::Receiver<Chunk>, host: &str, events: mpsc::Sender<StreamEvent>) {
     pump_lines_with_sink(sink, host, EventSink::new(events)).await;
@@ -892,22 +874,14 @@ fn emit_complete_line(buffer: &mut LineRemainder, stream: Stream, host: &str, ev
 
 /// Resolves a host's decoder, renders its command, and runs it.
 ///
-/// Direct fan-out callers do not have a capability record to pass alongside
-/// the command. The transport owns that lookup so native SSH can probe once
-/// and cache by resolved target, while test transports keep the supplied wire
-/// command through the trait's compatibility default.
-///
-/// `RunOptions::timeout` is one deadline for the lookup and the first attempt
-/// together. On first contact the lookup is a capability probe — an exec with
-/// no bound of its own — so a host that accepted SSH and never finished it
-/// held the row past the timeout the caller set, forever if it never spoke.
-/// The probe now runs under the whole timeout and the command gets what is
-/// left of it. A probe that does not finish in time is `unreachable`, as the
-/// command timeout is, but retryable: no command was started, so a
-/// second try cannot run anything twice. It is not retried here,
-/// because the deadline it would be retried under has already gone. An
-/// `Unreachable` retry of the command itself keeps its own full timeout, as
-/// before.
+/// The transport resolves the command decoder when a caller has no capability
+/// record. Native SSH can cache that probe by target; test transports retain
+/// the supplied command through the compatibility default.
+/// `RunOptions::timeout` covers both the capability lookup and first attempt.
+/// The command gets the time left after lookup. A timed-out lookup is
+/// `unreachable` and retryable because no command started, but
+/// is not retried after its shared deadline expires. An `Unreachable` command
+/// retry still gets its own full timeout.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_for_host(
     transport: &dyn Transport,
@@ -1016,13 +990,10 @@ fn transport_error_result(host: &Host, error: &TransportError, started: Instant)
 
 /// Runs one host's command, applying the timeout and the retry policy.
 ///
-/// `chunks`, when given, receives output as it arrives rather than at the end.
-/// A retry cannot replay what a reader already saw: the only retryable error is
-/// `Unreachable`, which is raised before the remote command starts.
-///
-/// `first_limit` is what the first attempt may spend: the share of
-/// `options.timeout` the capability lookup left (`run_one_for_host`). Zero
-/// means no bound, and is passed only when `options.timeout` is zero.
+/// Sends output to `chunks` as it arrives. Retrying cannot replay observed
+/// output because the only retryable error, `Unreachable`, occurs before the
+/// command starts. `first_limit` is the time left from `options.timeout` after
+/// capability lookup; zero means unbounded and is used only for a zero timeout.
 #[allow(clippy::too_many_arguments)]
 async fn run_one(
     transport: &dyn Transport,
@@ -1286,9 +1257,8 @@ async fn timeout_kill_note(
 
 /// One exec under `limit`, reported as having exceeded `timeout`.
 ///
-/// The two differ only for a first attempt that shares the run timeout with
-/// a capability probe: it is abandoned when the remainder runs out, and the
-/// row names the timeout the caller set, which is the one that was exceeded.
+/// Used when the first attempt shares the run deadline with a capability
+/// probe. The row reports the caller's full timeout, not its remaining time.
 #[allow(clippy::too_many_arguments)]
 async fn attempt_once(
     transport: &dyn Transport,
@@ -1328,23 +1298,19 @@ async fn attempt_once(
 
 /// The start of the supervision wrapper's refusal line for one row.
 ///
-/// The wrapper prints `control=unsupported token=<token> reason=<why>`, with
-/// the row's own per-host token. The token is not a secret — it is in the
-/// script and in the target's argv — but a payload does not print it by
-/// accident, so the line tells this row's wrapper apart from a payload that
-/// printed refusal-shaped text and exited 125.
+/// The wrapper prints `control=unsupported token=<token> reason=<why>` with
+/// this row's token. Though the token is not secret, a payload will not print
+/// it accidentally, so the line distinguishes wrapper refusal from payload
+/// output followed by exit 125.
 fn refusal_prefix(token: &str) -> String {
     format!("control=unsupported token={token} reason=")
 }
 
 /// The longest refusal line, newline included, that is recognised or held back.
 ///
-/// A refusal line is the prefix, a reason word and at most one path, so a
-/// `PATH_MAX` path fits with room to spare; past this, a line is a payload's
-/// output, and delaying it further would be withholding it. The same bound
-/// applies to recognition in [`supervision_refusal`] and to the hold-back in
-/// [`forward_chunks`], so a line is never held back and then delivered as a
-/// refusal's leftovers, nor recognised after it was already streamed.
+/// Covers the refusal prefix, reason and a `PATH_MAX` path. Longer lines are
+/// payload output and must not be delayed. Recognition and buffering share this
+/// limit, so a line cannot be both streamed and later classified as refusal.
 const REFUSAL_HOLD_BYTES: usize = 8 * 1024;
 
 /// The byte offset where the last line of `stdout` starts: the whole text
@@ -1370,16 +1336,12 @@ fn could_still_be_refusal(line: &str, prefix: &str) -> bool {
 /// Forwards a row's chunks to its line pump, holding back the last stdout
 /// line while it could still be the row's refusal line.
 ///
-/// The wrapper's refusal is the last thing it prints, and a login banner or a
-/// `cd` echo may come before it, so the hold is on the trailing line rather
-/// than on the start of stdout: everything before the last line is forwarded
-/// at once, and the last line is held only while it matches the refusal's own
-/// words with this row's token. A line that stops matching, or is followed by
-/// more output, is forwarded in order. Stderr is never held: the two streams
-/// have separate remainders anyway. What is still held when the transport
-/// closes is returned with the sender, for the caller to deliver unless the
-/// row turned out to be a refusal — in which case the held text is exactly
-/// the refusal line, because recognition uses the same line and bound.
+/// Holds only the trailing stdout line while it could be this row's refusal.
+/// Earlier output, including login banners and `cd` messages, is forwarded.
+/// Nonmatching lines and any line followed by more output are sent in order;
+/// stderr is never held. On close, the caller receives any held text and
+/// delivers it unless the row was refused. Recognition uses the same line and
+/// size limit as buffering.
 async fn forward_chunks(
     mut raw: mpsc::Receiver<Chunk>,
     forward: mpsc::Sender<Chunk>,
@@ -1429,11 +1391,10 @@ async fn forward_chunks(
 /// Where the row's refusal line starts in `stdout`, and its reason, when the
 /// last line of `stdout` is the wrapper's refusal line carrying `token`.
 ///
-/// The wrapper prints the line and exits 125 before the payload starts, so it
-/// is the last stdout of a refused row; what comes before it is not the
-/// wrapper's (a login-shell banner, a `cd` echoing a `CDPATH` match) and stays
-/// the row's output. The caller also requires exit 125. A payload that prints
-/// refusal-shaped text without this row's token is a payload that ran.
+/// The wrapper prints this line and exits 125 before starting the payload.
+/// Earlier stdout remains payload context, such as a login banner or `CDPATH`
+/// message. The caller also checks exit 125. Refusal-shaped text without this
+/// row's token means the payload ran.
 fn supervision_refusal<'a>(stdout: &'a str, token: &str) -> Option<(usize, &'a str)> {
     if !stdout.ends_with('\n') {
         return None;

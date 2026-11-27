@@ -421,7 +421,7 @@ pub(super) fn plan(
     }
 
     println!(
-        "manifest {} — {} job(s) on {} candidate host(s) matching {expression}",
+        "manifest {}  jobs: {}  candidate hosts matching {expression}: {}",
         manifest.manifest.name,
         planned.len(),
         hosts.len()
@@ -445,7 +445,7 @@ pub(super) fn plan(
     let eligible = eligible_candidates(manifest, hosts);
     println!("  candidates: {}", eligible.join(", "));
     if eligible.is_empty() {
-        println!("  nothing matches the required tags, so nothing would be placed");
+        println!("  No hosts match the required tags. No jobs would run.");
     }
     for reserved in reserved_for_all(hosts, planned, Timestamp::now()) {
         println!("  reserved {}: {}", reserved.host, reserved.reason);

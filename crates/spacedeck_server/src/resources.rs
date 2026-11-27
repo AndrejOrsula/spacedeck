@@ -1,23 +1,18 @@
-//! The MCP resources: the fleet, the jobs and a job's log as things a client
-//! reads and subscribes to, rather than tools it polls.
+//! MCP resources share the corresponding tools’ defaults.
 //!
-//! Four URIs. `spacedeck://schema` is the command line's description
-//! (see the MCP reference). `spacedeck://fleet/status` is the telemetry sweep,
-//! `spacedeck://jobs` the active jobs across the fleet, and
-//! `spacedeck://jobs/<id>/log` one job's standard output — the same bytes
-//! `logs` prints. Each read is the tool of the same name with its defaults,
-//! so the two faces of one fact cannot disagree.
+//! - `spacedeck://schema` describes the CLI.
+//! - `spacedeck://fleet/status` reports host telemetry.
+//! - `spacedeck://jobs` lists active jobs.
+//! - `spacedeck://jobs/<id>/log` reads the same standard output as `logs`.
 //!
-//! A subscription turns two polls into notifications: a job reaching a
-//! terminal state or changing its liveness diagnostic updates
-//! `spacedeck://jobs`, a terminal state also updates that job's log, a host
-//! changing reachability updates `spacedeck://fleet/status`, and a subscribed
-//! log that grew updates itself. There is no daemon, so the
-//! watching is done by the connection that asked — over stdio it ends with
-//! the conversation, over `serve` with the session — on a fixed cadence that
-//! is one cheap active-index read per host and one telemetry sweep.
-//! A client speaking 2026-07-28 asks through `subscriptions/listen`; an older
-//! one through `resources/subscribe`; both drive the same watcher.
+//! A job ending updates both the jobs list and its log. A change in its
+//! liveness diagnostic updates the list. Host reachability changes update
+//! fleet status. Subscribers also hear when their log grows.
+//!
+//! The connection polls each host’s active jobs and reads fleet telemetry once
+//! per interval, until its stdio conversation or HTTP session ends. Protocol
+//! version 2026-07-28 uses `subscriptions/listen`. Older clients use
+//! `resources/subscribe`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -67,37 +62,26 @@ pub const LOG_TEMPLATE: &str = "spacedeck://jobs/{id}/log";
 /// How often a watcher looks: one active-index read per host, one sweep.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// The largest number of cached host/job answers retained by one resource
-/// poller. Resource URIs are client input, so the cache cannot grow with the
-/// number of sessions or with arbitrary job ids forever.
+/// Maximum host and job results cached per poller.
 pub const DEFAULT_CACHE_ENTRIES: usize = 256;
 
 /// The process-wide ceiling on in-flight resource adapter calls for a poller.
 ///
-/// A per-call fan-out bound is insufficient when several subscriptions have
-/// different scopes: each call could otherwise fill its own bound at once.
-/// The server constructs its poller with the configured concurrency; this
-/// default keeps the public test seam bounded too.
+/// The server applies its configured limit across all scopes and calls.
 pub const DEFAULT_POLL_CONCURRENCY: usize = 16;
 
 /// Maximum resource URIs retained by one subscription request.
 ///
-/// The protocol acknowledgement exposes the accepted subset, so a caller can
-/// observe when its request exceeds this bound instead of retaining an
-/// unbounded URI vector in a long-lived subscription.
+/// The acknowledgement lists the URIs accepted up to this limit.
 pub const MAX_SUBSCRIPTION_URIS: usize = 64;
 
-/// A boxed operation used by [`ResourceSource`]. The source owns the real
-/// adapter call; tests can provide the same seam without an SSH daemon.
+/// A borrowed adapter operation supplied by [`ResourceSource`].
 pub type ResourceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The target operations a resource watcher needs.
 ///
-/// This is deliberately the same adapter boundary used by production
-/// [`Spacedeck`] calls: a watcher does not count an invented callback or read a
-/// second representation of job state. The source is borrowed for the whole
-/// operation, while the poller owns only bounded cached results and
-/// per-host turnstiles.
+/// The poller borrows the [`Spacedeck`] adapter for each call. It keeps a
+/// bounded result cache and serializes overlapping reads per host.
 pub trait ResourceSource: Send + Sync {
     /// Read one host's active job index.
     fn poll_jobs(&self, host: Host) -> ResourceFuture<'_, Result<PollReport, JobClientError>>;
@@ -130,11 +114,9 @@ impl ResourceSource for Spacedeck {
 /// The authorization and host-selection boundary for a shared resource
 /// answer.
 ///
-/// The value is supplied by the connection owner. Two sessions may share a
-/// poller only when they pass the same stable scope; a grant or host selection
-/// change must produce a different one. The poller never guesses this from a
-/// URI, because doing so would turn a missing authorization context into a
-/// cache hit.
+/// The connection owner supplies a stable scope. Sessions may share cached
+/// answers only with the same scope; grant or host-selection changes require a
+/// different one. The poller never infers authorization from a URI.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResourceScope {
     selection: Arc<str>,
@@ -153,8 +135,7 @@ impl ResourceScope {
 
     /// Builds a canonical scope for an inventory selection and grant.
     ///
-    /// Host order is normalized because the resource result is keyed by host,
-    /// while the caller's order remains the order used for rendering.
+    /// Normalizes host order for identity; callers retain their rendering order.
     #[must_use]
     pub fn for_hosts(hosts: &[Host], grant: impl Into<String>) -> Self {
         let mut names: Vec<&str> = hosts.iter().map(|host| host.name.as_str()).collect();
@@ -265,10 +246,9 @@ enum TurnstileKind {
 
 /// Owns one host turnstile through an adapter call, including cancellation.
 ///
-/// The owned mutex guard makes the cleanup path run when a subscriber is
-/// disconnected while its read is waiting or in flight. The map entry is
-/// removed only when this is still the current turnstile and no waiter holds a
-/// reference to it.
+/// The owned guard cleans up when a subscriber disconnects while waiting or
+/// reading. Remove the registry entry only if it is still current and no waiter
+/// references it.
 struct TurnstileLease {
     inner: Arc<PollerInner>,
     kind: TurnstileKind,
@@ -317,11 +297,8 @@ struct PollerInner {
 /// Process-wide state for resource polling, shared by all connections of one
 /// server.
 ///
-/// The poller has no background task. A connection calls it when its cadence
-/// fires; successful answers are shared for the short TTL, and a per-host
-/// turnstile coalesces overlapping cold reads. This makes disconnect cleanup
-/// simple: dropping a caller drops its future and guard, with no task handle
-/// left in this object.
+/// Each connection polls on a timer. Concurrent reads of one host share
+/// results briefly. Disconnecting drops the caller’s pending read and lock.
 #[derive(Debug, Clone)]
 pub struct ResourcePoller {
     inner: Arc<PollerInner>,
@@ -401,10 +378,9 @@ impl ResourcePoller {
 
     /// Polls every host with one in-flight adapter call per host at most.
     ///
-    /// Results stay in the caller's host order. A failed host is returned as a
-    /// failed sample and is never cached, so the next independent tick can
-    /// retry it. The registry mutexes are held only for synchronous map access;
-    /// no registry lock crosses an await.
+    /// Returns samples in caller order. Failures are not cached, allowing retry
+    /// on the next independent tick. Registry locks cover only synchronous map
+    /// access and never cross an await.
     pub async fn poll_jobs(
         &self,
         source: &dyn ResourceSource,
@@ -437,10 +413,9 @@ impl ResourcePoller {
 
     /// Polls log metadata with a bound on concurrent host work.
     ///
-    /// The per-host turnstile means several log URIs on one host are serialized
-    /// while different hosts can proceed under `max_concurrent`. Metadata is
-    /// cached per scope, host, job and stream, so two sessions do not pay for
-    /// the same read when their scope is shared.
+    /// Serializes log reads per host while different hosts proceed up to
+    /// `max_concurrent`. Metadata is cached by scope, host, job and stream, so
+    /// sessions sharing a scope reuse reads.
     pub async fn poll_logs(
         &self,
         source: &dyn ResourceSource,
@@ -699,11 +674,9 @@ fn unavailable_error(host: &str, message: &str) -> JobClientError {
 
 /// Drives borrowed futures with a bounded number of active operations.
 ///
-/// This is the small part of `buffer_unordered` needed here. Keeping it local
-/// avoids making the resource module depend on the optional HTTP `futures`
-/// feature; the stdio MCP build has the same bounded behavior. A single
-/// `poll_fn` waker drives every pending operation, so a ready fast host is
-/// collected without waiting for an earlier slow host.
+/// Runs bounded borrowed operations without the optional HTTP `futures`
+/// feature; stdio MCP uses the same behavior. Polling all pending operations
+/// lets ready tasks finish without waiting for an earlier slow task.
 async fn drive_bounded<'a, T, I>(tasks: I, concurrency: usize) -> Vec<(usize, T)>
 where
     I: IntoIterator<Item = (usize, ResourceFuture<'a, T>)>,

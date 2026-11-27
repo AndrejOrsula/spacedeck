@@ -745,38 +745,18 @@ pub(crate) fn bracket_ipv6(hostname: &str) -> String {
     }
 }
 
-/// Expands a leading `~` in a path on *this* machine.
+/// Expands a leading `~` in a local path on this machine. Spacedeck starts
+/// `rsync` directly, so local `~/...` would otherwise be treated literally.
+/// For example, a pull destination `~/logs/{host}` could create a directory
+/// named `~`. Remote `host:~/...` paths are expanded by the remote shell.
+/// Named-user paths such as `~otheruser` are not resolved.
 ///
-/// Nothing else will. `edge:~/ws_code` works because the remote shell that
-/// rsync starts on `edge` expands it, and a local path never meets a shell at
-/// all — spacedeck spawns `rsync` directly rather than through one. So
-/// `sources = ["~/ws/code/project"]` reached rsync verbatim and was resolved
-/// against rsync's own working directory: a push died with
-/// `change_dir "<cwd>/~/ws/code" failed`, and from `$HOME` it would have died
-/// too, because `$HOME/~/ws/code` does not exist either. The pull side was
-/// worse than a failure — `into = "~/logs/{host}"` had the destination created
-/// for it, so the transfer succeeded into a directory literally named `~`.
-///
-/// `~otheruser` is left alone: resolving another account's home means reading
-/// the password database, and guessing `/home/<name>` is the kind of answer
-/// that is right until it is quietly wrong.
 /// The first character of a remote path that the remote shell would read as
-/// syntax, if there is one.
-///
-/// `rsync` hands a remote path to a shell on the far side: that is how `~`
-/// expands, as used by the documented `@queues:~/ws` profile destination.
-/// The same mechanism means a path containing `;`, `$(…)` or a
-/// backtick is a command, on a machine the operator reached with an SSH key.
-/// This module already defends against *option* injection with `--`, and
-/// `render` exists so that nothing spacedeck sends is ever assembled by a shell;
-/// the remote rsync path was the one place where a shell still assembled
-/// something.
-///
-/// The alternative, `rsync -s`, is what the manual recommends and it cannot be
-/// used here: `--protect-args` stops the remote shell expanding anything, `~`
-/// included, so it would break every `to = "@queues:~/ws"` in the documentation
-/// and in the operator's own configuration. Refusing the characters keeps `~`
-/// and keeps globs, which are the two expansions profiles actually use.
+/// syntax, if any. Rsync uses that shell to expand remote `~` and globs, as in
+/// `host:~/ws`, but characters such as `;`, `$()`, and backticks could run
+/// commands on the target. `--` guards options, not this shell input.
+/// `--protect-args` (`rsync -s`) would disable the needed `~` expansion, so the
+/// check refuses shell syntax while retaining tilde and glob expansion.
 fn unsafe_remote_character(path: &str) -> Option<char> {
     path.chars().find(|c| {
         matches!(
@@ -1142,8 +1122,8 @@ pub fn lookup<'a>(
 /// Silence otherwise — a name that neither side knows is a typo, and rsync has
 /// already said so.
 ///
-/// Gated with the rest of the `rsync` machinery: `ssh_config` resolution and
-/// running a transfer are the same feature, and the browser build has neither.
+/// Available with the rest of the `rsync` machinery: `ssh_config` resolution
+/// and transfers both require the `system` feature, which browser builds omit.
 #[cfg(feature = "system")]
 #[must_use]
 pub fn alias_resolution_hint(

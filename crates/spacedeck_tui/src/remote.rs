@@ -180,7 +180,7 @@ struct CapabilityFeatures {
 
 /// How long a connection attempt to the server may take.
 ///
-/// Native only, and gated to say so: a browser `fetch` is bounded by the
+/// Compiled only for native targets: a browser `fetch` is bounded by the
 /// browser, `reqwest`'s builder has no such knob there, and a constant nothing
 /// can read is a warning in the WASM build rather than documentation.
 #[cfg(not(target_arch = "wasm32"))]
@@ -402,7 +402,7 @@ fn require_coordinated_run_id(
 const TOKEN_REFUSED: &str = "the server refused the token";
 
 impl HttpOps {
-    /// The message every 401 answer carries, so a face can tell a refused
+    /// The message every 401 answer carries, so a client can tell a refused
     /// token from any other refusal without parsing prose.
     pub const TOKEN_REFUSED: &'static str = TOKEN_REFUSED;
 
@@ -473,13 +473,13 @@ impl HttpOps {
         Ok(answer)
     }
 
-    /// Reads a `/api/v1/run` response, plan gate included.
+    /// Reads a `/api/v1/run` response, including a confirmation plan.
     ///
-    /// A 202 is the server's gate holding the call: it carries the summary and
+    /// A 202 means the server requires confirmation: it carries the summary and
     /// the token that authorises exactly this call, once. Answering with them
     /// rather than with a refusal is what makes a wide run possible from a
     /// browser at all — the message used to end at "confirm from a shell", on
-    /// the one face that has no shell.
+    /// the browser, which has no shell.
     async fn answer(
         response: reqwest::Response,
         ceiling: usize,
@@ -1964,7 +1964,7 @@ impl FleetOps for HttpOps {
                     .map(ToOwned::to_owned),
                 host: report.host,
                 // `exited(3)` is how a status carrying a code reads, and the
-                // number in it is the only place this face can learn one: the
+                // number in it is the only place this client can learn one: the
                 // route answers the status as text.
                 exit: match status {
                     JobStatus::Exited(code) => Some(code),

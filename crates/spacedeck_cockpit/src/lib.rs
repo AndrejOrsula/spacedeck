@@ -90,8 +90,7 @@ const MAX_IN_FLIGHT: usize = 4;
 /// Revocations refused behind the one in flight wait in order up to this many.
 /// Past it the oldest is dropped; the server still expires that plan.
 const MAX_QUEUED_REVOKES: usize = 16;
-const REVOKE_QUEUE_DROPPED: &str =
-    "oldest queued plan revocation dropped; server plan expires automatically";
+const REVOKE_QUEUE_DROPPED: &str = "Oldest revocation dropped. The server will expire that plan.";
 /// The interval is for data. Rendering has its own e-ink throttle below.
 const REFRESH_INTERVAL_MS: i32 = 5_000;
 /// A pending start may outlive logout only long enough to collect its handle
@@ -99,29 +98,23 @@ const REFRESH_INTERVAL_MS: i32 = 5_000;
 const WATCH_START_TIMEOUT_MS: i32 = 30_000;
 /// Bound the lifetime of the authenticated source retained for logout cleanup.
 const WATCH_CLEANUP_TIMEOUT_MS: i32 = 5_000;
-const WATCH_CLEANUP_PENDING: &str = "; watch cleanup requested (unconfirmed)";
+const WATCH_CLEANUP_PENDING: &str = " Watch cleanup requested. Awaiting confirmation.";
 /// The submit picker uses this label until the page supplies explicit text.
 const BROWSER_MANIFEST: &str = "browser manifest input";
 
-/// What the status line says for as long as the page has no token.
-///
-/// One sentence, used at start and whenever an action needs the server, and
-/// naming a control the page really has. The start message used to point at
-/// `localStorage` — developer tools, which a phone does not have — and the
-/// first refresh tick replaced it with a pointer to a "login control" that did
-/// not exist.
+/// Shown after refresh to keep the token shortcut visible.
 const NO_TOKEN_STATUS: &str =
-    "no token: Alt+K opens Browser controls to paste it, or open this page once with ?token=…";
+    "Enter a token in Browser controls (Alt+K) or open this URL once with ?token=…";
 
 /// A typed or URL token was refused and the saved token is still good to use.
-const TOKEN_REFUSED_SAVED_KEPT: &str = "that token was refused; the saved token is unchanged \
-     and still in use: Alt+K opens Browser controls to paste another";
+const TOKEN_REFUSED_SAVED_KEPT: &str = "Token refused. The saved token is unchanged \
+     and still in use. Press Alt+K to replace it.";
 /// A typed or URL token was refused and there is no saved token to fall back on.
 const TOKEN_REFUSED_UNSAVED: &str =
-    "the server refused that token: Alt+K opens Browser controls to paste the right one";
+    "Token refused. Open Browser controls (Alt+K) and paste the right one.";
 /// The saved token itself was refused, typically after the server's changed.
-const TOKEN_REFUSED_SAVED: &str = "the server refused the saved token: Alt+K opens Browser \
-     controls to paste the current one";
+const TOKEN_REFUSED_SAVED: &str = "The server refused the saved token. Press Alt+K to enter \
+     the current token.";
 
 /// Starts the cockpit. Called by the page's module script.
 ///
@@ -313,10 +306,10 @@ fn set_eink_theme() {
 fn initial_status(has_token: bool, storage_problem: Option<&str>) -> Option<String> {
     match (has_token, storage_problem) {
         (false, Some(problem)) => Some(format!(
-            "no token; {problem}; Alt+K opens Browser controls to paste one for this page only"
+            "No token; {problem}. Alt+K opens Browser controls to enter one for this page"
         )),
         (true, Some(problem)) => Some(format!(
-            "token loaded for this page; {problem}; it will not survive a reload"
+            "Token loaded for this page; {problem}. It will not survive reload"
         )),
         (false, None) => Some(NO_TOKEN_STATUS.to_owned()),
         (true, None) => None,
@@ -395,14 +388,14 @@ macro_rules! forward_to_canned {
 // The keypad and the touch mapping the frontend spec describes live in the page this bundle is
 // loaded by, which is `crates/spacedeck_server/assets/index.html`; they work by
 // dispatching the same `keydown` events a physical keyboard would. The test
-// below covers the other browser-only input seam: manifest text is read from
+// below covers the other browser-only input source: manifest text is read from
 // the explicit textarea and a native-looking path is ignored. The served shell
 // keeps its own DOM contract test in the server's HTTP suite.
 #[cfg(all(test, target_arch = "wasm32"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests;
 
-/// The parsing this file does, tested where the gate runs it.
+/// The parsing this file does, tested where the browser calls it.
 ///
 /// The suite below this one needs a browser; these two functions need only a
 /// string, and a pure function tested only in a runner nobody runs in CI is a

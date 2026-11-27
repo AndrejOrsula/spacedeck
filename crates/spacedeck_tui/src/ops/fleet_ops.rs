@@ -11,143 +11,51 @@ use super::{
 
 use spacedeck::contract::HostResult;
 use spacedeck::env::SecretEnvironment;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::FleetError as OpsError;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::FleetErrorKind as OpsErrorKind;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::GangWatchMember;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::GangWatchSnapshot;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::GangWatchSpec;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::SyncWatchSpec;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WATCH_ACTIVE_HARD_CAP;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WATCH_LEASE_SECS;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchControlId;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchControlRequest;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchEvent;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchEventLog;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchHeartbeat;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchKind;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchLifecycle;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchPolicy;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchSpec;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchStartAnswer;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchStartRequest;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchStarted;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchState;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchStatus;
-/// The failure every operation reports, which is the core's own.
-///
-/// Re-exported rather than redefined: this seam is the cockpit's presentation
-/// adapter over `spacedeck::ops`, and an adapter that invents a second error
-/// vocabulary is the drift S1 exists to remove.
+/// Shared fleet operation contract from the core.
 pub use spacedeck::ops::WatchStopped;
 use spacedeck::session::Backend;
 #[cfg(feature = "native")]
@@ -239,10 +147,10 @@ pub trait FleetOps: Threadsafe {
         })
     }
 
-    /// Re-sends a run the face's gate held, with the token it minted.
+    /// Re-sends a run the server held for confirmation, with its token.
     ///
     /// Defaulted to a plain run, because a backend that never holds one has
-    /// nothing to confirm: the local faces gate in the cockpit itself, before
+    /// nothing to confirm: the cockpit checks local requests before
     /// a byte is sent.
     fn confirm_run<'a>(
         &'a self,
@@ -258,7 +166,7 @@ pub trait FleetOps: Threadsafe {
     ///
     /// Existing backends keep their context-free confirmation behavior. A
     /// backend must explicitly support context before it can confirm such a
-    /// request; dropping fields or bypassing an overridden gate is unsafe.
+    /// request; dropping fields or bypassing the backend's confirmation check is unsafe.
     fn confirm_run_with_context<'a>(
         &'a self,
         host_set: &'a str,
@@ -362,8 +270,8 @@ pub trait FleetOps: Threadsafe {
     // browser one holds a URL and a token. A trait where every method had to be
     // written twice would either grow stubs nobody read or push `#[cfg]` into
     // the view layer, and the acceptance criterion is that `view.rs` never
-    // learns which backend it is on. So the seam answers "this backend cannot"
-    // in a sentence, the view renders the sentence, and both faces stay honest.
+    // learns which backend it is on. So the interface answers "this backend cannot"
+    // in a sentence, the view renders the sentence, and both clients stay honest.
 
     /// Free capacity per host, which is a lease fact rather than a telemetry
     /// one and therefore its own read. Each row may also carry the fresh

@@ -1,12 +1,12 @@
 //! What both cockpits say about an answer, in one place.
 //!
 //! The terminal and the browser cockpits are two access paths to one set of
-//! semantics. Status formatting used to live twice — once behind the
-//! terminal's `native` gate and once in the browser — and the copies drifted:
+//! semantics. Status formatting used to live twice — once in the
+//! terminal build and once in the browser — and the copies drifted:
 //! the browser's cancel line dropped the hosts that could not be asked
 //! and its wake line counted local packets only. Everything here
-//! is target-independent: no tokio, no crossterm, no clock of its own. A face
-//! that needs time passes its own milliseconds in.
+//! is target-independent: no tokio, no crossterm, no clock of its own. The
+//! terminal and browser pass in their own clocks when needed.
 
 use std::collections::BTreeMap;
 
@@ -22,8 +22,8 @@ use crate::ops::{
 /// A refresh that fails leaves the previous rows up, on purpose. Without a
 /// timestamp those rows look current, and an operator reading a job as
 /// `running` off a table that stopped updating ten minutes ago is being
-/// misled by the cockpit's own restraint. Each face supplies milliseconds
-/// from its own monotonic clock — the terminal's `Instant`, the browser's
+/// misled. The terminal and browser supply milliseconds from their own
+/// monotonic clocks — the terminal's `Instant`, the browser's
 /// `performance.now()` — so the rule is shared and the clock is not.
 #[derive(Debug, Default)]
 pub struct Freshness {
@@ -222,7 +222,7 @@ fn wake_failed(answer: &Woken) -> bool {
 
 /// Shows a completed cancel the way both cockpits do: the status line, and the
 /// alarm when the cancel was partial, so a partial outcome never looks like a
-/// clean success. Each face clears its own plan state first.
+/// clean success. Each cockpit clears its plan state first.
 pub fn show_cancelled(app: &mut App, answer: &Cancelled) {
     if answer.ok {
         app.status = cancel_status(answer);
@@ -249,7 +249,7 @@ mod tests {
 
     /// A view that never had a good answer says only what failed; one that
     /// did says how old the rows still on screen are, in whole seconds of the
-    /// face's own clock.
+    /// cockpit's own clock.
     #[test]
     fn freshness_reports_the_age_of_the_rows_still_on_screen() {
         let mut fresh = Freshness::default();

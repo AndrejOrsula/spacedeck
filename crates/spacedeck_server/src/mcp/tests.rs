@@ -19,7 +19,7 @@ use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, Tr
 use spacedeck::{Host, HostTransport, Inventory};
 
 use super::tool_is_read_only;
-use crate::answers::{CancelUnreachable, Gated, ResumeAnswer};
+use crate::answers::{self, CancelUnreachable, Gated, ResumeAnswer};
 use crate::watch::WatchError;
 use crate::{operations, resources, state, watch};
 use rmcp::model::{
@@ -27,7 +27,9 @@ use rmcp::model::{
     Implementation, InitializeRequestParams, ProtocolVersion, ResourceUpdatedNotificationParam,
     ServerCapabilities, ServerConfig, SubscribeRequestParams, UnsubscribeRequestParams,
 };
-use rmcp::service::{NotificationContext, RequestContext, RunningService, ServiceError};
+use rmcp::service::{
+    NotificationContext, QuitReason, RequestContext, RunningService, ServiceError,
+};
 use serde::de::DeserializeOwned;
 use spacedeck::gang::{Assignment, GangPlan};
 use spacedeck::inventory::LocalIdentity;
@@ -94,11 +96,63 @@ fn unavailable_watch_registry_keeps_the_mcp_internal_error_envelope() {
 
 #[tokio::test]
 #[allow(deprecated)]
-async fn legacy_unsubscribe_reports_a_poisoned_watcher_registry() {
+async fn legacy_subscription_operations_report_poisoned_watcher_registry() {
+    for (operation, subscribe_first) in [("subscribe", false), ("unsubscribe", true)] {
+        let base = scratch(&format!("legacy-{operation}-poison"));
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let (mut client, server) = legacy_session(
+            &deck,
+            legacy_client_info(&format!("{operation}-poison-test")),
+        )
+        .await;
+
+        if subscribe_first {
+            client
+                .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
+                .await
+                .unwrap();
+        }
+        state::poison_legacy_watcher_registry(&deck);
+
+        let result = if subscribe_first {
+            client
+                .unsubscribe(UnsubscribeRequestParams::new("spacedeck://jobs"))
+                .await
+        } else {
+            client
+                .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
+                .await
+        };
+        let client_close = client.close().await;
+        let server_close = server.await;
+        let _ = fs::remove_dir_all(base);
+
+        let error = result.expect_err(operation);
+        let ServiceError::McpError(error) = error else {
+            panic!("{operation} must return a JSON-RPC error, got {error}");
+        };
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+        assert_eq!(error.message, "watch state is unavailable");
+        assert_eq!(error.data, Some(serde_json::json!({"code": "internal"})));
+        assert!(client_close.is_ok(), "client close: {client_close:?}");
+        assert!(
+            matches!(&server_close, Ok(Ok(_))),
+            "server service and task join: {server_close:?}"
+        );
+    }
+}
+
+/// An MCP client and server joined by an in-memory pipe, as the legacy
+/// subscription tests drive them.
+async fn legacy_session<H: rmcp::ClientHandler>(
+    deck: &super::Spacedeck,
+    handler: H,
+) -> (
+    RunningService<rmcp::RoleClient, H>,
+    JoinHandle<Result<QuitReason, task::JoinError>>,
+) {
     use rmcp::ServiceExt as _;
 
-    let base = scratch("legacy-unsubscribe-poison");
-    let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
     let server_deck = deck.clone();
     let (client_side, server_side) = tokio_io::duplex(1 << 16);
     let (server_read, server_write) = tokio_io::split(server_side);
@@ -108,63 +162,6 @@ async fn legacy_unsubscribe_reports_a_poisoned_watcher_registry() {
             .await
             .unwrap();
         running.waiting().await
-    });
-
-    let mut client_info = ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("watch-poison-test", "0.0.1"),
-    );
-    client_info.protocol_version = ProtocolVersion::V_2025_11_25;
-    let (client_read, client_write) = tokio_io::split(client_side);
-    let mut client = client_info
-        .serve((client_read, client_write))
-        .await
-        .unwrap();
-
-    client
-        .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
-        .await
-        .unwrap();
-    state::poison_legacy_watcher_registry(&deck);
-
-    let result = client
-        .unsubscribe(UnsubscribeRequestParams::new("spacedeck://jobs"))
-        .await;
-    let client_close = client.close().await;
-    let server_close = server.await;
-    let _ = fs::remove_dir_all(base);
-
-    let error = result.expect_err("MCP unsubscribe must report unavailable registry state");
-    let ServiceError::McpError(error) = error else {
-        panic!("unsubscribe must return a JSON-RPC error, got {error}");
-    };
-    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
-    assert_eq!(error.message, "watch state is unavailable");
-    assert_eq!(error.data, Some(serde_json::json!({"code": "internal"})));
-    assert!(client_close.is_ok(), "client close: {client_close:?}");
-    assert!(
-        matches!(&server_close, Ok(Ok(_))),
-        "server service and task join: {server_close:?}"
-    );
-}
-
-/// An MCP client and server joined by an in-memory pipe, as the legacy
-/// subscription tests drive them.
-async fn legacy_session<H: rmcp::ClientHandler>(
-    deck: &super::Spacedeck,
-    handler: H,
-) -> (RunningService<rmcp::RoleClient, H>, JoinHandle<()>) {
-    use rmcp::ServiceExt as _;
-
-    let server_deck = deck.clone();
-    let (client_side, server_side) = tokio_io::duplex(1 << 16);
-    let (server_read, server_write) = tokio_io::split(server_side);
-    let server = tokio::spawn(async move {
-        let running = server_deck
-            .serve((server_read, server_write))
-            .await
-            .unwrap();
-        let _ = running.waiting().await;
     });
     let (client_read, client_write) = tokio_io::split(client_side);
     let client = handler.serve((client_read, client_write)).await.unwrap();
@@ -179,35 +176,6 @@ fn legacy_client_info(name: &str) -> ClientConfig {
     );
     info.protocol_version = ProtocolVersion::V_2025_11_25;
     info
-}
-
-/// A subscription that cannot be registered is refused, not silently dropped:
-/// the client would otherwise wait for updates no watcher will ever send.
-#[tokio::test]
-#[allow(deprecated)]
-async fn legacy_subscribe_reports_a_poisoned_watcher_registry() {
-    let base = scratch("legacy-subscribe-poison");
-    let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
-    let (mut client, server) =
-        legacy_session(&deck, legacy_client_info("subscribe-poison-test")).await;
-    state::poison_legacy_watcher_registry(&deck);
-
-    let result = client
-        .subscribe(SubscribeRequestParams::new("spacedeck://jobs"))
-        .await;
-    let client_close = client.close().await;
-    let server_close = server.await;
-    let _ = fs::remove_dir_all(base);
-
-    let error = result.expect_err("MCP subscribe must report unavailable registry state");
-    let ServiceError::McpError(error) = error else {
-        panic!("subscribe must return a JSON-RPC error, got {error}");
-    };
-    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
-    assert_eq!(error.message, "watch state is unavailable");
-    assert_eq!(error.data, Some(serde_json::json!({"code": "internal"})));
-    assert!(client_close.is_ok(), "client close: {client_close:?}");
-    assert!(server_close.is_ok(), "server task join: {server_close:?}");
 }
 
 #[test]
@@ -457,7 +425,7 @@ async fn legacy_subscriber_continues_after_a_resource_update_is_delivered() {
     assert_eq!(updates.load(Ordering::SeqCst), 2, "watcher stayed alive");
     drop(received);
     client.close().await.unwrap();
-    server.await.unwrap();
+    server.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(base);
 }
 
@@ -528,7 +496,10 @@ async fn a_legacy_subscription_polls_its_resource_after_each_watch_interval() {
     let server_close = server.await;
     let _ = fs::remove_dir_all(base);
     assert!(client_close.is_ok(), "client close: {client_close:?}");
-    assert!(server_close.is_ok(), "server task join: {server_close:?}");
+    assert!(
+        matches!(&server_close, Ok(Ok(_))),
+        "server service and task join: {server_close:?}"
+    );
 }
 
 /// `sync_plan` is a real `rsync --dry-run`: it reports what would move and
@@ -1636,6 +1607,10 @@ fn safety_handshake_advertises_coordinated_run_support() {
         super::safety_capability()["features"]["coordinated_runs"],
         Value::Bool(true)
     );
+    assert_eq!(
+        Value::Object(super::safety_capability()),
+        serde_json::to_value(answers::capabilities()).expect("REST capability contract serializes")
+    );
 }
 
 #[test]
@@ -1649,7 +1624,7 @@ fn the_capabilities_a_client_declares_are_named_the_way_the_wire_names_them() {
     .expect("the wire shape of a client's capabilities");
     // Sorted, dotted where the capability has a shape beneath it, and
     // `sampling` absent because it was not offered. Capability recording
-    // does not enable elicitation in the plan gate.
+    // does not enable elicitation during plan confirmation.
     assert_eq!(
         super::declared_capabilities(&capabilities),
         ["elicitation", "elicitation.form", "roots"]
@@ -2911,7 +2886,7 @@ async fn matrix_resume_with_an_unanswered_host_is_unreachable() {
 }
 
 /// Explicit narrowing may exclude an unreachable immutable run
-/// candidate, but identity preflight refuses when that candidate remains
+/// candidate, but the identity check refuses when that candidate remains
 /// selected or when no narrowing was supplied. The excluded host is named
 /// in the plan because its retained jobs were not read.
 #[tokio::test]
@@ -2952,7 +2927,7 @@ async fn matrix_resume_narrowed_past_a_dead_host_proceeds() {
         plan.summary
     );
 
-    // Keeping the dead candidate in the narrowing refuses at identity preflight.
+    // Keeping the dead candidate in the narrowing makes the identity check refuse.
     let Err(error) = deck
         .resume(Parameters(super::ResumeArgs {
             run_id: Some(run_id.run_id.to_string()),
@@ -2968,7 +2943,7 @@ async fn matrix_resume_narrowed_past_a_dead_host_proceeds() {
     let data = error.data.as_ref().expect("structured error data");
     assert_eq!(data["code"], "unreachable", "{data}");
 
-    // Without narrowing, identity preflight returns the direct transport
+    // Without narrowing, the identity check returns the direct transport
     // failure rather than the aggregate retained-job read error.
     let Err(error) = deck
         .resume(Parameters(super::ResumeArgs {

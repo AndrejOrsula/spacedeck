@@ -1,9 +1,8 @@
 //! Fresh, read-only GPU recovery observations.
 //!
-//! The model in this module is available to the browser build.  The probe is
-//! system-gated because it reaches a target through the transport seam. Recovery
-//! is deliberately not part of the ordinary telemetry cache: a driver may
-//! ask for a reset between two otherwise identical samples.
+//! The model builds for browsers; probing targets requires `system`.
+//! Recovery observations bypass the telemetry cache because a driver can ask
+//! for a reset between otherwise identical samples.
 
 use serde::{Deserialize, Serialize};
 
@@ -136,9 +135,9 @@ pub struct CapacityPolicy {
 impl CapacityPolicy {
     /// Applies a recovery observation to one inventory host.
     ///
-    /// Only slots derived from a positive GPU count are gated.  An explicitly
-    /// configured slot count is an operator override, including when it is
-    /// numerically equal to the GPU count, and remains usable with a warning.
+    /// Unhealthy recovery blocks slots only when they come from a positive GPU
+    /// count. An explicit slot count remains usable with a warning, even when
+    /// it equals the GPU count.
     #[must_use]
     pub fn for_host(host: &Host, recovery: GpuRecovery) -> Self {
         let configured = host.slots;

@@ -196,7 +196,7 @@ fn oversized_workflow_launch_after_approval_is_internal_and_token_stays_spent() 
     let payload = "x".repeat(80 * 1024);
     let token = fixture.mint_token(&payload);
 
-    // JobClient probes the local target after the gate, claims the private
+    // JobClient probes the local target after approval, claims the private
     // workflow tenant lease, then rejects the rendered launch before spawn.
     let submitted = fixture.command(Some(&token), &payload);
     let retry = fixture.command(Some(&token), &payload);
@@ -433,7 +433,7 @@ fn workflow_copy_approval_is_bound_to_its_destination() {
     assert!(
         refusal["error"]
             .as_str()
-            .is_some_and(|error| error.contains("minted for a different workflow copy")),
+            .is_some_and(|error| error.contains("created for a different workflow copy")),
         "{refusal}"
     );
 }
@@ -508,7 +508,7 @@ fn workflow_copy_approval_is_bound_to_its_source_snapshot() {
     assert!(
         refusal["error"]
             .as_str()
-            .is_some_and(|error| error.contains("minted for a different workflow copy")),
+            .is_some_and(|error| error.contains("created for a different workflow copy")),
         "{refusal}"
     );
 }

@@ -40,6 +40,48 @@ class ReleaseArtifactsTests(unittest.TestCase):
     def test_accepts_two_correct_archive_checksum_pairs(self):
         self.assertEqual(check_release_artifacts.check_artifacts(self.directory), 2)
 
+    def test_empty_directory_cannot_be_verified_as_a_release(self):
+        empty = self.directory / "empty"
+        empty.mkdir()
+        with self.assertRaisesRegex(check_release_artifacts.ArtifactError, "positive"):
+            check_release_artifacts.check_artifacts(empty, expected_count=0)
+
+    def test_accepts_exact_tag_version_and_targets(self):
+        self.assertEqual(
+            check_release_artifacts.check_artifacts(self.directory, expected_version="0.2.0"),
+            2,
+        )
+
+    def test_rejects_self_consistent_archives_for_wrong_version(self):
+        self._rename_release_pair(
+            "spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz",
+            "spacedeck-0.2.1-x86_64-unknown-linux-musl.tar.gz",
+        )
+        with self.assertRaisesRegex(
+            check_release_artifacts.ArtifactError, "unexpected release archive"
+        ):
+            check_release_artifacts.check_artifacts(self.directory, expected_version="0.2.0")
+
+    def test_rejects_self_consistent_archives_for_wrong_target(self):
+        self._rename_release_pair(
+            "spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz",
+            "spacedeck-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+        )
+        with self.assertRaisesRegex(
+            check_release_artifacts.ArtifactError, "unexpected release archive"
+        ):
+            check_release_artifacts.check_artifacts(self.directory, expected_version="0.2.0")
+
+    def _rename_release_pair(self, old_name, new_name):
+        old_archive = self.directory / old_name
+        contents = old_archive.read_bytes()
+        old_archive.unlink()
+        (self.directory / f"{old_name}.sha256").unlink()
+        (self.directory / new_name).write_bytes(contents)
+        (self.directory / f"{new_name}.sha256").write_text(
+            f"{hashlib.sha256(contents).hexdigest()}  {new_name}\n", encoding="ascii"
+        )
+
     def test_accepts_single_pair_for_matrix_build_job(self):
         second = "spacedeck-0.2.0-aarch64-unknown-linux-musl.tar.gz"
         (self.archives[second]).unlink()

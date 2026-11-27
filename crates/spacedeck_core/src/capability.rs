@@ -1,25 +1,7 @@
-//! First-contact capability probing.
+//! First-contact probes of target capabilities used by job execution.
 //!
-//! The launch recipe needs things that are not POSIX. `setsid` is util-linux,
-//! absent on macOS and the BSDs. `base64 -d` is spelled `-D` on older BSD
-//! userlands. `sha256sum` is `shasum -a 256` elsewhere. `/proc` does not exist
-//! outside Linux. Assuming any of them turns a documented capability into a
-//! runtime surprise on the first host that lacks it.
-//!
-//! Two of the probes are less obvious and matter more:
-//!
-//! * **Is `$HOME` shared?** NFS-mounted home directories are the norm on
-//!   university and lab fleets — the reference inventory's own `lab[01-05]`
-//!   block is exactly that shape. A shared `$HOME` without host scoping would
-//!   collapse five machines into one slot tree and make every host declare
-//!   every other host's jobs lost.
-//!
-//! * **Will logind reap the session?** `KillUserProcesses=yes` without
-//!   lingering enabled means `setsid` does not save a job: the process does not
-//!   escape the systemd session cgroup, so every "detached" job dies at
-//!   disconnect. That is the default on RHEL-lineage and on centrally-managed
-//!   university hosts. The remedy is `loginctl enable-linger`, and the probe
-//!   reports it rather than letting jobs vanish at 2 a.m.
+//! Probes cover platform tools, shared-home identity, and session-linger
+//! behavior so launch and state handling can account for host differences.
 
 use std::collections::BTreeMap;
 
@@ -128,19 +110,13 @@ else
   eval "$__sd_script"
 fi"#;
 
-/// Why a host without `python3` is [`JobSupport::Degraded`].
+/// Why missing `python3` degrades [`JobSupport`].
 ///
-/// The process-group liveness probe that every job poll runs on the target is
-/// a `python3` one-liner; when it cannot run, the probe answers `unknown`, and
-/// an `unknown` answer is never turned into `exited` or `lost`. While a job is
-/// running, every poll therefore reports
-/// `poll_unavailable reason=process_group_liveness_unknown`. Natural
-/// completion and a graceful cancel still resolve, because the in-group
-/// controller publishes its terminal state without the probe; what never
-/// resolves is a KILL-escalated cancel, a lost controller, or a legacy record
-/// without one, all of which only end on the probe's positive `absent`.
-/// Launching is unaffected, so this is a status-truth degradation rather than
-/// a refusal.
+/// The target's process-group probe uses Python. Without it, polls report
+/// `poll_unavailable reason=process_group_liveness_unknown`; they never guess
+/// that a job exited or was lost. Natural completion and graceful cancel still
+/// resolve through the controller, but KILL-escalated cancel, lost controllers
+/// and legacy records may not. Launch remains available.
 pub const PYTHON3_LIVENESS_WARNING: &str = "no python3: the job liveness probe needs it, so \
      every poll of a running job reports process_group_liveness_unknown; natural completion \
      and a graceful cancel still resolve through the controller, but a KILL-escalated cancel, \

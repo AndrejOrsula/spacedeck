@@ -1,5 +1,5 @@
 name: Rust setup
-description: Prepare private CI paths, validate tools, install Rust, and restore its cache.
+description: Prepare private workflow folders, check tools, install Rust, and restore its cache.
 inputs:
   components:
     description: Comma-separated Rust components to install.
@@ -24,7 +24,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Prepare private CI paths
+    - name: Prepare private workflow folders
       uses: ./.github/actions/ci-environment
       with:
         suffix: ${{ inputs.suffix }}
@@ -34,22 +34,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        node_path="${SPACEDECK_VERIFY_NODE:?private Node path is missing}"
-        if [[ "$node_path" != /* || ! -f "$node_path" || ! -x "$node_path" || -L "$node_path" ]]; then
-          echo "private Node must be an absolute executable regular file, not a symlink" >&2
-          exit 1
-        fi
-        path_node="$(command -v node)"
-        if [[ "$path_node" != "$node_path" ]]; then
-          echo "PATH Node does not select SPACEDECK_VERIFY_NODE" >&2
-          exit 1
-        fi
-        private_version="$("$node_path" --version)"
-        path_version="$(node --version)"
-        if [[ ! "$private_version" =~ ^v24\.[0-9]+\.[0-9]+([+-].*)?$ || "$path_version" != "$private_version" ]]; then
-          echo "expected matching private Node 24 on PATH; found $private_version and $path_version" >&2
-          exit 1
-        fi
+        bash .github/scripts/verify-private-node.sh
         toolchain="$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' rust-toolchain.toml)"
         if [[ ! "$toolchain" =~ ^1\.[0-9]+$ ]]; then
           echo "rust-toolchain.toml must declare a numeric Rust channel" >&2

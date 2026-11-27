@@ -215,13 +215,13 @@ pub(super) fn decode_query_component(value: &str) -> String {
 /// make the next reload look like a lost login.
 pub(super) fn browser_storage_problem() -> Option<&'static str> {
     let Some(window) = web_sys::window() else {
-        return Some("browser storage is unavailable");
+        return Some("Browser storage is unavailable");
     };
     let Ok(Some(storage)) = window.local_storage() else {
-        return Some("browser storage is unavailable");
+        return Some("Browser storage is unavailable");
     };
     if storage.get_item(TOKEN_KEY).is_err() {
-        Some("browser storage refused the read")
+        Some("Browser storage could not read the saved token")
     } else {
         None
     }
@@ -239,11 +239,11 @@ pub(super) fn browser_watch_control_id() -> Result<WatchControlId, String> {
         .and_then(|window| window.document())
         .and_then(|document| document.document_element())
         .and_then(|root| root.get_attribute(WATCH_CONTROL_ATTRIBUTE))
-        .ok_or_else(|| "browser watch identity is unavailable".to_owned())?;
+        .ok_or_else(|| "Browser watch identity is unavailable".to_owned())?;
     WatchControlId::try_new(value).map_err(|error| error.to_string())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn browser_watch_control_id() -> Result<WatchControlId, String> {
-    Err("browser watch identity is unavailable".to_owned())
+    Err("Browser watch identity is unavailable".to_owned())
 }

@@ -1,50 +1,8 @@
-//! The session layer: listing and reading terminal multiplexer sessions.
+//! Read-only listing and inspection of terminal multiplexer sessions.
 //!
-//! A spacedeck *job* is detached, tracked work with a paper trail. A *session*
-//! is a person's interactive presence on a machine. They are different things
-//! and this module never confuses them: nothing here starts, kills or reshapes
-//! a session, and every operation is read-only.
-//!
-//! # The adapter, and why it is not notional
-//!
-//! The design put the session verbs behind an adapter from day one, on the grounds
-//! that the reference deployment is zellij-native while the wider audience is
-//! tmux-majority. An adapter with one implementation is a claim rather than a
-//! fact, so both are here: a host is asked what it has, and it answers for
-//! everything it has. The reference host runs zellij *and* several tmux
-//! sessions at once, which is the case a single-backend design gets wrong.
-//!
-//! No verb, no error message and no output field names a multiplexer except as
-//! data. `sessions` lists sessions; the `backend` column says where each came
-//! from.
-//!
-//! # What the design said needed 0.44, and does not
-//!
-//! Older notes recorded `dump-screen` as a zellij 0.44 feature, which is why the session layer
-//! sat unbuilt behind a version upgrade. Measured against the 0.42.1 that was
-//! installed at the time: `zellij list-sessions --no-formatting` and
-//! `zellij --session <name> action dump-screen <file>` both work, the second
-//! against a session that is not the current one. The upgrade is still worth
-//! doing for `attach` over HTTPS; it was never needed for this.
-//!
-//! # Two spellings of `dump-screen`
-//!
-//! 0.45 moved the destination from a positional argument to `--path` and made
-//! STDOUT the default. The two spellings are mutually exclusive — 0.42 rejects
-//! `--path` as an unknown argument, 0.45 rejects the positional as an
-//! `unexpected argument` — so [`peek_script`] tries the newer one first and
-//! falls back. Measured against 0.45.1 and 0.42.1 on 2026-08-31.
-//!
-//! # One honest limitation
-//!
-//! zellij's `dump-screen` dumps the *focused pane* of a session, not the whole
-//! layout. 0.45 added `--pane-id` and tmux has always had `-t`, but 0.42 has
-//! no such flag, and inventing one by sending focus commands would make a
-//! read-only verb change what the person at the keyboard is looking at. A peek
-//! is therefore "what that session is showing", which is the question an agent
-//! is usually asking anyway; naming a pane waits until 0.42 is gone. On 0.42.1,
-//! a session with no attached screen client can accept `dump-screen` without
-//! producing a file; [`peek_script`] reports that as a failed read.
+//! Sessions are interactive user state, separate from detached jobs. Listing
+//! and peeking support zellij and tmux without changing public command or error
+//! shapes. A peek reads only the focused pane. A missing capture is a failure.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -250,21 +208,11 @@ pub fn check_attach_name(backend: Backend, name: &str) -> Result<(), SessionErro
     Ok(())
 }
 
-/// The script that lists every session on a host, from every backend it has.
+/// Lists sessions from every installed backend in one exec.
 ///
-/// One exec, whatever is installed. A host with neither multiplexer answers
-/// with its clock and nothing else, which is a complete answer rather than an
-/// error — "no sessions" and "no zellij" are the same thing to a caller asking
-/// what is running.
-///
-/// tmux's fields are emitted structured, because `-F` already gives a Unix
-/// timestamp and there is nothing to guess. zellij's line is passed through
-/// verbatim for [`parse_list`] to read, because its human age format is exactly
-/// the sort of thing that should be parsed somewhere testable rather than in
-/// `sed`.
-///
-/// The session *name* is last on every line. A name containing a tab would
-/// otherwise shift every field after it; last, it can only be itself.
+/// A host without either backend returns no sessions. tmux emits structured
+/// fields and zellij output passes through to [`parse_list`]. The session name
+/// is last so tabs in it cannot shift other fields.
 #[must_use]
 pub fn list_script() -> String {
     let mut s = String::new();
@@ -286,14 +234,9 @@ pub fn list_script() -> String {
         s,
         "  zellij list-sessions --no-formatting 2>/dev/null | sed 's/^/zellij\t/' || true"
     );
-    // Who is actually attached. `list-sessions` cannot say — its `(current)`
-    // marks the session the command is running *inside*, which over SSH is
-    // never any of them, so every zellij session used to be reported as
-    // unattended. `action list-clients` answers it per session on 0.42.1, and
-    // that is the question `list_sessions` exists to answer.
-    //
-    // The loop is inside the one script rather than a call per session from
-    // here: one poll per host, whatever it has to ask locally.
+    // `list-sessions` marks the session running the command, not an attached
+    // client. `action list-clients` reports attachment per session. Keep the
+    // loop in this script to poll each host once.
     let _ = writeln!(
         s,
         "  zellij list-sessions --no-formatting 2>/dev/null | while IFS= read -r SD_S; do"
@@ -521,15 +464,11 @@ fn is_numeric_tmux_name(name: &str) -> bool {
     })
 }
 
-/// Resolves a numeric-looking tmux name to the ID of the session with that
-/// exact name.
+/// Resolves a numeric-looking tmux name to the ID of the exact matching session.
 ///
-/// The delimiter is safe for this helper because [`is_numeric_tmux_name`]
-/// admits only `$` and ASCII digits. An absent name produces no ID; callers
-/// check that before handing the result to tmux, so an arbitrary session whose
-/// name happens to resemble a sentinel cannot become a fallback target. The
-/// name is an `awk -v` value, never source, so even the shell-significant
-/// dollar remains literal all the way through the lookup.
+/// [`is_numeric_tmux_name`] restricts names to `$` and ASCII digits, making
+/// the delimiter unambiguous. Missing names produce no ID. The name is passed
+/// as an `awk -v` value, never as source.
 fn tmux_numeric_name_id(name: &str) -> String {
     let name = login_shell_word(name);
     format!(
@@ -551,17 +490,10 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
     let mut s = String::new();
     match backend {
         Backend::Tmux => {
-            // `-p` prints to stdout; nothing is attached and no state changes.
-            //
-            // The target is `=<name>:`, quoted as one sh word (this script runs
-            // under the wire's `sh`, not the login shell, so `sh_quote` is the
-            // right quoting). A bare name is a prefix match, so `my` would read
-            // `mysession`'s pane — the same trap `attach_command` avoids with
-            // `=`. `capture-pane` takes a *pane* target, though, and tmux does
-            // not accept a bare `=<name>` there (`can't find pane`); the
-            // trailing `:` makes it a session with its current window and
-            // active pane. tmux does not allow `:` or `.` in a session name, so
-            // the separator cannot collide with one.
+            // `-p` writes to stdout without attaching or changing state. This
+            // script runs under wire `sh`, so use `sh_quote`. `=<name>:` gives
+            // `capture-pane` an exact session target and its active pane. The
+            // `:` is not allowed in session names.
             if is_numeric_tmux_name(name) {
                 let lookup = tmux_numeric_name_id(name);
                 let missing = login_shell_word(&format!("no tmux session named {name}"));
@@ -581,26 +513,14 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
     s
 }
 
-/// Appends the failure-aware tmux pane read for one already-quoted target.
+/// Appends a failure-aware tmux pane read for one already-quoted target.
 ///
-/// A failed read must not look like an empty pane. The obvious
-/// `capture-pane | tail | base64 | tr` reports only `tr`'s status, and `sh` has
-/// no `pipefail`, so a session that vanished between the listing and the read
-/// used to arrive as `data=` with nothing after it — a valid, empty pane. Each
-/// stage therefore runs as its own command substitution, whose status is that
-/// stage's own, and the `data=` record is printed only after all of them have
-/// succeeded.
-///
-/// A missing session or a failed capture exits 1 with tmux's own diagnostic on
-/// stderr, which the client already reports as a failed remote read with its
-/// host; an encoding stage that fails exits 70, as the zellij recipe does.
-///
-/// Command substitution strips trailing newlines, and blank lines at the bottom
-/// of a pane are part of what `tail` selects, so each captured value carries an
-/// `x` sentinel that is removed afterwards. The base64 stages need no sentinel:
-/// their newlines are line wrapping, not data, and `tr` removes them anyway.
-/// Shell variables cannot hold NUL bytes, which `capture-pane -p` does not
-/// emit.
+/// Each pipeline stage runs in its own command substitution because wire `sh`
+/// has no `pipefail`. The `data=` record is emitted only after every stage
+/// succeeds, so a vanished session cannot look like an empty pane.
+/// Capture failures retain tmux's diagnostic and exit 1. Encoding failures
+/// exit 70. Sentinels preserve trailing newlines across command substitution.
+/// Base64 line wraps are removed, and `capture-pane -p` emits no NUL bytes.
 fn tmux_capture_script(s: &mut String, name: &str, target: &str, lines: u32) {
     let failed = render::sh_quote(&format!("tmux could not read the pane of session {name}"));
     let _ = writeln!(s, "tmux has-session -t {target} || exit 1");
@@ -621,11 +541,9 @@ fn tmux_capture_script(s: &mut String, name: &str, target: &str, lines: u32) {
 
 /// Appends the private, failure-aware zellij pane-read recipe.
 fn zellij_peek_script(s: &mut String, quoted: &str, lines: u32) {
-    // zellij dumps to a file rather than to stdout. Keep the directory private
-    // and own it exclusively so an absent dump cannot be confused with a
-    // produced empty one. Intermediates use umask 077; the backend-created
-    // dump is normalized to mode 0600. Files are removed individually, so
-    // cleanup cannot recurse outside this read.
+    // zellij dumps to a file. Use a private, exclusively owned directory so a
+    // missing dump differs from an empty one. Intermediates use umask 077 and
+    // the backend dump is set to 0600. Remove files individually.
     let _ = writeln!(s, "umask 077 || exit 70");
     let _ = writeln!(s, "SD_D=");
     let _ = writeln!(s, "SD_T=");
@@ -683,11 +601,9 @@ fn zellij_peek_script(s: &mut String, quoted: &str, lines: u32) {
     let _ = writeln!(s, "SD_E=\"$SD_D/encoded\"");
     let _ = writeln!(s, "SD_B=\"$SD_D/base64\"");
     let _ = writeln!(s, "[ ! -e \"$SD_T\" ] && [ ! -L \"$SD_T\" ] || exit 70");
-    // 0.45 renamed the destination to `--path` and made STDOUT the default;
-    // 0.42 takes it positionally and refuses to run without it. Neither
-    // spelling is accepted by the other version, and a fleet has both, so both
-    // are tried in that order — newest first, because the older form is the
-    // one that will disappear.
+    // zellij 0.45 uses `--path` and defaults to stdout. Version 0.42 requires a
+    // positional destination. The versions reject each other's form, so try
+    // the newer spelling first.
     let _ = writeln!(
         s,
         "if zellij --session={quoted} action dump-screen --path \"$SD_T\" >/dev/null 2>&1; then :; else"
@@ -744,37 +660,19 @@ pub fn parse_peek(stdout: &str, host: &str) -> Result<Vec<u8>, SessionError> {
         })
 }
 
-/// Quotes one word so that every shell a fleet account is likely to log in
-/// with reads it back as exactly that word.
+/// Quotes one word for the target account's login shell.
 ///
-/// ssh does not pass argv to the target. It joins every word after the
-/// address with spaces and hands the string to the account's login shell as
-/// `$SHELL -c <string>`, so what arrives is re-parsed by whatever that
-/// shell is — sh, bash, dash, zsh, or fish on a surprising number of personal
-/// accounts. [`crate::render::sh_quote`] is right for `sh` and is what the
-/// generated job scripts use, because those are always run by `sh`. It is not
-/// right here: fish honours `\\` and `\'` *inside* single quotes, so
-/// `'a\\b'` is `a\b` in fish and a name ending in a backslash would escape the
-/// closing quote and leave the string unterminated.
+/// ssh joins remote argv words with spaces and the login shell reparses them.
+/// Generated scripts use [`crate::render::sh_quote`] because they run under
+/// `sh`. This path must also support bash, dash, zsh, fish, tcsh and csh.
+/// In particular, fish treats `\\` and `\'` specially inside single quotes.
 ///
-/// The rule used instead is the intersection of the two grammars. Every byte
-/// other than `'` and `\` is emitted inside a single-quoted run, where sh,
-/// bash, dash, zsh and fish all take it literally — spaces, `;`, `$`, `"`,
-/// backquotes, globs, braces, `~` and `%` included. A `'` or a `\` is emitted
-/// *outside* any quoted run as `\'` or `\\`, which every one of those shells
-/// reads as that single literal character. Runs are never left empty, so no
-/// two quotes are ever adjacent and zsh's `RC_QUOTES` (where `''` inside a
-/// quoted run means a quote) cannot apply. tcsh and csh read the same result
-/// the same way when non-interactive, which is how ssh runs them.
-///
-/// Shells whose single quotes are not literal strings at all — nushell,
-/// elvish, `PowerShell`, `cmd.exe` — are not covered; no single encoding
-/// satisfies them and POSIX shells together, and ssh gives the client no way
-/// to learn which one the target account uses.
-///
-/// Control characters need no special case: inside a single-quoted run a
-/// newline or a tab is literal in every shell above, and [`check_name`]
-/// refuses them before a caller-typed name gets this far anyway.
+/// Bytes other than `'` and `\` go inside single-quoted runs. Those two bytes
+/// are emitted outside runs as `\'` and `\\`. Runs are nonempty, avoiding
+/// adjacent quotes and zsh `RC_QUOTES`. This covers the listed shells when
+/// non-interactive, but not nushell, elvish, `PowerShell` or `cmd.exe`. SSH
+/// provides no way to discover the target shell. Control characters are
+/// literal in these runs, and [`check_name`] rejects them in caller names.
 #[must_use]
 fn login_shell_word(word: &str) -> String {
     let mut out = String::with_capacity(word.len() + 2);
@@ -805,29 +703,15 @@ fn login_shell_word(word: &str) -> String {
     out
 }
 
-/// The command a person would run to attach, printed rather than performed.
+/// Prints the command a person can use to attach.
 ///
-/// Attaching hands a terminal to an interactive client, which is the one thing
-/// spacedeck does not own end to end. Printing the exact line is the
-/// honest form: it works whether or not this process has a terminal, it can be
-/// copied, and it does not pretend that a fleet tool can multiplex a TTY it was
-/// never given.
-/// `user` states the login name when `ssh` would not pick the same one on its
-/// own. spacedeck connects as `defaults.user` when `~/.ssh/config` names none,
-/// and a printed `ssh -t <addr>` would then log in as whoever is running the
-/// command — a different account, whose `$HOME` holds none of the sessions that
-/// were just listed. The line is meant to be pasted, so it has to reach the
-/// same machine as the same person.
-///
-/// Everything after the address is **one** argv element holding the whole
-/// multiplexer command, with the session name quoted by the login-shell rule
-/// described on `login_shell_word`. ssh joins the words after the
-/// address with spaces and the target's login shell splits them again, so
-/// passing the name as its own raw element attached `my run` to `my` and ran
-/// the second half of `x;echo INJECTED` as a command. The element is exactly
-/// what `ssh` should receive when spawned without a local shell (`attach
-/// --exec`, the cockpit); a line printed for pasting additionally goes through
-/// [`attach_display`].
+/// Attaching needs an interactive terminal, so spacedeck prints a command
+/// instead of taking ownership of the TTY. It includes the resolved user so
+/// the pasted command reaches the same account, and preserves the alias for
+/// OpenSSH `Host` rules. Everything after the address is one argv element.
+/// SSH joins remote words and the login shell reparses them. The session name is
+/// quoted for the login shell. `attach --exec` uses this argv directly.
+/// Pasted output also passes through [`attach_display`].
 ///
 /// # Errors
 ///
@@ -854,19 +738,12 @@ pub fn attach_command(
     argv.push("--".to_owned());
     argv.push(addr.to_owned());
     argv.push(match backend {
-        // tmux spells the target with `-t`, and a bare target is a search, not
-        // a name: `-t my` attaches to `mysession` when that is the only prefix
-        // match, `-t 'fo*'` is an fnmatch pattern, and a session literally
-        // named `=foo` is read as the exact-match request for `foo`. A leading
-        // `=` asks for an exact session name (tmux 2.1 and later), and tmux
-        // strips exactly one, so `==foo` names `=foo`. The `=` goes inside the
-        // quoted word so a login shell never sees it bare (zsh expands `=cmd`).
+        // Bare tmux targets allow prefix and glob matches. Prefix `=` for an
+        // exact name. Quote it because zsh expands bare `=cmd`. Tmux strips one
+        // `=`, so `==foo` names `=foo`.
         //
-        // tmux 3.2a resolves a target of the form `$<n>` as a session ID before
-        // any name lookup, with or without `=`, so a session named `$0` would
-        // otherwise attach to the session whose ID is `$0`. Resolve that exact
-        // name first and hand tmux the resulting ID; ordinary names keep the
-        // simple exact-target form above.
+        // tmux 3.2a treats `$<n>` as an ID even with `=`, so resolve that exact
+        // name first and pass its session ID. Other names use the exact target.
         Backend::Tmux if is_numeric_tmux_name(session) => {
             let lookup = tmux_numeric_name_id(session);
             let missing = login_shell_word(&format!("no tmux session named {session}"));
@@ -891,25 +768,15 @@ pub fn attach_command(
     Ok(argv)
 }
 
-/// Builds the argv for handing a local terminal to a multiplexer.
+/// Builds argv for handing a local terminal to a multiplexer.
 ///
-/// A local host must be handed `tmux` or `zellij` directly: constructing an
-/// `ssh` command for it would route an inventory alias back through the network
-/// and could attach a different account's session. Ordinary tmux names use the
-/// exact-name target form. A tmux name shaped like `$<n>` needs one bounded
-/// lookup through [`crate::transport::Transport`] first, because tmux treats
-/// that spelling as a numeric session ID even when it is prefixed with `=`.
-/// zellij takes the literal name as its positional argument and needs no
-/// lookup.
-///
-/// Numeric-name lookup has a fixed ten-second deadline; the lookup is a
-/// read-only `tmux list-sessions`, so an elapsed deadline is the retryable
-/// [`crate::transport::TransportError::ReadTimedOut`]. The lookup is
-/// deliberately done through the transport rather than by
-/// spawning a local command here. This keeps local and SSH session listings on
-/// the same target and leaves connection, timeout and failure classification at
-/// the transport seam. The returned vector is suitable for a direct
-/// `Command::exec`/`Command::status` handoff; it contains no shell wrapper.
+/// Local hosts invoke `tmux` or `zellij` directly. Ordinary tmux names use an
+/// exact target. `$<n>` names need a bounded read-only lookup through
+/// [`crate::transport::Transport`] because tmux treats them as IDs even with
+/// `=`. zellij takes the literal name positionally. Lookup has a ten-second
+/// deadline and returns retryable [`crate::transport::TransportError::ReadTimedOut`].
+/// The result has no shell wrapper and can be passed to `Command::exec` or
+/// `Command::status`.
 ///
 /// # Errors
 ///
@@ -1022,15 +889,11 @@ async fn numeric_tmux_session_id(
     Ok(id.to_owned())
 }
 
-/// Renders an attach argv as one line a person can paste into their own shell.
+/// Renders attach argv as a line for the user's shell.
 ///
-/// [`crate::render::sh_display`] is the plan-line renderer and assumes `sh`.
-/// An attach line is pasted into whatever interactive shell the person uses,
-/// and the remote command element of [`attach_command`] contains quotes and,
-/// for some names, backslashes — exactly the bytes where fish and sh disagree.
-/// So each element that is not a plain word is quoted with the same
-/// login-shell rule the remote element itself uses, and the line reproduces
-/// the argv in sh, bash, dash, zsh and fish alike.
+/// Unlike the `sh`-only plan renderer, this line must preserve argv in sh,
+/// bash, dash, zsh and fish. It uses the same login-shell quoting rule as the
+/// remote command element.
 #[must_use]
 pub fn attach_display<S: AsRef<str>>(argv: &[S]) -> String {
     argv.iter()

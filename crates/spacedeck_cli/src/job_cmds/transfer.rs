@@ -804,7 +804,7 @@ async fn run_profile_with_cancel(
 
     // A source that is not there is separated from a transfer that went wrong.
     // It is only a fault when it is *every* host, which is what a mistyped
-    // path in the profile looks like and what a fleet that has simply not run
+    // path in the profile looks like and what a fleet that has not run
     // the workload yet does not.
     let absent = outcomes.iter().filter(|o| o.source_absent()).count();
     let all_absent = sync::every_source_absent(&outcomes);

@@ -1,13 +1,13 @@
-//! Generates target-side scripts to start, observe and stop jobs.
+//! Builds target-side scripts to start, observe, and stop jobs.
 //!
-//! The generator contacts no hosts. It writes an environment payload through
-//! stdin and two scripts to the job directory, then starts a detached
-//! supervisor. The supervisor runs the payload in a separate session, records
-//! its terminal status and releases slot leases after the payload ends.
+//! It writes an environment payload through stdin and two scripts to the job
+//! directory, then starts a detached supervisor. The supervisor runs the
+//! payload in a separate session, records its final status, and releases slot
+//! leases when the payload ends.
 //!
-//! Separate sessions let the supervisor survive payload cancellation and
-//! record cleanup. Script files keep shell quoting centralized in
-//! [`crate::render::sh_quote`] and make the target recipe inspectable.
+//! A separate session lets the supervisor finish cleanup after payload
+//! cancellation. [`crate::render::sh_quote`] centralizes shell quoting, and
+//! the saved scripts make the target commands inspectable.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -295,7 +295,7 @@ impl From<RenderError> for LaunchError {
 pub fn env_payload(env: &BTreeMap<String, String>) -> Result<Vec<u8>, LaunchError> {
     let mut out = Vec::new();
     for (name, value) in env {
-        if !is_portable_env_name(name) {
+        if !render::is_portable_env_name(name) {
             return Err(LaunchError::InvalidEnvName { name: name.clone() });
         }
         if value.contains('\0') {
@@ -311,15 +311,6 @@ pub fn env_payload(env: &BTreeMap<String, String>) -> Result<Vec<u8>, LaunchErro
         out.push(0);
     }
     Ok(out)
-}
-
-fn is_portable_env_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Renders the launch script and its stdin payload.
@@ -513,21 +504,11 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "SD_SUPERVISOR_PID=$!");
     let _ = writeln!(s, "SD_HANDOFF=yes");
     let _ = writeln!(s, "trap - 0");
-    // The readiness markers are created by the launch-owned controller. A
-    // bounded wait makes the returned id mean the new protocol is observable
-    // even when a loaded target delays shell scheduling; a timeout with a
-    // process-group marker leaves the active record and leases in place for
-    // reconciliation. Only a supervisor that is provably gone before
-    // publishing either process marker is a failed handoff.
-    //
-    // The bound is about five seconds: one second of 10 ms polls for the
-    // ordinary case, then 100 ms polls. A one-second bound was routinely
-    // missed on a busy target (a training host with every core taken), and
-    // each miss is an indeterminate launch the operator must reconcile by
-    // hand for a job that started a moment later. The markers are read with
-    // the `read` builtin rather than `$(cat …)`: two forks per poll were most
-    // of the cost of a poll, and forks are exactly what a loaded host is slow
-    // at.
+    // Wait briefly for the launch-owned controller's readiness markers. A
+    // timeout with a process-group marker retains the active record and leases
+    // for reconciliation; only a supervisor proved gone before either marker
+    // appears is a failed handoff. Poll quickly at first, then more slowly, and
+    // use `read` rather than forking `cat` on a loaded target.
     let _ = writeln!(s, "SD_READY_I=0");
     let _ = writeln!(s, "SD_READY_VALUE=");
     let _ = writeln!(s, "SD_CONTROLLER_VALUE=");
@@ -906,19 +887,10 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
         render::sh_quote(&render::controller_script())
     );
     append_lifecycle_event(&mut s, "payload_started");
-    // The env file is data, never code. `export \"$k=$v\"` does not re-scan the
-    // value, so a `$(...)` inside one cannot execute; sourcing the file would
-    // have executed it, re-opening the injection hole the argv rule closes.
-    // The inventory's `path`, set *before* the env file is read, so a job that
-    // sets `PATH` in its own environment simply overwrites it on the next line
-    // — the inventory says what a host's tools need, and a manifest saying
-    // otherwise is the narrower statement.
-    //
-    // Jobs run under `sh -c`, which sources no rc file, so without this a
-    // payload inherits whatever `PATH` sshd handed the login shell. On a host
-    // whose tools live in `~/.cargo/bin` that is the difference between a job
-    // running and a job reporting `command not found`. The key was in the
-    // inventory schema from the start and read by nothing.
+    // Treat env entries as data. Expansion in `export` does not execute
+    // substitutions, unlike sourcing the file. Set inventory PATH first so
+    // the manifest's own PATH can override it. Jobs use `sh -c` without rc
+    // files, so this supplies tools needed by the host.
     if let Some(path) = &spec.path {
         let _ = writeln!(s, "export PATH={}", render::sh_quote(path));
     }
@@ -928,14 +900,8 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
         let _ = writeln!(s, "{}", memory_backend_selection());
     }
     let _ = writeln!(s, "if [ -s \"$SD_DIR/env\" ]; then");
-    // Read the whole record and split it here, rather than letting `read` do it
-    // with `IFS='='`. Field splitting drops a single trailing delimiter, and a
-    // base64 value ends in `=` whenever its input length is not a multiple of
-    // three — so `IFS='='` silently ate the padding of most values. GNU
-    // `base64 -d` happens to emit the decoded bytes anyway before complaining,
-    // which is why this survived a passing test suite; a decoder that buffers
-    // and fails cleanly would have turned every such value into the empty
-    // string, secrets included. `IFS=` leaves the line exactly as it was.
+    // Split at the first `=` ourselves. `read` with `IFS='='` drops trailing
+    // delimiters, including base64 padding, so values would be corrupted.
     let _ = writeln!(s, "  while IFS= read -r SD_REC; do");
     let _ = writeln!(s, "    case \"$SD_REC\" in *=*) : ;; *) continue ;; esac");
     let _ = writeln!(s, "    SD_K=\"${{SD_REC%%=*}}\"");
@@ -1213,27 +1179,13 @@ fn supervisor_script(spec: &LaunchSpec) -> String {
     s
 }
 
-/// The drain wait: the supervisor stays put until the job's group is proved
-/// empty. Expects `SD_PG` and `SD_DIR` to be set.
-///
-/// Emptiness is proved by the launch-owned controller, which lives inside the
-/// group and publishes `drained`, `terminated` or `killed` only after it has
-/// found no other member; it exits last, so its terminal state means
-/// the group holds at most the controller itself. The numeric probe is
-/// consulted as well, but only its positive `absent` ends the wait: a pgid
-/// cannot be recycled while its group is non-empty, so `absent` is true of
-/// this job whoever held the number in between. `alive` is not proof of
-/// anything once the controller is gone — a same-boot stranger in a recycled
-/// group satisfies it — and `unknown` is no evidence at all; both keep the
-/// job `running` and its leases held. Legacy records with no controller can
-/// only ever end on `absent`.
-///
-/// The old `while kill -0 -"$SD_PG"` loop is exactly what the design forbids: it
-/// waited on the stranger and released on `EPERM`.
-///
-/// A removed job directory ends the wait without a verdict: there is nothing
-/// left to write into, and a supervisor that stayed would be one orphan per
-/// pruned-under-it job. The log watcher, if any, is taken along.
+/// Waits until the job's process group is proved empty. Expects
+/// `SD_PG` and `SD_DIR`. The launch-owned controller publishes terminal state
+/// only after finding no other group member, then exits last. Only a
+/// positive `absent` probe ends the wait; `alive` may describe a recycled group,
+/// and `unknown` proves nothing, so both retain `running` status and leases.
+/// Legacy jobs also require `absent`. If pruning removes the directory, the
+/// supervisor and log watcher exit without writing further state.
 fn write_supervisor_drain(s: &mut String, has_watcher: bool) {
     // `0` is the caller's own group to `killpg`; the same guard the poll uses
     // keeps the probe from ever answering for the supervisor itself.
@@ -1452,30 +1404,11 @@ fn write_log_watcher(s: &mut String, cap_bytes: u64) {
     );
     let _ = writeln!(s, "      SD_SZ=$(wc -c <\"$SD_F\" 2>/dev/null || echo 0)");
     let _ = writeln!(s, "      [ \"$SD_SZ\" -gt \"$SD_CAP\" ] || continue");
-    // The generation is bumped *before* the truncation, not after. A follower
-    // reads it to learn that its byte offset is stale instead of reading
-    // garbage from the middle of a line — and while the bump came last,
-    // there was a window in which the file had already been rewritten and the
-    // generation still said what it said before: a reader landing there got new
-    // bytes at an old offset with nothing to tell it so, which is the exact
-    // failure the log generation exists to prevent. Bumping first leaves the opposite window,
-    // a generation ahead of a file not yet trimmed, and a reader that took the
-    // old head there would label it with the new generation and then resume
-    // inside the trimmed file. `log_trimming` covers that window: it exists
-    // from before the bump until the bytes are in place, readers wait it out,
-    // and a reader whose generation moved during its read discards the read.
-    // The kept tail is copied out before the marker, so the marked window is
-    // the bump and the in-place rewrite only, short however large the log;
-    // readers bound their wait, and a read during the rewrite sees a prefix
-    // of the trimmed file, which the new generation describes correctly.
-    //
-    // Truncation is in place, with `cat >`, and never a rename: the payload
-    // holds an append descriptor on this inode, and moving the file aside would
-    // leave it writing to an unlinked one — the log would appear to stop dead
-    // while the disk kept filling. What that costs is bounded and worth stating:
-    // whatever the payload writes between `tail -c` and `cat >` is lost, which
-    // is at most one trim's worth of a log already past its cap. Reordering the
-    // generation does not fix that half and is not meant to.
+    // Publish the generation before truncation so followers detect stale
+    // offsets. `log_trimming` spans the bump and rewrite; readers wait for it
+    // or discard reads whose generation changed. Rewrite in place: the payload
+    // may hold an append descriptor, and rename would strand writes on an
+    // unlinked inode. At most one trim's worth of concurrent output can be lost.
     let _ = writeln!(
         s,
         "      tail -c \"$((SD_CAP / 2))\" \"$SD_F\" >\"$SD_F.trim\" 2>/dev/null \\"
@@ -1626,16 +1559,10 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         s,
         "  SD_KEY_RAW=$(cat \"$SD_D/start_key\" 2>/dev/null || echo '')"
     );
-    // Liveness is a property of the *group*, not of the leader. A
-    // `train.sh` ending in `tensorboard --logdir . &` outlives its leader, and
-    // the leader-keyed check freed the slot while the GPU was busy and then
-    // refused to signal the survivor, making it uncancellable.
-    // Keep the probe result separate from the wire booleans. The old shell
-    // check made every malformed marker and every EPERM look like `no`, which
-    // let reconcile call a live job lost and let the scheduler reclaim it.
-    // Both markers are validated here and probed together below: one
-    // interpreter start per row rather than two, which a poll over every
-    // retained job (`PollScope::All`) pays once per directory.
+    // Liveness belongs to the process group, which can outlive its leader.
+    // Keep malformed markers and probe errors distinct from `no`. Otherwise,
+    // reconcile could mark a live job lost and reclaim its slot. Validate both
+    // markers and probe them together, once per row.
     let _ = writeln!(s, "  SD_PG=");
     let _ = writeln!(s, "  SD_PG_VALID=no");
     let _ = writeln!(s, "  SD_GROUP_RESULT=missing");
@@ -1684,22 +1611,12 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         ("SD_SUPERVISOR_RESULT", "SD_SP", "SD_SP_VALID"),
         "  ",
     );
-    // The status is read *last*, and the order is the whole point.
-    //
-    // Reading it first meant the two halves of the answer came from different
-    // moments. Under load — a loaded host, a slow link, a busy poller — the
-    // status could be read as `running`, the job could then finish, and the
-    // liveness checks a moment later would find the group gone and the
-    // supervisor gone. That triple is precisely the definition of `lost`, so a
-    // job that had exited cleanly was reported as vanished. `lost` is terminal,
-    // so a client believed it and stopped looking: the exit code was thrown
-    // away and the drain loop counted a success as a disappearance.
-    //
-    // Last is safe in a way first is not, because a status only moves forwards.
-    // A status read *after* the liveness checks may be newer than they are, and
-    // a newer status is either the same or terminal — and a terminal status is
-    // authoritative, which is the first thing `reconcile` checks. There is no
-    // ordering in which reading it later gives a worse answer.
+    // Read status last. If read first, a job could finish before the liveness
+    // probes, producing `running` plus an absent group and supervisor. That
+    // combination means `lost`, which is terminal and would hide a clean exit.
+    // Status only moves forward, so a later read can be newer than liveness.
+    // Terminal status is authoritative to `reconcile` and cannot worsen the
+    // result.
     let _ = writeln!(
         s,
         "  SD_ST=$(cat \"$SD_D/status\" 2>/dev/null || echo launching)"
@@ -2626,26 +2543,17 @@ pub fn occupancy_script(state_root: &StateRoot) -> String {
 
 /// Removes finished job directories older than `days`.
 ///
-/// The architecture says "job dirs older than a retention window are garbage-collected on
-/// next contact", and nothing collected anything. Two consequences, and the
-/// second is the one that matters: a host accumulates every job directory it
-/// has ever run, each holding logs capped at 256 MiB — and each holding the
-/// mode-0600 `env` file, so a forwarded `WANDB_API_KEY` sits at rest on every
-/// target indefinitely. The architecture's own caveat bounds that exposure by "the retention
-/// window", which did not exist.
-///
-/// Three guards, because this deletes things:
+/// Retention limits accumulated logs and stored environment values. Three
+/// guards make deletion safe.
 ///
 /// * **Only directories the supervisor marked `ended`.** That file is written
 ///   in the epilogue, after the payload's process group has drained, so its
 ///   presence means the job is over — not merely that its status looks
 ///   terminal to a reader.
-/// * **Never anything in the active index.** A belt-and-braces second check:
-///   an active entry and a missing `ended` should coincide, and if they ever
-///   disagree the safe reading is "still running".
-/// * **Age from `find -mtime`, in whole days.** `-mtime` is POSIX; `-mmin` is
-///   not, and `stat`'s format flags differ between GNU and BSD — this module
-///   avoids both elsewhere and avoids them here.
+/// * **Never anything in the active index.** Disagreement with `ended` means
+///   treat the job as still running.
+/// * **Use `find -mtime` for age in whole days.** It is POSIX. `-mmin` and
+///   `stat` format flags are not portable.
 #[must_use]
 pub fn prune_script(state_root: &StateRoot, days: u32) -> String {
     let mut s = String::new();

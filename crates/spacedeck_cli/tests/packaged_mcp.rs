@@ -63,7 +63,7 @@ const READONLY_HTTP_CASES: [&str; 4] = [
 const FULL_HTTP_CASES: [&str; 11] = FULL_STDIO_CASES;
 const TOKEN: &str = "packaged-mcp-full-grant-fixture-token";
 const READONLY_TOKEN: &str = "packaged-mcp-readonly-fixture-token";
-// An upper bound per SDK call; a submit took over 45 s on a loaded gate host.
+// An upper bound per SDK call; submit took over 45 s on a loaded CI host.
 const CASE_TIMEOUT: Duration = Duration::from_secs(120);
 static FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 static TRANSCRIPT: Mutex<Vec<Value>> = Mutex::new(Vec::new());

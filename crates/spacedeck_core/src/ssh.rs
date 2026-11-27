@@ -1,27 +1,12 @@
-//! The russh-backed transport, and the `~/.ssh/config` resolution it needs.
+//! Native russh transport and `~/.ssh/config` resolution.
 //!
-//! spacedeck speaks SSH natively rather than shelling out to `ssh`, so
-//! it has to answer for itself the questions OpenSSH would have answered from
-//! its configuration file: what host name does this alias mean, as which user,
-//! on which port, with which key.
+//! Resolves aliases, users, ports and keys without invoking `ssh`. One
+//! `ProxyJump` hop uses a bastion `direct-tcpip` channel. Chained jumps and
+//! `ProxyCommand` are refused rather than bypassed.
 //!
-//! `ProxyJump` is honoured for a single hop: the bastion's session carries a
-//! `direct-tcpip` channel, and the target's SSH handshake happens inside it, so
-//! the bastion never sees the credentials used on the far side. One bastion
-//! connection serves every host behind it. Chained jumps are refused rather
-//! than half-implemented. `ProxyCommand` is not honoured: russh cannot use a
-//! local command as its transport, so an alias whose first obtained proxy
-//! setting is a command other than `none` is unresolved and refused, never
-//! connected to directly around the tunnel it names.
-//!
-//! Two honest limits, stated here rather than discovered later:
-//!
-//! * Only the side-effect-free `Match all` and `Match host` predicates are
-//!   evaluated. `Match exec` and the other local or canonical predicates are
-//!   recorded as unresolved; they are never run or guessed at.
-//! * Connection reuse is per client process, and a short-lived CLI call gets
-//!   none. A persistent multiplexer would be a daemon, which is barred, and
-//!   russh cannot attach to OpenSSH's `ControlMaster` sockets.
+//! Only side-effect-free `Match all` and `Match host` predicates are evaluated.
+//! Connections are reused within one client process, without a daemon or
+//! `ControlMaster` attachment.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -203,13 +188,10 @@ struct Source {
 
 /// A `ProxyCommand` obtained by one block or the top-level section.
 ///
-/// russh cannot run a local command as its transport, so a command that wins
-/// the first-obtained-value contest makes the alias unresolved rather than
-/// becoming a direct connection that bypasses the operator's tunnel. It is
-/// kept even when the value is `none`, because OpenSSH treats `ProxyJump` and
-/// `ProxyCommand` as one slot: whichever is obtained first makes the other
-/// inert, and a `ProxyCommand none` therefore cancels a later `ProxyJump` too.
-/// The command text itself is not retained or echoed.
+/// russh cannot run local transport commands. Retaining even `none` matters.
+/// OpenSSH treats `ProxyJump` and `ProxyCommand` as one first-obtained slot,
+/// so a winning command makes the alias unresolved rather than bypassing its
+/// tunnel. The command text is not retained or echoed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProxyCommand {
     none: bool,
@@ -602,13 +584,9 @@ impl SshConfigFile {
 
     /// Reads a configuration file, skipping any include that cannot be read.
     ///
-    /// For listing what a file defines — proposing an inventory, checking an
-    /// alias — rather than for connecting. A missing, unreadable or cyclic
-    /// include, or one past a bound, is recorded in [`Self::diagnostics`] and
-    /// the load continues with the next directive, so one bad `Include` no
-    /// longer hides the hosts every other file defines. The bounds still apply
-    /// to what is read. A caller opening a connection should use
-    /// [`Self::load_result`], which refuses instead.
+    /// For inspection, not connections. Missing, unreadable, cyclic or
+    /// over-bound includes are recorded in [`Self::diagnostics`], then loading
+    /// continues. Connections should use [`Self::load_result`], which refuses.
     ///
     /// # Errors
     ///
@@ -1772,17 +1750,11 @@ fn home_dir() -> Option<PathBuf> {
     paths::home()
 }
 
-/// The client configuration file spacedeck resolves aliases from.
+/// The `$HOME`-rooted client configuration file spacedeck resolves aliases from.
 ///
-/// Rooted at `$HOME`, which is what spacedeck reads everywhere else. OpenSSH
-/// roots the same path at the *passwd* home instead, so on a machine where the
-/// two differ this file and the one `ssh` reads are not the same file — and
-/// `sync` is the one verb that goes through `ssh` rather than through this
-/// parser (the stated exception). Public so a diagnostic can name the file
-/// rather than say "your ssh config" and leave the reader to guess which one.
-///
-/// `None` when `$HOME` is not an absolute path: there is then no user
-/// configuration, never one relative to the working directory.
+/// OpenSSH uses the passwd home instead, so the files can differ. `sync` is the
+/// exception that invokes OpenSSH. `None` when `$HOME` is not absolute,
+/// never a path relative to the working directory.
 #[must_use]
 pub fn user_config_path() -> Option<PathBuf> {
     home_dir().map(|home| home.join(".ssh/config"))
@@ -1993,14 +1965,10 @@ struct Timeout {
     error: TransportError,
 }
 
-/// A failure to connect, carrying whether it was a timeout.
+/// A connection failure, including whether it timed out.
 ///
-/// Private to the transport. [`SshTransport::session`] has to know whether a
-/// verdict is worth remembering, and "did this cost a wait" is known exactly
-/// where the error is constructed. The alternative — reading it back out of the
-/// message — would make the memo depend on the wording of a sentence written
-/// for a human, which is the sort of coupling that survives until somebody
-/// improves the sentence.
+/// [`SshTransport::session`] uses this typed distinction for timeout memoization.
+/// It does not infer the classification from human-readable error text.
 struct ConnectFailure {
     error: TransportError,
     timed_out: bool,
@@ -2046,49 +2014,20 @@ pub struct SshTransport {
     /// forget can tell that one arrived while it waited for the cell.
     session_stores: std_sync::Mutex<HashMap<String, u64>>,
     connections_opened: AtomicUsize,
-    /// Hosts that ran out of time, and when they were last asked.
+    /// Hosts that timed out and when they were last asked.
     ///
-    /// A command is several sweeps over the same fleet — `jobs` prunes, then
-    /// polls, then looks for other users' work — and each one used to pay a
-    /// switched-off host's `connect_timeout` again from scratch. Measured on
-    /// the reference fleet with one machine down: `jobs` took 4.00s, `--free`
-    /// 3.00s and `sessions` 2.00s, all of them exact multiples of a one-second
-    /// timeout, which is what dialling the same dead host once per phase looks
-    /// like.
-    ///
-    /// So a host that has just timed out is not dialled again for a short
-    /// window. **Only a timeout** is remembered, and that is the whole rule:
-    /// the memo exists to avoid re-paying a wait, and every other way of
-    /// failing to connect costs no wait to discover. A refused port, a name
-    /// that does not resolve and a route that is gone all come back in
-    /// milliseconds — on this workstation the VPN answers unrouted space with
-    /// `EHOSTUNREACH` in 27 ms — so remembering them would buy nothing and
-    /// cost the one thing the memo is expensive in, which is how long a
-    /// recovered host keeps being described as broken. Restarting `sshd` is
-    /// the common repair, and it is seen on the next look.
-    ///
-    /// A machine that is genuinely switched off is the case that *is*
-    /// remembered, and it stays reported off for the window even under
-    /// `--watch`. That is the trade being made deliberately: re-dialling it is
-    /// what costs whole seconds. It is also a smaller trade than it sounds,
-    /// because the window is three times what the attempt cost rather than a
-    /// fixed span — an off host on this fleet's `connect_timeout = "1s"` is
-    /// remembered for about three seconds, which is inside one tick of
-    /// `status --watch`'s five-second default.
+    /// Commands may sweep the same fleet several times. Remembering only
+    /// timeouts avoids paying the connect or handshake wait repeatedly during
+    /// one command. Fast failures such as refused ports, unresolved names and
+    /// unreachable routes are not memoized, so recovered hosts are seen on the
+    /// next lookup. A timed-out host remains reported unavailable for the
+    /// window, including under `--watch`.
     unreachable: sync::Mutex<HashMap<String, Timeout>>,
-    /// Bastions that ran out of time, on the same rule and window.
+    /// Timed-out bastions, keyed by `user@host:port` and shared by their targets.
     ///
-    /// Kept apart from `unreachable` because the keys are different things —
-    /// `user@host:port` rather than an inventory name — and because a bastion's
-    /// verdict has to be shared by everything behind it. Pooling the bastion
-    /// behind a per-key cell is what makes ten hosts cost one handshake, but
-    /// the same cell turns a *dead* bastion from ten concurrent dials into ten
-    /// sequential ones: each host in turn takes the cell, finds no session,
-    /// and pays the timeout again. Checked after the cell is taken rather than
-    /// before it, which is the ordering that matters — the queue on the cell is
-    /// where the waiting happens, so the first host through pays once and every
-    /// host behind it is answered rather than made to queue for its own turn to
-    /// wait.
+    /// The memo is checked after acquiring the per-key pool cell. This lets the
+    /// first caller pay the timeout once and answers queued callers without
+    /// serially repeating the wait.
     unreachable_jumps: sync::Mutex<HashMap<String, Timeout>>,
     /// Capability probes keyed by resolved target identity, not inventory alias.
     capabilities: sync::Mutex<HashMap<String, CapabilityCell>>,
@@ -2167,17 +2106,11 @@ impl SshTransport {
         self
     }
 
-    /// Sets how long the SSH handshake may take once the dial succeeded.
+    /// Sets the SSH handshake deadline after a successful dial.
     ///
-    /// Separate from [`with_connect_timeout`](Self::with_connect_timeout)
-    /// because the two failures are not the same failure and were reported as
-    /// if they were. A host under load accepts the connection immediately and
-    /// then takes its time over key exchange; bounding that with the dial
-    /// timeout meant a busy machine was called unreachable — and, because a
-    /// timeout is the one verdict the memo keeps, stayed unreachable for three
-    /// times the timeout afterwards. Live hosts were seen flapping this way
-    /// while this workstation was compiling, against a one-second
-    /// `connect_timeout`.
+    /// This is separate from [`with_connect_timeout`](Self::with_connect_timeout).
+    /// A loaded host may accept TCP promptly but need longer for key exchange.
+    /// Handshake timeouts are memoized separately from dial failures.
     #[must_use]
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
@@ -2190,28 +2123,13 @@ impl SshTransport {
         self.ssh_config.resolve(&host.addr, &self.default_user)
     }
 
-    /// The argv of an interactive login on `host`, for OpenSSH.
+    /// The OpenSSH argv for an interactive login on `host`.
     ///
-    /// One function, because the cockpit's `s` and the `shell` verb must agree
-    /// byte for byte — a cockpit that could do something the CLI could not is
-    /// the parity rule broken from the direction nobody checks.
-    ///
-    /// It shells out to OpenSSH rather than opening a russh session, and that
-    /// is deliberate: an interactive login wants a pty, job control,
-    /// `ProxyJump`, agent forwarding and everything else `~/.ssh/config`
-    /// already says. A second, worse ssh client is not worth writing.
-    ///
-    /// Two details that are not obvious and are both load-bearing:
-    ///
-    /// * The **user** is resolved the way this transport resolves it rather
-    ///   than left to OpenSSH's default. They disagree in a real case: with no
-    ///   `User` in `~/.ssh/config` for an alias, spacedeck falls back to the
-    ///   inventory's `defaults.user` while a bare `ssh <alias>` falls back to
-    ///   the *local* account name. On a machine where those differ, this would
-    ///   open a shell as somebody other than the user every other verb acts as.
-    /// * The **alias**, not the resolved hostname. OpenSSH matches its `Host`
-    ///   block on what is typed, so passing the hostname would throw away the
-    ///   `ProxyJump`, `IdentityFile` and `Port` that block carries.
+    /// Shared by the cockpit's `s` action and the `shell` verb. OpenSSH provides
+    /// the pty, job control, forwarding and `~/.ssh/config` behavior needed for
+    /// an interactive shell. The argv preserves the alias so `Host` settings
+    /// still apply, and resolves the user using spacedeck's `defaults.user`
+    /// fallback rather than OpenSSH's local-account default.
     #[must_use]
     pub fn shell_argv(&self, host: &Host) -> Vec<String> {
         let resolved = self.resolve(host);
@@ -2240,18 +2158,9 @@ impl SshTransport {
             return Ok(Arc::clone(existing));
         }
 
-        // The window is three times what the attempt that failed actually
-        // cost, measured rather than derived. There are two bounds now, and a
-        // host reaches its verdict through one of them: a switched-off machine
-        // runs out `connect_timeout` on the dial, a machine that answers and
-        // then says nothing runs out `handshake_timeout` afterwards. Computing
-        // the window from the configuration would have to assume one or the
-        // other, and both assumptions are wrong somewhere — this fleet runs
-        // `connect_timeout = "1s"` against a 10s handshake bound, so the dial
-        // alone gives a window a mute host's single attempt outlives, and the
-        // sum gives an off host eleven times the memo it needs. What the
-        // attempt cost is known exactly, needs no assumption, and is right for
-        // both.
+        // The window is three times the failed attempt's actual duration.
+        // Either the dial or handshake can time out, so deriving it from one
+        // configured bound could under- or over-cache the other failure.
         if let Some(error) = recall(&self.unreachable, &host.name).await {
             return Err(error);
         }
@@ -2472,14 +2381,9 @@ impl SshTransport {
             jump.host,
             jump.port.unwrap_or(0)
         );
-        // Per-key cell, held across the connect, exactly like the host pool —
-        // and for the same reason. Looking the bastion up, dropping the map
-        // lock and then connecting is a check-then-act: ten hosts behind one
-        // jump host are dialled concurrently, so all ten missed together and
-        // all ten opened their own bastion connection, nine of which were then
-        // dropped on the floor by the insert. That is the exact cost the pool
-        // is here to avoid, and it only appeared under the concurrency the
-        // fan-out always uses.
+        // Hold the per-key cell across connect. Otherwise concurrent targets
+        // behind one bastion can all miss the lookup and open duplicate
+        // connections before one is inserted.
         let cell: SessionCell = {
             let mut map = self.jump_sessions.lock().await;
             Arc::clone(map.entry(key.clone()).or_default())
@@ -2703,13 +2607,10 @@ impl SshTransport {
     }
 }
 
-/// The `known_hosts` file russh would have written, for an error message.
+/// The default `known_hosts` path russh uses, for error messages.
 ///
-/// russh resolves this itself and does not expose the path it chose, so this
-/// reconstructs the same default rather than guessing: a reader who is told
-/// only that "the key could not be recorded" has to find out where by
-/// experiment. `$HOME` is read here and not cached, because the error path is
-/// rare and a stale answer would be worse than a slow one.
+/// russh does not expose its resolved path. Read `$HOME` here rather than cache
+/// it, so diagnostics report the current location.
 fn known_hosts_path_hint() -> String {
     env::var_os("HOME").map_or_else(
         || "the user's known_hosts file ($HOME is not set)".to_owned(),
@@ -2739,14 +2640,9 @@ fn describe_failure(
     // `hostname` is the bare literal (brackets already stripped): it is
     // what the entry is keyed by, and what `ssh-keygen -R` must be handed.
     let remove = keygen_remove_target(hostname, port);
-    // Behind a bastion, `hostname` is the address as the *bastion* resolves it,
-    // and that is what the entry is keyed by — which is also what OpenSSH does,
-    // and which means two machines behind two bastions that share a private
-    // address share one entry. Nothing here can fix that without writing
-    // entries into a file OpenSSH also reads and would not understand, so the
-    // message says which address it means instead of leaving the reader to
-    // guess why `ssh-keygen -R 192.0.2.1` is the advice for a host they know by
-    // another name.
+    // Behind a bastion, the key is indexed by the address the bastion resolves,
+    // as with OpenSSH. Report that address so `ssh-keygen -R` targets the entry
+    // even when the inventory uses another name.
     let scope = through.map_or_else(String::new, |jump| {
         format!(
             " The entry is keyed by {hostname}, which is the address as bastion {jump} resolves it."
@@ -2783,16 +2679,11 @@ fn describe_failure(
     }
 }
 
-/// Why a host key was refused, recorded so the connect site can say which.
+/// Why a host key was refused, so the connect site can distinguish the cases.
 ///
-/// russh reports both refusals as the same `Unknown server key`, and they are
-/// not the same thing at all. A host nobody has connected to yet is ordinary —
-/// it is the first line of onboarding, and `ping --accept-new` is the answer. A
-/// host whose key *changed* is a security event: it is either a reinstall
-/// somebody should confirm, or a machine-in-the-middle, and the two are
-/// indistinguishable from here. Printing one sentence for both leaves the
-/// reader to guess which one they are looking at, and the safe guess is the
-/// one people do not make at 2am.
+/// An unseen key can be accepted with `ping --accept-new`. A changed key may
+/// indicate a reinstall or a machine-in-the-middle attack. These remain
+/// distinct from first contact and require confirmation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum KeyVerdict {
     /// No refusal was recorded; the failure was something else.
@@ -2891,16 +2782,11 @@ enum KnownHostsAnswer {
     Changed,
 }
 
-/// The host-key decision, separated from where `known_hosts` lives.
+/// The host-key decision, separate from the `known_hosts` path.
 ///
-/// `check_known_hosts` and `learn_known_hosts` both resolve `$HOME` themselves,
-/// so the policy they implement could only be tested by moving a process's home
-/// directory out from under it — which is why, before this split, the branch
-/// that decides whether a fleet is reachable had no direct test at all and the
-/// six that existed all asserted the wording of the message afterwards.
-///
-/// `learn` is called only where `--accept-new` would write, and its `false`
-/// means the key could not be recorded.
+/// Keeping policy separate makes it testable without changing `$HOME`.
+/// Call `learn` only where `--accept-new` would write. `false` means the
+/// key could not be recorded.
 fn decide_host_key(
     answer: KnownHostsAnswer,
     policy: HostKeyPolicy,
@@ -3041,16 +2927,10 @@ impl Transport for SshTransport {
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
-            // A pooled session can have died since it was last used — the peer
-            // rebooted, a NAT dropped the flow, sshd was restarted. One retry
-            // on a fresh connection distinguishes "stale handle" from "host is
-            // gone" without making the caller think about it.
-            //
-            // Keyed on `ChannelOpenFailed`, not on `ExecFailed`. The two used
-            // to be one variant, and the exec *request* is written before the
-            // second of them is raised — so a failure there could be a command
-            // the target had already accepted, and retrying it ran a job
-            // launch, a `kill` or an rsync twice.
+            // A pooled session may have gone stale. Retry once on a fresh
+            // connection only when opening the channel failed. An exec failure
+            // may follow a request the target already accepted. Replaying it
+            // could duplicate a launch, `kill` or rsync.
             match self.exec_once(host, command, stdin, None, max_bytes).await {
                 Err(TransportError::ChannelOpenFailed { .. }) => {
                     self.exec_once(host, command, stdin, None, max_bytes).await

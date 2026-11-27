@@ -29,7 +29,7 @@ use std::{fs, io};
     before_help = "First host\n  \
                   spacedeck config init                 # review allowed hosts\n  \
                   spacedeck config init --write\n  \
-                  spacedeck config hosts                # choose an alias for lab\n  \
+                  spacedeck config hosts                # pick a host alias\n  \
                   spacedeck ping lab --accept-new\n  \
                   spacedeck run lab -- uptime"
 )]
@@ -48,7 +48,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub(super) unsafe_any_host: bool,
 
-    /// The command. Bare `spacedeck` opens the cockpit on a terminal; otherwise it prints help.
+    /// Command to run. Bare `spacedeck` opens the cockpit in a terminal. Otherwise it shows help.
     #[command(subcommand)]
     pub(super) command: Option<Command>,
 
@@ -59,26 +59,24 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
-    /// Fleet snapshot: reachability, load, capacity.
-    // The two verbs share one argument struct, so each hides the flags that
-    // belong to the other: `status --help` listed `--idle`, `--procs` and
-    // `--idle-threshold`, each of which it then refused.
+    /// Show fleet reachability, load and capacity.
+    // Shared args. Hide flags this verb does not support.
     #[command(
         mut_arg("idle", |a| a.hide(true)),
         mut_arg("procs", |a| a.hide(true)),
         mut_arg("idle_threshold", |a| a.hide(true))
     )]
     Status(StatusArgs),
-    /// GPU view; hosts without GPUs are omitted. Unreachable hosts remain listed and affect the exit code.
+    /// Show GPU load and capacity. Omit hosts without GPUs. Keep unreachable hosts listed. They affect the exit code.
     #[command(mut_arg("last", |a| a.hide(true)))]
     Gpus(StatusArgs),
     /// Run a command on a set of hosts.
     Run(RunArgs),
-    /// Check transport-level reachability, and nothing else.
+    /// Check SSH reachability only.
     Ping(PingArgs),
     /// Queue a manifest's jobs onto the fleet.
     Submit(job_cmds::SubmitArgs),
-    /// List jobs across the fleet.
+    /// List fleet jobs.
     Jobs(job_cmds::JobsArgs),
     /// Show one job.
     Job(job_cmds::JobArgs),
@@ -90,48 +88,48 @@ pub(super) enum Command {
     Cancel(job_cmds::CancelArgs),
     /// Run a named sync profile.
     Sync(job_cmds::SyncArgs),
-    /// Send local files to a host set, without a profile.
+    /// Send local files to hosts without a profile.
     Copy(job_cmds::CopyArgs),
-    /// Bring a path back from each host, without a profile.
+    /// Fetch a path from each host without a profile.
     Fetch(job_cmds::FetchArgs),
-    /// Re-adopt a half-drained manifest.
+    /// Resume a manifest whose queue stopped partway through.
     Resume(job_cmds::ResumeArgs),
-    /// Serve the MCP tool interface to callers.
+    /// Serve MCP tools over stdio.
     Mcp(McpArgs),
     /// Open the terminal cockpit.
     Tui(TuiArgs),
     /// Serve the HTTP API and the web cockpit.
     Serve(ServeArgs),
-    /// Attach supervision to a running gang.
+    /// Supervise jobs running together as a gang.
     Watch(job_cmds::WatchArgs),
-    /// Acquire and use target-owned host workflow leases.
+    /// Manage workflow leases on target hosts.
     #[command(subcommand)]
     Workflow(WorkflowCommand),
-    /// List the terminal sessions on each host.
+    /// List terminal sessions by host.
     Sessions(SessionsArgs),
-    /// Read a session's visible pane without attaching to it.
+    /// Read a session pane without attaching.
     Peek(PeekArgs),
-    /// Follow a session's pane, printing it when it changes.
+    /// Print a session pane when it changes.
     #[command(name = "watch-session")]
     WatchSession(WatchSessionArgs),
-    /// Print the command that attaches a terminal to a session.
+    /// Print the session attach command.
     Attach(AttachArgs),
     /// Open an SSH shell on one host.
     ///
     /// `--json` prints the `ssh` argv without running it.
     /// Without `--json`, this process becomes `ssh` and returns its exit code (255 on connection failure).
     Shell(ShellArgs),
-    /// What was run against the fleet, newest first.
+    /// Fleet actions, newest first.
     History(HistoryArgs),
-    /// Which verbs have been used lately, if counting is enabled.
+    /// Recent verb counts, when enabled.
     Usage(UsageArgs),
-    /// Slot-hours per manifest, actor or host, as the drain client saw them.
+    /// Observed slot-hours by manifest, actor or host.
     Ledger(LedgerArgs),
-    /// Explain this machine: configuration, state, agent, trail, hosts.
+    /// Show this machine's configuration, state, agent, activity and hosts.
     Doctor(DoctorArgs),
     /// Send the wake-on-LAN packet to hosts that have a `mac`.
     Wake(WakeArgs),
-    /// Print every verb's arguments, defaults, output schemas, exit codes and example as JSON.
+    /// Print CLI arguments, defaults, output schemas, exit codes and examples as JSON.
     ///
     /// Also available as MCP resource `spacedeck://schema` and `GET /api/v1/schema` on `serve`.
     Schema,
@@ -147,7 +145,7 @@ pub(super) enum Command {
 
 /// `spacedeck history`.
 ///
-/// Read the verb, hosts, argv, timestamp and interface. Managed environment values stay private.
+/// Read verb, hosts, argv, timestamp and interface. Managed environment values stay private.
 #[derive(Debug, Args)]
 // Flags, which is what a command line is made of: the lint is about a struct
 // whose state has become a set of booleans, and this one is an argument list.
@@ -175,9 +173,9 @@ pub(super) struct HistoryArgs {
     #[arg(long)]
     pub(super) all_actors: bool,
 
-    /// Replay a record by ID or unique prefix. `run` keeps its command, cwd, env names and host set
-    /// unless `--on` changes it. `submit` rereads its manifest and refuses if it changed. Inline
-    /// script bodies cannot be replayed because they are not recorded; replay records name the source.
+    /// Replay by ID or unique prefix. `run` keeps its command, cwd, env names and host set unless
+    /// `--on` replaces it. `submit` rereads its manifest and refuses changes. Inline scripts cannot
+    /// be replayed. Records name their source.
     #[arg(long, value_name = "ID")]
     pub(super) replay: Option<String>,
 
@@ -202,7 +200,7 @@ pub(super) struct HistoryArgs {
     pub(super) yes: bool,
 }
 
-/// Show recent verb counts. Counting requires `[usage] enabled = true`; records contain no arguments or hosts.
+/// Count recent verbs when `[usage] enabled = true`. Records omit arguments and hosts.
 #[derive(Debug, Args)]
 pub(super) struct UsageArgs {
     /// How many days back to count, today included.
@@ -219,7 +217,7 @@ pub(super) struct CompletionsArgs {
 }
 
 impl Command {
-    /// The verb, as the `command` field of an envelope spells it.
+    /// The command name used in JSON output.
     pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Status(_) => "status",
@@ -307,11 +305,11 @@ pub(super) struct RunArgs {
     #[arg(long, conflicts_with = "collect")]
     pub(super) stream: bool,
 
-    /// Gather all output and fold identical answers together. The default.
+    /// Collect output (default). Human output groups identical results unless you use `--no-fold`.
     #[arg(long)]
     pub(super) collect: bool,
 
-    /// Print every host's output separately instead of folding identical ones.
+    /// Show each host's output separately, even when identical.
     #[arg(long, conflicts_with = "diff")]
     pub(super) no_fold: bool,
 
@@ -324,7 +322,7 @@ pub(super) struct RunArgs {
     #[arg(long, value_name = "DURATION")]
     pub(super) timeout: Option<String>,
 
-    /// Retry a host that was unreachable this many times.
+    /// Retry unreachable hosts this many times.
     #[arg(long, default_value_t = 0)]
     pub(super) retries: u32,
 
@@ -339,8 +337,8 @@ pub(super) struct RunArgs {
     #[arg(long)]
     pub(super) plan: bool,
 
-    /// Spend an MCP or HTTP plan token approving this exact host set and call; it is consumed even
-    /// when rejected. This differs from `submit --token`, the fleet-wide idempotency key.
+    /// Confirm this host set and command with an MCP or HTTP plan token. The token is consumed even
+    /// if confirmation fails. Unlike `submit --token`, it is not an idempotency key.
     #[arg(long, value_name = "TOKEN", conflicts_with = "plan")]
     pub(super) plan_token: Option<String>,
 
@@ -584,7 +582,7 @@ pub(super) struct TuiArgs {
     #[arg(long, value_name = "URL")]
     pub(super) remote: Option<String>,
 
-    /// Bearer token for `--remote`; prefer `SPACEDECK_SERVE_TOKEN`. Conflicting values are refused.
+    /// Bearer token for `--remote`. Prefer `SPACEDECK_SERVE_TOKEN`; conflicting values are refused.
     #[arg(long, value_name = "TOKEN")]
     pub(super) token: Option<String>,
 }
@@ -596,13 +594,13 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:7878")]
     pub(super) addr: String,
 
-    /// Required bearer token. Prefer `SPACEDECK_SERVE_TOKEN`; command-line values are visible in `/proc/<pid>/cmdline`.
-    /// Conflicting values are refused.
+    /// Required bearer token. Prefer `SPACEDECK_SERVE_TOKEN`; command-line values are visible in
+    /// process lists. Conflicts are refused.
     #[arg(long, value_name = "TOKEN")]
     pub(super) token: Option<String>,
 
-    /// Read-only bearer token. Allows GET routes, `resources/read` and read-only tools; mutations are refused.
-    /// Prefer `SPACEDECK_SERVE_READONLY_TOKEN` because command-line values are visible in process lists.
+    /// Read-only bearer token: GET routes, `resources/read` and read-only tools; mutations are
+    /// refused. Prefer `SPACEDECK_SERVE_READONLY_TOKEN` to avoid process-list exposure.
     #[arg(long, value_name = "TOKEN")]
     pub(super) readonly_token: Option<String>,
 
@@ -610,8 +608,8 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "DIR")]
     pub(super) cockpit: Option<PathBuf>,
 
-    /// Allow this browser origin at `/mcp` (repeatable), e.g. `https://deck.example` behind a proxy.
-    /// Other origins are refused; clients that omit `Origin` need no entry.
+    /// Allow a browser origin at `/mcp` (repeatable), e.g. `https://deck.example` behind a proxy.
+    /// Other origins are refused; clients without `Origin` need no entry.
     #[arg(long = "mcp-origin", value_name = "ORIGIN")]
     pub(super) mcp_origins: Vec<McpOrigin>,
 
@@ -623,7 +621,7 @@ pub(super) struct ServeArgs {
 /// Serve the MCP tool interface over stdio.
 #[derive(Debug, Args)]
 pub(super) struct McpArgs {
-    /// Use stdin/stdout transport (currently the only transport).
+    /// Use the stdin/stdout transport.
     #[arg(long)]
     pub(super) stdio: bool,
 }
@@ -633,7 +631,7 @@ pub(super) struct McpArgs {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 pub(super) struct StatusArgs {
-    /// Host-set expression. Defaults to `@all`.
+    /// Host-set expression.
     #[arg(long = "on", value_name = "SET", default_value = "@all")]
     pub(super) on_flag: String,
 
@@ -660,10 +658,10 @@ pub(super) struct StatusArgs {
     #[arg(long, value_name = "DURATION", conflicts_with_all = ["watch", "free", "last"])]
     pub(super) idle: Option<String>,
 
-    /// Name the processes holding each GPU: pid, user, command and memory.
+    /// Name each GPU process, including ones spacedeck did not start: pid, user, command and
+    /// memory.
     ///
-    /// `gpus` only. Show pid, user, command and memory for all GPU processes, including processes spacedeck did not start.
-    /// Uses the existing sweep; hosts without GPUs print nothing.
+    /// `gpus` only. Uses the existing sweep; hosts without GPUs print nothing.
     #[arg(long, conflicts_with_all = ["idle", "last"])]
     pub(super) procs: bool,
 
@@ -679,7 +677,7 @@ pub(super) struct StatusArgs {
 /// Send wake-on-LAN packets locally or through `--via` relays. Enable wake-on-LAN and suspend with target-side commands.
 #[derive(Debug, Args)]
 pub(super) struct WakeArgs {
-    /// Host-set expression naming the hosts to wake. Each needs a `mac`.
+    /// Host set to wake; each host needs a `mac`.
     #[arg(value_name = "SET", required_unless_present = "on")]
     pub(super) set: Option<String>,
 
@@ -687,8 +685,8 @@ pub(super) struct WakeArgs {
     #[arg(long, value_name = "SET", conflicts_with = "set")]
     pub(super) on: Option<String>,
 
-    /// Relay set when this machine is not on the targets' LAN. Relays need `python3` and are checked in order;
-    /// the first unavailable relay stops the command before any packet is sent.
+    /// Relay set when this machine is not on the targets' LAN. Relays need `python3`.
+    /// Spacedeck checks them in order and stops before sending packets if one is unavailable.
     #[arg(long, value_name = "SET")]
     pub(super) via: Option<String>,
 }
@@ -729,7 +727,7 @@ impl StatusArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct PingArgs {
-    /// Host-set expression. Defaults to `@all`.
+    /// Host-set expression.
     #[arg(long = "on", value_name = "SET", default_value = "@all")]
     pub(super) on_flag: String,
 

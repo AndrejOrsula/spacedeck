@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared native and browser checks for CI and releases.
+# Shared native builds, tests, and browser tests for pull requests and releases.
 
 set -euo pipefail
 
@@ -195,7 +195,7 @@ cleanup_ci_roots() {
 
 # Names every Cargo configuration file above the checkout. Keys there that
 # the environment cannot outrank (profiles, aliases, `net`) still apply, and
-# the gate log is where a reader of its evidence can see that.
+# the build log records them for review.
 report_parent_cargo_config() {
     local dir file
     dir="$(dirname -- "$ROOT")"
@@ -215,7 +215,7 @@ report_parent_cargo_config() {
 setup_ci_environment() {
     if [[ -n "${SPACEDECK_CI_ROOT:-}" ]]; then
         [[ -d "$SPACEDECK_CI_ROOT" && -d "${TMPDIR:-}" ]] || {
-            printf 'workflow CI path bootstrap is incomplete\n' >&2
+            printf 'workflow has not prepared its private temporary folders\n' >&2
             return 1
         }
         CI_ROOT="$SPACEDECK_CI_ROOT"
@@ -267,13 +267,8 @@ setup_ci_environment() {
     fi
     # An inherited sccache daemon keeps the storage it started with.
     export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
-    # A checkout below an account's HOME also inherits that account's
-    # `.cargo/config.toml`: Cargo finds it by walking up from the working
-    # directory, whatever CARGO_HOME says. The environment outranks
-    # every config file, so an explicit RUSTFLAGS, empty unless the caller set
-    # one, keeps a parent's `rustflags` (a host-specific linker,
-    # `-Ctarget-cpu=native`) out of what the gate compiles. This workspace's
-    # own configuration sets none.
+    # Cargo reads parent .cargo/config.toml files even with a private CARGO_HOME.
+    # Only pass the caller's RUSTFLAGS to CI builds.
     export RUSTFLAGS="${RUSTFLAGS-}"
     report_parent_cargo_config
     export TMPDIR="$CI_TMPDIR" TMP="$CI_TMPDIR" TEMP="$CI_TMPDIR"
@@ -331,12 +326,11 @@ run_native_gate() {
     # Root writes through mode bits, so the tests that prove a read-only
     # directory is refused skip themselves there and would pass unexercised.
     if [[ "$(id -u)" == 0 ]]; then
-        printf 'the native gate must not run as root: permission tests cannot be observed\n' >&2
+        printf 'native build and test checks must not run as root: permission tests cannot be observed\n' >&2
         return 1
     fi
     python3 -B -m unittest discover -s .github/scripts/tests
-    # The service worker's cache fallback, run against the real sw.js with
-    # Cache Storage and fetch faked; both gate workflows verify Node 24 first.
+    # Both workflows check Node 24. This test runs sw.js with stubbed Cache Storage and fetch.
     node --test crates/spacedeck_server/tests/support/sw_cache.cjs
     cargo fmt --all --check
     cargo test -p spacedeck_core --no-default-features --no-run --locked
@@ -353,8 +347,8 @@ run_native_gate() {
     plant_state_sentinels
     worktree_before="$(git status --porcelain --untracked-files=all)"
     # Successful fixtures may diagnose unavailable prerequisites before returning.
-    # Keep those diagnostics visible; a green aggregate is not runtime evidence
-    # for a fixture whose prerequisite was absent.
+    # Keep fixture diagnostics visible; a passing test with a missing prerequisite
+    # does not show that the runtime behavior was checked.
     cargo test --workspace --all-features --locked -- --show-output
     check_worktree_unchanged "$worktree_before"
     check_state_sentinels
@@ -414,12 +408,12 @@ prepare_browser() {
     tar -xJf "$firefox_archive" -C "$browser_root"
     tar -xzf "$geckodriver_archive" -C "$browser_root"
 
-    firefox_report="$($firefox_binary --version)"
+    firefox_report="$("$firefox_binary" --version)"
     if [[ "$firefox_report" != "Mozilla Firefox $FIREFOX_VERSION" ]]; then
         printf 'unexpected Firefox version: %s\n' "$firefox_report" >&2
         return 1
     fi
-    geckodriver_report="$($geckodriver_binary --version)"
+    geckodriver_report="$("$geckodriver_binary" --version)"
     if [[ "$geckodriver_report" != "geckodriver $GECKODRIVER_VERSION"* ]]; then
         printf 'unexpected geckodriver version\n' >&2
         return 1
@@ -427,7 +421,12 @@ prepare_browser() {
 
     # Resolved, because /proc reports executables by their physical path.
     BROWSER_ROOT="$(cd -- "$browser_root" && pwd -P)"
-    printf '{"moz:firefoxOptions":{"binary":"%s"}}\n' "$firefox_binary" > "$webdriver_json"
+    python3 - "$firefox_binary" > "$webdriver_json" <<'PY'
+import json
+import sys
+
+print(json.dumps({"moz:firefoxOptions": {"binary": sys.argv[1]}}))
+PY
     export GECKODRIVER="$geckodriver_binary"
     export WASM_BINDGEN_TEST_WEBDRIVER_JSON="$webdriver_json"
     # The runner allows a whole suite 20 s once its page has loaded. The
@@ -440,7 +439,7 @@ prepare_browser() {
 
 BROWSER_ROOT=
 
-# PIDs of this user's processes whose executable is inside the gate's own
+# PIDs of this user's processes whose executable is inside this run's
 # browser directory.  Matching the executable path, not a name, leaves every
 # other browser on the host alone.
 browser_processes() {
@@ -472,7 +471,7 @@ reap_browser_processes() {
             sleep 0.25
         done
     done
-    printf 'browser processes survived the gate: %s\n' "${pids[*]}" >&2
+    printf 'browser test processes survived cleanup: %s\n' "${pids[*]}" >&2
     return 1
 }
 

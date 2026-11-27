@@ -65,14 +65,10 @@ fn hostfile_path(state_root: &str, submission_id: &str) -> String {
 }
 
 impl JobClient<'_> {
-    /// Launches an admitted gang, rank by rank.
-    ///
-    /// Launching is **not atomic and the design says so**: admission is
-    /// all-or-nothing, but N workers are N independent SSH execs with no
-    /// two-phase commit. If one fails, the ranks already started are cancelled
-    /// unless the policy says to leave them — recorded as a defined state
-    /// rather than left as N orphans waiting on a `world_size` that will never
-    /// arrive.
+    /// Launches an admitted gang rank by rank. Admission is all-or-nothing,
+    /// but rank launches are independent SSH execs, not an atomic commit. On
+    /// failure, started ranks are cancelled unless policy says to retain them;
+    /// the partial outcome is recorded explicitly.
     ///
     /// # Errors
     ///
@@ -99,16 +95,12 @@ impl JobClient<'_> {
 
     /// Launches an admitted gang using a caller-persisted submission identity.
     ///
-    /// The submission identity is the retry boundary. Every rank id and the
-    /// hostfile path derive from it, so a lost response or a resumed partial
-    /// launch addresses the same target records. Callers that have an
-    /// idempotency authority should pass the authority's persisted submission
-    /// identity here; [`Self::launch_gang`] remains a compatibility wrapper for
-    /// untokened callers.
+    /// The persisted submission identity determines every rank id and hostfile
+    /// path, so retries address the same target records. Authority-backed callers
+    /// pass its identity; [`Self::launch_gang`] wraps the untokened API.
     ///
-    /// All admission and target preparation happens before the first rank is
-    /// submitted. In particular, rank 0's hostfile is immutable and ready for
-    /// the process before any rank can consume its rendezvous environment.
+    /// Admission and target preparation finish before rank 0 launches, including
+    /// publishing its immutable hostfile before any rank uses rendezvous data.
     ///
     /// # Errors
     ///

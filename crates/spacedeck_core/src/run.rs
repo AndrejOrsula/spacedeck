@@ -1,9 +1,10 @@
 //! WASM-clean identity and permit model for coordinated manifest runs.
 //!
 //! This module describes durable authority records. Storage, locking, snapshot
-//! publication, target admission, and liveness evidence remain in system-gated
-//! adapters. A permit stays counted until a caller supplies attributable
-//! quiescence and advances it to its retained released tombstone.
+//! publication, target admission, and liveness evidence remain in adapters
+//! compiled with the `system` feature. A permit stays counted until a caller
+//! supplies attributable quiescence and advances it to a retained released
+//! tombstone.
 
 use std::io;
 use std::io::Write;

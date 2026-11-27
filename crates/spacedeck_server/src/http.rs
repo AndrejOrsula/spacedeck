@@ -1,40 +1,8 @@
-//! The REST and WebSocket API the web cockpit consumes.
+//! REST returns result envelopes. The WebSocket carries the NDJSON event stream.
 //!
-//! Two shapes, matching the two core seams: REST returns the result
-//! envelope, and the WebSocket carries the NDJSON event stream. An agent, a
-//! browser and a shell script all read the same thing.
-//!
-//! # Binding, and why it is not a default
-//!
-//! This listener reaches every host in the inventory, which makes the machine
-//! running it the most sensitive one on the fleet. It therefore binds where it
-//! is told and nowhere else, and refuses to start on `0.0.0.0` without an
-//! explicit acknowledgement — the intended home is a tailnet address, where the
-//! mesh already authenticates and encrypts.
-//!
-//! # The token
-//!
-//! A bearer token is required, always, and there is no flag to turn it off. The
-//! tailnet is an authenticated network, not an authenticated *user*: anything
-//! that reaches the interface would otherwise be able to run commands on every
-//! machine in the inventory. The token is compared in constant time, because a
-//! timing oracle on a fleet controller is worth the four lines it costs to
-//! avoid.
-//!
-//! There may be a second token, and it is the one to give a phone. The
-//! read-only token authorises the `GET` routes, `resources/read` and the tools
-//! that declare themselves read-only; every mutating route answers it 403 with
-//! the reason, and every mutating tool refuses it by name. The two are not
-//! interchangeable in the trail either: each record says which token acted, so
-//! a fleet with a phone on it can tell the phone from the operator. Which token
-//! a device gets is the operator's decision; this makes the decision possible.
-//!
-//! # What is deliberately not here
-//!
-//! No TLS. PWA installation needs a secure context on both Android and iOS, and
-//! the documented path for that is `tailscale serve` in front of this listener
-//! — which means zero certificate code here, and no private keys to
-//! manage on the fleet's most sensitive host.
+//! Fleet requests require a bearer token. Public binds need acknowledgement.
+//! Token checks are constant-time. Audit records identify the grant as `full`
+//! or `readonly`. Serve the cockpit over HTTPS for remote browser access.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -50,7 +18,7 @@ use spacedeck::job::{JobId, LogSlice};
 
 use crate::state::{FaceError, Grant, Spacedeck};
 
-use crate::answers::{Capabilities, CapabilitiesFeatures, Ping};
+use crate::answers::Ping;
 #[cfg(feature = "mcp-http")]
 use crate::mcp_sessions;
 use crate::requests::{
@@ -118,24 +86,13 @@ use tower_http::set_header::SetResponseHeaderLayer;
 pub struct ServeOptions {
     /// Where to listen.
     pub addr: SocketAddr,
-    /// The bearer token every request must carry.
+    /// Bearer token granting full access to the fleet API.
     pub token: String,
-    /// A second token that authorises reads and nothing else.
-    ///
-    /// The listener reaches every host in the inventory, and the phone that
-    /// installed the cockpit from a QR code carries whichever token it was
-    /// given. This is the one to give it: it opens the `GET` routes,
-    /// `resources/read` and the tools that declare themselves read-only, and
-    /// every mutating route and tool refuses it with a reason. Which token the
-    /// phone gets is the operator's choice; this makes the choice possible.
+    /// Optional token for reads, including MCP resources and read-only tools.
     pub readonly_token: Option<String>,
     /// Whether the caller knowingly asked for a non-loopback, non-private bind.
     pub allow_public_bind: bool,
-    /// Directory holding the browser bundle, when one has been built.
-    ///
-    /// Served beside the compiled-in shell rather than instead of it: the shell
-    /// is what tells a visitor the bundle is absent, and it has to keep working
-    /// when it is.
+    /// Optional browser bundle served alongside the built-in shell.
     pub cockpit_dir: Option<PathBuf>,
     /// Browser origins admitted to `/mcp` beside the listener's own.
     ///
@@ -408,16 +365,12 @@ fn grant_of(headers: &HeaderMap, api: &Api) -> Option<Grant> {
     }
 }
 
-/// What a plan's token is replaced by for a reader that could not spend it.
+/// What a plan's token is replaced by for a reader who cannot use it to confirm.
 const REDACTED_TOKEN: &str = "(redacted: this token needs the full grant)";
 
-// Every query struct below refuses a key it does not declare. They
-// ignored one before, and an ignored `?on=a` — the CLI's spelling — fanned
-// out to the whole fleet and answered for hosts nobody asked about. `on` is
-// accepted as the alias of `hosts`, as the MCP tools accept it. Each route
-// has its own struct, so a key one route reads is not silently accepted by
-// another, and every field carries a doc comment: the HTTP reference page is
-// generated from them, and a field without one stops generation.
+// Query structs reject undeclared keys. `on` aliases `hosts`. Route-specific
+// structs prevent one route from silently accepting another route's fields.
+// Every field needs a doc comment because the HTTP reference is generated here.
 
 /// The query of a read that takes no parameters: none, and any key refused.
 ///
@@ -609,12 +562,13 @@ struct LogQuery {
     /// Host-set expression to search for the job. Defaults to `@all`.
     #[serde(alias = "on")]
     hosts: Option<String>,
-    /// Byte offset to read from; pass back `next_offset`. Defaults to 0.
+    /// Byte offset to start reading from. Pass back `next_offset` to continue.
+    /// Defaults to 0.
     offset: Option<u64>,
-    /// Most log bytes to read. Defaults to 65536; larger requests are capped at
-    /// 262144. Pass back `next_offset` for subsequent slices.
+    /// Maximum log bytes to return. Defaults to 65536; larger values are capped
+    /// at 262144. Pass back `next_offset` to continue reading.
     max_bytes: Option<u64>,
-    /// Read the error stream instead of the output stream.
+    /// Read standard error instead of standard output.
     stderr: Option<bool>,
 }
 
@@ -638,7 +592,7 @@ struct RunBody {
     /// not look up these names in its own environment.
     #[serde(default)]
     env: SecretEnvironment,
-    /// Preview and mint a confirmation token without running anything.
+    /// Preview without running the command. Returns a token.
     #[serde(alias = "plan_only")]
     plan: Option<bool>,
     plan_token: Option<String>,
@@ -864,15 +818,9 @@ struct WakeBody {
 
 /// The cockpit shell, compiled in.
 ///
-/// Embedded rather than read from disk so that `spacedeck serve` is still one
-/// binary with nothing beside it — the same property that makes the CLI easy to
-/// drop onto a phone. The WASM bundle, when it exists, is the one thing that
-/// does live beside it.
-///
-/// The PNG icons are what an install reads where it will not read an SVG: the
-/// Android launcher's raster sizes, a separate full-bleed `maskable` one so a
-/// launcher's crop does not cut the rounded art, and iOS's home-screen icon,
-/// which it only ever looks for at `/apple-touch-icon.png` or a `<link>`.
+/// Embedded so the server shell needs no external file. The WASM bundle is
+/// served from disk when present. PNG icons support Android install sizes,
+/// maskable launchers and iOS's `/apple-touch-icon.png` lookup.
 const SHELL: [(&str, &str, &[u8]); 8] = [
     (
         "/",
@@ -977,12 +925,8 @@ fn service_worker() -> &'static str {
 
 /// Every shell and bundle response is revalidated before it is reused.
 ///
-/// `no-cache` is not "do not store": the browser keeps the file and asks the
-/// server before reusing it. Both the compiled-in shell and the bundle served
-/// from disk carry validators, so an unchanged asset costs a 304. Without it
-/// the page and the bundle were reused on heuristic freshness, and an upgraded
-/// server could meet an old page with a new bundle — two files that share
-/// element ids, event names and the token hand-off.
+/// Validators let browsers revalidate both assets and reuse unchanged content
+/// with a 304. This prevents a cached shell from being paired with a new bundle.
 const SHELL_CACHE_CONTROL: (HeaderName, &str) = (header::CACHE_CONTROL, "no-cache");
 
 /// An opaque, strong validator for one compiled-in shell asset.
@@ -1073,16 +1017,12 @@ fn compiled_shell_response(
     (headers, body).into_response()
 }
 
-/// Builds the router.
-///
-/// Public so a test can drive it without opening a socket.
+/// Builds a router with a full-access token.
 pub fn router(deck: Spacedeck, token: String) -> Router {
     router_with_cockpit(deck, token, None)
 }
 
-/// Builds the router with both tokens.
-///
-/// Public so a test can present each of them without opening a socket.
+/// Builds a router with an optional read-only token and cockpit bundle.
 pub fn router_with_tokens(
     deck: Spacedeck,
     token: String,
@@ -1092,9 +1032,7 @@ pub fn router_with_tokens(
     build_router(deck, token, readonly_token, cockpit_dir, Vec::new()).router
 }
 
-/// Builds the router with origins declared for `/mcp`.
-///
-/// Public so a test can stand where a `Host`-rewriting proxy would.
+/// Builds a router with additional browser origins for `/mcp`.
 pub fn router_with_mcp_origins(
     deck: Spacedeck,
     token: String,
@@ -1141,15 +1079,8 @@ fn build_router(
     };
     let mut router = Router::new();
     for (path, content_type, body) in SHELL {
-        // The shell is public: it contains no fleet data, and it is where a
-        // token is entered — a token field that needed a token to render
-        // would be one nobody could use.
-        //
-        // The page itself refuses to be framed. A page the operator visits
-        // could otherwise put the cockpit in an invisible frame, where the
-        // stored token applies, and tap-jack the keypad's `y` on a pending
-        // confirmation. Both headers: `frame-ancestors` is the standard one,
-        // `X-Frame-Options` the one older WebViews still read.
+        // The token-entry shell is public. Frame restrictions prevent clickjacking
+        // against confirmations, including in older WebViews.
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
         headers.insert(
@@ -1225,36 +1156,18 @@ fn build_router(
         // extractors' rejections and the unmatched-path 404 — and only those.
         .layer(middleware::from_fn(json_refusals));
 
-    // Every request passes here on its way in, so the audit trail can say
-    // which token acted without each handler remembering to. It refuses
-    // nothing: `require_token` and the handlers own that, and a layer that
-    // answered 401 first would also answer it for `/health` and for the
-    // cockpit bundle.
+    // Record recognized grants here. Route-specific authentication keeps
+    // `/health` and the cockpit shell public.
     let router = router.layer(middleware::from_fn_with_state(api.clone(), note_grant));
     mount_mcp(router, api)
 }
 
-/// The token-guarded `/api/v1` routes, the event stream excepted.
-///
-/// Its own function so the router builder stays readable as the shell grows.
+/// Token-protected REST routes under `/api/v1`.
 fn api_routes(api: &Api) -> Router<Api> {
-    // Every `/api/v1` route but the event stream refuses a request without a
-    // valid token *before* its body is read. Each handler still checks
-    // the token itself, and scope with it; this layer exists because a `Json`
-    // extractor runs before the handler body does, so the handlers' own check
-    // came after the whole body had been received. Nothing bounded that read
-    // but the peer: a head promising 100 kB and then silence held a connection
-    // open indefinitely, token or none. `route_layer` rather than `layer`, so
-    // an unknown path is still 404 and not 401.
-    //
-    // The event stream is the exception, and stays outside: a browser's
-    // `WebSocket` cannot send a header, so its token is the first frame, and
-    // that route bounds its unauthenticated sockets itself.
-    // Each mutation's method route carries `refuse_mutation_query` itself, not
-    // the router: a router-level layer also wraps the method fallback, so a
-    // wrong method with a query string heard about its query instead of 405.
-    // On the method route it runs only for the method the route accepts, after
-    // the token check below.
+    // Authenticate before body extraction. `route_layer` preserves 404 for
+    // unknown paths. WebSockets authenticate with a bounded first frame.
+    // Mutation query checks belong on accepted method routes, after auth, so
+    // wrong methods retain 405.
     Router::new()
         .route("/api/v1/fleet", routing::get(fleet))
         .route("/api/v1/jobs", routing::get(jobs))
@@ -1344,16 +1257,10 @@ const REFUSAL_TEXT_BYTES: usize = 4096;
 
 /// Puts every client error under `/api/v1` in the JSON error envelope.
 ///
-/// The handlers' own refusals always were. What was not is everything that
-/// refuses before a handler runs: an unknown path answered 404 with an empty
-/// body, a wrong method 405 with an empty body, and a body or query the
-/// extractors could not read 400, 415 or 422 as `text/plain` — so an agent that
-/// parses every answer as JSON and branches on `code` failed to parse exactly
-/// the refusals that say it sent the wrong thing. The status is kept, and so
-/// are the response's headers (`Allow` on a 405); the text becomes `error`,
-/// and `code` is `not_found` for a path that is not a route and
-/// `invalid_arguments` for the rest. A response that is already JSON, or is
-/// not a client error, passes through untouched.
+/// Pre-handler client errors use the same JSON envelope as handler refusals.
+/// Status and headers such as `Allow` are preserved. Non-JSON client errors
+/// become `not_found` for 404 and `invalid_arguments` otherwise. Existing JSON
+/// and non-client responses pass through unchanged.
 async fn json_refusals(request: extract::Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
@@ -1437,18 +1344,9 @@ fn refusal_code_and_text(
     }
 }
 
-/// Refuses a query string on any `/api/v1` request that is not a read, before
-/// anything else happens.
-///
-/// A mutation's arguments are its JSON body, and its handler never looks at the
-/// query. So `POST /api/v1/run?plan=true` ran what the caller meant as a
-/// preview whenever the host count was within `autoconfirm_max_hosts`, and
-/// `.../cancel?hosts=a` cancelled across `@all`. An argument that would be
-/// ignored is refused instead, with 400 and `invalid_arguments`, and nothing is
-/// read, planned, recorded or dialled. Layered on each mutation's method route,
-/// inside `require_token`, so the token is checked first and an unknown path
-/// or a method the route does not accept keeps its 404 or 405; inside
-/// [`json_refusals`], so the answer is the envelope.
+/// Rejects query parameters on mutations before reading or acting on the body.
+/// Mounted on accepted method routes inside `require_token`, preserving auth
+/// precedence and 404/405 behavior. [`json_refusals`] wraps its client error.
 async fn refuse_mutation_query(request: extract::Request, next: Next) -> Response {
     let method = request.method();
     let read = method == http::Method::GET || method == http::Method::HEAD;
@@ -1489,21 +1387,12 @@ async fn refuse_mutation_query(request: extract::Request, next: Next) -> Respons
 async fn note_grant(State(api): State<Api>, request: extract::Request, next: Next) -> Response {
     match grant_of(request.headers(), &api) {
         Some(grant) => state::GRANT.scope(grant, next.run(request)).await,
-        // No token, or one this listener does not know: the handler refuses
-        // it, and there is no grant to name in a record that will not exist.
         None => next.run(request).await,
     }
 }
 
-/// Refuses an `/api/v1` request that carries no token this listener knows,
-/// before anything reads its body.
-///
-/// The answers are the handlers' own, byte for byte: 401 for no valid token,
-/// and 403 with the reason for the read-only token on a route that is not a
-/// `GET` — every such route changes something, and the read-only token holder
-/// is no more entitled to have its upload received than to have it acted on.
-/// The handlers keep their checks, so a route mounted without this layer is
-/// still refused, only later.
+/// Authenticates before reading the body. Invalid tokens get 401.
+/// Read-only tokens get 403 for methods other than `GET` and `HEAD`.
 async fn require_token(State(api): State<Api>, request: extract::Request, next: Next) -> Response {
     let method = request.method();
     let refused = if method == http::Method::GET || method == http::Method::HEAD {
@@ -1532,15 +1421,9 @@ fn mount_mcp(router: Router, api: Api) -> BuiltRouter {
     // handler without the grant this mount inserts is refused rather than run
     //
     let deck = api.deck.clone().served_over_http();
-    // rmcp's default config (3.2 through 3.9) admits only `localhost`,
-    // `127.0.0.1` and `::1` as `Host`, which refused the documented
-    // deployment — a tailnet address or a MagicDNS name — with 403 while
-    // `/api/v1/*` on the same listener answered. That allowlist is a
-    // DNS-rebinding defence, and every request through this mount already
-    // needs the bearer token `guard_mcp` checks, which a rebinding page cannot
-    // hold. rmcp's `Origin` allowlist is off too, because it is a fixed list:
-    // `guard_mcp` applies this server's own `Origin` policy, which
-    // also admits the origin the request was sent to.
+    // MCP uses the listener's bearer-token and Origin policy. The token is
+    // required for every request, so rmcp's localhost-only Host restriction
+    // would reject supported tailnet and MagicDNS deployments.
     let config = StreamableHttpServerConfig::default()
         // Duplicated text/structured run output can exceed the SDK's
         // SSE event cap. Terminal stateless replies use JSON; intermediate
@@ -1708,33 +1591,13 @@ async fn capabilities(
         return *response;
     }
     api.deck.note_usage(Face::Server, "capabilities");
-    Json(Capabilities {
-        schema: answers::schema(),
-        api_version: answers::API_VERSION,
-        approval_version: answers::APPROVAL_VERSION,
-        features: CapabilitiesFeatures {
-            plan_only: true,
-            narrowed_sync: true,
-            safe_plan_summaries: true,
-            typed_mutations: true,
-            interactive_watches: true,
-            coordinated_runs: true,
-        },
-    })
-    .into_response()
+    Json(answers::capabilities()).into_response()
 }
 
 /// The sync profiles this server's own configuration declares.
 ///
-/// Read-only, and it moves nothing: a profile is a declaration, and listing the
-/// declarations is not running them.
-///
-/// Served from the server rather than read by the client, because the
-/// *server's* configuration is the authoritative one for the fleet being
-/// driven. Before it, `tui --remote` filled its Sync tab from the local config
-/// — so a laptop showed its own profiles while acting on somebody else's fleet
-/// — and the browser cockpit, which has no local config at all, showed an empty
-/// tab. Same views, two targets, different answers.
+/// Returns the server's declared profiles without running a transfer. The
+/// server configuration is authoritative for remote TUI and browser clients.
 async fn sync_profiles(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -1771,10 +1634,10 @@ async fn sync_profiles(
     .into_response()
 }
 
-/// Live per-host reachability, load, memory, disk, GPU and detached-job
-/// support. GPU memory is `supported`, `unsupported` or `unknown`; job support
-/// is `supported`, `degraded` or `unsupported`. Probe failures leave telemetry
-/// intact and report `job_support_error`.
+/// Per-host reachability, load, memory, disk, GPU and detached-job support.
+/// GPU memory is `supported`, `unsupported` or `unknown`; job support is
+/// `supported`, `degraded` or `unsupported`; probe failures appear in
+/// `job_support_error`.
 async fn fleet(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -1804,13 +1667,8 @@ async fn fleet(
         Ok(trends) => trends,
         Err(error) => return FaceError::internal(error).into_response(),
     };
-    // Reachability, not a constant. This said `ok: true` for a fleet with
-    // three machines down, while `spacedeck status --json` over the same core
-    // said `false` and exited 3 — so the cockpit's own fleet view could not
-    // tell a healthy fleet from a dead one by the field that exists to say it.
-    // A `jobs` or `logs` query answers `true` whatever it found, deliberately;
-    // a host that never answered is not a finding, it is the query failing for
-    // that host.
+    // `ok` reflects whether any host answered. Jobs and logs retain their
+    // listing semantics. Unanswered hosts are reported as unreachable.
     let unreachable = samples.iter().filter(|s| !s.reachable).count();
     Json(json!({
         "schema": contract::SCHEMA,
@@ -1827,10 +1685,7 @@ async fn fleet(
     .into_response()
 }
 
-/// Every job the host set is carrying, with its state, placement and age.
-///
-/// Fans out with a bound rather than asking hosts one at a time, so a fleet
-/// with one machine down costs one timeout instead of N.
+/// List jobs on selected hosts, with state, placement and age.
 async fn jobs(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -1845,29 +1700,15 @@ async fn jobs(
         Err(error) => return error.into_response(),
     };
     let client = api.deck.job_client();
-    // Fanned out, like the CLI's `jobs`. Polled one at a time this endpoint
-    // paid every unreachable host's `connect_timeout` in series: against a
-    // fleet with sixteen hosts down it took 16.98s, where `spacedeck jobs`
-    // answered the same question in 1.02s. Both cockpits read this, so the
-    // whole Jobs view waited out the arithmetic.
-    // Collected with a loop rather than a closure: a closure here has to
-    // satisfy a higher-ranked bound the borrow of `client` cannot meet, and
-    // axum rejects the handler rather than the call.
+    // Fan out host polls so unreachable hosts do not each add a serial
+    // `connect_timeout`. Keep the loop form to satisfy the handler's borrow bounds.
     let scope = if query.all.unwrap_or(false) {
         PollScope::All
     } else {
         PollScope::Active
     };
-    // One listing for every face. This route used to fan out and build
-    // its own rows, and it neither dropped a job that had already reached a
-    // terminal state nor sorted the answer — so the same fleet, at the same
-    // instant, gave a person at a terminal and an agent over HTTP two different
-    // lists in two different orders. The retention sweep travels with it:
-    // an operator who drives the fleet from the cockpit collected nothing
-    // before, and every job directory holds the mode-0600 `env` file the
-    // retention window is what bounds.
-    // Each host's poll is bounded like the other faces' (`telemetry_timeout`),
-    // so one wedged host reads as unreachable instead of holding the route.
+    // Share the CLI listing's ordering, terminal filtering and retention sweep.
+    // Bound each host poll by `telemetry_timeout`. Stalled hosts are unreachable.
     let listing = listing::list_jobs_within(
         &client,
         &hosts,
@@ -1917,12 +1758,9 @@ async fn jobs(
 
 /// A listing's answer: 200 as it is, or 503 when it reached no host.
 ///
-/// The CLI rule of the design, on this face. `ok: true` beside an empty `results`
-/// and every host unreachable read as "nothing running", and an agent that
-/// believes that resubmits work that is still running. One host answering with
-/// nothing is an answer and stays 200. The body keeps the listing's own
-/// fields — an empty `results` and the counts — so a reader that decodes the
-/// listing still can, and adds the refusal envelope's `code` and `error`.
+/// Returns 503 only when no host answered. One reachable host with an empty
+/// result is a successful 200. The body retains listing fields and adds the
+/// refusal `code` and `error` on failure.
 fn listing_answer(
     mut body: serde_json::Value,
     hosts: usize,
@@ -1941,11 +1779,8 @@ fn listing_answer(
     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
 
-/// A slice of one job's log, by byte offset.
-///
-/// Answers `next_offset` and `generation` beside the text: a follower pays only
-/// for new bytes, and a changed generation is how it learns the file was
-/// rotated or truncated under it rather than silently re-reading old output.
+/// Read a job log slice by byte offset; returns `next_offset` and `generation`
+/// for polling and detecting rotation or truncation.
 async fn logs(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2040,12 +1875,9 @@ fn unavailable_job_lookup(job: &JobId, evidence: &JobLookupEvidence) -> Response
         .into_response()
 }
 
-/// Fan-out exec over HTTP, behind the plan gate.
-///
-/// The one mutating REST endpoint, and the reason the gate exists on this face:
-/// a request that would reach more hosts than `autoconfirm_max_hosts` is
-/// answered with a plan and a token rather than executed, and the same token is
-/// spendable from any face because the plan store is shared.
+/// Fan-out exec over HTTP. Requests above `autoconfirm_max_hosts` receive a
+/// plan and token instead of running; the shared plan store accepts that token
+/// from any face.
 async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBody>) -> Response {
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
@@ -2089,7 +1921,7 @@ async fn run_authorised(api: &Api, body: &RunBody) -> Result<Response, FaceError
     // HTTP, MCP and CLI bind the same effective private run material.
     if let Some(plan) = api.deck.gate_with_plan(
         &crate::state::Gate {
-            // `Face::Server`, not `Face::Mcp`. The gate hardcoded the MCP face, so
+            // `Face::Server`, not `Face::Mcp`. The permission check hardcoded the MCP face, so
             // every plan the cockpit or a browser produced over HTTP was filed
             // under a face that had not been used.
             face: Face::Server,
@@ -2178,7 +2010,7 @@ where
                 return FaceError::internal("this answer could not be rendered as JSON")
                     .into_response();
             };
-            // A plan is not a result: the gate answers 202 over this face, as
+            // A plan is not a result: the permission check answers 202 over this face, as
             // `POST /api/v1/run` already did, so a client can branch on the
             // status before it parses anything.
             if body.get("confirmation_required") == Some(&json!(true)) {
@@ -2191,9 +2023,8 @@ where
     }
 }
 
-/// Free capacity slots per host, with effective capacity policy. A failed
-/// recovery probe remains a reachable candidate with an `unknown` policy;
-/// occupancy transport failure makes the row unreachable.
+/// List free capacity slots per host, with effective capacity policy. Failed
+/// recovery probes keep hosts reachable with an `unknown` policy.
 async fn free(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2210,7 +2041,7 @@ async fn free(
     served(&api, "free", api.deck.free_slots_operation(args)).await
 }
 
-/// One fresh literal round trip to a host.
+/// Check reachability with one fresh round trip to the host.
 async fn ping(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2255,7 +2086,7 @@ async fn ping(
     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
 
-/// What the capability probe says about one host.
+/// Check one host's detached-job and transfer-tool support.
 async fn host_detail(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2269,10 +2100,7 @@ async fn host_detail(
     served(&api, "host", api.deck.config_check_operation(args)).await
 }
 
-/// Whether each host can carry detached jobs, and what it is missing.
-///
-/// The `config check` verb and the MCP `config_check` tool over this face: the
-/// capability probe for a whole host set, before work is placed or pushed.
+/// Check detached-job and transfer-tool support on selected hosts.
 async fn config_check(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2285,7 +2113,7 @@ async fn config_check(
     served(&api, "config_check", api.deck.config_check_operation(args)).await
 }
 
-/// One job's record, wherever on the fleet it is.
+/// Read one job's record from selected hosts.
 async fn job_detail(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2304,7 +2132,7 @@ async fn job_detail(
     served(&api, "job", api.deck.job_status_operation(args)).await
 }
 
-/// The terminal sessions on every host in the set.
+/// List terminal sessions on selected hosts.
 async fn sessions(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2341,7 +2169,7 @@ async fn sessions(
     }
 }
 
-/// One session's visible pane, without attaching to it.
+/// Read a session's visible pane without attaching.
 async fn peek(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2383,7 +2211,7 @@ async fn peek_alias(
     served(&api, "peek", api.deck.peek_session_operation(args)).await
 }
 
-/// What was run against this fleet, newest first.
+/// List fleet audit history, newest first.
 async fn history(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2411,7 +2239,7 @@ async fn history(
     }
 }
 
-/// Slot-hours by manifest, actor or host.
+/// List observed slot-hours by manifest, actor or host.
 async fn ledger(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2427,7 +2255,7 @@ async fn ledger(
     served(&api, "ledger", api.deck.ledger_operation(args)).await
 }
 
-/// Why this machine cannot do what it is being asked to do.
+/// Diagnose this machine and, unless disabled, probe its hosts.
 async fn doctor(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2440,7 +2268,7 @@ async fn doctor(
     served(&api, "doctor", api.deck.doctor_operation(args)).await
 }
 
-/// The cards the telemetry ring saw idle for a whole window.
+/// List GPUs that stayed below the utilization threshold for the full window.
 async fn gpus_idle(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2457,7 +2285,7 @@ async fn gpus_idle(
     served(&api, "gpus_idle", api.deck.gpus_idle_operation(args)).await
 }
 
-/// The plan tokens this fleet has minted and not yet consumed.
+/// List this fleet's unconsumed confirmation tokens.
 async fn plans(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2474,14 +2302,8 @@ async fn plans(
     {
         Ok(mut body) => {
             if !may_mutate {
-                // The read-only token is the one handed to a phone from a QR
-                // code, and a pending plan is an authorisation waiting to be
-                // spent. Confirming still needs the mutating token, so the
-                // token here is not a key the reader can turn — but it is the
-                // name of one, and a credential a holder cannot use is a
-                // credential they should not be handed. What is left is what
-                // the same holder can already read through `history`: which
-                // verb is waiting, on which hosts, and in what words.
+                // A pending plan still requires the mutating token to confirm.
+                // This projection omits its token while retaining readable plan details.
                 for plan in &mut body.plans {
                     REDACTED_TOKEN.clone_into(&mut plan.token);
                 }
@@ -2492,7 +2314,7 @@ async fn plans(
     }
 }
 
-/// Withdraw a plan token before it is used or expires.
+/// Revoke a plan token before use or expiry.
 async fn revoke_plan(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2503,7 +2325,7 @@ async fn revoke_plan(
     }
     api.deck.note_usage(Face::Server, "plans revoke");
     let args = PlansRevokeArgs { plan_token: token };
-    // No gate of its own: revoking removes an authorisation, so the failure
+    // No confirmation of its own: revoking removes an authorisation, so the failure
     // mode is that something does not happen.
     match state::FACE
         .scope(Face::Server, async {
@@ -2602,7 +2424,7 @@ fn optional_json_body<T: DeserializeOwned + Default>(
     })
 }
 
-/// Queue a manifest's jobs onto the fleet.
+/// Queue a manifest's jobs on selected hosts.
 async fn submit(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2623,13 +2445,8 @@ async fn submit(
     served(&api, "submit", Box::pin(api.deck.submit_operation(args))).await
 }
 
-/// Run an earlier record again, exactly as it ran.
-///
-/// The MCP `replay` tool over this face, behind the same plan gate: the
-/// record supplies the host set, command or script path, working directory
-/// and environment names. A submit record needs an `idempotency_token`, and a
-/// run whose script arrived as a body is refused rather than replayed as
-/// something else.
+/// Replay a recorded run or submit with its original inputs. Runs with a script
+/// body are refused; submit records require their `idempotency_token`.
 async fn replay(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2641,7 +2458,7 @@ async fn replay(
     Box::pin(served(&api, "replay", api.deck.replay_operation(args))).await
 }
 
-/// Re-adopt a half-drained manifest and place what fits.
+/// Resume a coordinated run and place its remaining work.
 async fn resume(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2660,7 +2477,7 @@ async fn resume(
     Box::pin(served(&api, "resume", api.deck.resume_operation(args))).await
 }
 
-/// Execute a named sync profile, or plan it.
+/// Run a named sync profile or preview its transfers.
 async fn run_sync(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2678,7 +2495,7 @@ async fn run_sync(
     served(&api, "sync", api.deck.sync_operation(args)).await
 }
 
-/// Starts an owned, bounded sync or gang watch.
+/// Start an owned sync or gang watch.
 async fn start_watch(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2699,7 +2516,7 @@ async fn start_watch(
     }
 }
 
-/// Renews an owned watch lease.
+/// Renew an owned watch lease.
 async fn watch_heartbeat(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2716,7 +2533,7 @@ async fn watch_heartbeat(
     }
 }
 
-/// Reads an owned watch's lifecycle and bounded event history.
+/// Read an owned watch's state and recent events.
 async fn watch_status(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2737,7 +2554,7 @@ async fn watch_status(
     }
 }
 
-/// Stops an owned watch, detaching gang supervision where applicable.
+/// Stop an owned watch; gang jobs continue without supervision.
 async fn stop_watch(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2754,11 +2571,7 @@ async fn stop_watch(
     }
 }
 
-/// Send local files to a host set, without a profile.
-///
-/// "Local" is the server's machine, not the browser's: this face runs where
-/// the files are, and a phone asking for a copy is asking the server
-/// to send its own files.
+/// Send files from the server machine to selected hosts, without a profile.
 async fn copy(State(api): State<Api>, headers: HeaderMap, Json(body): Json<CopyBody>) -> Response {
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
@@ -2775,7 +2588,7 @@ async fn copy(State(api): State<Api>, headers: HeaderMap, Json(body): Json<CopyB
     served(&api, "copy", api.deck.copy_operation(args)).await
 }
 
-/// Bring a path back from each host, without a profile.
+/// Fetch a path from selected hosts, without a profile.
 async fn fetch(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2795,7 +2608,7 @@ async fn fetch(
     served(&api, "fetch", api.deck.fetch_operation(args)).await
 }
 
-/// Wake hosts that are off.
+/// Send wake-on-LAN packets to selected hosts.
 async fn wake(State(api): State<Api>, headers: HeaderMap, Json(body): Json<WakeBody>) -> Response {
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
@@ -2852,16 +2665,9 @@ async fn events(
     let unauthenticated = if pre_authorised {
         None
     } else {
-        // Claimed before the upgrade, released by `stream_events` once the
-        // token frame has been read — or once the deadline has passed without
-        // one. Refusing here costs the caller a 503 and costs this process
-        // nothing; accepting past the ceiling costs a task and a socket.
-        //
-        // The peer's own share first: the global ceiling alone let one
-        // token-less address hold every place and keep the cockpit out. The
-        // peer is known only when the listener is `serve_listener`, which
-        // stamps it on the request; a router served some other way keeps the
-        // global ceiling and nothing finer.
+        // Reserve before upgrade and release after token admission or timeout.
+        // Enforce peer and global caps when the listener supplies peer identity.
+        // Routers without it retain the global cap.
         let peer = pending_socket_peer(peer, quota);
         match admit_pending_socket(&api.pending_peers, &api.unauthenticated_sockets, peer) {
             Ok(permit) => Some(permit),
@@ -2900,12 +2706,8 @@ fn pending_socket_peer(
 
 /// The most a client may send on the event socket in one message or frame.
 ///
-/// The client sends one thing that matters, its token; after that only
-/// control frames. The WebSocket codec's defaults (64 MiB per message, 16 MiB
-/// per frame) let each of the sixteen sockets waiting for a token make this
-/// process buffer that much before any comparison. Four kibibytes holds any
-/// token an operator types or generates, and `serve` refuses a longer one
-/// before it binds.
+/// The first frame carries the token. Four KiB accommodates generated tokens.
+/// `serve` rejects longer tokens before binding.
 pub const MAX_CLIENT_FRAME_BYTES: usize = 4096;
 
 /// How long a client has to send its token before the socket is closed.
@@ -2923,14 +2725,9 @@ const MAX_UNAUTHENTICATED_SOCKETS: usize = 16;
 
 /// How many of those sockets every loopback peer together may hold.
 ///
-/// Loopback has no per-address share, because behind `tailscale serve` every
-/// tailnet client arrives from it. Without a bound below the ceiling, though,
-/// another account on the same machine could hold all sixteen — renewing each
-/// at its deadline — and keep out a cockpit reaching a directly bound tailnet
-/// address, in both documented deployments. Twelve still covers the whole
-/// tailnet's cockpits reconnecting behind the proxy and leaves four places for
-/// peers that are not loopback. The proxy's forwarding headers are not used to
-/// tell loopback clients apart: a local account can send them too.
+/// Loopback peers share a cap of twelve because `tailscale serve` masks tailnet
+/// clients behind loopback. Forwarding headers are untrusted and cannot split
+/// the share. Four global slots remain for non-loopback peers.
 const MAX_LOOPBACK_UNAUTHENTICATED_SOCKETS: usize = 12;
 
 /// How many event frames a per-socket pump may retain while its reader drains.
@@ -3322,10 +3119,8 @@ async fn stream_events(
 
 /// The checks that stop a listener before it starts.
 ///
-/// Public so a caller can run them *before* announcing that it is serving. The
-/// CLI printed "serving on ..." and then called `serve_http`, which refused a
-/// public bind or an empty token — so both failures that prevent a listener
-/// starting were announced as a successful start first.
+/// Call before announcing the listener, so invalid tokens and unacknowledged
+/// public binds fail before serving starts.
 ///
 /// # Errors
 ///
@@ -3435,67 +3230,33 @@ pub struct ServeLimits {
     /// How long a peer has to send a complete request head, on a new
     /// connection and between requests on a kept-alive one.
     ///
-    /// `axum::serve` sets no header timer at all, so half a request line held
-    /// a connection — and a file descriptor — open for as long as the peer
-    /// liked: 300 such connections were still open after 55 s. Ten seconds is
-    /// far longer than any real client on a tailnet takes to send a few
-    /// hundred bytes of headers, and short enough that a peer trickling them
-    /// has to keep reconnecting to hold anything.
+    /// Bounds slow or incomplete request heads and releases their connections.
     pub header_read_timeout: Duration,
     /// How long a request's body may take to arrive, counted from the moment
     /// its head was complete.
     ///
-    /// The header deadline ends once the head is in, and nothing else bounded
-    /// the body: a head promising 100 kB and then silence held the connection
-    /// indefinitely. A request without a valid token is refused before its
-    /// body is read at all; this is the bound on the rest, including a holder
-    /// of the token whose upload has stalled. Past it the body read fails, the
-    /// request is answered with an error, and the connection is closed.
-    /// Every body this API accepts is a JSON document of at most 2 MB (4 MB at
-    /// `/mcp`), which a tailnet link delivers in well under a second; a 2 MB
-    /// body needs about 550 kbit/s sustained to arrive within the default
-    /// 30 s, and a 4 MB one twice that. A slower link sees its upload answered
-    /// 408.
+    /// Bounds the complete body read after the head arrives. Unauthenticated
+    /// requests are rejected before body reads. Accepted bodies are at most
+    /// 2 MB, or 4 MB at `/mcp`. Expiry returns 408 and closes the connection.
     pub body_read_timeout: Duration,
     /// How many connections the listener holds at once, across every peer.
     ///
-    /// Past this the listener stops accepting until one closes, so the kernel's
-    /// backlog absorbs a burst instead of this process's descriptor table. An
-    /// operator's fleet — a cockpit, a phone, an agent or two, each with a
-    /// handful of connections — is two orders of magnitude below it.
-    ///
-    /// A connection upgraded to a WebSocket still counts here while it lives,
-    /// and the event stream bounds such sockets further on its own
-    /// (`limits.max_event_connections`, and sixteen waiting for a token).
-    /// `serve_http` lowers this to three quarters of the open-file soft limit,
-    /// so the SSH sessions and telemetry probes the requests start still have
-    /// descriptors when the listener is full.
+    /// Accepted `WebSockets` count until closed. The event stream has separate
+    /// limits. `serve_http` fits this cap to three quarters of the open-file
+    /// limit, preserving descriptors for SSH and telemetry work.
     pub max_connections: usize,
     /// How many connections one peer may hold at once.
     ///
-    /// Checked after accept, because the peer is not known before it; a
-    /// connection past the quota is closed without a response. A global
-    /// unicast IPv6 peer is counted by its /64, which is what one host is
-    /// normally handed, so rotating through its own addresses does not
-    /// multiply its share; a unique-local or link-local one — every tailnet
-    /// node, every LAN host — by its full address, because its /64 is shared.
-    /// A loopback peer has no share of its own and only the global cap applies:
-    /// behind `tailscale serve` every tailnet client arrives from loopback,
-    /// and a per-address quota there would be one quota for everybody.
+    /// Checked after accept. Excess connections close without a response.
+    /// Global-unicast IPv6 peers are keyed by /64, other IPv6 peers by full
+    /// address, and loopback uses only the global cap.
     pub max_connections_per_peer: usize,
     /// How many event-stream sockets one peer may hold while they wait for
     /// their token frame.
     ///
-    /// The global ceiling on such sockets is sixteen, and each may be held for
-    /// the token-frame deadline and then taken again, so without a per-peer
-    /// share one token-less peer could hold all sixteen indefinitely and keep
-    /// the browser cockpit — which must upgrade before it can authenticate —
-    /// locked out. Four covers a reconnecting cockpit, a phone and a tab on one
-    /// address. Peers are keyed as for
-    /// [`max_connections_per_peer`](Self::max_connections_per_peer), except
-    /// that loopback peers, which have no per-address share, together hold at
-    /// most twelve of the sixteen, so another local account cannot take every
-    /// place from peers reaching a directly bound address.
+    /// Limits unauthenticated sockets before token admission. Peer keys match
+    /// [`max_connections_per_peer`](Self::max_connections_per_peer). Loopback
+    /// peers share at most twelve of the sixteen global slots.
     pub max_pending_sockets_per_peer: usize,
     /// How long shutdown waits for in-flight requests before it returns
     /// anyway.
@@ -3523,12 +3284,8 @@ impl ServeLimits {
     /// These limits with [`max_connections`](Self::max_connections) fitted
     /// under an open-file soft limit.
     ///
-    /// A quarter of the limit is left for everything that is not an accepted
-    /// connection — the SSH sessions a request starts, telemetry probes, state
-    /// files, the listener itself. Under systemd the soft limit is commonly
-    /// 1024, the same number as the default cap, and a full listener then left
-    /// no descriptor for the SSH dial the request was made for. `None` means
-    /// the limit is unknown or unlimited, and changes nothing.
+    /// Leaves a quarter of the soft limit for SSH, telemetry, state files and
+    /// the listener. `None` means unknown or unlimited and leaves the cap unchanged.
     #[must_use]
     pub fn fitted_to_descriptors(mut self, soft_limit: Option<u64>) -> Self {
         if let Some(limit) = soft_limit {
@@ -3604,12 +3361,9 @@ fn raise_descriptor_limit() -> Option<u64> {
 
 /// Resolves on the first SIGINT or, on Unix, SIGTERM.
 ///
-/// On Unix both handlers are installed when this is called rather than when the
-/// future is first polled, so the caller can report a failure to install them
-/// before it starts serving, and a SIGINT that arrives before the first poll is
-/// not the default "terminate now". (`tokio::signal::ctrl_c` installs its
-/// handler only on first poll, which is why it is used only where there is no
-/// Unix signal API.)
+/// On Unix, handlers are installed immediately so setup failures can be
+/// reported before serving and early signals are handled. Other platforms use
+/// `tokio::signal::ctrl_c`.
 fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
     #[cfg(unix)]
     {
@@ -3638,20 +3392,10 @@ fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
 
 /// Serves `app` on `listener` under `limits` until `shutdown` resolves.
 ///
-/// This is the loop `serve_http` runs, public so a test can drive the real
-/// connection handling — the header and body deadlines, the per-peer bounds,
-/// the peer address the event stream reads, the drain — on a port of its own.
-/// Each connection is HTTP/1.1 with upgrades, which is what the WebSocket event
-/// stream and streamable-HTTP MCP need; the request carries
-/// [`axum::extract::ConnectInfo`]`<SocketAddr>` for the peer.
-///
-/// `limits` is used as given: fitting the connection cap to the open-file
-/// limit is `serve_http`'s job, via [`ServeLimits::fitted_to_descriptors`].
-///
-/// On shutdown the listener is closed first, so nothing new is accepted, then
-/// every open connection is told to finish the request it is serving and
-/// close, and this returns once they have or once
-/// [`ServeLimits::shutdown_grace`] has passed.
+/// Serves HTTP/1.1 with upgrades and peer information. `limits` is used as
+/// given. The caller must use [`ServeLimits::fitted_to_descriptors`].
+/// Shutdown stops accepts, drains active requests, then returns after completion
+/// or [`ServeLimits::shutdown_grace`].
 pub async fn serve_listener<F>(listener: TcpListener, app: Router, limits: ServeLimits, shutdown: F)
 where
     F: Future<Output = ()> + Send + 'static,
@@ -3770,14 +3514,9 @@ fn is_connection_error(error: &io::Error) -> bool {
 
 /// A request body that fails once its deadline has passed.
 ///
-/// A deadline on the whole body rather than on each frame, so a peer trickling
-/// one byte just inside a per-frame timeout still runs out of time. The error
-/// reaches whatever is reading the body, and hyper closes a connection whose
-/// request body was not read to its end.
-///
-/// `expired` is set when the deadline fails a read, so the listener can answer
-/// the request as a timeout whatever the reader made of the error — a `Json`
-/// extractor, left alone, answers it as a plain-text 400.
+/// Applies one deadline to the complete body, preventing slow trickle reads.
+/// `expired` lets the listener return a timeout response instead of an extractor's
+/// generic error.
 struct DeadlineBody<B> {
     inner: B,
     deadline: Pin<Box<Sleep>>,
@@ -3866,19 +3605,9 @@ struct PendingSocketQuota(usize);
 
 /// What a peer's per-peer quotas are counted under.
 ///
-/// A loopback peer — 127.0.0.0/8, `::1`, or either mapped into IPv6 — is
-/// [`PeerKey::Loopback`], one key for all of them: behind `tailscale serve` or
-/// any local proxy every client arrives from loopback, so a per-address share
-/// there would be one share for the whole tailnet. What a loopback peer is held
-/// to is the caller's choice (see [`PeerSlots::try_acquire`]).
-///
-/// An IPv6 peer is otherwise counted by its /64 when it is global unicast,
-/// because such a host is normally handed a whole /64 and can pick a fresh
-/// address in it for every connection. A unique-local (`fc00::/7`) or
-/// link-local (`fe80::/10`) peer is counted by its full address: every tailnet
-/// node's address sits in Tailscale's one ULA /64 (`fd7a:115c:a1e0::/48`), and
-/// every host on a LAN shares its link's /64, so a /64 key there gave one
-/// token-less node the whole tailnet's share.
+/// Loopback addresses share [`PeerKey::Loopback`]. Global-unicast IPv6 peers
+/// use /64 keys. Unique-local and link-local peers use full-address keys.
+/// Loopback quotas are selected by [`PeerSlots::try_acquire`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PeerKey {
     /// Every loopback peer, together.

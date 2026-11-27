@@ -260,8 +260,8 @@ pub(super) struct GangCandidates<'h> {
 /// that are not the machine their entry pins.
 ///
 /// An unreachable host contributes no capacity rather than failing the
-/// admission: it is simply not a candidate this round. Which is right, and is
-/// not the same thing as a host that answered and had no room — so the two are
+/// admission: it is not a candidate this round. That differs from a host that
+/// answered and had no room, so the two are
 /// kept apart, because "only 0 of 2 ranks could be placed" read as a verdict on
 /// the gang when it was a verdict on the network. An identity mismatch is
 /// neither, and is no candidate at all.

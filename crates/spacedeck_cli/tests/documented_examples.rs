@@ -1,19 +1,5 @@
-//! Every `$ spacedeck …` console line, and every inline `` `spacedeck …` ``
-//! span, in the pages listed in [`PAGES`] is parsed by the real CLI.
-//!
-//! Inline spans count too because prose examples can sit outside console
-//! blocks. Every page must yield at least one example, so a page that stops
-//! matching fails rather than passing empty.
-//!
-//! The examples are what a reader types first, and a flag that was renamed
-//! leaves them looking right and failing — the shape `docs/reference/cli.md` is
-//! generated to prevent for the reference pages, applied to the prose ones that
-//! cannot be generated because their value is the commentary around them.
-//!
-//! Parsing only. Nothing here contacts a host, no manifest has to exist, and a
-//! placeholder like `<id>` is a perfectly good value as far as `clap` is
-//! concerned. What this catches is a flag that no longer exists, a required
-//! argument that was added, and a subcommand that was renamed.
+//! Parse console and inline examples from both public guides with the real CLI.
+//! Placeholders are accepted as arguments. Only the private fixture executes commands.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -203,9 +189,8 @@ fn every_documented_command_line_parses() {
     assert!(
         lines
             .iter()
-            .any(|(page, command)| page.ends_with("automation.md")
-                && command == "submit ppo-sweep.toml --plan"),
-        "the inline-span extractor missed the automation guide's submit example"
+            .any(|(page, command)| page.ends_with("automation.md") && command == "schema"),
+        "the inline-span extractor missed the automation guide's schema example"
     );
     assert!(
         lines.len() >= 10,

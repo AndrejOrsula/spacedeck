@@ -85,14 +85,11 @@ pub const MAX_ULID_TIMESTAMP_MS: u64 = (1_u64 << 48) - 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenAuthority {
-    /// The inventory host that stores token metadata. Required when the
-    /// `[token_authority]` table is present.
+    /// Inventory host that stores token metadata.
     pub locator: String,
-    /// The immutable machine identity pinned by configuration. Required when
-    /// the `[token_authority]` table is present.
+    /// Immutable machine identity pinned by configuration.
     pub machine_id: String,
-    /// The stable namespace shared by every client of this fleet. Required
-    /// when the `[token_authority]` table is present.
+    /// Stable namespace shared by every client of this fleet.
     pub namespace: String,
 }
 
@@ -1551,12 +1548,7 @@ fn validate_submission_text(field: &'static str, value: &str) -> Result<(), Auth
 }
 
 fn is_submission_env_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_AUTHORITY_COMPONENT_BYTES
-        && name.bytes().enumerate().all(|(index, byte)| {
-            byte == b'_'
-                || (byte.is_ascii_alphanumeric() && (index > 0 || byte.is_ascii_alphabetic()))
-        })
+    name.len() <= MAX_AUTHORITY_COMPONENT_BYTES && render::is_portable_env_name(name)
 }
 
 fn validate_created_at(created_at_ms: Option<u64>) -> Result<(), AuthorityError> {
@@ -2263,32 +2255,11 @@ pub fn digest(token: &str) -> String {
     format!("{:016x}", hash(token))
 }
 
-/// Which host holds a token's record.
+/// Selects a token's stable home host using rendezvous hashing.
 ///
-/// **Rendezvous hashing**, not `hash(token) % len`. The difference is the whole
-/// point of this function, and the first version got it wrong in a way that
-/// quietly disarmed the mechanism.
-///
-/// A token's home has to stay put, because that is the only place a retry knows
-/// to look: the architecture says as much — derive it from placement and "a retry re-runs
-/// placement, lands on a different host, finds no token, and launches the
-/// duplicate the mechanism exists to prevent". Deriving it from the token and
-/// then indexing modulo the fleet size has exactly that failure with an extra
-/// step. Adding one host to the inventory changes `len`, which moves *almost
-/// every* token: the retry asks a host that has never heard of it, is told it
-/// won, and launches the duplicate. The design records the unreachable-home
-/// case and not this one.
-///
-/// Rendezvous hashing scores every host for the token and takes the highest.
-/// Adding a host moves only the tokens that host now scores highest for —
-/// roughly one in N rather than nearly all — and removing one moves only the
-/// tokens it held, which is the case the fleet sweep already covers because
-/// that host is gone.
-///
-/// The name breaks a tie, so the answer never depends on the order the
-/// configuration file happened to list its hosts in.
-///
-/// Returns `None` only for an empty fleet.
+/// Unlike `hash(token) % len`, adding a host moves only tokens it scores above
+/// existing hosts, keeping retries aimed at their claim. Host names break ties,
+/// independent of inventory order. Returns `None` for an empty fleet.
 #[must_use]
 pub fn home<'a>(token: &str, hosts: &'a [Host]) -> Option<&'a Host> {
     hosts.iter().max_by(|a, b| {

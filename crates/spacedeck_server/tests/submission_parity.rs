@@ -1409,7 +1409,7 @@ async fn assert_changed_catalog_approval_is_spent(
     assert!(
         changed_catalog["error"]
             .as_str()
-            .is_some_and(|error| error.contains("now spent")),
+            .is_some_and(|error| error.contains("cannot be used again")),
         "HTTP {status}, error envelope: {diagnostic}"
     );
     let (status, spent_token) = rest_submit(

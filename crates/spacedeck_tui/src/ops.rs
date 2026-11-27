@@ -1,4 +1,4 @@
-//! The seam between what the cockpit draws and where the data comes from.
+//! The interface between cockpit views and their data source.
 //!
 //! The TUI holds no fleet logic of its own. It asks a [`FleetOps`] for
 //! snapshots and issues, and renders whatever it gets — which is what lets the
@@ -7,12 +7,11 @@
 //! # Why this trait exists rather than a direct call
 //!
 //! `spacedeck_core`'s transport is russh over tokio, which does not build for
-//! `wasm32-unknown-unknown`. Under WASM the core supplies *types* only — that is
-//! exactly what the `system` feature gate buys — and the cockpit's data source
-//! becomes the REST/WS API instead of an SSH session. Two implementations, one
-//! trait, one view layer.
+//! `wasm32-unknown-unknown`. Under WASM the core supplies *types* only. The
+//! browser uses the REST/WS API instead of an SSH session. Both use the same
+//! trait and view layer.
 //!
-//! The seam is also what makes the views testable: every test in this crate
+//! This interface also makes the views testable: every test in this crate
 //! renders against a canned implementation, with no host and no terminal.
 
 mod canned;

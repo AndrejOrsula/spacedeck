@@ -15,7 +15,7 @@ fn a_failure_after_the_gate_never_claims_nothing_ran() {
     use spacedeck::contract::{ErrorCode, ExitCode};
     use spacedeck::workflow::WorkflowError;
     // The plan token is spent by then, so an `Invalid` that would be exit
-    // 2 before the gate is an internal total failure after it.
+    // 2 before confirmation becomes an internal total failure after it.
     let e = guard::after_gate(WorkflowError::Invalid("late".to_owned()));
     assert_eq!(e.exit, ExitCode::TotalFailure);
     assert_eq!(e.code, Some(ErrorCode::Internal));

@@ -196,12 +196,8 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(feature = "native")]
 use tokio::time as tokio_time;
 
-/// The cockpit's hold on the terminal: raw mode and the alternate screen, put
-/// back whatever ends the run.
-///
-/// Taken right after raw mode is enabled, so a setup step that fails later
-/// returns through `Drop`. The panic hook and the hand-over to a foreground
-/// command call the same [`restore_terminal`], so there is one teardown.
+/// Owns raw mode and the alternate screen until teardown.
+/// Acquired immediately after raw mode so `Drop` restores partial setup too.
 #[cfg(feature = "native")]
 struct TerminalGuard {
     armed: bool,
@@ -239,11 +235,8 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// External stop signals the event loop turns into an orderly quit.
-///
-/// Registering them before raw mode is enabled avoids the default disposition
-/// terminating the process while the terminal is held. Raw-mode Ctrl-C remains
-/// a crossterm key event and follows its existing key handling path.
+/// Signal listeners registered before raw mode to allow orderly teardown.
+/// Raw-mode Ctrl-C remains a crossterm key event.
 #[cfg(unix)]
 struct TerminalSignals {
     interrupt: Signal,
@@ -275,12 +268,8 @@ impl TerminalSignals {
     }
 }
 
-/// Leaves raw mode and the alternate screen and shows the cursor.
-///
-/// Each step runs whatever the one before it returned, so one failed write
-/// cannot leave the others in place; the first failure is reported. Raw mode
-/// goes first because it has the widest effect on the shell. `ratatui::restore`
-/// is not used: it stops at the first failure and never shows the cursor.
+/// Attempts all terminal cleanup steps, then returns the first error.
+/// Raw mode is disabled first. The cursor is shown even if another step fails.
 #[cfg(feature = "native")]
 fn restore_terminal() -> io::Result<()> {
     let raw = terminal::disable_raw_mode();
@@ -289,12 +278,7 @@ fn restore_terminal() -> io::Result<()> {
     raw.and(screen).and(cursor)
 }
 
-/// Restores the terminal before any panic is reported.
-///
-/// A panic leaves a shell in raw mode on the alternate screen with no cursor
-/// exactly when the cockpit has just told the operator nothing, and the hook
-/// runs even where nothing unwinds past the guard. The report follows the
-/// restore, so the message lands on a usable screen.
+/// Restores the terminal before reporting a panic.
 #[cfg(feature = "native")]
 fn restore_terminal_on_panic() {
     let report = panic::take_hook();
@@ -306,11 +290,9 @@ fn restore_terminal_on_panic() {
 
 /// Runs the cockpit until the operator leaves.
 ///
-/// On Unix, this function registers Tokio listeners for SIGINT, SIGHUP and
-/// SIGTERM. Tokio keeps each process signal handler installed after its
-/// listener drops, including if a later registration or terminal setup fails.
-/// Embedding applications must arrange their subsequent signal handling;
-/// returning from this function does not restore the default handlers.
+/// On Unix, Tokio signal handlers for SIGINT, SIGHUP and SIGTERM remain
+/// installed after this function returns. Embedders must arrange later signal
+/// handling themselves.
 ///
 /// # Errors
 ///
@@ -373,19 +355,9 @@ const ABANDONED: &str = "spacedeck: abandoned an action in flight: whatever was 
                          still be running, and the audit log has no entry for it";
 
 #[cfg(feature = "native")]
-/// What an effect came back with, once its wait is over.
-///
-/// Every effect that talks to the fleet is split in two: `start` reads the
-/// state, marks it, and returns a future that borrows nothing of it; `absorb`
-/// takes the answer and folds it back in. The gap between them is where the
-/// cockpit keeps drawing and reading keys. Before the split an effect held
-/// `&mut App` for the whole of its await, and a `run` against a host that
-/// hung was a cockpit that could not even change view.
-///
-/// The variants carry what they were asked about where it matters: the
-/// operator may have moved to another job or session while the answer was on
-/// its way, and splicing it into the wrong one renders a log that never
-/// existed.
+/// Effect result plus the request context needed to apply it safely.
+/// Answers are folded after completion, leaving the event loop free to draw
+/// and accept input while requests are in flight.
 enum Answer {
     Fleet(
         Result<Vec<HostSample>, ops::OpsError>,
@@ -408,7 +380,7 @@ enum Answer {
         result: Result<String, ops::OpsError>,
     },
     Run {
-        /// What came back: the answers, or the face's gate holding the call.
+        /// What came back: the answers, or a server plan that needs confirmation.
         result: Result<RunAnswer, ops::OpsError>,
         /// The expression the call named, echoed so a confirmation can re-send
         /// exactly the same call.
@@ -472,11 +444,7 @@ enum Answer {
 type AnswerFuture<'a> = ops::OpsFuture<'a, Answer>;
 
 #[cfg(feature = "native")]
-/// A future plus the selection and mutation fence captured at start.
-///
-/// Keeping the ticket beside the future makes it impossible for one slot to
-/// clear another slot's busy state or for a late answer to be mistaken for the
-/// current row merely because its job id happens to match.
+/// Future paired with the selection and mutation fence captured at start.
 struct InFlight<'a> {
     ticket: RequestTicket,
     /// The plan token this request spends: an approval, or the plan a
@@ -612,11 +580,8 @@ fn approved_plan_token_to_revoke(token: Option<&str>, answer: &Answer) -> Option
 }
 
 #[cfg(feature = "native")]
-/// Builds the typed, plan-first request for either kind of backend watch.
-///
-/// A gang's concrete snapshot stays in [`PendingPlan::Watch`] through cursor
-/// movement and confirmation. The effect fields only choose the initial spec;
-/// an approved request always wins, so `y` cannot retarget a gang.
+/// Builds the plan-first request for either backend watch.
+/// The concrete host snapshot stays in `PendingPlan::Watch` through approval.
 fn watch_start_future<'a>(
     app: &mut App,
     ops: &'a dyn FleetOps,
@@ -689,14 +654,7 @@ pub(crate) enum SweepMode {
 }
 
 #[cfg(feature = "native")]
-/// Starts the periodic refresh for the view being looked at, if it has one.
-///
-/// Every view's sweep is started here rather than awaited in place. Awaiting
-/// used to stop the loop dead — no redraw and no key read for the duration —
-/// which on a fleet with a host switched off was the whole of `connect_timeout`
-/// on the Jobs and Sessions views, and only the Fleet view had been given the
-/// treatment. A cockpit that freezes for fifteen seconds because one machine
-/// rebooted is a cockpit that looks broken exactly when it is needed.
+/// Starts the current view's periodic refresh without blocking input.
 fn start_sweep<'a>(app: &mut App, ops: &'a dyn FleetOps, mode: SweepMode) -> Option<InFlight<'a>> {
     match app.view {
         View::Sessions if mode == SweepMode::Repeek => start_repeek_sweep(app, ops),
@@ -779,11 +737,7 @@ fn note_usage(ops: &dyn FleetOps, before: View, after: View, effect: &Effect) {
 }
 
 #[cfg(feature = "native")]
-/// The synchronous half of an effect: what it does to the state before any
-/// wait, and the wait itself as a future that owns everything it needs.
-///
-/// Returns `None` for an effect that is over once this returns — a yank, a
-/// confirmation being raised, a run that the plan gate stopped at the door.
+/// Applies synchronous effect state and returns an owned future, if needed.
 fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<AnswerFuture<'a>> {
     app.alarm = false;
     match effect {
@@ -845,15 +799,12 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
 /// `None` and `Quit` have nothing left to do.
 fn finish_local_effect(app: &mut App, effect: Effect) {
     match effect {
-        // The event loop intercepts this one before `start` is reached,
-        // because it needs the terminal. Handled rather than `unreachable!`:
-        // a cockpit that panics because a match arm moved is worse than one
-        // that says it could not do the thing.
+        // The event loop handles this before `start` because it needs the terminal.
         Effect::Exec { .. } => {
             "that can only be opened from the cockpit's own loop".clone_into(&mut app.status);
         }
         // Likewise: a confirmation is answered by a keystroke, not performed.
-        // Reaching here means an effect was gated twice.
+        // Reaching here means confirmation was requested twice.
         Effect::Confirm { plan, then } => {
             app.overlay = Overlay::Confirm { plan, then };
         }
@@ -958,14 +909,8 @@ fn start_run<'a>(
     cwd: Option<String>,
     env: Vec<String>,
 ) -> Option<AnswerFuture<'a>> {
-    // The cockpit joining the safety rail the CLI and MCP
-    // already share: anything past `autoconfirm_max_hosts` shows its
-    // resolved hosts and waits for `y` before a byte is sent.
-    //
-    // `confirmed` is a one-shot the approval set, taken here. Raising
-    // the threshold to the approved count instead would have been one
-    // line and would have removed the rail for the rest of the session
-    // — the second wide run of the evening would go without asking.
+    // Oversized runs show resolved hosts and wait for `y` before dispatch.
+    // Approval is one-shot, so it cannot raise the threshold for later runs.
     let approved = mem::take(&mut app.confirmed);
     if !approved
         && let Some(hosts) = ops.resolve(&host_set)
@@ -1159,10 +1104,8 @@ fn submit_request(
         on,
         drain: app.submit_drain,
         run_id: None,
-        // A modal's local confirmation is not the typed backend plan.
-        // If the operator pressed Enter without first asking for a
-        // preview, make this call the preview and keep the mutation
-        // behind the server's canonical token.
+        // Enter opens a preview when none exists. Mutation still waits for the
+        // server's canonical token.
         plan_only: plan || !has_pending_plan,
         plan_token: None,
         content_identity: None,
@@ -1348,10 +1291,9 @@ fn finish_request(
     let returned_plan = answer_plan_token(&answer);
     let failed_approved_token =
         approved_plan_token_to_revoke(in_flight.approved_plan_token.as_deref(), &answer);
-    // A face can change selection without starting another request (including
-    // moving away and back before this answer is polled). Observe that change
-    // before checking the ticket, so an old answer cannot regain ownership by
-    // matching the same row again.
+    // The user can change selection without starting another request (including
+    // Check both selection generation and identity. Moving away and back
+    // must not let an older answer regain ownership.
     app.observe_selection();
     let current = app.accepts_request(&in_flight.ticket);
     let mutation_completed = mutation_completed(&in_flight.ticket, &answer);
@@ -1367,11 +1309,9 @@ fn finish_request(
             returned_plan.filter(|token| !app_holds_plan_token(app, token)),
         );
     }
-    // A completed mutation carries its target and canonical request in its own
-    // effect. Moving the cursor while it runs must not erase its successful
-    // result; a plan or failure still belongs to the selection that requested
-    // it and must not raise a stale confirmation on a different row. The
-    // mutation generation still invalidates older reads.
+    // Preserve completed mutation results across cursor moves. Plans and
+    // failures stay with their requesting selection. Completed mutations
+    // still invalidate older reads.
     if current || (in_flight.ticket.mutating && mutation_completed) {
         absorb(app, fresh, ops, answer);
     }
@@ -1448,11 +1388,8 @@ fn app_holds_plan_token(app: &App, token: &str) -> bool {
 }
 
 #[cfg(feature = "native")]
-/// Whether an answer actually performed the mutation its ticket represented.
-///
-/// Typed plan responses and failures leave the fleet unchanged. Treating them
-/// as completed mutations would invalidate every read in flight and make a
-/// preview look like a write; the fence advances only for a completed answer.
+/// Whether an answer performed the mutation represented by its ticket.
+/// Plans and failures leave the fleet unchanged.
 fn mutation_completed(ticket: &RequestTicket, answer: &Answer) -> bool {
     if !ticket.mutating {
         return false;
@@ -1469,7 +1406,7 @@ fn mutation_completed(ticket: &RequestTicket, answer: &Answer) -> bool {
 }
 
 #[cfg(feature = "native")]
-/// Whether a plan-gated answer is the completed mutation rather than its plan
+/// Whether an answer is the completed mutation rather than its confirmation plan
 /// or a failure; any other answer counts as completed.
 fn gated_mutation_completed(answer: &Answer) -> bool {
     match answer {
@@ -1642,7 +1579,7 @@ fn absorb_listing(app: &mut App, fresh: &mut Freshness, answer: Answer) {
 }
 
 #[cfg(feature = "native")]
-/// Applies a run's answer: its rows, the remote gate's plan, or its failure.
+/// Applies a run's answer: its rows, its confirmation plan, or its failure.
 fn absorb_run(
     app: &mut App,
     result: Result<RunAnswer, OpsError>,
@@ -1654,7 +1591,7 @@ fn absorb_run(
 ) {
     match result {
         Ok(RunAnswer::Rows(results)) => app.absorb_run_rows(results, outcomes),
-        // The remote face's gate held it. The summary is what the rail exists
+        // The server requires confirmation. The summary is what the prompt exists
         // for, so it is read here and confirmed here — the reply used to be a
         // refusal telling a phone to go and find a shell.
         Ok(RunAnswer::NeedsConfirmation {
@@ -2423,25 +2360,16 @@ async fn event_loop(
     ops: &dyn FleetOps,
     mut signals: TerminalSignals,
 ) -> Result<(), Box<dyn error::Error>> {
-    // Two things may be in flight: the periodic sweep for the view being
-    // looked at, and the one action the operator last asked for. Neither
-    // holds the state while it waits, so the cockpit draws every frame and
-    // reads every key in the meantime — which is the difference between a
-    // cockpit that is thinking and one that is frozen.
-    //
-    // The first fleet sweep is started here rather than awaited, so the
-    // cockpit draws its frame immediately instead of showing nothing until
-    // the slowest host answers — which on a fleet with a machine switched off
-    // is the whole of `connect_timeout`.
+    // Keep periodic reads and one user action in separate slots. Neither holds
+    // app state while waiting, so input and drawing continue.
     let mut state = EventLoopState {
         sweep: start_sweep(app, ops, SweepMode::Initial),
         action: None,
         revoke_queue: VecDeque::new(),
         retries: RevokeRetryClock::default(),
     };
-    // Every way out, a failed draw or key read included, passes through
-    // `leave`, so no approval in flight or revocation waiting is dropped
-    // with the loop.
+    // Route every exit, including draw and input failures, through `leave` so
+    // pending approvals and revocations are handled.
     let (mut input, mut input_events) = TerminalInput::start()?;
     let outcome = drive(
         terminal,
@@ -2530,11 +2458,9 @@ struct TerminalControl<'a> {
     input: &'a TerminalInput,
 }
 
-/// Reads terminal events off the async executor, because crossterm's read
-/// never returns once the terminal is gone: signals and the draw that fails
-/// on the dead terminal must not wait behind it. The gate makes pausing for a foreground child wait for any current poll/read to
-/// finish, then keeps the reader out until the cockpit has taken the terminal
-/// back.
+/// Reads events off the async executor so signals and terminal failures stay
+/// responsive. The lock waits for an active read before handoff and prevents
+/// the child from racing terminal input.
 #[cfg(feature = "native")]
 struct TerminalInput {
     active: Arc<AtomicBool>,
@@ -2786,14 +2712,7 @@ fn begin_frame(app: &mut App, ops: &dyn FleetOps) {
 }
 
 #[cfg(feature = "native")]
-/// Waits one short tick on whatever is in flight and applies an answer that
-/// arrived.
-///
-/// Whatever is in flight is polled between frames instead of being awaited.
-/// Awaiting used to stop the loop dead: no redraw and no key read for the
-/// duration, so the `busy` marker the view already knew how to draw could
-/// never appear on screen, and a keypress during a refresh was noticed a
-/// second later.
+/// Polls in-flight work between frames and applies any completed answer.
 async fn settle_in_flight<'a>(
     app: &mut App,
     fresh: &mut Freshness,
@@ -3204,20 +3123,10 @@ async fn abandon_inflight(
     Some(token)
 }
 
-/// Hands a terminal to a program, and takes it back afterwards.
-///
-/// Blocking is the point when the cockpit is suspending: it must not repaint
-/// over a login shell, and the refresh timer must not fire behind it, so the
-/// whole loop stops until the operator exits — the same bargain every terminal
-/// tool that shells out makes.
-///
-/// Inside zellij the bargain is different and better: the multiplexer is asked
-/// for a pane, the cockpit keeps drawing, and only an editor replaces the
-/// cockpit's own pane (because `E` and `e` need a return point).
-///
-/// The restore is unconditional. Whatever the program did to the terminal, the
-/// cockpit has to come back to a usable one, so raw mode and the alternate
-/// screen are re-entered even when the command could not be started at all.
+/// Hands off the terminal and restores it after the child exits.
+/// Suspend blocks redraws. Multiplexer panes keep the cockpit active, except
+/// editor placement, which replaces the cockpit pane. Restoration is
+/// unconditional, including when spawning the child fails.
 #[cfg(feature = "native")]
 async fn hand_over(
     controls: &mut TerminalControl<'_>,

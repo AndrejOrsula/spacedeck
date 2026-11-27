@@ -1,11 +1,5 @@
 # CLI reference
 
-Every command, flag and default of `spacedeck`.
-
-**Generated source:** `cargo dev generate-all --mode write` uses `spacedeck schema`, built from the same `Cli` and clap command tree as the binary. CI checks the result; synthetic `help` and hidden options are omitted, as in `--help`.
-
-Edit prose outside the auto-generated pragmas; generation replaces everything inside them.
-
 <!-- Begin auto-generated cli -->
 
 ## `spacedeck`
@@ -28,43 +22,43 @@ $ spacedeck [OPTIONS] [COMMAND]
 
 | Subcommand | Description |
 |------------|-------------|
-| [`spacedeck status`](#spacedeck-status) | Fleet snapshot: reachability, load, capacity |
-| [`spacedeck gpus`](#spacedeck-gpus) | GPU view; hosts without GPUs are omitted. Unreachable hosts remain listed and affect the exit code |
+| [`spacedeck status`](#spacedeck-status) | Show fleet reachability, load and capacity |
+| [`spacedeck gpus`](#spacedeck-gpus) | Show GPU load and capacity. Omit hosts without GPUs. Keep unreachable hosts listed. They affect the exit code |
 | [`spacedeck run`](#spacedeck-run) | Run a command on a set of hosts |
-| [`spacedeck ping`](#spacedeck-ping) | Check transport-level reachability, and nothing else |
+| [`spacedeck ping`](#spacedeck-ping) | Check SSH reachability only |
 | [`spacedeck submit`](#spacedeck-submit) | Queue a manifest's jobs onto the fleet |
-| [`spacedeck jobs`](#spacedeck-jobs) | List jobs across the fleet |
+| [`spacedeck jobs`](#spacedeck-jobs) | List fleet jobs |
 | [`spacedeck job`](#spacedeck-job) | Show one job |
 | [`spacedeck logs`](#spacedeck-logs) | Print a job's log |
 | [`spacedeck tail`](#spacedeck-tail) | Follow a job's log |
 | [`spacedeck cancel`](#spacedeck-cancel) | Stop a job |
 | [`spacedeck sync`](#spacedeck-sync) | Run a named sync profile |
-| [`spacedeck copy`](#spacedeck-copy) | Send local files to a host set, without a profile |
-| [`spacedeck fetch`](#spacedeck-fetch) | Bring a path back from each host, without a profile |
-| [`spacedeck resume`](#spacedeck-resume) | Re-adopt a half-drained manifest |
-| [`spacedeck mcp`](#spacedeck-mcp) | Serve the MCP tool interface to callers |
+| [`spacedeck copy`](#spacedeck-copy) | Send local files to hosts without a profile |
+| [`spacedeck fetch`](#spacedeck-fetch) | Fetch a path from each host without a profile |
+| [`spacedeck resume`](#spacedeck-resume) | Resume a manifest whose queue stopped partway through |
+| [`spacedeck mcp`](#spacedeck-mcp) | Serve MCP tools over stdio |
 | [`spacedeck tui`](#spacedeck-tui) | Open the terminal cockpit |
 | [`spacedeck serve`](#spacedeck-serve) | Serve the HTTP API and the web cockpit |
-| [`spacedeck watch`](#spacedeck-watch) | Attach supervision to a running gang |
-| [`spacedeck workflow`](#spacedeck-workflow) | Acquire and use target-owned host workflow leases |
-| [`spacedeck sessions`](#spacedeck-sessions) | List the terminal sessions on each host |
-| [`spacedeck peek`](#spacedeck-peek) | Read a session's visible pane without attaching to it |
-| [`spacedeck watch-session`](#spacedeck-watch-session) | Follow a session's pane, printing it when it changes |
-| [`spacedeck attach`](#spacedeck-attach) | Print the command that attaches a terminal to a session |
+| [`spacedeck watch`](#spacedeck-watch) | Supervise jobs running together as a gang |
+| [`spacedeck workflow`](#spacedeck-workflow) | Manage workflow leases on target hosts |
+| [`spacedeck sessions`](#spacedeck-sessions) | List terminal sessions by host |
+| [`spacedeck peek`](#spacedeck-peek) | Read a session pane without attaching |
+| [`spacedeck watch-session`](#spacedeck-watch-session) | Print a session pane when it changes |
+| [`spacedeck attach`](#spacedeck-attach) | Print the session attach command |
 | [`spacedeck shell`](#spacedeck-shell) | Open an SSH shell on one host |
-| [`spacedeck history`](#spacedeck-history) | What was run against the fleet, newest first |
-| [`spacedeck usage`](#spacedeck-usage) | Which verbs have been used lately, if counting is enabled |
-| [`spacedeck ledger`](#spacedeck-ledger) | Slot-hours per manifest, actor or host, as the drain client saw them |
-| [`spacedeck doctor`](#spacedeck-doctor) | Explain this machine: configuration, state, agent, trail, hosts |
+| [`spacedeck history`](#spacedeck-history) | Fleet actions, newest first |
+| [`spacedeck usage`](#spacedeck-usage) | Recent verb counts, when enabled |
+| [`spacedeck ledger`](#spacedeck-ledger) | Observed slot-hours by manifest, actor or host |
+| [`spacedeck doctor`](#spacedeck-doctor) | Show this machine's configuration, state, agent, activity and hosts |
 | [`spacedeck wake`](#spacedeck-wake) | Send the wake-on-LAN packet to hosts that have a `mac` |
-| [`spacedeck schema`](#spacedeck-schema) | Print every verb's arguments, defaults, output schemas, exit codes and example as JSON |
+| [`spacedeck schema`](#spacedeck-schema) | Print CLI arguments, defaults, output schemas, exit codes and examples as JSON |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 | [`spacedeck plans`](#spacedeck-plans) | List or revoke the plan tokens waiting to be confirmed |
 | [`spacedeck completions`](#spacedeck-completions) | Print a shell's tab-completion script |
 
 ### `spacedeck status`
 
-Fleet snapshot: reachability, load, capacity
+Show fleet reachability, load and capacity
 
 ```console
 $ spacedeck status [OPTIONS] [SET]
@@ -72,26 +66,24 @@ $ spacedeck status [OPTIONS] [SET]
 
 | Option | Description |
 |--------|-------------|
-| `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `--on <SET>` | Host-set expression<br><br>Default: `@all` |
 | `<SET>` | The host set as the first word instead of `--on`, such as `@work` |
 | `--free` | Show only hosts that look like placement candidates<br><br>Default: `false` |
 | `--watch` | Keep sampling, emitting NDJSON until interrupted.<br><br>Shorter intervals may use cached samples; each NDJSON object reports sample age.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
 | `--last` | `status` only. Print last sweep's `▲UP ▼DOWN ●BUSY` summary; omit it when older than ten minutes<br><br>Default: `false` |
 
-Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON or NDJSON](#output-kinds).
 
 ```console
 $ spacedeck status @work --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck gpus`
 
-GPU view; hosts without GPUs are omitted. Unreachable hosts remain listed and affect the exit code
+Show GPU load and capacity. Omit hosts without GPUs. Keep unreachable hosts listed. They affect the exit code
 
 ```console
 $ spacedeck gpus [OPTIONS] [SET]
@@ -99,24 +91,22 @@ $ spacedeck gpus [OPTIONS] [SET]
 
 | Option | Description |
 |--------|-------------|
-| `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `--on <SET>` | Host-set expression<br><br>Default: `@all` |
 | `<SET>` | The host set as the first word instead of `--on`, such as `@work` |
 | `--free` | Show only hosts that look like placement candidates<br><br>Default: `false` |
 | `--watch` | Keep sampling, emitting NDJSON until interrupted.<br><br>Shorter intervals may use cached samples; each NDJSON object reports sample age.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
 | `--idle <DURATION>` | `gpus` only. Show cards whose recorded samples stayed at or below `--idle-threshold` for this window, e.g. `24h`. Reads local telemetry; no hosts are contacted. Results depend on how often sweeps ran |
-| `--procs` | Name the processes holding each GPU: pid, user, command and memory.<br><br>`gpus` only. Show pid, user, command and memory for all GPU processes, including processes spacedeck did not start. Uses the existing sweep; hosts without GPUs print nothing.<br><br>Default: `false` |
+| `--procs` | Name each GPU process, including ones spacedeck did not start: pid, user, command and memory.<br><br>`gpus` only. Uses the existing sweep; hosts without GPUs print nothing.<br><br>Default: `false` |
 | `--idle-threshold <PCT>` | Utilisation at or under this percentage counts as idle<br><br>Default: `5` |
 
-Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON or NDJSON](#output-kinds).
 
 ```console
 $ spacedeck gpus --free --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck run`
 
@@ -130,14 +120,14 @@ $ spacedeck run [OPTIONS] [ARGV]...
 |--------|-------------|
 | `--on <SET>` | Host-set expression, such as `@work`, `queue[1-10]` or `%gpu!edge`.<br><br>A flag, or the first word: `spacedeck run @work uptime` and `spacedeck run --on @work -- uptime` are the same command. |
 | `--stream` | Emit one NDJSON object per line as output arrives, rather than folding at the end<br><br>Default: `false` |
-| `--collect` | Gather all output and fold identical answers together. The default<br><br>Default: `false` |
-| `--no-fold` | Print every host's output separately instead of folding identical ones<br><br>Default: `false` |
+| `--collect` | Collect output (default). Human output groups identical results unless you use `--no-fold`<br><br>Default: `false` |
+| `--no-fold` | Show each host's output separately, even when identical<br><br>Default: `false` |
 | `--diff` | Diff each answer against the largest identical-output group; ties favor exit code 0. Prints differing hosts; JSON includes `reference` and `diffs`<br><br>Default: `false` |
 | `--timeout <DURATION>` | Give up on a host after this long, e.g. `30s` |
-| `--retries <RETRIES>` | Retry a host that was unreachable this many times<br><br>Default: `0` |
+| `--retries <RETRIES>` | Retry unreachable hosts this many times<br><br>Default: `0` |
 | `--max-concurrent <N>` | Most hosts to operate on at once |
 | `--plan` | Show what would run, and exit.<br><br>Prints argv verbatim. Credentials in argv are visible in the plan and process list. Use `--env NAME` to send values over stdin and record only their names.<br><br>Default: `false` |
-| `--plan-token <TOKEN>` | Spend an MCP or HTTP plan token approving this exact host set and call; it is consumed even when rejected. This differs from `submit --token`, the fleet-wide idempotency key |
+| `--plan-token <TOKEN>` | Confirm this host set and command with an MCP or HTTP plan token. The token is consumed even if confirmation fails. Unlike `submit --token`, it is not an idempotency key |
 | `--pick` | Choose one admitted host and run there; no eligible host means nothing runs. Reports the choice and exclusions on stderr and in JSON `placement`. Applies reservation/window, identity, disk/idle and slot filters in that order; fewest free slots wins, with `--prefer` and host name breaking ties. Picks hold no slot lease, so concurrent runs may choose the same host; use matrix `submit` when slots must be exclusive<br><br>Default: `false` |
 | `--window <TZ,OPEN,CLOSE>` | With `--pick`, daily local-time window `TZ,OPEN,CLOSE`; outside it no host is contacted |
 | `--min-disk-avail <SIZE>` | With `--pick`, minimum free space at `--cwd` or the home directory, e.g. `200G` or `512M` |
@@ -148,19 +138,17 @@ $ spacedeck run [OPTIONS] [ARGV]...
 | `--env <NAME>` | Send and export a local environment variable by name over stdin, keeping its value out of argv. Repeatable; unset names are refused. Payload stdin is consumed, so do not use with stdin-reading commands |
 | `<ARGV>...` | Host set then command, or command alone with `--on`. Run flags may precede the set or follow it before `--`; put a command beginning with `-` after `--`. Command argv is preserved |
 
-Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON or NDJSON](#output-kinds).
 
 ```console
 $ spacedeck run @work uptime
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck ping`
 
-Check transport-level reachability, and nothing else
+Check SSH reachability only
 
 ```console
 $ spacedeck ping [OPTIONS] [SET]
@@ -168,20 +156,18 @@ $ spacedeck ping [OPTIONS] [SET]
 
 | Option | Description |
 |--------|-------------|
-| `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `--on <SET>` | Host-set expression<br><br>Default: `@all` |
 | `<SET>` | The host set as the first word instead of `--on`: `spacedeck ping @queues` |
 | `--accept-new` | Accept and record the key of a host that has none yet.<br><br>A host whose key *changed* is still refused.<br><br>Default: `false` |
 | `--wait <DURATION>` | Retry until all hosts answer or the duration expires, e.g. `90s`. Rounds are five seconds apart; the final round's exit code is returned |
 
-Prints: one result envelope under `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON envelope](#output-kinds).
 
 ```console
 $ spacedeck ping @all --accept-new
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck submit`
 
@@ -195,26 +181,24 @@ $ spacedeck submit [OPTIONS] <MANIFEST>
 |--------|-------------|
 | `<MANIFEST>` | Path to the manifest, or `-` to read it from standard input<br><br>Required. |
 | `--set <AXIS=VALUES>` | Narrow or replace one matrix axis: `--set seed=3`, `--set algo=ppo,sac`.<br><br>Only existing axes can be changed; placement remains `--on` and other manifest settings stay intact. Unknown axes are refused to avoid silently widening a sweep. |
-| `--drain` | Run the queue to completion instead of placing what fits and returning.<br><br>The queue runs in this process. Launched jobs survive process exit, but the queue pauses; run it in a persistent session and use `resume` later.<br><br>Default: `false` |
+| `--drain` | Keep placing jobs until the queue completes.<br><br>Runs here: launched jobs survive process exit, but queued work pauses. Use a persistent session and `resume` to continue later.<br><br>Default: `false` |
 | `--plan` | Print the placement plan and exit without launching anything.<br><br>Disk/session policies and gangs contact hosts for current capacity and telemetry. Other matrix plans use inventory only. Gang admission is all-or-nothing, so declared capacity cannot predict whether it fits.<br><br>Default: `false` |
 | `--allow-degraded` | Place onto hosts probed `degraded`, accepting a weaker cancel guarantee<br><br>Default: `false` |
 | `--max-parallel <N>` | Maximum jobs this coordinated run may hold at once; callers share this cap |
 | `--on <SET>` | Host-set expression, overriding the manifest's `on` |
 | `--token <TOKEN>` | Idempotency token: submitting twice with the same one submits once.<br><br>Stored on a target to recover if the client dies after launch. Repeats recover the same run and may place remaining work within its shared cap; completed jobs and hooks are not replayed. |
 
-Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON or NDJSON](#output-kinds).
 
 ```console
 $ spacedeck submit sweep.toml --token my-unique-token
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck jobs`
 
-List jobs across the fleet
+List fleet jobs
 
 ```console
 $ spacedeck jobs [OPTIONS] [SET]
@@ -222,23 +206,21 @@ $ spacedeck jobs [OPTIONS] [SET]
 
 | Option | Description |
 |--------|-------------|
-| `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `--on <SET>` | Host-set expression<br><br>Default: `@all` |
 | `<SET>` | The host set as the first word instead of `--on`: `spacedeck jobs @work` |
-| `--all` | Include jobs that have already finished.<br><br>Finished jobs are read from job directories; active jobs use one index per host.<br><br>Default: `false` |
-| `--no-prune` | Do not prune old finished job directories while listing.<br><br>Keeps inspection from changing target retention. Ordinary `jobs` still applies the configured retention sweep.<br><br>Default: `false` |
-| `--all-users` | Also list jobs belonging to other UNIX users on each host.<br><br>Slot leases are per user, so separate accounts can hold leases on the same GPU. Use `strict_gpu` for the machine-readable view.<br><br>Default: `false` |
+| `--all` | Include finished jobs<br><br>Default: `false` |
+| `--no-prune` | Skip the retention cleanup that `jobs` normally runs<br><br>Default: `false` |
+| `--all-users` | Include jobs from other UNIX users. Per-user leases can let accounts reserve the same GPU slots; use `strict_gpu` for machine-readable output<br><br>Default: `false` |
 | `--watch` | Repeat at `--interval` until interrupted<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck jobs --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck job`
 
@@ -250,18 +232,16 @@ $ spacedeck job [OPTIONS] <ID>
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id, or enough of its start to name one job.<br><br>Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans retained jobs on every selected host; a full id does not.<br><br>Required. |
-| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `<ID>` | Job ID or unique prefix, case-insensitive. The `sd-` prefix is optional. Only prefixes search retained jobs on selected hosts<br><br>Required. |
+| `--on <SET>` | Host-set expression to search<br><br>Default: `@all` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck job <id> --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck logs`
 
@@ -273,21 +253,19 @@ $ spacedeck logs [OPTIONS] <ID>
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id, or enough of its start to name one job.<br><br>Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans retained jobs on every selected host; a full id does not.<br><br>Required. |
-| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `<ID>` | Job ID or unique prefix, case-insensitive. The `sd-` prefix is optional. Only prefixes search retained jobs on selected hosts<br><br>Required. |
+| `--on <SET>` | Host-set expression to search<br><br>Default: `@all` |
 | `--stderr` | Read the error stream instead of the output stream<br><br>Default: `false` |
 | `--offset <BYTES>` | Start at this byte offset<br><br>Default: `0` |
-| `--follow` | Keep reading until the job ends<br><br>Default: `false` |
+| `--follow` | Keep reading until the job ends. `tail` follows by default<br><br>Default: `false` |
 
-Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [NDJSON stream](#output-kinds).
 
 ```console
 $ spacedeck logs <id> --offset 0 --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck tail`
 
@@ -299,21 +277,19 @@ $ spacedeck tail [OPTIONS] <ID>
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id, or enough of its start to name one job.<br><br>Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans retained jobs on every selected host; a full id does not.<br><br>Required. |
-| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `<ID>` | Job ID or unique prefix, case-insensitive. The `sd-` prefix is optional. Only prefixes search retained jobs on selected hosts<br><br>Required. |
+| `--on <SET>` | Host-set expression to search<br><br>Default: `@all` |
 | `--stderr` | Read the error stream instead of the output stream<br><br>Default: `false` |
 | `--offset <BYTES>` | Start at this byte offset<br><br>Default: `0` |
-| `--follow` | Keep reading until the job ends<br><br>Default: `false` |
+| `--follow` | Keep reading until the job ends. `tail` follows by default<br><br>Default: `false` |
 
-Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [NDJSON stream](#output-kinds).
 
 ```console
 $ spacedeck tail <id>
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck cancel`
 
@@ -325,23 +301,21 @@ $ spacedeck cancel [OPTIONS] <ID|--manifest <MANIFEST_ID>|--gang <GANG_ID>|--all
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id, or enough of its start to name one job.<br><br>Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans retained jobs on every selected host; a full id does not. |
+| `<ID>` | Job ID or unique prefix, case-insensitive. The `sd-` prefix is optional. Only prefixes search retained jobs on selected hosts |
 | `--manifest <MANIFEST_ID>` | Every job of one manifest |
 | `--gang <GANG_ID>` | Every rank of one gang |
 | `--all-mine` | Every job of yours that is still running.<br><br>Normally jobs live under your own `$HOME`. A configured `state_root` can be shared by accounts, so this warns before sweeping hosts that use that shared path.<br><br>Default: `false` |
-| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `--on <SET>` | Host-set expression to search<br><br>Default: `@all` |
 | `--grace <DURATION>` | How long to wait after `SIGTERM` before escalating to `SIGKILL`: a duration such as `10s`, or bare seconds<br><br>Default: `10` |
 | `--plan` | List what would be stopped, and stop nothing<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck cancel <id>
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck sync`
 
@@ -359,19 +333,17 @@ $ spacedeck sync [OPTIONS] <PROFILE>
 | `--preview` | List what the sync would delete on each host, without moving anything.<br><br>Runs the dry run that `--plan` prints and reports the paths rsync would remove. No hook or verify command runs. A host whose list may be incomplete fails rather than showing a short one.<br><br>Default: `false` |
 | `--watch` | Re-sync whenever a watched source changes. Push profiles only<br><br>Default: `false` |
 
-Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON or NDJSON](#output-kinds).
 
 ```console
 $ spacedeck sync checkpoints --plan
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck copy`
 
-Send local files to a host set, without a profile
+Send local files to hosts without a profile
 
 ```console
 $ spacedeck copy [OPTIONS] <[SET] SRC...> <DEST>...
@@ -385,19 +357,17 @@ $ spacedeck copy [OPTIONS] <[SET] SRC...> <DEST>...
 | `--plan` | Show `rsync --dry-run` commands without transferring files. Missing local sources are reported because the real run would fail<br><br>Default: `false` |
 | `--mkpath` | Create missing parents of a remote push destination<br><br>Default: `false` |
 
-Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON or NDJSON](#output-kinds).
 
 ```console
 $ spacedeck copy @queues ~/models/policy.safetensors ~/models
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck fetch`
 
-Bring a path back from each host, without a profile
+Fetch a path from each host without a profile
 
 ```console
 $ spacedeck fetch [OPTIONS] <[SET] REMOTE> <INTO>...
@@ -410,19 +380,17 @@ $ spacedeck fetch [OPTIONS] <[SET] REMOTE> <INTO>...
 | `--exclude <PATTERN>` | Patterns to skip, as `rsync` spells them |
 | `--plan` | Show `rsync --dry-run` commands without transferring files<br><br>Default: `false` |
 
-Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON or NDJSON](#output-kinds).
 
 ```console
 $ spacedeck fetch @work ~/runs ~/fleet/runs/{host}
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck resume`
 
-Re-adopt a half-drained manifest
+Resume a manifest whose queue stopped partway through
 
 ```console
 $ spacedeck resume [OPTIONS] <MANIFEST-ID>
@@ -437,19 +405,17 @@ $ spacedeck resume [OPTIONS] <MANIFEST-ID>
 | `--allow-degraded` | Place onto hosts probed `degraded`<br><br>Default: `false` |
 | `--max-parallel <N>` | Per-caller ceiling for new placements. May lower, never raise, the run's persisted shared cap; a lower value does not change other callers' cap |
 
-Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON or NDJSON](#output-kinds).
 
 ```console
 $ spacedeck resume <manifest-id>
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck mcp`
 
-Serve the MCP tool interface to callers
+Serve MCP tools over stdio
 
 ```console
 $ spacedeck mcp [OPTIONS]
@@ -457,9 +423,9 @@ $ spacedeck mcp [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--stdio` | Use stdin/stdout transport (currently the only transport)<br><br>Default: `false` |
+| `--stdio` | Use the stdin/stdout transport<br><br>Default: `false` |
 
-Prints: no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership.
+Output: [no CLI JSON output](#output-kinds).
 
 Human streams: stdout = `protocol`; stderr = `narration`.
 
@@ -467,7 +433,7 @@ Human streams: stdout = `protocol`; stderr = `narration`.
 $ spacedeck mcp --stdio
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck tui`
 
@@ -480,9 +446,9 @@ $ spacedeck tui [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--remote <URL>` | Remote `serve` URL; use when this machine has the token but not SSH access |
-| `--token <TOKEN>` | Bearer token for `--remote`; prefer `SPACEDECK_SERVE_TOKEN`. Conflicting values are refused |
+| `--token <TOKEN>` | Bearer token for `--remote`. Prefer `SPACEDECK_SERVE_TOKEN`; conflicting values are refused |
 
-Prints: no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership.
+Output: [no CLI JSON output](#output-kinds).
 
 Human streams: stdout = `terminal`; stderr = `terminal`. This command hands the terminal to its interactive client.
 
@@ -490,7 +456,7 @@ Human streams: stdout = `terminal`; stderr = `terminal`. This command hands the 
 $ spacedeck tui
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck serve`
 
@@ -503,13 +469,13 @@ $ spacedeck serve [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--addr <ADDR>` | Listen address. Defaults to loopback; use a tailnet address for remote access<br><br>Default: `127.0.0.1:7878` |
-| `--token <TOKEN>` | Required bearer token. Prefer `SPACEDECK_SERVE_TOKEN`; command-line values are visible in `/proc/<pid>/cmdline`. Conflicting values are refused |
-| `--readonly-token <TOKEN>` | Read-only bearer token. Allows GET routes, `resources/read` and read-only tools; mutations are refused. Prefer `SPACEDECK_SERVE_READONLY_TOKEN` because command-line values are visible in process lists |
+| `--token <TOKEN>` | Required bearer token. Prefer `SPACEDECK_SERVE_TOKEN`; command-line values are visible in process lists. Conflicts are refused |
+| `--readonly-token <TOKEN>` | Read-only bearer token: GET routes, `resources/read` and read-only tools; mutations are refused. Prefer `SPACEDECK_SERVE_READONLY_TOKEN` to avoid process-list exposure |
 | `--cockpit <DIR>` | Browser cockpit bundle directory (build with `cargo dev build-cockpit`) |
-| `--mcp-origin <ORIGIN>` | Allow this browser origin at `/mcp` (repeatable), e.g. `https://deck.example` behind a proxy. Other origins are refused; clients that omit `Origin` need no entry |
+| `--mcp-origin <ORIGIN>` | Allow a browser origin at `/mcp` (repeatable), e.g. `https://deck.example` behind a proxy. Other origins are refused; clients without `Origin` need no entry |
 | `--allow-public-bind` | Allow public binding. This listener can reach every inventory host<br><br>Default: `false` |
 
-Prints: no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership.
+Output: [no CLI JSON output](#output-kinds).
 
 Human streams: stdout = `none`; stderr = `narration`.
 
@@ -517,11 +483,11 @@ Human streams: stdout = `none`; stderr = `narration`.
 $ spacedeck serve --addr 127.0.0.1:7878
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck watch`
 
-Attach supervision to a running gang
+Supervise jobs running together as a gang
 
 ```console
 $ spacedeck watch [OPTIONS] <GANG-ID>
@@ -529,24 +495,22 @@ $ spacedeck watch [OPTIONS] <GANG-ID>
 
 | Option | Description |
 |--------|-------------|
-| `<GANG-ID>` | The stored gang identity returned by submission<br><br>Required. |
-| `--run-id <RUN_ID>` | Select one coordinated run when a manifest name has several lineages |
-| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `<GANG-ID>` | Gang ID from `submit`<br><br>Required. |
+| `--run-id <RUN_ID>` | Select this run. Required when several runs share a manifest name |
+| `--on <SET>` | Host-set expression to search<br><br>Default: `@all` |
 | `--interval <DURATION>` | Time between polls: a duration such as `2s`, or bare seconds<br><br>Default: `2` |
 
-Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [NDJSON stream](#output-kinds).
 
 ```console
 $ spacedeck watch <gang-id>
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck workflow`
 
-Acquire and use target-owned host workflow leases
+Manage workflow leases on target hosts
 
 ```console
 $ spacedeck workflow [OPTIONS] <COMMAND>
@@ -554,19 +518,19 @@ $ spacedeck workflow [OPTIONS] <COMMAND>
 
 | Subcommand | Description |
 |------------|-------------|
-| [`spacedeck workflow query`](#spacedeck-workflow-query) | Read target identity and ownership without changing state |
-| [`spacedeck workflow acquire`](#spacedeck-workflow-acquire) | Acquire ownership using a private request file |
+| [`spacedeck workflow query`](#spacedeck-workflow-query) | Read target identity and ownership. Change no state |
+| [`spacedeck workflow acquire`](#spacedeck-workflow-acquire) | Acquire ownership from a private request file |
 | [`spacedeck workflow renew`](#spacedeck-workflow-renew) | Extend the matching ownership lease |
-| [`spacedeck workflow fence`](#spacedeck-workflow-fence) | Revoke ownership and wait for guarded writers to stop |
+| [`spacedeck workflow fence`](#spacedeck-workflow-fence) | Revoke ownership. Wait for guarded writers to stop |
 | [`spacedeck workflow release`](#spacedeck-workflow-release) | Release ownership after guarded stages finish |
-| [`spacedeck workflow submit`](#spacedeck-workflow-submit) | Submit one detached, zero-slot job under a workflow lease |
-| [`spacedeck workflow copy`](#spacedeck-workflow-copy) | Push an immutable workflow source directory under a lease |
+| [`spacedeck workflow submit`](#spacedeck-workflow-submit) | Submit a detached, zero-slot job under a lease |
+| [`spacedeck workflow copy`](#spacedeck-workflow-copy) | Push an immutable source directory under a lease |
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck workflow query`
 
-Read target identity and ownership without changing state
+Read target identity and ownership. Change no state
 
 ```console
 $ spacedeck workflow query [OPTIONS] --on <HOST>
@@ -574,21 +538,19 @@ $ spacedeck workflow query [OPTIONS] --on <HOST>
 
 | Option | Description |
 |--------|-------------|
-| `--on <HOST>` | Exact inventory host name; host sets and external names are refused<br><br>Required. |
+| `--on <HOST>` | Exact inventory host. Refuse host sets and external names<br><br>Required. |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck workflow query --on <host>
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck workflow acquire`
 
-Acquire ownership using a private request file
+Acquire ownership from a private request file
 
 ```console
 $ spacedeck workflow acquire [OPTIONS] --on <HOST> --request <FILE>
@@ -596,20 +558,18 @@ $ spacedeck workflow acquire [OPTIONS] --on <HOST> --request <FILE>
 
 | Option | Description |
 |--------|-------------|
-| `--on <HOST>` | Exact inventory host name; host sets and external names are refused<br><br>Required. |
+| `--on <HOST>` | Exact inventory host. Refuse host sets and external names<br><br>Required. |
 | `--request <FILE>` | Private JSON acquisition request, capped at 64 KiB<br><br>Required. |
-| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
-| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--plan` | Create a plan token without changing target state<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Confirm this request with the plan token |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck workflow acquire --on <host> --request request.json --plan
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck workflow renew`
 
@@ -621,25 +581,23 @@ $ spacedeck workflow renew [OPTIONS] --on <HOST> --lease <FILE>
 
 | Option | Description |
 |--------|-------------|
-| `--on <HOST>` | Exact inventory host name; host sets and external names are refused<br><br>Required. |
-| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
+| `--on <HOST>` | Exact inventory host. Refuse host sets and external names<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context` file, max 64 KiB<br><br>Required. |
 | `--ttl-seconds <SECONDS>` | New idle lease duration in seconds<br><br>Default: `300` |
-| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
-| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--plan` | Create a plan token without changing target state<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Confirm this request with the plan token |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck workflow renew --on <host> --lease lease.json --plan
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck workflow fence`
 
-Revoke ownership and wait for guarded writers to stop
+Revoke ownership. Wait for guarded writers to stop
 
 ```console
 $ spacedeck workflow fence [OPTIONS] --on <HOST> --lease <FILE>
@@ -647,20 +605,18 @@ $ spacedeck workflow fence [OPTIONS] --on <HOST> --lease <FILE>
 
 | Option | Description |
 |--------|-------------|
-| `--on <HOST>` | Exact inventory host name; host sets and external names are refused<br><br>Required. |
-| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
-| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
-| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--on <HOST>` | Exact inventory host. Refuse host sets and external names<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context` file, max 64 KiB<br><br>Required. |
+| `--plan` | Create a plan token without changing target state<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Confirm this request with the plan token |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck workflow fence --on <host> --lease lease.json --plan
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck workflow release`
 
@@ -672,24 +628,22 @@ $ spacedeck workflow release [OPTIONS] --on <HOST> --lease <FILE>
 
 | Option | Description |
 |--------|-------------|
-| `--on <HOST>` | Exact inventory host name; host sets and external names are refused<br><br>Required. |
-| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
-| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
-| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--on <HOST>` | Exact inventory host. Refuse host sets and external names<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context` file, max 64 KiB<br><br>Required. |
+| `--plan` | Create a plan token without changing target state<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Confirm this request with the plan token |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck workflow release --on <host> --lease lease.json --plan
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck workflow submit`
 
-Submit one detached, zero-slot job under a workflow lease
+Submit a detached, zero-slot job under a lease
 
 ```console
 $ spacedeck workflow submit [OPTIONS] --on <HOST> --lease <FILE> --stage <ID> <ARGV>...
@@ -697,28 +651,26 @@ $ spacedeck workflow submit [OPTIONS] --on <HOST> --lease <FILE> --stage <ID> <A
 
 | Option | Description |
 |--------|-------------|
-| `--on <HOST>` | Exact inventory host name; host sets and external names are refused<br><br>Required. |
-| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
-| `--stage <ID>` | Stable stage identity used by target supervision and job attribution<br><br>Required. |
-| `--job-id <JOB_ID>` | Optional preassigned job id for lost-response reconciliation |
-| `--external-work` | Mark external work. Completion requires exit 0 and a quiet descendant tree; failures, interruption, controller loss, or reboot remain indeterminate without daemon-specific proof<br><br>Default: `false` |
+| `--on <HOST>` | Exact inventory host. Refuse host sets and external names<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context` file, max 64 KiB<br><br>Required. |
+| `--stage <ID>` | Stable stage ID for target supervision and job attribution<br><br>Required. |
+| `--job-id <JOB_ID>` | Optional job ID for lost-response reconciliation |
+| `--external-work` | Mark external work. Completion requires exit 0 and a quiet descendant tree. Failures, interruption, controller loss or reboot stay indeterminate without daemon-specific proof<br><br>Default: `false` |
 | `<ARGV>...` | Command argv. Put `--` before a command whose first word starts `-`<br><br>Required. |
-| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
-| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--plan` | Create a plan token without changing target state<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Confirm this request with the plan token |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck workflow submit --on <host> --lease lease.json --stage verify --plan -- true
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck workflow copy`
 
-Push an immutable workflow source directory under a lease
+Push an immutable source directory under a lease
 
 ```console
 $ spacedeck workflow copy [OPTIONS] --on <HOST> --lease <FILE> --stage <ID> --source <DIR> --destination <PATH>
@@ -726,27 +678,25 @@ $ spacedeck workflow copy [OPTIONS] --on <HOST> --lease <FILE> --stage <ID> --so
 
 | Option | Description |
 |--------|-------------|
-| `--on <HOST>` | Exact inventory host name; host sets and external names are refused<br><br>Required. |
-| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
-| `--stage <ID>` | Stable stage identity used by target supervision<br><br>Required. |
-| `--source <DIR>` | Immutable local workflow source directory<br><br>Required. |
+| `--on <HOST>` | Exact inventory host. Refuse host sets and external names<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context` file, max 64 KiB<br><br>Required. |
+| `--stage <ID>` | Stable stage ID for target supervision<br><br>Required. |
+| `--source <DIR>` | Immutable local source directory<br><br>Required. |
 | `--destination <PATH>` | Target destination directory<br><br>Required. |
-| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
-| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--plan` | Create a plan token without changing target state<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Confirm this request with the plan token |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck workflow copy --on <host> --lease lease.json --stage source --source ./source --destination /tmp/workflow-source --plan
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck sessions`
 
-List the terminal sessions on each host
+List terminal sessions by host
 
 ```console
 $ spacedeck sessions [OPTIONS] [SET]
@@ -754,23 +704,21 @@ $ spacedeck sessions [OPTIONS] [SET]
 
 | Option | Description |
 |--------|-------------|
-| `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `--on <SET>` | Host-set expression<br><br>Default: `@all` |
 | `<SET>` | The host set as the first word instead of `--on`: `spacedeck sessions @work` |
-| `--all` | Include sessions that have already exited.<br><br>Exited sessions remain listed by zellij and can accumulate. Use `--all` to include them, as with `jobs`.<br><br>Default: `false` |
+| `--all` | Include exited sessions. Zellij keeps them, so they can accumulate<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck sessions @work --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck peek`
 
-Read a session's visible pane without attaching to it
+Read a session pane without attaching
 
 ```console
 $ spacedeck peek [OPTIONS] <HOST/SESSION>
@@ -782,19 +730,17 @@ $ spacedeck peek [OPTIONS] <HOST/SESSION>
 | `--lines <N>` | How many lines of the pane to return<br><br>Default: `200` |
 | `--backend <NAME>` | Choose a multiplexer when both backends have this session name |
 
-Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [NDJSON stream](#output-kinds).
 
 ```console
 $ spacedeck peek <host>/<session> --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck watch-session`
 
-Follow a session's pane, printing it when it changes
+Print a session pane when it changes
 
 ```console
 $ spacedeck watch-session [OPTIONS] <HOST/SESSION>
@@ -806,19 +752,17 @@ $ spacedeck watch-session [OPTIONS] <HOST/SESSION>
 | `--lines <N>` | How many lines of the pane to return<br><br>Default: `200` |
 | `--backend <NAME>` | Choose a multiplexer when both backends have this session name |
 
-Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [NDJSON stream](#output-kinds).
 
 ```console
 $ spacedeck watch-session <host>/<session>
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck attach`
 
-Print the command that attaches a terminal to a session
+Print the session attach command
 
 ```console
 $ spacedeck attach [OPTIONS] <HOST[/SESSION]>
@@ -829,7 +773,7 @@ $ spacedeck attach [OPTIONS] <HOST[/SESSION]>
 | `<HOST[/SESSION]>` | The session, as `<host>` or `<host>/<session>`<br><br>Required. |
 | `--exec` | Run the printed command instead of printing it<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+Output: [JSON object](#output-kinds).
 
 Human streams: stdout = `answer`; stderr = `narration`. On successful `--exec`, this command replaces itself with its interactive client, which owns stdout and stderr; if replacement fails under `--json`, the CLI emits one normal error envelope.
 
@@ -837,7 +781,7 @@ Human streams: stdout = `answer`; stderr = `narration`. On successful `--exec`, 
 $ spacedeck attach <host> --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck shell`
 
@@ -853,7 +797,7 @@ $ spacedeck shell [OPTIONS] <HOST>
 |--------|-------------|
 | `<HOST>` | The host, by its inventory name<br><br>Required. |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+Output: [JSON object](#output-kinds).
 
 Human streams: stdout = `terminal`; stderr = `terminal`. This command hands the terminal to its interactive client.
 
@@ -861,11 +805,11 @@ Human streams: stdout = `terminal`; stderr = `terminal`. This command hands the 
 $ spacedeck shell edge --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck history`
 
-What was run against the fleet, newest first
+Fleet actions, newest first
 
 ```console
 $ spacedeck history [OPTIONS]
@@ -878,26 +822,24 @@ $ spacedeck history [OPTIONS]
 | `--action <VERB>` | Only this verb |
 | `--plans` | Include planned actions (omitted by default)<br><br>Default: `false` |
 | `--all-actors` | Every actor, not only this one<br><br>Default: `false` |
-| `--replay <ID>` | Replay a record by ID or unique prefix. `run` keeps its command, cwd, env names and host set unless `--on` changes it. `submit` rereads its manifest and refuses if it changed. Inline script bodies cannot be replayed because they are not recorded; replay records name the source |
+| `--replay <ID>` | Replay by ID or unique prefix. `run` keeps its command, cwd, env names and host set unless `--on` replaces it. `submit` rereads its manifest and refuses changes. Inline scripts cannot be replayed. Records name their source |
 | `--on <SET>` | Host-set expression for the replay, in place of the record's |
 | `--plan` | Show what the replay would run, and exit<br><br>Default: `false` |
 | `--prune` | Prune old history, ledger and usage records. Shows the plan; deletes only with `--yes`<br><br>Default: `false` |
 | `--older-than <SPAN>` | How far back to keep, as a duration such as `90d`, `12h` or `30m`<br><br>Default: `90d` |
 | `--yes` | Perform the deletion<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck history --limit 10 --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck usage`
 
-Which verbs have been used lately, if counting is enabled
+Recent verb counts, when enabled
 
 ```console
 $ spacedeck usage [OPTIONS]
@@ -907,19 +849,17 @@ $ spacedeck usage [OPTIONS]
 |--------|-------------|
 | `--days <N>` | How many days back to count, today included<br><br>Default: `30` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck usage --days 30 --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck ledger`
 
-Slot-hours per manifest, actor or host, as the drain client saw them
+Observed slot-hours by manifest, actor or host
 
 ```console
 $ spacedeck ledger [OPTIONS]
@@ -931,19 +871,17 @@ $ spacedeck ledger [OPTIONS]
 | `--by <BY>` | What to total by<br><br>One of: `manifest`, `actor`, `host`<br><br>Default: `manifest` |
 | `--jobs` | List every line instead of totalling them<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck ledger --by host --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck doctor`
 
-Explain this machine: configuration, state, agent, trail, hosts
+Show this machine's configuration, state, agent, activity and hosts
 
 ```console
 $ spacedeck doctor [OPTIONS]
@@ -951,17 +889,15 @@ $ spacedeck doctor [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--no-probe` | Skip the per-host capability probe and report this machine only.<br><br>Probing needs the hosts; this is what to use offline.<br><br>Default: `false` |
+| `--no-probe` | Skip host probes and check this machine only<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck doctor --no-probe
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck wake`
 
@@ -973,23 +909,21 @@ $ spacedeck wake [OPTIONS] [SET]
 
 | Option | Description |
 |--------|-------------|
-| `<SET>` | Host-set expression naming the hosts to wake. Each needs a `mac` |
+| `<SET>` | Host set to wake; each host needs a `mac` |
 | `--on <SET>` | Host set as a flag |
-| `--via <SET>` | Relay set when this machine is not on the targets' LAN. Relays need `python3` and are checked in order; the first unavailable relay stops the command before any packet is sent |
+| `--via <SET>` | Relay set when this machine is not on the targets' LAN. Relays need `python3`. Spacedeck checks them in order and stops before sending packets if one is unavailable |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck wake relay01 --via edge
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck schema`
 
-Print every verb's arguments, defaults, output schemas, exit codes and example as JSON.
+Print CLI arguments, defaults, output schemas, exit codes and examples as JSON.
 
 Also available as MCP resource `spacedeck://schema` and `GET /api/v1/schema` on `serve`.
 
@@ -997,15 +931,13 @@ Also available as MCP resource `spacedeck://schema` and `GET /api/v1/schema` on 
 $ spacedeck schema [OPTIONS]
 ```
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck schema
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck config`
 
@@ -1025,7 +957,7 @@ $ spacedeck config [OPTIONS] <COMMAND>
 | [`spacedeck config init`](#spacedeck-config-init) | Propose an inventory from `~/.ssh/config` |
 | [`spacedeck config token-migration-plan`](#spacedeck-config-token-migration-plan) | Scan legacy token authorities and print a read-only migration plan |
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck config check`
 
@@ -1039,15 +971,13 @@ $ spacedeck config check [OPTIONS]
 |--------|-------------|
 | `--no-probe` | Check the file only; skip host capability probes<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck config check --no-probe
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck config sets`
 
@@ -1057,15 +987,13 @@ List accepted host names, `@groups` and `%tags`, one per line
 $ spacedeck config sets [OPTIONS]
 ```
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck config sets --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck config profiles`
 
@@ -1075,15 +1003,13 @@ List the sync profile names
 $ spacedeck config profiles [OPTIONS]
 ```
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck config profiles --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck config hosts`
 
@@ -1098,15 +1024,13 @@ $ spacedeck config hosts [OPTIONS] [SET]
 | `--on <SET>` | Host-set expression to filter by<br><br>Default: `@all` |
 | `<SET>` | Host set as the first word instead of `--on` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck config hosts @work --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck config print`
 
@@ -1116,15 +1040,13 @@ Print the configuration as spacedeck understands it
 $ spacedeck config print [OPTIONS]
 ```
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck config print --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck config init`
 
@@ -1139,15 +1061,13 @@ $ spacedeck config init [OPTIONS]
 | `--ssh-config <PATH>` | Where to read SSH configuration from |
 | `--write` | Write to the config path; refuse to overwrite an existing file<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck config init --write
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck config token-migration-plan`
 
@@ -1159,19 +1079,17 @@ $ spacedeck config token-migration-plan [OPTIONS] --legacy-authority <HOST> --na
 
 | Option | Description |
 |--------|-------------|
-| `--legacy-authority <HOST>` | Exact inventory name of an old authority; repeat for the complete old authority set<br><br>Required. |
-| `--namespace <NAMESPACE>` | Existing namespace of the legacy claims; must match the configured destination<br><br>Required. |
+| `--legacy-authority <HOST>` | Exact inventory name of a legacy authority; repeat for every authority<br><br>Required. |
+| `--namespace <NAMESPACE>` | Legacy claim namespace; must match the configured destination<br><br>Required. |
 | `--writers-fenced` | Attest that every legacy writer has already been fenced by the operator.<br><br>This command does not fence writers or perform cutover. Omission refuses the request before contacting an authority.<br><br>Default: `false` |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck config token-migration-plan --legacy-authority old-a --legacy-authority old-b --namespace fleet --writers-fenced --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck plans`
 
@@ -1186,7 +1104,7 @@ $ spacedeck plans [OPTIONS] <COMMAND>
 | [`spacedeck plans list`](#spacedeck-plans-list) | List tokens that can still be confirmed |
 | [`spacedeck plans revoke`](#spacedeck-plans-revoke) | Revoke a token |
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck plans list`
 
@@ -1196,15 +1114,13 @@ List tokens that can still be confirmed
 $ spacedeck plans list [OPTIONS]
 ```
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck plans list --json
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 #### `spacedeck plans revoke`
 
@@ -1218,15 +1134,13 @@ $ spacedeck plans revoke [OPTIONS] <TOKEN>
 |--------|-------------|
 | `<TOKEN>` | Token ID from the plan<br><br>Required. |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [JSON object](#output-kinds).
 
 ```console
 $ spacedeck plans revoke <token>
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ### `spacedeck completions`
 
@@ -1240,19 +1154,19 @@ $ spacedeck completions [OPTIONS] <SHELL>
 |--------|-------------|
 | `<SHELL>` | Shell to generate completions for<br><br>One of: `bash`, `elvish`, `fish`, `powershell`, `zsh`<br><br>Required. |
 
-Prints: text for a person or a shell; `--json` does not apply.
-
-Human streams: stdout = `answer`; stderr = `narration`.
+Output: [plain text](#output-kinds).
 
 ```console
 $ spacedeck completions fish
 ```
 
-Global options: [see `spacedeck`](#spacedeck).
+[Global options](#spacedeck).
 
 ## Output kinds
 
-`spacedeck schema` gives every verb one of these output kinds. A verb's `output.shape` names the key of its JSON Schema in that document's `shapes`, and is null where none is published.
+`spacedeck schema` assigns one output kind to each verb. `output.shape` names a key in `shapes`. A `null` value means no JSON Schema is published.
+
+In human-readable output, stdout carries the `answer` and stderr carries `narration`. Commands list any exceptions.
 
 | Kind | Meaning |
 |------|---------|
@@ -1278,5 +1192,4 @@ With `--json`, `submit` and `resume` print these progress objects as NDJSON, one
 
 ## Exit codes
 
-`spacedeck`'s exit code classifies the fan-out, never a remote command's own
-status. See [`errors.md`](errors.md) for the table.
+Per-host command statuses are separate from spacedeck's exit status; see [Errors and exit codes](errors.md).

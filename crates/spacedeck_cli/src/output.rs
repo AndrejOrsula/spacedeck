@@ -545,7 +545,7 @@ pub fn ledger_counted(
     }
     if entries.is_empty() {
         println!(
-            "no job was seen ending in the last {days} day(s) ({})",
+            "No jobs ended in this {days}-day window ({}).",
             path.display()
         );
         return;
@@ -570,7 +570,7 @@ pub fn ledger_counted(
         return;
     }
     println!(
-        "{:<28} {:>5} {:>5} {:>10}  last {days} day(s)",
+        "{:<28} {:>5} {:>5} {:>10}  {days}-day window",
         match by {
             By::Manifest => "manifest",
             By::Actor => "actor",

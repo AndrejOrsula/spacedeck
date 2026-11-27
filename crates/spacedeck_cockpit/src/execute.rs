@@ -1,4 +1,4 @@
-//! Running one effect through the `FleetOps` seam, and the answers that produces.
+//! Runs one effect through `FleetOps` and describes its answer.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -165,7 +165,7 @@ pub(super) struct EffectContext {
     pub(super) selection: SelectionSnapshot,
 }
 
-/// Dispatches one browser effect through the `FleetOps` seam.
+/// Dispatches one browser effect through the `FleetOps` interface.
 pub(super) async fn execute_effect(
     ops: Rc<dyn FleetOps>,
     effect: Effect,
@@ -299,7 +299,7 @@ async fn execute_host_action_effect(
             command,
             cwd,
             env,
-        } => Ok(execute_run(ops, host_set, command, cwd, env).await),
+        } => Ok(execute_run(ops, host_set, command, cwd, env, None).await),
         Effect::ConfirmRun {
             host_set,
             command,
@@ -415,18 +415,17 @@ async fn execute_run(
     command: Vec<String>,
     cwd: Option<String>,
     env: Vec<String>,
+    plan_token: Option<&str>,
 ) -> BrowserAnswer {
-    let result = if env.is_empty() {
-        ops.run(&host_set, &command, cwd.as_deref(), &env).await
-    } else {
-        match browser_environment(&env) {
-            Ok(environment) => {
-                ops.run_with_explicit_environment(&host_set, &command, cwd.as_deref(), &environment)
-                    .await
-            }
-            Err(error) => Err(error),
-        }
-    };
+    let result = execute_run_request(
+        ops.as_ref(),
+        &host_set,
+        &command,
+        cwd.as_deref(),
+        &env,
+        plan_token,
+    )
+    .await;
     BrowserAnswer::Run {
         result,
         outcomes: ops.take_run_outcomes(),
@@ -464,31 +463,38 @@ async fn execute_confirm_run(
             env,
         };
     }
-    let result = if env.is_empty() {
-        ops.confirm_run_with_context(&host_set, &command, cwd.as_deref(), &env, &plan_token)
-            .await
+    execute_run(ops, host_set, command, cwd, env, Some(&plan_token)).await
+}
+
+/// Runs a command, preserving inherited-environment operations for an empty
+/// browser field and choosing the matching preview or confirmation operation.
+async fn execute_run_request(
+    ops: &dyn FleetOps,
+    host_set: &str,
+    command: &[String],
+    cwd: Option<&str>,
+    entries: &[String],
+    plan_token: Option<&str>,
+) -> Result<RunAnswer, OpsError> {
+    let environment = if entries.is_empty() {
+        None
     } else {
-        match browser_environment(&env) {
-            Ok(environment) => {
-                ops.confirm_run_with_explicit_environment(
-                    &host_set,
-                    &command,
-                    cwd.as_deref(),
-                    &environment,
-                    &plan_token,
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        }
+        Some(browser_environment(entries)?)
     };
-    BrowserAnswer::Run {
-        result,
-        outcomes: ops.take_run_outcomes(),
-        host_set,
-        command,
-        cwd,
-        env,
+    match (plan_token, environment) {
+        (None, None) => ops.run(host_set, command, cwd, entries).await,
+        (Some(token), None) => {
+            ops.confirm_run_with_context(host_set, command, cwd, entries, token)
+                .await
+        }
+        (None, Some(environment)) => {
+            ops.run_with_explicit_environment(host_set, command, cwd, &environment)
+                .await
+        }
+        (Some(token), Some(environment)) => {
+            ops.confirm_run_with_explicit_environment(host_set, command, cwd, &environment, token)
+                .await
+        }
     }
 }
 

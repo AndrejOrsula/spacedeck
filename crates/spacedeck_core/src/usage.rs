@@ -1,22 +1,9 @@
-//! The read-path counter.
+//! Optional local usage counts, stored at
+//! `~/.local/state/spacedeck/usage.tsv`.
 //!
-//! The audit log records every mutating action and nothing else, which is
-//! right for a security record and leaves half the surface unmeasured: nothing
-//! says whether `status`, `sessions` or the cockpit's Sessions tab are used at
-//! all, and two revisions of the  were re-ranked on guesses about that.
-//!
-//! This is the other half, and it is deliberately not an extension of the
-//! audit log. It is **off unless enabled**, **local**, and records **a date, a
-//! face and a verb** — no arguments, no hosts, no payloads, no actor — so that
-//! turning it on costs nothing in privacy and deleting it costs one `rm`. Its
-//! only reader is `spacedeck usage`, whose question is "which verbs did I use
-//! last month", and its only purpose is to let real use, rather than another
-//! analysis, decide what gets built next.
-//!
-//! The file is `~/.local/state/spacedeck/usage.tsv`: one line per use, three
-//! tab-separated fields, appended with `O_APPEND` so concurrent faces on one
-//! machine do not interleave a line. A line the reader does not understand is
-//! skipped, never fatal — the file exists to answer a question.
+//! Recording is off by default. When enabled, each entry contains only the date,
+//! face, and verb; it excludes arguments, hosts, and payloads. Unrecognized
+//! lines are skipped when reading the file.
 
 use std::collections::BTreeMap;
 #[cfg(feature = "system")]

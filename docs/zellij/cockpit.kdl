@@ -1,6 +1,4 @@
 // Copy to ~/.config/zellij/layouts/cockpit.kdl, then run `zellij --layout cockpit`.
-// spacedeck does not apply layouts. This starting layout has a long-lived
-// cockpit, a shell for draining jobs, and an optional log-follow pane.
 layout {
     tab name="hosts" focus=true {
         pane split_direction="vertical" {
@@ -10,9 +8,9 @@ layout {
                 args "tui"
             }
             pane split_direction="horizontal" size="40%" {
-                // Run `submit --drain`, `sync`, or other shell commands here.
+                // Use this shell for `submit --drain` or `sync`.
                 pane name="jobs"
-                // Start empty; choose a job before following its log.
+                // Choose a job to follow its log.
                 pane name="tail"
             }
         }

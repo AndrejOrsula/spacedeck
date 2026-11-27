@@ -1,6 +1,6 @@
 //! Fleet hosts, their capabilities and permitted operations.
 //!
-//! It is also the allowlist: unlisted hosts require an explicit override.
+//! The inventory is also the allowlist: unlisted hosts require an explicit override.
 //! `config init` imports SSH hosts as proposals, not grants.
 
 use std::collections::{BTreeMap, HashMap};
@@ -79,19 +79,11 @@ pub struct Config {
     pub token_authority: Option<TokenAuthority>,
 }
 
-/// Substitutes a hook's template variables and runs it, locally, best effort.
+/// Expands and runs a local hook without blocking job completion.
 ///
-/// Returns the message to report when it could not run, and `None` when it
-/// either ran or was not configured. Never an error the caller must handle: the
-/// jobs have run, and a missing `notify-send` is not a reason to report
-/// otherwise.
-///
-/// The child is spawned and not waited *for*. A hook that blocks — a `zellij
-/// pipe` into a plugin that is not listening, a `ntfy` against a host that is
-/// down — must not hold up the next job's completion, and the drain's own
-/// output is the record of what happened. It is still reaped, on a thread of
-/// its own: a child nobody waits on is a zombie until this process exits, and
-/// a fifty-job sweep would leave fifty of them.
+/// Returns an error message if spawning fails, or `None` if it runs or is not
+/// configured. The child is reaped on a separate thread; hook failures do not
+/// change completed job results.
 #[cfg(feature = "system")]
 #[must_use]
 pub fn fire_hook(argv: &[String], vars: &[(&str, &str)]) -> Option<String> {
@@ -169,9 +161,8 @@ fn expand_hook(text: &str, vars: &[(&str, &str)]) -> String {
 pub struct Hooks {
     /// Run when a job reaches a terminal state.
     ///
-    /// An argv array, never a shell string. `{job_id}`, `{host}`,
-    /// `{tag}`, `{manifest}` and `{status}` are substituted inside each
-    /// element:
+    /// An argv array, never a shell string. Each element may contain
+    /// `{job_id}`, `{host}`, `{tag}`, `{manifest}`, or `{status}`.
     ///
     /// ```toml
     /// [hooks]
@@ -297,18 +288,13 @@ pub struct Defaults {
     /// Telemetry cache lifetime.
     #[serde(default = "default_sampler_ttl", with = "duration_str")]
     pub sampler_ttl: Duration,
-    /// How long one host's telemetry probe may take before that host is
-    /// reported unreachable with the reason; zero means unlimited.
+    /// Per-host telemetry, session-list and pane-read deadline; zero is unlimited.
     ///
-    /// The deadline covers each telemetry, session-list and pane-read request,
-    /// so one slow host cannot hold the whole face. A cold SSH
-    /// connection also spends `connect_timeout` plus `handshake_timeout`, or
-    /// twice that through a `ProxyJump`; `config check` warns when this
-    /// deadline is shorter. Authentication may still push a probe past that
-    /// estimate. The target tool gets TERM at the bound and KILL after a grace
-    /// period when `timeout -k` is supported; uninterruptible kernel sleep can
-    /// survive both. Unreachable results are cached for `sampler_ttl`; raise
-    /// the timeout for slow hosts or set it to zero for no deadline.
+    /// A cold SSH connect also needs `connect_timeout` + `handshake_timeout`,
+    /// doubled through `ProxyJump`; `config check` warns if this is shorter.
+    /// Authentication may add time. The target receives TERM, then KILL after
+    /// a grace period when `timeout -k` is supported; uninterruptible sleep may
+    /// survive. Unreachable results stay cached for `sampler_ttl`.
     #[serde(default = "default_telemetry_timeout", with = "duration_str")]
     pub telemetry_timeout: Duration,
     /// Samples kept per host in the telemetry ring under the state directory.
@@ -380,13 +366,13 @@ fn default_ring_samples() -> u32 {
     288
 }
 
-/// Blast-radius caps. A face may lower these, never raise them.
+/// Operation caps. Faces may lower these limits, never raise them.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     /// Most hosts one operation may touch.
     ///
-    /// Must exceed the fleet size, or `@all` fails by default.
+    /// If below the fleet size, `@all` exceeds this cap.
     #[serde(default = "default_max_hosts_per_op")]
     pub max_hosts_per_op: usize,
     /// Most jobs a manifest may expand to.
@@ -398,7 +384,7 @@ pub struct Limits {
     /// Cap on zero-slot coordinator jobs per host.
     #[serde(default = "default_max_tenants")]
     pub max_tenants: usize,
-    /// Host count at or below which the MCP face skips plan-then-confirm.
+    /// Host count at or below which MCP skips plan confirmation.
     #[serde(default = "default_autoconfirm_max_hosts")]
     pub autoconfirm_max_hosts: usize,
     /// Most authenticated event sockets this server accepts; zero disables them.
@@ -515,9 +501,8 @@ pub struct HostSpec {
     #[serde(default)]
     pub mac: Option<String>,
     /// Base directory for this host's job state, overriding `~/.local/state`.
-    ///
-    /// The machine ID keeps each host's state separate, even when home
-    /// directories are shared. The machine ID is appended to this path.
+    /// Use local scratch when home directories are shared over NFS. Machine-id
+    /// scoping keeps roots distinct but does not isolate shared storage.
     #[serde(default)]
     pub state_root: Option<String>,
     /// The weekdays on which a broad request may place work here.
@@ -910,13 +895,10 @@ pub enum InventoryError {
         /// The expanded host name.
         name: String,
     },
-    /// An `addr` or `peer_addr` that an SSH client would read as an option.
-    ///
-    /// `addr = "-oProxyCommand=…"` is a host that runs a command on the
-    /// *operator's* machine the first time anything reaches for it. The
-    /// inventory is the allowlist and adding a host to it is already a grant of
-    /// access, but a grant of access to a remote machine is not a grant to
-    /// execute locally, and the two must not be spelled the same way.
+    /// An `addr` or `peer_addr` beginning with `-` could be read as an SSH
+    /// option such as `-oProxyCommand=…`, which executes on the operator's
+    /// machine. An inventory grant to reach a remote host does not grant local
+    /// command execution.
     #[error(
         "[hosts.{pattern:?}] {field} {value:?} begins with '-', which an SSH client reads as an \
          option rather than as a host; an address that starts with a dash cannot be distinguished \

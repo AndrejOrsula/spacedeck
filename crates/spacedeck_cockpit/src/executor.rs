@@ -56,7 +56,7 @@ pub(super) enum RefreshMode {
 }
 
 /// The browser's effect executor. It owns no terminal and no filesystem; all
-/// data comes through the `FleetOps` seam or explicit DOM input.
+/// data comes through `FleetOps` or explicit DOM input.
 #[derive(Clone)]
 pub(super) struct EffectExecutor {
     app: Rc<RefCell<App>>,
@@ -159,7 +159,7 @@ impl EffectExecutor {
         *self.saved_token.borrow_mut() = token;
         if let Some(problem) = storage_problem {
             *self.storage_warning.borrow_mut() = Some(format!(
-                "token works here but storage could not save it ({problem}); enter it again after reload"
+                "Token works here, but storage could not save it ({problem}). Enter it again after reload."
             ));
         } else {
             self.clear_storage_warning();
@@ -314,7 +314,7 @@ impl EffectExecutor {
                 app.input.is_some(),
             )
         };
-        // `q` on a view is the shared app's: with `Face::Browser` it says a
+        // `q` on a view is the shared app's: in the browser it says a
         // tab has nothing to quit (`app::BROWSER_QUIT*`) and returns no effect.
         // A focused inline field takes Esc and `q` for itself: Esc leaves the
         // field (the terminal keeps the typed TOML) and `q` is a letter. Only
@@ -642,7 +642,7 @@ impl EffectExecutor {
             Effect::Yank(text) => self.yank(&text),
             Effect::Exec { what, .. } => self.unavailable_exec(what),
             Effect::ProposeHost { .. } | Effect::WriteHost { .. } => {
-                "the browser cannot change its server-owned inventory"
+                "The browser cannot edit server-owned inventory."
                     .clone_into(&mut self.app.borrow_mut().status);
             }
             effect => self.dispatch_request(effect),
@@ -657,7 +657,7 @@ impl EffectExecutor {
         if let Effect::RevokePlan { token } = effect {
             self.queue_revoke(token);
         } else if matches!(access, RequestAccess::Mutating) {
-            "request already pending or browser work is full"
+            "A request is already pending or the browser queue is full."
                 .clone_into(&mut self.app.borrow_mut().status);
         } else {
             // A read may be retried by the completion path. Retain the
@@ -854,16 +854,16 @@ impl EffectExecutor {
     fn unavailable_exec(&self, target: spacedeck_tui::ExecTarget) {
         let status = match target {
             spacedeck_tui::ExecTarget::Shell { host } => {
-                format!("{host}: open a shell from the terminal cockpit; a browser cannot")
+                format!("Open a shell on {host} from the terminal cockpit.")
             }
             spacedeck_tui::ExecTarget::Attach { host, session, .. } => {
-                format!("{host}/{session}: attach from the terminal cockpit; a browser cannot")
+                format!("Attach to {host}/{session} from the terminal cockpit.")
             }
             spacedeck_tui::ExecTarget::EditConfig
             | spacedeck_tui::ExecTarget::EditManifest { .. }
             | spacedeck_tui::ExecTarget::EditLog { .. }
             | spacedeck_tui::ExecTarget::EditOutput { .. } => {
-                "editing happens on the machine holding the file, not in a browser".to_owned()
+                "Edit this file on the machine holding it.".to_owned()
             }
         };
         self.app.borrow_mut().status = status;
@@ -1084,18 +1084,18 @@ impl EffectExecutor {
     ) -> String {
         let mut message = if let Some(error) = storage_error {
             format!(
-                "token forgotten on this page. A saved copy may remain ({error}). Clear site data in browser settings."
+                "Token forgotten on this page. A saved copy may remain ({error}). Clear site data in browser settings."
             )
         } else {
-            "token forgotten; reload and enter a token to reconnect".to_owned()
+            "Token forgotten. Reload and enter a token to reconnect.".to_owned()
         };
         if cancelled_count > 0 {
-            message.push_str("; cancelled ");
+            message.push_str(" Active requests cancelled: ");
             message.push_str(&cancelled_count.to_string());
-            message.push_str(" active request(s)");
+            message.push('.');
             if cancelled_mutation {
                 message.push_str(
-                    "; a request already sent may have completed; its server-side effect is unknown",
+                    " A sent request may have completed. Its server-side effect is unknown.",
                 );
             }
         }
@@ -1150,17 +1150,19 @@ impl EffectExecutor {
         let message = match result {
             Some(Ok(stopped)) if stopped.operation_id == request.operation_id => {
                 if stopped.detached {
-                    "watch supervision detached; jobs remain running"
+                    "Watch supervision detached. Jobs remain running."
                 } else {
-                    "watch stop acknowledged"
+                    "Server acknowledged the watch stop."
                 }
             }
-            _ => "watch cleanup unconfirmed; the server lease remains the fallback",
+            _ => {
+                "Could not confirm the watch stopped. Check its status. Heartbeats can keep it active."
+            }
         };
         self.mark_dirty();
         let mut app = self.app.borrow_mut();
         let status = format!(
-            "{}; {message}",
+            "{} {message}",
             app.status.replace(WATCH_CLEANUP_PENDING, "")
         );
         app.fail(status);
@@ -1174,7 +1176,7 @@ impl EffectExecutor {
         };
         if let Some(document) = window.document() {
             // `visibilitychange` is not guaranteed to fire for the initial
-            // page state. Seed the gate before the interval can queue work, so
+            // page state. Set the guard before the interval can queue work, so
             // a background tab never starts a request during its first tick.
             self.book.borrow_mut().visible = !document.hidden();
         }
@@ -1436,7 +1438,7 @@ impl EffectExecutor {
     fn accepts_shared_ticket(&self, ticket: &RequestTicket) -> bool {
         // Ask the shared App fence before finishing its ticket. `finish_request`
         // only reports ownership, so calling it without this check would let a
-        // stale browser answer through while still looking as if both faces
+        // stale browser answer through while still looking as if both interfaces
         // used the same selection contract.
         if matches!(ticket.slot, RequestSlot::Profiles) {
             return true;
@@ -1773,19 +1775,23 @@ mod host_tests {
         .expect("valid watch");
         let epoch = runtime.epoch.get();
         for (id, detached, expected) in [
-            ("original-watch", false, "watch stop acknowledged"),
+            (
+                "original-watch",
+                false,
+                "Server acknowledged the watch stop.",
+            ),
             (
                 "original-watch",
                 true,
-                "watch supervision detached; jobs remain running",
+                "Watch supervision detached. Jobs remain running.",
             ),
             (
                 "different-watch",
                 false,
-                "watch cleanup unconfirmed; the server lease remains the fallback",
+                "Could not confirm the watch stopped. Check its status. Heartbeats can keep it active.",
             ),
         ] {
-            app.borrow_mut().status = format!("signed out{}", super::WATCH_CLEANUP_PENDING);
+            app.borrow_mut().status = format!("Signed out.{}", super::WATCH_CLEANUP_PENDING);
             runtime.dirty.set(false);
             let outcome = Some(Ok(WatchStopped {
                 operation_id: id.to_owned(),
@@ -1794,7 +1800,7 @@ mod host_tests {
                 summary: "fixture stop".to_owned(),
             }));
             runtime.finish_watch_cleanup(epoch, &request, outcome);
-            assert_eq!(app.borrow().status, format!("signed out; {expected}"));
+            assert_eq!(app.borrow().status, format!("Signed out. {expected}"));
             assert!(runtime.dirty.get());
         }
 
@@ -1815,10 +1821,10 @@ mod host_tests {
             true,
         );
         assert!(status.starts_with(
-            "token forgotten on this page. A saved copy may remain (browser storage refused the change)."
+            "Token forgotten on this page. A saved copy may remain (browser storage refused the change)."
         ));
         assert!(status.contains("Clear site data in browser settings"));
-        assert!(status.contains("cancelled 2 active request(s)"));
+        assert!(status.contains("Active requests cancelled: 2."));
         assert!(status.contains("server-side effect is unknown"));
         assert!(status.ends_with(super::WATCH_CLEANUP_PENDING));
     }

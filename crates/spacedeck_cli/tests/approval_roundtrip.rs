@@ -533,8 +533,9 @@ fn changed_server_passthrough_values_invalidate_a_submit_approval_after_restart(
         )],
     );
     assert_eq!(fixture.pending_connections(), 0);
+    assert_eq!(refused["error"]["data"]["code"], "plan_refused");
     let wire = refused.to_string();
-    assert!(wire.contains("minted for a different submit"), "{wire}");
+    assert!(wire.contains("created for a different submit"), "{wire}");
     assert!(!wire.contains("synthetic-passthrough-changed"));
 }
 

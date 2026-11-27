@@ -17,6 +17,7 @@ from unittest import mock
 
 ACTION = Path(__file__).resolve().parents[2] / "actions" / "ci-environment" / "index.js"
 VERIFY_RELEASE = Path(__file__).resolve().parents[1] / "verify-release.py"
+VERIFY_PRIVATE_NODE = Path(__file__).resolve().parents[1] / "verify-private-node.sh"
 _VERIFY_SPEC = importlib.util.spec_from_file_location("verify_release_ci_environment", VERIFY_RELEASE)
 assert _VERIFY_SPEC is not None and _VERIFY_SPEC.loader is not None
 verify_release = importlib.util.module_from_spec(_VERIFY_SPEC)
@@ -699,11 +700,15 @@ class CiEnvironmentActionTests(unittest.TestCase):
         self.assertLess(preflight, toolchain)
         self.assertLess(toolchain, cache)
         self.assertIn("toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}", source)
+        self.assertIn("bash .github/scripts/verify-private-node.sh", source)
         script = self.composite_run_script(source, "rust-toolchain")
         self.assertTrue(script.strip(), "toolchain preflight script missing")
 
         with tempfile.TemporaryDirectory(prefix="setup-rust-preflight-") as temporary:
             root = Path(temporary)
+            helper = root / ".github" / "scripts" / "verify-private-node.sh"
+            helper.parent.mkdir(parents=True)
+            shutil.copyfile(repo / ".github" / "scripts" / "verify-private-node.sh", helper)
             private_bin = root / "owned" / "tools" / "bin"
             other_bin = root / "other" / "bin"
             private_bin.mkdir(parents=True)
@@ -720,6 +725,8 @@ class CiEnvironmentActionTests(unittest.TestCase):
             shutil.copyfile(repo / "rust-toolchain.toml", root / "rust-toolchain.toml")
             environment = os.environ.copy()
             environment.update({
+                "SPACEDECK_CI_ROOT": str(root / "owned"),
+                "SPACEDECK_CI_TOOLS": str(root / "owned" / "tools"),
                 "SPACEDECK_VERIFY_NODE": str(private_node),
                 "GITHUB_OUTPUT": str(output),
                 "GITHUB_ENV": str(github_env),
@@ -744,8 +751,86 @@ class CiEnvironmentActionTests(unittest.TestCase):
                 capture_output=True, text=True, check=False, timeout=10,
             )
             self.assertNotEqual(mismatch.returncode, 0, mismatch.stdout)
-            self.assertIn("PATH Node does not select SPACEDECK_VERIFY_NODE", mismatch.stderr)
 
+
+    def test_setup_action_runs_the_private_node_validator_once_after_bootstrap(self) -> None:
+        setup = ACTION.parents[2] / "actions" / "setup-rust" / "action.yml"
+        source = setup.read_text(encoding="utf-8")
+        bootstrap = source.index("uses: ./.github/actions/ci-environment")
+        validator = source.index("bash .github/scripts/verify-private-node.sh")
+        rust = source.index("uses: dtolnay/rust-toolchain@")
+        self.assertLess(bootstrap, validator)
+        self.assertLess(validator, rust)
+        self.assertEqual(source.count("bash .github/scripts/verify-private-node.sh"), 1)
+        self.assertNotIn("node_path=", source)
+
+    def test_private_node_validator_accepts_private_paths_and_rejects_invalid_selections(self) -> None:
+        with tempfile.TemporaryDirectory(prefix='private Node "fixture" \\ root ') as temporary:
+            root = Path(temporary)
+            tools = root / "tools"
+            bin_dir = tools / "bin"
+            bin_dir.mkdir(parents=True)
+            node = bin_dir / "node"
+
+            def install_node(version: str) -> None:
+                node.write_text(
+                    "#!/bin/sh\nprintf '%s\\n' " + repr(version) + "\n",
+                    encoding="utf-8",
+                )
+                node.chmod(0o755)
+
+            def run_validator(*, selected: str | None = None, tools_path: str | None = None,
+                              path: str | None = None) -> subprocess.CompletedProcess[str]:
+                environment = {
+                    "SPACEDECK_CI_ROOT": str(root),
+                    "SPACEDECK_CI_TOOLS": tools_path or str(tools),
+                    "SPACEDECK_VERIFY_NODE": selected or str(node),
+                    "PATH": path or os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")),
+                }
+                return subprocess.run(
+                    ["bash", str(VERIFY_PRIVATE_NODE)], env=environment,
+                    capture_output=True, text=True, check=False, timeout=10,
+                )
+
+            install_node("v24.12.0")
+            result = run_validator()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"Private Node: {node} (v24.12.0)", result.stdout)
+
+            cases: list[tuple[str, object]] = [
+                ("different tools root", lambda: run_validator(tools_path=str(root / "elsewhere"))),
+                ("different selected executable", lambda: run_validator(selected=str(root / "other-node"))),
+                ("PATH selects another Node", lambda: run_validator(path="/usr/bin:/bin")),
+            ]
+            for label, invoke in cases:
+                with self.subTest(case=label):
+                    self.assertNotEqual(invoke().returncode, 0)
+
+            install_node("v23.9.0")
+            failed_version = run_validator()
+            self.assertNotEqual(failed_version.returncode, 0)
+            self.assertIn(f"Expected Node 24 at {node}, found v23.9.0", failed_version.stderr)
+
+            install_node("v24.0.0")
+            node.chmod(0o644)
+            self.assertNotEqual(run_validator().returncode, 0)
+            node.chmod(0o755)
+            node.unlink()
+            node.symlink_to("/usr/bin/true")
+            self.assertNotEqual(run_validator().returncode, 0)
+
+    def test_release_cockpit_remaps_and_verifies_build_roots(self) -> None:
+        workflow = ACTION.parents[3] / ".github" / "workflows" / "release.yml"
+        source = workflow.read_text(encoding="utf-8")
+        steps = "\n".join(self.job_lines(source, "build")).split("\n      - ")
+        build = next(step for step in steps if step.startswith("name: Build cockpit\n"))
+        package = next(step for step in steps if step.startswith("name: Package and verify archive\n"))
+        for step in (build, package):
+            self.assertIn('rust_sysroot="$(rustc --print sysroot)"', step)
+        verifier = package.split("python3 -B .github/scripts/verify-release.py", 1)[1]
+        for variable in ("GITHUB_WORKSPACE", "SPACEDECK_CI_ROOT", "rust_sysroot"):
+            argument = "${" + variable + ":?}"
+            self.assertIn(f'--build-root "{argument}"', verifier)
 
 if __name__ == "__main__":
     unittest.main()

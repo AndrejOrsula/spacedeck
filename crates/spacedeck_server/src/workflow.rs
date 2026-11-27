@@ -2,7 +2,7 @@
 //!
 //! The core workflow module owns the wire protocol and its target checks. This
 //! module only resolves one inventory identity, applies the server's grant and
-//! approval rails, and turns the typed results into MCP answers.
+//! confirmation checks, and turns the typed results into MCP answers.
 
 use std::path::{Component, Path};
 use std::time::Duration;
@@ -38,18 +38,19 @@ use tokio::time;
 /// The advertised target workflow protocol capability.
 pub const CAPABILITY: &str = workflow::SCHEMA;
 
-/// A lifecycle operation on one host-owned workflow lease.
+/// An operation on one host's workflow lock.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[schemars(title = "WorkflowAction")]
 pub enum Action {
-    /// Read or reconcile a new ownership acquisition.
+    /// Acquire this host's workflow lock or reconcile an earlier acquisition.
     Acquire,
-    /// Extend an existing owner's idle lease.
+    /// Extend the current owner's lock.
     Renew,
-    /// Revoke a generation and require target quiescence proof.
+    /// Fence the lock generation; the target must prove old writers stopped
+    /// before replacement.
     Fence,
-    /// Release an owner after all guarded stages have finished.
+    /// Release the lock after all guarded stages have finished.
     Release,
 }
 
@@ -87,10 +88,10 @@ pub struct ControlArgs {
     pub context: Option<Context>,
     /// New idle lease duration for `renew`.
     pub ttl_seconds: Option<u32>,
-    /// Preview and mint a confirmation token without contacting the target.
+    /// Preview without contacting the target. Returns a token.
     #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
-    /// A token from a previous call's plan.
+    /// One-use token from this request's preview.
     pub plan_token: Option<String>,
 }
 
@@ -115,10 +116,10 @@ pub struct SubmitArgs {
     /// Explicit values delivered through the existing private stdin protocol.
     #[serde(default)]
     pub env: SecretEnvironment,
-    /// Preview and mint a confirmation token without launching a job.
+    /// Preview without launching the job. Returns a token.
     #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
-    /// A token from a previous call's plan.
+    /// One-use token from this request's preview.
     pub plan_token: Option<String>,
 }
 
@@ -140,10 +141,10 @@ pub struct CopyArgs {
     pub context: Context,
     /// Stable target stage identity for the guarded rsync server.
     pub stage: String,
-    /// Preview and mint a confirmation token without starting rsync.
+    /// Preview without syncing files. Returns a token.
     #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
-    /// A token from a previous call's plan.
+    /// One-use token from this request's preview.
     pub plan_token: Option<String>,
 }
 
@@ -159,9 +160,9 @@ pub struct QueryAnswer {
     pub machine_id: String,
     /// Current target boot identity.
     pub boot_id: String,
-    /// Target workflow guarantees available to guarded stages.
+    /// Workflow guarantees supported by the target.
     pub capabilities: Vec<String>,
-    /// Current target ownership, when one exists.
+    /// Current lock owner and lease details, when known.
     pub lease: Option<Lease>,
 }
 
@@ -171,7 +172,7 @@ pub struct QueryAnswer {
 pub struct ControlAnswer {
     /// The workflow wire schema and capability version.
     pub schema: &'static str,
-    /// Lifecycle operation performed.
+    /// Lock operation performed: `acquire`, `renew`, `fence` or `release`.
     pub action: String,
     /// Structured target response.
     pub response: Response,
@@ -247,7 +248,7 @@ pub async fn query(deck: &Spacedeck, args: QueryArgs) -> Result<Json<QueryAnswer
     }))
 }
 
-/// Apply the grant and plan rail, then run one lifecycle operation.
+/// Check the grant and confirmation, then run one lifecycle operation.
 ///
 /// # Errors
 /// Returns an MCP refusal for invalid lifecycle inputs or a target refusal;

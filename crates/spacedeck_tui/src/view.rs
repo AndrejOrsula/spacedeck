@@ -147,10 +147,8 @@ fn modal(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 /// so the overlay cannot fall behind the keys the state machine accepts.
 fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
     let bindings = app.bindings();
-    // Sized to its content rather than to a fraction of the screen, and
-    // scrolled when it does not fit: a help overlay that silently drops the
-    // last four bindings is worse than no help overlay, because it looks
-    // complete. The title says how much is above and below.
+    // Size to content and scroll when needed, with the title showing what is
+    // above and below.
     let rows_needed = u16::try_from(bindings.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
@@ -1036,7 +1034,7 @@ fn job_selection_fact(app: &App) -> Option<String> {
         .liveness_error
         .as_deref()
         .filter(|error| !error.trim().is_empty())?;
-    Some(format!("selected job {}: liveness error {error}", job.id))
+    Some(format!("job {}: unsure if running ({error})", job.id))
 }
 
 fn append_selection_fact(spans: &mut Vec<Span<'static>>, fact: Option<String>, color: Color) {
@@ -1191,15 +1189,17 @@ fn empty_jobs_message(app: &App) -> String {
     } else if !app.filter.is_empty() {
         "No filter matches. esc: clear".to_owned()
     } else {
-        listing_gap(
-            if app.jobs_all {
-                "No jobs. n: submit manifest"
-            } else {
-                "No active jobs. a: include finished · n: submit manifest"
-            },
-            "job",
-            app.jobs_unreachable,
-        )
+        let (empty, actions) = if app.jobs_all {
+            ("No jobs listed", "n: submit manifest")
+        } else {
+            (
+                "No active jobs listed",
+                "a: include finished · n: submit manifest",
+            )
+        };
+        let mut message = listing_gap(empty.to_owned(), app.jobs_unreachable);
+        let _ = write!(message, "\n{actions}");
+        message
     }
 }
 
@@ -1249,10 +1249,8 @@ const STRIP_HOSTS: usize = 2;
 /// How many characters of a host name a jobs warning strip shows.
 const STRIP_HOST_CHARS: usize = 24;
 
-/// Says, above rows a failed refresh left in place, that they are the last
-/// successful listing's and why this one failed. The status line says it
-/// too, unless an earlier failure still holds it. With no row to show, the
-/// empty table carries the same sentence and this strip stays out.
+/// Shows why these rows are stale after a failed refresh. The status line
+/// repeats it unless an earlier failure remains. Empty tables show it inline.
 fn draw_jobs_refresh_failure(frame: &mut Frame, area: Rect, app: &App, empty: bool) -> Rect {
     let Some(error) = app.load_errors.get(&View::Jobs).filter(|_| !empty) else {
         return area;
@@ -1264,17 +1262,14 @@ fn draw_jobs_refresh_failure(frame: &mut Frame, area: Rect, app: &App, empty: bo
     draw_warning_strip(frame, area, app, text)
 }
 
-/// Names the hosts the last jobs listing could not poll, each with why, in
-/// a bounded strip above the table and in the CLI's words. The count
-/// on the status line said the table was incomplete and not where to look.
-/// A server that sends only the count names nobody, and gets no strip.
+/// Names unreachable hosts and errors in a bounded strip above the table.
+/// A count without host details cannot produce this strip.
 fn draw_jobs_unreachable(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     let stale = stale_label(app, View::Jobs);
     draw_unreachable_hosts(frame, area, app, &app.jobs_unreachable_hosts, "jobs", stale)
 }
 
-/// The same strip above the Sessions table, for the hosts its last listing
-/// could not ask.
+/// Names unreachable hosts above the Sessions table.
 fn draw_sessions_unreachable(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     let stale = stale_label(app, View::Sessions);
     let hosts = &app.sessions_unreachable_hosts;
@@ -1314,9 +1309,8 @@ fn draw_unreachable_hosts(
     draw_warning_strip(frame, area, app, text)
 }
 
-/// Gives best-effort retention failures their own bounded strip above the
-/// listing. A failed refresh leaves the last successful warning in `App`, so
-/// name that evidence explicitly instead of making it look current.
+/// Shows best-effort retention failures above the listing. Failed refreshes
+/// keep the last warning, marked stale.
 fn draw_jobs_retention_warning(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     let warnings = &app.jobs_retention_warnings;
     if warnings.is_empty() {
@@ -1490,16 +1484,11 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
             // Said with the filter, because `S` on a host sets one and a
             // placeholder without a title used to hide that it had.
             listing_gap(
-                &format!("No sessions match /{}. esc: clear", app.filter),
-                "session",
+                format!("No sessions match /{}. esc: clear", app.filter),
                 app.sessions_unreachable,
             )
         } else {
-            listing_gap(
-                "No sessions on this fleet",
-                "session",
-                app.sessions_unreachable,
-            )
+            listing_gap("No sessions listed".to_owned(), app.sessions_unreachable)
         };
         frame.render_widget(
             placeholder_titled(&title_for("Sessions", app, hint), &message),
@@ -1551,15 +1540,8 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(table, area);
 }
 
-/// One pane of the Config view, as a table.
-///
-/// Split from the drawing so the four panes are readable side by side rather
-/// What the inventory panes say when the inventory is somewhere else.
-///
-/// The same fact `write_host`'s refusal states, in the place a reader is
-/// looking when they wonder where their hosts went.
-const INVENTORY_IS_ELSEWHERE: &str =
-    "the inventory belongs to the machine holding the keys, and this cockpit is reading over HTTP";
+/// Explains why a remote cockpit cannot read the server's SSH inventory.
+const INVENTORY_IS_ELSEWHERE: &str = "Inventory is on the server. This cockpit reads it over HTTP.";
 
 /// than as one long `match` with rendering interleaved.
 fn config_pane(
@@ -1570,9 +1552,7 @@ fn config_pane(
     Vec<Constraint>,
     Vec<&'static str>,
 ) {
-    // Over HTTP the inventory is not this machine's to read, and the three
-    // panes that show it would otherwise be empty tables — which say "there are
-    // no hosts", not "this is not where the hosts live".
+    // HTTP cannot read this machine's inventory. Empty panes would imply none exists.
     if !app.inventory_is_readable && app.config_pane != 2 {
         let (title, columns) = match app.config_pane {
             1 => ("sets", "set"),
@@ -2278,7 +2258,7 @@ fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 /// The status line's text as it would be drawn at `width`, for tests and for
-/// a face that wants the words without a frame.
+/// code that wants the words without drawing a frame.
 #[must_use]
 pub fn status_line_text(app: &App, width: usize) -> String {
     status_line(app, width)
@@ -2440,11 +2420,10 @@ fn push_key_hint(spans: &mut Vec<Span<'static>>, app: &App, palette: &Palette, w
     if app.view == View::Jobs {
         append_selection_fact(spans, job_selection_fact(app), palette.warn);
     }
-    // The full reminder when it fits on the line; otherwise the two keys
-    // that lead to everything else, so an ordinary status does not take
-    // a second row just to repeat the help.
+    // Show the full reminder when it fits; otherwise keep help (and quit on
+    // terminals) visible without adding a row.
     let used: usize = spans.iter().map(Span::width).sum();
-    // A browser tab has nothing to quit, so its footer never offers `q`.
+    // Browsers have no quit action.
     let browser = app.face == app::Face::Browser;
     let full = full_key_hint(app.view, browser);
     let hint = if used + full.chars().count() <= width {
@@ -2482,7 +2461,7 @@ fn header() -> Style {
 ///
 /// The id is a ULID and its leading bits are the moment it was minted, so this
 /// column costs no round trip and reads the same in a browser as in a terminal
-/// — which is the parity the frontend spec asks of every face. A dash when the clock is
+/// — matching the terminal and browser display. A dash when the clock is
 /// unknown or the id does not decode, never a number that would be wrong.
 fn job_age(id: &str, now_ms: Option<u64>) -> String {
     let Some(now) = now_ms else {
@@ -2513,19 +2492,12 @@ fn placeholder_titled(title: &str, text: &str) -> Paragraph<'static> {
         )
 }
 
-/// An empty listing's sentence, qualified by the hosts that were not asked.
-///
-/// "No active jobs" over a fleet where every host is down is a claim about
-/// hosts that said nothing; what is true is that nobody answered.
-fn listing_gap(empty: &str, noun: &str, unreachable: usize) -> String {
-    if unreachable == 0 {
-        empty.to_owned()
-    } else {
-        format!(
-            "no {noun} listed, but {unreachable} host(s) did not answer, so any {noun}s \
-             there are not shown"
-        )
+/// Qualify an empty result when part of the fleet could not be read.
+fn listing_gap(mut message: String, unreachable: usize) -> String {
+    if unreachable != 0 {
+        let _ = write!(message, "\nUnanswered hosts: {unreachable}");
     }
+    message
 }
 
 #[cfg(test)]

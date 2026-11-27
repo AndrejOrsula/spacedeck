@@ -1,12 +1,8 @@
-//! `spacedeck doctor`: the machine explains itself, on one screen.
+//! CLI adapter for the shared doctor checks and report.
 //!
-//! The checks are the core's (`spacedeck::doctor`), because an agent asking
-//! why a fleet cannot run jobs wants the same answers an operator does and the
-//! two must not be two reports of one machine. What is here is this
-//! face's own: where its configuration came from, and how a report is printed.
-//!
-//! Every line is a fact with a verdict: `ok`, `warn` or `fail`. The exit code
-//! is the worst verdict, on the table `docs/automation.md` gives: 0, 1 or 3.
+//! This layer adds the CLI configuration path and text or JSON output. Each
+//! check is `ok`, `warn` or `fail`; the exit code reflects the worst verdict
+//! (0, 1 or 3; see `docs/automation.md`).
 
 use clap::Args;
 use spacedeck::contract::ExitCode;
@@ -20,9 +16,7 @@ use spacedeck::{contract, doctor};
 /// Arguments for `doctor`.
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
-    /// Skip the per-host capability probe and report this machine only.
-    ///
-    /// Probing needs the hosts; this is what to use offline.
+    /// Skip host probes and check this machine only.
     #[arg(long)]
     no_probe: bool,
 }
@@ -33,8 +27,7 @@ type Loaded = Result<(spacedeck::Config, spacedeck::Inventory), CliError>;
 ///
 /// # Errors
 ///
-/// Never for a finding — a finding is a line — and only when the report
-/// itself cannot be rendered.
+/// Only if the report cannot be rendered; findings appear in the report.
 pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode, CliError> {
     let loaded = crate::load(cli);
     let config = loaded.as_ref().ok().map(|(config, _)| config);
@@ -84,11 +77,7 @@ pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode,
     Ok(worst.exit_code())
 }
 
-/// The configuration: where, whether it parses, what it describes.
-///
-/// This face's own, because "where the configuration came from" is a
-/// different sentence for a command line with `--config` than for a server
-/// that was handed one.
+/// Describe the CLI configuration path, parse result and inventory size.
 fn config_check(cli: &crate::Cli, loaded: &Loaded) -> Check {
     let path = config_file::path(cli.config.as_deref()).map_or_else(
         |_| "(no home directory)".to_owned(),

@@ -1,21 +1,7 @@
-//! Creating the client's own state files as privately as the target's.
+//! Creates private client state directories and files.
 //!
-//! The target-side recipe sets `umask 077` before it writes anything, because a
-//! job's environment holds secrets and its logs hold whatever the payload
-//! printed. The client writes two things of the same character — the
-//! audit log, which records every command run against the fleet, and the plan
-//! store, which holds the payload of a mutating call that has not happened yet —
-//! and for a long time it wrote both at the ambient umask, which is `0644` on
-//! every distribution this runs on.
-//!
-//! That asymmetry matters precisely where the fleet does. The reference
-//! inventory includes shared university login nodes, and the probe has a
-//! `home_dev` field because a shared `$HOME` is a case this project already
-//! knows it has. On such a machine every other account could read the operator's
-//! command history and pending plans.
-//!
-//! The mode is applied on creation rather than afterwards, so there is no window
-//! in which the file exists and is readable.
+//! Audit records and pending plans can contain sensitive information. They are
+//! created owner-only, avoiding a window where other local users can read them.
 
 use sha2::Sha256;
 use std::ffi::{OsStr, OsString};

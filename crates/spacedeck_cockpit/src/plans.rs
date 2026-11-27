@@ -617,7 +617,7 @@ pub(super) fn stale_plan_error(action: &str) -> OpsError {
     ))
 }
 
-/// Returns whether a gated-plan browser answer completed its mutation.
+/// Returns whether a browser answer with a plan completed its mutation.
 fn gated_mutation_completed(answer: &BrowserAnswer) -> Option<bool> {
     match answer {
         BrowserAnswer::Cancel { result, .. } => Some(matches!(result, Ok(Gated::Completed(_)))),
@@ -644,7 +644,7 @@ pub(super) fn answer_mutation_completed(answer: &BrowserAnswer) -> bool {
     }
 }
 
-/// An approved token is consumed only when the gated mutation completed. A
+/// An approved token is consumed only when the mutation completed. A
 /// replacement plan means the old approval was refused and the new one remains
 /// held by the answer.
 pub(super) fn approved_plan_needs_revoke(answer: &BrowserAnswer) -> bool {

@@ -1,7 +1,7 @@
 # cargo-audit reads the whole lockfile, including entries cargo-deny's
 # feature-resolved graph never reaches, so it is the stricter of the two
 # advisory checks. The exceptions are exactly
-# deny.toml's, with the same reasons; anything else fails the native gate.
+# deny.toml's, with the same reasons; any other advisory fails native checks.
 [advisories]
 ignore = [
     # RUSTSEC-2026-0253 (lru 0.16.4, unsound `pop()`): reached only through

@@ -559,11 +559,10 @@ fn browser_environment_debug_redacts_cwd_and_inline_submit() {
     }
 }
 
-/// A field-less effect prints as its bare name, which is what a failed
-/// assertion or a debug line shows for the request the cockpit asked for.
 #[test]
-fn effect_debug_names_every_field_less_effect() {
-    for (effect, name) in [
+fn effect_debug_keeps_public_variant_shapes() {
+    let name = || "queue3".to_owned();
+    for (effect, text) in [
         (Effect::None, "None"),
         (Effect::Quit, "Quit"),
         (Effect::RefreshFleet, "RefreshFleet"),
@@ -579,17 +578,6 @@ fn effect_debug_names_every_field_less_effect() {
         (Effect::WatchStatus, "WatchStatus"),
         (Effect::WatchStop, "WatchStop"),
         (Effect::Plans, "Plans"),
-    ] {
-        assert_eq!(format!("{effect:?}"), name);
-    }
-}
-
-/// An effect that names one job, host or alias prints that name: none of
-/// them is private, and it is the only thing that tells two apart.
-#[test]
-fn effect_debug_prints_the_job_host_or_alias_an_effect_names() {
-    let name = || "queue3".to_owned();
-    for (effect, text) in [
         (Effect::Cancel { job: name() }, "Cancel { job: \"queue3\" }"),
         (Effect::Ping { host: name() }, "Ping { host: \"queue3\" }"),
         (Effect::Wake { host: name() }, "Wake { host: \"queue3\" }"),
@@ -609,16 +597,6 @@ fn effect_debug_prints_the_job_host_or_alias_an_effect_names() {
             Effect::WriteHost { alias: name() },
             "WriteHost { alias: \"queue3\" }",
         ),
-    ] {
-        assert_eq!(format!("{effect:?}"), text);
-    }
-}
-
-/// The effects with nothing private print every field as it is, a nested
-/// confirmation included.
-#[test]
-fn effect_debug_prints_plain_fields_as_they_are() {
-    for (effect, text) in [
         (
             Effect::Exec {
                 what: ExecTarget::Shell {
@@ -1566,7 +1544,7 @@ fn a_plan_shown_to_a_person_has_no_agent_instruction() {
 
 /// Inside any overlay `q` never reaches the quit handler: it cancels a
 /// confirmation, and closes help, a detail or the submit modal as Esc
-/// does — on either face.
+/// does — in either the terminal or browser.
 #[test]
 fn q_inside_an_overlay_never_quits() {
     for face in [Face::Terminal, Face::Browser] {
@@ -1873,7 +1851,7 @@ fn wake_asks_the_backend_for_its_plan() {
 /// MCP autoconfirms a single-host cancel and is right to: a tool call is a
 /// deliberate act. A `c` pressed in the wrong view is not, and a table row
 /// is a far cheaper thing to hit by accident than a tool invocation — so
-/// this is a cockpit-specific guard rather than face parity.
+/// this is a cockpit-specific guard rather than terminal/browser parity.
 #[test]
 fn cancel_asks_before_it_kills_and_names_the_job_and_host() {
     let mut app = app();
@@ -2169,14 +2147,14 @@ fn run_command_line_preserves_cli_argv_fields() {
     );
 }
 
-/// A `:` line and its CLI twin reach the same seam method.
+/// A `:` line and its CLI twin use the same operation.
 ///
 /// On the parsed argv rather than on a fleet, which is what makes it a test
 /// at all. The point of `:` is that the cockpit supports every use case
 /// without a screen per verb — which is only true if the verbs mean the
 /// same thing here as they do at a shell prompt.
 #[test]
-fn the_command_line_reaches_the_same_seam_the_cli_verb_does() {
+fn the_command_line_uses_the_same_operation_as_the_cli_verb() {
     let parse = parse_command_line;
     assert_eq!(parse("status").unwrap(), Effect::RefreshFleet);
     assert_eq!(parse("jobs").unwrap(), Effect::RefreshJobs);
@@ -2290,7 +2268,7 @@ fn approving_a_plan_authorises_one_effect_and_not_a_wider_threshold() {
     let mut approved = app();
     let before = approved.autoconfirm_max_hosts;
 
-    // A wide run, as the event loop would gate it.
+    // A wide run, as the event loop would require confirmation for it.
     approved.overlay = Overlay::Confirm {
         plan: "run true on 5 host(s)".to_owned(),
         then: Box::new(Effect::Run {
@@ -2637,7 +2615,7 @@ fn jobs_watch_key_stops_only_the_matching_active_gang() {
     assert_eq!(app.on_key(Key::Char('w')), Effect::WatchStop);
     app.job_cursor = 1;
     assert_eq!(app.on_key(Key::Char('w')), Effect::None);
-    assert!(app.status.contains("another watch"), "{}", app.status);
+    assert!(app.status.contains("Another watch"), "{}", app.status);
 
     app.watch_lifecycle = Some(WatchLifecycle::Unsupervised);
     assert!(matches!(
@@ -2661,7 +2639,7 @@ fn jobs_watch_key_does_not_stop_a_different_run_of_the_same_gang() {
     app.watch_lifecycle = Some(WatchLifecycle::Running);
 
     assert_eq!(app.on_key(Key::Char('w')), Effect::None);
-    assert!(app.status.contains("another watch"), "{}", app.status);
+    assert!(app.status.contains("Another watch"), "{}", app.status);
 }
 
 #[test]
@@ -3400,7 +3378,7 @@ fn opening_logs_with_no_job_selected_says_so_rather_than_showing_nothing() {
     let mut app = App::new(Vec::new());
     app.on_key(Key::Char('3'));
     assert_eq!(app.view, View::Logs);
-    assert!(app.status.contains("no job selected"), "{}", app.status);
+    assert!(app.status.contains("No job selected"), "{}", app.status);
 }
 
 #[test]

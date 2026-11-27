@@ -1,6 +1,6 @@
 [package]
 name = "spacedeck_test_support"
-description = "Internal test fixtures shared by spacedeck's test suites: a validated scratch root, private child environments and state sentinels"
+description = "Shared test fixtures for spacedeck crates"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

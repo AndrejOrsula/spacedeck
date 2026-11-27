@@ -1,32 +1,11 @@
-//! The `http` generator: `docs/reference/http.md`.
-//!
-//! `spacedeck serve` is a wire contract — the cockpit speaks it, `tui --remote`
-//! speaks it, and the frontend spec advertises it as "REST + WebSocket" — and until this
-//! generator existed its routes lived only in prose, in two documents that
-//! disagreed with each other and with the router. A review found
-//! eight routes in the code and seven described anywhere.
-//!
-//! The source of truth is the `Router` itself: every `.route("<path>",
-//! <method>(<handler>))` in `http.rs`, paired with the doc comment on the
-//! handler it names. That pairing is the point — a route whose handler has no
-//! doc comment stops the run, so a new endpoint cannot be added without saying
-//! what it is for.
-//!
-//! The catalog intentionally covers only API routes with literal path strings
-//! and named function handlers. Closure handlers, static-file mounts, and the
-//! nested MCP service are separate surfaces; literal named routes inside loops
-//! still belong to this table.
-//!
-//! This collector does not generate request or response bodies. Routes use
-//! their typed server answers; the CLI schema endpoint describes CLI contracts,
-//! not a complete HTTP schema. Protocol behavior is documented in the CLI spec and
-//! `docs/automation.md`.
+//! Generate `docs/reference/http.md` from literal API routes in the router and
+//! their handler doc comments. Cover named handlers, including routes declared
+//! in loops; static mounts, closures and MCP are separate surfaces. Request and
+//! response bodies remain documented by their typed answers and protocol guides.
 
 use crate::error::{Error, Result};
-use crate::generated_doc;
 use crate::generated_doc::GeneratedDoc;
 use std::fmt::Write as _;
-use std::fs;
 use syn::visit;
 use syn::visit::Visit;
 
@@ -38,7 +17,7 @@ const ROUTER: &str = "crates/spacedeck_server/src/http.rs";
 
 /// The scope printed with the generated table, so the page does not imply that
 /// AST collection covers closures, static files or the nested MCP service.
-const CATALOG_SCOPE: &str = "This table covers API routes registered with a literal path and a named function handler. Literal named routes inside loops are included. Closure handlers, static-file mounts, and the nested `/mcp` service are documented separately because they are outside this collector's boundary.";
+const CATALOG_SCOPE: &str = "This table lists API routes with literal paths and named function handlers. Named routes inside loops are included. Closure handlers, static-file mounts, and the nested `/mcp` service are listed separately.";
 
 /// Authentication boundary and browser files registered beside the API.
 ///
@@ -57,19 +36,16 @@ The compiled shell serves `/`, `/index.html`, `/manifest.webmanifest`, `/icon.sv
 /// enforces (`json_refusals`, `authorised`, the body deadline), so it lives
 /// beside the collector that reads that router.
 const ERRORS: &str = "### Refusals\n\n\
-Every refusal under `/api/v1` is a JSON body `{\"schema\", \"ok\": false, \"code\", \"error\"}`, \
-whatever refused it — a handler, an extractor that could not read the body or query, or the router \
-itself. `code` is one of the refusal codes in `errors.md`: `not_found` with 404 for an \
-unknown `/api/v1` path, or a job, profile or record that is not there; `invalid_arguments` with 400, \
-405, 413, 415 or 422 for a request this API cannot read, including an unknown query key and any \
-query string at all on a route that is not a `GET` — a mutation's arguments are its JSON body, and \
-`POST /api/v1/run?plan=true` is refused rather than run; `unreachable` with 503 for a read no host \
-answered or a ping that never ran, with `retryable` when the transport could classify the \
-failure. A failed ping keeps its row beside the `code`. Three codes belong to the listener rather than the operation: `unauthorized` (401, no \
-valid bearer token), `refused` (403, the read-only token on a route that changes something) and \
-`timeout` (408, the body did not arrive within the body deadline). `GET /api/v1/jobs` and \
-`GET /api/v1/sessions` answer 503 with `ok: false` and `code: unreachable` when no host answered, \
-keeping the listing's own fields; one host answering with nothing is a 200.";
+Every `/api/v1` refusal returns `{\"schema\", \"ok\": false, \"code\", \"error\"}`, \
+whether raised by a handler, extractor or router. See `errors.md` for codes. `not_found` (404) \
+covers unknown paths, jobs, profiles or records. `invalid_arguments` (400/405/413/415/422) covers \
+unreadable requests, unknown query keys and any query on a non-`GET`; mutations take JSON bodies, \
+so `POST /api/v1/run?plan=true` is refused. `unreachable` (503) means a read got no host response \
+or a ping did not run; `retryable` is included when classifiable, and failed pings retain their \
+row. Listener codes: `unauthorized` (401, invalid or missing bearer), `refused` (403, read-only \
+token on a mutation) and `timeout` (408, body deadline). `GET /api/v1/jobs` and `/sessions` return \
+503 `unreachable` when no host answers, retaining listing fields; one host answering with no \
+results is 200.";
 
 /// How the event stream authenticates, which a route table cannot show.
 const EVENTS: &str = "### The event stream's token\n\n\
@@ -93,11 +69,7 @@ impl GeneratedDoc for HttpReference {
     }
 
     fn render(&self) -> Result<String> {
-        let text = fs::read_to_string(generated_doc::repo_root().join(ROUTER))
-            .map_err(|io| Error::io(ROUTER, io))?;
-        let parsed = syn::parse_file(&text).map_err(|error| {
-            Error::unclassifiable(GENERATOR, format!("{ROUTER} does not parse: {error}"))
-        })?;
+        let parsed = super::parse_source_file(ROUTER, GENERATOR)?;
 
         let routes = collect_routes(&parsed);
         if routes.is_empty() {
@@ -117,11 +89,10 @@ impl GeneratedDoc for HttpReference {
         let _ = writeln!(out, "\n### Query parameters\n");
         let _ = writeln!(
             out,
-            "A route reads only the keys listed for it and refuses any other with 400 and \
-             `invalid_arguments`; a route with no rows here takes no query at all. `on` \
-             is accepted wherever `hosts` is listed below. Where a request body takes a host \
-             set its key is `hosts` and `on` is refused, except the body of \
-             `POST /api/v1/sync`, whose key is `on` and which also accepts `hosts`.\n"
+            "Routes accept only the query keys listed below; unknown keys get 400 `invalid_arguments`. \
+             A route without rows takes no query. `on` aliases `hosts` in queries. Request bodies \
+             use `hosts` and reject `on`, except the body of `POST /api/v1/sync`, whose key is `on` \
+             and which also accepts `hosts`.\n"
         );
         let _ = writeln!(out, "| Method | Path | Key | Required | Meaning |");
         let _ = writeln!(out, "|--------|------|-----|----------|---------|");

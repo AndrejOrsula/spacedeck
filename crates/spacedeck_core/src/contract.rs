@@ -1,19 +1,8 @@
-//! The machine-readable output contracts.
+//! Machine-readable output contracts, emitted directly by `--json`.
 //!
-//! Schema stability is a promise, so these types are the contract rather than a
-//! rendering of it: `--json` output *is* these serde types, which is what stops
-//! a separate "machine format" from drifting away from the core API.
-//!
-//! There are deliberately two shapes, because one cannot cover both cases:
-//!
-//! * Commands that finish emit a single [`Envelope`].
-//! * Commands that stream — `run --stream`, `tail --follow`, `status --watch` —
-//!   emit **NDJSON**: one [`StreamEvent`] per line, each carrying a `type`
-//!   discriminator, closed by a final `summary` event holding the same fields
-//!   the envelope would have had. A single envelope cannot express a stream
-//!   without buffering until completion, which defeats the point of streaming.
-//!
-//! Both shapes carry the `schema` key, and evolution within v1 is additive only.
+//! Completed commands emit one [`Envelope`]. Streaming commands (`run --stream`,
+//! `tail --follow`, `status --watch`) emit NDJSON [`StreamEvent`]s, ending with a
+//! `summary`. Both include `schema`; v1 changes are additive.
 
 use std::collections::BTreeMap;
 
@@ -44,10 +33,8 @@ pub const SCHEMA: &str = "spacedeck/v1";
 
 /// Maximum output retained by one aggregate response.
 ///
-/// Per-host transport output has its own ceiling. This separate budget keeps a
-/// fan-out from multiplying that ceiling by the number of hosts before a face
-/// can serialize the answer. Admission is deterministic in the supplied
-/// result order, which is host order for the executor.
+/// Caps output across hosts in addition to the per-host limit. Results use the
+/// available space in input order, which is host order for the executor.
 pub const AGGREGATE_OUTPUT_CEILING_BYTES: usize = 64 << 20;
 
 /// Compatibility alias for callers that describe limits as maxima.
@@ -121,7 +108,7 @@ pub fn bound_results(results: &mut [HostResult], max_bytes: usize) -> OutputBoun
     bound
 }
 
-/// How one host's participation in a fan-out ended.
+/// The command's outcome on one host.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,7 +127,7 @@ pub enum HostStatus {
     Cancelled,
 }
 
-/// One host's result within a fan-out.
+/// One host's command result.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostResult {
@@ -225,7 +212,7 @@ fn output_was_truncated(result: &HostResult) -> bool {
             .is_some_and(|error| error.starts_with(OUTPUT_TRUNCATION_MARKER))
 }
 
-/// Counts across a fan-out.
+/// Result counts across all hosts.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -266,11 +253,8 @@ impl Summary {
         s
     }
 
-    /// Classifies the fan-out into spacedeck's stable exit-code contract.
-    ///
-    /// This classifies *spacedeck's* outcome, never the payload's. A job that
-    /// legitimately exits 2, or optimizer's exit 42 meaning "pruned", must not be
-    /// confusable with spacedeck's own usage error.
+    /// Return spacedeck's overall exit code. Each host reports its command's
+    /// exit code separately.
     #[must_use]
     pub fn exit_code(&self) -> ExitCode {
         if self.cancelled > 0 {
@@ -291,11 +275,8 @@ impl Summary {
     }
 }
 
-/// A machine-readable classification of a refusal.
-///
-/// Carried in MCP error data, HTTP failure envelopes, and CLI `--json` error
-/// envelopes when the operation provides a classification. Human-only
-/// errors may omit it. Wire names use `snake_case`.
+/// A `snake_case` refusal code in MCP, HTTP and CLI `--json` errors.
+/// Operations without a classified error may omit it.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -320,11 +301,11 @@ pub enum ErrorCode {
     InvalidHostSet,
     /// The manifest does not parse, or does not expand.
     InvalidManifest,
-    /// The arguments are wrong: missing, contradictory, or unparseable.
+    /// Arguments are missing, conflict, or cannot be parsed.
     InvalidArguments,
-    /// The call needs a plan token it did not carry.
+    /// The request needs a plan token.
     PlanRequired,
-    /// The plan token was unknown, spent, expired, or minted for another call.
+    /// The plan token is unknown, used, expired, or for another request.
     PlanRefused,
     /// The requested job, manifest, profile, or session does not exist.
     NotFound,
@@ -425,7 +406,7 @@ impl From<&HostSetError> for ErrorCode {
 ///
 /// Session data crosses the HTTP boundary into a WASM face, so the shared
 /// contract owns this mapping even though session operations themselves are
-/// system-gated.
+/// available only with the `system` feature.
 impl From<&SessionError> for ErrorCode {
     fn from(error: &SessionError) -> Self {
         use crate::session::SessionError as E;
@@ -452,10 +433,9 @@ impl From<&GateError> for ErrorCode {
     }
 }
 
-// The ones below name types that only exist with `system`: a cancel, a
-// manifest, a resume and a job client are all things a browser build has
-// no way to perform. The codes themselves are not gated — a face that receives one of
-// these over HTTP still reads it by name.
+// These types exist only with `system`: browser builds cannot cancel, use
+// manifests, resume jobs, or create job clients. Error codes remain available
+// to every face, including a browser face reading an HTTP response.
 #[cfg(feature = "system")]
 impl From<&CancelError> for ErrorCode {
     fn from(_: &CancelError) -> Self {

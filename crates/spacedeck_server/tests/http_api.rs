@@ -1,7 +1,7 @@
 //! The HTTP face, driven through its own router.
 //!
 //! Everything here stops short of the network on purpose: authorisation, the
-//! error shapes, and the plan gate are all decided before a single SSH
+//! error shapes, and the confirmation requirement are decided before a single SSH
 //! connection is opened, and those are the parts a mistake in would be
 //! dangerous rather than merely broken.
 
@@ -307,7 +307,7 @@ fn expire_plan(deck: &Spacedeck, token: &str) {
 
 fn deck_with_dir(name: &str) -> (Spacedeck, PathBuf) {
     // Six hosts, so the default autoconfirm limit of two is exceeded and the
-    // plan gate is exercised.
+    // plan and confirmation check is exercised.
     let text = r#"
 [hosts."h[1-6]"]
 addr = "h[1-6].example"
@@ -447,7 +447,7 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
     }
 
     // A wake needs a `mac` on every host in the set, and this fixture has
-    // none — so the refusal comes before the gate, by name, and no packet is
+    // none — so the refusal comes before permission checking, by name, and no packet is
     // built for the hosts that do have one.
     let (status, body) = call(
         deck("f2-wake-refusal"),
@@ -584,7 +584,7 @@ fn recording_counting_deck(name: &str) -> (Spacedeck, PathBuf, Arc<AtomicUsize>)
 
 /// `POST /api/v1/replay` is the MCP `replay` tool over this face: a run made
 /// here is replayed from its record, on the record's hosts or a narrowed set,
-/// behind the same plan gate, and the new record names the one it repeats.
+/// behind the same plan and confirmation check, and the new record names the one it repeats.
 /// The read-only token may not replay, and an unknown record is `not_found`.
 #[tokio::test]
 async fn a_recorded_run_replays_over_http_behind_the_plan_gate() {
@@ -1627,7 +1627,7 @@ async fn a_run_preview_discloses_effective_settings_without_environment_values()
     assert!(!body.to_string().contains("private-test-value"), "{body}");
 }
 
-/// A plan minted by the HTTP route is consumable by the CLI-shaped gate.
+/// A plan minted by the HTTP route is consumable by the CLI permission check.
 ///
 /// The two faces share the on-disk plan store, but that is not enough: the
 /// private binding must also be built from the same script, effective options,
@@ -1702,7 +1702,7 @@ async fn an_http_run_plan_confirms_through_the_cli_approval_shape() {
 ///
 /// The log is a constructor parameter now, so this is checkable rather than a
 /// convention: the path is the fixture's, and the record actually written is
-/// the one the plan gate produced.
+/// the one the plan check produced.
 #[tokio::test]
 async fn the_audit_trail_a_test_writes_is_the_fixture_s_and_not_the_operator_s() {
     let deck = deck("audit");
@@ -1732,9 +1732,9 @@ async fn the_audit_trail_a_test_writes_is_the_fixture_s_and_not_the_operator_s()
     let after = fs::read_to_string(&path).unwrap_or_default();
     assert!(
         after.len() > before.len(),
-        "the plan-gate record went somewhere, and it should be here"
+        "the plan record went somewhere, and it should be here"
     );
-    // `server`, not `mcp`. The gate hardcoded the MCP face, so every plan a
+    // `server`, not `mcp`. The permission check hardcoded the MCP face, so every plan a
     // browser or the cockpit produced over HTTP was filed under a face that had
     // not been used — which is how 620 fixture records all looked like MCP
     // traffic in the first place.
@@ -1752,7 +1752,7 @@ async fn the_audit_trail_a_test_writes_is_the_fixture_s_and_not_the_operator_s()
 
 /// A plan record and a completed record carry the same identifying fields.
 ///
-/// The plan-audit golden regression. Without it, "the plan record is
+/// The plan-audit regression. Without it, "the plan record is
 /// missing `on` and `argv`" is a thing someone has to notice again.
 #[tokio::test]
 async fn a_plan_record_and_a_completed_record_identify_the_same_call() {
@@ -2449,7 +2449,7 @@ async fn the_trail_says_which_token_acted() {
     assert_eq!(status, StatusCode::OK);
 
     // A read leaves no record — only actions do — so the recorded call is a
-    // gated one, which the read-only token cannot make. The operator's does.
+    // confirmed one, which the read-only token cannot make. The operator's does.
     let request = Request::builder()
         .uri("/api/v1/run")
         .method("POST")
@@ -3891,7 +3891,7 @@ fn local_recording_deck(name: &str) -> (Spacedeck, PathBuf) {
     (deck, dir)
 }
 
-/// `copy` and `fetch` move the named path once the gate lets them through,
+/// `copy` and `fetch` move the named path after confirmation,
 /// answer one row per host, and leave a record each.
 #[tokio::test]
 async fn an_http_copy_and_fetch_move_the_named_path_and_record_it() {

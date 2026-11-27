@@ -1,4 +1,4 @@
-"""Synthetic archive and exact-binary smoke tests for verify-release.py."""
+"""Synthetic archive and exact-binary startup checks for verify-release.py."""
 
 from __future__ import annotations
 
@@ -49,7 +49,23 @@ def elf(machine: int = 62, *, interp: bool = False, bad_ph_range: bool = False) 
     return bytes(data)
 
 
+def wasm_with_payload(contents: bytes, payload: bytes) -> bytes:
+    """Append a valid custom section carrying arbitrary fixture bytes."""
+
+    section_payload = b"\0" + payload  # Empty custom-section name, then opaque data.
+    size = len(section_payload)
+    encoded_size = bytearray()
+    while size >= 0x80:
+        encoded_size.append((size & 0x7F) | 0x80)
+        size >>= 7
+    encoded_size.append(size)
+    return contents + b"\0" + bytes(encoded_size) + section_payload
+
+
 def members() -> dict[str, tuple[str, int, bytes | None]]:
+    third_party = b"Synthetic dependency notices for verifier tests.\n"
+    rust_std = b"Synthetic Rust standard library notice.\n"
+    musl = b"Synthetic versioned musl notices.\n"
     return {
         ROOT: ("dir", 0o755, None),
         f"{ROOT}/cockpit": ("dir", 0o755, None),
@@ -70,6 +86,9 @@ def members() -> dict[str, tuple[str, int, bytes | None]]:
             "file", 0o644,
             b"Community Data License Agreement - Permissive - Version 2.0\n",
         ),
+        f"{ROOT}/THIRD-PARTY-NOTICES.txt": ("file", 0o644, third_party),
+        f"{ROOT}/LICENSE-Rust-std.html": ("file", 0o644, rust_std),
+        f"{ROOT}/LICENSE-musl": ("file", 0o644, musl),
         f"{ROOT}/cockpit/cockpit.js": (
             "file", 0o644,
             b'const wasm = new URL("cockpit_bg.wasm", import.meta.url);\n'
@@ -87,17 +106,22 @@ class VerifyReleaseTests(unittest.TestCase):
         self.directory = Path(self.temporary.name)
         self.archive = self.directory / f"{ROOT}.tar.gz"
         self.checksum = self.directory / f"{ROOT}.tar.gz.sha256"
-        self.cdla_patch = mock.patch.object(
-            verify_release, "CDLA_LICENSE_SHA256",
-            hashlib.sha256(members()[f"{ROOT}/LICENSE-CDLA-Permissive-2.0"][2]).hexdigest(),
-        )
-        self.cdla_patch.start()
+        fixture = members()
+        for name, filename in (
+            ("CDLA_LICENSE_SHA256", "LICENSE-CDLA-Permissive-2.0"),
+            ("THIRD_PARTY_NOTICES_SHA256", "THIRD-PARTY-NOTICES.txt"),
+            ("RUST_STDLIB_LICENSE_SHA256", "LICENSE-Rust-std.html"),
+            ("MUSL_LICENSE_SHA256", "LICENSE-musl"),
+        ):
+            digest = hashlib.sha256(fixture[f"{ROOT}/{filename}"][2]).hexdigest()
+            patcher = mock.patch.object(verify_release, name, digest)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self):
-        self.cdla_patch.stop()
         self.temporary.cleanup()
 
-    def write_archive(self, edits=None, extra=None, duplicate=None):
+    def write_archive(self, edits=None, extra=None, duplicate=None, metadata=None):
         items = members()
         if edits:
             edits(items)
@@ -107,8 +131,10 @@ class VerifyReleaseTests(unittest.TestCase):
             for name, (kind, mode, data) in items.items():
                 info = tarfile.TarInfo(name + ("/" if kind == "dir" else ""))
                 info.mode = mode
-                info.uid = 1000  # Host ownership is metadata, not a package contract.
-                info.gid = 1000
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
                 info.type = {
                     "dir": tarfile.DIRTYPE,
                     "file": tarfile.REGTYPE,
@@ -116,6 +142,8 @@ class VerifyReleaseTests(unittest.TestCase):
                 }[kind]
                 if kind == "symlink":
                     info.linkname = "spacedeck"
+                if metadata:
+                    metadata(name, info)
                 info.size = 0 if data is None else len(data)
                 output.addfile(info, io.BytesIO(data) if data is not None else None)
                 if name == duplicate:
@@ -123,9 +151,10 @@ class VerifyReleaseTests(unittest.TestCase):
         digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
         self.checksum.write_text(f"{digest}  {self.archive.name}\n", encoding="ascii")
 
-    def inspect(self):
+    def inspect(self, build_roots=None):
         return verify_release.inspect_archive(
-            self.archive, self.checksum, TARGET, REPOSITORY, REVISION, VERSION
+            self.archive, self.checksum, TARGET, REPOSITORY, REVISION, VERSION,
+            build_roots=build_roots,
         )
 
     def test_valid_exact_package_shape_modes_licenses_docs_and_elf(self):
@@ -135,9 +164,10 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertEqual(evidence["version"], VERSION)
         self.assertEqual(evidence["binary"]["elf"]["machine"], "x86_64")
         self.assertEqual(evidence["binary"]["sha256"], hashlib.sha256(contents[f"{ROOT}/spacedeck"]).hexdigest())
-        self.assertEqual(len(evidence["members"]), 10)
+        self.assertEqual(len(evidence["members"]), 13)
         self.assertEqual(len(evidence["source_identity_label_sha256"]), 64)
         self.assertEqual(evidence["source_binding"], "external workflow invocation; identity label only")
+        self.assertEqual(evidence["cockpit"]["build_roots_checked"], 0)
         self.assertEqual(len(evidence["harness_sha256"]), 64)
         self.assertEqual(len(evidence["package_docs_helper_sha256"]), 64)
         self.assertEqual(
@@ -150,6 +180,95 @@ class VerifyReleaseTests(unittest.TestCase):
             hashlib.sha256((SOURCE_ROOT / "LICENSE-APACHE").read_bytes()).hexdigest(),
         )
         self.assertIn("Cargo.lock checksum", evidence["trusted_license_reference_source"]["LICENSE-CDLA-Permissive-2.0"])
+
+    def test_rejects_private_build_root_bytes_in_javascript_and_wasm_before_node(self):
+        build_root = str(self.directory / "offline build workspace" / "checkout")
+        root_bytes = os.fsencode(build_root)
+        self.assertFalse(Path(build_root).exists())
+        cases = (
+            ("cockpit.js", lambda data: data + b"\n// " + root_bytes + b"\n"),
+            (
+                "cockpit_bg.wasm",
+                lambda data: wasm_with_payload(data, root_bytes),
+            ),
+        )
+        for asset, add_path in cases:
+            with self.subTest(asset=asset):
+                def edit(items):
+                    member = f"{ROOT}/cockpit/{asset}"
+                    kind, mode, data = items[member]
+                    items[member] = (kind, mode, add_path(data))
+
+                self.write_archive(edit)
+                with mock.patch.object(verify_release, "_check_javascript") as node_check:
+                    with self.assertRaisesRegex(
+                        verify_release.VerificationError,
+                        f"private build path found in cockpit {asset}",
+                    ) as raised:
+                        self.inspect([build_root])
+                node_check.assert_not_called()
+                self.assertNotIn(build_root, str(raised.exception))
+
+    def test_accepts_sanitized_assets_and_safe_ui_example_paths(self):
+        build_root = str(self.directory / "offline build workspace" / "checkout")
+        safe_paths = b"/workspace/ui /workspace/examples"
+        self.assertFalse(Path(build_root).exists())
+
+        def add_safe_paths(items):
+            js_name = f"{ROOT}/cockpit/cockpit.js"
+            wasm_name = f"{ROOT}/cockpit/cockpit_bg.wasm"
+            items[js_name] = ("file", 0o644, items[js_name][2] + b"\n// " + safe_paths)
+            items[wasm_name] = (
+                "file", 0o644, wasm_with_payload(items[wasm_name][2], safe_paths)
+            )
+
+        self.write_archive(add_safe_paths)
+        evidence, _contents = self.inspect([build_root])
+        self.assertEqual(evidence["cockpit"]["build_roots_checked"], 1)
+
+    def test_build_root_cli_is_repeatable_and_rejects_invalid_paths_without_echoing(self):
+        self.write_archive()
+        evidence_path = self.directory / "repeatable-evidence.json"
+        roots = [
+            str(self.directory / "offline workspace one"),
+            str(self.directory / "offline workspace two"),
+        ]
+        arguments = [
+            "--archive", str(self.archive), "--checksum", str(self.checksum),
+            "--target", TARGET, "--repository", REPOSITORY, "--revision", REVISION,
+            "--version", VERSION, "--evidence", str(evidence_path),
+        ]
+        for root in [*roots, roots[0]]:
+            arguments.extend(("--build-root", root))
+        self.assertEqual(verify_release.main(arguments), 0)
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        self.assertEqual(evidence["cockpit"]["build_roots_checked"], 2)
+
+        for invalid in ("relative/path", "/", "/tmp/..", ""):
+            with self.subTest(invalid=invalid):
+                error_output = io.StringIO()
+                with mock.patch("sys.stderr", error_output):
+                    result = verify_release.main(arguments[:-2] + ["--build-root", invalid])
+                self.assertEqual(result, 2)
+                if invalid:
+                    self.assertNotIn(invalid, error_output.getvalue())
+                self.assertIn("absolute Linux paths", error_output.getvalue())
+
+    def test_rejects_absent_and_stale_third_party_notice_bytes(self):
+        def wrong_notice(items):
+            name = f"{ROOT}/THIRD-PARTY-NOTICES.txt"
+            items[name] = ("file", 0o644, b"Changed dependency notice bytes.\n")
+
+        self.write_archive(wrong_notice)
+        with self.assertRaisesRegex(
+            verify_release.VerificationError,
+            "trusted reference for THIRD-PARTY-NOTICES.txt: expected .*got",
+        ):
+            self.inspect()
+
+        self.write_archive(lambda items: items.pop(f"{ROOT}/THIRD-PARTY-NOTICES.txt"))
+        with self.assertRaisesRegex(verify_release.VerificationError, "missing required members.*THIRD-PARTY-NOTICES.txt"):
+            self.inspect()
 
     def test_cli_writes_machine_readable_source_artifact_binary_harness_binding(self):
         self.write_archive()
@@ -164,6 +283,7 @@ class VerifyReleaseTests(unittest.TestCase):
         self.assertEqual(evidence["archive"]["sha256"], hashlib.sha256(self.archive.read_bytes()).hexdigest())
         self.assertEqual(evidence["binary"]["sha256"], hashlib.sha256(members()[f"{ROOT}/spacedeck"][2]).hexdigest())
         self.assertEqual(evidence["revision"], REVISION)
+        self.assertEqual(evidence["cockpit"]["build_roots_checked"], 0)
         self.assertIsNone(evidence["smoke"])
 
     def test_rejects_traversal_duplicate_unexpected_link_and_missing_member(self):
@@ -202,6 +322,30 @@ class VerifyReleaseTests(unittest.TestCase):
         self.write_archive(extra=(f"{ROOT}/spacedeck-link", ("symlink", 0o777, None)))
         with self.assertRaisesRegex(verify_release.VerificationError, "unexpected archive member|unsupported archive member type"):
             self.inspect()
+
+    def test_rejects_non_root_numeric_or_named_ownership_on_files_and_directories(self):
+        cases = (
+            (f"{ROOT}/spacedeck", "uid", 1000),
+            (f"{ROOT}/spacedeck", "gid", 1000),
+            (f"{ROOT}/spacedeck", "uname", "builder"),
+            (f"{ROOT}/spacedeck", "gname", "builders"),
+            (ROOT, "uid", 1000),
+            (ROOT, "gid", 1000),
+            (ROOT, "uname", "builder"),
+            (ROOT, "gname", "builders"),
+        )
+        for name, field, value in cases:
+            with self.subTest(name=name, field=field):
+                def change_owner(member_name, info):
+                    if member_name == name:
+                        setattr(info, field, value)
+
+                self.write_archive(metadata=change_owner)
+                with self.assertRaisesRegex(
+                    verify_release.VerificationError,
+                    f"non-canonical archive ownership for {name}",
+                ):
+                    self.inspect()
 
     def test_rejects_wrong_document_revision_version_and_spdx_license(self):
         def wrong_revision(items):

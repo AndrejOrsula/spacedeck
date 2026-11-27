@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Behavior tests for the CI gate's private roots and pinned browser downloads."""
+"""Check private CI directories and pinned browser downloads."""
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shlex
@@ -63,8 +64,7 @@ if (( workspace_test )); then
         exit 37
     fi
 fi
-# A browser helper that outlives the browser tests: a real process whose
-# executable is inside the gate's browser directory, in its own session.
+# Leave a helper running in its own session inside the test browser directory.
 if [[ "$*" == "test -p spacedeck_cockpit "* && -n "${FAKE_CARGO_LEFTOVER:-}" ]]; then
     leftover="$(dirname -- "$GECKODRIVER")/firefox/gfxtest"
     cp /bin/sleep "$leftover"
@@ -147,8 +147,7 @@ fi
 '''
 
 
-# Records each requested URL with its output file, then serves bytes that
-# match no pin.  The gate passes the URL as the last argument.
+# Record the final argument (the URL) and serve bytes with the wrong checksum.
 FAKE_CURL = r'''#!/usr/bin/env bash
 set -euo pipefail
 output=
@@ -161,8 +160,7 @@ printf 'not a pinned browser archive\n' > "$output"
 '''
 
 
-# Records the `<hash>  <file>` line the gate asks to verify, then verifies it
-# for real unless the test accepts every archive to reach later downloads.
+# Record the checksum request. Some tests accept all archives to reach later downloads.
 FAKE_SHA256SUM = r'''#!/usr/bin/env bash
 check="$(cat)"
 printf '%s\n' "$check" >> "$FAKE_SHA256SUM_LOG"
@@ -173,9 +171,7 @@ exec /usr/bin/sha256sum "$@" <<< "$check"
 '''
 
 
-# Unpacks nothing: it leaves a Firefox and a geckodriver that report the
-# pinned versions, so the gate reaches its browser tests.  The gate calls
-# `tar -x?f <archive> -C <directory>`.
+# Stand in for `tar -x?f <archive> -C <directory>` with executables that report the pinned versions.
 FAKE_TAR = r'''#!/usr/bin/env bash
 set -euo pipefail
 archive="$2"
@@ -203,8 +199,7 @@ def running(pid: int) -> bool:
     return fields.rsplit(")", 1)[1].split()[0] != "Z"
 
 
-# The (URL, SHA-256) pairs the gate must fetch and verify on each host
-# architecture, Firefox first, then geckodriver.
+# Expected downloads by architecture, Firefox first, then geckodriver.
 BROWSER_PINS = {
     "x86_64": (
         (
@@ -272,8 +267,7 @@ class CiGatesTests(unittest.TestCase):
         root = Path(temporary.name) / below
         script = root / ".github" / "scripts" / "ci-gates.sh"
         (root / ".github" / "scripts" / "tests").mkdir(parents=True)
-        # The gate's own unittest discovery must find a test: Python 3.12 and
-        # later exit 5 when none ran, and the ARM64 runners ship Python 3.12.
+        # Python 3.12 on the ARM64 runners exits 5 if discovery finds no tests.
         (root / ".github" / "scripts" / "tests" / "test_fixture.py").write_text(
             "import unittest\n\n\n"
             "class Fixture(unittest.TestCase):\n"
@@ -343,9 +337,7 @@ class CiGatesTests(unittest.TestCase):
         github_path.write_text("caller-entry\n", encoding="utf-8")
 
         environment = os.environ.copy()
-        # The gate may itself run inside the workflow's path bootstrap. This
-        # fixture exercises the standalone path, so discard only its control
-        # variables before installing caller sentinels below.
+        # Clear workflow settings to exercise a standalone run.
         for name in tuple(environment):
             if name.startswith("SPACEDECK_CI_"):
                 environment.pop(name)
@@ -392,7 +384,7 @@ class CiGatesTests(unittest.TestCase):
     def browser_fixture(
         self, machine: str
     ) -> tuple[tempfile.TemporaryDirectory[str], Path, dict[str, str]]:
-        """A wasm-gate fixture on a host whose `uname -m` is `machine`."""
+        """Simulate a browser test host whose `uname -m` is `machine`."""
         temporary, root, environment = self.fixture()
         write_stubs(
             root / "fake-bin",
@@ -675,8 +667,7 @@ class CiGatesTests(unittest.TestCase):
             with self.subTest(machine=machine):
                 temporary, root, environment = self.browser_fixture(machine)
                 try:
-                    # Accept every checksum so the gate reaches the geckodriver
-                    # download; the mismatch test covers a real refusal.
+                    # Accept all checksums to reach the geckodriver download.
                     environment["FAKE_SHA256SUM_ACCEPT"] = "1"
                     result = self.run_gate(root, environment, "wasm")
                     downloads = self.downloads(environment)
@@ -689,6 +680,37 @@ class CiGatesTests(unittest.TestCase):
                     )
                 finally:
                     self.cleanup_fixture(temporary, root)
+
+    def test_wasm_browser_path_with_spaces_quotes_and_backslashes(self) -> None:
+        temporary, root, environment = self.browser_fixture("x86_64")
+        try:
+            write_stubs(root / "fake-bin", {"tar": FAKE_TAR})
+            ci_root = root / 'caller CI "root" \\ with spaces'
+            ci_tmp = ci_root / "tmp"
+            ci_tmp.mkdir(parents=True)
+            environment.update(
+                {
+                    "SPACEDECK_CI_ROOT": str(ci_root),
+                    "SPACEDECK_CI_TMPDIR": str(ci_tmp),
+                    "TMPDIR": str(ci_tmp),
+                    "FAKE_SHA256SUM_ACCEPT": "1",
+                }
+            )
+
+            result = self.run_gate(root, environment, "wasm")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            webdriver_json, = (ci_root / "browser").glob("*/webdriver.json")
+            webdriver = json.loads(webdriver_json.read_text(encoding="utf-8"))
+            self.assertEqual(
+                webdriver["moz:firefoxOptions"]["binary"],
+                str(webdriver_json.parent / "firefox" / "firefox"),
+            )
+            self.assertIn(
+                "call=test -p spacedeck_cockpit --target wasm32-unknown-unknown --locked",
+                self.log_lines(environment, "FAKE_CARGO_LOG"),
+            )
+        finally:
+            self.cleanup_fixture(temporary, root)
 
     def test_browser_checksum_mismatch_stops_gate_before_next_download(self) -> None:
         temporary, root, environment = self.browser_fixture("x86_64")
@@ -708,7 +730,7 @@ class CiGatesTests(unittest.TestCase):
 
     def test_wasm_gate_ends_processes_left_in_its_browser_directory(self) -> None:
         temporary, root, environment = self.browser_fixture("x86_64")
-        # Not started from the gate's browser directory, so not the gate's.
+        # This unrelated process must survive cleanup.
         bystander = subprocess.Popen(["sleep", "300"])
         pid_file = root / "leftover.pid"
         try:
@@ -720,7 +742,7 @@ class CiGatesTests(unittest.TestCase):
             leftover = int(pid_file.read_text(encoding="utf-8"))
             self.assertFalse(running(leftover), result.stderr)
             self.assertIn("browser: sending TERM to 1 leftover process(es)\n", result.stderr)
-            self.assertIsNone(bystander.poll(), "the gate signalled a process that was not its own")
+            self.assertIsNone(bystander.poll(), "browser cleanup signalled an unrelated process")
         finally:
             bystander.kill()
             bystander.wait()
@@ -738,7 +760,7 @@ class CiGatesTests(unittest.TestCase):
             write_stubs(root / "fake-bin", {"id": "#!/usr/bin/env bash\nprintf '0\\n'\n"})
             result = self.run_gate(root, environment)
             self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("the native gate must not run as root", result.stderr)
+            self.assertIn("native build and test checks must not run as root", result.stderr)
             log = Path(environment["FAKE_CARGO_LOG"])
             calls = log.read_text(encoding="utf-8") if log.exists() else ""
             self.assertNotIn("call=", calls)

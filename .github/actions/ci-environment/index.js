@@ -332,7 +332,7 @@ function main() {
   };
   for (const [key, value] of Object.entries(environment)) append(process.env.GITHUB_ENV, `${key}=${value}`);
   append(process.env.GITHUB_PATH, `${root}/tools/bin`);
-  process.stdout.write(`private CI paths prepared: ${root}\n`);
+  process.stdout.write(`private workflow folders prepared: ${root}\n`);
   emitPreflight(process.env, process, fs, process.platform, {
     root,
     home: environment.HOME,
@@ -380,7 +380,7 @@ function post() {
   }
   try { removeOwned(root, runnerTemp, owner); } catch (error) { errors.push(error.message); }
   if (errors.length) throw new Error(errors.join("; "));
-  process.stdout.write("private CI paths removed\n");
+  process.stdout.write("private workflow folders removed\n");
 }
 
 module.exports = { collectPreflight };

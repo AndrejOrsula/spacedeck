@@ -97,15 +97,7 @@ pub(super) async fn dispatch(cli: Cli) -> ExitCode {
     }
 }
 
-/// What the read-path counter should record for this invocation, if anything.
-///
-/// Two rules, both of them about not counting something as a choice nobody
-/// made. `status --last` is what a shell prompt runs on every Enter, so
-/// counting it would rank `status` by how often a terminal was used.
-/// A bare `spacedeck` on a terminal *becomes*
-/// `Command::Tui` before dispatch, so counting it by the command's name made
-/// every such invocation read as a deliberate use of the cockpit — the exact
-/// number the re-rank consults to decide what the cockpit is worth.
+/// Omits prompt-driven `status --last` and separates implicit from explicit TUI use.
 fn counted_verb<'a>(cli: &'a Cli, command: &'a Command) -> Option<&'a str> {
     if matches!(command, Command::Status(args) if args.last) {
         return None;
@@ -289,7 +281,7 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, CliError> {
     refuse_unsafe_any_host(cli, "mcp")?;
     if !args.stdio {
         return Err(
-            "pass --stdio; it is currently the only transport, and HTTP lives in `serve`"
+            "pass --stdio; it is the only transport. Use `serve` for HTTP"
                 .to_owned()
                 .into(),
         );
@@ -439,9 +431,8 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
     refuse_unsafe_any_host(cli, "serve")?;
     let options = serve_options(args)?;
     let addr = options.addr;
-    // Checked before the configuration loads and before the banner: a
-    // missing or doubled token and a public bind all stop the listener, and
-    // they used to be reported underneath a line saying it was serving.
+    // Validate tokens and public-bind policy before configuration or banner,
+    // so a refused request never appears to start serving.
     spacedeck_server::check_servable(&options).map_err(|e| e.to_string())?;
     let deck = serving_deck(cli)?;
 
@@ -554,11 +545,7 @@ fn serve_banner(addr: SocketAddr, options: &ServeOptions) -> Vec<String> {
     lines
 }
 
-/// Where the banner says the cockpit is.
-///
-/// Only a URL that opens the cockpit: a directory without `cockpit.js`
-/// serves the fallback page, and a wildcard address is not one a phone
-/// can open — both used to be printed as the cockpit's address.
+/// The cockpit URL, only when the bundle and a reachable address are present.
 fn cockpit_banner_line(addr: SocketAddr, dir: &Path) -> String {
     if !dir.join("cockpit.js").is_file() {
         format!(
@@ -579,16 +566,9 @@ fn cockpit_banner_line(addr: SocketAddr, dir: &Path) -> String {
     }
 }
 
-/// Resolves a secret that can come from an environment variable or a flag.
-///
-/// An empty variable counts as unset, so `SPACEDECK_SERVE_TOKEN=` in a shell
-/// profile does not shadow the flag. Given both ways with the same value, that
-/// value; given both ways with different values, a usage error that names the
-/// variable and the flag and prints neither value. The environment
-/// used to win silently, and `tui --remote URL --token T` then sent the local
-/// server's mutating token to the server `T` was meant for. Refusing is the
-/// only answer that is right in both directions: whichever one the caller
-/// meant, the other was not a mistake this program can see.
+/// Resolves an environment variable or flag; empty variables count as unset.
+/// Matching values agree; conflicting values are refused without printing
+/// either secret.
 pub(super) fn resolve_secret(
     env_name: &str,
     env: Option<String>,
@@ -817,19 +797,8 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-/// Reads the configuration file once per process, whatever asks.
-///
-/// `load` is called from most verbs more than once on the way to an answer —
-/// once for the configuration, once more inside host-set resolution, once for
-/// the read-path counter — and each call used to open the file again. Three
-/// reads of one small file cost nothing measurable; what they cost is
-/// coherence: a file saved between two of them gave one command two
-/// configurations, and a path that can be read only once (a pipe, a process
-/// substitution) gave the second read nothing. One invocation now sees one
-/// configuration, the one that was there when it started.
-///
-/// Per path, not blindly: a test that builds two `Cli`s by hand with two
-/// files gets two reads, as it should.
+/// Caches the configuration per path so each invocation sees one snapshot;
+/// distinct paths remain distinct.
 fn read_config_once(path: &Path) -> io::Result<String> {
     static CACHE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
     if let Ok(guard) = CACHE.lock()
@@ -853,14 +822,8 @@ fn allowlist(cli: &Cli) -> Allowlist {
     }
 }
 
-/// Reads a duration flag: `30s`, `500ms`, `2m`, `1h`, or a bare number of
-/// seconds.
-///
-/// Bare seconds as well as a unit, because the command line used to
-/// spell durations two ways: `watch --interval` and `cancel --grace` took `2`
-/// and refused `2s`, while `jobs --interval`, `run --timeout` and `ping --wait`
-/// took `2s` and refused `2`. Accepting both is only a widening. The
-/// configuration file keeps the core's stricter reading.
+/// Reads a duration flag with units or bare seconds. Configuration
+/// files retain the core's stricter syntax.
 pub(crate) fn parse_duration(raw: &str) -> Result<Duration, String> {
     if let Ok(secs) = raw.trim().parse::<u64>() {
         return Ok(Duration::from_secs(secs));
@@ -1491,10 +1454,8 @@ fn note_trailing_spacedeck_flags(command: &[String]) {
 
 /// Stops what a cancelled fan-out started, and says what happened.
 ///
-/// Exit 4 has always meant `cancelled`; until that change it meant only that *this
-/// process* had stopped listening. The sentence is on stderr because stdout
-/// belongs to the results, and it names the count rather than the hosts: on a
-/// fleet-wide cancel the list is the fleet.
+/// Exit 4 means cancelled. Keep the note on stderr and report counts, not a
+/// fleet-sized host list.
 fn cmd_run_cancel_note(killed: usize, total: usize) {
     if killed == total {
         eprintln!("cancelled: the remote process was stopped on {killed} host(s)");
@@ -1520,8 +1481,8 @@ async fn cancel_remote_payloads(
     cmd_run_cancel_note(killed.len(), hosts.len());
 }
 
-/// One gate for CLI state scans and sampler persistence, including concurrent
-/// library invocations in the same process.
+/// Limit concurrent CLI state scans and sampler writes, including concurrent
+/// library calls in this process.
 pub(super) fn blocking_reads() -> &'static BlockingAdmission {
     static ADMISSION: OnceLock<BlockingAdmission> = OnceLock::new();
     ADMISSION.get_or_init(|| BlockingAdmission::new(telemetry::DEFAULT_BLOCKING_READS))
@@ -1549,13 +1510,8 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         return watch_status(&sampler, &transport, &hosts, &config, args, gpus_only).await;
     }
 
-    // Sweep duration follows the slowest host or its connection timeout.
-    //
-    // So the human table prints each row as its host answers. Streaming is
-    // safe here only because every column is a fixed width, so a row never
-    // depends on a later one to know how wide to be. It is deliberately not
-    // done when a filter has to see the whole sweep first, and never for
-    // `--json`, whose array stays in the fleet's order.
+    // Stream fixed-width human rows as hosts answer. Whole-sweep filters need
+    // all samples first; JSON stays buffered to preserve fleet order.
     if args.procs && !gpus_only {
         return Err(
             "--procs belongs to `gpus`: it is a table of the processes holding each card"
@@ -1630,11 +1586,8 @@ async fn sweep_status(
         })
         .await;
 
-    // Reachability is a fact about the sweep, not about the rows a filter kept.
-    // Scoring the filtered list instead is how `gpus` over a fleet that was
-    // entirely down came to print "no hosts matched" and exit 0 — the same
-    // answer a healthy fleet of CPU boxes gives — and how `--free` would score
-    // a sweep with one host down and two merely busy as a total failure.
+    // Score reachability from the full sweep; filters must not hide unreachable
+    // hosts or turn an all-down fleet into "no hosts matched" success.
     let swept = Sweep::of(&taken);
     filter_swept(args, gpus_only, transport, hosts, &mut taken, config).await;
 
@@ -1862,17 +1815,8 @@ async fn retain_placement_candidates(
     });
 }
 
-/// Samples on a timer, emitting NDJSON until interrupted.
-///
-/// `--watch` is a streaming verb, so it emits the NDJSON shape whether
-/// or not `--json` was passed: there is no envelope that could describe a
-/// stream without buffering it to completion, which is the one thing a watch
-/// must not do.
-///
-/// Interruption is the only way a watch ends, and the CLI spec's exit table calls that
-/// `cancelled`, so that is what it returns. The last tick's own counts go in
-/// the closing `summary`, which is where a reader can see whether the fleet was
-/// healthy when they stopped looking.
+/// Emits the NDJSON stream shape until interrupted, then closes with the
+/// last tick's summary and the `cancelled` exit code.
 async fn watch_status(
     sampler: &Sampler,
     transport: &dyn Transport,
@@ -1882,40 +1826,22 @@ async fn watch_status(
     gpus_only: bool,
 ) -> Result<ExitCode, CliError> {
     let interval = parse_duration(&args.interval).map_err(invalid_arguments)?;
-    // The loop has exactly one exit, and it is Ctrl-C. Nothing else ends a
-    // watch, which is why there is no "how did the last tick score" to return:
-    // the answer is always "you stopped it", and the tick's own numbers go in
-    // the closing summary where a reader can see them.
-    //
-    // Zeroed rather than uninitialised because the interrupt may arrive during
-    // the very first sweep, and a watch stopped then still closes with a
-    // summary rather than dying by signal.
+    // Initialize counts before the first sweep so an early interrupt can
+    // still produce a closing summary.
     let mut counts = Summary::default();
 
-    // One handler for the whole watch, not one per branch. `tokio::signal::ctrl_c`
-    // registers a fresh stream each time it is called, and a signal delivered
-    // while no stream is being polled is dropped — so two calls per iteration
-    // left a gap between the sweep and the sleep in which Ctrl-C did nothing
-    // at all. Measured: a watch interrupted in that window ran on until it was
-    // killed.
+    // Keep one Ctrl-C handler across sweep and sleep; separate registrations
+    // can leave a gap where an interrupt is dropped.
     let interrupted = signal::ctrl_c();
     tokio::pin!(interrupted);
 
     loop {
         let tick_began = time::Instant::now();
-        // `--free` is the one filter that cannot answer per-host: it reads
-        // slot leases across the fleet after the sweep, so its rows have to
-        // wait for all of them. Everything else emits the moment a host
-        // answers, which on a fleet with a machine down is half a second
-        // sooner than the tick ends.
+        // `--free` needs fleet-wide slot leases, so it waits for the sweep;
+        // other views can emit each row as its host answers.
         let streaming = !args.free;
-        // Ctrl-C is listened for *during* the sweep as well as between ticks.
-        // It used to be handled only in the sleep, so an interrupt while the
-        // fleet was being polled — which is most of a tick on a fleet with a
-        // machine down, because a sweep takes as long as `connect_timeout` —
-        // took the signal's default disposition: the process died without the
-        // closing summary and without exit 4, and a script could not tell that
-        // from a crash.
+        // Listen during the sweep as well as between ticks so interruption
+        // closes with a summary instead of taking the signal's default action.
         let tick = watch_tick(
             sampler, transport, hosts, config, args, gpus_only, streaming,
         );
@@ -1924,16 +1850,8 @@ async fn watch_status(
             _ = &mut interrupted => break,
         };
 
-        // The closing summary reports the last tick, not the host count. It
-        // used to say `total: hosts.len(), ok: hosts.len()` — every host
-        // succeeded, whatever the tick had actually found — so a watch over a
-        // fleet with three machines down closed by claiming all five were fine,
-        // and contradicted the exit code computed from the same numbers one
-        // line above.
-        //
-        // The tick means the sweep and not the rows that survived `--free` or
-        // the GPU-less filter, for the same reason the one-shot exit code does:
-        // a filter that kept nothing has not made the fleet healthy.
+        // Summarize the full sweep, not filtered rows, so counts agree with the
+        // exit code and retain unreachable hosts.
         counts = Summary {
             total: swept.total,
             ok: swept.total - swept.unreachable,
@@ -1941,12 +1859,8 @@ async fn watch_status(
             ..Summary::default()
         };
 
-        // A watch starts its next sweep after the current one completes, so slower hosts can stretch the sample interval.
-        //
-        // A sweep slower than the interval means the fleet cannot be polled
-        // that fast; the next one starts immediately rather than trying to
-        // catch up, because sampling is not work that can be batched and a
-        // backlog of them would only ever report staler numbers.
+        // Treat interval as a period: sleep only the remaining time. If a
+        // sweep overruns, start the next immediately without a stale backlog.
         let remaining = interval.saturating_sub(tick_began.elapsed());
         tokio::select! {
             () = time::sleep(remaining) => {}
@@ -1955,10 +1869,8 @@ async fn watch_status(
     }
 
     output::stream_event(&StreamEvent::summary(counts));
-    // The CLI spec's exit table says 4 is "cancelled by user/signal". A watch used to
-    // return whatever its last tick scored, so a script could not tell "the
-    // fleet is healthy" from "I stopped looking" — and the two are the same
-    // number whenever the fleet happens to be fine.
+    // Cancellation is independent of the last tick's health; its counts are
+    // in the closing summary.
     Ok(ExitCode::Cancelled)
 }
 
@@ -2247,7 +2159,7 @@ async fn relay_packets(
 
 /// `spacedeck plans`.
 ///
-/// Local plan scans use the same bounded blocking gate as other state reads.
+/// Local plan scans share the limit for blocking state reads.
 async fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, CliError> {
     use spacedeck::plan::PlanStore;
 

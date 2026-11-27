@@ -1382,7 +1382,7 @@ fn the_ledger_totals_by_each_key_and_lists_jobs_on_request() {
     let out = spacedeck_with_state(dir, &["ledger"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(
-        stdout(&out).contains("no job was seen ending in the last 30 day(s)"),
+        stdout(&out).contains("No jobs ended in this 30-day window"),
         "{out:?}"
     );
 
@@ -2259,7 +2259,11 @@ fn a_submit_record_replays_the_manifest_it_recorded_and_refuses_a_changed_file()
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(stdout(&out).contains("2 job(s)"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).starts_with("manifest sweep  jobs: 2  "),
+        "{}",
+        stdout(&out)
+    );
 
     fs::write(&manifest, "[manifest]\nname = \"sweep\"\non = \"@work\"\n[matrix]\nseed = [1, 2, 3]\n[job]\ncommand = [\"true\"]\n").unwrap();
     let out = spacedeck_with_state(&dir, &["history", "--replay", &id, "--plan"]);

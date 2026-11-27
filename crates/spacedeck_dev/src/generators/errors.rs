@@ -1,22 +1,7 @@
-//! The `errors` generator: `docs/reference/errors.md`.
-//!
-//! Two things a caller needs and cannot get from rustdoc in one place: what
-//! spacedeck's process exit code means, and what each error variant says when it
-//! fires. The source of truth is the enums themselves — their `thiserror`
-//! messages and their doc comments.
-//!
-//! **Why a source parse and not reflection.** A `#[error("…")]` message is a
-//! compile-time template. At runtime only its *rendered* form exists, and only
-//! for a variant somebody constructed: `Display` can show the message for one
-//! concrete host name, but nothing can recover the template with `{host}` still
-//! in it, which is what a catalog has to print. `syn` reads the registry the
-//! code already keeps.
-//!
-//! Fail-closed: a variant with no `#[error]` attribute, an `#[error]` that is
-//! neither a string literal nor `transparent`, a variant with no doc comment,
-//! and a named enum that is not in the file it is supposed to be in all stop the
-//! run. The doc-comment rule is the "doc comment per variant stating when it
-//! fires" made enforceable rather than aspirational.
+//! Generate `docs/reference/errors.md` from the exit-code and error enums.
+//! Parse `thiserror` templates and variant doc comments so placeholders
+//! remain visible. Fail if a configured enum or variant is missing its message
+//! or explanation, or if a message is neither a string literal nor transparent.
 
 use crate::error::{Error, Result};
 use crate::generated_doc;
@@ -420,11 +405,9 @@ fn render_exit_codes(out: &mut String) -> Result<()> {
     let _ = writeln!(out, "## Exit codes\n");
     let _ = writeln!(
         out,
-        "The exit code classifies the *fan-out*, never a remote command's own \
-         status: a remote exit code is per-host data in the results. A query \
-         that succeeded exits 0 whatever it found. `jobs` and `sessions` listings \
-         succeed when at least one host answered; unreachable hosts remain counted \
-         in the summary. They exit 3 only when no host answered.\n"
+        "Each host reports its command's exit code. Spacedeck exits 0 for a \
+         successful query, even if a job failed. `jobs` and `sessions` exit 0 if \
+         any host answers and 3 if none do. The summary counts unreachable hosts.\n"
     );
     let _ = writeln!(out, "| Code | Name | Meaning |");
     let _ = writeln!(out, "|------|------|---------|");
@@ -523,7 +506,7 @@ fn render_error_enum(out: &mut String, path: &str, name: &str, module: &str) -> 
     if let Some(about) = doc_comment(&declaration.attrs) {
         let _ = writeln!(out, "{about}\n");
     }
-    let _ = writeln!(out, "Declared in `{module}` (`{path}`).\n");
+    let _ = writeln!(out, "Source: `{module}` (`{path}`).\n");
     let _ = writeln!(out, "| Variant | Message | When it fires |");
     let _ = writeln!(out, "|---------|---------|---------------|");
 
@@ -552,16 +535,12 @@ fn render_error_enum(out: &mut String, path: &str, name: &str, module: &str) -> 
 
 /// Parses `path` and returns the enum called `name`.
 fn find_enum(path: &str, name: &str) -> Result<ItemEnum> {
-    let text = fs::read_to_string(generated_doc::repo_root().join(path))
-        .map_err(|io| Error::io(path, io))?;
-    find_enum_in(&text, path, name)
+    let parsed = super::parse_source_file(path, GENERATOR)?;
+    find_enum_in(parsed, path, name)
 }
 
-/// Parses source text and returns the named enum, including inline modules.
-fn find_enum_in(text: &str, path: &str, name: &str) -> Result<ItemEnum> {
-    let parsed = syn::parse_file(text).map_err(|error| {
-        Error::unclassifiable(GENERATOR, format!("{path} does not parse: {error}"))
-    })?;
+/// Returns the named enum from an already parsed source file.
+fn find_enum_in(parsed: syn::File, path: &str, name: &str) -> Result<ItemEnum> {
     let mut declarations = Vec::new();
     enums_in(parsed.items, &mut declarations);
     let mut named = declarations

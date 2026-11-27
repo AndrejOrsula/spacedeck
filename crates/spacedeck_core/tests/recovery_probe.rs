@@ -257,7 +257,7 @@ async fn probe_selects_supported_fields_and_preserves_multi_card_unhealthy_fact(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn na_recovery_fields_are_unsupported_and_do_not_gate_capacity() {
+async fn na_recovery_fields_are_unsupported_and_do_not_block_capacity() {
     let fixture = Fixture::new("na");
     let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
 
@@ -388,7 +388,7 @@ async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
     use spacedeck_core::telemetry::Sampler;
 
     // Both paths execute the same private vendor shim through /bin/sh.
-    // This exercises mawk-compatible field selection and the fallback gates,
+    // This exercises mawk-compatible field selection and both fallback paths,
     // not only canned frames.
     for mode in [
         "mixed",

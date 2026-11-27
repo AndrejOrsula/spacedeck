@@ -1,32 +1,16 @@
-//! `docs/reference/configuration.md`: every key of `config.toml`, from the
-//! types that parse it.
-//!
-//! The architecture's engineering baseline says reference pages are generated and "never
-//! hand-written lists", and the configuration schema was the one list still
-//! written by hand — in the CLI spec's worked example. That is not a small distinction
-//! here: `Config` and every struct under it carry `deny_unknown_fields`, so a
-//! key this page fails to mention is one an operator will only meet as a parse
-//! error, and a key that was added without the page noticing is exactly what
-//! happened when `job_retention_days` went in.
-//!
-//! # Two sources, deliberately
-//!
-//! The **names, types and prose** come from parsing the source, because a doc
-//! comment exists only there. The **default values** come from serialising
-//! `Config::default()`, because that is the actual answer rather than a
-//! transcription of one: reading `#[serde(default = "default_max_concurrent")]`
-//! would give the name of a function, and printing the function's name where a
-//! number belongs is how a page starts lying.
+//! Generate `docs/reference/configuration.md` from the configuration types.
+//! Parse source comments for key names, types and descriptions; serialize
+//! `Config::default()` for actual default values. Both are needed because serde
+//! default functions do not reveal the values they return.
 
 use std::fmt::Write as _;
 
 use syn::{Fields, ItemStruct};
 
 use crate::error::{Error, Result};
-use crate::generated_doc;
 use crate::generated_doc::GeneratedDoc;
 use std::collections::{BTreeMap, BTreeSet};
-use std::{fs, mem};
+use std::mem;
 use syn::punctuated::Punctuated;
 
 /// This generator's name, for fail-closed messages.
@@ -99,13 +83,12 @@ impl GeneratedDoc for ConfigurationReference {
         refuse_undocumented_sections()?;
         let mut out = String::new();
 
-        // The defaults first: it is the shortest complete answer to "what does
-        // this file look like", and everything below it is detail.
-        let _ = writeln!(out, "## Every default, as spacedeck holds it\n");
+        // Keep links to the old heading working.
+        let _ = writeln!(out, "<a id=\"every-default-as-spacedeck-holds-it\"></a>\n");
+        let _ = writeln!(out, "## Default configuration\n");
         let _ = writeln!(
             out,
-            "Serialised from `Config::default()`, so this is what an absent key \
-             means rather than a transcription of what it is supposed to mean.\n"
+            "Serialized from `Config::default()`. Absent keys use these values.\n"
         );
         let _ = writeln!(out, "```toml");
         let defaults = toml::to_string_pretty(&spacedeck::Config::default()).map_err(|e| {
@@ -115,9 +98,8 @@ impl GeneratedDoc for ConfigurationReference {
         let _ = writeln!(out, "\n```\n");
         let _ = writeln!(
             out,
-            "`hosts`, `groups` and `sync` are empty above because a default \
-             configuration describes no fleet. The Required column applies when \
-             the containing table is present.\n"
+            "The default has no hosts, groups or sync profiles. “Required” applies \
+             only when the table exists.\n"
         );
 
         for (file, name, table) in SECTIONS {
@@ -202,10 +184,7 @@ fn undocumented_reachable(
 
 /// Every `pub struct` declared in one file.
 fn structs_in(path: &str) -> Result<Vec<String>> {
-    let root = generated_doc::repo_root();
-    let text = fs::read_to_string(root.join(path)).map_err(|io| Error::io(path.to_owned(), io))?;
-    let parsed = syn::parse_file(&text)
-        .map_err(|e| Error::unclassifiable(GENERATOR, format!("{path} does not parse: {e}")))?;
+    let parsed = super::parse_source_file(path, GENERATOR)?;
     Ok(parsed
         .items
         .into_iter()
@@ -325,11 +304,7 @@ fn serde_default(attrs: &[syn::Attribute]) -> Result<bool> {
 
 /// Finds one struct in one file.
 fn find_struct(path: &str, name: &str) -> Result<ItemStruct> {
-    let root = generated_doc::repo_root();
-    let full = root.join(path);
-    let text = fs::read_to_string(&full).map_err(|io| Error::io(path.to_owned(), io))?;
-    let parsed = syn::parse_file(&text)
-        .map_err(|e| Error::unclassifiable(GENERATOR, format!("{path} does not parse: {e}")))?;
+    let parsed = super::parse_source_file(path, GENERATOR)?;
 
     parsed
         .items

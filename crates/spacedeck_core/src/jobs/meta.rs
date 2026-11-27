@@ -35,15 +35,11 @@ impl JobClient<'_> {
     /// [`JobClientError::Transport`] when the read itself did not complete.
     pub async fn meta(&self, host: &Host, id: &JobId) -> Result<JobMeta, JobClientError> {
         let context = self.context(host).await?;
-        // Absent and unreadable are different facts and used to be the same
-        // error. An empty answer was taken to mean "no such job", but
-        // `cat` of a record it may not open writes nothing and exits 1, and a
-        // decoder that produced no script runs `eval ""` and exits 0 having
-        // done nothing: either way a running job was reported gone, and the
-        // callers that skip, forget or stop reclaiming a job act on that.
-        // Absence is now something the target has to say, and it says it out
-        // of band: a distinct exit status plus a marker on stderr, never a
-        // line on stdout, where a damaged record could print the same thing.
+        // Keep absence and unreadability distinct. Treating an empty response
+        // as absence can make callers skip or forget a running job.
+        // The target reports absence with a distinct exit status and stderr
+        // marker. Stdout remains record data, so damaged metadata cannot forge
+        // the absence signal.
         let out = match self
             .exec(
                 host,
@@ -88,9 +84,8 @@ impl JobClient<'_> {
     /// Removes old verified legacy jobs. Coordinated and unrecognized jobs
     /// require authority-aware retention and cause this operation to fail.
     ///
-    /// The architecture's "garbage-collected on next contact", which nothing was doing. Best
-    /// effort by nature: a host that cannot be reached simply keeps its
-    /// directories until it can be.
+    /// Cleanup is best effort. An unreachable host keeps its directories
+    /// until a later contact.
     ///
     /// # Errors
     ///
@@ -114,13 +109,9 @@ impl JobClient<'_> {
                 ),
             ));
         }
-        // Every candidate's whole record is parsed here before anything is
-        // removed; the target-side identity check is a `sed` over line one and
-        // cannot see a record that is damaged further in. That check used to
-        // cost one exec per candidate. The records now arrive in framed
-        // batches (`meta_records`), each judged exactly as `meta` would judge
-        // it and in candidate order, so the first failure, and therefore what
-        // is pruned, is unchanged; only the round trips are not.
+        // Parse every complete record before removal. The target's identity check
+        // sees only line one. Framed batches preserve `meta`'s
+        // candidate-order failures while reducing round trips.
         let ids: Vec<JobId> = candidates
             .iter()
             .map(|candidate| candidate.job_id.clone())
@@ -318,11 +309,9 @@ impl JobClient<'_> {
 /// The one line [`meta_read_script`] writes to stderr, alongside
 /// [`META_ABSENT_EXIT`], when a job has no `meta.json`.
 ///
-/// It used to be the whole answer, on stdout with exit 0, which is also where
-/// `cat` puts the record: a damaged `meta.json` whose content was this line
-/// read as "no such job". Stdout is now only ever file content, and absence
-/// needs both the exit status and this line, so neither a record nor a stray
-/// exit 72 from something else can stand in for it.
+/// Absence requires both the distinct exit status and this marker. Stdout is
+/// reserved for file content, so damaged metadata or an unrelated exit 72
+/// cannot be mistaken for absence.
 pub(super) const META_ABSENT_MARKER: &str = "spacedeck-meta=absent";
 
 /// The exit [`meta_read_script`] uses for a job with no `meta.json`, reached
@@ -337,17 +326,11 @@ pub(super) const META_UNREADABLE_EXIT: i32 = 71;
 /// Every directory from `/` down to `state_root`'s `jobs` directory, in the
 /// order a path lookup traverses them.
 ///
-/// `[ -e ]` is false for anything under a directory the reader may not
-/// search, so an existence test proves absence only once every directory
-/// above it is known to be searchable, including those above the state root:
-/// a home or scratch directory that lost its search bit hides the whole state
-/// root exactly as deleting it would.
+/// `[ -e ]` is also false when an ancestor cannot be searched. Therefore the
+/// walk checks every ancestor before treating a missing path as absent.
 ///
-/// A state root that is not absolute (a configured relative `state_root`)
-/// resolves against the target shell's working directory, which the client
-/// does not know, so its ancestors cannot be named from `/`. Its walk starts
-/// at `.` and descends through each of its own components instead: a working directory that cannot be searched hides the
-/// relative root just as an unsearchable ancestor hides an absolute one.
+/// Walk an absolute root from `/`. Walk a relative root from `.` because it
+/// resolves against the target shell's unknown working directory.
 pub(super) fn state_root_walk(state_root: &StateRoot) -> Vec<String> {
     let root = state_root.path();
     let absolute = root.starts_with('/');
@@ -531,15 +514,12 @@ pub(super) enum MetaRecord {
 /// and absence and unreadability are frame fields rather than stdout text.
 /// The walk per job is [`meta_read_script`]'s.
 ///
-/// The whole answer stays within [`META_BATCH_BUDGET_BYTES`]. The envelope is
-/// reserved up front, and each frame is written only if it fits in what is
-/// left; otherwise the answer ends there, after at least one record, and the
-/// count line says how many came back. A record's encoded size is known from
-/// its raw size (`wc -c`) before it is encoded, so a record whose frame
-/// could not fit even alone is answered `large` without being read into the
-/// target shell. A file that grew between the two reads is `large` as well.
-/// POSIX sh, no `pipefail`: the only pipeline strips the line breaks GNU
-/// `base64` inserts, and it reads a variable.
+/// Keep the answer within [`META_BATCH_BUDGET_BYTES`]. Reserve the envelope,
+/// then append only complete frames that fit and report their count. If even
+/// one frame cannot fit, or the file grows after its size check, report
+/// `large` without loading it into the target shell. The POSIX sh pipeline
+/// only removes GNU `base64` line breaks and reads into a variable, so it
+/// needs no `pipefail`.
 pub(super) fn meta_batch_read_script(state_root: &StateRoot, ids: &[JobId]) -> String {
     use crate::render;
     let budget = META_BATCH_BUDGET_BYTES;

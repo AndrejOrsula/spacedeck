@@ -1,5 +1,101 @@
 # Changelog
 
+See [CLI](docs/reference/cli.md), [configuration](docs/reference/configuration.md), [HTTP](docs/reference/http.md), [MCP](docs/reference/mcp.md), [environment](docs/reference/environment.md) and [errors](docs/reference/errors.md).
+
+## [0.2.0] — Candidate
+
+Unreleased.
+
+### Security
+
+- Updated `url` to 2.5.9 for a nested-`blob:` stack overflow (RUSTSEC-2026-0592) and
+  `rsa` to 0.10.0 for a timing flaw (RUSTSEC-2023-0071). RSA authentication remains
+  available.
+- Updated rustls to 0.23.46 (RUSTSEC-2026-0346 through RUSTSEC-2026-0349), rustls-webpki
+  to 0.103.16 and webpki-root-certs to 1.0.10 (RUSTSEC-2026-0382, RUSTSEC-2026-0383 and
+  CVE-2026-111943). Distrusted emSign paths are rejected and emSign ECC Root CA - G3 is
+  removed.
+- Updated rmcp, russh and rustix for RUSTSEC-2026-0457, RUSTSEC-2026-0461,
+  RUSTSEC-2026-0462, RUSTSEC-2026-0495 and RUSTSEC-2026-0486. Fixes cover MCP address
+  filtering and bounded buffers, russh agent-server handling and rustix xattr reads.
+- `/mcp` rejects mismatched `Origin` with 403 `refused` before token reads. Missing
+  `Origin` is allowed. Proxies rewriting `Host` must set `serve --mcp-origin <ORIGIN>`.
+  MCP-over-HTTP allows 64 legacy sessions. Further `initialize` requests get 503
+  `refused`. Stdio ends sessions on lines over 64 MiB.
+- Logs and diagnostics exclude secret environment values, stdin payloads, bearer tokens
+  and private environment data. Truncated private stdin and invalid/conflicting tokens
+  are refused. Approvals bind effective inputs, capabilities, target identity and runner
+  policy. Wake approvals also bind inventory MAC. The server rechecks mutations. Changed
+  inputs need fresh approval. Read-only clients cannot change hosts, obtain control
+  credentials or read pending tokens.
+- Cancellation targets only the launch's process group. Uncertain outcomes keep host
+  leases, and stable owner records prevent duplicate retries across inventory changes.
+  Token migration requires proof for every claim and all old writers fenced. No
+  automatic failover or namespace reset.
+- Without an absolute `HOME`, Spacedeck skips the default user SSH config. `config init`
+  points to `--ssh-config`. Public `spacedeck::ssh::user_config_path` now returns
+  `Option<PathBuf>`. Equal control and read-only tokens make `check_servable` return
+  `ServeError::ReadOnlyTokenIsFull`. Remote rsync paths and decoder fragments are
+  validated before shell use. `--accept-new` rejects changed keys and keys it cannot
+  save. Authentication precedes body reads, resource use is bounded, and retries never
+  replay a possibly started command.
+
+### Added
+
+- Linux musl archives include `THIRD-PARTY-NOTICES.txt` and the Rust, musl and
+  certificate notices. Release drafts require archives and checksums for both
+  targets and the tagged version. Archives omit builder account names. Cockpit
+  checks reject checkout, cache and compiler sysroot paths.
+- Inventory adds local-time `window` hours, weekday `reserve` days, strict-runner
+  probes, machine identity, disk/idle thresholds and placement preferences. Windows
+  block starts even on named hosts, while launched work continues. Naming a host
+  overrides reservations. Blocked commands return `no_eligible_host`, while status, logs
+  and cancellation remain available. Client-side `submit --drain` needs no daemon or
+  cron. Old binaries reject these keys.
+- `run --pick` reports the chosen host and exclusions. `--plan` previews and `reserved`
+  lists skipped hosts. It reserves no slot, so concurrent picks may choose the same
+  host. Invalid policy and identity mismatches fail before execution. Streams announce
+  placement first. Refusals emit a typed failed summary and exit 2. REST/MCP accept
+  policies, and approvals bind the choice.
+- `sync --preview` reports verified per-host deletions, respects protected paths and
+  effective rsync options, and fails on unverifiable counts. A sync profile with
+  `mkpath = true` or a `copy --mkpath` transfer creates missing destination parents. Dry
+  runs leave them alone. Approvals bind options. Allowlisted `local = true` hosts run
+  under the client or server account with a filtered environment. Plans and auditing
+  apply.
+- CLI, HTTP, MCP and cockpits add placement, configuration, replay, usage, telemetry,
+  GPU, job and manifest controls. Jobs expose unreachable hosts. HTTP/MCP add schemas
+  and resources. The browser cockpit adds token management, QR links and support for
+  installing it as a web app. Browser Run accepts private `NAME=value`. Native clients
+  retain environment passthrough. Notifications remain hook recipes.
+- Linux workflow ownership adds guarded copies and commands, lease renewal and
+  descendant tracking. Unconfirmed external work keeps its lease until target evidence
+  proves exit. Reboot or an empty process list is insufficient.
+
+### Changed and fixed
+
+- MCP answers retain structure. Stateless HTTP answers use JSON. Subscriptions and
+  interim notices remain SSE. Text-only clients must read `structuredContent` above 15
+  MiB. HTTP/MCP log reads cap at 256 KiB. Stdout defaults to 64 KiB slices. The terminal
+  keeps up to 8 MiB when following logs. CLI reports typed refusals, retryability and
+  partial hosts. Answers go to stdout and progress to stderr. Streams preserve UTF-8
+  across frames.
+- Placement, drain and gang retries preserve reservations, rank progress, host pins,
+  ownership and permits. Uncertain remote state requires reconciliation. Failed probes
+  cannot grant capacity or freeze the fleet. GPU recovery hides derived capacity when a
+  card is unhealthy unless slots override it. Telemetry distinguishes unsupported,
+  unknown and malformed readings without changing numeric fields or scheduling.
+- Sync approvals disclose paths, direction and delete/verification modes. Extra rsync
+  options remain private and flagged when behavior-changing. State writes are locked and
+  atomic. Invalid records cannot replace complete state. SSH import supports Includes,
+  skips bastion-only and negated hosts, preserves unrelated config and refuses
+  unsupported proxies or ambiguous names.
+- Listings, logs, probes and drain have deadlines. Liveness failures cannot hide healthy
+  jobs or release leases without proof. Cockpits retain errors and pending choices
+  through hangup, stale selections, refresh/token failures and narrow screens. MCP
+  rejects undeclared prompt arguments. Replay and workflow errors retain typed and
+  target-side classifications.
+
 ## [0.1.0] — 2026-09-01
 
 - SSH fleet execution with inventory allowlists, host-set selection, pooled connections,

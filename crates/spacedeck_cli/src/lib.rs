@@ -1,6 +1,6 @@
-//! The `spacedeck` binary, as a library.
+//! Parser and runner for the `spacedeck` command-line interface.
 //!
-//! [`run`] executes commands; [`Cli`] and [`parse_from`] expose the parser to
+//! [`run`] executes commands. [`Cli`] and [`parse_from`] expose parsing to
 //! callers and the generated CLI reference. Machine-readable output uses core
 //! serde types, and commands do not prompt when stdout is not a terminal.
 //! [`schema`] describes each command's output mode, including terminal handoffs

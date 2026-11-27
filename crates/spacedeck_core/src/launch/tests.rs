@@ -1266,7 +1266,7 @@ fn a_failed_supervisor_handoff_records_lost_and_returns_its_lease() {
 #[allow(clippy::too_many_lines)]
 fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
     // The absent-job probe happens before the target claim. Without a
-    // target-side id gate, two callers can each reserve a different GPU,
+    // target-side id reservation, callers can each reserve a different GPU,
     // then one loses the atomic job-directory mkdir while its child lease
     // remains stranded until a later cleanup path runs.
     use std::io::Write as _;
@@ -1325,8 +1325,8 @@ fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
     spec.log_cap_bytes = 0;
     let rendered = launch(&spec).unwrap();
     // Keep the winner between its atomic job-directory claim and metadata
-    // publication. The losing claim must still observe the id gate and
-    // must not acquire a second GPU child lease in this interval.
+    // publication. The losing claim must observe the reservation and must not
+    // acquire a second GPU child lease in this interval.
     let marker = rendered.script.find("meta.json.tmp").unwrap();
     let line_start = rendered.script[..marker].rfind('\n').unwrap() + 1;
     let mut delayed_script = rendered.script;

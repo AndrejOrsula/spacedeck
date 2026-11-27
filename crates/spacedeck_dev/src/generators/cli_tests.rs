@@ -56,7 +56,22 @@ fn the_clap_synthesised_help_subcommand_is_not_documented_as_ours() {
 fn a_default_value_is_carried_onto_the_page() {
     // `status --on` defaults to `@all`; a page that dropped defaults would
     // send a reader to `--help` for the one thing they came for.
-    assert!(page().contains("Default: `@all`"));
+    let rendered = page();
+    assert!(rendered.contains("Default: `@all`"));
+    let (_, status) = rendered
+        .split_once(" `spacedeck status`\n")
+        .expect("status section");
+    let status = status.split("\n#").next().unwrap();
+    let on_row = status
+        .lines()
+        .find(|line| line.starts_with("| `--on <SET>` |"))
+        .expect("status host-set option");
+    assert!(on_row.contains("Host-set expression"));
+    assert_eq!(on_row.matches("Default: `@all`").count(), 1);
+    assert_eq!(status.matches("Default: `@all`").count(), 1);
+    // A different default in the help text remains, as does the parsed value.
+    assert!(rendered.contains("Defaults to loopback"));
+    assert!(rendered.contains("Default: `127.0.0.1:7878`"));
 }
 
 #[test]
@@ -72,7 +87,7 @@ fn global_options_are_listed_once_and_linked_from_commands() {
         .split("\n### ")
         .next()
         .unwrap();
-    assert!(run.contains("Global options: [see `spacedeck`](#spacedeck)."));
+    assert!(run.contains("[Global options](#spacedeck)."));
 }
 
 #[test]
@@ -105,21 +120,72 @@ fn same_name_argument_with_different_help_and_default_stays_in_its_command() {
 #[test]
 fn every_leaf_says_what_it_prints_and_shows_an_example() {
     let rendered = page();
-    let prints = rendered.matches("Prints: ").count();
-    let leaves = schema::current().leaves().len();
-    assert_eq!(prints, leaves, "{rendered}");
-    assert!(rendered.contains("$ spacedeck run @work uptime"));
+    for verb in schema::current().leaves() {
+        let heading = format!(" `spacedeck {}`\n", verb.name);
+        let (_, after_heading) = rendered.split_once(&heading).expect("leaf heading");
+        let section = after_heading.split("\n#").next().unwrap();
+        assert!(
+            section
+                .lines()
+                .any(|line| line.starts_with("Output: [") && line.ends_with("](#output-kinds).")),
+            "{} has no output link",
+            verb.name
+        );
+        assert!(
+            section.contains(verb.example.as_deref().unwrap()),
+            "{} has no example",
+            verb.name
+        );
+    }
+    assert!(rendered.contains("[JSON or NDJSON](#output-kinds)"));
+    assert!(rendered.contains("## Output kinds"));
 }
 
 #[test]
 fn every_leaf_names_its_human_stream_roles() {
     let rendered = page();
-    let streams = rendered.matches("Human streams: ").count();
-    let leaves = schema::current().leaves().len();
-    assert_eq!(streams, leaves, "{rendered}");
-    assert!(rendered.contains("Human streams: stdout = `answer`; stderr = `narration`."));
-    assert!(rendered.contains("Human streams: stdout = `none`; stderr = `narration`."));
-    assert!(rendered.contains("Human streams: stdout = `protocol`; stderr = `narration`."));
+    let schema = schema::current();
+    let shared = format!(
+        "In human-readable output, stdout carries the `{}` and stderr carries `{}`.",
+        super::describe_human_role(super::HUMAN_DEFAULT.stdout),
+        super::describe_human_role(super::HUMAN_DEFAULT.stderr)
+    );
+    assert!(rendered.contains(&shared), "{shared}");
+
+    let mut exceptions = 0;
+    for verb in schema.leaves() {
+        let heading = format!(" `spacedeck {}`\n", verb.name);
+        let (_, after_heading) = rendered.split_once(&heading).expect("leaf heading");
+        let section = after_heading.split("\n#").next().unwrap();
+        let output = verb.output.as_ref().expect("leaf output");
+        let streams = output.human.expect("leaf human stream roles");
+        let output_link = format!(
+            "Output: [{}](#output-kinds).",
+            super::describe_output(output.kind)
+        );
+        assert!(
+            section.contains(&output_link),
+            "{} does not link to its shared output contract",
+            verb.name
+        );
+
+        if streams == super::HUMAN_DEFAULT {
+            assert!(
+                !section.contains("Human streams:"),
+                "{} repeats the shared default",
+                verb.name
+            );
+        } else {
+            exceptions += 1;
+            let description = super::describe_human(streams);
+            assert!(
+                section.contains(&description),
+                "{}: {description}",
+                verb.name
+            );
+        }
+    }
+    assert_eq!(rendered.matches("Human streams: ").count(), exceptions);
 }
 
 #[test]

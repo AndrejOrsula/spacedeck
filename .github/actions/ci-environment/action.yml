@@ -1,4 +1,4 @@
-name: Private CI paths
+name: Private workflow folders
 description: Isolate per-job user, state, temporary, and tool cache paths.
 runs:
   using: node24

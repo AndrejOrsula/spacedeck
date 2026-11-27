@@ -2,7 +2,7 @@
 //!
 //! What a client declares at `initialize` ends up in the audit record of what
 //! it does, and the resource list names the schema.
-//! Nothing here reaches a host: the plan gate answers a six-host `run` with a
+//! Nothing here reaches a host: the plan check answers a six-host `run` with a
 //! plan, which is a record and no connection.
 
 #![cfg(feature = "mcp")]
@@ -181,7 +181,7 @@ fn records(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// A `run` over the six-host group, which the gate answers with a plan.
+/// A `run` over the six-host group, which requires a plan.
 fn planned_run() -> CallToolRequestParams {
     let mut arguments = serde_json::Map::new();
     arguments.insert("hosts".to_owned(), serde_json::json!("@work"));
@@ -367,7 +367,7 @@ async fn plan_only_diagnostic_cleanup_preserves_lookalike_text() {
 
 /// What a client can be *asked* to do, which is not the same question as
 /// which extensions it declared. Elicitation is recorded as a capability;
-/// recording it does not enable dialogs in the plan gate.
+/// recording it does not enable dialogs during plan confirmation.
 #[tokio::test]
 async fn a_client_that_declares_elicitation_is_recorded_declaring_it() {
     let (deck, audit) = deck("declares-capabilities");
@@ -656,7 +656,7 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
 
     // Each row is a call and what its answer has to contain. Two of the five
-    // never reach the gate, and that is worth pinning rather than papering
+    // never reach the permission check, and that is worth pinning rather than papering
     // over: `sync` refuses a profile nobody declared, and `job_cancel` has to
     // find the jobs before it can say which hosts a plan would name — so on a
     // fleet that answers nothing it refuses as `unreachable` rather than
@@ -687,7 +687,7 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
             serde_json::json!({"hosts": "@work", "manifest_id": "m"}),
             "token_authority",
         ),
-        // Not the gate: this fixture's hosts have no `mac`, and `wake`
+        // Not a confirmation case: this fixture's hosts have no `mac`, and `wake`
         // refuses a set it could only half do before it plans anything.
         ("wake", serde_json::json!({"hosts": "@work"}), "no mac for"),
         (
@@ -842,7 +842,7 @@ async fn every_answer_validates_against_the_schema_its_tool_publishes() {
     // The calls this fixture can answer without a fleet. Each is a real
     // answer, not a fabricated one: `free_slots` reports six unreachable
     // hosts, `history` reads the trail this server just wrote, and the two
-    // gated calls come back as plans.
+    // calls that need confirmation come back as plans.
     let calls: Vec<(&str, serde_json::Value)> = vec![
         ("config_check", serde_json::json!({})),
         ("doctor", serde_json::json!({"probe": false})),
@@ -901,7 +901,7 @@ async fn a_wide_copy_is_a_plan_and_a_fetch_into_one_directory_is_refused() {
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
 
     // Six hosts is wider than `autoconfirm_max_hosts`, so the answer is a plan
-    // and no bytes move. A one-off is gated exactly as a profile's `sync` is:
+    // and no bytes move. A one-off requires confirmation just as a profile's `sync` does:
     // the blast radius is the same, and the absence of a written block is not
     // a reason to ask less.
     let body = call_json(
@@ -942,7 +942,7 @@ async fn a_wide_copy_is_a_plan_and_a_fetch_into_one_directory_is_refused() {
     );
 
     // A fetch that would land six hosts in one directory is refused before the
-    // gate: there is no confirmation that makes overwriting five of them the
+    // confirmation: there is no permission that makes overwriting five of them the
     // thing anyone asked for.
     let text = call(
         &client,
@@ -963,7 +963,7 @@ async fn a_wide_copy_is_a_plan_and_a_fetch_into_one_directory_is_refused() {
     assert_eq!(records[0]["plan_only"], true);
 }
 
-/// `wake` on a set the inventory can wake: the gate, and nothing sent.
+/// `wake` on a set the inventory can wake: a plan, with nothing sent.
 #[tokio::test]
 async fn a_wide_wake_is_a_plan_and_a_set_missing_a_mac_is_refused_whole() {
     let (deck, audit) = deck_over("f1-wake", WAKEABLE);
@@ -1610,7 +1610,7 @@ async fn a_log_read_and_a_peek_need_the_arguments_they_declare() {
 }
 
 /// A server whose configuration names a token authority, so a confirming
-/// `submit` reaches the plan gate rather than refusing for want of one.
+/// `submit` returns a plan rather than refusing because one was not supplied.
 fn deck_with_authority(name: &str) -> (Spacedeck, PathBuf) {
     let dir = spacedeck_test_support::scratch_root()
         .join(format!("spacedeck-mcp-authority-{}-{name}", process::id()));
@@ -1703,12 +1703,12 @@ async fn a_submit_token_minted_without_drain_does_not_confirm_a_drain_and_is_spe
     )
     .await;
     assert!(
-        refused.contains("minted for a different submit"),
+        refused.contains("created for a different submit"),
         "{refused}"
     );
-    assert!(refused.contains("now spent"), "{refused}");
+    assert!(refused.contains("cannot be used again"), "{refused}");
 
-    // Spent: the call it was minted for is refused too.
+    // The original call cannot reuse the token either.
     let again = call(
         &client,
         "submit",

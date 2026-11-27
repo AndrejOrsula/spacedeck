@@ -1,14 +1,9 @@
-//! The audit trail (03, security model).
+//! Append-only audit records for mutating actions.
 //!
-//! Every mutating action appends one line to
-//! `~/.local/state/spacedeck/audit.jsonl`: who, through which face, what,
-//! where, when, and how it turned out. The file is append-only NDJSON so it can
-//! be tailed, rotated by ordinary tools, and read by something that was written
-//! before the field it does not recognise existed.
+//! Records are stored as NDJSON in `~/.local/state/spacedeck/audit.jsonl`.
 //!
-//! Secret values never appear here. Job environment values travel on stdin and
-//! are written to a mode-0600 file on the target; the audit record
-//! names the variables at most, never their contents.
+//! Secret values are never recorded; job environment values are recorded by
+//! name at most.
 
 use std::fmt::Write as _;
 #[cfg(feature = "system")]
@@ -119,18 +114,9 @@ pub struct AuditEntry {
     pub face: Face,
     /// The local user.
     pub actor: String,
-    /// The machine the command was issued *from*.
-    ///
-    /// "Who" is the user and "where" is the hosts a command reached; neither
-    /// says which machine typed it. That is ordinarily obvious and on one fleet
-    /// it is not: shared home directories can contain entries from several
-    /// machines. Job state is keyed by machine id, but this file is not — so
-    /// five machines
-    /// append to one log and, without this, nothing distinguishes their
-    /// entries.
-    ///
-    /// It is the local hostname, not a machine id: a person reading a log wants
-    /// the name they would type.
+    /// Local hostname of the machine that issued the action, distinct from the
+    /// user and the target hosts. Recorded because several machines may share a
+    /// home directory and append to the same audit log.
     pub from: String,
     /// The verb.
     pub action: String,
@@ -257,15 +243,9 @@ impl AuditEntry {
         self
     }
 
-    /// Builds the record a `run` leaves, with every field a replay needs.
-    ///
-    /// A struct rather than five builder calls because the builders are what
-    /// drifted: the command line recorded `cwd`, the environment names it
-    /// forwarded and the script it read, and the other two faces recorded none
-    /// of them — so `history --replay` of a run typed into the cockpit or
-    /// asked for by an agent silently re-ran it in the wrong directory,
-    /// without its credentials, and without its payload. Naming every field
-    /// here means a face has to say `None` on purpose.
+    /// Builds a replayable `run` record. Each face supplies every field explicitly
+    /// so replay cannot silently omit the working directory, environment names,
+    /// or script path.
     #[cfg(feature = "system")]
     #[must_use]
     pub fn for_run(record: RunRecord<'_>) -> Self {
@@ -442,24 +422,12 @@ impl AuditLog {
         &self.path
     }
 
-    /// Reads records back, newest first.
+    /// Reads matching records, newest first, up to `limit`.
     ///
-    /// The audit log is a security record of mutating actions, and it is also —
-    /// for free, with no second state file — the answer to "what did I run on
-    /// that host yesterday". Nothing else in the tree keeps command history,
-    /// and the design guarantees no secret is in this file, so reading it is the
-    /// honest way to offer recall rather than starting a parallel store that
-    /// would drift from it.
-    ///
-    /// `filter` decides which records are wanted; `limit` bounds the answer.
-    /// A bounded snapshot is taken before parsing, and only the newest
-    /// matching records are retained. An oversized trail returns a typed I/O
-    /// budget error instead of silently shortening history.
-    ///
-    /// A malformed line is skipped rather than fatal. A truncated final write,
-    /// or a record from a future schema, must not make history unreadable — the
-    /// file is append-only from several processes and the point of reading it
-    /// is to answer a question, not to validate it.
+    /// Reads a bounded snapshot before parsing; oversized logs return a typed
+    /// budget error rather than silently truncating history. Malformed lines
+    /// are skipped so a partial append or future schema does not hide other
+    /// records. The log contains no secrets.
     ///
     /// # Errors
     ///
@@ -574,11 +542,8 @@ impl AuditLog {
 
     /// Removes records older than `older_than_ms` before `now_unix_ms`.
     ///
-    /// The trail is a record and not a control, so nothing here happens
-    /// unasked: this is what `history --prune` calls once an operator has
-    /// typed it. Records that stay are copied byte for byte, so a kept id is
-    /// still the id `--replay` finds, and a line this release cannot parse is
-    /// kept and counted rather than deleted for being unreadable.
+    /// Retained records are copied byte for byte so replay ids remain stable.
+    /// Unreadable lines are kept and counted rather than deleted.
     ///
     /// # Errors
     ///
@@ -703,16 +668,10 @@ pub fn stamped(entry: &AuditEntry) -> AuditEntry {
     stamped
 }
 
-/// Who is acting, as the `actor` field records it: `$USER`, else `$LOGNAME`,
-/// else `unknown`.
+/// Resolve the acting user from `$USER`, then `$LOGNAME`, then `unknown`.
 ///
-/// The one answer for both sides of the comparison. The writer stamps records
-/// with it and every face's own-actor filter (`history`, `history --replay`)
-/// compares against it. Each filter used to read `$USER` alone with an empty
-/// fallback, and an empty actor means "every actor" — so a service, cron job
-/// or container without `USER` showed other people's records by default and
-/// never matched its own, which were written as `LOGNAME` or `unknown`.
-/// Never empty, so it cannot switch a filter off by accident.
+/// Writers and history filters use the same value. It is never empty, so an
+/// unset environment cannot accidentally disable the actor filter.
 #[cfg(feature = "system")]
 #[must_use]
 pub fn current_actor() -> String {

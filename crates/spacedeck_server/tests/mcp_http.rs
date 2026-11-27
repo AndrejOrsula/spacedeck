@@ -5,7 +5,7 @@
 //! another machine takes and the one Claude Code takes by default. What is
 //! exercised here is that path end to end: the bearer guard on the nested
 //! service, the handshake at `2026-07-28`, the tool catalog, and a `run` wide
-//! enough that the plan gate answers with a plan rather than a connection.
+//! enough that the plan check returns a plan rather than opening a connection.
 
 #![cfg(all(feature = "mcp-http", feature = "http"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -676,7 +676,7 @@ async fn the_read_only_token_calls_a_read_only_tool_and_no_other() {
         .unwrap();
     assert!(!answer.is_error.unwrap_or(false), "{answer:?}");
 
-    // `run` is refused before the plan gate, so no token is minted and
+    // `run` is refused before plan confirmation, so no token is minted and
     // nothing is recorded: the refusal is about what this caller may ask for,
     // not about how wide the ask was.
     let mut arguments = serde_json::Map::new();

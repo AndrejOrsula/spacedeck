@@ -3,7 +3,7 @@ Cargo.lock.orig
 *.rs.bk
 
 # Tells geckodriver which browser binary to launch for the cockpit's tests.
-# CI writes its own under RUNNER_TEMP; this is for the local copy, whose path
+# Workflows write their copy under RUNNER_TEMP; this local copy's path
 # is the machine's and nobody else's.
 webdriver.json
 
@@ -12,7 +12,7 @@ __pycache__/
 
 # Unit-test scratch roots (`spacedeck-<module>-<pid>-…`) that land inside a
 # crate when TMPDIR points into the tree; 27 of them were committed once.
-# The fixtures belong under the gate's private TMPDIR only.
+# The fixtures belong only in the script's private TMPDIR.
 crates/**/spacedeck-*-[0-9]*/
 
 # Local secrets never belong in the tree: spacedeck takes secrets on stdin

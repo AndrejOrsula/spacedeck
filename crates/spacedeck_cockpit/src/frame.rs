@@ -29,7 +29,7 @@ pub(super) struct Painter {
     /// Set by everything that changes `app` from outside a frame: keys,
     /// applied answers, refresh ticks, the page's controls.
     pub(super) dirty: Rc<Cell<bool>>,
-    /// The e-ink throttle, or the change gate outside that mode.
+    /// The e-ink throttle, or the change check outside that mode.
     pub(super) pacing: FramePacing,
     /// The grid box's CSS size when the viewport was last fitted to it.
     pub(super) fitted_box: (f64, f64),
@@ -127,7 +127,7 @@ type FrameCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 
 /// Hands frames to the painter, for the life of the page.
 ///
-/// Outside the e-ink mode every animation frame is offered and the change gate
+/// Outside the e-ink mode every animation frame is offered and the change check
 /// decides what is drawn. The e-ink mode paints once every two seconds, so
 /// asking for sixty frames a second only kept an e-reader's JS thread awake to
 /// refuse them: after each frame it sleeps on a timer until its next
@@ -360,10 +360,10 @@ pub(super) fn should_draw(dirty: bool, forced: bool, now: f64, last_draw: Option
 }
 
 /// The painter's pacing: the e-ink throttle when that mode is on, the change
-/// gate above otherwise.
+/// check above otherwise.
 #[derive(Debug, Default)]
 pub(super) struct FramePacing {
-    /// Present only in the e-ink mode, whose cadence is unchanged by the gate:
+    /// Present only in the e-ink mode, whose cadence is unchanged by the check:
     /// it already paints once every two seconds, changed or not.
     pub(super) eink: Option<EinkThrottle>,
     /// When a frame was last drawn.

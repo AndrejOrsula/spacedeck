@@ -1,20 +1,10 @@
-//! The telemetry ring: the last N samples per host, kept on the client.
+//! A fixed-size, per-host history of telemetry samples, appended by clients that
+//! sample hosts. With no daemon, sample density follows client activity; queries
+//! report how many samples informed each result. Gaps represent unreachable
+//! hosts, enabling sparklines and windowed idle-GPU checks.
 //!
-//! `status` fetches load, memory and GPU figures and throws them away. This
-//! keeps them — a fixed-size ring per host under the state directory, appended
-//! by whichever client sampled: a `status` call, the cockpit on its refresh,
-//! the drain client when a placement preference asks for a fresh sample. There
-//! is no daemon, so the window is only as dense as those; every answer read
-//! from the ring says how many samples it was judged from.
-//!
-//! What falls out: sparklines in the cockpits, where an unreachable host is a
-//! gap rather than a zero; `gpus --idle`, the cards whose utilisation stayed
-//! under a threshold in every sample of a window; and a one-line sweep summary
-//! for a prompt to read.
-//!
-//! The point type and the arithmetic compile everywhere, because a browser
-//! renders a series it received. Only [`Ring`], which reads and writes files,
-//! is `system`-gated.
+//! Point types and calculations build for browsers; file-backed [`Ring`] needs
+//! the `system` feature.
 
 use serde::{Deserialize, Serialize};
 

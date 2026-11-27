@@ -252,72 +252,41 @@ fn resolve(expr: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_plain_name_is_a_degenerate_rangeset() {
-    assert_eq!(super::expand_rangeset("edge").unwrap(), ["edge"]);
+fn rangeset_expansion_preserves_each_written_form() {
+    let cases: &[(&str, &[&str])] = &[
+        ("edge", &["edge"]),
+        ("queue[1-4]", &["queue1", "queue2", "queue3", "queue4"]),
+        ("queue[1-2,5]", &["queue1", "queue2", "queue5"]),
+        ("node[08-10]", &["node08", "node09", "node10"]),
+        (
+            "queue[1-2].tailnet.ts.net",
+            &["queue1.tailnet.ts.net", "queue2.tailnet.ts.net"],
+        ),
+        (
+            "rack[1-2]node[1-2]",
+            &["rack1node1", "rack1node2", "rack2node1", "rack2node2"],
+        ),
+    ];
+    for (pattern, expected) in cases {
+        let expanded = super::expand_rangeset(pattern).unwrap();
+        let expanded: Vec<&str> = expanded.iter().map(String::as_str).collect();
+        assert_eq!(expanded.as_slice(), *expected, "{pattern}");
+    }
 }
 
 #[test]
-fn a_rangeset_expands_over_its_bounds() {
-    assert_eq!(
-        super::expand_rangeset("queue[1-4]").unwrap(),
-        ["queue1", "queue2", "queue3", "queue4"]
-    );
-}
-
-#[test]
-fn a_rangeset_accepts_a_mixed_list() {
-    assert_eq!(
-        super::expand_rangeset("queue[1-2,5]").unwrap(),
-        ["queue1", "queue2", "queue5"]
-    );
-}
-
-#[test]
-fn a_rangeset_keeps_the_zero_padding_it_was_written_with() {
-    assert_eq!(
-        super::expand_rangeset("node[08-10]").unwrap(),
-        ["node08", "node09", "node10"]
-    );
-}
-
-#[test]
-fn a_rangeset_expands_around_a_suffix() {
-    assert_eq!(
-        super::expand_rangeset("queue[1-2].tailnet.ts.net").unwrap(),
-        ["queue1.tailnet.ts.net", "queue2.tailnet.ts.net"]
-    );
-}
-
-#[test]
-fn several_bracket_groups_compose() {
-    assert_eq!(
-        super::expand_rangeset("rack[1-2]node[1-2]").unwrap(),
-        ["rack1node1", "rack1node2", "rack2node1", "rack2node2"]
-    );
-}
-
-#[test]
-fn an_unclosed_bracket_is_an_error_rather_than_a_literal() {
+fn malformed_rangesets_keep_their_error_variants() {
     assert!(matches!(
         super::expand_rangeset("queue[1-4"),
         Err(HostSetError::UnclosedBracket { .. })
     ));
-}
-
-#[test]
-fn a_backwards_range_is_an_error() {
-    assert!(matches!(
-        super::expand_rangeset("queue[4-1]"),
-        Err(HostSetError::InvalidRange { .. })
-    ));
-}
-
-#[test]
-fn a_non_numeric_range_is_an_error() {
-    assert!(matches!(
-        super::expand_rangeset("queue[a-c]"),
-        Err(HostSetError::InvalidRange { .. })
-    ));
+    for pattern in ["queue[4-1]", "queue[a-c]"] {
+        let error = super::expand_rangeset(pattern).unwrap_err();
+        assert!(
+            matches!(error, HostSetError::InvalidRange { .. }),
+            "{pattern}: {error:?}"
+        );
+    }
 }
 
 #[test]

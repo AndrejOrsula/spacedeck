@@ -1,20 +1,8 @@
-//! The operations a face performs, with one answer for each.
+//! Core operations shared by the CLI, server, MCP tools and cockpit.
 //!
-//! The architecture says every face calls one core API. For the fleet's
-//! *reads* that was true — telemetry, the job listing — and for the rest it was
-//! not: the cockpit, the MCP tools and the command line each fanned out, each
-//! reconciled, and each shaped rows, which is three chances to answer the same
-//! question differently. The session sweep was three copies, and peeking at a
-//! session by name was three copies of which one had quietly stopped resolving
-//! the multiplexer.
-//!
-//! What lives here is the operation and its typed failure. What does not is
-//! presentation: the JSON envelope is the CLI's and the server's, the table is
-//! the cockpit's, and the tool schema is MCP's. A function here returns facts.
-//!
-//! [`FleetError`] is wasm-clean because a browser face renders failures it was
-//! handed over HTTP; the operations are behind `system`, because they need a
-//! transport.
+//! This module returns operation results and typed failures; each caller owns
+//! its presentation. [`FleetError`] is available to WASM callers, while
+//! transport-backed operations require `system`.
 
 use std::collections::VecDeque;
 
@@ -129,9 +117,8 @@ pub const WATCH_ACTIVE_HARD_CAP: usize = 32;
 pub const WATCH_EVENT_CAP: usize = 64;
 /// Maximum total UTF-8 bytes retained in a watch's event history.
 ///
-/// The accounting includes the event kind and structured worker or
-/// cancellation identity strings as well as the human text. A structured
-/// identity is never shortened to fit this budget.
+/// Counts event kinds, structured worker or cancellation identities, and
+/// human text. Structured identities are never shortened to fit.
 pub const WATCH_EVENT_BYTES_CAP: usize = 64 * 1024;
 /// Maximum time one read phase of a gang watch may delay worker policy.
 #[cfg(feature = "system")]
@@ -139,9 +126,8 @@ const GANG_WATCH_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 /// An opaque caller-owned identity for one interactive operation.
 ///
-/// The identity is sent over the private control path, but it is deliberately
-/// redacted by [`Debug`]. A control credential must never turn up in an audit
-/// line, public job listing, panic, or ordinary diagnostic accidentally.
+/// Sent over the private control path and redacted by [`Debug`] so the
+/// credential cannot appear in logs, listings, panics or diagnostics.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
@@ -453,10 +439,8 @@ pub struct GangWatchMember {
 
 /// The retained gang membership facts used while re-adopting a stored gang.
 ///
-/// Unlike a watch snapshot, a resume must preserve the distinction between a
-/// complete admitted world and a partial observation so the face can return
-/// its existing partial-resume refusal. The member metadata is still checked
-/// with the same rules as a watch before that distinction is reported.
+/// Retains whether the admitted world was fully observed, allowing callers to
+/// refuse a partial resume. Member metadata uses the same checks as a watch.
 #[cfg(feature = "system")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GangResumeMembers {
@@ -851,17 +835,7 @@ impl WatchEvent {
     }
 }
 
-/// Why an operation could not answer.
-///
-/// One error for every face. A bare `String` threw away the one thing the core
-/// is careful about: whether the failure is worth trying again.
-/// [`crate::transport::TransportError::is_retryable`] distinguishes a host that
-/// was never reached from a command that may be running right now, and a face
-/// that flattens both to a sentence cannot tell a refresh from a repeat.
-///
-/// The sentence survives — [`std::fmt::Display`] and the conversion into
-/// `String` both yield [`FleetError::message`] unchanged, so a caller that only
-/// wants to print keeps printing exactly what it printed before.
+/// Shared operation failure, including whether retrying is safe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetError {
     /// The host the failure concerns, when it concerns one.
@@ -875,25 +849,19 @@ pub struct FleetError {
     pub message: String,
 }
 
-/// The kinds of failure the seam distinguishes.
-///
-/// Deliberately coarse. A view branches on "can I offer a retry" and "is this
-/// backend simply the wrong place to ask"; anything finer belongs in the
-/// message.
+/// Coarse failure categories for retry and unsupported-backend decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FleetErrorKind {
-    /// This backend cannot do this at all. Trying again, or trying harder,
-    /// changes nothing — the other backend is where the question belongs.
+    /// This backend cannot do this operation.
     Unsupported,
-    /// A policy, a guard or an allowlist refused. The fleet is reachable and
-    /// the answer is no.
+    /// A policy, guard, or allowlist refused the operation.
     Refused,
-    /// The fleet was unreachable, or answered in a way that is not an answer.
+    /// The fleet was unreachable or returned no usable answer.
     Transport,
-    /// What was asked for is not there: no such job, no such host, no store.
+    /// The requested job, host, or store does not exist.
     NotFound,
-    /// Everything else, including a local failure of the face itself.
+    /// Other failures, including local failures in the caller.
     Other,
 }
 
@@ -909,10 +877,7 @@ impl FleetError {
         }
     }
 
-    /// The sentence a backend gives for something it cannot do.
-    ///
-    /// One phrasing, so the refusals read as a deliberate boundary rather than
-    /// as several different things going wrong.
+    /// Creates a consistent message for an operation this backend cannot do.
     #[must_use]
     pub fn unsupported(what: &str) -> Self {
         Self::new(
@@ -961,16 +926,14 @@ impl Display for FleetError {
 impl error::Error for FleetError {}
 
 impl From<FleetError> for String {
-    /// So a caller that only prints the sentence needs no change: the cockpit
-    /// status line and the CLI both take a `String` and always did.
+    /// Preserves the message for callers that only display it.
     fn from(error: FleetError) -> Self {
         error.message
     }
 }
 
 impl From<String> for FleetError {
-    /// The unclassified case. Present so that a message built where the cause
-    /// is already flattened does not have to invent a kind it does not know.
+    /// Converts an already-flattened message to an unclassified failure.
     fn from(message: String) -> Self {
         Self::new(FleetErrorKind::Other, message)
     }
@@ -1100,10 +1063,8 @@ pub struct SessionSighting {
 
 /// What one sweep of the fleet's sessions found.
 ///
-/// `unreachable` and `exited` are counts rather than omissions: "no sessions
-/// anywhere" and "I could not look at four machines" mean different things to
-/// whoever asked, and an exited session that is filtered out of a view still
-/// exists.
+/// Counts include unreachable hosts and exited sessions. A view may hide
+/// exited sessions, but the count still reports them.
 #[cfg(feature = "system")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionSweep {
@@ -1120,24 +1081,13 @@ pub struct SessionSweep {
 
 /// Every terminal session on every host of `hosts`.
 ///
-/// Fanned out: asked one at a time, a switched-off host puts its whole
-/// `connect_timeout` in series with the rest, which is what made `sessions`
-/// over six machines with one down take 3.8 seconds.
-///
-/// Nothing is filtered here. A face that hides exited sessions does so while
-/// rendering, because the count of what it hid is part of what it renders.
-///
-/// Each host's read is bounded by `deadline`, covering its connection, a cold
-/// capability probe and the listing itself. The transport waits for a
-/// channel to close and has no bound of its own, so one host whose SSH
-/// connects but whose multiplexer never answers — a wedged tmux server — held
-/// the whole sweep, and every face behind it, forever. A host that runs out of
-/// time is counted in `unreachable`, as any other host that did not answer.
-/// Every face passes the configured `telemetry_timeout`: the read-sweep bound
-/// that already covers a cold connection's dial and key exchange (and that
-/// `config check` measures against them), rather than `connect_timeout`, which
-/// bounds the dial alone. `Duration::ZERO` means no bound. Listing is
-/// read-only, so abandoning it leaves nothing half-done.
+/// Reads sessions from all hosts concurrently and preserves input order. The
+/// caller receives exited sessions too; filtering belongs in presentation.
+/// Each read is bounded by `deadline`, including connection setup, a cold
+/// capability probe and listing. Timed-out hosts count as unreachable.
+/// Callers pass `telemetry_timeout`, which covers dial and key exchange as
+/// well as the read; `connect_timeout` covers only dialing. Zero means no
+/// deadline. Listing is read-only, so a timeout leaves no partial operation.
 #[cfg(feature = "system")]
 pub async fn sessions(
     client: &JobClient<'_>,
@@ -1181,18 +1131,11 @@ pub async fn sessions(
 
 /// Which multiplexer holds `session` on `host`.
 ///
-/// Resolved by listing rather than by making the caller name a backend: a
-/// person or an agent knows the session name they were told about, and the
-/// tool that reported it also reported which multiplexer it was. A `hint`
-/// narrows the search when the caller does know.
-///
-/// Without a hint, a name that both multiplexers hold on the same host is
-/// refused rather than resolved: listing order would otherwise decide, and a
-/// peek or attach would silently reach the session the caller did not mean.
-///
-/// Unbounded on its own: it is one step of a larger read, and the bound
-/// belongs to the whole of it. [`peek_session`] applies one, and a face that
-/// calls this directly wraps it in [`crate::transport::within`].
+/// Finds the session by listing the host's multiplexers. `hint` restricts the
+/// search when the caller knows the backend. Without a hint, duplicate names
+/// across backends are refused rather than chosen by listing order.
+/// This helper has no deadline; [`peek_session`] bounds the full read, and
+/// direct callers must wrap it in [`crate::transport::within`].
 ///
 /// # Errors
 ///
@@ -1263,16 +1206,9 @@ pub struct Peek {
     pub text: String,
 }
 
-/// Reads a session's visible pane without attaching to it.
-///
-/// Read-only in both backends, which is what makes it safe to hand to callers
-/// with no plan-then-confirm rail: it cannot move the focus of whoever is
-/// sitting at that machine, and it cannot send it a key.
-///
-/// One `deadline` bounds the whole read — the lookup listing and the pane
-/// dump together, a cold host's connection and capability probe included —
-/// for the reason and with the value [`sessions`] gives. `Duration::ZERO`
-/// means no bound.
+/// Reads the visible pane without attaching or changing focus or input.
+/// `deadline` covers lookup, pane read, connection setup and any cold
+/// capability probe. Zero means no bound, as in [`sessions`].
 ///
 /// # Errors
 ///
@@ -1316,12 +1252,8 @@ pub struct Pong {
 
 /// Runs the cheapest possible command on one host, and times it.
 ///
-/// `true` rather than an echo: the answer being measured is the round trip,
-/// and a payload that writes output measures the output as well.
-///
-/// Unbounded: a host that completes the handshake and never answers holds
-/// this for as long as the transport lets it. Every face goes through
-/// [`ping_with_timeout`] or [`ping_all`], which bound it.
+/// Runs `true` so the result measures the round trip alone. This helper has no
+/// timeout; callers should use [`ping_with_timeout`] or [`ping_all`].
 ///
 /// # Errors
 ///
@@ -1336,13 +1268,10 @@ pub async fn ping(
 
 /// [`ping`], giving up after `timeout`.
 ///
-/// The bound the CLI always had and the other faces lost: the contact
-/// `connect_timeout`, applied to the whole exchange. A host that took longer
-/// is reported as having given no answer within the bound, and — unlike a
-/// command timeout, which is refused a retry because the command may be
-/// running — it is retryable: the probe is a literal `true`, so a
-/// second one repeats no work. `Duration::ZERO` means no bound, as
-/// `RunOptions::timeout` reads it.
+/// Applies the contact `connect_timeout` to the full probe. A timeout is
+/// retryable because `true` has no side effects; a command timeout may leave
+/// work running and is not retryable. Zero means no bound, as in
+/// `RunOptions::timeout`.
 ///
 /// # Errors
 ///
@@ -1429,14 +1358,10 @@ async fn probe(
 
 /// One row of a fleet-wide ping.
 ///
-/// The same facts on every face: the host, whether it answered, how long the
-/// round trip took, whether the probe got as far as running, whether asking
-/// again could plausibly succeed, and the sentence for when it did not.
-/// `retryable` is the transport's own classification — a host that was never
-/// reached, or that gave no answer within the bound, is worth another try
-/// because a literal `true` repeats no work; a refused authentication, or a
-/// probe that ran and failed, is not — so a face that offers a retry offers
-/// one on the core's judgement rather than its own.
+/// Records the host, answer, round-trip time, whether the probe ran, retry
+/// classification and any failure message. `retryable` follows transport
+/// classification: unreachable and timed-out probes may be retried, while
+/// authentication refusal or a failed probe may not.
 #[cfg(feature = "system")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PingReport {
@@ -1502,9 +1427,7 @@ impl PingReport {
 
 /// One host's [`PingReport`], bounded by `timeout`.
 ///
-/// [`ping_with_timeout`] rendered as the row every face shows, failure time
-/// included. The single-host HTTP route and the fan-out share it so a row
-/// means the same thing whichever asked.
+/// Result of [`ping_with_timeout`], shared by single-host and fan-out callers.
 #[cfg(feature = "system")]
 pub async fn ping_report(
     transport: &dyn transport::Transport,
@@ -1519,15 +1442,9 @@ pub async fn ping_report(
 /// [`ping`] over every host of `hosts`, at most `max_concurrent` in flight and
 /// each bounded by `timeout`.
 ///
-/// One fan-out for every face: the CLI, the MCP tool, the HTTP route
-/// and the cockpit all call this rather than probing on their own, so a host
-/// reported retryable here is reported retryable everywhere. Rows come back in
-/// the order the hosts were given, whatever order they answered in.
-///
-/// `timeout` is the contact `connect_timeout`, and it is what keeps one host
-/// that accepted the connection and then went silent from holding the whole
-/// answer: without it a fan-out took as long as its slowest host, forever if
-/// that host never spoke. `Duration::ZERO` means no bound.
+/// Probes every host with at most `max_concurrent` requests in flight. Results
+/// preserve host order. `timeout` bounds each full exchange; zero means no
+/// bound.
 #[cfg(feature = "system")]
 pub async fn ping_all(
     transport: &dyn transport::Transport,
@@ -1544,17 +1461,11 @@ pub async fn ping_all(
 
 /// A telemetry sample enriched with the host's measured detached-job support.
 ///
-/// Telemetry and capability facts have different failure meanings. A
-/// capability probe that fails or times out leaves `reachable`, `error` and
-/// `slots` exactly as telemetry reported them; only the additive
-/// `job_support_error` becomes set. Successful probes, including a measured
-/// `Unsupported` result caused by a missing machine identity, are cached by
-/// [`crate::jobs::JobClient`] and become `job_support`.
-///
-/// Capability reads use the same bounded host fan-out as telemetry and preserve
-/// input order. The deadline covers the complete cached read, including a
-/// wait on another caller's per-host cold-probe turnstile. Zero keeps the
-/// documented unbounded behavior.
+/// Adds detached-job support facts without changing telemetry's reachability,
+/// error or slot values. Probe failures set only `job_support_error`; successful
+/// results, including `Unsupported`, are cached by [`crate::jobs::JobClient`].
+/// Reads preserve host order and share telemetry's bounded fan-out. The
+/// deadline includes waits for another caller's cold probe; zero is unbounded.
 #[cfg(feature = "system")]
 pub async fn fleet_samples(
     client: &JobClient<'_>,
@@ -1634,13 +1545,8 @@ impl HostCapacity {
 
 /// Every host's free capacity, read from the hosts themselves.
 ///
-/// The leases are the answer, not the job list: a slot is held by whoever took
-/// it, including another operator, and a face that counts its own non-terminal
-/// jobs instead is answering a different question — one that says a machine is
-/// free while somebody else is using it.
-///
-/// Fanned out, because serially this costs a round trip per host on top of
-/// whatever sweep it filters.
+/// Reads leases rather than inferring capacity from this user's job list, so
+/// jobs started by other operators count. Reads all hosts concurrently.
 #[cfg(feature = "system")]
 pub async fn capacity(
     client: &JobClient<'_>,

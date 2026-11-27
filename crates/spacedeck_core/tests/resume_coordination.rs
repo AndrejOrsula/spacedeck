@@ -341,7 +341,7 @@ impl Gates {
         semaphore
             .acquire()
             .await
-            .expect("test gate remains open")
+            .expect("test semaphore remains open")
             .forget();
     }
 }
@@ -426,7 +426,7 @@ impl Display for GateWaitFailure {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "expected events: {:?}; other events: {:?}",
+            "matched events: {:?}; unrelated events: {:?}",
             self.expected, self.other
         )
     }
@@ -441,7 +441,10 @@ async fn wait_pair(
     let result = time::timeout(PHASE_TIMEOUT, async {
         let mut found = BTreeMap::new();
         while found.len() < 2 {
-            let event = receiver.recv().await.expect("gate event channel open");
+            let event = receiver
+                .recv()
+                .await
+                .expect("coordination event sender remains connected");
             if event.kind == kind {
                 expected.push(event.clone());
                 found.entry(event.client).or_insert(event);
@@ -471,7 +474,10 @@ async fn wait_capacity_matrix(
     let result = time::timeout(PHASE_TIMEOUT, async {
         let mut found = BTreeSet::new();
         while found.len() < hosts.len() * 2 {
-            let event = receiver.recv().await.expect("gate event channel open");
+            let event = receiver
+                .recv()
+                .await
+                .expect("coordination event sender remains connected");
             if event.kind == GateKind::CapacityRead
                 && hosts.iter().any(|host| *host == event.host)
                 && (event.client == 0 || event.client == 1)
@@ -906,7 +912,9 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
 
     let active = wait_pair(&mut events, GateKind::ActivePoll)
         .await
-        .unwrap_or_else(|failure| panic!("actual active-poll gate failed: {failure}"));
+        .unwrap_or_else(|failure| {
+            panic!("timed out waiting for both clients' active-poll events: {failure}")
+        });
     set_of_clients(&active, GateKind::ActivePoll);
     assert!(active.iter().all(|event| {
         event.observation.as_ref().is_some_and(|job| {
@@ -922,7 +930,7 @@ async fn concurrent_coordinated_resumes_share_one_pending_member_and_manifest_ca
             let state_a = task_completion_diagnostic(&mut task_a).await;
             let state_b = task_completion_diagnostic(&mut task_b).await;
             panic!(
-                "actual capacity-read gate failed: {failure}; resume A {state_a}; resume B {state_b}"
+                "timed out waiting for both clients' capacity-read events: {failure}; resume A {state_a}; resume B {state_b}"
             );
         }
     };
@@ -1122,7 +1130,9 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
     });
     let active = wait_pair(&mut events, GateKind::ActivePoll)
         .await
-        .unwrap_or_else(|failure| panic!("original/resume active gate failed: {failure}"));
+        .unwrap_or_else(|failure| {
+            panic!("timed out waiting for active-poll events from both clients: {failure}")
+        });
     set_of_clients(&active, GateKind::ActivePoll);
     assert!(
         active
@@ -1140,7 +1150,7 @@ async fn coordinated_original_drain_and_resume_share_one_member_permit() {
             let original_state = task_completion_diagnostic(&mut original_task).await;
             let resume_state = task_completion_diagnostic(&mut resume_task).await;
             panic!(
-                "original/resume capacity gate failed: {failure}; original {original_state}; resume {resume_state}"
+                "timed out waiting for capacity-read events from both clients: {failure}; original {original_state}; resume {resume_state}"
             );
         }
     };
@@ -1430,7 +1440,9 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
     });
     let active = wait_pair(&mut events, GateKind::ActivePoll)
         .await
-        .unwrap_or_else(|failure| panic!("host-race active gate failed: {failure}"));
+        .unwrap_or_else(|failure| {
+            panic!("timed out waiting for both clients' active-poll events: {failure}")
+        });
     set_of_clients(&active, GateKind::ActivePoll);
     assert!(
         active
@@ -1446,7 +1458,9 @@ async fn different_host_proposals_launch_once_on_the_winning_run_permit_host() {
         Err(failure) => {
             let state_a = task_completion_diagnostic(&mut task_a).await;
             let state_b = task_completion_diagnostic(&mut task_b).await;
-            panic!("host-race capacity gate failed: {failure}; A {state_a}; B {state_b}");
+            panic!(
+                "timed out waiting for both clients' alpha and beta capacity reads: {failure}; A {state_a}; B {state_b}"
+            );
         }
     };
     assert_eq!(
@@ -1709,7 +1723,7 @@ async fn seed_reserved_resume_member(
             let event = events
                 .recv()
                 .await
-                .expect("capacity gate event channel open");
+                .expect("coordination event sender remains connected");
             if event.kind == GateKind::CapacityRead {
                 break event;
             }

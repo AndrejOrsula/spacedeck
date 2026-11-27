@@ -1470,7 +1470,7 @@ fn the_token_refusal_keeps_its_own_words() {
 
 #[test]
 fn a_gateway_failure_is_worth_asking_again_and_a_refusal_is_not() {
-    // The distinction the seam exists to carry: a 502 is the server
+    // The distinction this client preserves: a 502 is the server
     // having failed to reach the fleet, which the next refresh may well
     // find working; a 403 is an answer, and asking again gets the same
     // one.

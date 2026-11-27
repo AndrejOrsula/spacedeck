@@ -13,6 +13,7 @@ import sys
 ARCHIVE_PATTERN = "spacedeck-*.tar.gz"
 CHECKSUM_PATTERN = "spacedeck-*.tar.gz.sha256"
 CHECKSUM_LINE = re.compile(r"([0-9a-f]{64})  (spacedeck-[A-Za-z0-9._-]+\.tar\.gz)\n?\Z")
+RELEASE_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 
 
 class ArtifactError(ValueError):
@@ -27,8 +28,12 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def check_artifacts(directory: Path, expected_count: int = 2) -> int:
+def check_artifacts(
+    directory: Path, expected_count: int = 2, expected_version: str | None = None
+) -> int:
     """Validate the expected archive/checksum pairs and return the pair count."""
+    if expected_count < 1:
+        raise ArtifactError("expected archive count must be positive")
     if not directory.is_dir():
         raise ArtifactError(f"artifact directory does not exist: {directory}")
 
@@ -44,6 +49,17 @@ def check_artifacts(directory: Path, expected_count: int = 2) -> int:
         )
 
     archive_names = {path.name for path in archives}
+    if expected_version is not None:
+        expected_names = {
+            f"spacedeck-{expected_version}-{target}.tar.gz" for target in RELEASE_TARGETS
+        }
+        if archive_names != expected_names:
+            raise ArtifactError(
+                f"unexpected release archive set for {expected_version}: "
+                f"expected {', '.join(sorted(expected_names))}, "
+                f"found {', '.join(sorted(archive_names))}"
+            )
+
     for path in archives + checksums:
         if path.is_symlink() or not path.is_file():
             raise ArtifactError(f"release artifact is not a regular file: {path.name}")
@@ -82,9 +98,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="directory containing release artifacts")
     parser.add_argument("--expected-count", type=int, default=2)
+    parser.add_argument("--version", help="require both release targets for this version")
     args = parser.parse_args(argv)
     try:
-        count = check_artifacts(args.directory, args.expected_count)
+        count = check_artifacts(args.directory, args.expected_count, args.version)
     except ArtifactError as error:
         print(f"release artifact check failed: {error}", file=sys.stderr)
         return 1

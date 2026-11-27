@@ -1092,7 +1092,11 @@ async fn logout_stops_owned_watch_and_clears_control_identity() {
         };
         assert_eq!(stop.operation_id, "watch-operation");
     }
-    assert!(app.borrow().status.contains("watch stop acknowledged"));
+    assert!(
+        app.borrow()
+            .status
+            .contains("Server acknowledged the watch stop.")
+    );
     let mut terminal = Terminal::new(TestBackend::new(110, 20)).unwrap();
     terminal
         .draw(|frame| view::draw(frame, &app.borrow()))
@@ -1104,7 +1108,10 @@ async fn logout_stops_owned_watch_and_clears_control_identity() {
         .iter()
         .map(Cell::symbol)
         .collect();
-    assert!(frame.contains("watch stop acknowledged"), "{frame}");
+    assert!(
+        frame.contains("Server acknowledged the watch stop."),
+        "{frame}"
+    );
     assert!(!frame.contains("browser-watch-control"));
     assert!(frame.contains("watched") && frame.contains("other"));
     assert!(!frame.contains("watching"), "{frame}");
@@ -1131,11 +1138,11 @@ async fn logout_watch_failure_and_gang_detach_remain_truthful() {
         assert!(app.watch_control_id.is_none());
         assert!(app.watch_lifecycle.is_none());
         assert!(app.status.contains(if detached {
-            "jobs remain running"
+            "Jobs remain running."
         } else {
-            "cleanup unconfirmed"
+            "Could not confirm the watch stopped. Check its status."
         }));
-        assert!(!app.status.contains("watch stop acknowledged"));
+        assert!(!app.status.contains("Server acknowledged the watch stop."));
     }
 }
 
@@ -1211,7 +1218,9 @@ async fn watch_cleanup_timeout_drops_credentials_and_late_replies_are_fenced() {
         send.is_canceled(),
         "timed-out cleanup must drop the authenticated operation"
     );
-    assert!(app.borrow().status.contains("cleanup unconfirmed"));
+    assert!(app.borrow().status.contains(
+        "Could not confirm the watch stopped. Check its status. Heartbeats can keep it active."
+    ));
 
     let (send, receive) = oneshot::channel();
     *source.stop_release.borrow_mut() = Some(receive);

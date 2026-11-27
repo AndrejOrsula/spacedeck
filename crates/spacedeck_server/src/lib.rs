@@ -1,19 +1,15 @@
-//! MCP over stdio and the HTTP API used by the web cockpit.
-//!
-//! These adapters use [`spacedeck::jobs::JobClient`] and shared core types.
+//! MCP over stdio and the HTTP API used by the browser cockpit. Both use
+//! [`spacedeck::jobs::JobClient`] and the shared core types.
 //!
 //! # Safety rules
 //!
-//! Mutating tools return a plan and one-shot token unless given one; the CLI
-//! shares the [`spacedeck::plan`] check.
+//! Tools use inventory hosts and honor the configured `max_concurrent` limit.
+//! Small mutations can run immediately under `limits.autoconfirm_max_hosts`.
+//! When [`spacedeck::plan`] requires approval, confirm the request with its
+//! one-shot plan token.
 //!
-//! Tools operate only on inventory hosts; there is no unsafe-host bypass.
-//!
-//! A request may lower configured `max_concurrent`, never raise it.
-//!
-//! Interactive watches use the bounded [`crate::watch`] registry. Sync and
-//! gang starts use shared approval; heartbeat, status and stop use the caller's
-//! private control identity.
+//! The bounded [`crate::watch`] registry tracks sync and gang watches. Control
+//! requests use the caller's private watch identity.
 
 pub mod answers;
 #[cfg(feature = "http")]

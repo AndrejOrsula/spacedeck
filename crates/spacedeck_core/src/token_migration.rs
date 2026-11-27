@@ -177,19 +177,13 @@ pub enum LegacyScanError {
     },
 }
 
-/// Scans all explicitly declared legacy authorities.
+/// Scans the complete, explicitly supplied legacy authority inventory in order.
 ///
-/// `authorities` must be the complete old authority inventory. It is consumed
-/// in the supplied order and never resolved through a host set or placement.
-/// `namespace` is an explicit migration input for the old claims; no namespace
-/// is inferred from inventory order or generated after an outage.
-///
-/// Each target receives one capability probe followed by one encoded,
-/// read-only directory scan. The target must report the measured `python3`
-/// capability; its lazy `os.scandir` walk keeps directory enumeration bounded.
-/// An authority whose token root is absent is an error, while an existing empty
-/// root produces valid empty evidence. A successful return can be passed directly to
-/// [`crate::token::plan_legacy_migration_from_scan`].
+/// `namespace` is an explicit migration input; neither value is inferred from
+/// placement. Each target is probed, then receives a bounded, read-only
+/// `python3` directory scan.
+/// Missing token roots are errors; existing empty roots produce empty evidence.
+/// Pass successful results to [`crate::token::plan_legacy_migration_from_scan`].
 ///
 /// # Errors
 ///

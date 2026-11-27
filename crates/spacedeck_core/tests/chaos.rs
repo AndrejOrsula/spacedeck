@@ -133,8 +133,8 @@ struct Truncating {
 }
 
 /// A transport that returns one fixed poll outcome after the capability
-/// probe. It exercises the client-side exit-status gate without depending on
-/// a target shell or on the launch writer's process markers.
+/// probe. It checks that the client rejects a poll without an exit status,
+/// without depending on a target shell or the launch writer's process markers.
 struct FixedPollOutcome {
     inner: LocalTransport,
     calls: AtomicUsize,
@@ -750,7 +750,7 @@ async fn a_complete_uncertain_poll_keeps_healthy_rows_and_job_occupancy() {
 }
 
 #[tokio::test]
-async fn poll_exit_and_framing_gates_reject_incomplete_or_inconsistent_answers() {
+async fn poll_rejects_incomplete_or_inconsistent_exit_status_and_framing() {
     let fixture = Fixture::new("poll-gates", 1);
     let cases = [
         (None, "boot_id\tboot\npoll_complete\t0\n", false),
@@ -887,8 +887,7 @@ async fn a_host_without_setsid_wait_still_reports_a_real_exit_code() {
 
     let client = JobClient::new(&transport);
 
-    // The gate is real: a degraded host is refused unless the caller says
-    // otherwise, so reaching the degraded launch path at all takes consent.
+    // Submitting work to a degraded host requires caller consent.
     assert!(
         matches!(
             client

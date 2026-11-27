@@ -4,6 +4,24 @@ use super::{Duration, HostKeyPolicy};
 use crate::job_cmds::CancelArgs;
 use std::{fs, process};
 
+/// First-run guidance precedes the native command listing, which remains
+/// generated from the parser tree.
+#[test]
+fn root_help_puts_a_single_host_path_before_the_command_list() {
+    use clap::CommandFactory as _;
+
+    let help = crate::Cli::command().render_help().to_string();
+    let first_run = help.find("First host").expect("first-run guidance");
+    let usage = help.find("Usage:").expect("native usage");
+    let commands = help.find("Commands:").expect("native command list");
+    assert!(first_run < usage && usage < commands, "{help}");
+    assert!(help.contains("config init --write"), "{help}");
+    assert!(help.contains("ping lab --accept-new"), "{help}");
+    assert!(help.contains("run lab -- uptime"), "{help}");
+    assert!(help.contains("--json"), "{help}");
+    assert!(help.contains("completions"), "{help}");
+}
+
 /// The `--json` failure envelope carries `retryable` exactly as the error
 /// recorded it, and omits the key when the failure did not say.
 #[test]

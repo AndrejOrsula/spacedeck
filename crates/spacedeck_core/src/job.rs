@@ -1,14 +1,12 @@
-//! Job identity, state, and the target-side layout that records both.
+//! Job identity, lifecycle state, and target-side records.
 //!
-//! A job is a detached process on one target host with a paper trail that does
-//! not depend on the client that started it. Everything in this module is about
-//! that paper trail: what it is called, where it lives, what states it can be
-//! in, and how a reader decides that a job which *claims* to be running is not.
+//! A job is a detached process on one target host. Its records persist
+//! independently of the client that started it. This module defines job
+//! identity, storage paths, lifecycle states, and checks for stale state.
 //!
-//! The types here are deliberately free of the `system` feature. A browser
-//! frontend renders job states it received over HTTP; it never mints an id and
-//! never reads `/proc`. Only [`JobId::mint`] needs an operating system, and it
-//! is the one gated item.
+//! Most types do not require the `system` feature, so browser frontends can
+//! render job states received over HTTP without minting IDs or reading
+//! `/proc`. Only [`JobId::mint`] needs operating system access.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,20 +40,10 @@ pub const ACTIVE_DIR: &str = "active";
 /// manifest run. Legacy jobs retain [`crate::contract::SCHEMA`].
 pub const JOB_META_V2_SCHEMA: &str = "spacedeck/job-v2";
 
-/// Version of the target-side lifecycle protocol introduced with the
-/// launch-owned controller.
-///
-/// This is separate from [`crate::contract::SCHEMA`].  The latter describes
-/// public JSON and metadata fields; this value gates mutating shell scripts so
-/// an older record is never interpreted as if it carried a safe controller.
-///
-/// It is also separate from [`LIFECYCLE_EVENT_SCHEMA`]: this constant names
-/// the *record* protocol written to the `lifecycle_version` file, and is what
-/// a cancel script checks before it trusts the controller; the event schema
-/// names the shape of one line of `events.jsonl`, the diagnostic journal a
-/// reader tolerates rather than gates on.  The two moved independently
-/// (the record protocol is at v2, the event line still at v1) and neither
-/// implies the other.
+/// Version of the launch-owned lifecycle record protocol. This is distinct
+/// from [`crate::contract::SCHEMA`] (public JSON and metadata) and
+/// [`LIFECYCLE_EVENT_SCHEMA`] (journal lines); mutating scripts check it before
+/// trusting a controller. The versions evolve independently.
 pub const LIFECYCLE_PROTOCOL: &str = "spacedeck/lifecycle-v2";
 
 /// The `schema` value every writer of `events.jsonl` puts on a line today.
@@ -225,20 +213,10 @@ impl JobId {
         &self.0
     }
 
-    /// When this id was minted, in milliseconds since the Unix epoch.
-    ///
-    /// A ULID's leading 48 bits *are* that timestamp, so a job's age is
-    /// readable from its name alone. That is worth a method rather than a
-    /// round trip: `jobs` lists a whole fleet from one poll per host, and
-    /// asking each job when it started would cost one read per job — the
-    /// expense the design exists to avoid. It also means a browser, which has no
-    /// host to ask, dates a job exactly as the terminal does.
-    ///
-    /// Returns `None` when the body is not decodable as Crockford base32.
-    /// [`Self::parse`] admits the four letters Crockford excludes (`I`, `L`,
-    /// `O`, `U`) because rejecting a *minted* id would be worse than admitting
-    /// an impossible one, so an id that cannot be decoded is reachable and is
-    /// reported as unknown rather than guessed at.
+    /// Returns the id's ULID timestamp in milliseconds since the Unix epoch,
+    /// without a target read. Returns `None` if its body is not valid Crockford
+    /// base32; [`Self::parse`] accepts `I`, `L`, `O`, and `U`, so such ids are
+    /// reported as unknown rather than assigned a guessed timestamp.
     #[must_use]
     pub fn submitted_at_ms(&self) -> Option<u64> {
         let body = self.0.strip_prefix(JOB_ID_PREFIX)?;
@@ -605,21 +583,9 @@ impl JobMeta {
     }
 }
 
-/// The target-side state root, host-scoped.
-///
-/// The `<machine_id>` component is load-bearing rather than cosmetic. NFS home
-/// directories are normal on lab and university fleets, and without host
-/// scoping a single `slots/` tree would serve every machine that mounts one:
-/// five GPUs collapsing into one leasable slot, while the reconcile pass read
-/// every other host's pgids against the local `/proc` and declared them all
-/// lost on the first tick.
-///
-/// The reference inventory's `lab[01-05]` block was cited as an instance of
-/// this until someone measured it on 2026-08-31 — those machines each have
-/// `$HOME` on their own disk. The design does not rest on that example: the
-/// scoping costs one path component and is the only thing that makes a shared
-/// `$HOME` survivable if one ever appears, which is why `config check` reports
-/// a shared home rather than assuming one.
+/// Host-scoped target state root. The machine-id component prevents
+/// shared home directories from merging slot leases or making reconciliation
+/// inspect another host's process groups against local `/proc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateRoot {
     base: String,
@@ -809,18 +775,11 @@ fn sanitise_component(text: &str) -> String {
     }
 }
 
-/// What a user-authored label (`tag`, `manifest`, `gang`) looks like once it
-/// has been through the poll line, or `None` when nothing is left of it.
-///
-/// The poll script strips tabs, carriage returns and line feeds from each
-/// label so none can forge a field boundary, and the parser trims each field.
-/// Names are not validated, so a manifest called `"sweep "` or `"sweep\t"`
-/// arrives as `sweep`. Anything that compares a poll label with a name it was
-/// given has to put the name through this first, or a job of that manifest
-/// reads as another manifest's — and a resume that skipped it on that
-/// evidence placed its point a second time. Equal labels do not make equal
-/// names: `"sweep "` and `"sweep"` share one, so a match is only a reason to
-/// read `meta.json`, which carries the name verbatim.
+/// User-authored `tag`, `manifest`, or `gang` label as read from a poll line.
+/// Poll framing strips tabs, carriage returns, and newlines, then trims fields;
+/// normalize names before comparing. A match is only a hint to read
+/// `meta.json`, which retains the original name and distinguishes values such
+/// as `"sweep "` and `"sweep"`.
 #[must_use]
 pub fn poll_label(raw: &str) -> Option<String> {
     let stripped: String = raw

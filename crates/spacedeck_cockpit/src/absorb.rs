@@ -22,7 +22,7 @@ use spacedeck_tui::ops::{
 use spacedeck_tui::{App, Effect, PendingPlan, View, adapter, app};
 
 /// A server plan as a person reads it — the safe summary and resolved hosts
-/// every face confirms.
+/// confirmed by both terminal and browser.
 pub(super) fn plan_text<R>(plan: &Plan<R>) -> String {
     app::plan_text_with_jobs(
         &plan.summary,
@@ -256,7 +256,7 @@ fn absorb_detail_answer(app: &mut App, answer: BrowserAnswer) -> Option<BrowserA
     None
 }
 
-/// Applies a session peek answer or surfaces its failure.
+/// Applies a session peek answer or reports its failure.
 fn absorb_peek_answer(
     app: &mut App,
     host: String,
@@ -369,7 +369,7 @@ fn absorb_history(app: &mut App, result: Result<Counted<HistoryRow>, OpsError>) 
     }
 }
 
-/// Applies gated mutation answers, returning unhandled variants.
+/// Applies mutation answers that may need confirmation, returning other variants.
 fn absorb_gated_answer(app: &mut App, answer: BrowserAnswer) -> Option<BrowserAnswer> {
     match answer {
         BrowserAnswer::Cancel { result } => absorb_cancel(app, result),
@@ -765,7 +765,7 @@ fn absorb_watch_heartbeat(app: &mut App, result: Result<WatchHeartbeat, OpsError
     }
 }
 
-/// Applies a watch status answer or surfaces its failure.
+/// Applies a watch status answer or reports its failure.
 fn absorb_watch_status_result(app: &mut App, result: Result<WatchStatus, OpsError>) {
     match result {
         Ok(status) => absorb_watch_status(app, status),
@@ -815,7 +815,7 @@ fn absorb_plan_answer(app: &mut App, answer: BrowserAnswer) {
     }
 }
 
-/// Absorbs what a run came back with, gate included.
+/// Applies a run answer, including any confirmation request.
 ///
 /// Shared by the first call and the confirming one, because they answer with
 /// the same two shapes and a browser that handled only one of them would drop

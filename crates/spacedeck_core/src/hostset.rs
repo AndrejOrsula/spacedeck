@@ -82,20 +82,13 @@ pub enum Allowlist {
     Bypassed,
 }
 
-/// What the command line appends to a [`HostSetError::UnknownHost`] refusal.
-///
-/// Kept beside the error rather than in its message: the override exists on
-/// one face only, and the faces that have none must not advertise it.
-/// A constant rather than a copy in the CLI, so the flag's name is spelled in
-/// one place.
+/// CLI-only hint for [`HostSetError::UnknownHost`]; other faces lack this override.
 pub const UNKNOWN_HOST_OVERRIDE_HINT: &str = "pass --unsafe-any-host to override";
 
 /// Errors produced while resolving a host-set expression.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HostSetError {
-    /// The expression was empty or contained an empty term.
-    ///
-    /// Usually a stray comma. Nothing was executed.
+    /// The expression or one of its terms was empty, often from a stray comma.
     #[error("empty host-set expression")]
     Empty,
     /// A rangeset bracket was never closed.
@@ -112,9 +105,7 @@ pub enum HostSetError {
         /// The pattern it appeared in.
         pattern: String,
     },
-    /// The expression expands to more hosts than the cap allows.
-    ///
-    /// Almost always a typo such as `node[1-100000]`. Nothing was executed.
+    /// The expansion exceeds the cap, often due to a typo such as `node[1-100000]`.
     #[error("host-set pattern {pattern:?} expands to more than {cap} hosts")]
     TooLarge {
         /// The pattern that blew the cap.
@@ -122,10 +113,7 @@ pub enum HostSetError {
         /// The cap that was exceeded.
         cap: usize,
     },
-    /// The pattern has more bracket groups than [`MAX_BRACKET_GROUPS`].
-    ///
-    /// Each group is one level of expansion, so a long run of groups would
-    /// recurse as deep as the pattern is long. Nothing was executed.
+    /// The pattern exceeds [`MAX_BRACKET_GROUPS`]; each group adds an expansion level.
     #[error("host-set pattern {pattern:?} has more than {max} bracket groups")]
     TooManyGroups {
         /// The pattern that has too many groups.
@@ -133,12 +121,7 @@ pub enum HostSetError {
         /// The most groups a pattern may have.
         max: usize,
     },
-    /// A group referenced by the expression is not defined in the inventory.
-    ///
-    /// The known names come with it, and the closest of them when one is
-    /// close. A mistyped `@group` is the same mistake as a mistyped sync
-    /// profile, and that one has always answered with the list — leaving the
-    /// reader to go and find `config sets` themselves was the inconsistency.
+    /// The group is undefined; the error includes known names and the closest match, if any.
     #[error("unknown group {name:?}{hint}{known}")]
     UnknownGroup {
         /// The group name, without its leading `@`.
@@ -148,15 +131,9 @@ pub enum HostSetError {
         /// `; known groups: @a, @b`, or empty when none can be listed.
         known: String,
     },
-    /// A host resolved by the expression is not in the inventory allowlist.
-    ///
-    /// Two different mistakes end here: a typo, which the hint answers, and a
-    /// host that is deliberately outside the inventory. Only the command line
-    /// has an answer to the second — `--unsafe-any-host` — so the message
-    /// does not name it: the MCP and HTTP faces have no override, and an agent
-    /// told to pass a flag its face does not have retries in a loop or asks a
-    /// person to relaunch with a flag that changes nothing. The
-    /// command line appends [`UNKNOWN_HOST_OVERRIDE_HINT`] itself.
+    /// A resolved host is outside the inventory allowlist. The core message
+    /// stays face-neutral; only the CLI appends [`UNKNOWN_HOST_OVERRIDE_HINT`]
+    /// because MCP and HTTP have no such override.
     #[error("host {host:?} is not in the inventory{hint}")]
     UnknownHost {
         /// The host that is not in the inventory.
@@ -164,9 +141,8 @@ pub enum HostSetError {
         /// ` (did you mean "fieldnode"?)`, or empty when nothing is close enough.
         hint: String,
     },
-    /// A host outside the inventory, named under `--unsafe-any-host`, that
-    /// a job path cannot hold as one component, as the inventory
-    /// refuses for its own entries.
+    /// An out-of-inventory host from `--unsafe-any-host` that cannot be a safe
+    /// job-path component (`/`, `.` and `..` are forbidden; ).
     #[error(
         "host {host:?} cannot be used outside the inventory: a job path cannot hold it as one \
          component, because a host name cannot contain '/' or be '.' or '..'"
@@ -175,10 +151,8 @@ pub enum HostSetError {
         /// The host as named.
         host: String,
     },
-    /// A host outside the inventory, named under `--unsafe-any-host`, that
-    /// begins with a dash. Its name becomes its address, and an address
-    /// reaches `ssh` and `rsync` argv, where a leading dash is an option, so
-    /// the inventory refuses such an address for its own entries.
+    /// An out-of-inventory host from `--unsafe-any-host` that starts with `-`;
+    /// SSH and rsync would parse its address as an option.
     #[error(
         "host {host:?} cannot be used outside the inventory: it begins with '-', which ssh and \
          rsync would read as an option"
@@ -187,22 +161,16 @@ pub enum HostSetError {
         /// The host as named.
         host: String,
     },
-    /// The expression parsed but named nothing.
-    ///
-    /// A group with no members, a tag nothing carries, or a difference that
-    /// removed everything it unioned. Nothing was executed.
+    /// A zero-host result is refused: the group or tag is empty, or a
+    /// difference removed every host.
     #[error("{expression} matched no hosts in the inventory")]
     MatchedNothing {
         /// The expression as written, trimmed.
         expression: String,
     },
-    /// The expression resolved to more hosts than `limits.max_hosts_per_op`.
-    ///
-    /// The message is [`crate::exec::ExecError::TooManyHosts`]'s word for
-    /// word, so the blast-radius refusal reads the same whichever layer
-    /// produced it. It is written out rather than formatted from that variant
-    /// because the errors page is generated from these literals; a test
-    /// compares the two strings, so the copy cannot drift silently.
+    /// The expression exceeds `limits.max_hosts_per_op`. Keep this text in
+    /// sync with [`crate::exec::ExecError::TooManyHosts`]; generated error docs
+    /// and a test compare the two messages.
     #[error(
         "{count} hosts exceeds the configured limit of {cap}; lower the host set or raise \
          limits.max_hosts_per_op"
@@ -224,17 +192,11 @@ pub enum HostSetError {
 
 /// The one candidate close enough to `name` to be what was meant, if any.
 ///
-/// Case-insensitive, and a transposition counts as one edit rather than two —
-/// `wrok` is one slip away from `work`, whichever way the fingers went. The
-/// distance allowed grows with the name, one edit for anything up to seven
-/// characters and one more per four after that, so a short name is only ever
-/// one slip away from a suggestion and a long one is never matched to
-/// something unrelated. Ties go to the first candidate in sorted order, so
-/// the answer does not depend on the order the caller listed them in.
-///
-/// Exact matches are not asked about: a caller has already established that
-/// `name` is unknown, so a candidate at distance zero is the same letters in
-/// a different case, and that is exactly the kind of suggestion worth making.
+/// Case-insensitive; adjacent transpositions count as one edit (`wrok` is near
+/// `work`). The limit is `1 + name.len().saturating_sub(4) / 4`: one edit
+/// through seven bytes, then one more per four bytes. Ties choose the first
+/// candidate in sorted order. Case-only matches can suggest the inventory's
+/// spelling when the caller's name is unknown.
 #[must_use]
 pub fn did_you_mean<'a>(
     name: &str,

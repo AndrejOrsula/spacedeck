@@ -1,0 +1,189 @@
+{
+  "schema_version": 1,
+  "packages": [
+    {
+      "name": "beamterm-core",
+      "version": "1.0.0",
+      "notices": [
+        {
+          "file": "beamterm-mit.txt",
+          "sha256": "c469203cd62d051115806e364df6970cce5bee2a6662612b0478f375ec86924a",
+          "source_url": "https://raw.githubusercontent.com/junkdog/beamterm/fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3/LICENSE",
+          "source_revision": "fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3",
+          "source_path": "LICENSE"
+        }
+      ],
+      "crate_repository": "https://github.com/junkdog/beamterm",
+      "crate_revision": "fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3",
+      "crate_path_in_vcs": "beamterm-core"
+    },
+    {
+      "name": "beamterm-data",
+      "version": "1.0.0",
+      "notices": [
+        {
+          "file": "beamterm-mit.txt",
+          "sha256": "c469203cd62d051115806e364df6970cce5bee2a6662612b0478f375ec86924a",
+          "source_url": "https://raw.githubusercontent.com/junkdog/beamterm/fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3/LICENSE",
+          "source_revision": "fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3",
+          "source_path": "LICENSE"
+        }
+      ],
+      "crate_repository": "https://github.com/junkdog/beamterm",
+      "crate_revision": "fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3",
+      "crate_path_in_vcs": "beamterm-data"
+    },
+    {
+      "name": "beamterm-renderer",
+      "version": "1.0.0",
+      "notices": [
+        {
+          "file": "beamterm-mit.txt",
+          "sha256": "c469203cd62d051115806e364df6970cce5bee2a6662612b0478f375ec86924a",
+          "source_url": "https://raw.githubusercontent.com/junkdog/beamterm/fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3/LICENSE",
+          "source_revision": "fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3",
+          "source_path": "LICENSE"
+        }
+      ],
+      "crate_repository": "https://github.com/junkdog/beamterm",
+      "crate_revision": "fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3",
+      "crate_path_in_vcs": "beamterm-renderer"
+    },
+    {
+      "name": "beamterm-unicode",
+      "version": "1.0.0",
+      "notices": [
+        {
+          "file": "beamterm-mit.txt",
+          "sha256": "c469203cd62d051115806e364df6970cce5bee2a6662612b0478f375ec86924a",
+          "source_url": "https://raw.githubusercontent.com/junkdog/beamterm/fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3/LICENSE",
+          "source_revision": "fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3",
+          "source_path": "LICENSE"
+        }
+      ],
+      "crate_repository": "https://github.com/junkdog/beamterm",
+      "crate_revision": "fd8066e840ebf4d7ad26dbfcc0ac5f4b7b34b7e3",
+      "crate_path_in_vcs": "beamterm-unicode"
+    },
+    {
+      "name": "delegate",
+      "version": "0.13.5",
+      "notices": [
+        {
+          "file": "delegate-mit.txt",
+          "sha256": "be7ee8aa49dc586023669a0c600a0536fce6a9f61264a53a67cdd842564ed899",
+          "source_url": "https://raw.githubusercontent.com/kobzol/rust-delegate/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-MIT",
+          "source_revision": "b129d4cbf4cc499eff7743365dcb0fe5d8d2e820",
+          "source_path": "LICENSE-MIT"
+        },
+        {
+          "file": "delegate-apache.txt",
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+          "source_url": "https://raw.githubusercontent.com/kobzol/rust-delegate/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-APACHE",
+          "source_revision": "b129d4cbf4cc499eff7743365dcb0fe5d8d2e820",
+          "source_path": "LICENSE-APACHE"
+        }
+      ],
+      "crate_repository": "https://github.com/kobzol/rust-delegate",
+      "crate_revision": "b129d4cbf4cc499eff7743365dcb0fe5d8d2e820",
+      "crate_path_in_vcs": ""
+    },
+    {
+      "name": "russh",
+      "version": "0.65.4",
+      "notices": [
+        {
+          "file": "russh-apache.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "source_url": "https://raw.githubusercontent.com/warp-tech/russh/4977b1afba8802137ac93f3e2c8bf916c35f437c/LICENSE.txt",
+          "source_revision": "4977b1afba8802137ac93f3e2c8bf916c35f437c",
+          "source_path": "LICENSE.txt"
+        }
+      ],
+      "crate_repository": "https://github.com/warp-tech/russh",
+      "crate_revision": "4977b1afba8802137ac93f3e2c8bf916c35f437c",
+      "crate_path_in_vcs": "russh"
+    },
+    {
+      "name": "russh-cryptovec",
+      "version": "0.62.0",
+      "notices": [
+        {
+          "file": "russh-apache.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "source_url": "https://raw.githubusercontent.com/warp-tech/russh/907c732562c5732aad6c140dba958eafddc41ba0/LICENSE.txt",
+          "source_revision": "907c732562c5732aad6c140dba958eafddc41ba0",
+          "source_path": "LICENSE.txt"
+        }
+      ],
+      "crate_repository": "https://github.com/warp-tech/russh",
+      "crate_revision": "907c732562c5732aad6c140dba958eafddc41ba0",
+      "crate_path_in_vcs": "cryptovec"
+    },
+    {
+      "name": "russh-util",
+      "version": "0.52.0",
+      "notices": [
+        {
+          "file": "russh-apache.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "source_url": "https://raw.githubusercontent.com/warp-tech/russh/3d09c20c52a542ffa327723d3a44cb1edd9b0ca4/LICENSE-2.0.txt",
+          "source_revision": "3d09c20c52a542ffa327723d3a44cb1edd9b0ca4",
+          "source_path": "LICENSE-2.0.txt"
+        }
+      ],
+      "crate_repository": "https://github.com/warp-tech/russh",
+      "crate_revision": "3d09c20c52a542ffa327723d3a44cb1edd9b0ca4",
+      "crate_path_in_vcs": "russh-util",
+      "crate_source_dirty": true
+    },
+    {
+      "name": "rustc-std-workspace-core",
+      "version": "1.0.1",
+      "notices": [
+        {
+          "file": "rust-workspace-mit.txt",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "source_url": "https://raw.githubusercontent.com/rust-lang/rust/82c24eccadc216cac4365ce83ac6a36ef72ff1a3/LICENSE-MIT",
+          "source_revision": "82c24eccadc216cac4365ce83ac6a36ef72ff1a3",
+          "source_path": "LICENSE-MIT"
+        },
+        {
+          "file": "apache-2.0.txt",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "source_url": "https://raw.githubusercontent.com/rust-lang/rust/82c24eccadc216cac4365ce83ac6a36ef72ff1a3/LICENSE-APACHE",
+          "source_revision": "82c24eccadc216cac4365ce83ac6a36ef72ff1a3",
+          "source_path": "LICENSE-APACHE"
+        }
+      ],
+      "crate_repository": "https://github.com/rust-lang/rust",
+      "crate_revision": "82c24eccadc216cac4365ce83ac6a36ef72ff1a3",
+      "crate_path_in_vcs": "src/rustc-std-workspace/rustc-std-workspace-core"
+    },
+    {
+      "name": "ratzilla",
+      "version": "0.3.1",
+      "notices": [
+        {
+          "file": "ratzilla-mit.txt",
+          "sha256": "dca36d538fd0f89fbfd5112808040cba85f7bdb954d6792fcd18f118c8acf556",
+          "source_url": "https://raw.githubusercontent.com/ratatui/ratzilla/5d1bff3a9d503ab875008bb10bd7fa9103053c9b/LICENSE-MIT",
+          "source_revision": "5d1bff3a9d503ab875008bb10bd7fa9103053c9b",
+          "source_path": "LICENSE-MIT",
+          "upstream_sha256": "717e087aacb0cd22dd6ab281a9c2b6b8d2cad70bba4636a3a8f85682402be223",
+          "normalization": "Removed one trailing ASCII space from the upstream copyright line; text otherwise unchanged."
+        },
+        {
+          "file": "apache-2.0.txt",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "source_url": "https://raw.githubusercontent.com/ratatui/ratzilla/5d1bff3a9d503ab875008bb10bd7fa9103053c9b/LICENSE-APACHE",
+          "source_revision": "5d1bff3a9d503ab875008bb10bd7fa9103053c9b",
+          "source_path": "LICENSE-APACHE"
+        }
+      ],
+      "crate_repository": "https://github.com/ratatui/ratzilla",
+      "crate_revision": "5d1bff3a9d503ab875008bb10bd7fa9103053c9b",
+      "crate_path_in_vcs": ""
+    }
+  ]
+}

@@ -1167,35 +1167,18 @@ fn decode_run_catalog_entry(
     Ok(record)
 }
 
-/// Releases every held permit of one run's prune candidates in one sidecar
-/// CAS.
+/// Releases held permits for one run's prune candidates with one sidecar CAS.
 ///
-/// Each member is still checked on its own — exact observation identity, the
-/// target pin, a unique permit pinned to this host and member, and
-/// attributable quiescence evidence through [`RunReleaseEvidence`] — and each
-/// release is still applied through [`RunRecord::release_member`]. What
-/// changes is only how many round trips publish them: the transitions are
-/// staged on one copy of the record and persisted as a single revision, which
-/// [`RunRecord::validate_update_from`] and the target's revision check both
-/// accept because every staged transition is a legal forward step. A run with
-/// many expired members used to cost one authority CAS (plus its flock and
-/// fsyncs) per member.
+/// Validate each member's observation identity, target pin, unique host/member
+/// permit, and attributable quiescence evidence before staging its release.
+/// Persist the valid prefix if a later member cannot be proven, then return
+/// that member's error so the sweep retains the candidate. A CAS conflict
+/// releases nothing. Reread the record, re-poll all members in bounded chunks
+/// with one boot ID, then restage within the three-attempt bound.
 ///
-/// The durable outcome of a failure matches the member-at-a-time loop it
-/// replaces: members are staged in candidate order, the first one that cannot
-/// be proven stops staging, the members before it are still released, and
-/// that member's error is returned so the sweep retains everything. A CAS
-/// conflict releases nothing; it rereads the record, re-polls every member of
-/// the run in the same bounded chunks as candidate polling (one boot ID across
-/// all chunks), and restages all of them from fresh evidence,
-/// within the same three-attempt bound — now per run rather than per member,
-/// so a run under contention gives up sooner and is retried by the next sweep.
-///
-/// The CAS runs under [`RunPinPolicy::SameStore`]: a run pinned to an earlier
-/// transport of the same store is re-pinned to the pin measured now by the
-/// write that releases its permits, and `record` becomes that written record.
-/// No write happens, and so no re-pin, when every
-/// permit is already released.
+/// The CAS uses [`RunPinPolicy::SameStore`]. It re-pins an earlier transport
+/// configuration to the current pin when releasing permits. If all permits
+/// are already released, no write or re-pin is needed.
 async fn release_prune_run_members(
     release: &mut PruneReleaseContext<'_, '_>,
     initial_boot_id: &str,

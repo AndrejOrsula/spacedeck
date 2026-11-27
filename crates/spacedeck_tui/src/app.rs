@@ -1,23 +1,8 @@
-//! Cockpit state, and every transition it can make.
+//! Terminal-independent cockpit state and input transitions.
 //!
-//! Deliberately free of both ratatui and any transport: the state machine is
-//! plain data, so a test can drive it with key presses and assert on what it
-//! became without a terminal or a fleet. Rendering reads this and nothing else.
-//!
-//! # The key grammar
-//!
-//! `q ? / : y r Tab BackTab` and the digits mean the same thing in every view —
-//! *except while a text field has focus*, which is the whole reason focus is
-//! explicit here. The first version of the Run view routed every printable
-//! character into whichever field was selected, so `?`, `/`, `j` and `k` were
-//! silently unavailable on one screen out of five and nothing said so. Now a
-//! field is entered with `i` and left with `Esc`, the status line always says
-//! which state it is in, and the global keys are global exactly when no field
-//! is open.
-//!
-//! `?` is the contract in the other direction: a key that is not in the help
-//! overlay does nothing. Where a letter recurs across views it keeps that
-//! view's sense, and the overlay says which.
+//! Text fields take focus with `i` and release it with `Esc`. Global keys work
+//! only outside a field. `?` documents each view's bindings, and unknown keys
+//! do nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -204,11 +189,7 @@ impl View {
     }
 }
 
-/// Where the cockpit puts something that needs a terminal of its own.
-///
-/// Resolved once at start-up from `tui.open_in` and `$ZELLIJ`, so the state
-/// machine carries a decision rather than an environment lookup — which is what
-/// keeps every binding testable without a multiplexer.
+/// Where a foreground program gets its terminal, resolved at startup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Placement {
     /// Hand this terminal over and take it back on exit.
@@ -220,11 +201,8 @@ pub enum Placement {
     Tab,
     /// A floating zellij pane.
     Floating,
-    /// Replace the cockpit's own pane until the program exits.
-    ///
-    /// For editors, and only for editors: `E` and `e` need a return point, and
-    /// a pane that closes when `$EDITOR` exits is what makes "on return" mean
-    /// something. Outside zellij this behaves as [`Self::Suspend`].
+    /// Replace the cockpit pane until the program exits, then restore it.
+    /// Outside zellij, behaves as [`Self::Suspend`].
     InPlace,
 }
 
@@ -257,10 +235,7 @@ pub enum Effect {
         /// Native names or browser-private NAME=value entries.
         env: Vec<String>,
     },
-    /// Re-send a run the remote face's gate held, with the token it minted.
-    ///
-    /// Raised by a confirmation the operator answered here, so the second call
-    /// carries the approval the first one was asked for.
+    /// Re-send the confirmed run request with its server token.
     ConfirmRun {
         /// The host-set expression, as the held call named it.
         host_set: String,
@@ -270,7 +245,7 @@ pub enum Effect {
         cwd: Option<String>,
         /// Native names or browser-private entries submitted with the held request.
         env: Vec<String>,
-        /// The token the face minted for exactly this call.
+        /// The server's token for exactly this call.
         plan_token: String,
     },
     /// Stop the selected job.
@@ -278,14 +253,7 @@ pub enum Effect {
         /// Which job.
         job: String,
     },
-    /// Hand a terminal to a program, wherever the placement says.
-    ///
-    /// Generalises the original `OpenShell`. The cockpit only *asks*: taking
-    /// the terminal, or asking zellij for a pane, belongs to the event loop,
-    /// which is the only thing holding either — and resolving *what* to run
-    /// belongs there too, because an ssh target comes from the inventory and
-    /// `$EDITOR` comes from the environment, neither of which the state machine
-    /// has or should have.
+    /// Ask the runtime to hand the terminal to a foreground program.
     Exec {
         /// What to open.
         what: ExecTarget,
@@ -435,7 +403,7 @@ impl Debug for RedactedEnvironment<'_> {
     }
 }
 
-/// Debug view of free-form Run input. The face is not part of a selection
+/// Debug view of free-form Run input. This text is not part of a selection
 /// snapshot, so malformed or in-progress text is always masked.
 struct RedactedEnvironmentText<'a>(&'a str);
 
@@ -664,12 +632,7 @@ impl Effect {
     }
 }
 
-/// What the cockpit is asking for a terminal for.
-///
-/// A named intent rather than an argv, so the state machine stays free of the
-/// inventory, the environment and the filesystem — and so a test can assert
-/// that `s` asked for a shell on the host under the cursor without knowing how
-/// this machine spells `ssh`.
+/// Named terminal intent resolved by the runtime using inventory and settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecTarget {
     /// An interactive login on a host.
@@ -683,10 +646,7 @@ pub enum ExecTarget {
         host: String,
         /// The session name.
         session: String,
-        /// The multiplexer the session was listed under, as the sessions view
-        /// spells it (`tmux`, `zellij`). Carried rather than re-discovered: the
-        /// row already knows, and attaching every session with zellij is how
-        /// `a` on a tmux row failed on the target.
+        /// The session's listed multiplexer (`tmux` or `zellij`).
         backend: String,
     },
     /// `$EDITOR` on the configuration file.
@@ -706,11 +666,7 @@ pub enum ExecTarget {
         /// The text itself, as the cockpit has it.
         text: String,
     },
-    /// A selected folded run result, written to a temporary file.
-    ///
-    /// Run output is deliberately separate from a job log. A run may have no
-    /// job id and several hosts may share one folded answer, so reusing the log
-    /// intent would make an editor label and future copy action ambiguous.
+    /// A selected run result written to a temporary file.
     EditOutput {
         /// The folded hosts that produced the answer.
         hosts: String,
@@ -901,11 +857,7 @@ impl RunField {
     }
 }
 
-/// What a text field being edited is for.
-///
-/// One mechanism for `/`, `:` and every typed field, so "the global keys apply
-/// unless a field has focus" is one rule with one implementation rather than a
-/// special case per screen.
+/// Identifies the focused text field, which temporarily owns key input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputKind {
     /// Filter the current table by substring.
@@ -1003,11 +955,7 @@ pub struct SubmitFormIdentity {
     pub drain: bool,
 }
 
-/// The selection a request was started against.
-///
-/// A response can arrive after a cursor move, filter edit or view switch. The
-/// shared native and browser executors use this value to reject such a
-/// response before it can replace state belonging to a newer selection.
+/// Selection captured at request start to reject stale responses.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct SelectionIdentity {
     /// The visible screen.
@@ -1155,11 +1103,7 @@ impl SelectionIdentity {
     }
 }
 
-/// The part of an overlay that belongs in a request identity.
-///
-/// Overlay bodies can contain a large result or detail payload. Request
-/// fencing only needs to know whether the interaction mode changed, so this
-/// compact discriminant avoids copying that payload into every ticket.
+/// Overlay kind used in request identity, without copying its body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverlayKind {
     /// No overlay covers the view.
@@ -1175,11 +1119,7 @@ pub enum OverlayKind {
     Submit,
 }
 
-/// A request class with independent in-flight ownership.
-///
-/// Read refreshes and one user action can overlap. Keeping their ownership by
-/// class prevents an old fleet sweep from clearing an action marker or
-/// replacing a newer detail request.
+/// Request class with independent in-flight ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RequestKind {
     /// Periodic refresh for the visible list.
@@ -1218,7 +1158,7 @@ pub enum RequestCompletion {
     Unchanged,
 }
 
-/// The identity captured when an operation starts.
+/// Request identity and selection snapshot captured at operation start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestTicket {
     /// Monotonic id within one cockpit.
@@ -1242,7 +1182,7 @@ impl RequestTicket {
     }
 }
 
-/// Shared request fences for native and browser executors.
+/// Request fences shared by native and browser executors.
 #[derive(Debug, Default)]
 pub struct RequestState {
     next_id: u64,
@@ -1275,12 +1215,8 @@ impl RequestState {
 }
 
 impl RequestState {
-    /// Records the selection currently visible to the face.
-    ///
-    /// Request starts call this implicitly, but a selection can move while a
-    /// request is waiting and then move back before its answer arrives. The
-    /// generation must remember that trip, or an old answer could look current
-    /// merely because the cursor happens to be back on the same row.
+    /// Records the visible selection for stale-response checks. A generation
+    /// change detects moving away and back before an answer arrives.
     pub fn observe(&mut self, selection: SelectionIdentity) {
         if self.last_selection.as_ref() != Some(&selection) {
             self.selection_generation = self.selection_generation.saturating_add(1);
@@ -1342,11 +1278,7 @@ impl RequestState {
         !self.active.is_empty()
     }
 
-    /// Whether an outstanding request may change something on the fleet.
-    ///
-    /// What quitting has to warn about: leaving while a read is in flight
-    /// loses a read, while leaving during a mutation leaves its outcome
-    /// unknown and its audit entry unwritten.
+    /// Whether an outstanding request may mutate the fleet, for quit warnings.
     #[must_use]
     pub fn mutation_in_flight(&self) -> bool {
         self.active.values().any(|ticket| ticket.mutating)
@@ -1384,9 +1316,7 @@ pub struct ConfirmationMeta {
 
 /// The exact typed request represented by the confirmation on screen.
 ///
-/// A plan token is bound to the request that produced it. Keeping that request
-/// beside the overlay lets either face confirm the canonical request instead of
-/// reconstructing one from display strings after the operator presses `y`.
+/// Canonical request retained with a plan token for confirmation after `y`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingPlan {
     /// A manifest submission waiting for confirmation.
@@ -1403,13 +1333,7 @@ pub enum PendingPlan {
     Watch(WatchStartRequest),
 }
 
-/// Which face the cockpit is running in.
-///
-/// The key grammar is shared, but leaving is not: a terminal has a process to
-/// quit and Ctrl-C to abandon a request, while a browser tab has neither —
-/// closing it leaves and does not stop a request already on the server.
-/// The help overlay and the `q` sentence must say what is true on the
-/// face they are drawn on.
+/// Interface using the shared key grammar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Face {
     /// The terminal cockpit, native or `--remote`.
@@ -1426,12 +1350,7 @@ pub const BROWSER_QUIT: &str = "nothing to quit in a browser tab: close the tab 
 pub const BROWSER_QUIT_IN_FLIGHT: &str = "a request that changes something is still out: \
      its answer will show here; closing the tab does not stop it on the server";
 
-/// A typed plan as a person reads it: the backend's summary and the hosts.
-///
-/// Not the plan's `next_step`: that is the server's instruction to callers
-/// ("call wake again with `plan_token`"), and the overlay a person reads it in
-/// already says `y` goes ahead. One helper for every face, so the terminal,
-/// `tui --remote` and the browser show the same plan.
+/// Human-readable plan summary and resolved hosts for confirmation.
 #[must_use]
 pub fn plan_text(summary: &str, hosts: &[String]) -> String {
     format!(
@@ -1460,11 +1379,7 @@ pub fn plan_text_with_jobs(summary: &str, hosts: &[String], jobs: &[JobPreview])
     text
 }
 
-/// A run's closing status line, as every face writes it.
-///
-/// The CLI's counts, then how many answers folded. Shared by the live stream,
-/// the whole-run path of `tui --remote` and the browser, which used to write
-/// three different sentences for the same outcome.
+/// Shared closing status for terminal and browser run output.
 #[must_use]
 pub fn run_closing_line(summary: &Summary, distinct: usize) -> String {
     let cancelled = if summary.cancelled == 0 {
@@ -1495,13 +1410,7 @@ fn label_hosts(label: &str) -> Vec<String> {
         .collect()
 }
 
-/// Why one host of a run did not answer with an exit code.
-///
-/// Kept beside the folded rows rather than inside [`RunRow`]: the row is the
-/// shape every data source already builds, and what the cockpit needs to add
-/// is a per-host fact the live stream carries — so a host that was
-/// never reached reads as `unreachable` and its reason, not as a run that
-/// printed nothing.
+/// Per-host reason a run produced no exit code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostOutcome {
     /// The outcome class the stream reported.
@@ -1522,10 +1431,7 @@ pub fn status_word(status: contract::HostStatus) -> &'static str {
     }
 }
 
-/// The verbs the `:` line accepts, with the arguments each one takes.
-///
-/// The one list both the unknown-verb refusal and `:help` print, so the
-/// sentence that says what the line accepts cannot drift from the parser.
+/// Verbs and arguments accepted by the `:` line and shown by `:help`.
 pub const COMMAND_VERBS: [(&str, &str); 16] = [
     (
         "run",
@@ -1597,44 +1503,22 @@ struct DrainedLiveEvents {
     closed: bool,
 }
 
-/// Bytes of a followed log the cockpit keeps in memory.
-///
-/// A job's log may be hundreds of MiB before its own cap trims it, and the
-/// line index costs a word per line on top. Past this, the oldest half goes;
-/// the whole log stays on the host for `spacedeck logs`.
+/// Maximum followed-log bytes retained in memory. Older lines are trimmed.
+/// the full log remains available through `spacedeck logs`.
 pub const LOG_RETAINED_BYTES: usize = 8 * 1024 * 1024;
 
-/// A job log's accumulated text, indexed by source line.
-///
-/// The log view is redrawn on every tick whether or not a byte arrived, and
-/// the buffer it draws grows while the job runs, up to [`LOG_RETAINED_BYTES`].
-/// Splitting the whole text into lines on each draw made an idle cockpit's
-/// cost proportional to the log's size: a multi-megabyte log was re-scanned every frame to show
-/// twenty lines of it. Here the line index is extended as bytes are appended,
-/// so a draw reads exactly the lines it shows, and search hits are cached
-/// against the text and the term they were computed for.
-///
-/// The text is private so that nothing can change it behind the index. Lines
-/// mean what [`str::lines`] means — split at `\n`, one `\r` before a `\n`
-/// dropped, no empty line after a final newline — because navigation and
-/// rendering count the same lines, and a test holds the two together.
+/// Accumulated log text with source-line offsets and cached search hits.
+/// Private text keeps the index consistent. Line splitting matches
+/// [`str::lines`], including CRLF handling and no trailing empty line.
 #[derive(Default)]
 pub struct LogBuffer {
     /// The text itself.
     text: String,
     /// Byte offset of every `\n` in `text`, ascending.
     newlines: Vec<usize>,
-    /// Bumped by every change other than an append.
-    ///
-    /// An append only adds lines (and may extend the last one), so cached
-    /// search hits stay valid for everything before it. Anything else —
-    /// clearing for another job or stream, starting over after a trim — makes
-    /// every cached line number meaningless.
+    /// Bumped when replacement or trimming invalidates cached line numbers.
     epoch: u64,
-    /// Search hits, derived lazily by the first draw or navigation that needs
-    /// them. Behind a lock because drawing holds only `&App`; it is never
-    /// contended. A healthy lock reuses cached hits and scans only appended
-    /// text; a poisoned lock bypasses the cache and scans the current buffer.
+    /// Lazily derived search hits. The lock permits drawing through `&App`.
     search: Mutex<SearchCache>,
     /// Lines handed out, by index or by a search scan: the work a draw does.
     #[cfg(test)]
@@ -1682,15 +1566,9 @@ impl LogBuffer {
         self.text.push_str(more);
     }
 
-    /// Once the text outgrows `limit` bytes, drops leading text so that about
-    /// half the limit remains, starting what is left with `marker`.
-    ///
-    /// The cut falls just after a newline when one is in the dropped half, so
-    /// whole lines go. Halving makes the copy amortised: the next trim waits
-    /// for another half-limit of appends. Returns how many source lines ended
-    /// in the dropped text, so a caller can move a line cursor to the line it
-    /// pointed at, or `None` when nothing changed. `marker` must be one line
-    /// ending in `\n`.
+    /// Trims leading text above `limit`, retaining about half and prefixing `marker`.
+    /// Cuts at a newline when possible. Returns the removed source-line count.
+    /// `marker` must be one line ending in `\n`.
     pub fn trim_front(&mut self, limit: usize, marker: &str) -> Option<usize> {
         if self.text.len() <= limit {
             return None;
@@ -1750,12 +1628,8 @@ impl LogBuffer {
         Some(line)
     }
 
-    /// Calls `with` on the ascending indices of the lines containing `term`,
-    /// case-insensitively.
-    ///
-    /// Only text appended since the last call is scanned, and nothing at all
-    /// when the text and term are unchanged, so an idle redraw of a searched
-    /// log costs what the visible lines cost.
+    /// Calls `with` for ascending matching line indices, case-insensitively.
+    /// Reuses cached hits and scans only text appended since the last call.
     pub fn with_matches<R>(&self, term: &str, with: impl FnOnce(&[usize]) -> R) -> R {
         let Ok(mut cache) = self.search.lock() else {
             let needle = term.to_lowercase();
@@ -1901,11 +1775,7 @@ pub struct App {
     pub free_slots: BTreeMap<String, CapacityRow>,
     /// Whether the fleet table shows the free-slots column.
     pub show_free: bool,
-    /// How many of each host's cards the ring saw idle, once it has answered.
-    ///
-    /// A mark beside the trend rather than a column of its own: what an
-    /// operator wants at a glance is "is there anything free here", and the
-    /// count answers it in one character's width.
+    /// Idle GPU count per host from the latest ring sample.
     pub idle_gpus: BTreeMap<String, usize>,
     /// Whether the fleet table shows only hosts with GPUs.
     pub gpus_only: bool,
@@ -1916,15 +1786,8 @@ pub struct App {
     /// The cursor always remains indexed by concrete hosts, so folding is a
     /// presentation choice and never changes which host an action targets.
     pub fleet_unfolded: bool,
-    /// The wall clock, in milliseconds since the Unix epoch, as the face
-    /// driving this app last knew it.
-    ///
-    /// Supplied rather than read here: a job id carries the moment it was
-    /// minted, so dating the job table needs only a `now` — and this crate
-    /// compiles for `wasm32-unknown-unknown`, where reading the clock through
-    /// [`std::time::SystemTime::now`] panics. `None` means no face has said,
-    /// and the age column renders a dash rather than a number measured from
-    /// the epoch.
+    /// Last supplied wall clock in Unix milliseconds. Injected because
+    /// `SystemTime::now` is unavailable on `wasm32-unknown-unknown`.
     pub now_ms: Option<u64>,
     /// The last job table.
     pub jobs: Vec<JobRow>,
@@ -2081,7 +1944,7 @@ pub struct App {
     ///
     /// A one-shot, because the obvious shortcut is not one: raising
     /// `autoconfirm_max_hosts` to the count that was just approved would make
-    /// every *later* run of that width skip the gate for the rest of the
+    /// every *later* run of that width skip the width check for the rest of the
     /// session, which is the rail quietly removing itself after being used
     /// once. This is consumed by the effect it was set for and nothing else.
     pub confirmed: bool,
@@ -2102,7 +1965,7 @@ pub struct App {
     /// Whether the submit flow asks the backend to drain to completion.
     ///
     /// The existing `FleetOps` compatibility method has no drain argument;
-    /// the field keeps the user's choice visible until the typed backend seam
+    /// the field keeps the user's choice visible until the typed backend interface
     /// carries it. The executor must not claim that a non supporting backend
     /// drained anything.
     pub submit_drain: bool,
@@ -2139,7 +2002,7 @@ pub struct App {
     live_ticket: Option<RequestTicket>,
     /// Set when the cockpit should exit.
     pub quit: bool,
-    /// The face this cockpit is drawn on; set once by the face at start.
+    /// The interface this cockpit uses; set once at startup.
     pub face: Face,
     /// Set by a `q` pressed while a mutation was in flight, so that a second
     /// `q` is what leaves.
@@ -2149,7 +2012,7 @@ pub struct App {
     /// abandonment sentence exists for.
     pub quit_armed: bool,
     /// Whether the quit that ended the cockpit abandoned a mutation, so the
-    /// face can repeat the warning where it survives the closed screen.
+    /// interface can repeat the warning after the screen closes.
     pub quit_abandoned: bool,
     /// The last failure, kept on the status line until the next key press.
     ///
@@ -2267,10 +2130,10 @@ impl Debug for App {
 /// The status line for a jobs listing.
 ///
 /// Says how much of the fleet the numbers cover. "3 job(s), 1 active" over a
-/// fleet with two hosts down is not the whole truth, and the cockpit is the
-/// face least able to show the omission any other way: the CLI prints an
-/// `unreachable` summary and the HTTP API carries the count, so the count has
-/// to reach the one line an operator reads.
+/// fleet with two hosts down is not the whole truth. The cockpit has only this
+/// line to show the omission, while the CLI prints an `unreachable` summary
+/// and the HTTP API carries the count. The count has to reach the one line an
+/// operator reads.
 #[must_use]
 pub fn jobs_summary(listing: &Listing<JobRow>) -> String {
     let active = listing
@@ -3047,7 +2910,7 @@ impl App {
                 if self.gpus_only {
                     "GPU hosts only"
                 } else {
-                    "every host"
+                    "All hosts"
                 }
                 .clone_into(&mut self.status);
                 Effect::None
@@ -3083,7 +2946,7 @@ impl App {
             Key::Char('W') => match self.selected_host().map(|h| h.host.clone()) {
                 Some(host) => {
                     self.pending_plan = None;
-                    self.status = format!("asking for a wake plan for {host}");
+                    self.status = format!("Requesting a wake plan for {host}");
                     Effect::Wake { host }
                 }
                 None => Effect::None,
@@ -3133,7 +2996,7 @@ impl App {
                     {
                         return Effect::WatchStop;
                     }
-                    "another watch is active; stop it before watching this gang"
+                    "Another watch is active. Stop it before watching this gang."
                         .clone_into(&mut self.status);
                     return Effect::None;
                 }
@@ -3160,9 +3023,9 @@ impl App {
                 self.jobs_all = !self.jobs_all;
                 self.clamp_cursors();
                 if self.jobs_all {
-                    "every job, finished ones included"
+                    "Showing all jobs, including finished jobs"
                 } else {
-                    "active jobs only"
+                    "Showing active jobs only"
                 }
                 .clone_into(&mut self.status);
                 Effect::RefreshJobs
@@ -3195,16 +3058,15 @@ impl App {
     /// preserving the selected row's immutable target through confirmation.
     fn resume_selected_job(&mut self) -> Effect {
         let Some(job) = self.selected_job() else {
-            "select a job with a manifest before resuming it".clone_into(&mut self.status);
+            "Select a job with a manifest before resuming it.".clone_into(&mut self.status);
             return Effect::None;
         };
         let Some(manifest) = job.manifest.clone() else {
-            "this job names no manifest, so there is nothing to resume"
-                .clone_into(&mut self.status);
+            "This job has no manifest to resume.".clone_into(&mut self.status);
             return Effect::None;
         };
         let Some(run_id) = job.run_id.clone() else {
-            "selected job has no coordinated run ID; choose a coordinated run explicitly before resuming"
+            "This job has no coordinated run ID. Choose one explicitly before resuming."
                 .clone_into(&mut self.status);
             return Effect::None;
         };
@@ -3511,7 +3373,7 @@ impl App {
                             if session.exited {
                                 "attach      unavailable: session has exited".to_owned()
                             } else {
-                                "attach      a opens the native terminal seam".to_owned()
+                                "attach      a opens a terminal session".to_owned()
                             },
                         ],
                     };
@@ -3538,7 +3400,7 @@ impl App {
             Key::Char('w') => {
                 self.repeek = !self.repeek;
                 if self.repeek {
-                    "re-peeking on the refresh interval"
+                    "Refreshing this session on the refresh interval"
                 } else {
                     "paused"
                 }
@@ -3607,7 +3469,7 @@ impl App {
         if self.confirmation_expired() {
             let revoke = self.take_confirmation_plan_revoke();
             self.clear_confirmation();
-            "confirmation expired — request a fresh plan".clone_into(&mut self.status);
+            "Confirmation expired. Request a fresh plan.".clone_into(&mut self.status);
             return revoke;
         }
         match &self.overlay {
@@ -3782,9 +3644,9 @@ impl App {
                 self.submit_token.clear();
                 let revoke = self.invalidate_submit_plan();
                 if self.submit_text_mode {
-                    "inline manifest mode; i to edit TOML"
+                    "Inline manifest mode. Press i to edit TOML."
                 } else {
-                    "file manifest mode; choose a configured file"
+                    "File manifest mode. Choose a configured file."
                 }
                 .clone_into(&mut self.status);
                 Some(revoke)
@@ -3793,9 +3655,9 @@ impl App {
                 self.submit_drain = !self.submit_drain;
                 let revoke = self.invalidate_submit_plan();
                 if self.submit_drain {
-                    "submit drain enabled; backend must keep the operation attached"
+                    "Submit drain enabled. The backend must keep the operation attached."
                 } else {
-                    "submit drain disabled"
+                    "Submit drain disabled."
                 }
                 .clone_into(&mut self.status);
                 Some(revoke)
@@ -3851,13 +3713,13 @@ impl App {
     fn submit_effect(&mut self, mode: SubmitMode) -> Effect {
         let manifest = if self.submit_text_mode {
             if self.submit_text.trim().is_empty() {
-                "inline manifest is empty — i to edit it".clone_into(&mut self.status);
+                "The inline manifest is empty. Press i to edit it.".clone_into(&mut self.status);
                 return Effect::None;
             }
             self.submit_text.clone()
         } else {
             let Some(manifest) = self.manifests.get(self.manifest_cursor).cloned() else {
-                "no manifest selected".clone_into(&mut self.status);
+                "No manifest selected.".clone_into(&mut self.status);
                 return Effect::None;
             };
             manifest
@@ -4470,8 +4332,8 @@ impl App {
     /// Turns a `:` line into the effect its CLI twin would produce.
     ///
     /// A function on the parsed argv rather than a shell-out, so the test that
-    /// asserts the two faces agree is a test on this and needs no fleet. The
-    /// verbs here are exactly the ones the seam has a method for; anything else
+    /// asserts the terminal and browser agree is a test on this and needs no fleet. The
+    /// verbs here are exactly the ones `FleetOps` supports; anything else
     /// is refused by name rather than silently ignored, because a command line
     /// that accepts a word and does nothing is worse than one that does not
     /// accept it.
@@ -4603,7 +4465,7 @@ impl App {
         Self::positional(argv).map_or(Effect::RefreshFleet, |host| Effect::Ping { host })
     }
 
-    /// Parses a job lookup or a confirmation-gated cancellation.
+    /// Parses a job lookup or a cancellation that needs confirmation.
     fn parse_job_command(verb: &str, argv: &[String]) -> Result<Effect, String> {
         let Some(job) = Self::positional(argv) else {
             return Err(if verb == "job" {
@@ -4765,7 +4627,7 @@ impl App {
                 if self.log_job.is_some() {
                     Effect::FetchLogs
                 } else {
-                    "no job selected — pick one on the Jobs tab and press Enter"
+                    "No job selected. Pick one on the Jobs tab and press Enter."
                         .clone_into(&mut self.status);
                     Effect::None
                 }
@@ -4788,7 +4650,7 @@ impl App {
                     .map(ToOwned::to_owned)
                     .collect();
                 if command.is_empty() {
-                    "type a command first — i opens the field".clone_into(&mut self.status);
+                    "Type a command first. Press i to edit the field.".clone_into(&mut self.status);
                     return Effect::None;
                 }
                 let hosts = self.run_hosts.clone();
@@ -4887,8 +4749,8 @@ impl App {
     /// Wraps a run in a confirmation when it would touch more hosts than the
     /// autoconfirm limit allows.
     ///
-    /// This is the cockpit joining the safety rail the CLI and the
-    /// MCP face already share. `resolved` is filled in by the event loop when
+    /// This applies the safety rule already shared by the CLI and
+    /// MCP. `resolved` is filled in by the event loop when
     /// the backend can resolve without a round trip; when it cannot, the plan
     /// names the expression, which is still a plan.
     fn plan_run(&mut self, host_set: String, command: Vec<String>) -> Effect {
@@ -5024,69 +4886,14 @@ impl App {
         }
     }
 
-    /// Every binding the current view accepts, for the help overlay.
-    ///
-    /// The single source for both the overlay and the test that asserts the
-    /// overlay is complete. A key that is not here does nothing, and that is
-    /// the contract `?` exists to state.
-    // One table, top to bottom, because a reader checking it against `on_key`
-    // wants it in one place; splitting it per view would scatter the contract.
+    /// Bindings shown by the help overlay and checked for completeness.
     #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn bindings(&self) -> Vec<(&'static str, &'static str)> {
-        // A row with an empty key is a section heading.
-        let mut out = vec![
-            ("1-7 / tab", "switch view"),
-            ("shift-tab", "previous view"),
-            (
-                "j k / up down",
-                if self.view == View::Logs {
-                    "scroll log (pauses follow)"
-                } else {
-                    "move the cursor"
-                },
-            ),
-            (
-                "r",
-                match self.view {
-                    View::Fleet => "refresh fleet",
-                    View::Jobs => "refresh jobs",
-                    View::Logs => "refresh log",
-                    View::Run => "refresh command history",
-                    View::Sync => "refresh watch status",
-                    View::Sessions => "refresh sessions",
-                    View::Config => "refresh plans and inventory",
-                },
-            ),
-        ];
-        match self.view {
-            View::Fleet | View::Jobs | View::Sessions => {
-                out.push(("/", "filter this table"));
-            }
-            View::Logs => out.push(("/", "search within the log")),
-            View::Run | View::Sync | View::Config => {}
-        }
-        out.extend([
-            ("esc", "clear filter / leave field; never quits"),
-            (":", "run cockpit verb (:help lists verbs)"),
-            (
-                "y",
-                if self.view == View::Run {
-                    "copy the selected output"
-                } else {
-                    "copy selected row ID"
-                },
-            ),
-            ("?", "this overlay"),
-        ]);
-        match self.face {
-            Face::Terminal => out.extend([
-                ("q", "quit; confirm if an action runs"),
-                ("ctrl-c", "abandon action; quit when idle"),
-            ]),
-            Face::Browser => out.push(("q", "close tab to leave; request keeps running")),
-        }
-        out.extend(match self.view {
+        // Put the controls for the selected view first: they are the most
+        // useful rows when the overlay opens on a short screen. A row with an
+        // empty key is a section heading.
+        let mut out = match self.view {
             View::Fleet => vec![
                 ("", "Fleet"),
                 ("enter", "host detail: capabilities, GPUs, jobs"),
@@ -5104,24 +4911,14 @@ impl App {
             View::Jobs => vec![
                 ("", "Jobs"),
                 ("enter", "open job log"),
-                ("d", "job detail, including result_line"),
+                ("d", "job details, including result_line"),
                 ("c", "cancel job: confirm first"),
-                ("w", "start/stop selected gang watch"),
+                ("w", "toggle selected gang watch"),
                 ("R", "resume job manifest"),
                 ("a", "show finished jobs"),
                 ("m", "group jobs by manifest"),
                 ("L", "fleet work cost ledger"),
-                ("n", "submit manifest"),
-                ("", "in the submit modal"),
-                ("j k", "select manifest file"),
-                ("m", "file / inline TOML"),
-                ("i", "edit TOML: enter newline, esc done"),
-                ("t", "edit idempotency token"),
-                ("d", "toggle drain"),
-                ("e", "edit manifest file"),
-                ("p", "preview plan"),
-                ("enter", "queue after plan"),
-                ("esc / q", "close modal"),
+                ("n", "submit a manifest"),
             ],
             View::Logs => vec![
                 ("", "Logs"),
@@ -5129,8 +4926,8 @@ impl App {
                 ("e", "stdout / stderr"),
                 ("n / N", "next / previous search match"),
                 ("g / G", "log start / end"),
-                ("Y", "copy remote log path, if available"),
-                ("E", "open log in $EDITOR"),
+                ("Y", "copy the remote log path, when available"),
+                ("E", "open the log in $EDITOR"),
             ],
             View::Run => vec![
                 ("", "Run"),
@@ -5166,12 +4963,78 @@ impl App {
                 ("e", "edit config.toml"),
                 ("d", "check this machine"),
             ],
-        });
+        };
+        out.extend([
+            ("", "Every view"),
+            ("1-7 / tab", "switch view"),
+            (":", "enter command (:help)"),
+            ("?", "show help"),
+            ("shift-tab", "previous view"),
+            (
+                "j k / up down",
+                if self.view == View::Logs {
+                    "scroll the log (pauses follow)"
+                } else {
+                    "move the cursor"
+                },
+            ),
+            (
+                "r",
+                match self.view {
+                    View::Fleet => "refresh fleet",
+                    View::Jobs => "refresh jobs",
+                    View::Logs => "refresh log",
+                    View::Run => "refresh command history",
+                    View::Sync => "refresh watch status",
+                    View::Sessions => "refresh sessions",
+                    View::Config => "refresh plans and inventory",
+                },
+            ),
+        ]);
+        match self.view {
+            View::Fleet | View::Jobs | View::Sessions => {
+                out.push(("/", "filter table"));
+            }
+            View::Logs => out.push(("/", "search log")),
+            View::Run | View::Sync | View::Config => {}
+        }
+        out.extend([
+            ("esc", "clear filter or leave field (stays open)"),
+            (
+                "y",
+                if self.view == View::Run {
+                    "copy selected output"
+                } else {
+                    "copy selected ID"
+                },
+            ),
+        ]);
+        match self.face {
+            Face::Terminal => out.extend([
+                ("q", "quit (press twice if busy)"),
+                ("ctrl-c", "abandon action; quit when idle"),
+            ]),
+            Face::Browser => out.push(("q", "close tab to leave (request continues)")),
+        }
+        if self.view == View::Jobs {
+            out.extend([
+                ("", "in the submit modal"),
+                ("j k", "select manifest file"),
+                ("m", "file / inline TOML"),
+                ("i", "edit TOML: enter newline, esc done"),
+                ("t", "edit idempotency token"),
+                ("d", "toggle drain"),
+                ("e", "edit manifest file"),
+                ("p", "preview plan"),
+                ("enter", "queue after plan"),
+                ("esc / q", "close modal"),
+            ]);
+        }
         out.extend([
             ("", "in a confirmation"),
             ("y", "approve plan"),
-            ("j k / u d", "scroll / page plan"),
-            ("other keys", "cancel request"),
+            ("j k / u d", "scroll / page the plan"),
+            ("other keys", "cancel"),
             ("", "in this overlay"),
             ("j k / u d", "scroll / page"),
             ("other keys", "close"),
@@ -5795,7 +5658,7 @@ impl App {
             .as_deref()
             .filter(|error| !error.trim().is_empty())
         {
-            body.push(format!("liveness error {error}"));
+            body.push(format!("could not tell if it is running ({error})"));
         }
         // The ecosystem's result convention, and until now reachable only
         // through `job --json`.

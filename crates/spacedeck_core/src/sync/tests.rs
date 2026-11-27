@@ -27,6 +27,10 @@ use std::time;
 #[cfg(feature = "system")]
 use std::time::SystemTime;
 
+fn validate_profile_text(source: &str) -> Result<(), SyncError> {
+    toml::from_str::<SyncProfile>(source).unwrap().validate("p")
+}
+
 #[cfg(feature = "system")]
 fn outcome(exit: i32, stderr: &str) -> TransferOutcome {
     TransferOutcome {
@@ -305,6 +309,18 @@ fn stub_rsync(code: i32, writes: bool) -> Vec<String> {
 }
 
 #[cfg(feature = "system")]
+fn local_transfer(host: &str, destination: &Path, argv: Vec<String>) -> Transfer {
+    Transfer {
+        host: host.to_owned(),
+        argv,
+        destination: destination.display().to_string(),
+        destination_is_remote: false,
+        mkpath: false,
+        local: None,
+    }
+}
+
+#[cfg(feature = "system")]
 fn scratch(name: &str) -> PathBuf {
     let dir = spacedeck_test_support::scratch_root().join(format!(
         "spacedeck-sync-{}-{}-{name}",
@@ -331,14 +347,7 @@ async fn a_pull_creates_its_destination_and_verifies_what_landed() {
     let mut argv = stub_rsync(0, true);
     argv.push(destination.display().to_string());
 
-    let transfer = Transfer {
-        host: "edge".to_owned(),
-        argv,
-        destination: destination.display().to_string(),
-        destination_is_remote: false,
-        mkpath: false,
-        local: None,
-    };
+    let transfer = local_transfer("edge", &destination, argv);
     let outcome = super::execute(&transfer, &stub_rsync(0, false))
         .await
         .unwrap();
@@ -360,14 +369,7 @@ async fn a_failed_pull_takes_back_the_directory_it_created() {
     let mut argv = stub_rsync(30, false);
     argv.push(destination.display().to_string());
 
-    let transfer = Transfer {
-        host: "nova".to_owned(),
-        argv,
-        destination: destination.display().to_string(),
-        destination_is_remote: false,
-        mkpath: false,
-        local: None,
-    };
+    let transfer = local_transfer("nova", &destination, argv);
     let outcome = super::execute(&transfer, &[]).await.unwrap();
     assert_eq!(outcome.exit, 30);
     assert!(!outcome.ok());
@@ -390,14 +392,7 @@ async fn a_destination_that_was_already_there_is_not_ours_to_remove() {
     let mut argv = stub_rsync(23, false);
     argv.push(destination.display().to_string());
 
-    let transfer = Transfer {
-        host: "nova".to_owned(),
-        argv,
-        destination: destination.display().to_string(),
-        destination_is_remote: false,
-        mkpath: false,
-        local: None,
-    };
+    let transfer = local_transfer("nova", &destination, argv);
     let outcome = super::execute(&transfer, &[]).await.unwrap();
     assert!(!outcome.ok());
     assert!(
@@ -419,14 +414,7 @@ async fn a_failed_transfer_is_not_verified() {
     // A verify hook that would show up in the outcome if it ran at all.
     let verify = stub_rsync(7, false);
 
-    let transfer = Transfer {
-        host: "nova".to_owned(),
-        argv,
-        destination: destination.display().to_string(),
-        destination_is_remote: false,
-        mkpath: false,
-        local: None,
-    };
+    let transfer = local_transfer("nova", &destination, argv);
     let outcome = super::execute(&transfer, &verify).await.unwrap();
     assert_eq!(outcome.verify_exit, None);
     fs::remove_dir_all(&dir).ok();
@@ -1023,21 +1011,17 @@ to = "edge:~/runs/2026-01-01T00:00:00"
 }
 
 #[test]
-fn a_push_without_sources_is_refused() {
-    let profile: SyncProfile = toml::from_str(
-        r#"
-direction = "push"
-to = "@queues:~/ws"
-"#,
-    )
-    .unwrap();
-    assert!(matches!(
-        profile.validate("p"),
-        Err(SyncError::Incomplete {
-            missing: "sources",
-            ..
-        })
-    ));
+fn missing_transfer_paths_name_the_required_field() {
+    for (field, profile) in [
+        ("sources", "direction = 'push'\nto = '@queues:~/ws'"),
+        ("into", "direction = 'pull'\nfrom = '@work:~/logs'"),
+    ] {
+        let error = validate_profile_text(profile).unwrap_err();
+        assert!(
+            matches!(error, SyncError::Incomplete { missing, .. } if missing == field),
+            "{field}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -1075,24 +1059,6 @@ verify = ["sha256sum", "-c", "manifest.txt"]
 }
 
 #[test]
-fn a_pull_without_into_is_refused() {
-    let profile: SyncProfile = toml::from_str(
-        r#"
-direction = "pull"
-from = "@work:~/logs"
-"#,
-    )
-    .unwrap();
-    assert!(matches!(
-        profile.validate("p"),
-        Err(SyncError::Incomplete {
-            missing: "into",
-            ..
-        })
-    ));
-}
-
-#[test]
 fn a_mistyped_variable_in_into_is_named_rather_than_left_literal() {
     let profile: SyncProfile = toml::from_str(
         r#"
@@ -1108,16 +1074,14 @@ into = "~/fleet/{hostname}"
 
 #[test]
 fn an_endpoint_without_a_colon_is_refused() {
-    let profile: SyncProfile = toml::from_str(
-        r#"
+    assert!(matches!(
+        validate_profile_text(
+            r#"
 direction = "push"
 sources = ["a"]
 to = "@queues"
 "#,
-    )
-    .unwrap();
-    assert!(matches!(
-        profile.validate("p"),
+        ),
         Err(SyncError::MalformedEndpoint { .. })
     ));
 }

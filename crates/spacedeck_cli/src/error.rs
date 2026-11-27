@@ -1,11 +1,8 @@
-//! The command line's error class.
+//! CLI errors and their exit classes.
 //!
-//! Every command returns `Result<ExitCode, CliError>`. The error carries what
-//! the process exit code and the `--json` error envelope need: the sentence
-//! for a person, the exit class, and — when the failing operation named one —
-//! the machine-readable [`ErrorCode`], the host and whether a retry could
-//! help. A plain `String` still converts, and converts to exit 2: an error
-//! nobody has classified is a usage error, never a silent success.
+//! `CliError` carries the message, exit class, optional [`ErrorCode`], host,
+//! retryability and excluded placement hosts. A plain `String` converts to a
+//! usage error (exit 2).
 
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::exec::ExecError;
@@ -74,7 +71,7 @@ impl CliError {
         self
     }
 
-    /// Carries the hosts a placement refusal set aside, for the envelope.
+    /// Carries hosts excluded from a placement and their reasons.
     pub fn with_excluded(mut self, excluded: Vec<Exclusion>) -> Self {
         self.excluded = excluded;
         self
@@ -93,9 +90,7 @@ impl CliError {
 
     /// What was asked for is not there (exit 2, `not_found`).
     ///
-    /// A job, manifest, profile or session that does not exist is the
-    /// caller's error, the way the MCP `invalid_params` and HTTP 404 faces
-    /// already classify it; nothing ran on its behalf.
+    /// Missing job, manifest, profile or session (exit 2, `not_found`).
     pub fn not_found(message: String) -> Self {
         Self::usage(message).with_code(ErrorCode::NotFound)
     }
@@ -120,8 +115,7 @@ impl From<&str> for CliError {
 }
 
 impl From<TransportError> for CliError {
-    /// The host answered or did not; either way something was attempted, so
-    /// this is never exit 2.
+    /// A transport failure after an attempt (exit 3).
     fn from(error: TransportError) -> Self {
         let retryable = error.is_retryable();
         let host = error.host().to_owned();
@@ -132,14 +126,7 @@ impl From<TransportError> for CliError {
     }
 }
 
-/// The exit class a code implies on its own.
-///
-/// The usage-class codes all describe a refusal before anything ran — a
-/// name that is not in the inventory, a manifest that does not parse, a plan
-/// token that was not accepted, a job or session that is not there, a set
-/// whose every host is reserved, a host that is not the machine its entry
-/// pins — so they are exit 2. Everything else names something that went wrong after work
-/// started, or on a host, and is exit 3.
+/// Maps refusal codes to exit 2 and `Unreachable` or `Internal` to exit 3.
 #[must_use]
 pub(crate) fn exit_for(code: ErrorCode) -> ExitCode {
     match code {
@@ -172,9 +159,8 @@ impl CliError {
 impl From<JobClientError> for CliError {
     fn from(error: JobClientError) -> Self {
         match error {
-            // Keep the session layer's typed cause intact. The generic
-            // JobClient classification used to turn malformed pane data into
-            // an unreachable host and discard the host carried by the cause.
+            // Preserve the typed cause; generic job classification would mark
+            // malformed pane data unreachable and lose its host.
             JobClientError::Session(session) => Self::from(session),
             error @ JobClientError::AcknowledgedRunProgress { .. } => {
                 let code = ErrorCode::from(&error);
@@ -188,9 +174,8 @@ impl From<JobClientError> for CliError {
                 classified
             }
             error @ JobClientError::PartialGangLaunch { .. } => {
-                // Earlier ranks may still be live after a later rank fails.
-                // Preserve the launch failure's class and host, but never
-                // describe a partially acknowledged gang as safe to retry.
+                // Earlier ranks may still be live; retain the failure's class
+                // and host, and never mark a partial launch retryable.
                 let source = match &error {
                     JobClientError::PartialGangLaunch { source, .. } => source.as_ref(),
                     other => other,
@@ -227,29 +212,20 @@ impl From<JobClientError> for CliError {
 fn host_and_retryability(error: &JobClientError) -> (Option<String>, Option<bool>) {
     match error {
         JobClientError::Transport(t) => (Some(t.host().to_owned()), Some(t.is_retryable())),
-        // A target answered and the remote command failed, or the host is not
-        // the machine the inventory describes and asking again reaches the
-        // same machine. Keep the host and make the nonretryable
-        // outcome explicit.
+        // A remote command failed or identity mismatch will recur on the same
+        // machine; retain the host and mark it nonretryable.
         JobClientError::RemoteFailed { host, .. }
         | JobClientError::IdentityMismatch { host, .. } => (Some(host.clone()), Some(false)),
-        // The rank's host was closed before any rank started; a retry
-        // succeeds only once its window opens.
+        // The rank was closed before launch; retryability depends on its window.
         JobClientError::GangHostClosed { host, .. } => (Some(host.clone()), None),
         _ => (None, None),
     }
 }
 
 impl From<&HostSetError> for CliError {
-    /// Resolution happens before anything is sent, so every variant is exit 2;
-    /// the code says which kind of mistake the expression was.
-    ///
-    /// An unknown host gains this face's own answers, which the core leaves
-    /// out because the served faces have neither: where a host that
-    /// is really wanted goes, and the override. The inventory comes first.
-    /// With no close name, the override used to be the only advice, which
-    /// sent a newcomer who had mistyped nothing past the allowlist rather
-    /// than to it.
+    /// Resolution errors are exit 2. For an unknown host, the CLI adds
+    /// inventory guidance when there is no close-name hint, then its
+    /// CLI-only override; core messages stay face-neutral.
     fn from(error: &HostSetError) -> Self {
         let out = Self::classified(error.to_string(), ErrorCode::from(error));
         match error {
@@ -299,9 +275,8 @@ impl From<GateError> for CliError {
 }
 
 impl From<PlanError> for CliError {
-    /// A token that is unknown, spent, expired or mismatched is a refusal
-    /// (exit 2); a store that cannot be read or written is not the caller's
-    /// fault (exit 3).
+    /// Unknown, spent, expired or mismatched tokens are exit 2; store I/O
+    /// failures are exit 3.
     fn from(error: PlanError) -> Self {
         let code = match error {
             PlanError::Io { .. } => ErrorCode::Internal,
@@ -324,10 +299,9 @@ impl From<ExecError> for CliError {
 }
 
 impl From<WakeError> for CliError {
-    /// Local targets, missing or malformed `mac` values are refused before
-    /// any packet is sent (exit 2), as is a target or relay outside its host
-    /// window. Relay failures happen after contact and name the relay
-    /// when the core has one.
+    /// Local targets, invalid `mac` values and closed host windows are refused
+    /// before sending (exit 2). Contact failures are exit 3 and name the host
+    /// or relay when available.
     fn from(error: WakeError) -> Self {
         match error {
             WakeError::LocalTarget { .. } | WakeError::NoMac { .. } | WakeError::BadMac { .. } => {
@@ -346,10 +320,9 @@ impl From<WakeError> for CliError {
 }
 
 impl From<WorkflowError> for CliError {
-    /// An invalid request is refused before the target is contacted (exit 2);
-    /// everything else involved the target and is exit 3. A target refusal
-    /// keeps `invalid_arguments` unless the target reported its own fault
-    /// ([`WorkflowError::is_target_fault`]), which is `internal`.
+    /// Requests refused before contact are exit 2. Target refusals are exit 3
+    /// with `invalid_arguments`, unless a target fault maps to `internal`
+    /// ([`WorkflowError::is_target_fault`]).
     fn from(error: WorkflowError) -> Self {
         match error {
             WorkflowError::Invalid(_) => {
@@ -371,9 +344,8 @@ impl From<WorkflowError> for CliError {
 }
 
 impl From<SessionError> for CliError {
-    /// A malformed target or name, or a session that is not there, is the
-    /// caller's error (exit 2, the latter as `not_found`); a pane that cannot
-    /// be read was found out by asking (exit 3).
+    /// Malformed targets/names and missing sessions are exit 2 (`not_found`
+    /// for missing sessions); pane read errors follow contact and are exit 3.
     fn from(error: SessionError) -> Self {
         let code = ErrorCode::from(&error);
         match error {
@@ -398,8 +370,8 @@ impl From<SessionError> for CliError {
 }
 
 impl From<FleetError> for CliError {
-    /// The seam's own classification, carried over: a refusal ran nothing
-    /// (exit 2), and everything else reached the fleet (exit 3).
+    /// Preserve fleet classification: refusals and missing resources are exit
+    /// 2; transport and other fleet failures are exit 3.
     fn from(error: FleetError) -> Self {
         let code = match error.kind {
             FleetErrorKind::Refused => ErrorCode::InvalidArguments,
@@ -414,8 +386,8 @@ impl From<FleetError> for CliError {
 }
 
 impl From<LegacyScanError> for CliError {
-    /// The declared set is checked before any authority is contacted (exit
-    /// 2); an authority that could not be read was contacted (exit 3).
+    /// The declared set is checked before contact (exit 2); scan failures
+    /// follow contact (exit 3).
     fn from(error: LegacyScanError) -> Self {
         match error {
             LegacyScanError::AuthorityUnavailable { ref authority, .. } => {

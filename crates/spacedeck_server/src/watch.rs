@@ -1,10 +1,8 @@
-//! Owned, bounded lifecycle for interactive server operations.
+//! Bounded lifecycle for interactive server operations.
 //!
-//! A watch is a server operation with a caller-owned control identity.  The
-//! identity is kept private and is required for every lifecycle mutation.  The
-//! registry deliberately separates admission/state bookkeeping from the work
-//! future: no registry lock is held while a runner performs network or process
-//! I/O.
+//! The caller-owned control identity stays private and is required for each
+//! lifecycle change.
+//! Registry locks cover bookkeeping only; runners perform I/O without them.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -158,7 +156,7 @@ impl Debug for WatchStartRequest {
 /// A successful start response.
 #[derive(Clone, Serialize, JsonSchema)]
 pub struct WatchStarted {
-    /// Answer schema.
+    /// Contract version.
     pub schema: &'static str,
     /// Success marker.
     pub ok: bool,
@@ -185,7 +183,7 @@ pub struct WatchStarted {
 #[schemars(extend("type" = "object"))]
 #[serde(untagged)]
 pub enum WatchStartAnswer {
-    /// The request was admitted to the approval rail but did no work.
+    /// The request was checked and returned a plan without doing work.
     Plan(PlanRequired),
     /// The operation was admitted and its runner was started.
     Started(WatchStarted),
@@ -212,7 +210,7 @@ impl Debug for WatchStarted {
 /// Public lifecycle and event status.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct WatchStatus {
-    /// Answer schema.
+    /// Contract version.
     pub schema: &'static str,
     /// Success marker.
     pub ok: bool,
@@ -870,11 +868,8 @@ impl Debug for WatchRegistry {
 pub enum WatchError {
     /// The configured or requested control identity is not usable.
     ///
-    /// The message is the rule, not a guess at which part of it was broken:
-    /// it said "empty, too long or contains control whitespace", which a
-    /// two-character identity is none of, and the rule itself was nowhere an
-    /// agent could read it. It never echoes the identity, which is a
-    /// credential.
+    /// Identity must be 16-128 ASCII letters, digits, `.`, `_` or `-`.
+    /// The error never echoes the identity.
     #[error("invalid watch control identity: use 16-128 ASCII letters, digits, '.', '_' or '-'")]
     InvalidControl,
     /// The active watch cap is full.
@@ -1002,7 +997,7 @@ impl WatchRegistry {
     /// This closes the retry path where a first start needed a plan because
     /// its host count exceeded the automatic-confirmation ceiling. A later
     /// retry has no reusable token, so it must still find the same operation
-    /// rather than minting an unrelated second plan.
+    /// rather than creating an unrelated second plan.
     ///
     /// # Errors
     ///
@@ -1365,9 +1360,9 @@ pub struct PreparedWatch {
     pub runner: WatchRunner,
 }
 
-/// Starts a server watch through the shared plan/confirm gate.
+/// Starts a server watch through the shared plan and confirmation check.
 ///
-/// Gang membership is read before the gate so a confirmation token binds the
+/// Gang membership is read before the check so a confirmation token binds the
 /// concrete workers and policy it approved. The registry owns the runner after
 /// this function returns; no network or process operation runs under its lock.
 ///

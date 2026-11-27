@@ -1044,28 +1044,16 @@ pub fn preview_matrix(
 }
 
 impl Manifest {
-    /// The target paths a placement round measures for `min_disk_avail` and
-    /// `prefer = "most-disk"`: the job working directory, or HOME
-    /// (`~`) when `[job] cwd` is omitted. A templated `cwd` varies per job,
-    /// so the directory above its first variable is measured instead
-    /// (`~/projects/{repo}` measures `~/src`, `{repo}/x` the login directory
-    /// `.`): a value that only descends is taken to stay on its filesystem,
-    /// so a mount point or symbolic link below it is not seen. A job whose
-    /// rendered `cwd` climbs out of that directory, through a `..`
-    /// component that a variable touches or follows or through a variable
-    /// that makes the path absolute or a home path, is measured up to the
-    /// first variable after its last such component instead. `{dest}/work`
-    /// with `dest = ["/scratch", "~/runs"]` measures `/scratch/work` and
-    /// `~/runs/work`; `/data/{dest}` with `dest = ["..", "x"]` measures
-    /// `/data/..` and `/data`. `[job] tag` stands in for `{tag}`, as it does
-    /// when the `cwd` is rendered, and `{{` and `}}` are literal braces. The
-    /// placement read adds each host's state root. Empty when neither key is
-    /// set, so other manifests pay nothing.
-    ///
-    /// Validation refuses a `cwd` that climbs out after a builtin, whose
-    /// value is not known before launch, and one whose directories exceed
-    /// [`DISK_PATHS_BUDGET`]. A manifest that skipped validation is measured
-    /// at the directory above its first variable instead.
+    /// Paths placement measures for `min_disk_avail` and `prefer = "most-disk"`.
+    /// Uses `[job] cwd`, or `~` when omitted. For templated paths, it
+    /// measures the directory above the first variable unless a variable or
+    /// `..` can escape that directory; then it measures through the last such
+    /// component. For example, `~/ws/{repo}` measures `~/ws`, while
+    /// `{dest}/work` measures each rendered destination. `[job] tag` substitutes
+    /// for `{tag}`, and doubled braces are literal. The placement read also
+    /// includes each host's state root. Returns empty when disk placement is
+    /// unused. Validation rejects builtin-dependent escapes and paths exceeding
+    /// [`DISK_PATHS_BUDGET`].
     #[must_use]
     pub fn placement_disk_paths(&self) -> Vec<String> {
         if !self.measures_disk() {
@@ -1330,7 +1318,7 @@ impl Manifest {
         // same `export` and must pass the same check before admission.
         let rank_env = self.rank.values().flat_map(|spec| spec.env.keys());
         for name in self.job.env.keys().chain(rank_env) {
-            if !is_portable_env_name(name) {
+            if !render::is_portable_env_name(name) {
                 return Err(ManifestError::InvalidEnvName { name: name.clone() });
             }
         }
@@ -1695,16 +1683,6 @@ pub(crate) fn command_uses_brace_escapes(command: Option<&Command>) -> bool {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(value: &bool) -> bool {
     !*value
-}
-
-/// Whether `name` is a portable environment variable name.
-fn is_portable_env_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Whether `text` contains a `{variable}` reference to `name`.

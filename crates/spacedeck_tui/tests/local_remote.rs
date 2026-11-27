@@ -46,7 +46,7 @@ use tokio::net::TcpListener;
 use tokio::{process as tokio_process, time};
 
 // Upper bounds, not expected durations: a submit took over 20 s on a loaded
-// gate host, so they leave the same room as the server's suite.
+// busy host, so they leave the same room as the server's suite.
 const OP_TIMEOUT: Duration = Duration::from_secs(60);
 const LONG_OP_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_REQUEST_TIMEOUT: Duration = LONG_OP_TIMEOUT;

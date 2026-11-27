@@ -133,8 +133,8 @@ fn eight_threads_appending_at_once_leave_eight_whole_records() {
     // contention within a test-wide budget. Other I/O errors and a lock
     // that never makes progress still fail the test. The budget covers
     // all 128 fsynced appends; 10 s expired on a host at load average 50,
-    // and 30 s on a gate host near 50 while a descheduled holder kept the
-    // lock past its 2 s bound.
+    // and 30 s on a host with load average near 50 while a descheduled holder
+    // kept the lock past its 2 s bound.
     const THREADS: usize = 8;
     const APPENDS_PER_THREAD: u32 = 16;
     const CONTENTION_BUDGET: Duration = Duration::from_secs(90);

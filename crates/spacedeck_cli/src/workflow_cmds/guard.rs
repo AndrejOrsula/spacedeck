@@ -131,14 +131,13 @@ where
     serde_json::from_slice(&bytes).map_err(|error| format!("invalid {label} JSON: {error}"))
 }
 
-/// A failure after `gate` has spent the plan token: the token is gone, so
-/// nothing about this call is "nothing ran, retry freely" — never exit 2.
+/// Classifies failures after confirmation spends the plan token. The caller
+/// cannot retry freely, so these failures must not exit 2.
 pub(super) fn after_gate(error: impl Into<CliError>) -> CliError {
     let error = error.into();
     if error.exit == ExitCode::Usage {
-        // A usage-class error here means the gate accepted the request, then
-        // its local or target-side execution path rejected it. The token is
-        // spent, so classify that failure as internal total failure.
+        // The request passed confirmation, but local or target work refused it.
+        // The token is spent, so report an internal total failure.
         error
             .with_exit(ExitCode::TotalFailure)
             .with_code(ErrorCode::Internal)

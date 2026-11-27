@@ -137,9 +137,7 @@ fn selected_job_liveness_error_is_visible_at_wide_and_narrow_widths() {
         let rendered = screen_sized(&app, width, 20);
         let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            flat.contains(
-                "selected job sd-liveness: liveness error process_group_liveness_unknown"
-            ),
+            flat.contains("job sd-liveness: unsure if running (process_group_liveness_unknown)"),
             "diagnostic disappeared at {width} columns: {rendered}"
         );
         assert_eq!(
@@ -237,7 +235,7 @@ fn jobs_retention_warning_survives_empty_and_filter_empty_states() {
     }
     assert!(empty.contains("retention warning"), "{empty}");
     assert!(empty.contains("retention-host"), "{empty}");
-    assert!(empty.contains("1 host(s) did not answer"), "{empty}");
+    assert!(empty.contains("Unanswered hosts: 1"), "{empty}");
 }
 
 #[test]
@@ -606,7 +604,8 @@ fn selected_job_detail_liveness_error_is_visible_at_wide_and_narrow_widths() {
     for width in [110, 40] {
         let rendered = screen_sized(&app, width, 20);
         assert!(
-            rendered.contains("liveness error") && rendered.contains("missing_process_group_id"),
+            rendered.contains("could not tell if it is running")
+                && rendered.contains("missing_process_group_id"),
             "detail diagnostic disappeared at {width} columns: {rendered}"
         );
         assert!(
@@ -1365,8 +1364,8 @@ fn a_job_is_dated_from_its_own_id() {
 }
 
 #[test]
-fn a_job_is_undated_rather_than_misdated_when_no_face_has_read_a_clock() {
-    // `now_ms` is `None` until a face supplies one, and this crate builds
+fn a_job_is_undated_rather_than_misdated_when_no_clock_is_available() {
+    // `now_ms` is `None` until the terminal or browser supplies one, and this crate builds
     // for a target where reading the clock panics. A dash is the honest
     // answer; a span measured from the epoch would say "20454d".
     let mut app = App::new(Vec::new());
@@ -1375,7 +1374,7 @@ fn a_job_is_undated_rather_than_misdated_when_no_face_has_read_a_clock() {
         "sd-01M1HCZPRJTK0RXK0JM3BKNJQ0",
         JobStatus::Exited(0),
     )]);
-    assert_eq!(app.now_ms, None, "no face has spoken yet");
+    assert_eq!(app.now_ms, None, "no clock supplied yet");
     let screen = screen_sized(&app, 120, 12);
     assert!(!screen.contains("20454d"), "{screen}");
     assert_eq!(super::job_age("sd-01M1HCZPRJTK0RXK0JM3BKNJQ0", None), "-");
@@ -1480,28 +1479,31 @@ fn an_idle_log_redraw_reads_only_the_lines_it_shows() {
 /// own keys used to be the rows that were cut.
 #[test]
 fn the_help_overlay_shows_every_binding_for_the_view_it_was_opened_on() {
-    for (width, height) in [(110, 34), (80, 24), (40, 15)] {
-        for view in View::ALL {
-            let mut app = App::new(Vec::new());
-            app.view = view;
-            app.on_key(Key::Char('?'));
-            let mut seen = String::new();
-            for _ in 0..app.bindings().len() {
-                seen.push_str(&screen_sized(&app, width, height));
-                app.on_key(Key::Char('j'));
-            }
-            assert_eq!(app.overlay, Overlay::Help, "j closed the overlay");
-            for (keys, what) in app.bindings() {
-                let first = what.split_whitespace().next().unwrap_or(what);
-                assert!(
-                    seen.contains(keys),
-                    "{view:?} at {width}x{height}: {keys:?} is never shown:\n{seen}"
-                );
-                if width >= 80 {
+    for face in [Face::Terminal, Face::Browser] {
+        for (width, height) in [(110, 34), (80, 24), (40, 15)] {
+            for view in View::ALL {
+                let mut app = App::new(Vec::new());
+                app.face = face;
+                app.view = view;
+                app.on_key(Key::Char('?'));
+                let mut seen = String::new();
+                for _ in 0..app.bindings().len() {
+                    seen.push_str(&screen_sized(&app, width, height));
+                    app.on_key(Key::Char('j'));
+                }
+                assert_eq!(app.overlay, Overlay::Help, "j closed the overlay");
+                for (keys, what) in app.bindings() {
+                    let first = what.split_whitespace().next().unwrap_or(what);
                     assert!(
-                        seen.contains(first),
-                        "{view:?} at {width}x{height}: {keys:?} has no description"
+                        seen.contains(keys),
+                        "{face:?} {view:?} at {width}x{height}: {keys:?} is never shown:\n{seen}"
                     );
+                    if width >= 80 {
+                        assert!(
+                            seen.contains(first),
+                            "{face:?} {view:?} at {width}x{height}: {keys:?} has no description"
+                        );
+                    }
                 }
             }
         }
@@ -1512,6 +1514,52 @@ fn the_help_overlay_shows_every_binding_for_the_view_it_was_opened_on() {
     app.view = View::Jobs;
     app.on_key(Key::Char('?'));
     assert!(screen_sized(&app, 80, 24).contains("more ↓"));
+}
+
+/// The selected view's controls and the shared help entry point are visible
+/// without scrolling on a typical terminal and browser viewport.
+#[test]
+fn help_opens_on_view_controls_and_keeps_colon_help_in_view() {
+    let expected = [
+        (
+            View::Fleet,
+            "Fleet",
+            "enter",
+            "host detail: capabilities, GPUs, jobs",
+        ),
+        (View::Jobs, "Jobs", "enter", "open job log"),
+        (View::Logs, "Logs", "f", "follow"),
+        (View::Run, "Run", "i", "edit selected field"),
+        (View::Sync, "Sync", "enter", "plan profile; y runs it"),
+        (View::Sessions, "Sessions", "enter", "peek at session"),
+        (
+            View::Config,
+            "Config",
+            "h s p n",
+            "hosts / sets / plans / add host",
+        ),
+    ];
+    for face in [Face::Terminal, Face::Browser] {
+        for (view, title, keys, action) in expected {
+            let mut app = App::new(Vec::new());
+            app.face = face;
+            app.view = view;
+            app.on_key(Key::Char('?'));
+            let rendered = screen_sized(&app, 80, 24);
+
+            assert!(rendered.contains(title), "{face:?} {view:?}: {rendered}");
+            assert!(rendered.contains(keys), "{face:?} {view:?}: {rendered}");
+            assert!(rendered.contains(action), "{face:?} {view:?}: {rendered}");
+            assert!(
+                rendered.contains("enter command (:help)"),
+                "{face:?} {view:?}: {rendered}"
+            );
+            assert!(
+                rendered.contains("show help"),
+                "{face:?} {view:?}: {rendered}"
+            );
+        }
+    }
 }
 
 /// A confirmation names what it is about to do and how to refuse.
@@ -1665,10 +1713,7 @@ fn session_detail_explains_peek_and_attach_without_inventing_a_browser_tty() {
     app.on_key(Key::Char('d'));
     let screen = screen(&app);
     assert!(screen.contains("edge/main"), "{screen}");
-    assert!(
-        screen.contains("a opens the native terminal seam"),
-        "{screen}"
-    );
+    assert!(screen.contains("a opens a terminal session"), "{screen}");
 }
 
 /// A filtered table says it is filtered.
@@ -1783,14 +1828,14 @@ fn the_config_panes_say_where_the_inventory_is_when_it_is_not_here() {
         app.config_pane = pane;
         let screen = screen(&app);
         assert!(
-            screen.contains("belongs to the machine holding the keys"),
+            screen.contains("Inventory is on the server") && screen.contains("reads it over HTTP"),
             "pane {pane}: {screen}"
         );
     }
 
     // The plans pane is not an inventory read, and still shows what it has.
     app.config_pane = 2;
-    assert!(!screen(&app).contains("belongs to the machine holding the keys"));
+    assert!(!screen(&app).contains("Inventory is on the server"));
 
     // And where the inventory *is* readable, nothing changed.
     app.inventory_is_readable = true;
@@ -2212,7 +2257,7 @@ fn an_unanswered_listing_is_not_drawn_as_an_empty_one() {
     });
     let screen = screen_sized(&app, 100, 20);
     assert!(!screen.contains("no active jobs"), "{screen}");
-    assert!(screen.contains("5 host(s) did not answer"), "{screen}");
+    assert!(screen.contains("Unanswered hosts: 5"), "{screen}");
 
     // A transport failure recorded against the view, nothing ever
     // received.

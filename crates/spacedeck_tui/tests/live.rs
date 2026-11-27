@@ -1,6 +1,6 @@
 //! The cockpit, rendered against a real fleet.
 //!
-//! Ignored by default and env-gated, like every other live test here: the
+//! Ignored by default and run only when its required environment is set: the
 //! canned tests prove the view logic, and this proves the wiring between it and
 //! an actual host. It checks real telemetry and that the jobs view can read the
 //! explicitly private target root. An empty private root is not positive job

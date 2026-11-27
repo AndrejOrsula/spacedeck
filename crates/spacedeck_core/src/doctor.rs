@@ -1,22 +1,7 @@
-//! What a machine can say about itself, checked (`spacedeck doctor`).
+//! Checks for local state, credentials, stores, and target capabilities
+//! reported by `spacedeck doctor`.
 //!
-//! chezmoi's `doctor` is the first thing its documentation says to run when a
-//! machine misbehaves. This is the set of facts spacedeck's answers with: the
-//! state directory and whether `$HOME` is shared, the SSH agent and
-//! the keys it holds, the audit trail, the usage counter, the telemetry ring,
-//! the ledger, the plan store, the faces' token, and every host's capabilities
-//! as the first-contact probe measures them.
-//!
-//! The checks live here rather than in the command line because they are not
-//! the command line's: an agent asking "why can this fleet not run jobs" wants
-//! the same answers an operator does, and the two must not be two different
-//! reports of one machine. What stays with each face is the rendering,
-//! and the one check a face has to make for itself — where its configuration
-//! came from.
-//!
-//! Every line is a fact with a verdict: `ok`, `warn` or `fail`. A `fail` is
-//! something spacedeck cannot work without on this machine; a `warn` is
-//! something that will bite a particular verb.
+//! Each result has an `ok`, `warn`, or `fail` verdict.
 
 use std::fmt::Write as _;
 

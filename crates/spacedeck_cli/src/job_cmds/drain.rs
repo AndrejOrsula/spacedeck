@@ -233,7 +233,7 @@ pub(super) fn summarise(
         .saturating_sub(placed)
         .saturating_sub(report.unplaced.len());
     if pending > 0 {
-        println!("  {pending} not placed yet; `spacedeck resume <manifest-id>` runs the rest");
+        println!("  {pending} pending. Run `spacedeck resume <manifest-id>` to place the rest.");
     }
     for (index, reason) in &report.unplaced {
         println!("  job {index} was not placed: {reason}");

@@ -74,7 +74,7 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
         if let SshConfigDiagnostic::Include(error) = diagnostic {
             let _ = writeln!(
                 out,
-                "# skipped: {error}; spacedeck will not connect until fixed. Fix the include, then rerun `config init`.\n"
+                "# skipped: {error}. Spacedeck will not connect until you fix the include. Rerun `config init`.\n"
             );
         }
     }
@@ -111,8 +111,7 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     if accepted > cap {
         let _ = write!(
             out,
-            "# {accepted} hosts exceed the default per-operation cap of {cap}.\n\
-             # Name a smaller set or raise the cap deliberately.\n\
+            "# {accepted} hosts exceed the default cap of {cap} per operation. Narrow the set or raise the cap deliberately.\n\
              # [limits]\n\
              # max_hosts_per_op = {accepted}\n\n"
         );
@@ -199,9 +198,8 @@ fn shared_login_node(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
         .iter()
         .find(|h| host.contains(**h) || pattern.contains(**h))?;
     Some(format!(
-        "{hint:?}: likely shared login node; no-exec keeps it out of @all and blocks run/submit. \
-         Still visible to sync/status. \
-         Remove the tag only if you own this host."
+        "{hint:?}: likely shared login node. `no-exec` blocks `run` and `submit` and excludes this host from `@all` execution. \
+         You can still sync or check status. Remove the tag only if you own this host."
     ))
 }
 
@@ -237,9 +235,8 @@ fn jump_hosts(parsed: &SshConfigFile) -> BTreeSet<String> {
 fn jump_host(pattern: &str, jumps: &BTreeSet<String>) -> Option<String> {
     jumps.contains(&pattern.to_ascii_lowercase()).then(|| {
         format!(
-            "{pattern:?} is the ProxyJump of another entry; no-exec keeps it out of @all and blocks run/submit. \
-             Still visible to sync/status/ping. \
-             Remove the tag only if you own this host."
+            "{pattern:?} is another entry's ProxyJump. `no-exec` blocks `run` and `submit` and excludes this host from `@all` execution. \
+             You can still sync, check status and ping it. Remove the tag only if you own this host."
         )
     })
 }
@@ -545,7 +542,7 @@ Host queue1
             .expect("the bastion is still an entry");
         let block = block.split("[hosts.").next().unwrap_or_default();
         assert!(block.contains("tags = [\"no-exec\"]"), "{block}");
-        assert!(block.contains("ProxyJump of another entry"), "{block}");
+        assert!(block.contains("another entry's ProxyJump"), "{block}");
         let queue = proposal
             .rendered
             .split("[hosts.\"queue1\"]")

@@ -341,7 +341,7 @@ fn job_listing_lines(
     // carried this count from the start; the human one said "no active
     // jobs" over a fleet with four hosts down, which reads as an idle
     // fleet rather than a half-visible one, and a job on a rebooting host
-    // simply disappears from the list.
+    // disappears from the list.
     lines.extend(unreachable_lines(unreachable, host_count));
     lines
 }

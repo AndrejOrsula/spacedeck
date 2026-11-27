@@ -90,13 +90,9 @@ pub(super) fn append_earlier_report(
     }
 }
 
-/// Runs a manifest's queue until it is empty.
-///
-/// The loop is deliberately simple and re-derived every round: read occupancy
-/// from every candidate host, place what fits, poll what is running, repeat.
-/// Nothing is cached between rounds except the identity of the jobs already
-/// launched, because everything else is a fact about machines that other
-/// clients are also using.
+/// Drains a manifest queue by rereading target occupancy, placing eligible
+/// work, and polling launched jobs each round. Only launched job identities
+/// persist between rounds; capacity is shared with other clients.
 ///
 /// # Errors
 ///
@@ -241,19 +237,11 @@ pub(super) async fn drain_with_clock_and_submission_id(
     Ok(final_report(state))
 }
 
-/// What the drain loop carries from one round to the next beside its
-/// [`DrainState`].
-///
-/// Three different kinds of stuck are counted separately because they need
-/// different answers. `silent` is a fleet that answered nothing at all —
-/// every capacity read and every poll failed. Nothing will improve by asking
-/// again forever, and the jobs already launched are fine: they are detached,
-/// and a client is not required for them to run. The drain returns and
-/// reports them. `barren` is a *reachable, unsuitable* fleet where nothing
-/// was placed and nothing finished. That is normal while a long job runs, so
-/// it only means something when nothing is in flight either. `occupied` is a
-/// reachable eligible host that may become usable when another client frees
-/// its slots.
+/// Per-drain counters alongside [`DrainState`]. `silent` counts rounds with no
+/// host response; `barren` counts reachable rounds with no placement or finish
+/// and no work in flight; `occupied` tracks eligible hosts that may gain room
+/// when another client releases a lease. Separate bounds distinguish an
+/// unreachable fleet from a busy or unsuitable one.
 struct DrainLoop<'r, 'c> {
     /// What every placement round reads and none of them changes.
     launch: RoundContext<'r, 'c>,
@@ -533,11 +521,9 @@ impl DrainLoop<'_, '_> {
     }
 }
 
-/// Whether this round leaves the drain waiting on other people's jobs alone.
-///
-/// A job placed and finished within one round leaves nothing to watch, so its
-/// finish is the only sign of that progress. With nothing to watch every round
-/// reads capacity, so no occupied host is a reading, not a skipped round.
+/// Whether this round waits only on other clients' jobs. A job placed and
+/// finished within the round still counts as progress; when nothing is in
+/// flight, every round reads capacity instead of skipping.
 const fn waiting_on_occupied_hosts(finished: usize, watching: bool, occupied_hosts: usize) -> bool {
     finished == 0 && !watching && occupied_hosts > 0
 }
@@ -639,12 +625,10 @@ fn final_report(state: DrainState<'_>) -> DrainReport {
     report
 }
 
-/// Places as many queued jobs as the fleet and the parallelism cap allow.
-///
-/// Returns the number placed, how many hosts answered — or `None` when no host
-/// was contacted at all — and whether a capacity snapshot was taken. That
-/// distinction is what lets the caller tell "the fleet is full" from "the
-/// fleet is gone" and maintain the external refresh deadline.
+/// Places queued jobs up to available capacity and the parallelism cap.
+/// Returns the count placed, responding hosts (`None` if none were contacted),
+/// and whether capacity was read, distinguishing a full fleet from an
+/// unreachable one and maintaining the external refresh deadline.
 async fn place_round(
     context: &RoundContext<'_, '_>,
     state: &mut DrainState<'_>,
@@ -657,18 +641,10 @@ async fn place_round(
         return (0, None, false, false, None);
     }
     if !worth_asking {
-        // The previous round placed nothing and nothing finished, so no slot
-        // can have been freed by anything this drain did. Asking every host how
-        // much room it has would get the same answer it got a second ago — and
-        // a twelve-job manifest against a busy fleet asks for hours. A job
-        // finishing is what makes the question worth asking again, and the
-        // caller passes that in.
-        //
-        // Deliberately not a claim about reachability either way: this round
-        // contacted nobody, so it reports `None` exactly as the branch above
-        // does. Another operator freeing a slot is picked up on the next round
-        // that has something to say, and `observe_round` still runs, so a drain
-        // never stops watching what it launched.
+        // No placement or completion means this drain freed no slot, so reuse
+        // the prior capacity snapshot. Report no host contact, still observe
+        // launched work, and let the external refresh deadline catch other
+        // clients' lease releases.
         return (0, None, false, false, None);
     }
     let mut round = RoundState::read(
@@ -1274,20 +1250,10 @@ fn closed_at_launch(
     true
 }
 
-/// Whether the next round should ask the fleet how much room it has.
-///
-/// The capacity read is one exec per host and it ran on every round where the
-/// queue was non-empty — so a manifest larger than the fleet asked every host
-/// how much room it had, once a second, for the length of the longest job, and
-/// got the same answer every time. Only two things can change that answer from
-/// inside this drain: a placement (the fleet had room, so it may have more) and
-/// a finish (the event that frees a slot).
-///
-/// `in_flight_empty` is the safety rail rather than an optimisation. With
-/// nothing running, no finish is coming — only another operator can free a slot
-/// — and [`observe_round`] returns without sleeping when there is nothing to
-/// observe, so a round that skipped both reads would spin at the speed of the
-/// CPU rather than of the fleet.
+/// Whether the next round should read capacity. Within this drain, only
+/// placement or completion can change the answer, so skip unchanged snapshots
+/// until one occurs or the external refresh deadline arrives. With no work in
+/// flight, keep reading to avoid a busy loop and catch another client's release.
 pub(super) fn capacity_worth_reading(
     placed: usize,
     finished: usize,

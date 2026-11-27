@@ -19,13 +19,10 @@ use crate::{capability, contract, render, workflow};
 use std::collections::BTreeSet;
 use std::env;
 
-/// Validates and wraps one workflow submission before the host is contacted.
-///
-/// The target guard remains authoritative, but rejecting malformed or
-/// misattributed context here prevents an invalid request from even reaching a
-/// capability probe or a slot/tenant mutation. Shell fragments are represented
-/// as `sh -c` argv so their existing shell semantics and stdin environment are
-/// preserved inside the workflow-owned descendant supervision.
+/// Validates and wraps a workflow submission before contacting the host.
+/// The target guard remains authoritative; local checks prevent invalid context
+/// from reaching probes or lease mutations. Shell commands stay `sh -c` argv so
+/// their semantics and stdin environment survive descendant supervision.
 pub(super) fn prepare_workflow_command(
     host: &Host,
     request: &SubmitRequest,
@@ -199,13 +196,9 @@ pub(super) fn workflow_fence_confirmed(response: &Response) -> Result<(), String
 }
 
 impl JobClient<'_> {
-    /// Claims slots, launches the job, and returns its id.
-    ///
-    /// The ordering is the contract: slots are claimed *before* the launch, and
-    /// the job's `meta.json` records which ones, so the supervisor can release
-    /// exactly those and a reclaimer can tell whose lease it is looking at. A
-    /// launch that fails after the claim gives the slots straight back rather
-    /// than leaking them.
+    /// Claims slots before launch and returns the job id. `meta.json` records
+    /// the exact leases for supervisor release and safe reclamation; a failed
+    /// launch returns its claim.
     ///
     /// # Errors
     ///
@@ -276,7 +269,7 @@ impl JobClient<'_> {
         let slots = match lease_claim {
             SlotClaim::Claimed(slots) => slots,
             SlotClaim::Existing => {
-                // Another caller won the target-side id gate. It has not
+                // Another caller reserved this id on the target. It has not
                 // necessarily published metadata yet, so reconcile the
                 // existing identity and preserve an indeterminate outcome
                 // instead of acquiring a second GPU lease.
@@ -299,10 +292,9 @@ impl JobClient<'_> {
             .await
     }
 
-    /// Probes whether a deterministic job id already has a target-side job
-    /// directory, without claiming leases or launching. Coordinated gang
-    /// retries use it to find ranks whose target acknowledgement was never
-    /// recorded, before any missing peer can launch.
+    /// Checks for a deterministic target job directory without claiming leases
+    /// or launching. Gang retries use this before launching missing peers when
+    /// a rank acknowledgement may have been lost.
     pub(crate) async fn deterministic_job_state(
         &self,
         host: &Host,
@@ -312,10 +304,9 @@ impl JobClient<'_> {
         self.existing_job_state(host, &context, id).await
     }
 
-    /// Reads the target-side job directory marker before acquiring another
-    /// lease for a deterministic retry. A marker without complete metadata is
-    /// deliberately indeterminate: a retry must not create a second job while
-    /// trying to repair the first one.
+    /// Reads the target marker before a deterministic retry acquires a lease.
+    /// A marker without complete metadata is indeterminate; retries must not
+    /// create a second job while repairing the first.
     pub(super) async fn existing_job_state(
         &self,
         host: &Host,
@@ -844,16 +835,12 @@ impl JobClient<'_> {
             .await;
     }
 
-    /// Reclaims every lease held by a job that is gone.
+    /// Reclaims leases held by a job proved gone. The supervisor normally
+    /// releases them after the client exits; if it dies, this operation checks
+    /// liveness on the target before reclaiming rather than trusting a stale
+    /// client-side observation.
     ///
-    /// Only the supervisor releases a lease in the normal case, because it
-    /// outlives the client by construction. That leaves one hole: a job whose
-    /// supervisor died — an OOM kill, a reboot — holds its slots forever, and a
-    /// host quietly loses capacity every time it happens. This is the deliberate
-    /// act that closes it, and it re-checks liveness on the target rather than
-    /// trusting a decision the client made several round trips ago.
-    ///
-    /// Returns the number of leases actually reclaimed.
+    /// Returns the number of leases reclaimed.
     ///
     /// # Errors
     ///
@@ -964,7 +951,7 @@ enum TenantClaim {
     Full { running: usize },
 }
 
-/// Result of the target-side id gate and slot claim.
+/// Result of the target-side id reservation and slot claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SlotClaim {
     /// This caller owns the returned slot paths.
@@ -1054,7 +1041,8 @@ fn extract_launch_heredoc(script: &str, marker_prefix: &str, terminator: &str) -
 /// this request could have claimed are handed to the release script. A
 /// malformed successful response remains indeterminate so a caller never
 /// releases a path it did not prove to own. `None` is an insufficient-capacity
-/// answer; `Some(SlotClaim::Existing)` means another caller owns this id gate.
+/// answer; `Some(SlotClaim::Existing)` means another caller owns this
+/// reservation.
 pub(super) fn parse_slot_claim(
     stdout: &str,
     state_root: &StateRoot,

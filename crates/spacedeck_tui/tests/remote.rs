@@ -165,9 +165,8 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
 
 /// A server over hosts that will never answer, on a port the OS chooses.
 ///
-/// No sshd and no fleet: what is being tested is the *seam* — the shapes the
-/// API sends and the cockpit's reading of them — and a host that does not
-/// answer exercises it as well as one that does, while running in a suite that
+/// No sshd and no fleet: this checks API response shapes and cockpit parsing.
+/// Unanswered hosts exercise the same path as reachable ones, in a suite that
 /// has no machines. The live test above is the other half and stays
 /// `#[ignore]`d, because only a real host can show that the two data sources
 /// agree about one.
@@ -1145,8 +1144,8 @@ async fn a_wrong_token_is_a_sentence_and_not_a_parse_error() {
 
 #[tokio::test]
 async fn a_run_over_the_autoconfirm_count_comes_back_as_a_plan() {
-    // The gate is core's now, and this face answers with the plan
-    // rather than with a refusal telling a browser to go and find a shell: the
+    // Core now requires confirmation, and this client returns the
+    // plan rather than refusing and telling a browser to find a shell: the
     // summary and the token come back so the cockpit can confirm in place.
     let (base, server) = served().await;
     let ops = HttpOps::try_new(&base, "test-token").unwrap();
@@ -1155,7 +1154,7 @@ async fn a_run_over_the_autoconfirm_count_comes_back_as_a_plan() {
     let answer = ops
         .run("h1,h2,h3", &["true".to_owned()], None, &[])
         .await
-        .expect("the gate is an answer, not an error");
+        .expect("confirmation is an answer, not an error");
     let RunAnswer::NeedsConfirmation {
         token,
         expires_at,
@@ -1173,7 +1172,7 @@ async fn a_run_over_the_autoconfirm_count_comes_back_as_a_plan() {
 
     // And the token is spendable from here, which is the whole of the same
     // call again, carrying the approval. These hosts are unreachable, so the
-    // run itself fails per host — what matters is that the gate let it through
+    // run itself fails per host — what matters is that confirmation let it through
     // rather than minting a second plan.
     let confirmed = ops
         .confirm_run("h1,h2,h3", &["true".to_owned()], &token)
@@ -1220,7 +1219,7 @@ async fn remote_run_carries_client_directory_and_environment_into_the_plan() {
             .await
             .expect("HTTP must carry the client's run context");
         let RunAnswer::NeedsConfirmation { token, .. } = answer else {
-            panic!("run context bypassed the gate");
+            panic!("run context bypassed confirmation");
         };
         let confirmed = ops
             .confirm_run_with_context("h1,h2,h3", &command, Some(directory), names, &token)
@@ -1301,7 +1300,7 @@ async fn explicit_run_environment_stays_private_and_binds_confirmation() {
             .await
             .unwrap();
         let RunAnswer::NeedsConfirmation { token, summary, .. } = answer else {
-            panic!("explicit environment must use the shared plan gate");
+            panic!("explicit environment must use the shared confirmation plan");
         };
         assert!(!summary.contains(secret));
         assert!(!format!("{:?}", ops.plans().await.unwrap()).contains(secret));

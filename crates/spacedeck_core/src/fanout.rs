@@ -1,15 +1,4 @@
-//! Asking every host at once, rather than one after another.
-//!
-//! The job and session verbs used to walk their host list serially. That is
-//! invisible on a laptop and linear on a fleet, and a host that is switched off
-//! puts its whole `connect_timeout` in series with everything else: `jobs` over
-//! six machines with one down took 5.8s where the fan-out takes 1.07s.
-//!
-//! This lived in the CLI, which is why fixing it there fixed only there. The
-//! same loop was still in the server, and `GET /api/v1/jobs` — the endpoint
-//! both cockpits read — took 16.98s against a fleet with sixteen hosts down,
-//! where `spacedeck jobs` answered the same question in 1.02s. A helper that
-//! only one face can reach is a fix only one face gets.
+//! Bounded concurrent operations over hosts, with results kept in input order.
 
 use crate::inventory::Host;
 use futures::stream;

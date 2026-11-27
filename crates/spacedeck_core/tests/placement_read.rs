@@ -372,10 +372,9 @@ async fn synthetic_hosts_use_one_exec_per_round_and_keep_policy_placement() {
     assert!(schedule::choose(&jobs[0], &room, &mut 0, Some(Prefer::MostDisk)).is_some());
 }
 
-/// Outside its window a policy drain over the ten synthetic hosts holds once
-/// and contacts none of them: the gate comes before any capacity, sample or
-/// placement read, so however long the window stays shut, no host sees an
-/// exec and nothing is placed outside the window.
+/// Outside its window, a policy drain over the ten synthetic hosts holds once
+/// before reading capacity, sampling or placement. It contacts no host, even
+/// if the window stays shut, and places no work outside the window.
 #[tokio::test]
 async fn synthetic_hosts_hold_outside_the_window_without_contacting_any_host() {
     struct Held(Mutex<Vec<String>>);

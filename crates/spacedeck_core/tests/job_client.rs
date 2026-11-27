@@ -3131,7 +3131,7 @@ tag = "s{{seed}}"
     let pending_started_after_second_poll = pending_started.exists();
     let placed_after_second_poll = observer.placed();
     release.release().unwrap();
-    // Release both gates even when the second poll timed out or resume
+    // Release both blocked tasks even when the second poll timed out or resume
     // completed early, so cleanup can settle any accidentally placed job.
     continue_poll.add_permits(2);
     let resumed_result = if let Some(result) = completed_early {

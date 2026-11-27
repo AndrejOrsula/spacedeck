@@ -24,10 +24,10 @@ pub struct SubmitArgs {
     #[arg(long = "set", value_name = "AXIS=VALUES")]
     pub set: Vec<String>,
 
-    /// Run the queue to completion instead of placing what fits and returning.
+    /// Keep placing jobs until the queue completes.
     ///
-    /// The queue runs in this process. Launched jobs survive process exit, but
-    /// the queue pauses; run it in a persistent session and use `resume` later.
+    /// Runs here: launched jobs survive process exit, but queued work pauses.
+    /// Use a persistent session and `resume` to continue later.
     #[arg(long)]
     pub drain: bool,
 
@@ -69,7 +69,7 @@ pub struct SubmitArgs {
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools, reason = "independent clap switches")]
 pub struct JobsArgs {
-    /// Host-set expression. Defaults to `@all`.
+    /// Host-set expression.
     #[arg(long = "on", value_name = "SET", default_value = "@all")]
     pub on_flag: String,
 
@@ -77,24 +77,16 @@ pub struct JobsArgs {
     #[arg(value_name = "SET", conflicts_with = "on_flag")]
     pub set: Option<String>,
 
-    /// Include jobs that have already finished.
-    ///
-    /// Finished jobs are read from job directories; active jobs use one index
-    /// per host.
+    /// Include finished jobs.
     #[arg(long)]
     pub all: bool,
 
-    /// Do not prune old finished job directories while listing.
-    ///
-    /// Keeps inspection from changing target retention. Ordinary `jobs` still
-    /// applies the configured retention sweep.
+    /// Skip the retention cleanup that `jobs` normally runs.
     #[arg(long)]
     pub no_prune: bool,
 
-    /// Also list jobs belonging to other UNIX users on each host.
-    ///
-    /// Slot leases are per user, so separate accounts can hold leases on the
-    /// same GPU. Use `strict_gpu` for the machine-readable view.
+    /// Include jobs from other UNIX users. Per-user leases can let accounts
+    /// reserve the same GPU slots; use `strict_gpu` for machine-readable output.
     #[arg(long)]
     pub all_users: bool,
 
@@ -117,14 +109,12 @@ impl JobsArgs {
 /// Arguments for the verbs that name one job.
 #[derive(Debug, Args)]
 pub struct JobArgs {
-    /// The job id, or enough of its start to name one job.
-    ///
-    /// Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans
-    /// retained jobs on every selected host; a full id does not.
+    /// Job ID or unique prefix, case-insensitive. The `sd-` prefix is optional.
+    /// Only prefixes search retained jobs on selected hosts.
     #[arg(value_name = "ID")]
     pub id: String,
 
-    /// Host-set expression to search. Defaults to `@all`.
+    /// Host-set expression to search.
     #[arg(long, value_name = "SET", default_value = "@all")]
     pub on: String,
 }
@@ -132,14 +122,12 @@ pub struct JobArgs {
 /// Arguments for `logs` and `tail`.
 #[derive(Debug, Args)]
 pub struct LogArgs {
-    /// The job id, or enough of its start to name one job.
-    ///
-    /// Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans
-    /// retained jobs on every selected host; a full id does not.
+    /// Job ID or unique prefix, case-insensitive. The `sd-` prefix is optional.
+    /// Only prefixes search retained jobs on selected hosts.
     #[arg(value_name = "ID")]
     pub id: String,
 
-    /// Host-set expression to search. Defaults to `@all`.
+    /// Host-set expression to search.
     #[arg(long, value_name = "SET", default_value = "@all")]
     pub on: String,
 
@@ -151,7 +139,7 @@ pub struct LogArgs {
     #[arg(long, value_name = "BYTES", default_value_t = 0)]
     pub offset: u64,
 
-    /// Keep reading until the job ends.
+    /// Keep reading until the job ends. `tail` follows by default.
     #[arg(long)]
     pub follow: bool,
 }
@@ -165,10 +153,8 @@ pub struct LogArgs {
     ["id", "manifest", "gang", "all_mine"]
 )))]
 pub struct CancelArgs {
-    /// The job id, or enough of its start to name one job.
-    ///
-    /// Prefixes are case-insensitive, and may omit `sd-`. Prefix lookup scans
-    /// retained jobs on every selected host; a full id does not.
+    /// Job ID or unique prefix, case-insensitive. The `sd-` prefix is optional.
+    /// Only prefixes search retained jobs on selected hosts.
     #[arg(value_name = "ID")]
     pub id: Option<String>,
 
@@ -188,7 +174,7 @@ pub struct CancelArgs {
     #[arg(long)]
     pub all_mine: bool,
 
-    /// Host-set expression to search. Defaults to `@all`.
+    /// Host-set expression to search.
     #[arg(long, value_name = "SET", default_value = "@all")]
     pub on: String,
 
@@ -411,15 +397,15 @@ impl ResumeArgs {
 /// Arguments for `watch`.
 #[derive(Debug, Args)]
 pub struct WatchArgs {
-    /// The stored gang identity returned by submission.
+    /// Gang ID from `submit`.
     #[arg(value_name = "GANG-ID")]
     pub gang_id: String,
 
-    /// Select one coordinated run when a manifest name has several lineages.
+    /// Select this run. Required when several runs share a manifest name.
     #[arg(long = "run-id", value_name = "RUN_ID")]
     pub run_id: Option<String>,
 
-    /// Host-set expression to search. Defaults to `@all`.
+    /// Host-set expression to search.
     #[arg(long, value_name = "SET", default_value = "@all")]
     pub on: String,
 

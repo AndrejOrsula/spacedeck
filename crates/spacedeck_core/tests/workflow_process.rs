@@ -142,7 +142,7 @@ fn target_authority_process_regressions() {
     let output = Command::new("python3")
         .arg(script)
         .output()
-        .expect("workflow process gates require Linux Python 3.9+");
+        .expect("workflow process tests require Linux and Python 3.9+");
     assert!(
         output.status.success(),
         "target workflow regressions failed:\n{}\n{}",

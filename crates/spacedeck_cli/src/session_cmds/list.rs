@@ -12,7 +12,7 @@ use spacedeck::{contract, ops};
 /// Arguments for `sessions`.
 #[derive(Debug, Args)]
 pub struct SessionsArgs {
-    /// Host-set expression. Defaults to `@all`.
+    /// Host-set expression.
     #[arg(long = "on", value_name = "SET", default_value = "@all")]
     pub on_flag: String,
 
@@ -20,10 +20,7 @@ pub struct SessionsArgs {
     #[arg(value_name = "SET", conflicts_with = "on_flag")]
     pub set: Option<String>,
 
-    /// Include sessions that have already exited.
-    ///
-    /// Exited sessions remain listed by zellij and can accumulate. Use `--all`
-    /// to include them, as with `jobs`.
+    /// Include exited sessions. Zellij keeps them, so they can accumulate.
     #[arg(long)]
     pub all: bool,
 }
