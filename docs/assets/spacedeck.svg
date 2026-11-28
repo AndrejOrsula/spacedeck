@@ -1,0 +1,515 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 404" width="960" height="404" role="img" aria-labelledby="title desc">
+<title id="title">Animated overview</title>
+<defs><clipPath id="term"><rect x="16" y="16" width="600" height="316" rx="10"/></clipPath><clipPath id="full"><rect x="12" y="12" width="936" height="380" rx="10"/></clipPath><linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#79c0ff"/><stop offset="1" stop-color="#d2a8ff"/></linearGradient><linearGradient id="accent-label" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#79c0ff"/><stop offset="1" stop-color="#d2a8ff"/></linearGradient><linearGradient id="accent-caption" gradientUnits="userSpaceOnUse" x1="420.0" y1="0" x2="680.0" y2="0"><stop offset="0" stop-color="#79c0ff"/><stop offset="1" stop-color="#d2a8ff"/></linearGradient><filter id="glow" x="-5%" y="-8%" width="110%" height="116%"><feGaussianBlur stdDeviation="6"/></filter></defs>
+<desc id="desc">A loop over four machines reached over SSH. status lists which machines are up with their load, memory and GPUs. run sends one command to the @build group and prints identical output once. submit places five queued jobs in free slots. tail follows one job's log. sync pulls checkpoints with a saved profile. Finally the terminal dashboard opens over everything and steps through its Fleet, Jobs, Logs, Sync and Sessions tabs.</desc>
+<style>
+.grow { transform-box: fill-box; transform-origin: 0 0; }
+.ring { transform-box: fill-box; transform-origin: center; }
+@keyframes k1 { 0.000% { opacity: 1 } 70.312% { opacity: 1 } 71.250% { opacity: 0 } 98.750% { opacity: 0 } 100.000% { opacity: 1 } }
+.k1 { animation: k1 32s ease-in-out infinite; }
+@keyframes k2 { 0.000% { opacity: 0 } 0.625% { opacity: 1 } 13.375% { opacity: 1 } 14.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.k2 { animation: k2 32s ease-in-out infinite; }
+@keyframes k3 { 0.000% { transform: translateX(0) } 0.625% { transform: translateX(0); animation-timing-function: steps(16, end) } 2.031% { transform: translateX(124.8px) } 14.062% { transform: translateX(124.8px) } 14.066% { transform: translateX(0) } 100.000% { transform: translateX(0) } }
+.k3 { animation: k3 32s ease-in-out infinite; }
+@keyframes k4 { 0.000% { opacity: 0 } 3.125% { opacity: 0 } 3.438% { opacity: 1 } 14.062% { opacity: 1 } 14.066% { opacity: 0 } 100.000% { opacity: 0 } }
+.k4 { animation: k4 32s ease-in-out infinite; }
+@keyframes k5 { 0.000% { opacity: 0 } 4.844% { opacity: 0 } 5.156% { opacity: 1 } 14.062% { opacity: 1 } 14.066% { opacity: 0 } 100.000% { opacity: 0 } }
+.k5 { animation: k5 32s ease-in-out infinite; }
+@keyframes k6 { 0.000% { opacity: 0 } 5.312% { opacity: 0 } 5.625% { opacity: 1 } 14.062% { opacity: 1 } 14.066% { opacity: 0 } 100.000% { opacity: 0 } }
+.k6 { animation: k6 32s ease-in-out infinite; }
+@keyframes k7 { 0.000% { opacity: 0 } 5.781% { opacity: 0 } 6.094% { opacity: 1 } 14.062% { opacity: 1 } 14.066% { opacity: 0 } 100.000% { opacity: 0 } }
+.k7 { animation: k7 32s ease-in-out infinite; }
+@keyframes k8 { 0.000% { opacity: 0 } 6.250% { opacity: 0 } 6.562% { opacity: 1 } 14.062% { opacity: 1 } 14.066% { opacity: 0 } 100.000% { opacity: 0 } }
+.k8 { animation: k8 32s ease-in-out infinite; }
+@keyframes k9 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 2.344% { transform: translate(0px, 0px); opacity: 0 } 2.531% { opacity: 1 } 3.250% { opacity: 1 } 3.438% { transform: translate(114px, -117px); opacity: 0 } 100.000% { transform: translate(114px, -117px); opacity: 0 } }
+.k9 { animation: k9 32s ease-in-out infinite; }
+@keyframes k10 { 0.000% { transform: translate(114px, -117px); opacity: 0 } 3.438% { transform: translate(114px, -117px); opacity: 0 } 3.625% { opacity: 1 } 4.656% { opacity: 1 } 4.844% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k10 { animation: k10 32s ease-in-out infinite; }
+@keyframes k11 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 2.344% { transform: translate(0px, 0px); opacity: 0 } 2.531% { opacity: 1 } 3.250% { opacity: 1 } 3.438% { transform: translate(114px, -41px); opacity: 0 } 100.000% { transform: translate(114px, -41px); opacity: 0 } }
+.k11 { animation: k11 32s ease-in-out infinite; }
+@keyframes k12 { 0.000% { transform: translate(114px, -41px); opacity: 0 } 3.906% { transform: translate(114px, -41px); opacity: 0 } 4.094% { opacity: 1 } 5.125% { opacity: 1 } 5.312% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k12 { animation: k12 32s ease-in-out infinite; }
+@keyframes k13 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 2.344% { transform: translate(0px, 0px); opacity: 0 } 2.531% { opacity: 1 } 3.250% { opacity: 1 } 3.438% { transform: translate(114px, 35px); opacity: 0 } 100.000% { transform: translate(114px, 35px); opacity: 0 } }
+.k13 { animation: k13 32s ease-in-out infinite; }
+@keyframes k14 { 0.000% { transform: translate(114px, 35px); opacity: 0 } 4.375% { transform: translate(114px, 35px); opacity: 0 } 4.563% { opacity: 1 } 5.594% { opacity: 1 } 5.781% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k14 { animation: k14 32s ease-in-out infinite; }
+@keyframes k15 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 2.344% { transform: translate(0px, 0px); opacity: 0 } 2.531% { opacity: 1 } 3.250% { opacity: 1 } 3.438% { transform: translate(114px, 111px); opacity: 0 } 100.000% { transform: translate(114px, 111px); opacity: 0 } }
+.k15 { animation: k15 32s ease-in-out infinite; }
+@keyframes k16 { 0.000% { transform: translate(114px, 111px); opacity: 0 } 4.844% { transform: translate(114px, 111px); opacity: 0 } 5.031% { opacity: 1 } 6.062% { opacity: 1 } 6.250% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k16 { animation: k16 32s ease-in-out infinite; }
+@keyframes k17 { 0.000% { opacity: 0 } 14.062% { opacity: 0 } 14.688% { opacity: 1 } 27.438% { opacity: 1 } 28.062% { opacity: 0 } 100.000% { opacity: 0 } }
+.k17 { animation: k17 32s ease-in-out infinite; }
+@keyframes k18 { 0.000% { transform: translateX(0) } 14.688% { transform: translateX(0); animation-timing-function: steps(34, end) } 17.663% { transform: translateX(265.2px) } 28.125% { transform: translateX(265.2px) } 28.128% { transform: translateX(0) } 100.000% { transform: translateX(0) } }
+.k18 { animation: k18 32s ease-in-out infinite; }
+@keyframes k19 { 0.000% { opacity: 0 } 21.875% { opacity: 0 } 22.188% { opacity: 1 } 28.125% { opacity: 1 } 28.128% { opacity: 0 } 100.000% { opacity: 0 } }
+.k19 { animation: k19 32s ease-in-out infinite; }
+@keyframes k20 { 0.000% { opacity: 0 } 21.875% { opacity: 0 } 22.188% { opacity: 1 } 28.125% { opacity: 1 } 28.128% { opacity: 0 } 100.000% { opacity: 0 } }
+.k20 { animation: k20 32s ease-in-out infinite; }
+@keyframes k21 { 0.000% { opacity: 0 } 22.656% { opacity: 0 } 22.969% { opacity: 1 } 28.125% { opacity: 1 } 28.128% { opacity: 0 } 100.000% { opacity: 0 } }
+.k21 { animation: k21 32s ease-in-out infinite; }
+@keyframes k22 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 18.281% { transform: translate(0px, 0px); opacity: 0 } 18.469% { opacity: 1 } 19.344% { opacity: 1 } 19.531% { transform: translate(114px, -117px); opacity: 0 } 100.000% { transform: translate(114px, -117px); opacity: 0 } }
+.k22 { animation: k22 32s ease-in-out infinite; }
+@keyframes k23 { 0.000% { transform: translate(114px, -117px); opacity: 0 } 20.156% { transform: translate(114px, -117px); opacity: 0 } 20.344% { opacity: 1 } 21.375% { opacity: 1 } 21.562% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k23 { animation: k23 32s ease-in-out infinite; }
+@keyframes k24 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 18.281% { transform: translate(0px, 0px); opacity: 0 } 18.469% { opacity: 1 } 19.344% { opacity: 1 } 19.531% { transform: translate(114px, -41px); opacity: 0 } 100.000% { transform: translate(114px, -41px); opacity: 0 } }
+.k24 { animation: k24 32s ease-in-out infinite; }
+@keyframes k25 { 0.000% { transform: translate(114px, -41px); opacity: 0 } 20.406% { transform: translate(114px, -41px); opacity: 0 } 20.594% { opacity: 1 } 21.625% { opacity: 1 } 21.812% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k25 { animation: k25 32s ease-in-out infinite; }
+@keyframes k26 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 18.281% { transform: translate(0px, 0px); opacity: 0 } 18.469% { opacity: 1 } 19.344% { opacity: 1 } 19.531% { transform: translate(114px, 35px); opacity: 0 } 100.000% { transform: translate(114px, 35px); opacity: 0 } }
+.k26 { animation: k26 32s ease-in-out infinite; }
+@keyframes k27 { 0.000% { transform: translate(114px, 35px); opacity: 0 } 20.656% { transform: translate(114px, 35px); opacity: 0 } 20.844% { opacity: 1 } 21.875% { opacity: 1 } 22.062% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k27 { animation: k27 32s ease-in-out infinite; }
+@keyframes k28 { 0.000% { opacity: 0 } 28.125% { opacity: 0 } 28.750% { opacity: 1 } 41.500% { opacity: 1 } 42.125% { opacity: 0 } 100.000% { opacity: 0 } }
+.k28 { animation: k28 32s ease-in-out infinite; }
+@keyframes k29 { 0.000% { transform: translateX(0) } 28.750% { transform: translateX(0); animation-timing-function: steps(27, end) } 31.112% { transform: translateX(210.6px) } 42.188% { transform: translateX(210.6px) } 42.191% { transform: translateX(0) } 100.000% { transform: translateX(0) } }
+.k29 { animation: k29 32s ease-in-out infinite; }
+@keyframes k30 { 0.000% { opacity: 0 } 32.656% { opacity: 0 } 32.969% { opacity: 1 } 42.188% { opacity: 1 } 42.191% { opacity: 0 } 100.000% { opacity: 0 } }
+.k30 { animation: k30 32s ease-in-out infinite; }
+@keyframes k31 { 0.000% { opacity: 0 } 33.750% { opacity: 0 } 34.062% { opacity: 1 } 42.188% { opacity: 1 } 42.191% { opacity: 0 } 100.000% { opacity: 0 } }
+.k31 { animation: k31 32s ease-in-out infinite; }
+@keyframes k32 { 0.000% { opacity: 0 } 34.844% { opacity: 0 } 35.156% { opacity: 1 } 42.188% { opacity: 1 } 42.191% { opacity: 0 } 100.000% { opacity: 0 } }
+.k32 { animation: k32 32s ease-in-out infinite; }
+@keyframes k33 { 0.000% { opacity: 0 } 35.938% { opacity: 0 } 36.250% { opacity: 1 } 42.188% { opacity: 1 } 42.191% { opacity: 0 } 100.000% { opacity: 0 } }
+.k33 { animation: k33 32s ease-in-out infinite; }
+@keyframes k34 { 0.000% { opacity: 0 } 37.031% { opacity: 0 } 37.344% { opacity: 1 } 42.188% { opacity: 1 } 42.191% { opacity: 0 } 100.000% { opacity: 0 } }
+.k34 { animation: k34 32s ease-in-out infinite; }
+@keyframes k35 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 31.094% { transform: translate(0px, 0px); opacity: 0 } 31.281% { opacity: 1 } 32.469% { opacity: 1 } 32.656% { transform: translate(258px, -117px); opacity: 0 } 100.000% { transform: translate(258px, -117px); opacity: 0 } }
+.k35 { animation: k35 32s ease-in-out infinite; }
+@keyframes k36 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 32.188% { transform: translate(0px, 0px); opacity: 0 } 32.375% { opacity: 1 } 33.562% { opacity: 1 } 33.750% { transform: translate(258px, -41px); opacity: 0 } 100.000% { transform: translate(258px, -41px); opacity: 0 } }
+.k36 { animation: k36 32s ease-in-out infinite; }
+@keyframes k37 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 33.281% { transform: translate(0px, 0px); opacity: 0 } 33.469% { opacity: 1 } 34.656% { opacity: 1 } 34.844% { transform: translate(258px, 35px); opacity: 0 } 100.000% { transform: translate(258px, 35px); opacity: 0 } }
+.k37 { animation: k37 32s ease-in-out infinite; }
+@keyframes k38 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 34.375% { transform: translate(0px, 0px); opacity: 0 } 34.562% { opacity: 1 } 35.750% { opacity: 1 } 35.938% { transform: translate(258px, 111px); opacity: 0 } 100.000% { transform: translate(258px, 111px); opacity: 0 } }
+.k38 { animation: k38 32s ease-in-out infinite; }
+@keyframes k39 { 0.000% { transform: translate(0px, 0px); opacity: 0 } 35.469% { transform: translate(0px, 0px); opacity: 0 } 35.656% { opacity: 1 } 36.844% { opacity: 1 } 37.031% { transform: translate(286px, -117px); opacity: 0 } 100.000% { transform: translate(286px, -117px); opacity: 0 } }
+.k39 { animation: k39 32s ease-in-out infinite; }
+@keyframes k40 { 0.000% { opacity: 0 } 42.188% { opacity: 0 } 42.812% { opacity: 1 } 55.562% { opacity: 1 } 56.188% { opacity: 0 } 100.000% { opacity: 0 } }
+.k40 { animation: k40 32s ease-in-out infinite; }
+@keyframes k41 { 0.000% { transform: translateX(0) } 42.812% { transform: translateX(0); animation-timing-function: steps(44, end) } 46.662% { transform: translateX(343.2px) } 56.250% { transform: translateX(343.2px) } 56.253% { transform: translateX(0) } 100.000% { transform: translateX(0) } }
+.k41 { animation: k41 32s ease-in-out infinite; }
+@keyframes k42 { 0.000% { opacity: 0 } 48.438% { opacity: 0 } 48.750% { opacity: 1 } 56.250% { opacity: 1 } 56.253% { opacity: 0 } 100.000% { opacity: 0 } }
+.k42 { animation: k42 32s ease-in-out infinite; }
+@keyframes k43 { 0.000% { opacity: 0 } 50.625% { opacity: 0 } 50.938% { opacity: 1 } 56.250% { opacity: 1 } 56.253% { opacity: 0 } 100.000% { opacity: 0 } }
+.k43 { animation: k43 32s ease-in-out infinite; }
+@keyframes k44 { 0.000% { opacity: 0 } 52.812% { opacity: 0 } 53.125% { opacity: 1 } 56.250% { opacity: 1 } 56.253% { opacity: 0 } 100.000% { opacity: 0 } }
+.k44 { animation: k44 32s ease-in-out infinite; }
+@keyframes k45 { 0.000% { transform: translate(114px, 111px); opacity: 0 } 47.031% { transform: translate(114px, 111px); opacity: 0 } 47.219% { opacity: 1 } 48.250% { opacity: 1 } 48.438% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k45 { animation: k45 32s ease-in-out infinite; }
+@keyframes k46 { 0.000% { transform: translate(114px, 111px); opacity: 0 } 49.219% { transform: translate(114px, 111px); opacity: 0 } 49.406% { opacity: 1 } 50.438% { opacity: 1 } 50.625% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k46 { animation: k46 32s ease-in-out infinite; }
+@keyframes k47 { 0.000% { transform: translate(114px, 111px); opacity: 0 } 51.406% { transform: translate(114px, 111px); opacity: 0 } 51.594% { opacity: 1 } 52.625% { opacity: 1 } 52.812% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k47 { animation: k47 32s ease-in-out infinite; }
+@keyframes k48 { 0.000% { opacity: 0 } 56.250% { opacity: 0 } 56.875% { opacity: 1 } 69.625% { opacity: 1 } 70.250% { opacity: 0 } 100.000% { opacity: 0 } }
+.k48 { animation: k48 32s ease-in-out infinite; }
+@keyframes k49 { 0.000% { transform: translateX(0) } 56.875% { transform: translateX(0); animation-timing-function: steps(26, end) } 59.150% { transform: translateX(202.8px) } 70.312% { transform: translateX(202.8px) } 70.316% { transform: translateX(0) } 100.000% { transform: translateX(0) } }
+.k49 { animation: k49 32s ease-in-out infinite; }
+@keyframes k50 { 0.000% { opacity: 0 } 61.719% { opacity: 0 } 62.031% { opacity: 1 } 70.312% { opacity: 1 } 70.316% { opacity: 0 } 100.000% { opacity: 0 } }
+.k50 { animation: k50 32s ease-in-out infinite; }
+@keyframes k51 { 0.000% { opacity: 0 } 62.656% { opacity: 0 } 62.969% { opacity: 1 } 70.312% { opacity: 1 } 70.316% { opacity: 0 } 100.000% { opacity: 0 } }
+.k51 { animation: k51 32s ease-in-out infinite; }
+@keyframes k52 { 0.000% { opacity: 0 } 63.594% { opacity: 0 } 63.906% { opacity: 1 } 70.312% { opacity: 1 } 70.316% { opacity: 0 } 100.000% { opacity: 0 } }
+.k52 { animation: k52 32s ease-in-out infinite; }
+@keyframes k53 { 0.000% { transform: translate(114px, -117px); opacity: 0 } 60.000% { transform: translate(114px, -117px); opacity: 0 } 60.187% { opacity: 1 } 61.531% { opacity: 1 } 61.719% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k53 { animation: k53 32s ease-in-out infinite; }
+@keyframes k54 { 0.000% { transform: translate(114px, -41px); opacity: 0 } 60.938% { transform: translate(114px, -41px); opacity: 0 } 61.125% { opacity: 1 } 62.469% { opacity: 1 } 62.656% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k54 { animation: k54 32s ease-in-out infinite; }
+@keyframes k55 { 0.000% { transform: translate(114px, 35px); opacity: 0 } 61.875% { transform: translate(114px, 35px); opacity: 0 } 62.062% { opacity: 1 } 63.406% { opacity: 1 } 63.594% { transform: translate(0px, 0px); opacity: 0 } 100.000% { transform: translate(0px, 0px); opacity: 0 } }
+.k55 { animation: k55 32s ease-in-out infinite; }
+@keyframes k56 { 0.000% { opacity: 0 } 2.969% { opacity: 0 } 3.281% { opacity: 1 } 4.688% { opacity: 1 } 5.000% { opacity: 0 } 19.219% { opacity: 0 } 19.531% { opacity: 1 } 20.469% { opacity: 1 } 20.781% { opacity: 0 } 32.344% { opacity: 0 } 32.656% { opacity: 1 } 33.594% { opacity: 1 } 33.906% { opacity: 0 } 36.719% { opacity: 0 } 37.031% { opacity: 1 } 37.969% { opacity: 1 } 38.281% { opacity: 0 } 59.844% { opacity: 0 } 60.156% { opacity: 1 } 60.938% { opacity: 1 } 61.250% { opacity: 0 } 100.000% { opacity: 0 } }
+.k56 { animation: k56 32s ease-in-out infinite; }
+@keyframes k57 { 0.000% { opacity: 0 } 3.281% { opacity: 0 } 3.594% { opacity: 1 } 5.156% { opacity: 1 } 5.469% { opacity: 0 } 19.219% { opacity: 0 } 19.531% { opacity: 1 } 20.781% { opacity: 1 } 21.094% { opacity: 0 } 33.438% { opacity: 0 } 33.750% { opacity: 1 } 34.688% { opacity: 1 } 35.000% { opacity: 0 } 60.781% { opacity: 0 } 61.094% { opacity: 1 } 61.875% { opacity: 1 } 62.187% { opacity: 0 } 100.000% { opacity: 0 } }
+.k57 { animation: k57 32s ease-in-out infinite; }
+@keyframes k58 { 0.000% { opacity: 0 } 3.594% { opacity: 0 } 3.906% { opacity: 1 } 5.625% { opacity: 1 } 5.938% { opacity: 0 } 19.219% { opacity: 0 } 19.531% { opacity: 1 } 21.094% { opacity: 1 } 21.406% { opacity: 0 } 34.531% { opacity: 0 } 34.844% { opacity: 1 } 35.781% { opacity: 1 } 36.094% { opacity: 0 } 61.719% { opacity: 0 } 62.031% { opacity: 1 } 62.812% { opacity: 1 } 63.125% { opacity: 0 } 100.000% { opacity: 0 } }
+.k58 { animation: k58 32s ease-in-out infinite; }
+@keyframes k59 { 0.000% { opacity: 0 } 3.906% { opacity: 0 } 4.219% { opacity: 1 } 6.094% { opacity: 1 } 6.406% { opacity: 0 } 35.625% { opacity: 0 } 35.938% { opacity: 1 } 36.875% { opacity: 1 } 37.188% { opacity: 0 } 46.719% { opacity: 0 } 47.031% { opacity: 1 } 52.812% { opacity: 1 } 53.125% { opacity: 0 } 100.000% { opacity: 0 } }
+.k59 { animation: k59 32s ease-in-out infinite; }
+@keyframes k60 { 0.000% { opacity: 0 } 35.938% { opacity: 0 } 36.406% { opacity: 1 } 71.875% { opacity: 1 } 71.878% { opacity: 0 } 100.000% { opacity: 0 } }
+.k60 { animation: k60 32s ease-in-out infinite; }
+@keyframes k61 { 0.000% { opacity: 0 } 32.625% { opacity: 0 } 32.656% { opacity: 1 } 71.875% { opacity: 1 } 71.878% { opacity: 0 } 100.000% { opacity: 0 } }
+.k61 { animation: k61 32s ease-in-out infinite; }
+@keyframes k62 { 0.000% { opacity: 0 } 33.719% { opacity: 0 } 33.750% { opacity: 1 } 71.875% { opacity: 1 } 71.878% { opacity: 0 } 100.000% { opacity: 0 } }
+.k62 { animation: k62 32s ease-in-out infinite; }
+@keyframes k63 { 0.000% { opacity: 0 } 34.812% { opacity: 0 } 34.844% { opacity: 1 } 71.875% { opacity: 1 } 71.878% { opacity: 0 } 100.000% { opacity: 0 } }
+.k63 { animation: k63 32s ease-in-out infinite; }
+@keyframes k64 { 0.000% { opacity: 0 } 35.906% { opacity: 0 } 35.938% { opacity: 1 } 71.875% { opacity: 1 } 71.878% { opacity: 0 } 100.000% { opacity: 0 } }
+.k64 { animation: k64 32s ease-in-out infinite; }
+@keyframes k65 { 0.000% { opacity: 0 } 37.000% { opacity: 0 } 37.031% { opacity: 1 } 71.875% { opacity: 1 } 71.878% { opacity: 0 } 100.000% { opacity: 0 } }
+.k65 { animation: k65 32s ease-in-out infinite; }
+@keyframes k66 { 0.000% { opacity: 0 } 0.469% { opacity: 1 } 13.531% { opacity: 1 } 14.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.k66 { animation: k66 32s ease-in-out infinite; }
+@keyframes k67 { 0.000% { opacity: 0 } 0.625% { opacity: 1 } 13.375% { opacity: 1 } 14.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.k67 { animation: k67 32s ease-in-out infinite; }
+@keyframes k68 { 0.000% { opacity: 0 } 14.062% { opacity: 0 } 14.531% { opacity: 1 } 27.594% { opacity: 1 } 28.062% { opacity: 0 } 100.000% { opacity: 0 } }
+.k68 { animation: k68 32s ease-in-out infinite; }
+@keyframes k69 { 0.000% { opacity: 0 } 14.062% { opacity: 0 } 14.688% { opacity: 1 } 27.438% { opacity: 1 } 28.062% { opacity: 0 } 100.000% { opacity: 0 } }
+.k69 { animation: k69 32s ease-in-out infinite; }
+@keyframes k70 { 0.000% { opacity: 0 } 28.125% { opacity: 0 } 28.594% { opacity: 1 } 41.656% { opacity: 1 } 42.125% { opacity: 0 } 100.000% { opacity: 0 } }
+.k70 { animation: k70 32s ease-in-out infinite; }
+@keyframes k71 { 0.000% { opacity: 0 } 28.125% { opacity: 0 } 28.750% { opacity: 1 } 41.500% { opacity: 1 } 42.125% { opacity: 0 } 100.000% { opacity: 0 } }
+.k71 { animation: k71 32s ease-in-out infinite; }
+@keyframes k72 { 0.000% { opacity: 0 } 42.188% { opacity: 0 } 42.656% { opacity: 1 } 55.719% { opacity: 1 } 56.188% { opacity: 0 } 100.000% { opacity: 0 } }
+.k72 { animation: k72 32s ease-in-out infinite; }
+@keyframes k73 { 0.000% { opacity: 0 } 42.188% { opacity: 0 } 42.812% { opacity: 1 } 55.562% { opacity: 1 } 56.188% { opacity: 0 } 100.000% { opacity: 0 } }
+.k73 { animation: k73 32s ease-in-out infinite; }
+@keyframes k74 { 0.000% { opacity: 0 } 56.250% { opacity: 0 } 56.719% { opacity: 1 } 69.781% { opacity: 1 } 70.250% { opacity: 0 } 100.000% { opacity: 0 } }
+.k74 { animation: k74 32s ease-in-out infinite; }
+@keyframes k75 { 0.000% { opacity: 0 } 56.250% { opacity: 0 } 56.875% { opacity: 1 } 69.625% { opacity: 1 } 70.250% { opacity: 0 } 100.000% { opacity: 0 } }
+.k75 { animation: k75 32s ease-in-out infinite; }
+@keyframes k76 { 0.000% { opacity: 0 } 70.312% { opacity: 0 } 70.781% { opacity: 1 } 98.531% { opacity: 1 } 99.000% { opacity: 0 } 100.000% { opacity: 0 } }
+.k76 { animation: k76 32s ease-in-out infinite; }
+@keyframes k77 { 0.000% { transform: translate(4px, 4px) scale(0.6410, 0.8316); opacity: 0 } 70.312% { transform: translate(4px, 4px) scale(0.6410, 0.8316); opacity: 0 } 70.469% { transform: translate(4px, 4px) scale(0.6410, 0.8316); opacity: 1; animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1) } 72.656% { transform: translate(0px, 0px) scale(1, 1); opacity: 1 } 97.656% { transform: translate(0px, 0px) scale(1, 1); opacity: 1 } 98.750% { transform: translate(0px, 0px) scale(1, 1); opacity: 0 } 100.000% { transform: translate(0px, 0px) scale(1, 1); opacity: 0 } }
+.k77 { animation: k77 32s ease-in-out infinite; }
+@keyframes k78 { 0.000% { opacity: 0 } 71.875% { opacity: 0 } 72.969% { opacity: 1 } 76.250% { opacity: 0.55 } 97.656% { opacity: 0.55 } 98.750% { opacity: 0 } 100.000% { opacity: 0 } }
+.k78 { animation: k78 32s ease-in-out infinite; }
+@keyframes k79 { 0.000% { opacity: 0 } 72.188% { opacity: 0 } 72.812% { opacity: 1 } 97.656% { opacity: 1 } 98.750% { opacity: 0 } 100.000% { opacity: 0 } }
+.k79 { animation: k79 32s ease-in-out infinite; }
+@keyframes k80 { 0.000% { transform: scale(1, 1); opacity: 0 } 72.500% { transform: scale(1, 1); opacity: 0 } 72.656% { transform: scale(1, 1); opacity: 0.9 } 75.000% { transform: scale(1.012, 1.03); opacity: 0 } 100.000% { transform: scale(1.012, 1.03); opacity: 0 } }
+.k80 { animation: k80 32s ease-in-out infinite; }
+@keyframes k81 { 0.000% { opacity: 0 } 72.031% { opacity: 0 } 72.656% { opacity: 1 } 97.656% { opacity: 1 } 98.750% { opacity: 0 } 100.000% { opacity: 0 } }
+.k81 { animation: k81 32s ease-in-out infinite; }
+@keyframes k82 { 0.000% { opacity: 0 } 72.188% { opacity: 0 } 72.375% { opacity: 1 } 74.684% { opacity: 1 } 74.688% { opacity: 0 } 100.000% { opacity: 0 } }
+.k82 { animation: k82 32s ease-in-out infinite; }
+@keyframes k83 { 0.000% { transform: translateX(0) } 72.812% { transform: translateX(0); animation-timing-function: steps(13, end) } 74.219% { transform: translateX(105.3px) } 74.688% { transform: translateX(105.3px) } 74.691% { transform: translateX(0) } 100.000% { transform: translateX(0) } }
+.k83 { animation: k83 32s ease-in-out infinite; }
+@keyframes k84 { 0.000% { opacity: 0 } 74.688% { opacity: 0 } 74.875% { opacity: 1 } 99.997% { opacity: 1 } 100.000% { opacity: 0 } }
+.k84 { animation: k84 32s ease-in-out infinite; }
+@keyframes k85 { 0.000% { opacity: 0 } 74.688% { opacity: 0 } 74.875% { opacity: 1 } 80.309% { opacity: 1 } 80.312% { opacity: 0 } 100.000% { opacity: 0 } }
+.k85 { animation: k85 32s ease-in-out infinite; }
+@keyframes k86 { 0.000% { opacity: 0 } 80.312% { opacity: 0 } 80.500% { opacity: 1 } 84.684% { opacity: 1 } 84.688% { opacity: 0 } 100.000% { opacity: 0 } }
+.k86 { animation: k86 32s ease-in-out infinite; }
+@keyframes k87 { 0.000% { opacity: 0 } 84.688% { opacity: 0 } 84.875% { opacity: 1 } 89.372% { opacity: 1 } 89.375% { opacity: 0 } 100.000% { opacity: 0 } }
+.k87 { animation: k87 32s ease-in-out infinite; }
+@keyframes k88 { 0.000% { opacity: 0 } 89.375% { opacity: 0 } 89.562% { opacity: 1 } 92.809% { opacity: 1 } 92.812% { opacity: 0 } 100.000% { opacity: 0 } }
+.k88 { animation: k88 32s ease-in-out infinite; }
+@keyframes k89 { 0.000% { opacity: 0 } 92.812% { opacity: 0 } 93.000% { opacity: 1 } 99.997% { opacity: 1 } 100.000% { opacity: 0 } }
+.k89 { animation: k89 32s ease-in-out infinite; }
+@keyframes k90 { 0.000% { opacity: 0 } 74.688% { opacity: 0 } 74.875% { opacity: 1 } 80.309% { opacity: 1 } 80.312% { opacity: 0 } 100.000% { opacity: 0 } }
+.k90 { animation: k90 32s ease-in-out infinite; }
+@keyframes k91 { 0.000% { opacity: 0 } 74.688% { opacity: 0 } 74.875% { opacity: 1 } 76.091% { opacity: 1 } 76.094% { opacity: 0 } 100.000% { opacity: 0 } }
+.k91 { animation: k91 32s ease-in-out infinite; }
+@keyframes k92 { 0.000% { opacity: 0 } 76.094% { opacity: 0 } 76.281% { opacity: 1 } 77.497% { opacity: 1 } 77.500% { opacity: 0 } 100.000% { opacity: 0 } }
+.k92 { animation: k92 32s ease-in-out infinite; }
+@keyframes k93 { 0.000% { opacity: 0 } 77.500% { opacity: 0 } 77.687% { opacity: 1 } 78.903% { opacity: 1 } 78.906% { opacity: 0 } 100.000% { opacity: 0 } }
+.k93 { animation: k93 32s ease-in-out infinite; }
+@keyframes k94 { 0.000% { opacity: 0 } 78.906% { opacity: 0 } 79.094% { opacity: 1 } 80.309% { opacity: 1 } 80.312% { opacity: 0 } 100.000% { opacity: 0 } }
+.k94 { animation: k94 32s ease-in-out infinite; }
+@keyframes k95 { 0.000% { opacity: 0 } 80.312% { opacity: 0 } 80.500% { opacity: 1 } 84.684% { opacity: 1 } 84.688% { opacity: 0 } 100.000% { opacity: 0 } }
+.k95 { animation: k95 32s ease-in-out infinite; }
+@keyframes k96 { 0.000% { opacity: 0 } 80.312% { opacity: 0 } 80.500% { opacity: 1 } 81.247% { opacity: 1 } 81.250% { opacity: 0 } 100.000% { opacity: 0 } }
+.k96 { animation: k96 32s ease-in-out infinite; }
+@keyframes k97 { 0.000% { opacity: 0 } 81.250% { opacity: 0 } 81.438% { opacity: 1 } 82.184% { opacity: 1 } 82.188% { opacity: 0 } 100.000% { opacity: 0 } }
+.k97 { animation: k97 32s ease-in-out infinite; }
+@keyframes k98 { 0.000% { opacity: 0 } 82.188% { opacity: 0 } 82.375% { opacity: 1 } 83.122% { opacity: 1 } 83.125% { opacity: 0 } 100.000% { opacity: 0 } }
+.k98 { animation: k98 32s ease-in-out infinite; }
+@keyframes k99 { 0.000% { opacity: 0 } 83.125% { opacity: 0 } 83.312% { opacity: 1 } 84.684% { opacity: 1 } 84.688% { opacity: 0 } 100.000% { opacity: 0 } }
+.k99 { animation: k99 32s ease-in-out infinite; }
+@keyframes k100 { 0.000% { opacity: 0 } 84.688% { opacity: 0 } 84.875% { opacity: 1 } 89.372% { opacity: 1 } 89.375% { opacity: 0 } 100.000% { opacity: 0 } }
+.k100 { animation: k100 32s ease-in-out infinite; }
+@keyframes k101 { 0.000% { opacity: 0 } 84.688% { opacity: 0 } 84.844% { opacity: 1 } 100.000% { opacity: 1 } }
+.k101 { animation: k101 32s ease-in-out infinite; }
+@keyframes k102 { 0.000% { opacity: 0 } 85.000% { opacity: 0 } 85.156% { opacity: 1 } 100.000% { opacity: 1 } }
+.k102 { animation: k102 32s ease-in-out infinite; }
+@keyframes k103 { 0.000% { opacity: 0 } 85.781% { opacity: 0 } 85.938% { opacity: 1 } 100.000% { opacity: 1 } }
+.k103 { animation: k103 32s ease-in-out infinite; }
+@keyframes k104 { 0.000% { opacity: 0 } 86.562% { opacity: 0 } 86.719% { opacity: 1 } 100.000% { opacity: 1 } }
+.k104 { animation: k104 32s ease-in-out infinite; }
+@keyframes k105 { 0.000% { opacity: 0 } 87.344% { opacity: 0 } 87.500% { opacity: 1 } 100.000% { opacity: 1 } }
+.k105 { animation: k105 32s ease-in-out infinite; }
+@keyframes k106 { 0.000% { opacity: 0 } 88.125% { opacity: 0 } 88.281% { opacity: 1 } 100.000% { opacity: 1 } }
+.k106 { animation: k106 32s ease-in-out infinite; }
+@keyframes k107 { 0.000% { opacity: 0 } 89.375% { opacity: 0 } 89.562% { opacity: 1 } 92.809% { opacity: 1 } 92.812% { opacity: 0 } 100.000% { opacity: 0 } }
+.k107 { animation: k107 32s ease-in-out infinite; }
+@keyframes k108 { 0.000% { opacity: 0 } 89.375% { opacity: 0 } 89.562% { opacity: 1 } 92.809% { opacity: 1 } 92.812% { opacity: 0 } 100.000% { opacity: 0 } }
+.k108 { animation: k108 32s ease-in-out infinite; }
+@keyframes k109 { 0.000% { opacity: 0 } 92.812% { opacity: 0 } 93.000% { opacity: 1 } 99.997% { opacity: 1 } 100.000% { opacity: 0 } }
+.k109 { animation: k109 32s ease-in-out infinite; }
+@keyframes k110 { 0.000% { opacity: 0 } 92.812% { opacity: 0 } 93.000% { opacity: 1 } 94.372% { opacity: 1 } 94.375% { opacity: 0 } 100.000% { opacity: 0 } }
+.k110 { animation: k110 32s ease-in-out infinite; }
+@keyframes k111 { 0.000% { opacity: 0 } 94.375% { opacity: 0 } 94.562% { opacity: 1 } 95.934% { opacity: 1 } 95.938% { opacity: 0 } 100.000% { opacity: 0 } }
+.k111 { animation: k111 32s ease-in-out infinite; }
+@keyframes k112 { 0.000% { opacity: 0 } 95.938% { opacity: 0 } 96.125% { opacity: 1 } 99.997% { opacity: 1 } 100.000% { opacity: 0 } }
+.k112 { animation: k112 32s ease-in-out infinite; }
+@keyframes k113 { 0.000% { opacity: 0 } 74.688% { opacity: 0 } 75.625% { opacity: 1 } 97.812% { opacity: 1 } 98.750% { opacity: 0 } 100.000% { opacity: 0 } }
+.k113 { animation: k113 32s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .a { animation: none !important; opacity: 0; }
+  .s1 { opacity: 1; }
+  .cover { display: none; }
+}
+</style>
+<rect x="0.5" y="0.5" width="959" height="403" rx="14" fill="#0d1117" stroke="#30363d"/>
+<g class="a k1 s1">
+<rect x="16" y="16" width="600" height="316" rx="10" fill="#161b22" stroke="#30363d"/>
+<circle cx="34" cy="33" r="5" fill="#f85149"/><circle cx="51" cy="33" r="5" fill="#d29922"/><circle cx="68" cy="33" r="5" fill="#3fb950"/><text x="316.0" y="38.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12" fill="#8b949e" text-anchor="middle">your laptop</text><line x1="16" y1="50" x2="616" y2="50" stroke="#30363d"/>
+<g class="a k2 s1" clip-path="url(#term)">
+<text x="34.0" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#3fb950" textLength="7.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">$</text>
+<text x="49.6" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="124.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">spacedeck status</text>
+<rect class="a k3 cover" x="49.6" y="64.0" width="132.6" height="19" fill="#161b22"/>
+<text x="34.0" y="98.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#8b949e" textLength="374.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k4 s1">HOST           REACH            LOAD    MEM  GPU</text>
+<text x="34.0" y="118.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="358.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k5 s1">worker1        ok               0.42    31%  -</text>
+<text x="34.0" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="358.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k6 s1">worker2        ok               1.85    64%  -</text>
+<text x="34.0" y="158.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="358.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k7 s1">worker3        ok               0.07    12%  -</text>
+<text x="34.0" y="178.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="514.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k8 s1">gpu1           ok               0.11    20%  1x NVIDIA L4 (0 proc)</text>
+</g>
+<circle cx="616" cy="174.0" r="5" fill="#79c0ff" class="a k9"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k10"/>
+<circle cx="616" cy="174.0" r="5" fill="#79c0ff" class="a k11"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k12"/>
+<circle cx="616" cy="174.0" r="5" fill="#79c0ff" class="a k13"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k14"/>
+<circle cx="616" cy="174.0" r="5" fill="#79c0ff" class="a k15"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k16"/>
+<g class="a k17" clip-path="url(#term)">
+<text x="34.0" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#3fb950" textLength="7.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">$</text>
+<text x="49.6" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="265.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">spacedeck run @build -- python3 -V</text>
+<rect class="a k18 cover" x="49.6" y="64.0" width="273.0" height="19" fill="#161b22"/>
+<text x="34.0" y="98.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="210.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k19">worker[1-2]: Python 3.12.12</text>
+<text x="34.0" y="118.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="179.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k20">worker3: Python 3.11.13</text>
+<text x="34.0" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#8b949e" textLength="312.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k21">3 host(s): 3 ok, 0 failed, 0 unreachable</text>
+</g>
+<circle cx="616" cy="174.0" r="5" fill="#79c0ff" class="a k22"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k23"/>
+<circle cx="616" cy="174.0" r="5" fill="#79c0ff" class="a k24"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k25"/>
+<circle cx="616" cy="174.0" r="5" fill="#79c0ff" class="a k26"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k27"/>
+<g class="a k28" clip-path="url(#term)">
+<text x="34.0" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#3fb950" textLength="7.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">$</text>
+<text x="49.6" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="210.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">spacedeck submit sweep.toml</text>
+<rect class="a k29 cover" x="49.6" y="64.0" width="218.4" height="19" fill="#161b22"/>
+<text x="34.0" y="98.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="421.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k30">placed  sd-01KB3Q7M2XA4T9N6W8RZC5HJ1D  worker1  seed-1</text>
+<text x="34.0" y="118.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="421.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k31">placed  sd-01KB3Q7M2Y0F5K3PVB8E6TN4QS  worker2  seed-2</text>
+<text x="34.0" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="421.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k32">placed  sd-01KB3Q7M2YGJ7R9D2HC4X1MW5A  worker3  seed-3</text>
+<text x="34.0" y="158.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="397.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k33">placed  sd-01KB3Q7M2Z3N8V6Q1TF7KE9B2R  gpu1  seed-4</text>
+<text x="34.0" y="178.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="421.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k34">placed  sd-01KB3Q7M2ZPX4M2W5JD8AG3C6Y  worker1  seed-5</text>
+</g>
+<rect x="608" y="166.0" width="16" height="16" rx="3" fill="#d2a8ff" class="a k35"/>
+<rect x="608" y="166.0" width="16" height="16" rx="3" fill="#d2a8ff" class="a k36"/>
+<rect x="608" y="166.0" width="16" height="16" rx="3" fill="#d2a8ff" class="a k37"/>
+<rect x="608" y="166.0" width="16" height="16" rx="3" fill="#d2a8ff" class="a k38"/>
+<rect x="608" y="166.0" width="16" height="16" rx="3" fill="#d2a8ff" class="a k39"/>
+<g class="a k40" clip-path="url(#term)">
+<text x="34.0" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#3fb950" textLength="7.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">$</text>
+<text x="49.6" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="343.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">spacedeck tail sd-01KB3Q7M2Z3N8V6Q1TF7KE9B2R</text>
+<rect class="a k41 cover" x="49.6" y="64.0" width="351.0" height="19" fill="#161b22"/>
+<text x="34.0" y="98.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="241.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k42">epoch 1/3  loss 0.912  acc 0.71</text>
+<text x="34.0" y="118.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="241.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k43">epoch 2/3  loss 0.534  acc 0.83</text>
+<text x="34.0" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="241.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k44">epoch 3/3  loss 0.311  acc 0.90</text>
+</g>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k45"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k46"/>
+<circle cx="616" cy="174.0" r="5" fill="#3fb950" class="a k47"/>
+<g class="a k48" clip-path="url(#term)">
+<text x="34.0" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#3fb950" textLength="7.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">$</text>
+<text x="49.6" y="78.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="202.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">spacedeck sync checkpoints</text>
+<rect class="a k49 cover" x="49.6" y="64.0" width="210.6" height="19" fill="#161b22"/>
+<text x="34.0" y="98.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="148.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k50">worker1: 12 file(s)</text>
+<text x="34.0" y="118.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="148.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k51">worker2: 12 file(s)</text>
+<text x="34.0" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="140.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k52">worker3: 9 file(s)</text>
+</g>
+<path d="M610 165.0 h8 l5 5 v13 h-13 z" fill="#79c0ff" class="a k53"/>
+<path d="M610 165.0 h8 l5 5 v13 h-13 z" fill="#79c0ff" class="a k54"/>
+<path d="M610 165.0 h8 l5 5 v13 h-13 z" fill="#79c0ff" class="a k55"/>
+<g stroke="#3d444d" stroke-width="1.5">
+<line x1="616" y1="174.0" x2="730" y2="57.0"/>
+<line x1="616" y1="174.0" x2="730" y2="133.0"/>
+<line x1="616" y1="174.0" x2="730" y2="209.0"/>
+<line x1="616" y1="174.0" x2="730" y2="285.0"/>
+</g>
+<rect x="720" y="20" width="220" height="224" rx="12" fill="none" stroke="#79c0ff" stroke-opacity="0.5" stroke-dasharray="4 4"/>
+<rect x="878" y="11" width="54" height="16" fill="#0d1117"/>
+<text x="882.0" y="24.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="12" fill="#79c0ff" textLength="44.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">@build</text>
+<rect x="730" y="30" width="200" height="54" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="730" y="30" width="200" height="54" rx="9" fill="none" stroke="#3fb950" stroke-width="2" class="a k56"/>
+<text x="744.0" y="62.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="14" fill="#e6edf3" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker1</text>
+<rect x="866" y="49" width="16" height="16" rx="3" fill="none" stroke="#3d444d"/>
+<rect x="894" y="49" width="16" height="16" rx="3" fill="none" stroke="#3d444d"/>
+<rect x="730" y="106" width="200" height="54" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="730" y="106" width="200" height="54" rx="9" fill="none" stroke="#3fb950" stroke-width="2" class="a k57"/>
+<text x="744.0" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="14" fill="#e6edf3" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker2</text>
+<rect x="866" y="125" width="16" height="16" rx="3" fill="none" stroke="#3d444d"/>
+<rect x="894" y="125" width="16" height="16" rx="3" fill="none" stroke="#3d444d"/>
+<rect x="730" y="182" width="200" height="54" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="730" y="182" width="200" height="54" rx="9" fill="none" stroke="#3fb950" stroke-width="2" class="a k58"/>
+<text x="744.0" y="214.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="14" fill="#e6edf3" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker3</text>
+<rect x="866" y="201" width="16" height="16" rx="3" fill="none" stroke="#3d444d"/>
+<rect x="894" y="201" width="16" height="16" rx="3" fill="none" stroke="#3d444d"/>
+<rect x="730" y="258" width="200" height="54" rx="9" fill="#161b22" stroke="#30363d"/>
+<rect x="730" y="258" width="200" height="54" rx="9" fill="none" stroke="#3fb950" stroke-width="2" class="a k59"/>
+<text x="744.0" y="290.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="14" fill="#e6edf3" textLength="33.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">gpu1</text>
+<rect x="866" y="277" width="16" height="16" rx="3" fill="none" stroke="#3d444d"/>
+<rect x="894" y="277" width="16" height="16" rx="3" fill="none" stroke="#3d444d"/>
+<rect x="814" y="273" width="38" height="24" rx="4" fill="none" stroke="#3d444d"/>
+<rect x="814" y="273" width="38" height="24" rx="4" fill="#d2a8ff" fill-opacity="0.3" stroke="#d2a8ff" class="a k60"/>
+<text x="822.0" y="289.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="11" fill="#8b949e" textLength="21.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve">GPU</text>
+<rect x="866" y="49" width="16" height="16" rx="3" fill="#d2a8ff" class="a k61"/>
+<rect x="866" y="125" width="16" height="16" rx="3" fill="#d2a8ff" class="a k62"/>
+<rect x="866" y="201" width="16" height="16" rx="3" fill="#d2a8ff" class="a k63"/>
+<rect x="866" y="277" width="16" height="16" rx="3" fill="#d2a8ff" class="a k64"/>
+<rect x="894" y="49" width="16" height="16" rx="3" fill="#d2a8ff" class="a k65"/>
+<rect x="659.8" y="100.5" width="40" height="16" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<path d="M669.0 108.2 v-1.2 a2.3 2.3 0 0 1 4.6 0 v1.2" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+<rect x="667.8" y="108.0" width="7" height="5.2" rx="1" fill="#8b949e"/>
+<text x="677.8" y="112.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="10" fill="#8b949e" textLength="18.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">ssh</text>
+<rect x="659.8" y="143.0" width="40" height="16" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<path d="M669.0 150.7 v-1.2 a2.3 2.3 0 0 1 4.6 0 v1.2" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+<rect x="667.8" y="150.5" width="7" height="5.2" rx="1" fill="#8b949e"/>
+<text x="677.8" y="154.5" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="10" fill="#8b949e" textLength="18.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">ssh</text>
+<rect x="659.8" y="185.6" width="40" height="16" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<path d="M669.0 193.3 v-1.2 a2.3 2.3 0 0 1 4.6 0 v1.2" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+<rect x="667.8" y="193.1" width="7" height="5.2" rx="1" fill="#8b949e"/>
+<text x="677.8" y="197.1" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="10" fill="#8b949e" textLength="18.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">ssh</text>
+<rect x="659.8" y="228.2" width="40" height="16" rx="8" fill="#0d1117" stroke="#3d444d"/>
+<path d="M669.0 235.9 v-1.2 a2.3 2.3 0 0 1 4.6 0 v1.2" fill="none" stroke="#8b949e" stroke-width="1.2"/>
+<rect x="667.8" y="235.7" width="7" height="5.2" rx="1" fill="#8b949e"/>
+<text x="677.8" y="239.7" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="10" fill="#8b949e" textLength="18.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">ssh</text>
+</g>
+<text x="69.9" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#8b949e" textLength="46.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">status</text>
+<g class="a k66 s1"><text x="69.9" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="46.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">status</text><rect x="79.3" y="363" width="28" height="2" rx="1" fill="#79c0ff"/></g>
+<text x="480.0" y="392.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="15" fill="#e6edf3" text-anchor="middle" class="a k67 s1">See which machines are up, how busy they are and which GPUs are free</text>
+<text x="236.3" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#8b949e" textLength="23.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">run</text>
+<g class="a k68"><text x="236.3" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="23.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve">run</text><rect x="234.0" y="363" width="28" height="2" rx="1" fill="#79c0ff"/></g>
+<text x="480.0" y="392.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="15" fill="#e6edf3" text-anchor="middle" class="a k69">Run one command on a group; identical output is printed once</text>
+<text x="379.3" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#8b949e" textLength="46.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">submit</text>
+<g class="a k70"><text x="379.3" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="46.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve">submit</text><rect x="388.7" y="363" width="28" height="2" rx="1" fill="#79c0ff"/></g>
+<text x="480.0" y="392.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="15" fill="#e6edf3" text-anchor="middle" class="a k71">Queue jobs; each starts on a machine with a free slot</text>
+<text x="541.7" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#8b949e" textLength="31.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">tail</text>
+<g class="a k72"><text x="541.7" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="31.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">tail</text><rect x="543.3" y="363" width="28" height="2" rx="1" fill="#79c0ff"/></g>
+<text x="480.0" y="392.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="15" fill="#e6edf3" text-anchor="middle" class="a k73">Follow a running job's output from your own terminal</text>
+<text x="696.4" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#8b949e" textLength="31.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sync</text>
+<g class="a k74"><text x="696.4" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="31.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sync</text><rect x="698.0" y="363" width="28" height="2" rx="1" fill="#79c0ff"/></g>
+<text x="480.0" y="392.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="15" fill="#e6edf3" text-anchor="middle" class="a k75">Pull results from every machine with a saved sync profile</text>
+<line x1="789.3" y1="343" x2="789.3" y2="361" stroke="#3d444d"/>
+<polygon points="842.0,347.0 843.2,350.2 846.5,351.5 843.2,352.8 842.0,356.0 840.7,352.8 837.5,351.5 840.7,350.2" fill="url(#accent)"/>
+<text x="855.0" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="url(#accent-label)" textLength="23.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">tui</text>
+<g class="a k76"><rect x="852.7" y="363" width="28" height="2" rx="1" fill="url(#accent)"/></g>
+<rect class="a k78" x="12" y="12" width="936" height="380" rx="10" fill="none" stroke="url(#accent)" stroke-width="8" filter="url(#glow)"/>
+<g class="a k77 grow"><rect x="12" y="12" width="936" height="380" rx="10" fill="#161b22" stroke="#30363d"/><circle cx="30" cy="29" r="5" fill="#f85149"/><circle cx="47" cy="29" r="5" fill="#d29922"/><circle cx="64" cy="29" r="5" fill="#3fb950"/><text x="480.0" y="34.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12" fill="#8b949e" text-anchor="middle">your laptop</text><line x1="12" y1="46" x2="948" y2="46" stroke="#30363d"/></g>
+<rect class="a k79" x="12" y="12" width="936" height="380" rx="10" fill="none" stroke="url(#accent)" stroke-width="1.5"/>
+<rect class="a k80 ring" x="12" y="12" width="936" height="380" rx="10" fill="none" stroke="url(#accent)" stroke-width="2"/>
+<g class="a k81">
+<g class="a k82" clip-path="url(#full)">
+<text x="26.4" y="66.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="8.1" lengthAdjust="spacingAndGlyphs" xml:space="preserve">$</text>
+<text x="42.6" y="66.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="105.3" lengthAdjust="spacingAndGlyphs" xml:space="preserve">spacedeck tui</text>
+<rect class="a k83 cover" x="42.6" y="51.5" width="113.4" height="19.5" fill="#161b22"/>
+</g>
+<g class="a k84">
+<text x="26.4" y="66.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌spacedeck─────────────────────────────────────────────────────────────────────────────────────────────────────┐</text>
+<text x="26.4" y="84.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│         │        │        │       │        │            │                                                    │</text>
+<text x="34.5" y="84.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> 1 Fleet   2 Jobs   3 Logs   4 Run   5 Sync   6 Sessions   7 Config                                           </text>
+<text x="26.4" y="102.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<g class="a k85"><rect x="42.6" y="71.0" width="56.7" height="17" fill="#e6edf3"/><text x="42.6" y="84.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="56.7" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">1 Fleet</text></g>
+<g class="a k86"><rect x="123.6" y="71.0" width="48.6" height="17" fill="#e6edf3"/><text x="123.6" y="84.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="48.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">2 Jobs</text></g>
+<g class="a k87"><rect x="196.5" y="71.0" width="48.6" height="17" fill="#e6edf3"/><text x="196.5" y="84.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="48.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">3 Logs</text></g>
+<g class="a k88"><rect x="334.2" y="71.0" width="48.6" height="17" fill="#e6edf3"/><text x="334.2" y="84.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="48.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">5 Sync</text></g>
+<g class="a k89"><rect x="407.1" y="71.0" width="81.0" height="17" fill="#e6edf3"/><text x="407.1" y="84.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="81.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">6 Sessions</text></g>
+<g class="a k90">
+<text x="26.4" y="120.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌Fleet — enter: detail  s: shell  u: fold  W: wake  i: idle  ?: help───────────────────────────────────────────┐</text>
+<text x="26.4" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="228.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="246.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="264.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="282.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="300.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="318.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="34.5" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">host    state       jobs        load  memory       disk         gpu                       trend               </text>
+<text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker1 up          supported   0.42  20/64 GiB    210/915 GiB  -                         ▂▃▃▄▅▄▃▃▂▂▃▃        </text>
+<text x="34.5" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker2 up          supported   1.85  41/64 GiB    388/915 GiB  -                         ▅▆▆▇█▇▆▇▇▆▇▇        </text>
+<text x="34.5" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker3 up          supported   0.07  8/64 GiB     97/915 GiB   -                         ▁▁▂▁▁▁▂▂▁▁▁▁        </text>
+<text x="34.5" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">gpu1    up          supported   0.11  25/128 GiB   503/1831 GiB 88% 9/24GiB 66C proc:1    ▁▁▁▁▂▅▇██▇██        </text>
+<g class="a k91"><rect x="34.5" y="143.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker1 up          supported   0.42  20/64 GiB    210/915 GiB  -                         ▂▃▃▄▅▄▃▃▂▂▃▃        </text></g>
+<g class="a k92"><rect x="34.5" y="161.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker2 up          supported   1.85  41/64 GiB    388/915 GiB  -                         ▅▆▆▇█▇▆▇▇▆▇▇        </text></g>
+<g class="a k93"><rect x="34.5" y="179.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker3 up          supported   0.07  8/64 GiB     97/915 GiB   -                         ▁▁▂▁▁▁▂▂▁▁▁▁        </text></g>
+<g class="a k94"><rect x="34.5" y="197.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">gpu1    up          supported   0.11  25/128 GiB   503/1831 GiB 88% 9/24GiB 66C proc:1    ▁▁▁▁▂▅▇██▇██        </text></g>
+</g>
+<g class="a k95">
+<text x="26.4" y="120.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌Jobs — enter: logs  d: detail  c: cancel  n: submit  ?: help──────────────────────────────────────────────────┐</text>
+<text x="26.4" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="228.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="246.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="264.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="282.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="300.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="318.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="34.5" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">job                             host           status       age   tag              manifest   gang            </text>
+<text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2XA4T9N6W8RZC5HJ1D   worker1        exited:0     4m    seed-1           sweep      -               </text>
+<text x="34.5" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2Y0F5K3PVB8E6TN4QS   worker2        exited:0     4m    seed-2           sweep      -               </text>
+<text x="34.5" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2YGJ7R9D2HC4X1MW5A   worker3        exited:0     4m    seed-3           sweep      -               </text>
+<text x="34.5" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2Z3N8V6Q1TF7KE9B2R   gpu1           running      4m    seed-4           sweep      -               </text>
+<text x="34.5" y="228.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2ZPX4M2W5JD8AG3C6Y   worker1        exited:0     4m    seed-5           sweep      -               </text>
+<g class="a k96"><rect x="34.5" y="143.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2XA4T9N6W8RZC5HJ1D   worker1        exited:0     4m    seed-1           sweep      -               </text></g>
+<g class="a k97"><rect x="34.5" y="161.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2Y0F5K3PVB8E6TN4QS   worker2        exited:0     4m    seed-2           sweep      -               </text></g>
+<g class="a k98"><rect x="34.5" y="179.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2YGJ7R9D2HC4X1MW5A   worker3        exited:0     4m    seed-3           sweep      -               </text></g>
+<g class="a k99"><rect x="34.5" y="197.0" width="891.0" height="17" fill="#e6edf3"/><text x="34.5" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sd-01KB3Q7M2Z3N8V6Q1TF7KE9B2R   gpu1           running      4m    seed-4           sweep      -               </text></g>
+</g>
+<g class="a k100">
+<text x="26.4" y="120.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌Logs — sd-01KB3Q7M2Z3N8V6Q1TF7KE9B2R [stdout] (following) — f: follow  n: next  g/G: start/end  E: editor─────┐</text>
+<text x="26.4" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="228.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="246.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="264.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="282.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="300.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="318.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="34.5" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k101">loading dataset: 48000 samples                                                                                </text>
+<text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k102">model: 12.4M parameters                                                                                       </text>
+<text x="34.5" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k103">epoch 1/3  loss 0.912  acc 0.71                                                                               </text>
+<text x="34.5" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k104">epoch 2/3  loss 0.534  acc 0.83                                                                               </text>
+<text x="34.5" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k105">epoch 3/3  loss 0.311  acc 0.90                                                                               </text>
+<text x="34.5" y="228.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" class="a k106">saved checkpoints/seed-4/epoch3.pt                                                                            </text>
+</g>
+<g class="a k107">
+<text x="26.4" y="120.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌Sync · enter plan, y run  d last run  o narrow  w watch───────────────────────────────────────────────────────┐</text>
+<text x="26.4" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="228.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="246.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="264.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="282.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="300.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="318.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="34.5" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">profile              direction hosts                state                                                     </text>
+<text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">checkpoints          pull      @build               idle                                                      </text>
+<text x="34.5" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">code                 push      @all                 idle                                                      </text>
+<g class="a k108"><rect x="34.5" y="143.0" width="891.0" height="17" fill="#e6edf3"/><text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">checkpoints          pull      @build               idle                                                      </text></g>
+</g>
+<g class="a k109">
+<text x="26.4" y="120.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌Sessions — enter: peek  d: detail  a: attach  ?: help─────────────────────────────────────────────────────────┐</text>
+<text x="26.4" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="210.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="228.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="246.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="264.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="282.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="300.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">│                                                                                                              │</text>
+<text x="26.4" y="318.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="34.5" y="138.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">host             session                  backend    state                                                    </text>
+<text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker1          notebook                 zellij     live                                                     </text>
+<text x="34.5" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker2          build                    tmux       live                                                     </text>
+<text x="34.5" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">gpu1             train                    tmux       live                                                     </text>
+<g class="a k110"><rect x="34.5" y="143.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="156.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker1          notebook                 zellij     live                                                     </text></g>
+<g class="a k111"><rect x="34.5" y="161.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="174.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">worker2          build                    tmux       live                                                     </text></g>
+<g class="a k112"><rect x="34.5" y="179.0" width="891.0" height="17" fill="#3fb950"/><text x="34.5" y="192.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#0d1117" textLength="891.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve">gpu1             train                    tmux       live                                                     </text></g>
+</g>
+</g>
+<text x="480.0" y="378" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="15.5" fill="#e6edf3" text-anchor="middle" class="a k113">And all of it in <tspan fill="url(#accent-caption)" font-weight="600">one full-screen terminal dashboard</tspan></text>
+</g>
+</svg>

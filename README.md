@@ -1,5 +1,11 @@
 # spacedeck
 
+<p align="center">
+  <img src="docs/assets/spacedeck.svg"
+    alt="Animation: spacedeck status, run, submit, tail and sync across four SSH machines, then the terminal dashboard that covers it all"
+    width="960">
+</p>
+
 Run commands, queue jobs and transfer files across SSH hosts from one inventory.
 
 `spacedeck run @build -- python3 -V` checks three workers.
