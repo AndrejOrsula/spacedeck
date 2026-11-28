@@ -7,7 +7,7 @@ Use `--json` for machine output. `spacedeck schema` lists arguments and results.
 ## First command
 
 List hosts offline. Replace `lab` with an alias from the list. Set up new hosts
-with [first-host setup](../README.md#first-host).
+as in [Get started](../README.md#get-started).
 
 ```console
 $ spacedeck --json config check --no-probe

@@ -209,6 +209,22 @@ class VerifyReleaseTests(unittest.TestCase):
                 node_check.assert_not_called()
                 self.assertNotIn(build_root, str(raised.exception))
 
+    def test_readme_may_omit_links_but_changelog_may_not(self):
+        def plain_readme(items):
+            text = b'# spacedeck\n<img src="docs/assets/spacedeck.svg" alt="overview">\n'
+            items[f"{ROOT}/README.md"] = ("file", 0o644, text)
+
+        self.write_archive(plain_readme)
+        self.inspect()
+
+        def plain_changelog(items):
+            text = f"## [{VERSION}] - Candidate\nNo links.\n".encode()
+            items[f"{ROOT}/CHANGELOG.md"] = ("file", 0o644, text)
+
+        self.write_archive(plain_changelog)
+        with self.assertRaisesRegex(verify_release.VerificationError, "CHANGELOG.md"):
+            self.inspect()
+
     def test_accepts_sanitized_assets_and_safe_ui_example_paths(self):
         build_root = str(self.directory / "offline build workspace" / "checkout")
         safe_paths = b"/workspace/ui /workspace/examples"
@@ -307,7 +323,8 @@ class VerifyReleaseTests(unittest.TestCase):
             items[f"{ROOT}/spacedeck"] = ("file", 0o755, elf(183))
 
         def bad_docs(items):
-            items[f"{ROOT}/README.md"] = ("file", 0o644, b"# No revision links\n")
+            link = f"[guide]({REPOSITORY}/blob/{'f' * 40}/docs/automation.md)\n"
+            items[f"{ROOT}/README.md"] = ("file", 0o644, link.encode())
 
         for edit, message in (
             (bad_mode, "wrong mode"), (bad_arch, "ELF architecture mismatch"),

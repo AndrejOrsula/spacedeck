@@ -185,8 +185,10 @@ def _check_docs(
         ]
         if relative:
             raise VerificationError(f"packaged document retains relative links: {name}")
+        # The changelog must link the revision; the README may have no links.
         linked = [destination for destination in destinations if "/blob/" in destination]
-        if not linked or any(not destination.startswith(expected_prefix) for destination in linked):
+        unlinked = name == "CHANGELOG.md" and not linked
+        if unlinked or any(not destination.startswith(expected_prefix) for destination in linked):
             raise VerificationError(
                 f"packaged document links do not match repository revision: {name}"
             )
