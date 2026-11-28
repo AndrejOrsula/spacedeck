@@ -16,14 +16,10 @@ machines need only SSH and a shell, plus `rsync` to transfer files.
 cargo install --locked spacedeck_cli
 ```
 
-Or download the latest prebuilt Linux binary:
+Or install the latest prebuilt Linux binary:
 
 ```sh
-url=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/AndrejOrsula/spacedeck/releases/latest)
-version=${url##*/v}
-target="$(uname -m)-unknown-linux-musl"
-curl -fsSL "https://github.com/AndrejOrsula/spacedeck/releases/download/v$version/spacedeck-$version-$target.tar.gz" | tar -xz
-install -Dm755 "spacedeck-$version-$target/spacedeck" ~/.local/bin/spacedeck
+curl -fsSL https://raw.githubusercontent.com/AndrejOrsula/spacedeck/main/install.sh | sh
 ```
 
 ## Get started

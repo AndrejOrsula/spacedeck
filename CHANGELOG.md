@@ -42,6 +42,9 @@ Unreleased.
 
 ### Added
 
+- `install.sh` installs the latest Linux release, or `SPACEDECK_VERSION`, after
+  checking its SHA-256 checksum. It puts the binary in `~/.local/bin` and the browser
+  cockpit in `~/.local/share/spacedeck/cockpit`.
 - Linux musl archives include `THIRD-PARTY-NOTICES.txt` and the Rust, musl and
   certificate notices. Release drafts require archives and checksums for both
   targets and the tagged version. Archives omit builder account names. Cockpit
