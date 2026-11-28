@@ -46,8 +46,8 @@ Unreleased.
   checking its SHA-256 checksum. It puts the binary in `~/.local/bin` and the browser
   cockpit in `~/.local/share/spacedeck/cockpit`.
 - Linux musl archives include `THIRD-PARTY-NOTICES.txt` and the Rust, musl and
-  certificate notices. Release drafts require archives and checksums for both
-  targets and the tagged version. Archives omit builder account names. Cockpit
+  certificate notices. Releases require archives and checksums for both targets and
+  the tagged version. A version tag publishes the GitHub release, then the crates. Archives omit builder account names. Cockpit
   checks reject checkout, cache and compiler sysroot paths.
 - Inventory adds local-time `window` hours, weekday `reserve` days, strict-runner
   probes, machine identity, disk/idle thresholds and placement preferences. Windows

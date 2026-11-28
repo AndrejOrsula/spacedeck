@@ -165,8 +165,23 @@ mod tests {
             .expect("downloaded archives must be checked before publication");
         let create_release = RELEASE_WORKFLOW
             .find("gh release create \"$GITHUB_REF_NAME\"")
-            .expect("the publish job must create a draft release");
+            .expect("the publish job must create the release");
         assert!(downloaded_verification < create_release);
+        assert!(
+            !RELEASE_WORKFLOW.contains("--draft"),
+            "a version tag publishes its release"
+        );
+        let publish_crates = RELEASE_WORKFLOW
+            .find("cargo publish --locked")
+            .expect("the crates job must publish to crates.io");
+        assert!(
+            create_release < publish_crates,
+            "crates follow the release that hosts their binaries"
+        );
+        assert!(RELEASE_WORKFLOW.contains("environment: crates-io"));
+        assert!(
+            RELEASE_WORKFLOW.contains("CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}")
+        );
         assert!(
             RELEASE_WORKFLOW.contains(
                 "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
@@ -185,7 +200,7 @@ mod tests {
             RELEASE_WORKFLOW
                 .matches("persist-credentials: false")
                 .count(),
-            3,
+            4,
             "all checkout steps must avoid persisting credentials"
         );
     }

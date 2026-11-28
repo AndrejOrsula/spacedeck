@@ -663,6 +663,14 @@ class CiEnvironmentActionTests(unittest.TestCase):
         self.assertIn("permissions:\n      contents: write", publish)
         self.assertNotIn("contents: write", "\n".join(self.job_lines(source, "gate")))
         self.assertNotIn("contents: write", "\n".join(self.job_lines(source, "build")))
+        self.assertNotIn("--draft", publish)
+        crates = "\n".join(self.job_lines(source, "crates"))
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", crates)
+        self.assertIn("needs: publish", crates)
+        self.assertIn("environment: crates-io", crates)
+        self.assertIn("permissions:\n      contents: read", crates)
+        self.assertNotIn("contents: write", crates)
+        self.assertIn("cargo publish --locked", crates)
         build = "\n".join(self.job_lines(source, "build"))
         target_runners = set(re.findall(
             r"- target:\s*([^\s#]+)\s*\n\s+runner:\s*([^\s#]+)", build
@@ -683,8 +691,8 @@ class CiEnvironmentActionTests(unittest.TestCase):
         self.assertTrue(setup.is_file(), "shared setup-rust composite action is required")
         source = setup.read_text(encoding="utf-8")
         call_sites = (
-            ("rust.yml", ("gate", "macos", "termux")),
-            ("release.yml", ("gate", "build")),
+            ("rust.yml", ("gate", "macos", "termux", "package")),
+            ("release.yml", ("gate", "build", "crates")),
         )
         for workflow, jobs in call_sites:
             workflow_source = (repo / ".github" / "workflows" / workflow).read_text(encoding="utf-8")

@@ -79,6 +79,23 @@ jobs:
       - name: Test core
         run: cargo test --locked -p spacedeck_core --all-features
 
+  package:
+    name: Package and build the published crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: linux-x64-package
+
+      - name: Rehearse crates.io publication
+        run: cargo publish --dry-run --locked -p spacedeck_core -p spacedeck -p spacedeck_server -p spacedeck_tui -p spacedeck_cli
+
   termux:
     name: Build the Termux binary and cockpit
     runs-on: ubuntu-24.04-arm
