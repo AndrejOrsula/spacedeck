@@ -103,6 +103,7 @@ fn a_decoder_that_could_close_the_quote_is_not_spliced() {
 /// channel data instead. The assertion that matters is the second one:
 /// the value is nowhere in the wire command.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_supervised_payload_keeps_its_own_exit_status_and_its_own_output() {
     // The wrapper must be invisible: same stdout, same stderr, same code.
     // A supervision layer that changed any of the three would have to be
@@ -131,6 +132,7 @@ fn a_supervised_payload_keeps_its_own_exit_status_and_its_own_output() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_supervised_body_keeps_set_e_and_reports_the_body_failure() {
     let tmp = private_tmp("body");
     let token = format!("body{}", process::id());
@@ -147,6 +149,7 @@ fn a_supervised_body_keeps_set_e_and_reports_the_body_failure() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_supervised_payload_records_events_at_their_named_path() {
     let token = format!(
         "journal{}{}",
@@ -256,6 +259,7 @@ fn the_controller_uses_ps_for_group_identity_without_proc() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn the_kill_script_stops_a_supervised_payload_and_says_so() {
     // The whole of in one test: start something that would outlive
     // the client, then kill it the way a cancel does — through the token,
@@ -393,6 +397,7 @@ fn a_process_group_marker_counts_only_once_its_line_is_complete() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn cancellation_still_reaches_a_descendant_after_the_leader_exits() {
     let tmp = private_tmp("leaderless");
     let token = format!("leaderless{}", process::id());
@@ -665,6 +670,7 @@ fn run_fallback_collector(tmp: &Path) -> Output {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn supervised_markers_live_in_a_private_per_account_directory() {
     // The shared temporary directory is where another account can
     // create files. Every marker belongs one level down, in a directory
@@ -758,6 +764,7 @@ fn assert_supervised_in_a_fallback_directory(tmp: &Path, out: &Output) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_symlinked_account_directory_is_bypassed_not_written_into() {
     // Another account can create `spacedeck-<uid>` in a sticky
     // `/tmp`, and the victim cannot remove it. Refusing there used to
@@ -780,6 +787,7 @@ fn a_symlinked_account_directory_is_bypassed_not_written_into() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_group_or_other_writable_account_directory_is_bypassed_not_repaired() {
     // Bypassed rather than repaired: a loose directory may already hold
     // entries someone else placed, and `chmod` cannot remove those.
@@ -800,6 +808,7 @@ fn a_group_or_other_writable_account_directory_is_bypassed_not_repaired() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_world_writable_parent_without_the_sticky_bit_refuses_supervision() {
     // Anyone may rename or replace entries in such a directory, so no
     // child of it — canonical or `mktemp` — can be proved to stay private.
@@ -833,6 +842,7 @@ fn a_world_writable_parent_without_the_sticky_bit_refuses_supervision() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_group_writable_parent_without_the_sticky_bit_is_accepted() {
     // User private groups make a `TMPDIR` created under `umask 002` mode
     // 0775 with the account as its group's only member; refusing it would
@@ -874,6 +884,7 @@ fn a_group_writable_parent_without_the_sticky_bit_is_accepted() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_pre_existing_marker_refuses_with_a_reason() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -953,6 +964,7 @@ fn a_host_without_a_usable_id_refuses_supervision() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn a_symlinked_control_file_is_blocked_and_the_run_completes() {
     let tmp = private_tmp("control-link");
     let token = "control-link-token";
@@ -1041,6 +1053,7 @@ fn the_kill_script_never_writes_into_a_directory_that_fails_the_proof() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn the_kill_script_cancels_a_run_that_used_the_fallback_directory() {
     let tmp = private_tmp("kill-fallback");
     let token = format!("killfallback{}", process::id());
@@ -1102,6 +1115,7 @@ fn the_kill_script_cancels_a_run_that_used_the_fallback_directory() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
     let tmp = private_tmp("fallback-later-contact");
     let elsewhere = tmp.join("canonical-target");
@@ -1199,6 +1213,7 @@ fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn fallback_collection_retains_a_concurrent_live_sibling() {
     let tmp = private_tmp("fallback-live");
     let elsewhere = tmp.join("canonical-target");

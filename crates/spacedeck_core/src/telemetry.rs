@@ -2146,6 +2146,7 @@ gpu_procs=0
 
     #[cfg(feature = "system")]
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs /proc")]
     async fn the_sample_script_runs_and_answers_on_this_machine() {
         let sampler = Sampler::new(Duration::from_secs(5));
         let hosts = [host("local", 1, 0)];

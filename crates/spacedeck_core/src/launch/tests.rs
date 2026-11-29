@@ -1522,6 +1522,7 @@ fn reclaim_parser_preserves_unknown_liveness_and_prepublication_results() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn reclaiming_a_lost_tenant_preserves_live_sibling_reservations() {
     let base = spacedeck_test_support::scratch_root()
         .join(format!("spacedeck-reclaim-tenant-{}", process::id()));
@@ -1553,6 +1554,7 @@ fn reclaiming_a_lost_tenant_preserves_live_sibling_reservations() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 fn reclaim_cannot_remove_a_new_owner_after_the_slot_parent_is_replaced() {
     let base = spacedeck_test_support::scratch_root()
         .join(format!("spacedeck-reclaim-replaced-{}", process::id()));

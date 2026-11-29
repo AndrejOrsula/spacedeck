@@ -462,6 +462,7 @@ async fn policy_round_requires_sampler_and_reports_each_exclusion() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn window_holds_once_without_contact_and_open_window_places() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Held(AtomicUsize);
@@ -541,6 +542,7 @@ async fn window_holds_once_without_contact_and_open_window_places() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     static OPEN: AtomicBool = AtomicBool::new(true);
@@ -1755,6 +1757,7 @@ fn scratch_host(name: &str, label: &str) -> (Host, PathBuf) {
 /// says why, and yields to the day itself and to the host's own name.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
     fn friday() -> jiff::Timestamp {
         // 23:30 on Friday in Paris.
@@ -1840,6 +1843,7 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
 /// cancelled or reported unplaced meanwhile.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_closed_host_window_holds_a_drain_until_it_opens() {
     static CALLS: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
     fn clock() -> jiff::Timestamp {
@@ -1907,6 +1911,7 @@ async fn a_closed_host_window_holds_a_drain_until_it_opens() {
 /// the reason and places once the window reopens, unplaced never.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_window_that_closes_during_a_round_launches_nothing_after_it() {
     static CALLS: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
     fn clock() -> jiff::Timestamp {
@@ -2096,6 +2101,7 @@ async fn drain_windowed_through(
 /// reservation it took, which its launch re-enters once the window reopens.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_window_that_closes_during_admission_launches_nothing_after_it() {
     use std::sync::atomic::Ordering::SeqCst;
     static ADMITTING: AtomicBool = AtomicBool::new(false);
@@ -2144,6 +2150,7 @@ async fn a_window_that_closes_during_admission_launches_nothing_after_it() {
 /// launched once the window reopens.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_window_closed_before_admission_takes_no_reservation() {
     static CALLS: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
     fn clock() -> jiff::Timestamp {
@@ -2178,6 +2185,7 @@ async fn a_window_closed_before_admission_takes_no_reservation() {
 /// host refuses instead of waiting for it.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
     let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
@@ -2327,6 +2335,7 @@ fn quick_options() -> DrainOptions {
 /// finish, not once per 5 ms round while the first job runs.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_round_with_nothing_new_reads_no_capacity() {
     let (target, root) = scratch_host("w1", "unchanged-round");
     let transport = LocalTransport::new();
@@ -2364,6 +2373,7 @@ async fn a_round_with_nothing_new_reads_no_capacity() {
 /// unsampled, and the job goes to the host that answered.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_policy_round_names_a_silent_host_as_unsampled() {
     let (target, root) = scratch_host("w1", "unsampled");
     let hosts = [target, host("w2", &[], 1)];
@@ -2399,6 +2409,7 @@ async fn a_policy_round_names_a_silent_host_as_unsampled() {
 /// and the drain places nothing after it.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_placement_cap_stops_the_round_with_room_left() {
     let (mut target, root) = scratch_host("w1", "placement-cap");
     target.slots = 2;
@@ -2442,6 +2453,7 @@ async fn a_placement_cap_stops_the_round_with_room_left() {
 /// of them fails its identity check; it goes to another.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_several_host_set_places_past_an_impostor() {
     let (mut impostor, impostor_root) = scratch_host("w1", "set-impostor-a");
     impostor.identity = Some(ExpectedIdentity {
@@ -2533,6 +2545,7 @@ async fn a_job_whose_own_set_is_unreachable_says_so() {
 /// reason, and the same round goes on to launch the next job.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_job_that_fails_to_render_is_unplaced_and_the_round_goes_on() {
     let (target, root) = scratch_host("w1", "render-failure");
     let transport = LocalTransport::new();
@@ -2576,6 +2589,7 @@ async fn a_job_that_fails_to_render_is_unplaced_and_the_round_goes_on() {
 /// deterministic: the second job reads a free slot the first one took.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_slot_lost_between_read_and_claim_keeps_the_job_queued() {
     let (first, root) = scratch_host("w1", "lost-slot");
     let mut second = first.clone();
@@ -2614,6 +2628,7 @@ async fn a_slot_lost_between_read_and_claim_keeps_the_job_queued() {
 /// reason, and the same round goes on to the next job.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_refused_launch_is_unplaced_and_the_round_goes_on() {
     let (target, root) = scratch_host("w1", "refused-launch");
     let transport = LocalTransport::new();
@@ -2798,6 +2813,7 @@ async fn a_failed_coordinated_admission_ends_the_drain_unlaunched() {
 /// launch ends the drain with that error as it is, unwrapped.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn an_unrecorded_launch_without_a_run_id_returns_the_error_as_is() {
     let mut fence = Scripted::new(|| Ok(true), || Err(JobClientError::TokenAuthorityRequired));
     let (result, _) = drain_scripted(&mut fence, "unrecorded-launch").await;
@@ -2830,6 +2846,7 @@ impl DrainObserver for Concurrency {
 /// host with room for more.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn max_parallel_caps_running_jobs_below_the_hosts_room() {
     let (mut target, root) = scratch_host("w1", "parallel-cap");
     target.slots = 2;
@@ -2865,6 +2882,7 @@ async fn max_parallel_caps_running_jobs_below_the_hosts_room() {
 /// without first trying the host it has just filled.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_round_fills_each_host_once_without_retrying_a_full_one() {
     let (first, first_root) = scratch_host("w1", "spread-a");
     let (second, second_root) = scratch_host("w2", "spread-b");
@@ -2921,6 +2939,7 @@ impl DrainObserver for ReleaseOnSecondWait {
 /// may have more.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_placement_makes_the_next_round_ask_for_room_again() {
     let (target, root) = scratch_host("w1", "ask-after-placement");
     let release = root.join("release");
@@ -2968,6 +2987,7 @@ async fn a_placement_makes_the_next_round_ask_for_room_again() {
 /// set launches on that host, not on another member of the set.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_pinned_member_launches_on_its_host_within_its_own_set() {
     let (first, first_root) = scratch_host("w1", "pinned-set-a");
     let (second, second_root) = scratch_host("w2", "pinned-set-b");
@@ -3029,6 +3049,7 @@ async fn a_pinned_member_launches_on_its_host_within_its_own_set() {
 /// alone, never also as unsampled.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_policy_round_names_an_impostor_only_for_its_identity() {
     let (mut impostor, impostor_root) = scratch_host("w1", "policy-impostor-a");
     impostor.identity = Some(ExpectedIdentity {
@@ -3300,6 +3321,7 @@ async fn a_fleet_that_answers_nothing_ends_the_drain_after_its_silent_rounds() {
 /// drain until that job releases its only slot, then takes the queued job.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn an_independent_job_releasing_the_only_slot_is_placed() {
     let (target, root) = scratch_host("w1", "occupied-release");
     let transport = LocalTransport::new();
@@ -3356,6 +3378,7 @@ async fn an_independent_job_releasing_the_only_slot_is_placed() {
 /// unplaced without waiting two wall-clock hours.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn an_independent_occupied_job_expires_on_the_injected_clock() {
     let (target, root) = scratch_host("w1", "occupied-expiry");
     let transport = LocalTransport::new();
@@ -3414,6 +3437,7 @@ async fn an_independent_occupied_job_expires_on_the_injected_clock() {
 /// across windows without limit.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn an_occupied_fleet_ends_the_drain_when_its_window_closes() {
     use std::sync::atomic::{AtomicU32, Ordering};
     static READS: AtomicU32 = AtomicU32::new(0);
@@ -3484,6 +3508,7 @@ async fn an_occupied_fleet_ends_the_drain_when_its_window_closes() {
 /// the drain still watches its job.
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn own_running_job_clears_occupied_clock_until_it_releases_capacity() {
     let (target, root) = scratch_host("w1", "own-occupied-clock");
     let transport = LocalTransport::new();

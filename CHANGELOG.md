@@ -8,6 +8,8 @@ Unreleased.
 
 ### Security
 
+- Updated curve25519-dalek to 5.1.0 for an AVX-512 scalar multiplication bug
+  (RUSTSEC-2026-0620).
 - Updated `url` to 2.5.9 for a nested-`blob:` stack overflow (RUSTSEC-2026-0592) and
   `rsa` to 0.10.0 for a timing flaw (RUSTSEC-2023-0071). RSA authentication remains
   available.

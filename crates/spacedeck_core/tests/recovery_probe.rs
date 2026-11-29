@@ -221,6 +221,7 @@ fn host(name: &str, gpus: u32, slots_explicit: bool) -> Host {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn probe_selects_supported_fields_and_preserves_multi_card_unhealthy_fact() {
     let fixture = Fixture::new("mixed");
     let recovery = recovery::probe(&fixture.transport(), &host("gpu", 2, false)).await;
@@ -257,6 +258,7 @@ async fn probe_selects_supported_fields_and_preserves_multi_card_unhealthy_fact(
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn na_recovery_fields_are_unsupported_and_do_not_block_capacity() {
     let fixture = Fixture::new("na");
     let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
@@ -278,6 +280,7 @@ async fn malformed_csv_is_unknown_but_never_healthy() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn an_unrecognized_recovery_action_is_unknown() {
     let fixture = Fixture::new("garbled_action");
     let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
@@ -287,6 +290,7 @@ async fn an_unrecognized_recovery_action_is_unknown() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn control_bytes_in_identity_are_unknown_and_sanitized() {
     let fixture = Fixture::new("control");
     let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
@@ -304,6 +308,7 @@ async fn control_bytes_in_identity_are_unknown_and_sanitized() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn old_query_syntax_uses_bounded_q_fallback() {
     let fixture = Fixture::new("fallback");
     let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
@@ -329,6 +334,7 @@ async fn duplicate_fallback_fields_without_an_unhealthy_fact_are_unknown() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn duplicate_fallback_fields_preserve_a_positive_unhealthy_fact() {
     let fixture = Fixture::new("duplicate_fallback_unhealthy");
     let recovery = recovery::probe(&fixture.transport(), &host("gpu", 1, false)).await;
@@ -363,6 +369,7 @@ async fn a_timed_out_target_query_remains_unknown() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn a_partial_csv_observation_is_unknown() {
     let fixture = Fixture::new("partial");
     let recovery = recovery::probe(&fixture.transport(), &host("gpu", 2, false)).await;
@@ -431,6 +438,7 @@ async fn folded_recovery_matches_standalone_parsers_through_a_posix_shell() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserved() {
     use spacedeck_core::jobs::JobClient;
     use spacedeck_core::schedule;
@@ -472,6 +480,7 @@ async fn folded_vendor_output_is_capped_and_numeric_timeout_readiness_is_preserv
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs GNU timeout")]
 async fn folded_reads_probe_recovery_only_for_configured_or_measured_cards() {
     use spacedeck_core::jobs::JobClient;
     use spacedeck_core::schedule;

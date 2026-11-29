@@ -98,6 +98,7 @@ fn foreground_keeps_validated_term_and_excludes_other_environment() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "the macOS sh sets TERM")]
 async fn async_children_do_not_receive_term() {
     let transport = router(context("/baseline/bin", Some("xterm-256color")));
     let output = transport

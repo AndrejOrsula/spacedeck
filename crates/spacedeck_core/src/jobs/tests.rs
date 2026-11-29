@@ -1524,6 +1524,7 @@ fn malformed_slot_claim_cannot_supply_a_release_path() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn concurrent_same_id_submits_claim_one_gpu_before_launch() {
     use crate::transport::LocalTransport;
 
@@ -1593,6 +1594,7 @@ async fn concurrent_same_id_submits_claim_one_gpu_before_launch() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn memory_max_without_a_bound_is_a_typed_refusal_that_returns_its_lease() {
     use crate::transport::LocalTransport;
 

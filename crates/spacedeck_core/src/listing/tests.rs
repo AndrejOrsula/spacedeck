@@ -61,6 +61,7 @@ fn host(name: &str) -> crate::Host {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
     // Job listing had no per-host bound: one host whose SSH connects but
     // whose shell never answers held `jobs` on the CLI, the server and the
@@ -156,6 +157,7 @@ impl Transport for WedgedSweep {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
 async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_proceeds() {
     // The sweep ran unbounded before the bounded poll, so one host whose
     // prune never answered held every face's `jobs` that asked for

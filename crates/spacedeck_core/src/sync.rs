@@ -46,6 +46,7 @@ mod watch_tests {
     use tokio::time::Instant;
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "FSEvents timing differs")]
     async fn reading_the_sources_does_not_retrigger_the_watch() {
         // The regression this exists for: rsync reads every source file,
         // inotify reports each read, and a watcher that treats reads as changes

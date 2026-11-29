@@ -1705,6 +1705,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn a_timeout_kills_the_remote_process_instead_of_only_giving_up_on_it() {
         // The defect this closes, in one test. `--timeout` dropped the client's
         // future, which closes the SSH channel and signals nothing: the payload
@@ -1897,6 +1898,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn a_long_valid_operation_token_keeps_target_paths_bounded() {
         let options = RunOptions {
             supervision: Some("x".repeat(200)),
@@ -1917,6 +1919,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn one_unreachable_host_does_not_abort_the_others() {
         let t = LocalTransport::new().with_unreachable("b");
         let hs = hosts(&["a", "b", "c"]);
@@ -1941,6 +1944,7 @@ mod tests {
     /// cockpit drew an unreachable host as a finished run that printed
     /// nothing.
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn a_streamed_host_done_carries_the_reason_a_host_failed() {
         let t = LocalTransport::new().with_unreachable("b");
         let (tx, mut rx) = mpsc::channel(64);
@@ -2051,6 +2055,7 @@ mod tests {
     /// A row that did not run carries the transport's own verdict on a
     /// retry; a row that ran carries none, because its exit code is the answer.
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn rows_that_did_not_run_carry_the_transports_retry_verdict() {
         let script = Script::new(["true"]);
         let wire = WireCommand::default();
@@ -2465,6 +2470,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn a_remote_exit_code_is_reported_per_host_and_not_as_our_own() {
         let t = LocalTransport::new();
         let hs = hosts(&["a"]);
@@ -2482,6 +2488,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn a_command_that_overruns_its_timeout_is_abandoned() {
         let t = LocalTransport::new();
         let hs = hosts(&["a"]);
@@ -2518,6 +2525,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn concurrency_is_bounded_by_the_configured_limit() {
         // Ten hosts sleeping 200 ms each, two at a time, cannot finish in less
         // than five rounds.
@@ -2546,6 +2554,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs setsid")]
     async fn the_stream_shape_ends_with_exactly_one_summary() {
         let t = LocalTransport::new();
         let hs = hosts(&["a", "b"]);
