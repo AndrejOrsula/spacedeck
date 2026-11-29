@@ -2,9 +2,7 @@
 
 See [CLI](docs/reference/cli.md), [configuration](docs/reference/configuration.md), [HTTP](docs/reference/http.md), [MCP](docs/reference/mcp.md), [environment](docs/reference/environment.md) and [errors](docs/reference/errors.md).
 
-## [0.2.0] — Candidate
-
-Unreleased.
+## [0.2.0] — 2026-11-29
 
 ### Security
 
