@@ -27,6 +27,8 @@ from typing import Any, NamedTuple
 TARGET_ROOTS = {
     "x86_64-unknown-linux-musl": "spacedeck_cli",
     "aarch64-unknown-linux-musl": "spacedeck_cli",
+    "x86_64-apple-darwin": "spacedeck_cli",
+    "aarch64-apple-darwin": "spacedeck_cli",
     "wasm32-unknown-unknown": "spacedeck_cockpit",
 }
 NOTICE_PREFIXES = ("license", "licence", "unlicense", "copying", "notice", "copyright")
@@ -38,8 +40,9 @@ FALLBACK_MANIFEST = Path(__file__).resolve().parent / "notice-sources" / "manife
 HEADER = (
     "THIRD-PARTY NOTICES\n"
     "\n"
-    "Generated from locked normal dependencies of spacedeck_cli on x86_64-unknown-linux-musl and\n"
-    "aarch64-unknown-linux-musl, and spacedeck_cockpit on wasm32-unknown-unknown.\n"
+    "Generated from locked normal dependencies of spacedeck_cli on x86_64-unknown-linux-musl,\n"
+    "aarch64-unknown-linux-musl, x86_64-apple-darwin and aarch64-apple-darwin, and\n"
+    "spacedeck_cockpit on wasm32-unknown-unknown.\n"
 )
 
 

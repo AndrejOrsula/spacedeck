@@ -13,7 +13,12 @@ import sys
 ARCHIVE_PATTERN = "spacedeck-*.tar.gz"
 CHECKSUM_PATTERN = "spacedeck-*.tar.gz.sha256"
 CHECKSUM_LINE = re.compile(r"([0-9a-f]{64})  (spacedeck-[A-Za-z0-9._-]+\.tar\.gz)\n?\Z")
-RELEASE_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
+RELEASE_TARGETS = (
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+)
 
 
 class ArtifactError(ValueError):
@@ -29,7 +34,7 @@ def _sha256(path: Path) -> str:
 
 
 def check_artifacts(
-    directory: Path, expected_count: int = 2, expected_version: str | None = None
+    directory: Path, expected_count: int = len(RELEASE_TARGETS), expected_version: str | None = None
 ) -> int:
     """Validate the expected archive/checksum pairs and return the pair count."""
     if expected_count < 1:
@@ -97,8 +102,8 @@ def check_artifacts(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="directory containing release artifacts")
-    parser.add_argument("--expected-count", type=int, default=2)
-    parser.add_argument("--version", help="require both release targets for this version")
+    parser.add_argument("--expected-count", type=int, default=len(RELEASE_TARGETS))
+    parser.add_argument("--version", help="require every release target for this version")
     args = parser.parse_args(argv)
     try:
         count = check_artifacts(args.directory, args.expected_count, args.version)

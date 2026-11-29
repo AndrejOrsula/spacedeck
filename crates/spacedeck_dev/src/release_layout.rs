@@ -12,6 +12,18 @@ mod tests {
     const GATE_SCRIPT: &str = include_str!("../../../.github/scripts/ci-gates.sh");
     const RELEASE_WORKFLOW: &str = include_str!("../../../.github/workflows/release.yml");
     const RUST_WORKFLOW: &str = include_str!("../../../.github/workflows/rust.yml");
+    const ARTIFACT_CHECK: &str =
+        include_str!("../../../.github/scripts/check-release-artifacts.py");
+    const ARCHIVE_VERIFIER: &str = include_str!("../../../.github/scripts/verify-release.py");
+    const NOTICES: &str = include_str!("../../../.github/scripts/package-notices.py");
+    const INSTALLER: &str = include_str!("../../../install.sh");
+
+    const RELEASE_TARGETS: [&str; 4] = [
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-apple-darwin",
+        "aarch64-apple-darwin",
+    ];
 
     const VERSION: &str = "17.23.42";
     const TARGET: &str = "aarch64-unknown-linux-musl";
@@ -299,20 +311,54 @@ mod tests {
             2,
             "build and archive verifier must use the same selected target"
         );
-        assert!(RELEASE_WORKFLOW.contains("--target-dir \"$SPACEDECK_CI_ROOT/musl/$TARGET\""));
+        assert!(RELEASE_WORKFLOW.contains("--target-dir \"$SPACEDECK_CI_ROOT/release/$TARGET\""));
         assert!(
             RELEASE_WORKFLOW.contains("--evidence \"${staging}.verification.json\" --run-native"),
-            "both native release runners must execute the archive binary during verification"
+            "every native release runner must execute the archive binary during verification"
         );
         assert!(
-            RELEASE_WORKFLOW.contains("$SPACEDECK_CI_ROOT/musl/$TARGET")
-                && RELEASE_WORKFLOW.contains("$MUSL_TARGET_DIR/${TARGET}/release/spacedeck"),
+            RELEASE_WORKFLOW.contains("$SPACEDECK_CI_ROOT/release/$TARGET")
+                && RELEASE_WORKFLOW.contains("$RELEASE_TARGET_DIR/${TARGET}/release/spacedeck"),
             "packaging must consume the matching private native target output"
         );
 
         assert!(RUST_WORKFLOW.contains(
             "cargo build --release --locked -p spacedeck_cli --target aarch64-unknown-linux-musl"
         ));
+    }
+
+    #[test]
+    fn every_release_target_is_built_checked_and_installable() {
+        for target in RELEASE_TARGETS {
+            assert_eq!(
+                RELEASE_WORKFLOW
+                    .matches(&format!("- target: {target}\n"))
+                    .count(),
+                1,
+                "release.yml must build {target} once"
+            );
+            let quoted = format!("\"{target}\"");
+            assert!(
+                ARTIFACT_CHECK.contains(&quoted),
+                "publication must require {target}"
+            );
+            assert!(
+                ARCHIVE_VERIFIER.contains(&quoted),
+                "the verifier must know {target}"
+            );
+            assert!(NOTICES.contains(&quoted), "notices must cover {target}");
+        }
+        assert_eq!(
+            RELEASE_WORKFLOW.matches("- target: ").count(),
+            RELEASE_TARGETS.len(),
+            "release.yml builds a target this test does not know"
+        );
+        for suffix in ["unknown-linux-musl", "apple-darwin"] {
+            assert!(
+                INSTALLER.contains(suffix),
+                "install.sh must select {suffix} archives"
+            );
+        }
     }
 
     fn value_string<'a>(table: &'a Map<String, toml::Value>, key: &str) -> &'a str {

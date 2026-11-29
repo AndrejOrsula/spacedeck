@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the latest spacedeck release for Linux (x86_64 or aarch64).
+# Install the latest spacedeck release on Linux or macOS (x86_64 or arm64).
 #
 #   curl -fsSL https://raw.githubusercontent.com/AndrejOrsula/spacedeck/main/install.sh | sh
 #
@@ -20,14 +20,25 @@ fail() {
 }
 
 main() {
-	[ "$(uname -s)" = Linux ] ||
-		fail "prebuilt binaries are Linux-only; install with: cargo install --locked spacedeck_cli"
+	case "$(uname -s)" in
+	Linux) system=unknown-linux-musl ;;
+	Darwin) system=apple-darwin ;;
+	*) fail "no prebuilt binary for $(uname -s); install with: cargo install --locked spacedeck_cli" ;;
+	esac
 	case "$(uname -m)" in
 	x86_64 | amd64) arch=x86_64 ;;
 	aarch64 | arm64) arch=aarch64 ;;
 	*) fail "no prebuilt binary for $(uname -m); install with: cargo install --locked spacedeck_cli" ;;
 	esac
-	for tool in curl tar sha256sum mktemp; do
+	# Linux ships sha256sum and macOS ships shasum.
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256() { sha256sum "$1"; }
+	elif command -v shasum >/dev/null 2>&1; then
+		sha256() { shasum -a 256 "$1"; }
+	else
+		fail "sha256sum or shasum is required"
+	fi
+	for tool in curl tar mktemp; do
 		command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"
 	done
 	[ -n "${HOME:-}" ] || fail "HOME is not set"
@@ -45,7 +56,7 @@ main() {
 	*) fail "no published release found" ;;
 	esac
 
-	name="spacedeck-$version-$arch-unknown-linux-musl"
+	name="spacedeck-$version-$arch-$system"
 	url="$repository/releases/download/v$version/$name.tar.gz"
 	bin_dir=${SPACEDECK_INSTALL_DIR:-$HOME/.local/bin}
 	data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/spacedeck"
@@ -58,7 +69,7 @@ main() {
 	curl -fsSL -o "$tmp/archive.tar.gz" "$url" || fail "could not download $url"
 	curl -fsSL -o "$tmp/archive.sha256" "$url.sha256" || fail "could not download $url.sha256"
 	expected=$(cut -d ' ' -f 1 "$tmp/archive.sha256")
-	actual=$(sha256sum "$tmp/archive.tar.gz" | cut -d ' ' -f 1)
+	actual=$(sha256 "$tmp/archive.tar.gz" | cut -d ' ' -f 1)
 	[ -n "$expected" ] && [ "$expected" = "$actual" ] || fail "checksum mismatch for $name.tar.gz"
 
 	tar -xzf "$tmp/archive.tar.gz" -C "$tmp"

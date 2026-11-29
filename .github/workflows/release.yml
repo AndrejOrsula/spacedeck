@@ -78,9 +78,22 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
             cache-key: linux-x64-release-musl
+            musl: true
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             cache-key: linux-arm64-release-musl
+            musl: true
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            cache-key: macos-x64-release
+            musl: false
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            cache-key: macos-arm64-release
+            musl: false
+    env:
+      # Ignored by Linux builds; keeps macOS binaries and their C code runnable on macOS 11.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -91,7 +104,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}, wasm32-unknown-unknown
           cache-key: ${{ matrix.cache-key }}
-          musl: true
+          musl: ${{ matrix.musl }}
           suffix: ${{ matrix.target }}
 
       - name: Check release tag, commit, and version
@@ -124,14 +137,21 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked -p spacedeck_cli --target "$TARGET" \
-            --target-dir "$SPACEDECK_CI_ROOT/musl/$TARGET"
+            --target-dir "$SPACEDECK_CI_ROOT/release/$TARGET"
 
       - name: Package and verify archive
         env:
           TARGET: ${{ matrix.target }}
+          MUSL: ${{ matrix.musl }}
         run: |
           set -euo pipefail
-          MUSL_TARGET_DIR="$SPACEDECK_CI_ROOT/musl/$TARGET"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # The same archive and checksum formats as Linux: GNU tar and sha256sum output.
+            command -v gtar >/dev/null || brew install gnu-tar
+            tar() { gtar "$@"; }
+            sha256sum() { shasum -a 256 "$@"; }
+          fi
+          RELEASE_TARGET_DIR="$SPACEDECK_CI_ROOT/release/$TARGET"
           rust_sysroot="$(rustc --print sysroot)"
           version="${RELEASE_TAG#v}"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
@@ -141,7 +161,7 @@ jobs:
           staging="spacedeck-${version}-${TARGET}"
           archive="${staging}.tar.gz"
           umask 022
-          test -x "$MUSL_TARGET_DIR/${TARGET}/release/spacedeck"
+          test -x "$RELEASE_TARGET_DIR/${TARGET}/release/spacedeck"
           test -s cockpit/cockpit.js
           test -s cockpit/cockpit_bg.wasm
           webpki_license="$(
@@ -150,12 +170,15 @@ jobs:
           )"
           test -s "$webpki_license"
           mkdir "$staging"
-          cp "$MUSL_TARGET_DIR/${TARGET}/release/spacedeck" "$staging/"
+          cp "$RELEASE_TARGET_DIR/${TARGET}/release/spacedeck" "$staging/"
           python3 -B .github/scripts/package-notices.py --output "$staging/THIRD-PARTY-NOTICES.txt"
           rust_std_license="$rust_sysroot/share/doc/rust/COPYRIGHT-library.html"
           test -s "$rust_std_license"
           cp "$rust_std_license" "$staging/LICENSE-Rust-std.html"
-          cp .github/scripts/notice-sources/musl-COPYRIGHT "$staging/LICENSE-musl"
+          if [[ "$MUSL" == true ]]; then
+            cp .github/scripts/notice-sources/musl-COPYRIGHT "$staging/LICENSE-musl"
+            chmod 644 "$staging/LICENSE-musl"
+          fi
           revision="$(git rev-parse HEAD)"
           test "$revision" = "$GITHUB_SHA"
           repository="$(
@@ -171,7 +194,7 @@ jobs:
           chmod 644 "$staging/README.md" "$staging/CHANGELOG.md" \
             "$staging/LICENSE-APACHE" "$staging/LICENSE-MIT" \
             "$staging/LICENSE-CDLA-Permissive-2.0" "$staging/THIRD-PARTY-NOTICES.txt" \
-            "$staging/LICENSE-Rust-std.html" "$staging/LICENSE-musl" \
+            "$staging/LICENSE-Rust-std.html" \
             "$staging/cockpit/cockpit.js" "$staging/cockpit/cockpit_bg.wasm"
           tar --owner=0 --group=0 --numeric-owner -czf "$archive" "$staging"
           sha256sum "$archive" > "${archive}.sha256"

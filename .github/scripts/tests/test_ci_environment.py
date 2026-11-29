@@ -578,7 +578,7 @@ class CiEnvironmentActionTests(unittest.TestCase):
         workflow_dir = repo / ".github" / "workflows"
         workflows = sorted((*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")))
         self.assertTrue(workflows, "workflow contract scan found no .yml files")
-        fixed_runners = {"ubuntu-24.04", "ubuntu-24.04-arm", "macos-latest"}
+        fixed_runners = {"ubuntu-24.04", "ubuntu-24.04-arm", "macos-latest", "macos-15-intel"}
         external_uses = []
         for workflow in workflows:
             source = workflow.read_text(encoding="utf-8")
@@ -678,8 +678,12 @@ class CiEnvironmentActionTests(unittest.TestCase):
         self.assertEqual(target_runners, {
             ("x86_64-unknown-linux-musl", "ubuntu-24.04"),
             ("aarch64-unknown-linux-musl", "ubuntu-24.04-arm"),
+            ("x86_64-apple-darwin", "macos-15-intel"),
+            ("aarch64-apple-darwin", "macos-latest"),
         })
         self.assertIn("musl: true", build)
+        self.assertIn("musl: ${{ matrix.musl }}", build)
+        self.assertIn('MACOSX_DEPLOYMENT_TARGET: "11.0"', build)
         self.assertIn("--run-native", build)
         self.assertEqual(build.count("TARGET: ${{ matrix.target }}"), 2)
         self.assertIn("--target \"$TARGET\"", build)

@@ -25,6 +25,8 @@ class ReleaseArtifactsTests(unittest.TestCase):
         for name, contents in (
             ("spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz", b"x86 archive"),
             ("spacedeck-0.2.0-aarch64-unknown-linux-musl.tar.gz", b"arm archive"),
+            ("spacedeck-0.2.0-x86_64-apple-darwin.tar.gz", b"intel mac archive"),
+            ("spacedeck-0.2.0-aarch64-apple-darwin.tar.gz", b"apple silicon archive"),
         ):
             archive = self.directory / name
             archive.write_bytes(contents)
@@ -37,8 +39,8 @@ class ReleaseArtifactsTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def test_accepts_two_correct_archive_checksum_pairs(self):
-        self.assertEqual(check_release_artifacts.check_artifacts(self.directory), 2)
+    def test_accepts_every_target_archive_checksum_pair(self):
+        self.assertEqual(check_release_artifacts.check_artifacts(self.directory), 4)
 
     def test_empty_directory_cannot_be_verified_as_a_release(self):
         empty = self.directory / "empty"
@@ -49,7 +51,7 @@ class ReleaseArtifactsTests(unittest.TestCase):
     def test_accepts_exact_tag_version_and_targets(self):
         self.assertEqual(
             check_release_artifacts.check_artifacts(self.directory, expected_version="0.2.0"),
-            2,
+            4,
         )
 
     def test_rejects_self_consistent_archives_for_wrong_version(self):
@@ -83,14 +85,14 @@ class ReleaseArtifactsTests(unittest.TestCase):
         )
 
     def test_accepts_single_pair_for_matrix_build_job(self):
-        second = "spacedeck-0.2.0-aarch64-unknown-linux-musl.tar.gz"
-        (self.archives[second]).unlink()
-        (self.directory / f"{second}.sha256").unlink()
+        for other in list(self.archives)[1:]:
+            self.archives[other].unlink()
+            (self.directory / f"{other}.sha256").unlink()
         self.assertEqual(check_release_artifacts.check_artifacts(self.directory, 1), 1)
 
     def test_rejects_missing_checksum_for_archive(self):
         (self.directory / "spacedeck-0.2.0-x86_64-unknown-linux-musl.tar.gz.sha256").unlink()
-        with self.assertRaisesRegex(check_release_artifacts.ArtifactError, "exactly 2 release checksums"):
+        with self.assertRaisesRegex(check_release_artifacts.ArtifactError, "exactly 4 release checksums"):
             check_release_artifacts.check_artifacts(self.directory)
 
     def test_rejects_unpaired_checksum_even_when_counts_match(self):

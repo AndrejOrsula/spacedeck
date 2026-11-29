@@ -22,6 +22,7 @@ SPEC.loader.exec_module(package_notices)
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 CLI = "x86_64-unknown-linux-musl"
 CLI_ARM = "aarch64-unknown-linux-musl"
+CLI_MACOS = ("x86_64-apple-darwin", "aarch64-apple-darwin")
 WASM = "wasm32-unknown-unknown"
 Error = package_notices.PackageNoticesError
 
@@ -120,8 +121,12 @@ class PackageNoticesTests(unittest.TestCase):
             trees = {
                 CLI: tree("spacedeck_cli", *packages),
                 CLI_ARM: tree("spacedeck_cli", *packages),
+                **{target: tree("spacedeck_cli", *packages) for target in CLI_MACOS},
                 WASM: tree("spacedeck_cockpit", *packages),
             }
+        else:
+            # Explicit trees describe the Linux builds; macOS shares the x86_64 tree.
+            trees = {**{target: trees[CLI] for target in CLI_MACOS if CLI in trees}, **trees}
         with mock.patch.object(
             package_notices, "_metadata", return_value=catalog
         ) as metadata, mock.patch.object(

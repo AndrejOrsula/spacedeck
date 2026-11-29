@@ -646,5 +646,84 @@ class VerifyReleaseTests(unittest.TestCase):
                 verify_release.run_native_smoke(TARGET, contents, VERSION)
 
 
+
+def _padded(command: bytes) -> bytes:
+    return command + b"\0" * (-len(command) % 8)
+
+
+def macho(
+    cpu: int = 0x0100000C,
+    *,
+    library: str = "/usr/lib/libSystem.B.dylib",
+    minimum: tuple[int, int] = (11, 0),
+    signed: bool = True,
+    rpath: bool = False,
+) -> bytes:
+    """A minimal thin 64-bit Mach-O executable header with the given load commands."""
+    import struct
+
+    def with_size(command_id: int, body: bytes) -> bytes:
+        body = _padded(body)
+        return struct.pack("<2I", command_id, 8 + len(body)) + body
+
+    commands = [
+        with_size(0xE, struct.pack("<I", 12) + b"/usr/lib/dyld\0"),
+        with_size(0xC, struct.pack("<4I", 24, 0, 0x10000, 0x10000) + library.encode() + b"\0"),
+        with_size(0x32, struct.pack("<4I", 1, minimum[0] << 16 | minimum[1] << 8, 0x0F0000, 0)),
+        with_size(0x80000028, struct.pack("<2Q", 0x4000, 0)),
+    ]
+    if signed:
+        commands.append(with_size(0x1D, struct.pack("<2I", 0x8000, 0x100)))
+    if rpath:
+        commands.append(with_size(0x8000001C, struct.pack("<I", 12) + b"/build/lib\0"))
+    area = b"".join(commands)
+    header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, len(commands), len(area), 0x200085, 0)
+    return header + area + b"\0" * 64
+
+
+class MachOTests(unittest.TestCase):
+    def test_accepts_a_signed_executable_linked_to_system_libraries(self):
+        result = verify_release._check_macho(macho(), "aarch64-apple-darwin")
+        self.assertEqual(result["machine"], "arm64")
+        self.assertEqual(result["minimum_macos"], "11.0")
+        self.assertEqual(result["libraries"], ["/usr/lib/libSystem.B.dylib"])
+
+    def test_an_intel_executable_needs_no_signature(self):
+        result = verify_release._check_macho(macho(0x01000007, signed=False), "x86_64-apple-darwin")
+        self.assertEqual(result["machine"], "x86_64")
+        self.assertFalse(result["code_signature"])
+
+    def test_refuses_the_other_architecture(self):
+        with self.assertRaisesRegex(verify_release.VerificationError, "architecture mismatch"):
+            verify_release._check_macho(macho(0x01000007), "aarch64-apple-darwin")
+
+    def test_refuses_a_library_outside_the_system(self):
+        with self.assertRaisesRegex(verify_release.VerificationError, "only system libraries"):
+            verify_release._check_macho(
+                macho(library="/opt/homebrew/lib/libssl.3.dylib"), "aarch64-apple-darwin"
+            )
+
+    def test_refuses_a_newer_minimum_macos(self):
+        with self.assertRaisesRegex(verify_release.VerificationError, "requires macOS 14.0"):
+            verify_release._check_macho(macho(minimum=(14, 0)), "aarch64-apple-darwin")
+
+    def test_refuses_an_unsigned_apple_silicon_executable(self):
+        with self.assertRaisesRegex(verify_release.VerificationError, "code signature"):
+            verify_release._check_macho(macho(signed=False), "aarch64-apple-darwin")
+
+    def test_refuses_a_run_path(self):
+        with self.assertRaisesRegex(verify_release.VerificationError, "run-path"):
+            verify_release._check_macho(macho(rpath=True), "aarch64-apple-darwin")
+
+    def test_refuses_an_elf_for_a_macos_target(self):
+        with self.assertRaisesRegex(verify_release.VerificationError, "not a little-endian 64-bit Mach-O"):
+            verify_release._check_macho(elf(), "aarch64-apple-darwin")
+
+    def test_only_musl_archives_carry_the_musl_license(self):
+        self.assertIn("r/LICENSE-musl", verify_release.expected_members("r", TARGET))
+        for target in verify_release.MACHO_TARGETS:
+            self.assertNotIn("r/LICENSE-musl", verify_release.expected_members("r", target))
+
+
 if __name__ == "__main__":
     unittest.main()

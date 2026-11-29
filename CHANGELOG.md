@@ -44,13 +44,16 @@ Unreleased.
 
 ### Added
 
-- `install.sh` installs the latest Linux release, or `SPACEDECK_VERSION`, after
-  checking its SHA-256 checksum. It puts the binary in `~/.local/bin` and the browser
-  cockpit in `~/.local/share/spacedeck/cockpit`.
-- Linux musl archives include `THIRD-PARTY-NOTICES.txt` and the Rust, musl and
-  certificate notices. Releases require archives and checksums for both targets and
-  the tagged version. A version tag publishes the GitHub release, then the crates. Archives omit builder account names. Cockpit
-  checks reject checkout, cache and compiler sysroot paths.
+- `install.sh` installs the latest release for Linux or macOS on x86_64 or arm64, or
+  `SPACEDECK_VERSION`, after checking its SHA-256 checksum. It puts the binary in
+  `~/.local/bin` and the browser cockpit in `~/.local/share/spacedeck/cockpit`.
+- Releases ship static musl archives for Linux and archives for macOS 11 or later,
+  each for x86_64 and arm64. macOS binaries load only system libraries. Archives
+  include `THIRD-PARTY-NOTICES.txt` and the Rust and certificate notices; Linux
+  archives add musl's. Releases require archives and checksums for every target and
+  the tagged version. A version tag publishes the GitHub release, then the crates.
+  Archives omit builder account names. Cockpit checks reject checkout, cache and
+  compiler sysroot paths.
 - Inventory adds local-time `window` hours, weekday `reserve` days, strict-runner
   probes, machine identity, disk/idle thresholds and placement preferences. Windows
   block starts even on named hosts, while launched work continues. Naming a host
