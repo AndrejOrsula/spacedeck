@@ -47,7 +47,7 @@ $ spacedeck submit sweep.toml          # queue jobs on machines with free slots
 $ spacedeck jobs                       # list jobs
 $ spacedeck tail <id>                  # follow a job's output
 $ spacedeck sync checkpoints           # run a saved file transfer
-$ spacedeck tui                        # open the terminal dashboard
+$ spacedeck                            # open the terminal dashboard
 ```
 
 A job manifest such as `sweep.toml` runs one job per matrix entry:

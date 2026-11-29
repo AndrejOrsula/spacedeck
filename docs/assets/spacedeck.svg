@@ -169,7 +169,7 @@
 .k81 { animation: k81 32s ease-in-out infinite; }
 @keyframes k82 { 0.000% { opacity: 0 } 72.188% { opacity: 0 } 72.375% { opacity: 1 } 74.684% { opacity: 1 } 74.688% { opacity: 0 } 100.000% { opacity: 0 } }
 .k82 { animation: k82 32s ease-in-out infinite; }
-@keyframes k83 { 0.000% { transform: translateX(0) } 72.812% { transform: translateX(0); animation-timing-function: steps(13, end) } 74.219% { transform: translateX(105.3px) } 74.688% { transform: translateX(105.3px) } 74.691% { transform: translateX(0) } 100.000% { transform: translateX(0) } }
+@keyframes k83 { 0.000% { transform: translateX(0) } 72.812% { transform: translateX(0); animation-timing-function: steps(9, end) } 74.219% { transform: translateX(72.9px) } 74.688% { transform: translateX(72.9px) } 74.691% { transform: translateX(0) } 100.000% { transform: translateX(0) } }
 .k83 { animation: k83 32s ease-in-out infinite; }
 @keyframes k84 { 0.000% { opacity: 0 } 74.688% { opacity: 0 } 74.875% { opacity: 1 } 99.997% { opacity: 1 } 100.000% { opacity: 0 } }
 .k84 { animation: k84 32s ease-in-out infinite; }
@@ -380,8 +380,8 @@
 <g class="a k74"><text x="696.4" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="#e6edf3" textLength="31.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">sync</text><rect x="698.0" y="363" width="28" height="2" rx="1" fill="#79c0ff"/></g>
 <text x="480.0" y="392.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="15" fill="#e6edf3" text-anchor="middle" class="a k75">Pull results from every machine with a saved sync profile</text>
 <line x1="789.3" y1="343" x2="789.3" y2="361" stroke="#3d444d"/>
-<polygon points="842.0,347.0 843.2,350.2 846.5,351.5 843.2,352.8 842.0,356.0 840.7,352.8 837.5,351.5 840.7,350.2" fill="url(#accent)"/>
-<text x="855.0" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="url(#accent-label)" textLength="23.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">tui</text>
+<polygon points="818.6,347.0 819.8,350.2 823.1,351.5 819.8,352.8 818.6,356.0 817.3,352.8 814.1,351.5 817.3,350.2" fill="url(#accent)"/>
+<text x="831.6" y="356.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13" fill="url(#accent-label)" textLength="70.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-weight="bold">spacedeck</text>
 <g class="a k76"><rect x="852.7" y="363" width="28" height="2" rx="1" fill="url(#accent)"/></g>
 <rect class="a k78" x="12" y="12" width="936" height="380" rx="10" fill="none" stroke="url(#accent)" stroke-width="8" filter="url(#glow)"/>
 <g class="a k77 grow"><rect x="12" y="12" width="936" height="380" rx="10" fill="#161b22" stroke="#30363d"/><circle cx="30" cy="29" r="5" fill="#f85149"/><circle cx="47" cy="29" r="5" fill="#d29922"/><circle cx="64" cy="29" r="5" fill="#3fb950"/><text x="480.0" y="34.0" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif' font-size="12" fill="#8b949e" text-anchor="middle">your laptop</text><line x1="12" y1="46" x2="948" y2="46" stroke="#30363d"/></g>
@@ -390,8 +390,8 @@
 <g class="a k81">
 <g class="a k82" clip-path="url(#full)">
 <text x="26.4" y="66.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#3fb950" textLength="8.1" lengthAdjust="spacingAndGlyphs" xml:space="preserve">$</text>
-<text x="42.6" y="66.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="105.3" lengthAdjust="spacingAndGlyphs" xml:space="preserve">spacedeck tui</text>
-<rect class="a k83 cover" x="42.6" y="51.5" width="113.4" height="19.5" fill="#161b22"/>
+<text x="42.6" y="66.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#e6edf3" textLength="72.9" lengthAdjust="spacingAndGlyphs" xml:space="preserve">spacedeck</text>
+<rect class="a k83 cover" x="42.6" y="51.5" width="81.0" height="19.5" fill="#161b22"/>
 </g>
 <g class="a k84">
 <text x="26.4" y="66.0" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace' font-size="13.5" fill="#8b949e" textLength="907.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve">┌spacedeck─────────────────────────────────────────────────────────────────────────────────────────────────────┐</text>
