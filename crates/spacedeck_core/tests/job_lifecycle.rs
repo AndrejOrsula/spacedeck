@@ -789,6 +789,8 @@ fn a_complete_poll_keeps_healthy_terminal_and_unknown_rows() {
     fs::write(terminal_dir.join("pgid"), "bad\tmarker\n").unwrap();
     fs::write(terminal_dir.join("start_key"), "bad\nkey\n").unwrap();
 
+    // The listing already reports the requested job, so neither copy of it
+    // adds a second row that could disagree with the first.
     let duplicate_extras = [terminal.clone(), terminal.clone()];
     let (stdout, code) = run_wire(
         &poll_script(&root, &duplicate_extras, PollScope::Active),
@@ -800,11 +802,11 @@ fn a_complete_poll_keeps_healthy_terminal_and_unknown_rows() {
             .lines()
             .filter(|line| line.starts_with("job\t"))
             .count(),
-        5,
+        3,
         "an uncertain row discarded healthy or terminal rows: {stdout:?}"
     );
     let report = PollReport::parse_complete(&stdout).unwrap();
-    assert_eq!(report.jobs.len(), 5);
+    assert_eq!(report.jobs.len(), 3);
     assert_eq!(
         report
             .jobs

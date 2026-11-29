@@ -103,6 +103,8 @@ Unreleased.
   through hangup, stale selections, refresh/token failures and narrow screens. MCP
   rejects undeclared prompt arguments. Replay and workflow errors retain typed and
   target-side classifications.
+- A poll reports each job once, so `watch` and `resume` of a gang no longer fail with
+  conflicting membership when a rank finishes mid-poll.
 
 ## [0.1.0] — 2026-09-01
 

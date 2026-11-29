@@ -1853,6 +1853,53 @@ fn the_poll_script_starts_one_interpreter_per_row() {
     );
 }
 
+/// A requested job that the listing already reported gets one row, not a
+/// second one read a moment later: a job that finished between the two
+/// reads gave a gang watch two different rows for one member, which it
+/// refuses as conflicting membership.
+#[cfg(unix)]
+#[test]
+fn a_requested_job_the_listing_reported_gets_one_row() {
+    let base = spacedeck_test_support::scratch_root()
+        .join(format!("spacedeck-poll-one-row-{}", process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
+    let listed = job_id();
+    let retained = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEX").unwrap();
+    let absent = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEZ").unwrap();
+    for id in [&listed, &retained] {
+        let directory = PathBuf::from(root.job_dir(id));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("status"), b"succeeded\n").unwrap();
+    }
+    fs::create_dir_all(root.active_dir()).unwrap();
+    fs::write(root.active_entry(&listed), b"").unwrap();
+    let requested = [listed.clone(), retained.clone(), listed.clone(), absent];
+
+    let rows = |scope| {
+        let script = super::poll_script(&root, &requested, scope);
+        let output = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let count = |id: &JobId| {
+            stdout
+                .lines()
+                .filter(|line| line.starts_with(&format!("job\t{id}\t")))
+                .count()
+        };
+        let complete = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("poll_complete\t"))
+            .map(str::to_owned);
+        (count(&listed), count(&retained), complete)
+    };
+    let active = rows(PollScope::Active);
+    let all = rows(PollScope::All);
+    let _ = fs::remove_dir_all(&base);
+
+    assert_eq!(active, (1, 1, Some("2".to_owned())));
+    assert_eq!(all, (1, 1, Some("2".to_owned())));
+}
+
 #[test]
 fn the_poll_script_checks_the_group_and_not_the_leader() {
     let script = super::poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);

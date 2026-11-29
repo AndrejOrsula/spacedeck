@@ -1809,17 +1809,44 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         PollScope::Active => job::ACTIVE_DIR,
         PollScope::All => "jobs",
     };
+    // A requested job the listing already reported is not reported again. Its
+    // second row was read a moment later, so a job that finished in between
+    // gave the client two different rows for one id, and a gang watch refuses
+    // that as conflicting membership. `SD_X<n>` records, by exact match, which
+    // requested ids the listing emitted a row for; a repeated id is asked once.
+    let mut requested = BTreeSet::new();
+    let requested_ids: Vec<&JobId> = extra.iter().filter(|id| requested.insert(*id)).collect();
+    for index in 0..requested_ids.len() {
+        let _ = writeln!(s, "SD_X{index}=no");
+    }
     let _ = writeln!(s, "if [ -d \"$SD_STATE/{listing}\" ]; then");
     let _ = writeln!(s, "  for SD_F in \"$SD_STATE/{listing}/\"*; do");
     let _ = writeln!(s, "    [ -e \"$SD_F\" ] || continue");
+    let _ = writeln!(s, "    SD_BEFORE=$SD_COUNT");
     let _ = writeln!(s, "    sd_report \"${{SD_F##*/}}\"");
+    if !requested_ids.is_empty() {
+        let _ = writeln!(s, "    if [ \"$SD_COUNT\" != \"$SD_BEFORE\" ]; then");
+        let _ = writeln!(s, "      case \"${{SD_F##*/}}\" in");
+        for (index, id) in requested_ids.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "        {}) SD_X{index}=yes ;;",
+                render::sh_quote(id.as_str())
+            );
+        }
+        let _ = writeln!(s, "      esac");
+        let _ = writeln!(s, "    fi");
+    }
     let _ = writeln!(s, "  done");
     let _ = writeln!(s, "fi");
-    for id in extra {
-        // Reported unconditionally: the caller asked about a specific job, and
-        // a duplicate line costs a client nothing while a missing one costs it
-        // the exit code.
-        let _ = writeln!(s, "sd_report {}", render::sh_quote(id.as_str()));
+    for (index, id) in requested_ids.iter().enumerate() {
+        // Otherwise reported unconditionally: the caller asked about a
+        // specific job, and a missing row costs it the exit code.
+        let _ = writeln!(
+            s,
+            "[ \"$SD_X{index}\" = yes ] || sd_report {}",
+            render::sh_quote(id.as_str())
+        );
     }
     // The footer proves that every requested row was emitted. The transport
     // uses exit 75 only when at least one complete row carries uncertainty.
