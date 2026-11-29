@@ -45,6 +45,7 @@ use std::collections::{BTreeSet, VecDeque};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use std::fs::Permissions;
 use std::future::Future;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(any(target_os = "linux", unix))]
@@ -135,7 +136,7 @@ fn a_release_wait_ends_with_its_release_or_its_owner() {
     let owner = gone.id();
     gone.wait().unwrap();
     let orphaned = exits_within(&mut wait(owner), Duration::from_secs(5));
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert!(still_waiting, "the wait ended before its release");
     assert!(released, "the wait outlived its release");
     assert!(orphaned, "the wait outlived the process that owns it");
@@ -457,7 +458,7 @@ async fn policy_round_requires_sampler_and_reports_each_exclusion() {
         "{:?}",
         events.0
     );
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 #[cfg(unix)]
@@ -537,7 +538,7 @@ async fn window_holds_once_without_contact_and_open_window_places() {
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert!(report.unplaced.is_empty());
     assert_eq!(events.0.load(Ordering::Relaxed), 1);
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 #[cfg(unix)]
@@ -613,7 +614,7 @@ async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
     let report = result.unwrap().unwrap();
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert_eq!(events.held.load(Ordering::Relaxed), 1);
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A transport where every exec takes the same, deliberately long time.
@@ -870,7 +871,7 @@ seed = ["running", "queued"]
         );
         time::sleep(Duration::from_millis(10)).await;
     }
-    fs::remove_dir_all(&root).unwrap();
+    remove_scratch(&root);
     assert_eq!(transport.diagnostic_polls.load(Ordering::Relaxed), 10);
     assert_eq!(transport.diagnostic_frames.load(Ordering::Relaxed), 10);
     let Some(report) = report else {
@@ -1057,7 +1058,7 @@ command = ["true"]
         assert!(Instant::now() < deadline, "payload did not settle");
         time::sleep(Duration::from_millis(10)).await;
     }
-    fs::remove_dir_all(&root).unwrap();
+    remove_scratch(&root);
 
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert_eq!(report.finished[0].status, JobStatus::Lost);
@@ -1227,7 +1228,7 @@ seed = ["only"]
         );
         time::sleep(Duration::from_millis(10)).await;
     }
-    fs::remove_dir_all(&root).unwrap();
+    remove_scratch(&root);
     assert!(!root.exists(), "owned target root remained after cleanup");
 }
 
@@ -1345,7 +1346,7 @@ async fn a_strict_gpu_host_whose_probe_fails_is_not_a_candidate() {
             "fails={fails}"
         );
     }
-    fs::remove_dir_all(&root).unwrap();
+    remove_scratch(&root);
 }
 
 #[cfg(target_os = "linux")]
@@ -1609,7 +1610,7 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; __OWN
     assert!(report.unplaced.is_empty(), "{:?}", report.unplaced);
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert_eq!(*observer.indices.lock().unwrap(), vec![0, 1]);
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 #[tokio::test]
@@ -1753,6 +1754,25 @@ fn scratch_host(name: &str, label: &str) -> (Host, PathBuf) {
     (target, root)
 }
 
+/// Removes a scratch state root once its jobs' supervisors are done with it.
+/// A drain returns when it has seen a job finish, which can be just before
+/// the supervisor writes its last records, so a directory that is not yet
+/// empty is retried for a few seconds.
+fn remove_scratch(root: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs::remove_dir_all(root) {
+            Ok(()) => return,
+            Err(error)
+                if error.kind() == ErrorKind::DirectoryNotEmpty && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("cannot remove {}: {error}", root.display()),
+        }
+    }
+}
+
 /// A weekday reservation keeps a broad drain off the host on other days,
 /// says why, and yields to the day itself and to the host's own name.
 #[cfg(unix)]
@@ -1835,7 +1855,7 @@ async fn a_reserved_host_takes_broad_work_only_on_its_days_or_by_name() {
         .unwrap();
         assert_eq!(report.finished.len(), 1, "{report:?}");
     }
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A host window holds a drain's queued work, even work naming the host
@@ -1903,7 +1923,7 @@ async fn a_closed_host_window_holds_a_drain_until_it_opens() {
     );
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert!(report.unplaced.is_empty(), "{report:?}");
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A window that closes between a round's clock and its launch launches
@@ -1969,7 +1989,7 @@ async fn a_window_that_closes_during_a_round_launches_nothing_after_it() {
     );
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert!(report.unplaced.is_empty(), "{report:?}");
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// What a drain says when `w1`'s window, 22:00–06:00 in Paris, closed
@@ -2091,7 +2111,7 @@ async fn drain_windowed_through(
     .await
     .unwrap()
     .unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     (report, events)
 }
 
@@ -2262,7 +2282,7 @@ async fn a_host_that_is_not_its_pinned_machine_is_excluded_or_refused() {
     .unwrap();
     assert_eq!(report.finished.len(), 1, "{report:?}");
     for root in [impostor_root, honest_root] {
-        fs::remove_dir_all(root).unwrap();
+        remove_scratch(&root);
     }
 }
 
@@ -2366,7 +2386,7 @@ async fn a_round_with_nothing_new_reads_no_capacity() {
     // one of them would wait the second job that many times.
     let waits = events.count("no host with a free slot and the required tags");
     assert!((1..10).contains(&waits), "{waits} waits: {:?}", events.0);
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// Under an active policy, a host that gave no reading sits the round out as
@@ -2402,7 +2422,7 @@ async fn a_policy_round_names_a_silent_host_as_unsampled() {
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert_eq!(report.finished[0].host, "w1");
     assert!(events.any("w2: no telemetry sample"), "{:?}", events.0);
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A placement cap ends the round at the cap even while the host has room,
@@ -2446,7 +2466,7 @@ async fn a_placement_cap_stops_the_round_with_room_left() {
         "{report:?}"
     );
     assert!(report.running.is_empty() && report.unplaced.is_empty());
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A job whose own `on` set names several hosts is never refused because one
@@ -2498,7 +2518,7 @@ async fn a_several_host_set_places_past_an_impostor() {
         events.0
     );
     for root in [impostor_root, honest_root] {
-        fs::remove_dir_all(root).unwrap();
+        remove_scratch(&root);
     }
 }
 
@@ -2538,7 +2558,7 @@ async fn a_job_whose_own_set_is_unreachable_says_so() {
         "{:?}",
         events.0
     );
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A job whose template no longer renders leaves the queue unplaced with the
@@ -2580,7 +2600,7 @@ async fn a_job_that_fails_to_render_is_unplaced_and_the_round_goes_on() {
         "{report:?}"
     );
     settle(&client, &target, &[report.running[0].id.clone()]).await;
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A slot another client claims between the round's read and the launch
@@ -2621,7 +2641,7 @@ async fn a_slot_lost_between_read_and_claim_keeps_the_job_queued() {
         "{:?}",
         events.0
     );
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A launch the target refuses leaves the queue unplaced with the target's
@@ -2670,7 +2690,7 @@ async fn a_refused_launch_is_unplaced_and_the_round_goes_on() {
         "{report:?}"
     );
     assert!(report.running.is_empty(), "{report:?}");
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A coordinated run that answers each admission and launch acknowledgement
@@ -2768,7 +2788,7 @@ async fn drain_scripted(
         .map(|id| id.parse::<JobId>().unwrap())
         .collect();
     settle(&client, &target, &launched).await;
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     (result, events)
 }
 
@@ -2873,7 +2893,7 @@ async fn max_parallel_caps_running_jobs_below_the_hosts_room() {
     .await
     .unwrap()
     .unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert_eq!(running.0.lock().unwrap().1, 1);
 }
@@ -2906,7 +2926,7 @@ async fn a_round_fills_each_host_once_without_retrying_a_full_one() {
     .unwrap()
     .unwrap();
     for root in [first_root, second_root] {
-        fs::remove_dir_all(root).unwrap();
+        remove_scratch(&root);
     }
     let mut hosts: Vec<_> = report
         .finished
@@ -2978,7 +2998,7 @@ async fn a_placement_makes_the_next_round_ask_for_room_again() {
     .await
     .unwrap()
     .unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert_eq!(report.failed(), 0, "{report:?}");
 }
@@ -3032,7 +3052,7 @@ async fn a_pinned_member_launches_on_its_host_within_its_own_set() {
         settle(&client, target, slice::from_ref(&job.id)).await;
     }
     for root in [first_root, second_root] {
-        fs::remove_dir_all(root).unwrap();
+        remove_scratch(&root);
     }
     assert_eq!(
         report
@@ -3084,7 +3104,7 @@ async fn a_policy_round_names_an_impostor_only_for_its_identity() {
     .unwrap()
     .unwrap();
     for root in [impostor_root, honest_root] {
-        fs::remove_dir_all(root).unwrap();
+        remove_scratch(&root);
     }
     assert_eq!(report.finished.len(), 1, "{report:?}");
     assert_eq!(report.finished[0].host, "w2");
@@ -3129,7 +3149,7 @@ async fn a_job_whose_one_host_set_is_an_impostor_refuses() {
     )
     .await;
     for root in [impostor_root, honest_root] {
-        fs::remove_dir_all(root).unwrap();
+        remove_scratch(&root);
     }
     assert!(
         matches!(&result, Err(JobClientError::IdentityMismatch { host, .. }) if host == "w1"),
@@ -3368,7 +3388,7 @@ async fn an_independent_job_releasing_the_only_slot_is_placed() {
     .await
     .unwrap()
     .unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert!(report.unplaced.is_empty(), "{:?}", report.unplaced);
     assert_eq!(report.finished.len(), 1);
     assert!(report.running.is_empty());
@@ -3429,7 +3449,7 @@ async fn an_independent_occupied_job_expires_on_the_injected_clock() {
         )]
     );
     client.cancel(&target, &independent, 1).await.unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
 }
 
 /// A manifest window, not the two-hour bound, ends a wait on an occupied fleet:
@@ -3493,7 +3513,7 @@ async fn an_occupied_fleet_ends_the_drain_when_its_window_closes() {
     .expect("a closed window should end the occupied wait")
     .unwrap();
     client.cancel(&target, &independent, 1).await.unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert_eq!(
         report.unplaced,
         [(
@@ -3547,7 +3567,7 @@ async fn own_running_job_clears_occupied_clock_until_it_releases_capacity() {
     .await
     .expect("occupied clock must not expire while the drain watches its own job")
     .unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert!(report.unplaced.is_empty(), "{report:?}");
     assert_eq!(report.finished.len(), 2, "{report:?}");
     assert!(report.running.is_empty(), "{report:?}");
@@ -3581,7 +3601,7 @@ async fn a_reachable_fleet_without_room_ends_the_drain_after_its_barren_rounds()
     .await
     .unwrap()
     .unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert_eq!(
         report.unplaced,
         [(0, "no host ever had room for it".to_owned())]
@@ -3625,7 +3645,7 @@ async fn a_job_exceeding_host_total_slots_ends_at_the_barren_bound() {
     .await
     .expect("impossible capacity should end at the barren bound")
     .unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert_eq!(
         report.unplaced,
         [(0, "no host ever had room for it".to_owned())]
@@ -4145,7 +4165,7 @@ async fn a_fleet_that_drops_out_every_other_round_is_never_barren() {
     .await
     .unwrap()
     .unwrap();
-    fs::remove_dir_all(root).unwrap();
+    remove_scratch(&root);
     assert_eq!(
         report.unplaced,
         [(

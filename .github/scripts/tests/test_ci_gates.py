@@ -69,7 +69,13 @@ if [[ "$*" == "test -p spacedeck_cockpit "* && -n "${FAKE_CARGO_LEFTOVER:-}" ]];
     leftover="$(dirname -- "$GECKODRIVER")/firefox/gfxtest"
     cp /bin/sleep "$leftover"
     setsid "$leftover" 300 < /dev/null > /dev/null 2>&1 &
-    printf '%s\n' "$!" > "$FAKE_CARGO_LEFTOVER"
+    pid=$!
+    # Wait for setsid to exec the copy, so the cleanup scan can recognize it.
+    for _ in $(seq 200); do
+        [[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" == "$leftover" ]] && break
+        sleep 0.01
+    done
+    printf '%s\n' "$pid" > "$FAKE_CARGO_LEFTOVER"
 fi
 
 exit 0

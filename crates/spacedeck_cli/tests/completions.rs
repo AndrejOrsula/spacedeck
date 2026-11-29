@@ -4,8 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{env, fs, process, thread};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
 
 const CONFIG: &str = r#"
 [hosts.edge]
@@ -15,16 +15,11 @@ addr = "edge"
 work = ["edge"]
 "#;
 
+/// A private root per test. The two tests run at once; a timestamped name can
+/// give both the same root, and the first to finish then deletes the other's
+/// script.
 fn scratch_root() -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let root = spacedeck_test_support::scratch_root().join(format!(
-        "spacedeck-fish-completion-{}-{nanos}",
-        process::id()
-    ));
-    fs::create_dir_all(&root).expect("scratch root");
+    let root = spacedeck_test_support::scratch("fish-completion");
     for name in ["home", "config", "state", "cache", "data", "tmp"] {
         fs::create_dir_all(root.join(name)).expect("scratch directory");
     }
