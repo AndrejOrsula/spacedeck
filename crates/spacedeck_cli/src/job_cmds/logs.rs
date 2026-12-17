@@ -2,9 +2,8 @@
 
 use super::LogArgs;
 use crate::error::CliError;
-use crate::output;
 use crate::output::{JobStatusForOutput, LogEvent};
-use crate::stdio;
+use crate::{output, stdio};
 use spacedeck::contract::{ExitCode, Stream, Summary};
 use spacedeck::job::{JobId, JobStatus, LogSlice};
 use spacedeck::jobs::{JobClient, JobClientError, LogFollowEnd, LogFollowRecord, LogFollowReport};

@@ -17,9 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
-use tokio::io;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time;
+use tokio::{io, time};
 
 /// Copies bytes between its standard streams and a TCP port, the way `tsh
 /// proxy ssh` or `nc` does for a `ProxyCommand`. Before connecting it leaves
