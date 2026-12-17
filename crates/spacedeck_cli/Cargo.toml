@@ -35,7 +35,6 @@ schemars.workspace = true
 qrcode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sigpipe.workspace = true
 toml.workspace = true
 tokio.workspace = true
 
