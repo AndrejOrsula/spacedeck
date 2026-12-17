@@ -64,6 +64,48 @@ pub fn every_source_absent(outcomes: &[TransferOutcome]) -> bool {
     !outcomes.is_empty() && outcomes.iter().all(TransferOutcome::source_absent)
 }
 
+fn has_auth_or_host_key_failure(stderr: &str) -> bool {
+    stderr.lines().map(str::trim_start).any(|line| {
+        line.contains("Permission denied")
+            || line.contains("Host key verification failed")
+            || line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+            || line.contains("Authentication failed")
+            || line.contains("Too many authentication failures")
+            || line.contains("No more authentication methods to try")
+            || line.contains("Unable to negotiate with ")
+            || line.contains("no matching host key type found")
+    })
+}
+
+fn ssh_unreachable_line(stderr: &str) -> Option<&str> {
+    stderr.lines().map(str::trim_start).find(|line| {
+        (line.starts_with("ssh:")
+            && (line.contains("No route to host")
+                || line.contains("Network is unreachable")
+                || line.contains("Host is unreachable")
+                || line.contains("Host is down")
+                || line.contains("Network is down")
+                || line.contains("Connection timed out")
+                || line.contains("Operation timed out")
+                || line.contains("Connection refused")
+                || line.contains("Name or service not known")
+                || line.contains("Temporary failure in name resolution")
+                || line.contains("No address associated with hostname")
+                || line.contains("Could not resolve hostname")))
+            || line.starts_with("channel 0: open failed: connect failed:")
+            || (line.starts_with("kex_exchange_identification:")
+                && (line.contains("Connection closed by remote host")
+                    || line.contains("Connection reset by peer")
+                    || line.contains("Broken pipe")
+                    || line.contains("Connection timed out")))
+            || (line.starts_with("banner exchange: Connection to ")
+                && (line.contains("Broken pipe")
+                    || line.contains("Connection reset by peer")
+                    || line.contains("Connection timed out")))
+            || line.starts_with("Connection closed by UNKNOWN port ")
+    })
+}
+
 impl TransferOutcome {
     /// Whether the transfer and its verification both succeeded.
     #[must_use]
@@ -126,15 +168,9 @@ impl TransferOutcome {
     #[must_use]
     pub fn unreachable(&self) -> bool {
         self.exit == 255
-            && self.stderr.lines().any(|line| {
-                let line = line.trim_start();
-                line.starts_with("ssh:")
-                    && (line.contains("No route to host")
-                        || line.contains("Connection timed out")
-                        || line.contains("Connection refused")
-                        || line.contains("Name or service not known")
-                        || line.contains("Could not resolve hostname"))
-            })
+            && !self.truncated
+            && !has_auth_or_host_key_failure(&self.stderr)
+            && ssh_unreachable_line(&self.stderr).is_some()
     }
 
     /// The alias OpenSSH could not turn into an address, when that is why
@@ -169,6 +205,7 @@ impl TransferOutcome {
             .lines()
             .map(str::trim_start)
             .find(|line| line.starts_with("ssh:"))
+            .or_else(|| ssh_unreachable_line(&self.stderr))
             .map_or_else(
                 || self.stderr.trim().to_owned(),
                 |line| line.trim_start_matches("ssh:").trim().to_owned(),

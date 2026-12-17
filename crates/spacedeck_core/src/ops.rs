@@ -2582,9 +2582,13 @@ fn observed_snapshot_members(
 
 #[cfg(feature = "system")]
 async fn wait_for_gang_poll(interval: Duration, cancel: &mut watch::Receiver<bool>) -> bool {
+    if *cancel.borrow() {
+        return true;
+    }
     tokio::select! {
-        () = time::sleep(interval) => false,
+        biased;
         changed = cancel.changed() => changed.is_err() || *cancel.borrow(),
+        () = time::sleep(interval) => false,
     }
 }
 
@@ -2637,12 +2641,6 @@ async fn cancel_surviving_gang_members<F>(
 where
     F: FnMut(WatchEvent) -> Result<(), String>,
 {
-    publish_gang_event(
-        history,
-        emit,
-        "policy",
-        format!("worker exited; cancelling {} survivor(s)", alive.len()),
-    )?;
     // Every survivor is asked at once, one host's after another, before any
     // outcome is published: each cancel can wait out its grace, so a gang
     // over many hosts took the sum, and an event that could not be published
@@ -3706,6 +3704,9 @@ where
         .await;
     }
     publish_new_gang_worker_exits(&dead, context.reported, context.history, context.emit)?;
+    if *context.cancel.borrow() {
+        return detached_gang_result(context.snapshot, context.history, context.emit).map(Some);
+    }
     if dead.is_empty() {
         return wait_gang_watch_next(
             context.snapshot,
@@ -3844,6 +3845,15 @@ where
     F: FnMut(WatchEvent) -> Result<(), String>,
 {
     let alive_count = alive.len();
+    publish_gang_event(
+        context.history,
+        context.emit,
+        "policy",
+        format!("worker exited; cancelling {alive_count} survivor(s)"),
+    )?;
+    if *context.cancel.borrow() {
+        return detached_gang_result(context.snapshot, context.history, context.emit);
+    }
     cancel_surviving_gang_members(
         context.client,
         context.hosts,

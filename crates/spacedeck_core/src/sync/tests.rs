@@ -123,6 +123,112 @@ fn an_unrecognised_failure_is_shown_whole_rather_than_paraphrased() {
 
 #[cfg(feature = "system")]
 #[test]
+fn network_unreachable_and_proxy_failures_are_unreachable_without_hiding_auth_errors() {
+    let net_unreach = outcome(
+        255,
+        "ssh: connect to host 192.168.10.76 port 22: Network is unreachable\n\
+         rsync: connection unexpectedly closed (0 bytes received so far) [sender]\n\
+         rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n",
+    );
+    assert!(net_unreach.unreachable());
+    assert_eq!(
+        net_unreach.unreachable_reason(),
+        "connect to host 192.168.10.76 port 22: Network is unreachable"
+    );
+
+    let temp_dns = outcome(
+        255,
+        "ssh: Could not resolve hostname lab.dyn.example: Temporary failure in name resolution\n\
+         rsync error: unexplained error (code 255)\n",
+    );
+    assert!(temp_dns.unreachable());
+    assert_eq!(temp_dns.alias_unresolved(), Some("lab.dyn.example"));
+
+    let jump_refused = outcome(
+        255,
+        "channel 0: open failed: connect failed: Connection refused\n\
+         stdio forwarding failed\n\
+         kex_exchange_identification: Connection closed by remote host\n\
+         rsync: connection unexpectedly closed (0 bytes received so far) [sender]\n\
+         rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n",
+    );
+    assert!(jump_refused.unreachable());
+    assert_eq!(
+        jump_refused.unreachable_reason(),
+        "channel 0: open failed: connect failed: Connection refused"
+    );
+
+    let proxy_pipe = outcome(
+        255,
+        "banner exchange: Connection to UNKNOWN port 65535: Broken pipe\n\
+         rsync error: unexplained error (code 255)\n",
+    );
+    assert!(proxy_pipe.unreachable());
+    assert_eq!(
+        proxy_pipe.unreachable_reason(),
+        "banner exchange: Connection to UNKNOWN port 65535: Broken pipe"
+    );
+
+    let jump_closed = outcome(
+        255,
+        "Connection closed by UNKNOWN port 65535\n\
+         rsync error: unexplained error (code 255)\n",
+    );
+    assert!(jump_closed.unreachable());
+    assert_eq!(
+        jump_closed.unreachable_reason(),
+        "Connection closed by UNKNOWN port 65535"
+    );
+
+    let bastion_auth = outcome(
+        255,
+        "Permission denied (publickey).\n\
+         Connection closed by UNKNOWN port 65535\n\
+         rsync error: unexplained error (code 255)\n",
+    );
+    assert!(!bastion_auth.unreachable());
+
+    let bastion_host_key = outcome(
+        255,
+        "REMOTE HOST IDENTIFICATION HAS CHANGED!\n\
+         Host key verification failed.\n\
+         Connection closed by UNKNOWN port 65535\n\
+         rsync error: unexplained error (code 255)\n",
+    );
+    assert!(!bastion_host_key.unreachable());
+
+    let too_many_auth = outcome(
+        255,
+        "Received disconnect from 10.0.0.2 port 22:2: Too many authentication failures\n\
+         Disconnected from 10.0.0.2 port 22\n\
+         Connection closed by UNKNOWN port 65535\n\
+         rsync error: unexplained error (code 255)\n",
+    );
+    assert!(!too_many_auth.unreachable());
+
+    let no_more_methods = outcome(
+        255,
+        "No more authentication methods to try.\n\
+         Connection closed by UNKNOWN port 65535\n\
+         rsync error: unexplained error (code 255)\n",
+    );
+    assert!(!no_more_methods.unreachable());
+
+    let host_key_negotiation = outcome(
+        255,
+        "Unable to negotiate with gateway port 22: no matching host key type found. Their offer: ssh-rsa\n\
+         Connection closed by UNKNOWN port 65535\n\
+         rsync error: unexplained error (code 255)\n",
+    );
+    assert!(!host_key_negotiation.unreachable());
+
+    let mut truncated = jump_closed;
+    truncated.truncated = true;
+    assert!(!truncated.unreachable());
+}
+
+#[cfg(feature = "system")]
+#[test]
 fn a_source_that_is_not_there_is_not_the_same_as_a_transfer_that_went_wrong() {
     // What rsync 3.2.7 actually says for a pull whose source root is
     // missing, which is the ordinary state of a host that has not run the

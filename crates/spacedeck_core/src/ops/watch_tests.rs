@@ -2501,3 +2501,90 @@ fn a_resumed_rank_must_lie_within_its_admitted_world() {
         );
     }
 }
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn wait_for_gang_poll_returns_immediately_when_cancel_is_already_set() {
+    use std::time::Duration;
+    use tokio::sync::watch;
+    use tokio::time;
+
+    let (_tx, mut rx) = watch::channel(true);
+    assert!(
+        !rx.has_changed().unwrap(),
+        "initial true value must already be marked seen so changed() alone would hang"
+    );
+    let cancelled = time::timeout(
+        Duration::from_millis(200),
+        super::wait_for_gang_poll(Duration::from_secs(60), &mut rx),
+    )
+    .await
+    .expect("already-set cancel signal must not wait for poll interval");
+    assert!(cancelled);
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn cancel_requested_during_worker_exit_emit_detaches_without_killing_survivors() {
+    let fixture = WatchTestFixture::new();
+    let run_id = RunId::try_new("e".repeat(64)).unwrap();
+    let dead = token::stable_job_id(run_id.as_str(), "gang-rank:0", 1);
+    let survivor = token::stable_job_id(run_id.as_str(), "gang-rank:1", 1);
+    let transport = ScriptedWatchTransport {
+        dead_id: dead.clone(),
+        survivor_id: survivor.clone(),
+        run_id: run_id.clone(),
+        polls: AtomicUsize::new(0),
+        cancel_requests: AtomicUsize::new(0),
+        hold_membership_poll: false,
+        held_host: None,
+        unreadable_metadata: false,
+    };
+    let client = JobClient::new(&transport);
+    let snapshot = super::GangWatchSnapshot {
+        manifest_id: "watch-gang".to_owned(),
+        run_id: Some(run_id),
+        found_on: "authority".to_owned(),
+        members: vec![
+            GangWatchMember {
+                job_id: dead.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(0),
+            },
+            GangWatchMember {
+                job_id: survivor.to_string(),
+                host: fixture.host.name.clone(),
+                rank: Some(1),
+            },
+        ],
+        policy: super::WatchPolicy::Kill,
+        grace_secs: 1,
+    };
+    let (detach_tx, mut detach_rx) = watch::channel(false);
+    let result = time::timeout(
+        Duration::from_secs(5),
+        super::run_gang_watch(
+            &client,
+            vec![fixture.host.clone()],
+            snapshot,
+            Duration::from_secs(1),
+            &mut detach_rx,
+            |event| {
+                if event.kind == "worker_exited" {
+                    let _ = detach_tx.send(true);
+                }
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .expect("detach during worker exit emit must finish promptly")
+    .expect("watch succeeds with Detached lifecycle");
+    assert_eq!(result.lifecycle, super::WatchLifecycle::Detached);
+    assert_eq!(
+        transport.cancel_requests.load(atomic::Ordering::SeqCst),
+        0,
+        "detaching on stdout close must never cancel surviving workers"
+    );
+    fixture.cleanup();
+}
