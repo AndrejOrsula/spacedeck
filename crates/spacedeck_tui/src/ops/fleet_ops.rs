@@ -582,10 +582,8 @@ pub trait FleetOps: Threadsafe {
     }
 }
 
-/// [`FleetOps::jobs`] for a source whose real read is
-/// [`FleetOps::jobs_with_diagnostics`]: the same rows and unreachable count,
-/// without the names and warnings, so the two answers cannot disagree.
 /// `sessions` for a backend whose own read is `sessions_with_diagnostics`.
+#[cfg(any(feature = "native", feature = "http"))]
 pub(crate) fn sessions_without_diagnostics<O: FleetOps + ?Sized>(
     ops: &O,
 ) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
@@ -596,6 +594,9 @@ pub(crate) fn sessions_without_diagnostics<O: FleetOps + ?Sized>(
     })
 }
 
+/// [`FleetOps::jobs`] for a source whose real read is
+/// [`FleetOps::jobs_with_diagnostics`]: the same rows and unreachable count,
+/// without the names and warnings, so the two answers cannot disagree.
 pub(crate) fn jobs_without_diagnostics<O: FleetOps + ?Sized>(
     ops: &O,
     all: bool,
