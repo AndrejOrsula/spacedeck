@@ -2,6 +2,75 @@
 
 See [CLI](docs/reference/cli.md), [configuration](docs/reference/configuration.md), [HTTP](docs/reference/http.md), [MCP](docs/reference/mcp.md), [environment](docs/reference/environment.md) and [errors](docs/reference/errors.md).
 
+## [Unreleased]
+
+### Added
+
+- Hosts behind an `~/.ssh/config` `ProxyCommand`, such as Teleport nodes reached through
+  `tsh proxy ssh`, can be operated on, including as a `ProxyJump` bastion for hosts behind
+  them. Refusal stays the default: a command is started
+  only when its program is an absolute path listed in the new `[ssh] proxy_commands`
+  key. It is started directly, never through a shell, so a command that needs one is
+  refused. `%h`, `%p`, `%r`, `%n` and `%%` are expanded once, and a host, user or alias
+  that begins with `-` is not passed on. Nothing is started for a `no-exec` host. The
+  command is killed and reaped when its session ends or its handshake times out, and
+  a failure quotes a bounded part of what it printed. Approvals bind the command.
+- `HostKeyAlias` is honored for `known_hosts` lookups and host-certificate principal checks.
+- `CertificateFile` logs in with an OpenSSH certificate and the `IdentityFile` that
+  holds its key, before agent identities. A missing or expired certificate stops a
+  `ProxyCommand` connection before anything is started and says to log in again.
+- A server that presents a host certificate is accepted when a `@cert-authority` line
+  for it names the signing authority, in the host's `UserKnownHostsFile` or else
+  `~/.ssh/known_hosts`. Wildcard patterns match, and a host on another port is also
+  looked up without the port, as OpenSSH does. The certificate must be a valid host
+  certificate that lists the `HostKeyAlias` (or `HostName` when none is set). `@revoked`
+  entries are rejected, unreadable/corrupt/oversized `known_hosts` files fail closed,
+  and `--accept-new` never records an authority or downgrades a CA-covered host to an
+  unrecognized plain host key.
+- `IdentityFile none` disables default `~/.ssh/id_*` key discovery without opening a
+  literal `none` file.
+- Per-host OpenSSH `ConnectTimeout` directives tighten (never extend) the transport's
+  connect timeout for direct dials, `ProxyJump` channel opens, and `ProxyCommand`
+  handshakes, and bind into approval identities.
+- `spacedeck config check`, `spacedeck doctor`, MCP `doctor`/`config_check`, and HTTP
+  `GET /api/v1/doctor` / `GET /api/v1/config/check` accept host-set filtering
+  (`--on <SET>` / `[SET]` on CLI, `hosts` / `on` on MCP and HTTP) and default to
+  exec-eligible hosts (skipping `no-exec` hosts) when no host set is named.
+- `doctor` and `config check` verify `[ssh] proxy_commands` entries exist and are executable,
+  and report expired or missing `CertificateFile` entries on `ProxyCommand` routes (and
+  unresolved SSH targets under `config check --no-probe`) without starting any subprocess.
+- `spacedeck config init` proposes referenced absolute `ProxyCommand` binaries (including
+  via `ProxyJump` bastions and conditional `Include` files) commented out under `# [ssh]`
+  for deliberate review, and classifies hosts using effective resolved `HostName` and
+  `ProxyJump` values.
+
+### Fixed
+
+- Coalesce concurrent cold connects to the same direct/`ProxyCommand` SSH endpoint
+  (singleflight) with cancellation-safe leader handoff so parallel fan-out against a
+  shared bastion spawns one `ProxyCommand` and one handshake instead of racing duplicates.
+- A dead pooled `ProxyJump` bastion is evicted and reconnected once before failing a
+  target channel open.
+- `--accept-new` host-key learning coordinates across processes with Unix `flock`,
+  rechecks under the lock, and guards against atomic file replacement.
+- `doctor` treats a reachable `ssh-agent` holding no identities as `ok` when an
+  unencrypted default key (`~/.ssh/id_ed25519`, `id_ecdsa` or `id_rsa`) is usable.
+- `sync`, `copy` and `fetch` classify `Network is unreachable`, temporary DNS failures,
+  and `ProxyJump`/`ProxyCommand` transport drops as unreachable without masking
+  authentication or host-key failures.
+- Keep `SIGPIPE` ignored process-wide and handle broken stdout/stderr pipes cleanly so
+  a closing `ProxyCommand` pipe or disconnected client can never kill CLI commands,
+  `mcp --stdio`, or `serve` with exit 141.
+- Share pooled direct/`ProxyCommand` SSH sessions and timeout memos between direct
+  inventory targets and `ProxyJump` bastions resolving to the same endpoint so sweeps
+  across both open one bastion connection instead of two.
+- Gracefully stop and reap `ProxyCommand` process groups and permanently close the SSH
+  transport on CLI `SIGINT`/`SIGTERM`, `mcp --stdio` shutdown (including stalled stdout
+  pipes or EOF drain expiry), and `serve` shutdown so interrupted calls cannot leak
+  background proxy processes.
+- `mcp --stdio` accepts JSON-RPC lines up to the documented 64 MiB limit instead of
+  silently discarding messages above 16 MiB.
+
 ## [0.2.0] — 2026-11-29
 
 ### Security
