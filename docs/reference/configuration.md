@@ -47,6 +47,9 @@ max_watch_operations = 16
 [hooks]
 job_done = []
 
+[ssh]
+proxy_commands = []
+
 [tui]
 refresh = "5s"
 open_in = "auto"
@@ -193,6 +196,30 @@ job_done = ["notify-send", "spacedeck", "{job_id} on {host}: {status}"]
 ```
 
 
+## `[ssh]`
+
+What spacedeck's own SSH client may start on this machine.
+
+The inventory grants reaching a host. It does not grant running a program here, and an `~/.ssh/config` `ProxyCommand` is one: a host whose configuration names a `ProxyCommand` — directly or on its `ProxyJump` bastion — is refused unless this table lists the command's program. `sync`, `copy`, `fetch` and `shell` are not affected. They run the system `ssh`, which follows `~/.ssh/config` itself.
+
+The same client reads three more `~/.ssh/config` keywords, with or without a `ProxyCommand`. `CertificateFile` logs in with an OpenSSH certificate and the `IdentityFile` that holds its key, before the agent is asked. `HostKeyAlias` names the host to look up in `known_hosts` and match against a host certificate's principals instead of `HostName` and `Port`. A server that proves itself with a host certificate is accepted only when a `@cert-authority` line for the host names the authority that signed it, in the host's `UserKnownHostsFile` or else in `~/.ssh/known_hosts`. The certificate must list the `HostKeyAlias` (or `HostName` when none is set) as a principal. `--accept-new` never records an authority.
+
+Every key has a default, so the whole table may be absent.
+
+Parsed by `Ssh` (`crates/spacedeck_core/src/inventory.rs`).
+
+| Key | Type | Required | What it does |
+|-----|------|----------|--------------|
+| `proxy_commands` | `Vec<String>` | no | Absolute paths of the programs a `ProxyCommand` may start.<br><br>Empty by default, which refuses every `ProxyCommand` host. A command is allowed when its first word is one of these paths, compared as written: no `PATH` search, no symlink resolution. spacedeck starts the program directly with the command's words as its arguments, and the SSH session runs over its standard input and output.<br><br>No shell is involved, so a command that needs one is refused: quotes and backslashes group words, while variables, substitutions, pipes, redirections, globs and `~` are not interpreted. `%h`, `%p`, `%r`, `%n` and `%%` are expanded once; a host, user or alias that begins with `-` is never passed on. Nothing is started for a host tagged `no-exec`, or while a `CertificateFile` of the host is missing or expired.<br><br>See the example below. |
+
+### `proxy_commands` example
+
+```toml
+[ssh]
+proxy_commands = ["/usr/local/bin/tsh"]
+```
+
+
 ## `[tui]`
 
 Cockpit preferences.
@@ -258,6 +285,7 @@ Parsed by `Config` (`crates/spacedeck_core/src/inventory.rs`).
 | `groups` | `BTreeMap<String, Vec<String>>` | no | Named groups, each a list of host names or rangeset patterns.<br><br>`all` is reserved: `@all` always means every host in the inventory. A name must be selectable as `@name`: it cannot be empty, begin or end with whitespace, contain `,` or `!` outside brackets, or leave a bracket open. |
 | `sync` | `BTreeMap<String, SyncProfile>` | no | Named sync profiles, keyed by profile name.<br><br>These live beside the inventory because a profile names a host set, and a host set only means something against this file's hosts. |
 | `hooks` | `Hooks` | no | Local commands run by whichever client observed an event. |
+| `ssh` | `Ssh` | no | What spacedeck's own SSH client may start on this machine. |
 | `tui` | `Tui` | no | Cockpit preferences. |
 | `usage` | `Usage` | no | The read-path counter, off unless enabled. |
 | `token_authority` | `TokenAuthority` | no | Stable target authority for idempotency tokens, shared by every client.<br><br>No implicit authority is selected from placement candidates. Omitting this block disables new token claims without affecting untokened work. |

@@ -65,6 +65,9 @@ pub struct Config {
     /// Local commands run by whichever client observed an event.
     #[serde(default)]
     pub hooks: Hooks,
+    /// What spacedeck's own SSH client may start on this machine.
+    #[serde(default)]
+    pub ssh: Ssh,
     /// Cockpit preferences.
     #[serde(default)]
     pub tui: Tui,
@@ -174,6 +177,54 @@ pub struct Hooks {
     /// missing `notify-send` is not a reason to report otherwise.
     #[serde(default)]
     pub job_done: Vec<String>,
+}
+
+/// What spacedeck's own SSH client may start on this machine.
+///
+/// The inventory grants reaching a host. It does not grant running a program
+/// here, and an `~/.ssh/config` `ProxyCommand` is one: a host whose
+/// configuration names a `ProxyCommand` — directly or on its `ProxyJump`
+/// bastion — is refused unless this table lists the command's program.
+/// `sync`, `copy`, `fetch` and `shell` are not affected. They run the system
+/// `ssh`, which follows `~/.ssh/config` itself.
+///
+/// The same client reads three more `~/.ssh/config` keywords, with or without
+/// a `ProxyCommand`. `CertificateFile` logs in with an OpenSSH certificate
+/// and the `IdentityFile` that holds its key, before the agent is asked.
+/// `HostKeyAlias` names the host to look up in `known_hosts` and match
+/// against a host certificate's principals instead of `HostName` and `Port`.
+/// A server that proves itself with a host certificate is accepted only when
+/// a `@cert-authority` line for the host names the authority that signed
+/// it, in the host's `UserKnownHostsFile` or else in `~/.ssh/known_hosts`.
+/// The certificate must list the `HostKeyAlias` (or `HostName` when none is
+/// set) as a principal. `--accept-new` never records an authority.
+///
+/// Every key has a default, so the whole table may be absent.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Ssh {
+    /// Absolute paths of the programs a `ProxyCommand` may start.
+    ///
+    /// Empty by default, which refuses every `ProxyCommand` host. A command
+    /// is allowed when its first word is one of these paths, compared as
+    /// written: no `PATH` search, no symlink resolution. spacedeck starts
+    /// the program directly with the command's words as its arguments, and
+    /// the SSH session runs over its standard input and output.
+    ///
+    /// No shell is involved, so a command that needs one is refused: quotes
+    /// and backslashes group words, while variables, substitutions, pipes,
+    /// redirections, globs and `~` are not interpreted. `%h`, `%p`, `%r`,
+    /// `%n` and `%%` are expanded once; a host, user or alias that begins
+    /// with `-` is never passed on. Nothing is started for a host tagged
+    /// `no-exec`, or while a `CertificateFile` of the host is missing or
+    /// expired.
+    ///
+    /// ```toml
+    /// [ssh]
+    /// proxy_commands = ["/usr/local/bin/tsh"]
+    /// ```
+    #[serde(default)]
+    pub proxy_commands: Vec<String>,
 }
 
 /// Cockpit preferences.
@@ -991,6 +1042,19 @@ pub enum InventoryError {
         /// `machine_id` or `hostname`.
         field: &'static str,
     },
+    /// A `[ssh] proxy_commands` entry that is not an absolute path.
+    ///
+    /// The entry is compared with a `ProxyCommand`'s program as written, and
+    /// a relative name would be found through `PATH`, which is whatever the
+    /// calling environment says it is.
+    #[error(
+        "[ssh] proxy_commands entry {value:?} is not an absolute path; name the program by its \
+         full path, such as \"/usr/local/bin/tsh\""
+    )]
+    ProxyCommandNotAbsolute {
+        /// The refused entry.
+        value: String,
+    },
     /// The configured token authority is malformed, absent, or non-executable.
     #[error("invalid token authority: {message}")]
     InvalidTokenAuthority {
@@ -1078,6 +1142,7 @@ impl Inventory {
         let mut origin: HashMap<String, String> = HashMap::new();
 
         validate_tags(config)?;
+        validate_proxy_commands(&config.ssh)?;
         for (pattern, spec) in &config.hosts {
             for host in pattern_hosts(config, pattern, spec)? {
                 if let Some(first) = origin.get(&host.name) {
@@ -1164,6 +1229,21 @@ impl Inventory {
     /// The defined group names.
     pub fn group_names(&self) -> impl Iterator<Item = &str> {
         self.groups.keys().map(String::as_str)
+    }
+}
+
+/// Refuses a `[ssh] proxy_commands` entry that does not name one program by
+/// its absolute path.
+fn validate_proxy_commands(ssh: &Ssh) -> Result<(), InventoryError> {
+    match ssh
+        .proxy_commands
+        .iter()
+        .find(|value| !value.starts_with('/'))
+    {
+        Some(value) => Err(InventoryError::ProxyCommandNotAbsolute {
+            value: value.clone(),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -1323,6 +1403,20 @@ fn refuse_option_like_addresses(
 /// the job away from the directory placement measures.
 pub(crate) fn path_safe_host_name(name: &str) -> bool {
     !name.contains('/') && name != "." && name != ".."
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn proposed_host_refusal(name: &str) -> Option<&'static str> {
+    if !selectable_name(name) || name.starts_with(['@', '%']) {
+        return Some("cannot be addressed as a single host-set term");
+    }
+    if !path_safe_host_name(name) {
+        return Some("is not safe as a single path component");
+    }
+    if name.starts_with('-') {
+        return Some("starts with '-', which ssh and rsync treat as an option");
+    }
+    None
 }
 
 /// A bare term is a host pattern unless it starts with `@` or `%`, so a host

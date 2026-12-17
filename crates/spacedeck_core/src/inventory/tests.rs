@@ -188,6 +188,45 @@ fn local_identity_is_a_wire_safe_typed_value() {
 }
 
 #[test]
+fn proxy_commands_default_to_none_and_must_be_absolute_paths() {
+    let (config, _) = Inventory::from_toml("[hosts.a]\naddr = \"a\"\n").unwrap();
+    assert!(config.ssh.proxy_commands.is_empty());
+
+    let (config, _) =
+        Inventory::from_toml("[ssh]\nproxy_commands = [\"/usr/local/bin/tsh\", \"/usr/bin/nc\"]\n")
+            .unwrap();
+    assert_eq!(
+        config.ssh.proxy_commands,
+        ["/usr/local/bin/tsh", "/usr/bin/nc"]
+    );
+
+    // A bare name would be found through PATH, and the grant is of one
+    // program. Refused where `config check` will see it.
+    for value in ["tsh", "./tsh", "bin/tsh", "~/bin/tsh", ""] {
+        let text = format!("[ssh]\nproxy_commands = [\"/usr/bin/nc\", \"{value}\"]\n");
+        match Inventory::from_toml(&text) {
+            Err(InventoryError::ProxyCommandNotAbsolute { value: refused }) => {
+                assert_eq!(refused, value);
+            }
+            other => panic!("{value:?} must be refused, got {other:?}"),
+        }
+    }
+    let message = Inventory::from_toml("[ssh]\nproxy_commands = [\"tsh\"]\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("\"tsh\" is not an absolute path"),
+        "{message}"
+    );
+
+    // The table rejects unknown keys like every other.
+    assert!(matches!(
+        Inventory::from_toml("[ssh]\nproxy_command = [\"/usr/bin/nc\"]\n"),
+        Err(InventoryError::Parse { .. })
+    ));
+}
+
+#[test]
 fn an_address_that_reads_as_an_ssh_option_is_refused_at_load() {
     let text = r#"
 [hosts.evil]

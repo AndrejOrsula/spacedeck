@@ -237,6 +237,7 @@ Source: `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs`).
 | `BadWindow { pattern, reason }` | `[hosts.{pattern:?}] {reason}` | A `window` without a timezone, with a time that is not strictly HH:MM, with equal open and close times, or with a timezone unknown to this system. |
 | `IdentityOnPattern { pattern, field, count }` | `[hosts.{pattern:?}] names {count} hosts and one {field}; one machine has one identity, so give each host its own block` | A host pattern naming several hosts carries a `machine_id` or `hostname`, which belongs to one machine. |
 | `EmptyIdentity { pattern, field }` | `[hosts.{pattern:?}] {field} cannot be empty` | An empty `machine_id` or `hostname` expectation. |
+| `ProxyCommandNotAbsolute { value }` | `[ssh] proxy_commands entry {value:?} is not an absolute path; name the program by its full path, such as "/usr/local/bin/tsh"` | A `[ssh] proxy_commands` entry that is not an absolute path.<br><br>The entry is compared with a `ProxyCommand`'s program as written, and a relative name would be found through `PATH`, which is whatever the calling environment says it is. |
 | `InvalidTokenAuthority { message }` | `invalid token authority: {message}` | The configured token authority is malformed, absent, or non-executable. |
 | `Pattern(…)` | `in host pattern: {0}` | A pattern in the inventory could not be expanded. |
 | `Parse { message }` | `could not parse configuration: {message}` | The configuration file could not be parsed. |
