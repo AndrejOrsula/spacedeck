@@ -38,6 +38,7 @@ use spacedeck::{
     listing, manifest, ops, plan, ring, schedule, statedir, sync, token, transport, wake,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::string::FromUtf8Error;
 use std::sync::Mutex;
@@ -240,6 +241,21 @@ impl Spacedeck {
         &self,
         args: DoctorArgs,
     ) -> Result<answers::Doctor, FaceError> {
+        let probe = args.probe.unwrap_or(true);
+        if !probe && args.hosts.is_some() {
+            return Err(FaceError::coded(
+                ErrorCode::InvalidArguments,
+                "`hosts` cannot be combined with `probe: false`",
+            ));
+        }
+        let hosts = if probe {
+            Some(match args.hosts.as_deref() {
+                Some(expression) => self.exec_hosts(expression)?,
+                None => self.default_exec_hosts()?,
+            })
+        } else {
+            None
+        };
         // This face's own first line: a server was handed its configuration,
         // so "where it came from" is not a path it can name.
         let config = self.config().clone();
@@ -255,13 +271,15 @@ impl Spacedeck {
         // from inside the blocking worker.
         let stores = self.doctor_stores();
         let mut checks = vec![Check::ok("config", inventory_summary)];
+        let selected = hosts.clone();
         let local = self
-            .run_blocking(move || doctor::local_checks_with_stores(Some(&config), &stores))
+            .run_blocking(move || {
+                doctor::local_checks_for_hosts(Some(&config), &stores, selected.as_deref())
+            })
             .await
             .map_err(|error| FaceError::internal_with_data(error, None))?;
         checks.extend(local);
-        if args.probe.unwrap_or(true) {
-            let hosts = self.hosts("@all")?;
+        if let Some(hosts) = hosts {
             checks.extend(
                 doctor::host_checks(
                     self.transport(),
@@ -1413,7 +1431,10 @@ impl Spacedeck {
         &self,
         args: ConfigCheckArgs,
     ) -> Result<answers::ConfigCheck, FaceError> {
-        let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
+        let hosts = match args.hosts.as_deref() {
+            Some(expression) => self.exec_hosts(expression)?,
+            None => self.default_exec_hosts()?,
+        };
         let reports = capability::probe_all(
             self.transport(),
             &hosts,
@@ -3478,7 +3499,7 @@ impl DrainWarnings {
     const MAX_ON_NOTE: usize = 8;
 
     fn report(&self, message: &str) {
-        eprintln!("spacedeck: {message}");
+        let _ = writeln!(io::stderr().lock(), "spacedeck: {message}");
         let Ok(mut kept) = self.0.lock() else {
             return;
         };
@@ -3493,7 +3514,10 @@ impl DrainWarnings {
         use std::fmt::Write as _;
         let Ok(mut kept) = self.0.lock() else {
             let warning = "drain warning state unavailable (mutex poisoned)";
-            eprintln!("spacedeck: {warning}");
+            let _ = io::Write::write_fmt(
+                &mut io::stderr().lock(),
+                format_args!("spacedeck: {warning}\n"),
+            );
             note.push_str(Self::NOTE_SEPARATOR);
             note.push_str(warning);
             return note;

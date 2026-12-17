@@ -3905,3 +3905,164 @@ async fn a_gang_watch_for_a_gang_nobody_stored_is_not_found() {
     );
     let _ = fs::remove_dir_all(base);
 }
+
+#[tokio::test]
+async fn stdio_accepts_json_rpc_message_above_16_mib() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::sync::oneshot;
+
+    let base = scratch("stdio-over-16mib");
+    let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+    let (mut client_to_server, server_read) = tokio_io::duplex(1 << 20);
+    let (server_write, server_to_client) = tokio_io::duplex(1 << 20);
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serving = tokio::spawn(async move {
+        super::serve_stdio_with_io(deck, server_read, server_write, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .map_err(|e| e.to_string())
+    });
+
+    let mut reader = BufReader::new(server_to_client);
+    client_to_server
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        )
+        .await
+        .unwrap();
+    client_to_server.write_all(b"\n").await.unwrap();
+    client_to_server.flush().await.unwrap();
+    let mut init_line = String::new();
+    time::timeout(Duration::from_secs(5), reader.read_line(&mut init_line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(init_line.contains("\"result\""), "{init_line}");
+
+    client_to_server
+        .write_all(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .await
+        .unwrap();
+    client_to_server.write_all(b"\n").await.unwrap();
+
+    let pad = "a".repeat(17 * 1024 * 1024);
+    let big_ping = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{{\"_meta\":{{\"pad\":\"{pad}\"}}}}}}\n"
+    );
+    let writer = tokio::spawn(async move {
+        client_to_server
+            .write_all(big_ping.as_bytes())
+            .await
+            .unwrap();
+        client_to_server.flush().await.unwrap();
+        client_to_server
+    });
+    let mut ping_line = String::new();
+    time::timeout(Duration::from_secs(15), reader.read_line(&mut ping_line))
+        .await
+        .expect("server must respond to >16 MiB message instead of dropping it")
+        .unwrap();
+    let ping_reply: Value = serde_json::from_str(&ping_line).unwrap();
+    assert_eq!(ping_reply["id"], 2, "{ping_reply}");
+    assert!(ping_reply["result"].is_object(), "{ping_reply}");
+    assert!(ping_reply.get("error").is_none(), "{ping_reply}");
+
+    let client_to_server = writer.await.unwrap();
+    drop(client_to_server);
+    drop(reader);
+    time::timeout(Duration::from_secs(5), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn stdio_shutdown_completes_when_stdout_writer_is_permanently_stalled() {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+    use tokio::sync::{Notify, oneshot};
+
+    struct StallAfterInit {
+        saw_newline: bool,
+        stalled: Arc<AtomicBool>,
+        stalled_notify: Arc<Notify>,
+    }
+
+    impl AsyncWrite for StallAfterInit {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.saw_newline {
+                self.stalled.store(true, Ordering::Release);
+                self.stalled_notify.notify_waiters();
+                return Poll::Pending;
+            }
+            if buf.contains(&b'\n') {
+                self.saw_newline = true;
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let base = scratch("stdio-stalled-stdout");
+    let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+    let (mut client_to_server, server_read) = tokio_io::duplex(1 << 16);
+    let stalled = Arc::new(AtomicBool::new(false));
+    let stalled_notify = Arc::new(Notify::new());
+    let writer = StallAfterInit {
+        saw_newline: false,
+        stalled: Arc::clone(&stalled),
+        stalled_notify: Arc::clone(&stalled_notify),
+    };
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serving = tokio::spawn(async move {
+        super::serve_stdio_with_io(deck, server_read, writer, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .map_err(|e| e.to_string())
+    });
+
+    client_to_server
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"ping"}
+"#,
+        )
+        .await
+        .unwrap();
+    client_to_server.flush().await.unwrap();
+
+    time::timeout(Duration::from_secs(5), async {
+        while !stalled.load(Ordering::Acquire) {
+            stalled_notify.notified().await;
+        }
+    })
+    .await
+    .expect("writer should reach stalled state on second response");
+
+    let _ = shutdown_tx.send(());
+    let outcome = time::timeout(Duration::from_secs(1), serving)
+        .await
+        .expect("serve_stdio_with_io must wake stalled stdout promptly before STDIO_SHUTDOWN_WAIT")
+        .unwrap();
+    assert!(outcome.is_ok(), "{outcome:?}");
+    let _ = fs::remove_dir_all(base);
+}

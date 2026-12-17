@@ -97,7 +97,7 @@ Check selected hosts for detached-job and transfer-tool support.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
+| `hosts` | `string` | no | Host-set expression. Defaults to inventory hosts not tagged `no-exec`. |
 | `on` | `string` | no | Alias for `hosts`; provide only one. |
 
 **Response**
@@ -134,12 +134,15 @@ Send server-machine files to selected hosts, without a profile.
 
 ### `doctor`
 
-Diagnose this machine, its SSH agent and local stores. Probe hosts unless
-`probe` is false.
+Diagnose this machine, its SSH agent and local stores. Probe selected
+hosts (default: inventory hosts not tagged `no-exec`) unless `probe` is
+false.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `probe` | `boolean` | no | Probe every host as well. Defaults to true; false reports this machine only. |
+| `hosts` | `string` | no | Host-set expression to probe when `probe` is not false. Defaults to inventory hosts not tagged `no-exec`. |
+| `on` | `string` | no | Alias for `hosts`; provide only one. |
+| `probe` | `boolean` | no | Probe selected hosts as well. Defaults to true; false reports this machine only. |
 
 **Response**
 

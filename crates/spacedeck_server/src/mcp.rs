@@ -246,8 +246,9 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Diagnose this machine, its SSH agent and local stores. Probe hosts unless
-    /// `probe` is false.
+    /// Diagnose this machine, its SSH agent and local stores. Probe selected
+    /// hosts (default: inventory hosts not tagged `no-exec`) unless `probe` is
+    /// false.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn doctor(
         &self,
@@ -946,7 +947,8 @@ use rmcp::model::{
     InitializeRequestParams, JsonObject, ListPromptsResult, ListToolsResult,
     ResourceUpdatedNotificationParam, ResultType, Tool,
 };
-use rmcp::service::{Peer, RequestContext, SubscriptionContext};
+use rmcp::service::{Peer, RequestContext, RunningServiceCancellationToken, SubscriptionContext};
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleServer, model};
 use serde::Serialize;
 use spacedeck::audit::ClientRecord;
@@ -955,12 +957,13 @@ use spacedeck::sync::{Direction, SyncError, SyncProfile, Transfer};
 use spacedeck::transport::Transport;
 use spacedeck::{audit, contract, exec, jobs, launch, ops, sync, transport};
 use std::io::{ErrorKind, Write};
-use std::pin::Pin;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
-use std::{error, io, task};
-use tokio::io::{AsyncRead, ReadBuf};
+use std::{error, future, io, task};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::oneshot;
 use tokio::{io as tokio_io, time};
 
 /// The complete MCP tool catalog, without starting a server or touching a
@@ -1027,6 +1030,7 @@ impl ServerHandler for Spacedeck {
         // What the client declared when it connected, in scope for the
         // audit record of whatever this call does.
         let client = context.peer.peer_info().map(|info| client_record(&info));
+        let request_cancel = context.ct.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // Both: this crate's `CLIENT`, which tool bodies read, and the core's
         // `ACTOR`, which is what `AuditLog::append` stamps every record with
@@ -1035,11 +1039,24 @@ impl ServerHandler for Spacedeck {
             client.clone(),
             state::CLIENT.scope(client, router.call(tcc)),
         );
-        let result = match grant {
-            // In scope so the record says which token acted, stamped in the
-            // one place records are written.
-            Some(grant) => state::GRANT.scope(grant, call).await,
-            None => call.await,
+        let run_call = async {
+            match grant {
+                // In scope so the record says which token acted, stamped in the
+                // one place records are written.
+                Some(grant) => state::GRANT.scope(grant, call).await,
+                None => call.await,
+            }
+        };
+        let result = if tool_is_read_only(&tool_name) {
+            tokio::select! {
+                biased;
+                () = request_cancel.cancelled() => {
+                    return Err(ErrorData::internal_error("request cancelled", None));
+                }
+                result = run_call => result,
+            }
+        } else {
+            run_call.await
         };
         let result = coded_tool_result(result);
         if router.get(&tool_name).is_some()
@@ -1570,7 +1587,29 @@ fn declared_capabilities(capabilities: &ClientCapabilities) -> Vec<String> {
 /// the core would take.
 const STDIO_LINE_BYTES: usize = 4 * launch::MANIFEST_FRAME_CEILING;
 
-/// Serves over stdio until the client disconnects.
+fn stdio_shutdown_signal() -> io::Result<Pin<Box<dyn Future<Output = ()> + Send>>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{self, SignalKind};
+        let mut interrupt = unix::signal(SignalKind::interrupt())?;
+        let mut terminate = unix::signal(SignalKind::terminate())?;
+        Ok(Box::pin(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        }))
+    }
+    #[cfg(not(unix))]
+    Ok(Box::pin(async move {
+        let _ = tokio::signal::ctrl_c().await;
+    }))
+}
+
+const STDIO_EOF_DRAIN_CEILING: Duration = Duration::from_secs(6);
+const STDIO_SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+
+/// Serves over stdio until the client disconnects or a termination signal arrives.
 ///
 /// A line longer than 64 MiB (four times the manifest ceiling) ends the
 /// session as a read error, which rmcp treats as the client going away.
@@ -1579,16 +1618,232 @@ const STDIO_LINE_BYTES: usize = 4 * launch::MANIFEST_FRAME_CEILING;
 ///
 /// Propagates transport failures from the MCP layer.
 pub async fn serve_stdio(server: Spacedeck) -> Result<(), Box<dyn error::Error>> {
+    let shutdown = stdio_shutdown_signal()?;
+    serve_stdio_with_io(server, tokio_io::stdin(), tokio_io::stdout(), shutdown)
+        .await
+        .map_err(|error| -> Box<dyn error::Error> { error })
+}
+
+async fn serve_stdio_with_io<R, W, S>(
+    server: Spacedeck,
+    read: R,
+    write: W,
+    shutdown: S,
+) -> Result<(), Box<dyn error::Error + Send + Sync>>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+    S: Future<Output = ()> + Send + 'static,
+{
     use rmcp::ServiceExt;
 
-    let service = server
-        .serve((
-            BoundedLines::new(tokio_io::stdin(), STDIO_LINE_BYTES),
-            tokio_io::stdout(),
-        ))
-        .await?;
-    service.waiting().await?;
-    Ok(())
+    let shutdown_server = server.clone();
+    let result: Result<(), Box<dyn error::Error + Send + Sync>> = async {
+        let mut shutdown = pin!(shutdown);
+        let write_cancel = Arc::new(WriteErrorCancel::default());
+        let (eof_tx, eof_rx) = oneshot::channel();
+        let transport = AsyncRwTransport::new(
+            BoundedLines::new(read, STDIO_LINE_BYTES).with_eof(eof_tx),
+            CancelOnWriteError::new(write, Arc::clone(&write_cancel)),
+        )
+        .with_max_line_length(STDIO_LINE_BYTES.saturating_add(1));
+        let mut eof_expired = pin!(async move {
+            if eof_rx.await.is_ok() {
+                time::sleep(STDIO_EOF_DRAIN_CEILING).await;
+            } else {
+                future::pending::<()>().await;
+            }
+        });
+        let service = tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                write_cancel.begin_shutdown();
+                return Ok(());
+            }
+            () = &mut eof_expired => {
+                write_cancel.begin_shutdown();
+                return Ok(());
+            }
+            running = server.serve(transport) => running?,
+        };
+        write_cancel.attach(service.cancellation_token());
+        let mut waiting = pin!(service.waiting());
+        let wait_result = tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                write_cancel.begin_shutdown();
+                shutdown_server.shutdown_transport().await;
+                time::timeout(STDIO_SHUTDOWN_WAIT, &mut waiting).await.ok()
+            }
+            () = &mut eof_expired => {
+                write_cancel.begin_shutdown();
+                shutdown_server.shutdown_transport().await;
+                time::timeout(STDIO_SHUTDOWN_WAIT, &mut waiting).await.ok()
+            }
+            result = &mut waiting => Some(result),
+        };
+        if let Some(error) = write_cancel.take_error() {
+            return Err(error.into());
+        }
+        if let Some(wait_result) = wait_result {
+            wait_result?;
+        }
+        Ok(())
+    }
+    .await;
+    shutdown_server.shutdown_transport().await;
+    result
+}
+
+#[derive(Default)]
+struct WriteErrorState {
+    token: Option<RunningServiceCancellationToken>,
+    error: Option<io::Error>,
+    shutdown: bool,
+    waker: Option<task::Waker>,
+}
+
+#[derive(Default)]
+struct WriteErrorCancel {
+    state: Mutex<WriteErrorState>,
+}
+
+impl WriteErrorCancel {
+    fn attach(&self, token: RunningServiceCancellationToken) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.shutdown || state.error.is_some() {
+            drop(state);
+            token.cancel();
+        } else {
+            state.token = Some(token);
+        }
+    }
+
+    fn begin_shutdown(&self) {
+        let (token, waker) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.shutdown = true;
+            (state.token.take(), state.waker.take())
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shutdown
+    }
+
+    fn register_waker(&self, waker: &task::Waker) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.shutdown {
+            return true;
+        }
+        state.waker = Some(waker.clone());
+        false
+    }
+
+    fn record_error(&self, error: &io::Error) {
+        let token = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.shutdown {
+                return;
+            }
+            if state.error.is_none() {
+                state.error = Some(io::Error::new(error.kind(), error.to_string()));
+            }
+            state.token.take()
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn take_error(&self) -> Option<io::Error> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .error
+            .take()
+    }
+}
+
+fn shutdown_write_error() -> io::Error {
+    io::Error::new(ErrorKind::BrokenPipe, "MCP stdio server shutting down")
+}
+
+struct CancelOnWriteError<W> {
+    inner: W,
+    cancel: Arc<WriteErrorCancel>,
+}
+
+impl<W> CancelOnWriteError<W> {
+    fn new(inner: W, cancel: Arc<WriteErrorCancel>) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CancelOnWriteError<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.cancel.is_shutdown() {
+            return Poll::Ready(Err(shutdown_write_error()));
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Err(error)) => {
+                this.cancel.record_error(&error);
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending if this.cancel.register_waker(cx.waker()) => {
+                Poll::Ready(Err(shutdown_write_error()))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.cancel.is_shutdown() {
+            return Poll::Ready(Err(shutdown_write_error()));
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(Err(error)) => {
+                this.cancel.record_error(&error);
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending if this.cancel.register_waker(cx.waker()) => {
+                Poll::Ready(Err(shutdown_write_error()))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.cancel.is_shutdown() {
+            return Poll::Ready(Err(shutdown_write_error()));
+        }
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Ready(Err(error)) => {
+                this.cancel.record_error(&error);
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending if this.cancel.register_waker(cx.waker()) => {
+                Poll::Ready(Err(shutdown_write_error()))
+            }
+            other => other,
+        }
+    }
 }
 
 /// A reader that fails once a line runs past `cap` bytes without a newline.
@@ -1599,11 +1854,22 @@ struct BoundedLines<R> {
     inner: R,
     cap: usize,
     run: usize,
+    eof: Option<oneshot::Sender<()>>,
 }
 
 impl<R> BoundedLines<R> {
     fn new(inner: R, cap: usize) -> Self {
-        Self { inner, cap, run: 0 }
+        Self {
+            inner,
+            cap,
+            run: 0,
+            eof: None,
+        }
+    }
+
+    fn with_eof(mut self, eof: oneshot::Sender<()>) -> Self {
+        self.eof = Some(eof);
+        self
     }
 }
 
@@ -1616,6 +1882,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for BoundedLines<R> {
         let this = self.get_mut();
         let before = buf.filled().len();
         std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        if buf.filled().len() == before {
+            if let Some(eof) = this.eof.take() {
+                let _ = eof.send(());
+            }
+            return Poll::Ready(Ok(()));
+        }
         let mut overlong = false;
         for &byte in &buf.filled()[before..] {
             if byte == b'\n' {

@@ -721,6 +721,69 @@ async fn config_check_reports_every_host_of_a_set_and_matches_host_detail() {
 }
 
 #[tokio::test]
+async fn doctor_honors_hosts_filter_and_rejects_probe_false_with_hosts() {
+    let (status, body) = call(
+        deck("doctor-hosts"),
+        get("/api/v1/doctor?hosts=h1", Some(TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let host_lines: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| name.starts_with("host "))
+        .collect();
+    assert_eq!(host_lines, ["host h1"], "{body}");
+
+    let (status, body) = call(
+        deck("doctor-on-alias"),
+        get("/api/v1/doctor?on=h2", Some(TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let host_lines: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| name.starts_with("host "))
+        .collect();
+    assert_eq!(host_lines, ["host h2"], "{body}");
+
+    let (status, body) = call(
+        deck("doctor-conflict"),
+        get("/api/v1/doctor?probe=false&hosts=h1", Some(TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+
+    let no_exec_dir = private_fixture_dir("doctor-no-exec");
+    let (config, inventory) = Inventory::from_toml(
+        "[hosts.h1]\naddr = \"h1.example\"\n\n[hosts.login]\naddr = \"login.example\"\ntags = [\"no-exec\"]\n",
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let no_exec_deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(CountingTransport {
+            calls: Arc::clone(&calls),
+        }),
+        PlanStore::at(no_exec_dir.clone()),
+        Some(AuditLog::at(no_exec_dir.join("audit.jsonl"))),
+        None,
+        None,
+    );
+    let (status, body) = call(no_exec_deck, get("/api/v1/doctor?hosts=login", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "no_exec", "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn health_is_the_one_endpoint_that_needs_no_token() {
     // It reveals nothing but the fact that something is listening, which
     // whoever reached the port already knows.

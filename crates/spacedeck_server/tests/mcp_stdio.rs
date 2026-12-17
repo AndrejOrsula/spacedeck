@@ -1035,7 +1035,55 @@ async fn doctor_answers_about_this_machine_without_touching_the_fleet() {
             "{check}"
         );
     }
+
+    let narrowed = call_json(&client, "doctor", serde_json::json!({"on": "h1"})).await;
+    let host_lines: Vec<&str> = narrowed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| name.starts_with("host "))
+        .collect();
+    assert_eq!(host_lines, ["host h1"], "{narrowed}");
+
+    let err = client
+        .call_tool(
+            CallToolRequestParams::new("doctor").with_arguments(
+                serde_json::json!({"probe": false, "hosts": "h1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid_arguments"),
+        "expected invalid_arguments: {err}"
+    );
     client.cancel().await.unwrap();
+
+    let (no_exec_deck, _) = deck_over(
+        "f1-doctor-no-exec",
+        "[hosts.h1]\naddr = \"h1.example\"\n\n[hosts.login]\naddr = \"login.example\"\ntags = [\"no-exec\"]\n",
+    );
+    let no_exec_client = connect(no_exec_deck, ProtocolVersion::LATEST, &[]).await;
+    let err = no_exec_client
+        .call_tool(
+            CallToolRequestParams::new("doctor").with_arguments(
+                serde_json::json!({"hosts": "login"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no_exec"),
+        "expected no_exec refusal for no-exec host: {err}"
+    );
+    no_exec_client.cancel().await.unwrap();
 }
 
 /// The server's ledger follows its injected audit state, rather than the
@@ -2255,4 +2303,80 @@ async fn a_pick_refuses_bad_keys_and_a_closed_window_without_contacting_a_host()
     );
     client.cancel().await.unwrap();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn default_doctor_and_config_check_skip_no_exec_and_enforce_host_cap() {
+    let (mixed_deck, _) = deck_over(
+        "default-diag-mixed",
+        "[hosts.local]\nlocal = true\n\n[hosts.login]\naddr = \"login.example\"\ntags = [\"no-exec\"]\n",
+    );
+    let client = connect(mixed_deck, ProtocolVersion::LATEST, &[]).await;
+
+    let doctor = call_json(&client, "doctor", serde_json::json!({})).await;
+    let host_checks: Vec<&str> = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|check| check["name"].as_str())
+        .filter(|name| name.starts_with("host "))
+        .collect();
+    assert_eq!(host_checks, ["host local"], "{doctor}");
+
+    let check = call_json(&client, "config_check", serde_json::json!({})).await;
+    let probed: Vec<&str> = check["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["host"].as_str())
+        .collect();
+    assert_eq!(probed, ["local"], "{check}");
+
+    let err = client
+        .call_tool(
+            CallToolRequestParams::new("config_check").with_arguments(
+                serde_json::json!({"hosts": "login"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no_exec"), "{err}");
+    client.cancel().await.unwrap();
+
+    let (empty_exec_deck, _) = deck_over(
+        "default-diag-only-no-exec",
+        "[hosts.login]\naddr = \"login.example\"\ntags = [\"no-exec\"]\n",
+    );
+    let empty_client = connect(empty_exec_deck, ProtocolVersion::LATEST, &[]).await;
+    let empty_doctor = call_json(&empty_client, "doctor", serde_json::json!({})).await;
+    assert!(empty_doctor["checks"].is_array(), "{empty_doctor}");
+    let empty_check = call_json(&empty_client, "config_check", serde_json::json!({})).await;
+    assert_eq!(
+        empty_check["hosts"].as_array().unwrap().len(),
+        0,
+        "{empty_check}"
+    );
+    empty_client.cancel().await.unwrap();
+
+    let (capped_deck, _) = deck_over(
+        "default-diag-capped",
+        "[limits]\nmax_hosts_per_op = 1\n\
+         [hosts.a]\nlocal = true\n\
+         [hosts.b]\nlocal = true\n",
+    );
+    let capped_client = connect(capped_deck, ProtocolVersion::LATEST, &[]).await;
+    for tool in ["doctor", "config_check"] {
+        let err = capped_client
+            .call_tool(CallToolRequestParams::new(tool))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("too_many_hosts"),
+            "{tool} must enforce max_hosts_per_op: {err}"
+        );
+    }
+    capped_client.cancel().await.unwrap();
 }

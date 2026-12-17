@@ -57,10 +57,15 @@ pub struct GpusIdleArgs {
 /// Arguments for `doctor`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
 pub struct DoctorArgs {
-    /// Probe every host as well. Defaults to true; false reports this machine
-    /// only.
+    /// Probe selected hosts as well. Defaults to true; false reports this
+    /// machine only.
     pub probe: Option<bool>,
+    /// Host-set expression to probe when `probe` is not false. Defaults to
+    /// inventory hosts not tagged `no-exec`.
+    #[serde(alias = "on")]
+    pub hosts: Option<String>,
 }
 
 /// How to group ledger totals.
@@ -407,7 +412,7 @@ pub struct FetchArgs {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = list_on_alias)]
 pub struct ConfigCheckArgs {
-    /// Host-set expression. Defaults to `@all`.
+    /// Host-set expression. Defaults to inventory hosts not tagged `no-exec`.
     #[serde(alias = "on")]
     pub hosts: Option<String>,
 }

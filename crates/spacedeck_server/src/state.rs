@@ -724,6 +724,8 @@ struct Inner {
     config: Config,
     inventory: Inventory,
     transport: Arc<dyn Transport>,
+    #[cfg(any(feature = "http", feature = "mcp"))]
+    host_transport: Option<Arc<HostTransport>>,
     plans: PlanStore,
     audit: Option<AuditLog>,
     usage: Option<UsageCounter>,
@@ -959,10 +961,22 @@ impl Spacedeck {
                 })
             })
             .flatten();
-        Self::new_with_transport(
+        #[cfg(any(feature = "http", feature = "mcp"))]
+        let (transport_dyn, host_transport) = {
+            let host_transport = Arc::new(transport.into());
+            (
+                Arc::clone(&host_transport) as Arc<dyn Transport>,
+                Some(host_transport),
+            )
+        };
+        #[cfg(not(any(feature = "http", feature = "mcp")))]
+        let transport_dyn: Arc<dyn Transport> = Arc::new(transport.into());
+        Self::build(
             config,
             inventory,
-            Arc::new(transport.into()),
+            transport_dyn,
+            #[cfg(any(feature = "http", feature = "mcp"))]
+            host_transport,
             plans,
             audit,
             usage,
@@ -981,6 +995,30 @@ impl Spacedeck {
         config: Config,
         inventory: Inventory,
         transport: Arc<dyn Transport>,
+        plans: PlanStore,
+        audit: Option<AuditLog>,
+        usage: Option<UsageCounter>,
+        ring: Option<Ring>,
+    ) -> Self {
+        Self::build(
+            config,
+            inventory,
+            transport,
+            #[cfg(any(feature = "http", feature = "mcp"))]
+            None,
+            plans,
+            audit,
+            usage,
+            ring,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        config: Config,
+        inventory: Inventory,
+        transport: Arc<dyn Transport>,
+        #[cfg(any(feature = "http", feature = "mcp"))] host_transport: Option<Arc<HostTransport>>,
         plans: PlanStore,
         audit: Option<AuditLog>,
         usage: Option<UsageCounter>,
@@ -1008,6 +1046,8 @@ impl Spacedeck {
                 config,
                 inventory,
                 transport,
+                #[cfg(any(feature = "http", feature = "mcp"))]
+                host_transport,
                 plans,
                 audit,
                 usage,
@@ -1806,6 +1846,25 @@ impl Spacedeck {
     /// As [`Self::hosts`], plus [`FaceError::refused`] naming the tagged hosts.
     pub fn exec_hosts(&self, expression: &str) -> Result<Vec<Host>, FaceError> {
         self.resolve(expression, Usage::Exec)
+    }
+
+    /// Resolves every exec-eligible inventory host for implicit diagnostic
+    /// sweeps, skipping `no-exec` hosts while keeping `limits.max_hosts_per_op`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FaceError::refused`] when the exec-eligible hosts exceed
+    /// `limits.max_hosts_per_op`.
+    pub fn default_exec_hosts(&self) -> Result<Vec<Host>, FaceError> {
+        hostset::default_exec_hosts(&self.inner.inventory, &self.inner.config.limits)
+            .map_err(FaceError::from)
+    }
+
+    #[cfg(any(feature = "http", feature = "mcp"))]
+    pub(crate) async fn shutdown_transport(&self) {
+        if let Some(transport) = &self.inner.host_transport {
+            transport.shutdown().await;
+        }
     }
 
     /// Resolves a `run` set and sets aside every host a weekday reservation

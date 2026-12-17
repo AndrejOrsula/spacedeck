@@ -74,8 +74,9 @@ Routes accept only the query keys listed below; unknown keys get 400 `invalid_ar
 
 | Method | Path | Key | Required | Meaning |
 |--------|------|-----|----------|---------|
-| `GET` | `/api/v1/config/check` | `hosts` (or `on`) | no | Host-set expression to sweep. Defaults to `@all`. |
-| `GET` | `/api/v1/doctor` | `probe` | no | Probe every host as well, one connection each. Defaults to true. |
+| `GET` | `/api/v1/config/check` | `hosts` (or `on`) | no | Host-set expression to check. Defaults to inventory hosts not tagged `no-exec`. |
+| `GET` | `/api/v1/doctor` | `probe` | no | Probe selected hosts as well, one connection each. Defaults to true. |
+| `GET` | `/api/v1/doctor` | `hosts` (or `on`) | no | Host-set expression to probe when `probe` is not false. Defaults to inventory hosts not tagged `no-exec`. |
 | `GET` | `/api/v1/fleet` | `hosts` (or `on`) | no | Host-set expression to sweep. Defaults to `@all`. |
 | `GET` | `/api/v1/free` | `hosts` (or `on`) | no | Host-set expression to read. Defaults to `@all`. |
 | `GET` | `/api/v1/free` | `require` | no | Tags every free-slot candidate must carry. Each value may be comma-separated (`gpu,fast`), and repeated `require` keys are merged. |

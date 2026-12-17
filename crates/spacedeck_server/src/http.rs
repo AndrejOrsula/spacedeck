@@ -389,6 +389,16 @@ struct FleetQuery {
     hosts: Option<String>,
 }
 
+/// Query parameters for `GET /api/v1/config/check`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigCheckQuery {
+    /// Host-set expression to check. Defaults to inventory hosts not tagged
+    /// `no-exec`.
+    #[serde(alias = "on")]
+    hosts: Option<String>,
+}
+
 /// Query parameters for the job listing.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -701,8 +711,12 @@ struct GpusIdleQuery {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DoctorQuery {
-    /// Probe every host as well, one connection each. Defaults to true.
+    /// Probe selected hosts as well, one connection each. Defaults to true.
     probe: Option<bool>,
+    /// Host-set expression to probe when `probe` is not false. Defaults to
+    /// inventory hosts not tagged `no-exec`.
+    #[serde(alias = "on")]
+    hosts: Option<String>,
 }
 
 /// The body of a cancel. The job is in the path; the body may be absent.
@@ -2104,7 +2118,7 @@ async fn host_detail(
 async fn config_check(
     State(api): State<Api>,
     headers: HeaderMap,
-    Query(query): Query<FleetQuery>,
+    Query(query): Query<ConfigCheckQuery>,
 ) -> Response {
     if let Err(response) = authorised(&headers, &api) {
         return *response;
@@ -2264,7 +2278,10 @@ async fn doctor(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = DoctorArgs { probe: query.probe };
+    let args = DoctorArgs {
+        probe: query.probe,
+        hosts: query.hosts,
+    };
     served(&api, "doctor", api.deck.doctor_operation(args)).await
 }
 
@@ -3176,6 +3193,7 @@ pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), Se
             addr: options.addr,
             message: e.to_string(),
         })?;
+    let shutdown_deck = deck.clone();
     let BuiltRouter {
         router: app,
         shutdown: end_streams,
@@ -3198,14 +3216,24 @@ pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), Se
     // output stays one document and an operator whose unit file left the
     // open-file limit at 1024 can see why the cap is not the default.
     match descriptors {
-        Some(limit) => eprintln!(
-            "spacedeck: holding at most {} connections (open-file limit {limit})",
-            limits.max_connections
-        ),
-        None => eprintln!(
-            "spacedeck: holding at most {} connections",
-            limits.max_connections
-        ),
+        Some(limit) => {
+            let _ = io::Write::write_fmt(
+                &mut io::stderr().lock(),
+                format_args!(
+                    "spacedeck: holding at most {} connections (open-file limit {limit})\n",
+                    limits.max_connections
+                ),
+            );
+        }
+        None => {
+            let _ = io::Write::write_fmt(
+                &mut io::stderr().lock(),
+                format_args!(
+                    "spacedeck: holding at most {} connections\n",
+                    limits.max_connections
+                ),
+            );
+        }
     }
     let shutdown = async move {
         signal.await;
@@ -3214,6 +3242,7 @@ pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), Se
         end_streams();
     };
     serve_listener(listener, app, limits, shutdown).await;
+    shutdown_deck.shutdown_transport().await;
     Ok(())
 }
 
