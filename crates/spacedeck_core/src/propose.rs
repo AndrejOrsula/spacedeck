@@ -11,8 +11,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::inventory::Limits;
-use crate::ssh::{JumpSpec, SshConfigDiagnostic, SshConfigEntry, SshConfigFile};
+use crate::inventory::{self, Limits};
+use crate::ssh::{JumpSpec, SshConfigDiagnostic, SshConfigFile};
 
 /// The outcome of proposing an inventory from an SSH configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +58,7 @@ pub fn propose_inventory(ssh_config: &str) -> Proposal {
 pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     let mut out = String::new();
     let mut accepted = 0;
+    let mut exec_accepted = 0;
     let mut skipped = 0;
 
     out.push_str(
@@ -80,6 +81,7 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     }
 
     let jumps = jump_hosts(parsed);
+    let mut proxy_programs: BTreeSet<String> = BTreeSet::new();
     // One table per alias. OpenSSH takes each setting from the first block
     // that names it, and `propose_host_from` renders that first block too; a
     // repeated `Host build` used to emit a second `[hosts."build"]`, which
@@ -91,15 +93,57 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
             if !seen.insert(pattern.as_str()) {
                 continue;
             }
-            render_host(
+            if parsed.first_applicable_entry(pattern).is_none() {
+                if suspicious(pattern, entry.hostname.as_deref()).is_some() {
+                    render_host(
+                        &mut out,
+                        pattern,
+                        entry.hostname.as_deref(),
+                        &jumps,
+                        &mut accepted,
+                        &mut skipped,
+                    );
+                } else {
+                    skipped += 1;
+                    let _ = write!(
+                        out,
+                        "# skipped: {pattern:?} is inside a conditional SSH block or negation that does not apply to it\n\
+                         # [hosts.{pattern:?}]\n\n"
+                    );
+                }
+                continue;
+            }
+            let accepted_before = accepted;
+            let hostname = effective_hostname(parsed, pattern);
+            if render_host(
                 &mut out,
                 pattern,
-                entry,
+                hostname.as_deref(),
                 &jumps,
                 &mut accepted,
                 &mut skipped,
-            );
+            ) {
+                exec_accepted += 1;
+            }
+            if accepted > accepted_before {
+                collect_proxy_programs(parsed, pattern, &mut proxy_programs);
+            }
         }
+    }
+
+    if !proxy_programs.is_empty() {
+        let formatted: Vec<String> = proxy_programs
+            .iter()
+            .map(|program| toml::Value::String(program.clone()).to_string())
+            .collect();
+        let _ = write!(
+            out,
+            "# ProxyCommand programs referenced by proposed hosts stay disabled until you\n\
+             # review and uncomment them: reaching a host does not grant running a local program.\n\
+             # [ssh]\n\
+             # proxy_commands = [{}]\n\n",
+            formatted.join(", ")
+        );
     }
 
     // The default cap is what the first contact the README suggests,
@@ -108,12 +152,12 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     // block in the file to edit, so the proposal carries one, commented out,
     // with the size that would admit this fleet.
     let cap = Limits::default().max_hosts_per_op;
-    if accepted > cap {
+    if exec_accepted > cap {
         let _ = write!(
             out,
-            "# {accepted} hosts exceed the default cap of {cap} per operation. Narrow the set or raise the cap deliberately.\n\
+            "# {exec_accepted} hosts exceed the default cap of {cap} per operation. Narrow the set or raise the cap deliberately.\n\
              # [limits]\n\
-             # max_hosts_per_op = {accepted}\n\n"
+             # max_hosts_per_op = {exec_accepted}\n\n"
         );
     }
 
@@ -124,6 +168,11 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     }
 }
 
+fn effective_hostname(parsed: &SshConfigFile, pattern: &str) -> Option<String> {
+    let resolved = parsed.resolve(pattern, "");
+    (resolved.hostname != pattern).then_some(resolved.hostname)
+}
+
 /// One host's proposed block, appended to `out`.
 ///
 /// The single copy of what an entry looks like, so a preview and a write cannot
@@ -131,19 +180,19 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
 fn render_host(
     out: &mut String,
     pattern: &str,
-    entry: &SshConfigEntry,
+    hostname: Option<&str>,
     jumps: &BTreeSet<String>,
     accepted: &mut usize,
     skipped: &mut usize,
-) {
-    if let Some(reason) = suspicious(pattern, entry) {
+) -> bool {
+    if let Some(reason) = suspicious(pattern, hostname) {
         *skipped += 1;
         let _ = write!(out, "# {reason}\n# [hosts.{pattern:?}]\n");
-        if let Some(h) = &entry.hostname {
+        if let Some(h) = hostname {
             let _ = writeln!(out, "# addr = {h:?}");
         }
         out.push('\n');
-        return;
+        return false;
     }
     *accepted += 1;
     let _ = writeln!(out, "[hosts.{pattern:?}]");
@@ -154,17 +203,31 @@ fn render_host(
     // staying authoritative for *how* to connect while the inventory says
     // *what* a host is.
     let _ = writeln!(out, "addr = {pattern:?}");
-    if let Some(hostname) = &entry.hostname
+    if let Some(hostname) = hostname
         && hostname != pattern
     {
         let _ = writeln!(out, "# ~/.ssh/config resolves this to {hostname}");
     }
-    match shared_login_node(pattern, entry).or_else(|| jump_host(pattern, jumps)) {
-        Some(reason) => {
-            let _ = writeln!(out, "# {reason}");
-            out.push_str("tags = [\"no-exec\"]\n\n");
-        }
-        None => out.push_str("tags = []\n\n"),
+    if let Some(reason) =
+        shared_login_node(pattern, hostname).or_else(|| jump_host(pattern, hostname, jumps))
+    {
+        let _ = writeln!(out, "# {reason}");
+        out.push_str("tags = [\"no-exec\"]\n\n");
+        false
+    } else {
+        out.push_str("tags = []\n\n");
+        true
+    }
+}
+
+fn collect_proxy_programs(parsed: &SshConfigFile, alias: &str, programs: &mut BTreeSet<String>) {
+    if let Some(program) = parsed.proxy_command_program(alias) {
+        programs.insert(program);
+    }
+    if let Some(jump) = parsed.resolve(alias, "").proxy_jump
+        && let Some(program) = parsed.proxy_command_program(&jump.host)
+    {
+        programs.insert(program);
     }
 }
 
@@ -190,8 +253,8 @@ const LOGIN_NODE_HINTS: [&str; 3] = ["access-", "login.", "-cluster"];
 /// Being wrong here is cheap in the direction it can be wrong: the operator
 /// deletes a tag. Being wrong the other way is a command on a machine belonging
 /// to somebody else, which is why this proposes a tag and never a skip.
-fn shared_login_node(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
-    let host = entry.hostname.as_deref().unwrap_or(pattern);
+fn shared_login_node(pattern: &str, hostname: Option<&str>) -> Option<String> {
+    let host = hostname.unwrap_or(pattern);
     let host = host.to_ascii_lowercase();
     let pattern = pattern.to_ascii_lowercase();
     let hint = LOGIN_NODE_HINTS
@@ -203,25 +266,36 @@ fn shared_login_node(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
     ))
 }
 
+fn collect_jump_spec(spec: &str, jumps: &mut BTreeSet<String>) {
+    for hop in spec.split(',') {
+        let hop = hop.trim();
+        if let Some(jump) = JumpSpec::parse(hop) {
+            jumps.insert(jump.host.to_ascii_lowercase());
+        }
+    }
+}
+
 /// Every host named as a hop in some entry's `ProxyJump`.
 ///
 /// Each hop of a comma-separated chain counts, with its `user@` and `:port`
 /// removed, because that is the alias a `Host` block for it would carry.
 fn jump_hosts(parsed: &SshConfigFile) -> BTreeSet<String> {
-    parsed
-        .entries
-        .iter()
-        .filter_map(|entry| entry.proxy_jump.as_deref())
-        .flat_map(|spec| spec.split(','))
-        // `ssh://[user@]host[:port]` is OpenSSH's URI spelling of the same
-        // hop; unstripped, `ssh://hop` read as a host called `ssh`.
-        .map(|hop| {
-            let hop = hop.trim();
-            hop.strip_prefix("ssh://").unwrap_or(hop)
-        })
-        .filter_map(JumpSpec::parse)
-        .map(|jump| jump.host.to_ascii_lowercase())
-        .collect()
+    let mut jumps = BTreeSet::new();
+    for entry in &parsed.entries {
+        if let Some(spec) = entry.proxy_jump.as_deref() {
+            collect_jump_spec(spec, &mut jumps);
+        }
+        for pattern in &entry.patterns {
+            let hostname = effective_hostname(parsed, pattern);
+            if suspicious(pattern, hostname.as_deref()).is_some() {
+                continue;
+            }
+            if let Some(spec) = parsed.effective_proxy_jump(pattern) {
+                collect_jump_spec(&spec, &mut jumps);
+            }
+        }
+    }
+    jumps
 }
 
 /// Whether an alias is some other entry's `ProxyJump`, and so a bastion.
@@ -232,8 +306,10 @@ fn jump_hosts(parsed: &SshConfigFile) -> BTreeSet<String> {
 /// exists to prevent. The doc comment on [`propose_inventory`] named jump
 /// hosts as that hazard, and until that change only forges and login nodes were
 /// caught.
-fn jump_host(pattern: &str, jumps: &BTreeSet<String>) -> Option<String> {
-    jumps.contains(&pattern.to_ascii_lowercase()).then(|| {
+fn jump_host(pattern: &str, hostname: Option<&str>, jumps: &BTreeSet<String>) -> Option<String> {
+    let matches_pattern = jumps.contains(&pattern.to_ascii_lowercase());
+    let matches_hostname = hostname.is_some_and(|h| jumps.contains(&h.to_ascii_lowercase()));
+    (matches_pattern || matches_hostname).then(|| {
         format!(
             "{pattern:?} is another entry's ProxyJump. `no-exec` blocks `run` and `submit` and excludes this host from `@all` execution. \
              You can still sync, check status and ping it. Remove the tag only if you own this host."
@@ -242,7 +318,7 @@ fn jump_host(pattern: &str, jumps: &BTreeSet<String>) -> Option<String> {
 }
 
 /// Why a host entry should not be imported unreviewed.
-fn suspicious(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
+fn suspicious(pattern: &str, hostname: Option<&str>) -> Option<String> {
     // `Host web-* !web-prod` excludes `web-prod` from the block; it is not a
     // host. Imported, `!web-prod` became a name nothing can address — `!` is
     // the host-set exclusion operator — and `ping @all` dialled `!web-prod:22`.
@@ -256,7 +332,15 @@ fn suspicious(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
             "skipped: {pattern:?} is a wildcard; add specific host names instead"
         ));
     }
-    let host = entry.hostname.as_deref().unwrap_or(pattern);
+    if pattern.contains('[') || pattern.contains(']') {
+        return Some(format!(
+            "skipped: {pattern:?} contains brackets, which inventory expands as a rangeset instead of a literal SSH alias"
+        ));
+    }
+    if let Some(reason) = inventory::proposed_host_refusal(pattern) {
+        return Some(format!("skipped: {pattern:?} {reason}"));
+    }
+    let host = hostname.unwrap_or(pattern);
     // Host names are case-insensitive: `GITHUB.com` is still a forge.
     let lowered = host.to_ascii_lowercase();
     if FORGES.iter().any(|f| lowered.contains(f)) {
@@ -291,15 +375,27 @@ pub fn propose_host(ssh_config: &str, alias: &str) -> Option<Proposal> {
 /// was started — and a bastion named only inside an include is still tagged.
 #[must_use]
 pub fn propose_host_from(parsed: &SshConfigFile, alias: &str) -> Option<Proposal> {
-    let entry = parsed
-        .entries
-        .iter()
-        .find(|entry| entry.patterns.iter().any(|p| p == alias))?;
+    let hostname = if parsed.first_applicable_entry(alias).is_some() {
+        effective_hostname(parsed, alias)
+    } else {
+        let entry = parsed.entries.iter().find(|entry| {
+            entry.patterns.iter().any(|p| p == alias)
+                && suspicious(alias, entry.hostname.as_deref()).is_some()
+        })?;
+        entry.hostname.clone()
+    };
     let mut out = String::new();
     let mut accepted = 0;
     let mut skipped = 0;
     let jumps = jump_hosts(parsed);
-    render_host(&mut out, alias, entry, &jumps, &mut accepted, &mut skipped);
+    render_host(
+        &mut out,
+        alias,
+        hostname.as_deref(),
+        &jumps,
+        &mut accepted,
+        &mut skipped,
+    );
     Some(Proposal {
         rendered: out,
         accepted,
@@ -655,5 +751,218 @@ Host queue1
         assert_eq!(one.accepted, 1);
         assert_eq!(one.skipped, 0);
         assert!(propose_host(CONFIG, "not-in-the-file").is_none());
+    }
+
+    #[test]
+    fn proxy_commands_referenced_by_accepted_or_jump_hosts_are_proposed_commented_out() {
+        let proposal = propose_inventory(
+            "Host *.teleport.example\n    ProxyCommand /usr/local/bin/tsh proxy ssh %r@%h:%p\n\
+             Host gh\n    HostName github.com\n    ProxyCommand /usr/bin/skipped-forge-proxy %h %p\n\
+             Host ws\n    HostName ws.teleport.example\n\
+             Host lab\n    HostName 10.0.0.5\n    ProxyJump gw.teleport.example\n\
+             Host custom\n    ProxyCommand /opt/bin/custom-proxy %h %p\n\
+             Host rel\n    ProxyCommand nc %h %p\n",
+        );
+        assert!(
+            proposal.rendered.contains(
+                "# [ssh]\n# proxy_commands = [\"/opt/bin/custom-proxy\", \"/usr/local/bin/tsh\"]"
+            ),
+            "{}",
+            proposal.rendered
+        );
+        assert!(
+            !proposal.rendered.contains("skipped-forge-proxy"),
+            "skipped forge ProxyCommand must not be proposed: {}",
+            proposal.rendered
+        );
+        let (config, _) =
+            Inventory::from_toml(&proposal.rendered).expect("proposal parses with [ssh] commented");
+        assert!(
+            config.ssh.proxy_commands.is_empty(),
+            "proposed proxy_commands stay disabled until uncommented"
+        );
+        let uncommented = proposal
+            .rendered
+            .replace("# [ssh]\n# proxy_commands = ", "[ssh]\nproxy_commands = ");
+        let (enabled, _) =
+            Inventory::from_toml(&uncommented).expect("uncommented [ssh] block parses cleanly");
+        assert_eq!(
+            enabled.ssh.proxy_commands,
+            vec!["/opt/bin/custom-proxy", "/usr/local/bin/tsh"]
+        );
+        assert!(
+            !propose_inventory(CONFIG)
+                .rendered
+                .contains("proxy_commands"),
+            "configs without ProxyCommand emit no [ssh] block"
+        );
+    }
+
+    #[test]
+    fn match_selected_bastion_is_tagged_no_exec() {
+        let proposal = propose_inventory(
+            "Host node\n    HostName node.internal\n\
+             Host gateway\n    HostName gw.internal\n    ProxyCommand /opt/bin/tsh proxy ssh %r@%h:%p\n\
+             Match host node.internal\n    ProxyJump gateway\n",
+        );
+        let gw_block = proposal
+            .rendered
+            .split("[hosts.\"gateway\"]")
+            .nth(1)
+            .expect("gateway is proposed");
+        assert!(
+            gw_block.contains("tags = [\"no-exec\"]"),
+            "bastion selected through Match must be tagged no-exec:\n{gw_block}"
+        );
+    }
+
+    #[test]
+    fn conditional_unreachable_and_bracketed_ssh_aliases_are_skipped_by_proposal() {
+        let dir = spacedeck_test_support::ScratchDir::new("propose-cond-brackets");
+        let inc = dir.path().join("hidden.conf");
+        fs::write(
+            &inc,
+            "Host hidden\n  HostName private.example\n  ProxyCommand /opt/bin/tsh proxy ssh %h\n",
+        )
+        .unwrap();
+        let root = dir.path().join("config");
+        fs::write(
+            &root,
+            format!(
+                "Host outer\n  HostName outer.example\n  Include {}\n\
+                 Host node[1-3]\n  HostName literal.example\n\
+                 Host selfneg !selfneg\n  HostName never.example\n",
+                inc.display()
+            ),
+        )
+        .unwrap();
+        let parsed = SshConfigFile::load_lenient(&root).unwrap();
+        let proposal = propose_from_config(&parsed);
+        assert_eq!(proposal.accepted, 1, "{}", proposal.rendered);
+        assert!(
+            proposal.rendered.contains("[hosts.\"outer\"]"),
+            "{}",
+            proposal.rendered
+        );
+        assert!(
+            !proposal.rendered.contains("\n[hosts.\"hidden\"]"),
+            "unreachable conditional alias must not be enabled:\n{}",
+            proposal.rendered
+        );
+        assert!(
+            !proposal.rendered.contains("\n[hosts.\"node[1-3]\"]"),
+            "bracketed literal SSH alias must not be expanded as inventory rangeset:\n{}",
+            proposal.rendered
+        );
+        assert!(
+            !proposal.rendered.contains("\n[hosts.\"selfneg\"]"),
+            "self-negated SSH alias must not be enabled:\n{}",
+            proposal.rendered
+        );
+        assert!(propose_host_from(&parsed, "hidden").is_none());
+        let (_, inv) = Inventory::from_toml(&proposal.rendered).unwrap();
+        assert_eq!(
+            inv.hosts()
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["outer"]
+        );
+    }
+
+    #[test]
+    fn safety_classification_uses_effective_hostname_from_conditional_include() {
+        let dir = spacedeck_test_support::ScratchDir::new("propose-effective-hostname");
+        let inc_login = dir.path().join("login.conf");
+        fs::write(&inc_login, "HostName login.cluster.example\n").unwrap();
+        let inc_forge = dir.path().join("forge.conf");
+        fs::write(&inc_forge, "HostName github.com\n").unwrap();
+        let root = dir.path().join("config");
+        fs::write(
+            &root,
+            format!(
+                "Host hpc\n  Include {}\n\
+                 Host code\n  Include {}\n",
+                inc_login.display(),
+                inc_forge.display()
+            ),
+        )
+        .unwrap();
+        let parsed = SshConfigFile::load_lenient(&root).unwrap();
+        let proposal = propose_from_config(&parsed);
+        assert_eq!(proposal.accepted, 1, "{}", proposal.rendered);
+        assert_eq!(proposal.skipped, 1, "{}", proposal.rendered);
+        let hpc_block = proposal
+            .rendered
+            .split("[hosts.\"hpc\"]")
+            .nth(1)
+            .expect("hpc proposed");
+        assert!(
+            hpc_block.contains("tags = [\"no-exec\"]"),
+            "shared login HostName from Include must be tagged no-exec:\n{hpc_block}"
+        );
+        assert!(
+            !proposal.rendered.contains("\n[hosts.\"code\"]"),
+            "forge HostName from Include must be skipped:\n{}",
+            proposal.rendered
+        );
+        let single = propose_host_from(&parsed, "hpc").expect("hpc proposed");
+        assert!(single.rendered.contains("tags = [\"no-exec\"]"));
+    }
+
+    #[test]
+    fn propose_classifies_conditional_include_proxy_jump_and_collects_proxy_command() {
+        let dir = spacedeck_test_support::ScratchDir::new("propose-include-jump-proxy");
+        let inc_jump = dir.path().join("jump.conf");
+        fs::write(&inc_jump, "ProxyJump bastion\n").unwrap();
+        let inc_proxy = dir.path().join("proxy.conf");
+        fs::write(&inc_proxy, "ProxyCommand /usr/bin/nc %h %p\n").unwrap();
+        let root = dir.path().join("config");
+        fs::write(
+            &root,
+            format!(
+                "Host bastion\n  HostName 198.51.100.1\n  Include {}\n\
+                 Host gateway\n  HostName gw.internal\n\
+                 Host inner\n  HostName 198.51.100.2\n  Include {}\n\
+                 Host deep\n  HostName 198.51.100.3\n  ProxyJump gw.internal\n",
+                inc_proxy.display(),
+                inc_jump.display(),
+            ),
+        )
+        .unwrap();
+        let parsed = SshConfigFile::load_lenient(&root).unwrap();
+        let proposal = propose_from_config(&parsed);
+        assert_eq!(proposal.accepted, 4, "{}", proposal.rendered);
+        let bastion_block = proposal
+            .rendered
+            .split("[hosts.\"bastion\"]")
+            .nth(1)
+            .expect("bastion proposed")
+            .split("[hosts.\"gateway\"]")
+            .next()
+            .unwrap();
+        assert!(
+            bastion_block.contains("tags = [\"no-exec\"]"),
+            "bastion referenced via conditional Include ProxyJump must be tagged no-exec:\n{bastion_block}"
+        );
+        let gateway_block = proposal
+            .rendered
+            .split("[hosts.\"gateway\"]")
+            .nth(1)
+            .expect("gateway proposed")
+            .split("[hosts.\"inner\"]")
+            .next()
+            .unwrap();
+        assert!(
+            gateway_block.contains("tags = [\"no-exec\"]"),
+            "gateway referenced via HostName in ProxyJump must be tagged no-exec:\n{gateway_block}"
+        );
+        assert!(
+            proposal
+                .rendered
+                .contains("# proxy_commands = [\"/usr/bin/nc\"]"),
+            "ProxyCommand from conditional Include must be suggested:\n{}",
+            proposal.rendered
+        );
     }
 }
