@@ -600,6 +600,32 @@ pub fn resolve_hosts(
     Ok(hosts)
 }
 
+/// Resolves every exec-eligible inventory host under `limits`, allowing an
+/// empty set when all hosts are tagged `no-exec` or the inventory is empty.
+///
+/// # Errors
+///
+/// Returns [`HostSetError::TooManyHosts`] when the exec-eligible hosts exceed
+/// `limits.max_hosts_per_op`.
+pub fn default_exec_hosts(
+    inventory: &Inventory,
+    limits: &Limits,
+) -> Result<Vec<Host>, HostSetError> {
+    let hosts: Vec<Host> = inventory
+        .hosts()
+        .iter()
+        .filter(|host| !host.is_no_exec())
+        .cloned()
+        .collect();
+    if hosts.len() > limits.max_hosts_per_op {
+        return Err(HostSetError::TooManyHosts {
+            count: hosts.len(),
+            cap: limits.max_hosts_per_op,
+        });
+    }
+    Ok(hosts)
+}
+
 /// The inventory host for a resolved name, fabricated when the allowlist is
 /// bypassed.
 fn resolved_host(

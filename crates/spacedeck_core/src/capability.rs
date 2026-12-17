@@ -12,9 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::inventory::Host;
 use crate::render::WireCommand;
 #[cfg(feature = "system")]
-use crate::transport::Transport;
-#[cfg(feature = "system")]
-use crate::transport::TransportError;
+use crate::transport::{ExecOutcome, Transport, TransportError};
 use crate::{render, telemetry};
 use base64::engine::general_purpose;
 #[cfg(feature = "system")]
@@ -578,13 +576,40 @@ pub async fn probe(transport: &dyn Transport, host: &Host) -> Result<Capabilitie
     // `Capabilities::wire_command`, because that would depend on the answer it
     // is trying to obtain and would fail on every BSD target.
     let command = bootstrap_wire_command(PROBE_SCRIPT);
-    match transport.exec(host, &command, None).await {
-        Ok(out) if out.stdout.contains("uname=") => Ok(Capabilities::parse(&out.stdout)),
-        Ok(_) => Err(TransportError::ExecFailed {
+    let out = transport.exec(host, &command, None).await?;
+    parse_probe_outcome(host, &out)
+}
+
+#[cfg(feature = "system")]
+pub(crate) fn parse_probe_outcome(
+    host: &Host,
+    outcome: &ExecOutcome,
+) -> Result<Capabilities, TransportError> {
+    if outcome.exit != Some(0) || outcome.truncated {
+        return Err(TransportError::ExecFailed {
+            host: host.name.clone(),
+            message: "the capability probe did not complete cleanly".to_owned(),
+        });
+    }
+    let mut has_uname = false;
+    let mut base64_value = None;
+    for line in outcome.stdout.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "uname" => has_uname = true,
+                "base64" => base64_value = Some(value.trim()),
+                _ => {}
+            }
+        }
+    }
+    let valid_base64 = matches!(base64_value, Some("-d" | "-D" | "none"));
+    if has_uname && valid_base64 {
+        Ok(Capabilities::parse(&outcome.stdout))
+    } else {
+        Err(TransportError::ExecFailed {
             host: host.name.clone(),
             message: "the capability probe produced no recognisable output".to_owned(),
-        }),
-        Err(error) => Err(error),
+        })
     }
 }
 

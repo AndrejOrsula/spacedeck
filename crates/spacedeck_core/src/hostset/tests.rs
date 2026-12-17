@@ -771,3 +771,31 @@ fn only_a_bare_union_term_names_a_host_exactly() {
     assert!(named("queue1-ops!queue1-ops,%gpu").is_empty());
     assert_eq!(named("queue1-ops!queue1-ops,queue1-ops"), ["queue1-ops"]);
 }
+
+#[test]
+fn default_exec_hosts_skips_no_exec_allows_empty_and_enforces_host_cap() {
+    let (_, mixed) = Inventory::from_toml(
+        "[hosts.a]\naddr = \"a\"\n\
+         [hosts.b]\naddr = \"b\"\n\
+         [hosts.jump]\naddr = \"jump\"\ntags = [\"no-exec\"]\n",
+    )
+    .unwrap();
+    let names: Vec<String> = super::default_exec_hosts(&mixed, &limits(4))
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(
+        super::default_exec_hosts(&mixed, &limits(1)),
+        Err(HostSetError::TooManyHosts { count: 2, cap: 1 })
+    );
+
+    let (_, only_no_exec) =
+        Inventory::from_toml("[hosts.jump]\naddr = \"jump\"\ntags = [\"no-exec\"]\n").unwrap();
+    assert!(
+        super::default_exec_hosts(&only_no_exec, &limits(4))
+            .unwrap()
+            .is_empty()
+    );
+}

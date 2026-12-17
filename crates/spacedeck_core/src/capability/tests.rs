@@ -420,3 +420,58 @@ async fn the_probe_script_runs_and_answers_on_this_machine() {
         JobSupport::Supported | JobSupport::Degraded | JobSupport::Unsupported
     ));
 }
+
+#[cfg(feature = "system")]
+#[test]
+fn parse_probe_outcome_rejects_empty_and_malformed_base64() {
+    use crate::transport::ExecOutcome;
+
+    let host = Host {
+        name: "box".to_owned(),
+        addr: "box".to_owned(),
+        local: false,
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus: 0,
+        slots: 1,
+        slots_explicit: false,
+        strict_gpu: false,
+        strict_runner: false,
+        path: None,
+        state_root: None,
+        mac: None,
+        reserve: None,
+        window: None,
+        identity: None,
+    };
+    let ok = |stdout: &str| ExecOutcome {
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+        exit: Some(0),
+        truncated: false,
+    };
+
+    for accepted in [
+        "uname=Linux x86_64\nbase64=-d\n",
+        "uname=Darwin arm64\nbase64=-D\n",
+        "uname=Linux x86_64\nbase64=none\n",
+    ] {
+        assert!(
+            super::parse_probe_outcome(&host, &ok(accepted)).is_ok(),
+            "expected valid probe output to parse: {accepted:?}"
+        );
+    }
+
+    for rejected in [
+        "uname=Linux x86_64\nbase64=\n",
+        "uname=Linux x86_64\nbase64=garbage\n",
+        "uname=Linux x86_64\nbase64=-d\nbase64=\n",
+        "uname=Linux x86_64\n",
+        "base64=-d\n",
+    ] {
+        assert!(
+            super::parse_probe_outcome(&host, &ok(rejected)).is_err(),
+            "expected malformed probe output to be rejected: {rejected:?}"
+        );
+    }
+}
