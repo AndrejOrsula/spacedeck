@@ -58,9 +58,9 @@ impl DrainObserver for Printer {
             let mut body =
                 serde_json::json!({"schema": contract::SCHEMA, "type": "held", "reason": reason});
             super::drain::attach_run_id(&mut body, self.run_id.as_deref());
-            println!("{body}");
+            outln!("{body}");
         } else {
-            eprintln!("held: {reason}");
+            errln!("held: {reason}");
         }
     }
 
@@ -68,9 +68,9 @@ impl DrainObserver for Printer {
         if self.json {
             let mut body = serde_json::json!({"schema": contract::SCHEMA, "type": "waiting", "index": index, "reason": reason});
             super::drain::attach_run_id(&mut body, self.run_id.as_deref());
-            println!("{body}");
+            outln!("{body}");
         } else {
-            eprintln!("waiting [{index}]: {reason}");
+            errln!("waiting [{index}]: {reason}");
         }
     }
 
@@ -85,9 +85,9 @@ impl DrainObserver for Printer {
                 "tag": outcome.tag,
             });
             super::drain::attach_run_id(&mut body, self.run_id.as_deref());
-            println!("{body}");
+            outln!("{body}");
         } else {
-            eprintln!(
+            errln!(
                 "placed  {}  {}  {}",
                 outcome.id,
                 outcome.host,
@@ -107,11 +107,13 @@ impl DrainObserver for Printer {
                 "status": outcome.status.to_string(),
             });
             super::drain::attach_run_id(&mut body, self.run_id.as_deref());
-            println!("{body}");
+            outln!("{body}");
         } else {
-            eprintln!(
+            errln!(
                 "done    {}  {}  {}",
-                outcome.id, outcome.host, outcome.status
+                outcome.id,
+                outcome.host,
+                outcome.status
             );
         }
     }

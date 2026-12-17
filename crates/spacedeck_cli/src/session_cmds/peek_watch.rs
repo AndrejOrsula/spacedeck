@@ -1,6 +1,5 @@
 //! Peek and watch-session commands and their wire event types.
 
-use std::io::Write as _;
 use std::time::Duration;
 
 use clap::Args;
@@ -12,8 +11,8 @@ use spacedeck::session::Backend;
 
 use super::shared;
 use crate::error::CliError;
+use crate::stdio;
 use spacedeck::{contract, transport};
-use std::io;
 use tokio::{signal, time};
 
 /// How much of a pane one peek returns, in lines.
@@ -258,6 +257,9 @@ pub async fn watch_session(
             Ok(pane) => {
                 if last.as_ref() != Some(&pane) {
                     emit(cli, host_name, session_name, backend, &pane);
+                    if stdio::stdout_stopped() {
+                        return Ok(ExitCode::Success);
+                    }
                     last = Some(pane);
                 }
             }
@@ -270,7 +272,7 @@ pub async fn watch_session(
                 if cli.json {
                     emit_json(&WatchSessionEvent::error(error));
                 } else {
-                    eprintln!("spacedeck: {error}");
+                    errln!("spacedeck: {error}");
                 }
                 return Ok(exit);
             }
@@ -302,19 +304,16 @@ fn emit(cli: &crate::Cli, host: &str, name: &str, backend: Backend, pane: &[u8])
         // all and exiting zero is the same picture as a peek that silently
         // failed, so the emptiness is stated rather than left to be inferred.
         // On stderr, so a caller piping the pane somewhere still gets only it.
-        eprintln!("spacedeck: {host}/{name} has an empty pane");
+        errln!("spacedeck: {host}/{name} has an empty pane");
     } else {
-        let mut out = io::stdout();
-        let _ = out.write_all(pane);
-        let _ = out.write_all(b"\n");
-        let _ = out.flush();
+        stdio::write_stdout_bytes_line(pane);
     }
 }
 
 /// Prints one watch-session event as one NDJSON record.
 fn emit_json(event: &WatchSessionEvent) {
     match serde_json::to_string(&event) {
-        Ok(text) => println!("{text}"),
-        Err(error) => eprintln!("spacedeck: could not serialise a watch-session event: {error}"),
+        Ok(text) => outln!("{text}"),
+        Err(error) => errln!("spacedeck: could not serialise a watch-session event: {error}"),
     }
 }

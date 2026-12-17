@@ -884,12 +884,14 @@ $ spacedeck ledger --by host --json
 Show this machine's configuration, state, agent, activity and hosts
 
 ```console
-$ spacedeck doctor [OPTIONS]
+$ spacedeck doctor [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--no-probe` | Skip host probes and check this machine only<br><br>Default: `false` |
+| `--on <SET>` | Host-set expression to probe (defaults to every eligible host) |
+| `<SET>` | Host set as the first word instead of `--on` |
 
 Output: [JSON object](#output-kinds).
 
@@ -964,12 +966,14 @@ $ spacedeck config [OPTIONS] <COMMAND>
 Validate the configuration and report what it describes
 
 ```console
-$ spacedeck config check [OPTIONS]
+$ spacedeck config check [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--no-probe` | Check the file only; skip host capability probes<br><br>Default: `false` |
+| `--on <SET>` | Host-set expression to probe (defaults to every eligible host) |
+| `<SET>` | Host set as the first word instead of `--on` |
 
 Output: [JSON object](#output-kinds).
 

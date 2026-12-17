@@ -343,7 +343,7 @@ pub async fn run(
         // Said again where it survives the closed screen: the operator
         // confirmed the quit, but the terminal they return to should still
         // record that something may be running.
-        eprintln!("{ABANDONED}");
+        let _ = io::Write::write_fmt(&mut io::stderr().lock(), format_args!("{ABANDONED}\n"));
     }
     result
 }
@@ -3164,7 +3164,10 @@ async fn hand_over(
     controls.input.pause();
     controls.terminal.release()?;
 
-    println!("spacedeck: {label}  (exit to return to the cockpit)");
+    let _ = io::Write::write_fmt(
+        &mut io::stdout().lock(),
+        format_args!("spacedeck: {label}  (exit to return to the cockpit)\n"),
+    );
     let outcome = run_foreground(ops, host, &argv);
 
     controls.terminal.reclaim()?;

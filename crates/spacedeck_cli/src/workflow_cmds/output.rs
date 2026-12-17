@@ -22,11 +22,11 @@ pub(super) fn print_plan(cli: &crate::Cli, plan: &Plan) {
             "next_step": format!("call the same command with --plan-token {}", plan.token),
         }));
     } else {
-        println!("plan: {}", plan.summary);
-        println!("host: {}", plan.hosts.join(", "));
-        println!("plan token: {}", plan.token);
-        println!("expires: {}", plan.expires_at);
-        println!("repeat with --plan-token {} to execute", plan.token);
+        outln!("plan: {}", plan.summary);
+        outln!("host: {}", plan.hosts.join(", "));
+        outln!("plan token: {}", plan.token);
+        outln!("expires: {}", plan.expires_at);
+        outln!("repeat with --plan-token {} to execute", plan.token);
     }
 }
 
@@ -39,19 +39,21 @@ pub(super) fn print_response(cli: &crate::Cli, action: &str, response: &Response
             "workflow": response,
         }));
     } else if let Some(lease) = &response.lease {
-        println!(
+        outln!(
             "{}: {} ({})",
-            response.host, lease.state, response.machine_id
+            response.host,
+            lease.state,
+            response.machine_id
         );
     } else {
-        println!("{}: no workflow lease", response.host);
+        outln!("{}: no workflow lease", response.host);
     }
 }
 
 pub(super) fn print_json(value: &Value) {
     // Keep stdout a single contract value. No private request material reaches
     // this function: workflow contexts are public by protocol definition.
-    println!("{value}");
+    outln!("{value}");
 }
 
 pub(super) fn record_success(action: &str, host: &Host, argv: Vec<String>) {

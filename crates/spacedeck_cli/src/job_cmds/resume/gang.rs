@@ -60,18 +60,18 @@ fn report_gang_resume_plan(
             "note": "resume re-attaches supervision; it does not add ranks to a co-scheduled gang",
         });
         drain::attach_run_id(&mut body, run_id.map(RunId::as_str));
-        println!("{body}");
+        outln!("{body}");
     } else {
         if let Some(run_id) = run_id {
-            println!("run {}", run_id.as_str());
+            outln!("run {}", run_id.as_str());
         }
-        println!(
+        outln!(
             "gang {} — resume would re-attach supervision to {} retained rank(s)",
             manifest.manifest.name,
             existing.len()
         );
         for row in existing {
-            println!(
+            outln!(
                 "  rank {:>2}  {:<12}  {}  {}",
                 row.meta
                     .rank
@@ -82,7 +82,7 @@ fn report_gang_resume_plan(
                 row.status
             );
             if let Some(error) = row.liveness_error.as_deref() {
-                println!("    liveness unknown: {error}");
+                outln!("    liveness unknown: {error}");
             }
         }
     }
@@ -190,7 +190,7 @@ pub(super) async fn resume_gang(
 /// Writes a gang resume's head record, which begins its stream.
 fn report_gang_resume_head(cli: &crate::Cli, manifest: &Manifest, run_id: &RunId) {
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -203,7 +203,7 @@ fn report_gang_resume_head(cli: &crate::Cli, manifest: &Manifest, run_id: &RunId
             })
         );
     } else {
-        println!("run {}", run_id.as_str());
+        outln!("run {}", run_id.as_str());
     }
 }
 
@@ -451,7 +451,7 @@ fn warn_gang_unread_excluded(hosts: &[String]) {
     if hosts.is_empty() {
         return;
     }
-    eprintln!(
+    errln!(
         "warning: {} host(s) outside --on did not answer and were not read: {}. A rank still \
          on them was not found and is not supervised.",
         hosts.len(),

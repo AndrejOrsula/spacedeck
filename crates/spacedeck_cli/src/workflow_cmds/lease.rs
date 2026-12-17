@@ -321,7 +321,7 @@ fn print_submitted(
             "external_work": args.external_work,
         }));
     } else {
-        println!("{}: submitted workflow stage {}", host.name, args.stage);
-        println!("job: {job_id}");
+        outln!("{}: submitted workflow stage {}", host.name, args.stage);
+        outln!("job: {job_id}");
     }
 }

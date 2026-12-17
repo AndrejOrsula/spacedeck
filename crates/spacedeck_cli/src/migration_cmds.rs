@@ -52,7 +52,7 @@ pub(crate) async fn run(cli: &Cli, args: &MigrationArgs) -> Result<ExitCode, Cli
                 "conflicting legacy claims require operator resolution before cutover"
             );
         }
-        println!("{answer}");
+        outln!("{answer}");
     } else {
         print_plan(&plan, scan.scanned_authorities.len());
     }
@@ -109,25 +109,26 @@ fn inputs(
 }
 
 fn print_plan(plan: &MigrationPlan, authority_count: usize) {
-    println!(
+    outln!(
         "Scanned {authority_count} legacy authorities: {} mergeable claims, {} conflicts.",
         plan.claims.len(),
         plan.conflicts.len()
     );
-    println!(
+    outln!(
         "Proposed authority: {} (namespace {:?}).",
-        plan.authority.locator, plan.authority.namespace
+        plan.authority.locator,
+        plan.authority.namespace
     );
     for conflict in &plan.conflicts {
-        println!("Conflicting digest {:?}:", conflict.digest);
+        outln!("Conflicting digest {:?}:", conflict.digest);
         for owner in &conflict.owners {
-            println!("  {owner:?}");
+            outln!("  {owner:?}");
         }
     }
     if plan.ready_to_cutover {
-        println!("Read-only plan ready for operator review; cutover has not run.");
+        outln!("Read-only plan ready for operator review; cutover has not run.");
     } else {
-        println!("Resolve conflicting claims before cutover; no winner was selected.");
+        outln!("Resolve conflicting claims before cutover; no winner was selected.");
     }
 }
 

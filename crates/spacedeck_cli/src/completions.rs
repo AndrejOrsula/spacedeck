@@ -5,20 +5,22 @@
 //! Inventory values are read at completion time because they belong to the
 //! user's configuration, not to the binary.
 
+use crate::stdio;
 use clap::Arg;
 use clap_complete::Shell;
 use std::fmt::Write as _;
-use std::io;
 
 /// Writes the completion script for the requested shell to stdout.
 pub fn emit(command: &mut clap::Command, shell: Shell) {
     let name = command.get_name().to_string();
-    clap_complete::generate(shell, command, &name, &mut io::stdout());
+    let mut static_script = Vec::new();
+    clap_complete::generate(shell, command, &name, &mut static_script);
+    stdio::write_stdout_bytes(&static_script);
 
     if shell == Shell::Fish {
-        print!("{}", fish_overlay(command, &name));
+        out!("{}", fish_overlay(command, &name));
     } else {
-        eprintln!(
+        errln!(
             "{name}: {shell} gets the static half only. --on and sync \
              complete from config.toml under fish, which composes extra \
              complete lines; bash and zsh generate one dispatching function \

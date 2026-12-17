@@ -38,7 +38,7 @@ pub(super) fn recorder<'a>(
 
 /// Where the recorder's ledger and hook failures go.
 pub(super) fn warn_to_stderr(message: &str) {
-    eprintln!("spacedeck: {message}");
+    errln!("spacedeck: {message}");
 }
 
 /// Runs a drain until it finishes or Ctrl-C, whichever comes first.
@@ -127,14 +127,14 @@ pub(super) fn interrupted(
             "manifest": manifest,
         });
         attach_run_id(&mut body, printer.run_id.as_deref());
-        println!("{body}");
+        outln!("{body}");
     } else {
         if let Some(run_id) = printer.run_id.as_deref() {
-            println!("run {run_id}");
+            outln!("run {run_id}");
         }
         // The count is the returned outcome; the resume command is guidance.
-        println!("interrupted: {placed} job(s) were placed and are still running");
-        eprintln!("  `spacedeck resume {manifest}` picks the queue up");
+        outln!("interrupted: {placed} job(s) were placed and are still running");
+        errln!("  `spacedeck resume {manifest}` picks the queue up");
     }
     ExitCode::Cancelled
 }
@@ -216,14 +216,14 @@ pub(super) fn summarise(
 ) {
     if json {
         let body = summary_body(command, report, total, prune_failed, run_id);
-        println!("{body}");
+        outln!("{body}");
         return;
     }
     if let Some(run_id) = run_id {
-        println!("run {run_id}");
+        outln!("run {run_id}");
     }
     let placed = report.finished.len() + report.running.len();
-    println!(
+    outln!(
         "{placed} of {total} placed; {} succeeded, {} failed, {} still running",
         report.succeeded(),
         report.failed(),
@@ -233,10 +233,10 @@ pub(super) fn summarise(
         .saturating_sub(placed)
         .saturating_sub(report.unplaced.len());
     if pending > 0 {
-        println!("  {pending} pending. Run `spacedeck resume <manifest-id>` to place the rest.");
+        outln!("  {pending} pending. Run `spacedeck resume <manifest-id>` to place the rest.");
     }
     for (index, reason) in &report.unplaced {
-        println!("  job {index} was not placed: {reason}");
+        outln!("  job {index} was not placed: {reason}");
     }
 }
 

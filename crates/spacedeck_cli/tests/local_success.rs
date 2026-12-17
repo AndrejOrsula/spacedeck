@@ -1946,6 +1946,19 @@ fn local_cli_success_matrix() {
     assert_eq!(config["command"], "config check");
     assert_eq!(config["ok"], true);
 
+    let config_on = fixture.json(&["--json", "config", "check", "--on", "local"]);
+    assert_eq!(config_on["command"], "config check");
+    assert_eq!(config_on["probed"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(config_on["probed"][0]["host"], "local");
+
+    let config_pos = fixture.json(&["--json", "config", "check", "local"]);
+    assert_eq!(config_pos["probed"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(config_pos["probed"][0]["host"], "local");
+
+    let config_conflict =
+        fixture.run(&["--json", "config", "check", "--no-probe", "--on", "local"]);
+    assert_eq!(config_conflict.status.code(), Some(2));
+
     let ping = fixture.json(&["--json", "ping", "--on", "local"]);
     assert_eq!(ping["command"], "ping");
     assert_eq!(ping["ok"], true);
@@ -1966,6 +1979,26 @@ fn local_cli_success_matrix() {
     let doctor = one_json(&doctor_output, &["--json", "doctor", "--no-probe"]);
     assert_eq!(doctor["command"], "doctor");
     assert_eq!(doctor["summary"]["fail"], 0);
+
+    let doctor_on_output = fixture.run(&["--json", "doctor", "--on", "local"]);
+    assert!(
+        matches!(doctor_on_output.status.code(), Some(0 | 1)),
+        "doctor --on local failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&doctor_on_output.stdout),
+        String::from_utf8_lossy(&doctor_on_output.stderr)
+    );
+    let doctor_on = one_json(&doctor_on_output, &["--json", "doctor", "--on", "local"]);
+    let host_lines: Vec<&str> = doctor_on["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| name.starts_with("host "))
+        .collect();
+    assert_eq!(host_lines, ["host local"]);
+
+    let doctor_conflict = fixture.run(&["--json", "doctor", "--no-probe", "local"]);
+    assert_eq!(doctor_conflict.status.code(), Some(2));
 
     let run = fixture.json_lines(&[
         "--json",
@@ -3849,4 +3882,86 @@ fn local_cli_gang_resubmit_with_its_token_is_idempotent() {
     );
     assert_eq!(jobs["results"][0]["job_id"], job_id, "{jobs}");
     fixture.assert_state_redirected();
+}
+
+#[test]
+fn local_cli_config_check_and_doctor_filter_subset_and_refuse_no_exec() {
+    let fixture = Fixture::new();
+    let multi_config = fixture.root.join("multi.toml");
+    let root_a = fixture.root.join("state-a");
+    let root_b = fixture.root.join("state-b");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+    let path_value = format!("{}:/usr/bin:/bin", fixture.bin.display());
+    fs::write(
+        &multi_config,
+        format!(
+            "[hosts.local-a]\nlocal = true\npath = {path}\nstate_root = {root_a}\n\n\
+             [hosts.local-b]\nlocal = true\npath = {path}\nstate_root = {root_b}\n\n\
+             [hosts.sync-only]\nlocal = true\ntags = [\"no-exec\"]\n",
+            path = toml_string(&path_value),
+            root_a = toml_string(&root_a.display().to_string()),
+            root_b = toml_string(&root_b.display().to_string()),
+        ),
+    )
+    .unwrap();
+    let cfg = multi_config.to_str().unwrap();
+
+    let check_a = fixture.json(&[
+        "--config", cfg, "--json", "config", "check", "--on", "local-a",
+    ]);
+    let probed_a: Vec<&str> = check_a["probed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["host"].as_str())
+        .collect();
+    assert_eq!(probed_a, ["local-a"], "{check_a}");
+
+    let check_b = fixture.json(&["--config", cfg, "--json", "config", "check", "local-b"]);
+    let probed_b: Vec<&str> = check_b["probed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["host"].as_str())
+        .collect();
+    assert_eq!(probed_b, ["local-b"], "{check_b}");
+
+    let check_no_exec = fixture.run(&[
+        "--config",
+        cfg,
+        "--json",
+        "config",
+        "check",
+        "--on",
+        "sync-only",
+    ]);
+    assert_eq!(check_no_exec.status.code(), Some(2));
+
+    let first_doctor_out = fixture.run(&["--config", cfg, "--json", "doctor", "--on", "local-a"]);
+    assert!(matches!(first_doctor_out.status.code(), Some(0 | 1)));
+    let first_doctor = one_json(&first_doctor_out, &["doctor", "--on", "local-a"]);
+    let first_hosts: Vec<&str> = first_doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| name.starts_with("host "))
+        .collect();
+    assert_eq!(first_hosts, ["host local-a"], "{first_doctor}");
+
+    let second_doctor_out = fixture.run(&["--config", cfg, "--json", "doctor", "local-b"]);
+    assert!(matches!(second_doctor_out.status.code(), Some(0 | 1)));
+    let second_doctor = one_json(&second_doctor_out, &["doctor", "local-b"]);
+    let second_hosts: Vec<&str> = second_doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| name.starts_with("host "))
+        .collect();
+    assert_eq!(second_hosts, ["host local-b"], "{second_doctor}");
+
+    let doc_no_exec = fixture.run(&["--config", cfg, "--json", "doctor", "--on", "sync-only"]);
+    assert_eq!(doc_no_exec.status.code(), Some(2));
 }

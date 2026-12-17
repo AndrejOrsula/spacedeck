@@ -2,6 +2,7 @@
 
 use super::JobsArgs;
 use crate::error::CliError;
+use crate::stdio;
 use spacedeck::contract::ExitCode;
 use spacedeck::job::JobId;
 use spacedeck::jobs::JobClient;
@@ -107,10 +108,17 @@ pub async fn list(
                 )
                 .await
                 {
-                    eprintln!("spacedeck: {message}");
+                    errln!("spacedeck: {message}");
+                }
+                if stdio::stdout_stopped() {
+                    return;
                 }
                 time::sleep(interval).await;
-            } => {}
+            } => {
+                if stdio::stdout_stopped() {
+                    return Ok(ExitCode::Success);
+                }
+            }
             _ = &mut ctrl_c => {
                 close_stream(cli, hosts.len());
                 return Ok(ExitCode::Cancelled);
@@ -162,7 +170,7 @@ async fn list_once(
         // does not exist there, and nothing said so.
         // Failed, or still running at the listing deadline: either way the
         // window was not enforced there by this listing.
-        eprintln!("warning: could not finish pruning finished job directories on {host}");
+        errln!("warning: could not finish pruning finished job directories on {host}");
     }
     let rows = listing.rows;
     let unreachable = listing.unreachable;
@@ -182,7 +190,7 @@ async fn list_once(
     .await;
 
     for (host, error) in &foreign_unread {
-        eprintln!("warning: could not read other users' jobs on {host}: {error}");
+        errln!("warning: could not read other users' jobs on {host}: {error}");
     }
 
     // A query that succeeded exits 0 whatever the jobs did: otherwise an agent
@@ -197,7 +205,7 @@ async fn list_once(
 
     if cli.json {
         let jobs: Vec<_> = rows.iter().map(JobRecord::to_json).collect();
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -296,7 +304,7 @@ fn print_job_listing(
         now_unix_ms(),
     );
     for line in lines {
-        println!("{line}");
+        outln!("{line}");
     }
 }
 
@@ -420,7 +428,7 @@ fn close_stream(cli: &crate::Cli, total: usize) {
     if !cli.json {
         return;
     }
-    println!(
+    outln!(
         "{}",
         serde_json::json!({
             "schema": contract::SCHEMA,

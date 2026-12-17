@@ -11,14 +11,21 @@ use spacedeck::doctor::{Check, Verdict};
 use crate::config_file;
 use crate::error::CliError;
 use spacedeck::contract::ErrorCode;
-use spacedeck::{contract, doctor};
+use spacedeck::hostset::Usage;
+use spacedeck::{contract, doctor, hostset};
 
 /// Arguments for `doctor`.
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Skip host probes and check this machine only.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["on", "set"])]
     no_probe: bool,
+    /// Host-set expression to probe (defaults to every eligible host).
+    #[arg(long, value_name = "SET")]
+    on: Option<String>,
+    /// Host set as the first word instead of `--on`.
+    #[arg(value_name = "SET", conflicts_with = "on")]
+    set: Option<String>,
 }
 
 type Loaded = Result<(spacedeck::Config, spacedeck::Inventory), CliError>;
@@ -30,24 +37,35 @@ type Loaded = Result<(spacedeck::Config, spacedeck::Inventory), CliError>;
 /// Only if the report cannot be rendered; findings appear in the report.
 pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode, CliError> {
     let loaded = crate::load(cli);
+    let selected_hosts = if args.no_probe {
+        None
+    } else if let Ok((config, inventory)) = &loaded {
+        let hosts = match args.set.as_deref().or(args.on.as_deref()) {
+            Some(expression) => {
+                crate::resolved_hosts(cli, expression, inventory, config, Usage::Exec)?
+            }
+            None => hostset::default_exec_hosts(inventory, &config.limits)?,
+        };
+        Some(hosts)
+    } else {
+        None
+    };
     let config = loaded.as_ref().ok().map(|(config, _)| config);
     let mut checks = vec![config_check(cli, &loaded)];
-    checks.extend(doctor::local_checks(config));
+    let stores = doctor::LocalStores::discover(config);
+    checks.extend(doctor::local_checks_for_hosts(
+        config,
+        &stores,
+        selected_hosts.as_deref(),
+    ));
     if args.no_probe {
         checks.push(Check::ok(
             "hosts",
             "not probed (`--no-probe`); `config check` or `doctor` without it measures them",
         ));
-    } else if let Ok((config, inventory)) = &loaded {
-        let hosts: Vec<spacedeck::Host> = inventory
-            .hosts()
-            .iter()
-            .filter(|h| !h.is_no_exec())
-            .cloned()
-            .collect();
+    } else if let (Ok((config, _)), Some(hosts)) = (&loaded, &selected_hosts) {
         let transport = crate::transport(config, false);
-        checks
-            .extend(doctor::host_checks(&transport, &hosts, config.defaults.max_concurrent).await);
+        checks.extend(doctor::host_checks(&transport, hosts, config.defaults.max_concurrent).await);
     }
 
     let worst = doctor::worst(&checks);
@@ -63,7 +81,7 @@ pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode,
                 "fail": checks.iter().filter(|c| c.verdict == Verdict::Fail).count(),
             },
         });
-        println!("{body}");
+        outln!("{body}");
     } else {
         for check in &checks {
             let verdict = match check.verdict {
@@ -71,7 +89,7 @@ pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode,
                 Verdict::Warn => "warn",
                 Verdict::Fail => "FAIL",
             };
-            println!("{verdict}  {:<12} {}", check.name, check.detail);
+            outln!("{verdict}  {:<12} {}", check.name, check.detail);
         }
     }
     Ok(worst.exit_code())

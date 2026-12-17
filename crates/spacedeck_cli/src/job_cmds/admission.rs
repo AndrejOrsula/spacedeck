@@ -68,27 +68,32 @@ pub(super) fn show_admission(
             "sync_after": manifest.manifest.sync_after,
         });
         annotate_admission_json(&mut body, is_plan, capacity_policies);
-        println!("{body}");
+        outln!("{body}");
         return Ok(());
     }
     print_admission_run(run_id, is_plan);
-    println!(
+    outln!(
         "gang {} — {} rank(s) admitted of {} asked for",
-        manifest.manifest.name, admission.world_size, plan.workers
+        manifest.manifest.name,
+        admission.world_size,
+        plan.workers
     );
     for assignment in &admission.assignments {
-        println!(
+        outln!(
             "  rank {:>2} -> {:<12} local_rank={} slots={}",
-            assignment.rank, assignment.host, assignment.local_rank, assignment.slots
+            assignment.rank,
+            assignment.host,
+            assignment.local_rank,
+            assignment.slots
         );
     }
     if let Some(policies) = capacity_policies {
         for observation in policies {
-            println!("  {}", capacity_observation_line(observation));
+            outln!("  {}", capacity_observation_line(observation));
         }
     }
-    println!("  coord {coord}");
-    println!("  peers {}", admission.peers.join(", "));
+    outln!("  coord {coord}");
+    outln!("  peers {}", admission.peers.join(", "));
     print_admission_work(manifest, &previews);
     Ok(())
 }
@@ -121,9 +126,9 @@ fn annotate_admission_json(
 fn print_admission_run(run_id: Option<&str>, is_plan: bool) {
     if let Some(run_id) = run_id {
         if is_plan {
-            println!("proposed run {run_id}");
+            outln!("proposed run {run_id}");
         } else {
-            println!("run {run_id}");
+            outln!("run {run_id}");
         }
     }
 }
@@ -131,22 +136,22 @@ fn print_admission_run(run_id: Option<&str>, is_plan: bool) {
 /// The commands the ranks would run and the syncs around them.
 fn print_admission_work(manifest: &Manifest, previews: &[JobPreview]) {
     if !previews.is_empty() {
-        println!("  commands:");
+        outln!("  commands:");
         let mut commands = String::new();
         manifest::append_command_previews(&mut commands, previews);
-        print!("{commands}");
+        out!("{commands}");
     }
     // The matrix plan has always named these, and `--plan` promises "exactly
     // what would happen": a plan that omits a file transfer to every host does
     // not keep that promise.
     if !manifest.manifest.sync_before.is_empty() {
-        println!(
+        outln!(
             "  first, sync: {} (and the submit stops if one fails)",
             manifest.manifest.sync_before.join(", ")
         );
     }
     if !manifest.manifest.sync_after.is_empty() {
-        println!(
+        outln!(
             "  afterwards, sync: {} (when --drain sees the last rank finish)",
             manifest.manifest.sync_after.join(", ")
         );
@@ -227,7 +232,7 @@ pub(super) fn warn_about_unreachable(cli: &crate::Cli, unreachable: &[&str]) {
     if unreachable.is_empty() || cli.json {
         return;
     }
-    eprintln!(
+    errln!(
         "warning: {} candidate host(s) could not be reached and contributed no capacity: {}",
         unreachable.len(),
         unreachable.join(", ")

@@ -80,10 +80,10 @@ pub async fn show(
         telemetry_context: Some(&telemetry_context),
     };
     if cli.json {
-        println!("{}", detail.json());
+        outln!("{}", detail.json());
     } else {
         for line in detail.text_lines() {
-            println!("{line}");
+            outln!("{line}");
         }
     }
     Ok(ExitCode::Success)

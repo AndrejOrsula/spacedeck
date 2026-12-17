@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::fmt::Write as _;
 use std::fs::Permissions;
 use std::io::{ErrorKind, Write as _};
 use std::net::TcpListener;
@@ -16,7 +17,7 @@ use std::{fs, process, thread, time};
 
 struct Fixture {
     root: PathBuf,
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
 }
 
 /// Match the capability probe's machine identity source order for local authority.
@@ -54,13 +55,22 @@ impl Fixture {
     }
 
     fn wide(name: &str) -> Self {
-        Self::new_with_hosts(
+        Self::new_with_aliases(
             name,
-            "[hosts.wide1]\naddr = \"approval-fixture\"\n\n[hosts.wide2]\naddr = \"approval-fixture\"\n\n[hosts.wide3]\naddr = \"approval-fixture\"\n",
+            &[
+                "approval-fixture-1",
+                "approval-fixture-2",
+                "approval-fixture-3",
+            ],
+            "[hosts.wide1]\naddr = \"approval-fixture-1\"\n\n[hosts.wide2]\naddr = \"approval-fixture-2\"\n\n[hosts.wide3]\naddr = \"approval-fixture-3\"\n",
         )
     }
 
     fn new_with_hosts(name: &str, hosts: &str) -> Self {
+        Self::new_with_aliases(name, &["approval-fixture"], hosts)
+    }
+
+    fn new_with_aliases(name: &str, aliases: &[&str], hosts: &str) -> Self {
         let root = spacedeck_test_support::scratch_root().join(format!(
             "spacedeck-approval-roundtrip-{}-{name}",
             process::id()
@@ -82,16 +92,20 @@ impl Fixture {
             fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
         }
         fs::create_dir(root.join(".ssh")).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        fs::write(
-            root.join(".ssh/config"),
-            format!(
-                "Host approval-fixture\n  HostName 127.0.0.1\n  Port {}\n",
-                listener.local_addr().unwrap().port()
-            ),
-        )
-        .unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let mut listeners = Vec::with_capacity(aliases.len());
+        let mut ssh_config = String::new();
+        for alias in aliases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            writeln!(
+                ssh_config,
+                "Host {alias}\n  HostName 127.0.0.1\n  Port {port}"
+            )
+            .unwrap();
+            listeners.push(listener);
+        }
+        fs::write(root.join(".ssh/config"), ssh_config).unwrap();
         fs::write(
             root.join("config.toml"),
             format!(
@@ -106,21 +120,24 @@ command_timeout = "50ms"
             ),
         )
         .unwrap();
-        Self { root, listener }
+        Self { root, listeners }
     }
 
     fn pending_connections(&self) -> usize {
         let mut count = 0;
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    drop(stream);
-                    count += 1;
+        for listener in &self.listeners {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        drop(stream);
+                        count += 1;
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("could not inspect fixture listener: {error}"),
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return count,
-                Err(error) => panic!("could not inspect fixture listener: {error}"),
             }
         }
+        count
     }
 
     fn command(&self) -> Command {

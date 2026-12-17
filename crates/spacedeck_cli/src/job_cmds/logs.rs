@@ -4,13 +4,12 @@ use super::LogArgs;
 use crate::error::CliError;
 use crate::output;
 use crate::output::{JobStatusForOutput, LogEvent};
+use crate::stdio;
 use spacedeck::contract::{ExitCode, Stream, Summary};
 use spacedeck::job::{JobId, JobStatus, LogSlice};
 use spacedeck::jobs::{JobClient, JobClientError, LogFollowEnd, LogFollowRecord, LogFollowReport};
 use spacedeck::ops::ReadBounds;
 use spacedeck::{Host, jobs, transport};
-use std::io;
-use std::io::Write;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::{signal, time};
@@ -83,12 +82,11 @@ impl LogSink for TerminalLogSink {
     }
 
     fn line(&self, text: &str) {
-        print!("{text}");
-        let _ = Write::flush(&mut io::stdout());
+        stdio::write_stdout_flushed(format_args!("{text}"));
     }
 
     fn diagnostic(&self, text: &str) {
-        eprintln!("spacedeck: {text}");
+        errln!("spacedeck: {text}");
     }
 }
 
@@ -352,6 +350,9 @@ async fn follow_logs_polling(
         };
 
         let polled = render_polled_slice(view, &slice, &mut cursor);
+        if stdio::stdout_stopped() {
+            return Ok(ExitCode::Success);
+        }
         if polled.rotated() {
             continue;
         }
@@ -456,6 +457,13 @@ async fn consume_log_stream(
                 while let Ok(record) = incoming.try_recv() {
                     *status = record.status.clone();
                     render_follow_record(view, record, cursor);
+                    if stdio::stdout_stopped() {
+                        return Ok(Some(LogFollowReport {
+                            end: LogFollowEnd::ConsumerClosed,
+                            next_offset: cursor.offset,
+                            generation: cursor.generation.unwrap_or(0),
+                        }));
+                    }
                 }
                 break result;
             }
@@ -465,6 +473,13 @@ async fn consume_log_stream(
                 };
                 *status = record.status.clone();
                 render_follow_record(view, record, cursor);
+                if stdio::stdout_stopped() {
+                    return Ok(Some(LogFollowReport {
+                        end: LogFollowEnd::ConsumerClosed,
+                        next_offset: cursor.offset,
+                        generation: cursor.generation.unwrap_or(0),
+                    }));
+                }
             }
             _ = signal::ctrl_c() => {
                 view.close(status, cursor, false, Some("cancelled".to_owned()), None);
@@ -486,6 +501,9 @@ async fn follow_logs_stream(
     // The mode record itself is part of the stream and keeps all later errors
     // inside the single NDJSON protocol.
     view.mode("streaming", None);
+    if stdio::stdout_stopped() {
+        return Ok(ExitCode::Success);
+    }
     let report = match consume_log_stream(view, client, &mut status, &mut cursor).await {
         Ok(Some(report)) => report,
         Ok(None) => return Ok(ExitCode::Cancelled),
@@ -530,6 +548,9 @@ async fn follow_logs_stream(
             cursor.offset = next_offset;
             cursor.generation = (final_generation != 0).then_some(final_generation);
             view.mode("polling_fallback", Some(&reason));
+            if stdio::stdout_stopped() {
+                return Ok(ExitCode::Success);
+            }
             follow_logs_polling(view, client, status, cursor).await
         }
         LogFollowReport {
@@ -570,6 +591,9 @@ async fn read_logs(
         };
 
         let polled = render_polled_slice(view, &slice, &mut cursor);
+        if stdio::stdout_stopped() {
+            break;
+        }
         if polled.rotated() {
             continue;
         }

@@ -68,7 +68,7 @@ pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitC
     let line = ssh.shell_argv(host);
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,

@@ -29,13 +29,13 @@ fn print_already_placed(
     liveness_errors: &BTreeMap<(String, JobId), String>,
 ) {
     for (host, meta, status) in existing {
-        println!(
+        outln!(
             "  have  {}  {host:<12}  {status}  {}",
             meta.job_id,
             meta.tag.as_deref().unwrap_or("-")
         );
         if let Some(error) = liveness_errors.get(&(host.clone(), meta.job_id.clone())) {
-            println!("        liveness unknown: {error}");
+            outln!("        liveness unknown: {error}");
         }
     }
 }
@@ -78,21 +78,21 @@ fn report_resume_state(
     // same rule.
     let will_drain = !args.plan && remaining > 0;
     if cli.json {
-        println!("{}", resume_head_json(args, found, will_drain, run_id)?);
+        outln!("{}", resume_head_json(args, found, will_drain, run_id)?);
         return Ok(());
     }
 
     if let Some(run_id) = run_id {
-        println!("run {run_id}");
+        outln!("run {run_id}");
     }
 
-    println!(
+    outln!(
         "manifest {} (read from {found_on}): {total} job(s), {covered} already placed, \
          {remaining} to go",
         args.manifest_id
     );
     if existing.len() != covered {
-        println!(
+        outln!(
             "  {} job director(ies) exist for those {covered} point(s)",
             existing.len()
         );
@@ -102,10 +102,10 @@ fn report_resume_state(
     if !found.remaining.is_empty() {
         let previews = manifest::preview_matrix(&found.manifest, &found.remaining)
             .map_err(|error| plan::preview_error(&error))?;
-        println!("  remaining commands:");
+        outln!("  remaining commands:");
         let mut commands = String::new();
         manifest::append_command_previews(&mut commands, &previews);
-        print!("{commands}");
+        out!("{commands}");
     }
     Ok(())
 }
@@ -171,7 +171,7 @@ fn warn_unread_excluded(hosts: &[String]) {
     if hosts.is_empty() {
         return;
     }
-    eprintln!(
+    errln!(
         "warning: {} host(s) outside --on did not answer and were not read: {}. Any point \
          still on them was not counted and may be placed again inside --on.",
         hosts.len(),
@@ -280,7 +280,7 @@ async fn resume_matrix(
 
     if args.plan || found.inner.remaining.is_empty() {
         if found.inner.remaining.is_empty() && !cli.json {
-            println!("nothing left to place");
+            outln!("nothing left to place");
         }
         return Ok(ExitCode::Success);
     }
@@ -383,7 +383,7 @@ async fn drain_resume(
     )
     .await
     {
-        eprintln!("spacedeck: sync_after: {error}");
+        errln!("spacedeck: sync_after: {error}");
     }
 
     Ok(drain::drain_exit_code(&report.report))
@@ -455,7 +455,7 @@ async fn legacy_matrix_plan(
     .map_err(|error| classify::classify_resume(error, args.search_expression()))?;
     report_resume_state(cli, args, &found, None)?;
     if found.remaining.is_empty() && !cli.json {
-        println!("nothing left to place");
+        outln!("nothing left to place");
     }
     Ok(ExitCode::Success)
 }

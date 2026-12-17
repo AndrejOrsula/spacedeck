@@ -759,8 +759,14 @@ pub(super) enum ConfigCommand {
     /// Validate the configuration and report what it describes.
     Check {
         /// Check the file only; skip host capability probes.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["on", "set"])]
         no_probe: bool,
+        /// Host-set expression to probe (defaults to every eligible host).
+        #[arg(long, value_name = "SET")]
+        on: Option<String>,
+        /// Host set as the first word instead of `--on`.
+        #[arg(value_name = "SET", conflicts_with = "on")]
+        set: Option<String>,
     },
     /// List accepted host names, `@groups` and `%tags`, one per line.
     Sets,

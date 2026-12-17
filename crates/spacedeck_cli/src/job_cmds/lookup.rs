@@ -34,9 +34,9 @@ pub(super) fn lookup_unavailable(
 ) -> ExitCode {
     if cli.json {
         let command = cli.command.as_ref().map_or("job", crate::Command::name);
-        println!("{}", lookup_unavailable_body(command, id, evidence));
+        outln!("{}", lookup_unavailable_body(command, id, evidence));
     } else {
-        eprintln!(
+        errln!(
             "spacedeck: {}",
             evidence.unavailable_error(id.as_str()).message
         );
@@ -303,7 +303,7 @@ fn select_prefix_match(
             // is about to see an id they did not type and should be told it
             // is the one they asked for.
             if !cli.json {
-                eprintln!("{JOB_ID_PREFIX}{prefix} is {id} on {host}");
+                errln!("{JOB_ID_PREFIX}{prefix} is {id} on {host}");
             }
             Ok(id)
         }

@@ -19,6 +19,7 @@ use spacedeck::telemetry::{GpuMemoryStatus, GpuSample, HostSample};
 use spacedeck::{
     Config, Host, Inventory, alias_root, contract, diff, doctor, env, ledger, plan, ssh, telemetry,
 };
+use std::env as std_env;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -241,8 +242,8 @@ pub(crate) struct JobStatusForOutput {
 /// Print one log record as one NDJSON line.
 pub(crate) fn log_event(event: &LogEvent) {
     match serde_json::to_string(event) {
-        Ok(text) => println!("{text}"),
-        Err(error) => eprintln!("spacedeck: could not serialise a log event: {error}"),
+        Ok(text) => outln!("{text}"),
+        Err(error) => errln!("spacedeck: could not serialise a log event: {error}"),
     }
 }
 
@@ -285,16 +286,16 @@ fn print_fold(fold: &Fold) {
     let body = fold.output.trim_end_matches('\n');
     let errors = fold.stderr.trim_end_matches('\n');
     if body.is_empty() && errors.is_empty() {
-        println!("{label}:");
+        outln!("{label}:");
     } else {
         for line in body.lines() {
-            println!("{label}: {line}");
+            outln!("{label}: {line}");
         }
     }
     // On stderr, so a pipeline reading stdout still gets only output,
     // and a person watching the terminal still gets told why.
     for line in errors.lines() {
-        eprintln!("{label}: {line}");
+        errln!("{label}: {line}");
     }
 }
 
@@ -304,7 +305,7 @@ fn print_unreachable_reasons(results: &[HostResult]) {
         if r.status == HostStatus::Unreachable
             && let Some(err) = &r.error
         {
-            eprintln!("{}: {err}", r.host);
+            errln!("{}: {err}", r.host);
         }
     }
 }
@@ -319,13 +320,16 @@ fn print_run_footer(results: &[HostResult]) {
     // already identified itself, and repeating it would bury the message it
     // gave. On stderr, like every other diagnostic here.
     for line in silent_failures(results) {
-        eprintln!("{line}");
+        errln!("{line}");
     }
 
     let summary = ResultSummary::of(results);
-    eprintln!(
+    errln!(
         "{} host(s): {} ok, {} failed, {} unreachable",
-        summary.total, summary.ok, summary.failed, summary.unreachable
+        summary.total,
+        summary.ok,
+        summary.failed,
+        summary.unreachable
     );
 }
 
@@ -339,8 +343,8 @@ pub fn ping(json: bool, results: &[HostResult]) {
     if json {
         let envelope = Envelope::new("ping", results.to_vec());
         match serde_json::to_string(&envelope) {
-            Ok(text) => println!("{text}"),
-            Err(error) => eprintln!("spacedeck: could not serialise the result: {error}"),
+            Ok(text) => outln!("{text}"),
+            Err(error) => errln!("spacedeck: could not serialise the result: {error}"),
         }
         return;
     }
@@ -348,22 +352,25 @@ pub fn ping(json: bool, results: &[HostResult]) {
     for result in results {
         let (output, diagnostics) = one_host_lines(&result.host, result);
         for line in output {
-            println!("{line}");
+            outln!("{line}");
         }
         if result.status == HostStatus::Unreachable {
             for line in diagnostics {
-                println!("{line}");
+                outln!("{line}");
             }
         } else {
             for line in diagnostics {
-                eprintln!("{line}");
+                errln!("{line}");
             }
         }
     }
     let summary = ResultSummary::of(results);
-    eprintln!(
+    errln!(
         "{} host(s): {} ok, {} failed, {} unreachable",
-        summary.total, summary.ok, summary.failed, summary.unreachable
+        summary.total,
+        summary.ok,
+        summary.failed,
+        summary.unreachable
     );
 }
 
@@ -380,7 +387,7 @@ pub fn diff(json: bool, results: &[HostResult]) {
     let report = diff::diff_folds(&contract::fold_results(&ran));
 
     if json {
-        println!("{}", diff_json(results, report.as_ref()));
+        outln!("{}", diff_json(results, report.as_ref()));
         return;
     }
 
@@ -421,7 +428,7 @@ fn diff_json(results: &[HostResult], report: Option<&DiffReport>) -> serde_json:
 /// a unified diff against it.
 fn print_diff_report(report: &DiffReport) {
     let hosts = report.reference.hosts.len();
-    println!(
+    outln!(
         "{}: reference ({hosts} host(s){})",
         report.reference.label,
         report
@@ -430,21 +437,21 @@ fn print_diff_report(report: &DiffReport) {
             .map_or_else(String::new, |e| format!(", exit {e}"))
     );
     for diff in &report.diffs {
-        print!("{}", diff.unified);
+        out!("{}", diff.unified);
         if diff.hunks == 0 {
             // Same stdout, separate fold: the reason is the exit or stderr.
-            println!(
+            outln!(
                 "{}: same output, exit {}",
                 diff.label,
                 diff.exit.map_or_else(|| "-".to_owned(), |e| e.to_string())
             );
         }
         for line in diff.stderr.trim_end_matches('\n').lines() {
-            eprintln!("{}: {line}", diff.label);
+            errln!("{}: {line}", diff.label);
         }
     }
     if report.diffs.is_empty() {
-        eprintln!("no differences");
+        errln!("no differences");
     }
 }
 
@@ -473,14 +480,17 @@ pub fn idle_counted(
         return;
     }
     let mut any = false;
-    println!(
+    outln!(
         "{:<16} {:>4} {:>8} {:>8}  window",
-        "host", "gpu", "samples", "max"
+        "host",
+        "gpu",
+        "samples",
+        "max"
     );
     for row in rows {
         for gpu in &row.idle {
             any = true;
-            println!(
+            outln!(
                 "{:<16} {:>4} {:>8} {:>7}%  {}s at or under {threshold}%",
                 row.host,
                 gpu.index,
@@ -492,7 +502,7 @@ pub fn idle_counted(
     }
     if !any {
         let sampled = rows.iter().filter(|r| r.samples > 0).count();
-        println!(
+        outln!(
             "no idle GPU in the window: {sampled} of {} host(s) have samples in it",
             rows.len()
         );
@@ -511,7 +521,7 @@ pub fn last(json: bool, summary: Option<&SweepSummary>) {
         return;
     }
     if let Some(summary) = summary {
-        println!("{}", summary.glyphs());
+        outln!("{}", summary.glyphs());
     }
 }
 
@@ -544,19 +554,25 @@ pub fn ledger_counted(
         return;
     }
     if entries.is_empty() {
-        println!(
+        outln!(
             "No jobs ended in this {days}-day window ({}).",
             path.display()
         );
         return;
     }
     if jobs {
-        println!(
+        outln!(
             "{:<24} {:<28} {:<14} {:<12} {:>5} {:>8} {:>10}",
-            "at", "job", "host", "status", "slots", "wall", "slot-h"
+            "at",
+            "job",
+            "host",
+            "status",
+            "slots",
+            "wall",
+            "slot-h"
         );
         for entry in entries {
-            println!(
+            outln!(
                 "{:<24} {:<28} {:<14} {:<12} {:>5} {:>7}s {:>10.2}",
                 entry.at,
                 entry.job_id,
@@ -569,7 +585,7 @@ pub fn ledger_counted(
         }
         return;
     }
-    println!(
+    outln!(
         "{:<28} {:>5} {:>5} {:>10}  {days}-day window",
         match by {
             By::Manifest => "manifest",
@@ -581,9 +597,12 @@ pub fn ledger_counted(
         "slot-h"
     );
     for row in rows {
-        println!(
+        outln!(
             "{:<28} {:>5} {:>5} {:>10.2}",
-            row.key, row.jobs, row.succeeded, row.slot_hours
+            row.key,
+            row.jobs,
+            row.succeeded,
+            row.slot_hours
         );
     }
 }
@@ -612,14 +631,14 @@ pub fn wake(
     }
     for (name, error) in local {
         match error {
-            None => println!("{name}: magic packet broadcast from here"),
-            Some(e) => println!("{name}: could not broadcast from here: {e}"),
+            None => outln!("{name}: magic packet broadcast from here"),
+            Some(e) => outln!("{name}: could not broadcast from here: {e}"),
         }
     }
     for r in relayed {
         match r.status {
-            HostStatus::Ok => println!("{}: relayed", r.host),
-            _ => println!(
+            HostStatus::Ok => outln!("{}: relayed", r.host),
+            _ => outln!(
                 "{}: relay failed: {}",
                 r.host,
                 r.error
@@ -628,7 +647,7 @@ pub fn wake(
             ),
         }
     }
-    eprintln!(
+    errln!(
         "wake sends and cannot confirm; `spacedeck ping {set} --wait 90s` says when they answer"
     );
 }
@@ -654,10 +673,10 @@ fn silent_failures(results: &[HostResult]) -> Vec<String> {
 fn print_one(label: &str, r: &HostResult) {
     let (out, err) = one_host_lines(label, r);
     for line in out {
-        println!("{line}");
+        outln!("{line}");
     }
     for line in err {
-        eprintln!("{line}");
+        errln!("{line}");
     }
 }
 
@@ -695,8 +714,8 @@ fn one_host_lines(label: &str, r: &HostResult) -> (Vec<String>, Vec<String>) {
 /// Prints one NDJSON event.
 pub fn stream_event(event: &StreamEvent) {
     match serde_json::to_string(event) {
-        Ok(text) => println!("{text}"),
-        Err(e) => eprintln!("spacedeck: could not serialise an event: {e}"),
+        Ok(text) => outln!("{text}"),
+        Err(e) => errln!("spacedeck: could not serialise an event: {e}"),
     }
 }
 
@@ -783,36 +802,36 @@ pub fn plan(
             "command": "run",
             "plan": plan,
         });
-        println!("{body}");
+        outln!("{body}");
         return;
     }
-    println!("would run on {} host(s):", hosts.len());
+    outln!("would run on {} host(s):", hosts.len());
     for h in hosts {
-        println!("  {} ({})", h.name, h.addr);
+        outln!("  {} ({})", h.name, h.addr);
     }
     for line in aside.lines() {
-        println!("  {line}");
+        outln!("  {line}");
     }
     if let Some(script) = script {
         let source = argv
             .get(1)
             .filter(|path| *path != "-")
             .map_or("standard input", String::as_str);
-        println!(
+        outln!(
             "script ({} line(s), {} bytes, from {source}):",
             script.lines().count(),
             script.len(),
         );
         for line in script.lines() {
-            println!("  {line}");
+            outln!("  {line}");
         }
     } else {
-        println!("argv (each element is one argument, never re-split):");
+        outln!("argv (each element is one argument, never re-split):");
         for (i, a) in argv.iter().enumerate() {
-            println!("  [{i}] {a:?}");
+            outln!("  [{i}] {a:?}");
         }
     }
-    println!("wire command:\n  {rendered}");
+    outln!("wire command:\n  {rendered}");
 }
 
 /// Says what `env_passthrough` will and will not carry.
@@ -825,7 +844,7 @@ fn report_env_passthrough(config: &Config) {
         return;
     }
 
-    println!(
+    outln!(
         "\nenv_passthrough: {}",
         config.defaults.env_passthrough.join(", ")
     );
@@ -833,18 +852,18 @@ fn report_env_passthrough(config: &Config) {
     // job that ran for six hours and logged nowhere.
     let missing = env::missing(&config.defaults.env_passthrough);
     if missing.is_empty() {
-        println!("      all set in this environment.");
+        outln!("      all set in this environment.");
     } else {
-        println!(
+        outln!(
             "      not set here, so jobs will run without them: {}",
             missing.join(", ")
         );
     }
-    println!(
+    outln!(
         "      a forwarded value is plaintext at rest in the job directory for the \
          retention window,"
     );
-    println!(
+    outln!(
         "      so keep the state directory out of every sync profile — and note that a \
          shared $HOME puts it on the wire."
     );
@@ -870,7 +889,15 @@ pub fn check(
     let hosts = inventory.hosts();
     let counts = InventoryCounts::of(inventory);
 
-    let checks = check_findings(config, inventory, probed, &counts.missing_peer, no_probe);
+    let unprobed = UnprobedFindings::collect(config, inventory, no_probe);
+    let checks = check_findings(
+        config,
+        inventory,
+        probed,
+        &counts.missing_peer,
+        no_probe,
+        &unprobed,
+    );
     let verdict = doctor::worst(&checks);
 
     if json {
@@ -899,11 +926,11 @@ pub fn check(
             // findings.
             "verdict": verdict,
         });
-        println!("{body}");
+        outln!("{body}");
         return verdict;
     }
 
-    print_check(config, inventory, probed, &counts);
+    print_check(config, inventory, probed, &counts, no_probe, &unprobed);
     verdict
 }
 
@@ -954,22 +981,60 @@ impl<'a> InventoryCounts<'a> {
     }
 }
 
+struct UnprobedFindings {
+    addr_port_mistakes: Vec<(String, String)>,
+    proxy_commands: Option<Check>,
+    include_warnings: Vec<String>,
+    ssh_targets: Vec<(String, String)>,
+    addr_drifts: Vec<(String, String)>,
+    telemetry_deadline: Option<Check>,
+}
+
+impl UnprobedFindings {
+    fn collect(config: &Config, inventory: &Inventory, no_probe: bool) -> Self {
+        let addr_port_mistakes = addr_port_mistakes(inventory);
+        let proxy_commands = doctor::proxy_command_checks(config);
+        let include_warnings = if inventory.hosts().iter().any(|host| !host.local) {
+            unreadable_includes()
+        } else {
+            Vec::new()
+        };
+        let ssh_targets = if no_probe && include_warnings.is_empty() {
+            ssh_target_findings(config, inventory)
+        } else {
+            Vec::new()
+        };
+        let addr_drifts = addr_drifts(inventory);
+        let telemetry_deadline = telemetry_deadline_finding(config, inventory);
+        Self {
+            addr_port_mistakes,
+            proxy_commands,
+            include_warnings,
+            ssh_targets,
+            addr_drifts,
+            telemetry_deadline,
+        }
+    }
+}
+
 /// The human `config check` report.
 fn print_check(
     config: &Config,
     inventory: &Inventory,
     probed: &[HostCapabilities],
     counts: &InventoryCounts<'_>,
+    no_probe: bool,
+    unprobed: &UnprobedFindings,
 ) {
     let hosts = inventory.hosts();
     let total_slots = counts.total_slots;
-    println!("inventory: {} host(s), {total_slots} slot(s)", hosts.len());
-    println!("  with GPUs:  {}", counts.gpu_hosts);
-    println!(
+    outln!("inventory: {} host(s), {total_slots} slot(s)", hosts.len());
+    outln!("  with GPUs:  {}", counts.gpu_hosts);
+    outln!(
         "  no-exec:    {} (visible to sync, refused by run/submit)",
         counts.no_exec
     );
-    println!(
+    outln!(
         "  groups:     {}",
         if counts.groups.is_empty() {
             "none".to_owned()
@@ -978,7 +1043,7 @@ fn print_check(
         }
     );
     if hosts.len() > config.limits.max_hosts_per_op {
-        println!(
+        outln!(
             "\nwarning: limits.max_hosts_per_op = {} is below the fleet size of {}, so @all \
              will be refused by default",
             config.limits.max_hosts_per_op,
@@ -989,42 +1054,52 @@ fn print_check(
 
     report_env_passthrough(config);
 
-    report_unprobed_findings(config, inventory);
+    report_unprobed_findings(unprobed);
 
+    if no_probe {
+        outln!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");
+        outln!("state roots: unknown until capabilities are probed.");
+        return;
+    }
     if probed.is_empty() {
-        println!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");
-        println!("state roots: unknown until capabilities are probed.");
+        outln!("\ncapabilities: no eligible hosts to probe.");
         return;
     }
 
     report_capabilities(inventory, probed);
     if let Some(finding) = alias_root_finding(inventory, probed) {
-        println!("\n{}: {}", finding.verdict, finding.detail);
+        outln!("\n{}: {}", finding.verdict, finding.detail);
     }
 }
 
 /// The findings `config check` makes from files alone, with no host asked.
-fn report_unprobed_findings(config: &Config, inventory: &Inventory) {
+fn report_unprobed_findings(unprobed: &UnprobedFindings) {
     // Before the probe branch, deliberately. This compares two files and needs
     // no host, so it still answers under `--no-probe` — which is the state an
     // inventory is usually in when it is wrong.
-    for (host, note) in addr_port_mistakes(inventory) {
-        println!("\nerror: {host}: {note}");
+    for (host, note) in &unprobed.addr_port_mistakes {
+        outln!("\nerror: {host}: {note}");
     }
-    if inventory.hosts().iter().any(|host| !host.local) {
-        for note in unreadable_includes() {
-            println!("\nwarning: {note}");
-        }
+    if let Some(check) = &unprobed.proxy_commands
+        && check.verdict != Verdict::Ok
+    {
+        outln!("\nwarning: {}: {}", check.name, check.detail);
     }
-    report_addr_drift(inventory);
-    if let Some(finding) = telemetry_deadline_finding(config, inventory) {
-        println!("\nwarning: {}", finding.detail);
+    for note in &unprobed.include_warnings {
+        outln!("\nwarning: {note}");
+    }
+    for (host, note) in &unprobed.ssh_targets {
+        outln!("\nwarning: {host}: {note}");
+    }
+    report_addr_drift(&unprobed.addr_drifts);
+    if let Some(finding) = &unprobed.telemetry_deadline {
+        outln!("\nwarning: {}", finding.detail);
     }
 }
 
 fn report_missing_peer_addresses(missing_remote_peer: &[&str], missing_local_peer: &[&str]) {
     if !missing_remote_peer.is_empty() {
-        println!(
+        outln!(
             "\nnote: {} host(s) have no peer_addr, so gang rendezvous would fall back to addr: {}",
             missing_remote_peer.len(),
             // Folded as `run` folds hosts: 150 imported nodes were one
@@ -1036,12 +1111,12 @@ fn report_missing_peer_addresses(missing_remote_peer: &[&str], missing_local_pee
                     .collect::<Vec<_>>()
             )
         );
-        println!(
+        outln!(
             "      addr says how this client connects; peers may need a different route entirely."
         );
     }
     if !missing_local_peer.is_empty() {
-        println!(
+        outln!(
             "\nnote: {} local host(s) have no peer_addr; gang peers require an explicit peer_addr: {}",
             missing_local_peer.len(),
             contract::fold_hosts(
@@ -1062,6 +1137,7 @@ fn check_findings(
     probed: &[HostCapabilities],
     missing_peer: &[&str],
     no_probe: bool,
+    unprobed: &UnprobedFindings,
 ) -> Vec<Check> {
     let hosts = inventory.hosts();
     let mut checks = Vec::new();
@@ -1076,16 +1152,20 @@ fn check_findings(
         ));
     }
     checks.extend(peer_addr_finding(inventory, missing_peer));
-    for (host, note) in addr_port_mistakes(inventory) {
-        checks.push(Check::fail(&format!("addr {host}"), note));
+    for (host, note) in &unprobed.addr_port_mistakes {
+        checks.push(Check::fail(&format!("addr {host}"), note.clone()));
     }
-    if inventory.hosts().iter().any(|host| !host.local) {
-        for note in unreadable_includes() {
-            checks.push(Check::warn("ssh include", note));
-        }
+    if let Some(check) = &unprobed.proxy_commands {
+        checks.push(check.clone());
     }
-    for (host, note) in addr_drifts(inventory) {
-        checks.push(Check::warn(&format!("addr {host}"), note));
+    for note in &unprobed.include_warnings {
+        checks.push(Check::warn("ssh include", note.clone()));
+    }
+    for (host, note) in &unprobed.ssh_targets {
+        checks.push(Check::warn(&format!("ssh {host}"), note.clone()));
+    }
+    for (host, note) in &unprobed.addr_drifts {
+        checks.push(Check::warn(&format!("addr {host}"), note.clone()));
     }
     if no_probe {
         checks.push(Check::ok(
@@ -1095,7 +1175,7 @@ fn check_findings(
     } else {
         checks.extend(alias_root_finding(inventory, probed));
     }
-    checks.extend(telemetry_deadline_finding(config, inventory));
+    checks.extend(unprobed.telemetry_deadline.clone());
     if no_probe {
         checks.push(Check::ok("hosts", "not probed (`--no-probe`)"));
     }
@@ -1253,6 +1333,29 @@ fn jumped_hosts(hosts: &[spacedeck::Host], ssh: &SshConfigFile) -> Vec<String> {
         .collect()
 }
 
+fn ssh_target_findings(config: &Config, inventory: &Inventory) -> Vec<(String, String)> {
+    let Some(ssh) = user_ssh_config() else {
+        return Vec::new();
+    };
+    let default_user = config
+        .defaults
+        .user
+        .clone()
+        .or_else(|| std_env::var("USER").ok())
+        .unwrap_or_else(|| "root".to_owned());
+    inventory
+        .hosts()
+        .iter()
+        .filter(|host| !host.local && !host.is_no_exec())
+        .filter(|host| addr_port(&host.addr).is_none())
+        .filter_map(|host| {
+            ssh.preflight_target(&host.addr, &default_user, &config.ssh.proxy_commands)
+                .err()
+                .map(|note| (host.name.clone(), note))
+        })
+        .collect()
+}
+
 /// Where an inventory `addr` and `~/.ssh/config` disagree, per host.
 fn addr_drifts(inventory: &Inventory) -> Vec<(String, String)> {
     let Some(ssh) = user_ssh_config() else {
@@ -1335,23 +1438,22 @@ fn addr_port(addr: &str) -> Option<(&str, &str)> {
 /// Before the capabilities section, and without needing one: this compares two
 /// files, so it works on a fleet that cannot be reached at all — which is the
 /// state an inventory is usually in when it is wrong.
-fn report_addr_drift(inventory: &Inventory) {
-    let drift = addr_drifts(inventory);
+fn report_addr_drift(drift: &[(String, String)]) {
     let Some(path) = ssh::user_config_path() else {
         return;
     };
     if drift.is_empty() {
         return;
     }
-    println!("\nagainst {}:", path.display());
+    outln!("\nagainst {}:", path.display());
     for (host, note) in drift {
-        println!("  ! {host}: {note}");
+        outln!("  ! {host}: {note}");
     }
 }
 
 /// The per-host capability listing, and where the inventory disagrees with it.
 fn report_capabilities(inventory: &Inventory, probed: &[HostCapabilities]) {
-    println!("\ncapabilities (first contact):");
+    outln!("\ncapabilities (first contact):");
     for entry in probed {
         match (&entry.capabilities, &entry.jobs) {
             (Some(caps), Some(jobs)) => {
@@ -1360,7 +1462,7 @@ fn report_capabilities(inventory: &Inventory, probed: &[HostCapabilities]) {
                     JobSupport::Degraded => "jobs: degraded",
                     JobSupport::Unsupported => "jobs: unsupported",
                 };
-                println!(
+                outln!(
                     "  {:<16} {:<22} {label}{}",
                     entry.host,
                     caps.uname,
@@ -1371,14 +1473,14 @@ fn report_capabilities(inventory: &Inventory, probed: &[HostCapabilities]) {
                         .unwrap_or_default()
                 );
             }
-            _ => println!(
+            _ => outln!(
                 "  {:<16} unreachable: {}",
                 entry.host,
                 entry.error.as_deref().unwrap_or("unknown reason")
             ),
         }
         for warning in &entry.warnings {
-            println!("      - {warning}");
+            outln!("      - {warning}");
         }
         for drift in inventory
             .get(&entry.host)
@@ -1386,7 +1488,7 @@ fn report_capabilities(inventory: &Inventory, probed: &[HostCapabilities]) {
             .map(|(host, caps)| inventory_drift(host, caps))
             .unwrap_or_default()
         {
-            println!("      ! {drift}");
+            outln!("      ! {drift}");
         }
     }
 }
@@ -1513,7 +1615,7 @@ pub fn hosts(json: bool, hosts: &[Host]) {
             "command": "config hosts",
             "hosts": hosts,
         });
-        println!("{body}");
+        outln!("{body}");
         return;
     }
     for h in hosts {
@@ -1522,9 +1624,13 @@ pub fn hosts(json: bool, hosts: &[Host]) {
         } else {
             format!("  [{}]", h.tags.join(","))
         };
-        println!(
+        outln!(
             "{:<16} {:<28} slots={} gpus={}{}",
-            h.name, h.addr, h.slots, h.gpus, tags
+            h.name,
+            h.addr,
+            h.slots,
+            h.gpus,
+            tags
         );
     }
 }
@@ -1567,7 +1673,7 @@ impl Sweep {
 
 /// Prints one JSON envelope.
 pub fn envelope(body: &serde_json::Value) {
-    println!("{body}");
+    outln!("{body}");
 }
 
 /// Renders the plan tokens still waiting to be confirmed.
@@ -1598,19 +1704,19 @@ pub fn plans(json: bool, plans: &[Plan], store: &Path) {
     }
 
     if plans.is_empty() {
-        println!("no plan is waiting to be confirmed ({})", store.display());
+        outln!("no plan is waiting to be confirmed ({})", store.display());
         return;
     }
     for plan in plans {
-        println!(
+        outln!(
             "{}  {}  expires in {}s",
             plan.token,
             plan.action,
             plan.expires_at.saturating_sub(now)
         );
-        println!("  {}", plan.summary);
+        outln!("  {}", plan.summary);
     }
-    println!(
+    outln!(
         "{} plan(s) in {}; revoke one with `spacedeck plans revoke <token>`",
         plans.len(),
         store.display()
@@ -1635,7 +1741,7 @@ pub fn status(json: bool, samples: &[HostSample], view: View, swept: Sweep) {
                 "shown": samples.len(),
             }
         });
-        println!("{body}");
+        outln!("{body}");
         return;
     }
 
@@ -1670,12 +1776,13 @@ pub struct View {
 /// it cannot be known until the sweep is over.
 pub fn empty_sweep(swept: Sweep) {
     if swept.unreachable > 0 {
-        println!(
+        outln!(
             "no hosts matched ({} of {} unreachable)",
-            swept.unreachable, swept.total
+            swept.unreachable,
+            swept.total
         );
     } else {
-        println!("no hosts matched");
+        outln!("no hosts matched");
     }
 }
 
@@ -1686,13 +1793,11 @@ pub fn empty_sweep(swept: Sweep) {
 /// is known immediately and only its contents are waiting on the network.
 pub fn print_header(gpus_only: bool) {
     if gpus_only {
-        println!(
+        outln!(
             "HOST           #   GPU                            MEMORY   UTIL  TEMP  SLOTS(E/C)  RECOVERY   PROCS"
         );
     } else {
-        println!(
-            "HOST           REACH            LOAD    MEM  DISKFREE  SLOTS(E/C)  RECOVERY   GPU"
-        );
+        outln!("HOST           REACH            LOAD    MEM  DISKFREE  SLOTS(E/C)  RECOVERY   GPU");
     }
 }
 
@@ -1704,7 +1809,7 @@ pub fn print_header(gpus_only: bool) {
 /// `--procs` safe to leave on.
 fn print_gpu_processes(s: &HostSample, index: u32) {
     for process in s.processes.iter().filter(|p| p.gpu == Some(index)) {
-        println!(
+        outln!(
             "                 pid {:<8} {:<10} {:>8}  {}",
             process.pid,
             process.user.as_deref().unwrap_or("?"),
@@ -1796,7 +1901,7 @@ fn capacity_diagnostic(sample: &HostSample) -> Option<String> {
 /// Prints one policy diagnostic under a host row.
 fn print_capacity_diagnostic(sample: &HostSample) {
     if let Some(note) = capacity_diagnostic(sample) {
-        println!("                 {note}");
+        outln!("                 {note}");
     }
 }
 
@@ -1843,7 +1948,7 @@ pub fn print_row(s: &HostSample, view: View) {
     if !s.reachable {
         // Kept in the GPU view deliberately: nothing was established about
         // this host, so it is not one of the GPU-less hosts the view omits.
-        println!(
+        outln!(
             "{:<14} {:<12} {}",
             s.host,
             "unreachable",
@@ -1854,7 +1959,7 @@ pub fn print_row(s: &HostSample, view: View) {
 
     if gpus_only {
         for gpu in &s.gpus {
-            println!("{}", gpu_row(s, gpu));
+            outln!("{}", gpu_row(s, gpu));
             if view.procs {
                 print_gpu_processes(s, gpu.index);
             }
@@ -1889,7 +1994,7 @@ pub fn print_row(s: &HostSample, view: View) {
     } else {
         String::new()
     };
-    println!(
+    outln!(
         "{:<14} {:<12} {:>8} {:>6} {:>9} {:>6}  {:<10}  {gpu}{age}",
         s.host,
         "ok",
@@ -1967,17 +2072,17 @@ pub fn host_sets(json: bool, inventory: &Inventory) {
             "groups": groups,
             "tags": tags,
         });
-        println!("{body}");
+        outln!("{body}");
         return;
     }
     for name in names {
-        println!("{name}");
+        outln!("{name}");
     }
     for group in groups {
-        println!("@{group}");
+        outln!("@{group}");
     }
     for tag in tags {
-        println!("%{tag}");
+        outln!("%{tag}");
     }
 }
 

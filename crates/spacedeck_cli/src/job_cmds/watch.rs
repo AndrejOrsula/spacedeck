@@ -4,6 +4,7 @@ use super::classify::classify_submit;
 use super::drain::Interrupt;
 use super::{GangWatchEvent, GangWatchSummary, WatchArgs, classify, drain, transfer};
 use crate::error::CliError;
+use crate::stdio;
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::jobs::JobClient;
 use spacedeck::manifest::ManifestKind;
@@ -37,7 +38,7 @@ fn close_gang_stream(
     if !cli.json {
         return;
     }
-    println!(
+    outln!(
         "{}",
         gang_summary_body(gang_id, total, outcome, ok, run_id, failure, detail)
     );
@@ -93,7 +94,7 @@ pub(super) fn close_failed_supervision(
     run_id: &str,
     error: &CliError,
 ) {
-    eprintln!("spacedeck: {}", error.message);
+    errln!("spacedeck: {}", error.message);
     close_gang_stream(
         cli,
         gang_id,
@@ -143,14 +144,14 @@ fn report_worker_exit(
         };
         let mut body = serde_json::json!(event);
         drain::attach_run_id(&mut body, run_id);
-        println!("{body}");
+        outln!("{body}");
     } else {
         let policy = match policy {
             WatchPolicy::Kill => gang::OnWorkerExit::Kill,
             WatchPolicy::Notify => gang::OnWorkerExit::Notify,
             WatchPolicy::Ignore => gang::OnWorkerExit::Ignore,
         };
-        println!(
+        outln!(
             "{}: rank {} on {} is {}",
             death_event(policy, 0),
             worker
@@ -218,7 +219,10 @@ pub async fn watch(
     // Listening from the first line written, as a gang resume does.
     let mut interrupt = Interrupt::listen();
     if !cli.json {
-        println!("run {}", selected.record.run_id.as_str());
+        outln!("run {}", selected.record.run_id.as_str());
+        if stdio::stdout_stopped() {
+            return Ok(ExitCode::Success);
+        }
     }
     watch_selected(
         cli,
@@ -301,7 +305,7 @@ pub(super) async fn gang_sync_after(
     if let Err(error) =
         transfer::run_sync_hooks(cli, config, hosts_for, hooks, "sync_after", false).await
     {
-        eprintln!("spacedeck: sync_after: {error}");
+        errln!("spacedeck: sync_after: {error}");
     }
 }
 
@@ -309,7 +313,7 @@ pub(super) async fn gang_sync_after(
 /// ended with `outcome` before every rank was known to be terminal.
 pub(super) fn note_skipped_sync_after(hooks: &[String], outcome: &str) {
     if !hooks.is_empty() {
-        eprintln!(
+        errln!(
             "spacedeck: sync_after ({}) skipped: the gang watch ended {outcome}; run `spacedeck sync <profile>` once its ranks finish",
             hooks.join(", ")
         );
@@ -397,6 +401,7 @@ async fn watch_snapshot(
     let (cancel, mut cancelled) = watch::channel(false);
     let mut requested_cancellation = false;
     let mut uncertain_cancellation = false;
+    let mut interrupted = false;
     let result = {
         let operation = ops::run_gang_watch(
             client,
@@ -405,16 +410,21 @@ async fn watch_snapshot(
             Duration::from_secs(args.interval.max(1)),
             &mut cancelled,
             |event| {
-                if let Some(worker) = event.worker_exit {
-                    report_worker_exit(cli, &args.gang_id, worker, policy, run_id);
-                } else if !cli.json {
-                    println!("{}", event.text);
+                if !stdio::stdout_stopped() {
+                    if let Some(worker) = event.worker_exit {
+                        report_worker_exit(cli, &args.gang_id, worker, policy, run_id);
+                    } else if !cli.json {
+                        outln!("{}", event.text);
+                    }
                 }
                 requested_cancellation |= event.survivor_cancellation.is_some();
                 uncertain_cancellation |= matches!(
                     event.kind.as_str(),
                     "cancellation_error" | "cancellation_indeterminate" | "survivor_uncancelled"
                 );
+                if stdio::stdout_stopped() {
+                    let _ = cancel.send(true);
+                }
                 Ok(())
             },
         );
@@ -422,6 +432,7 @@ async fn watch_snapshot(
         tokio::select! {
             result = &mut operation => result,
             () = interrupt.received() => {
+                interrupted = true;
                 let _ = cancel.send(true);
                 operation.await
             }
@@ -442,11 +453,18 @@ async fn watch_snapshot(
             let sentence = error.to_string();
             let mut error = classify::classify_gang_watch(error);
             error.message = sentence;
-            eprintln!("spacedeck: {}", error.message);
+            errln!("spacedeck: {}", error.message);
             failure = Some(error);
             None
         }
     };
+    if lifecycle == Some(WatchLifecycle::Detached) && !interrupted && stdio::stdout_stopped() {
+        return Ok(WatchEnd {
+            outcome: "detached",
+            exit: ExitCode::Success,
+            settled: false,
+        });
+    }
     let end = watch_end(lifecycle, uncertain_cancellation, requested_cancellation);
     close_gang_stream(
         cli,

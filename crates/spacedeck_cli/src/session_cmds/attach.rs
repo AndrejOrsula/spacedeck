@@ -64,6 +64,7 @@ pub async fn attach(
     print_attach(cli, args, host_name, target, &line);
 
     if args.exec {
+        transport.shutdown().await;
         return Err(exec_attach(&transport, host, &line));
     }
     Ok(ExitCode::Success)
@@ -151,7 +152,7 @@ fn print_attach(
     line: &[String],
 ) {
     if cli.json && !args.exec {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -168,7 +169,7 @@ fn print_attach(
         // Rendered so it can be pasted into the person's own shell, which may
         // be fish rather than sh: the remote element carries quotes and, for
         // some names, backslashes, exactly where the two grammars differ.
-        println!("{}", session::attach_display(line));
+        outln!("{}", session::attach_display(line));
     }
 }
 

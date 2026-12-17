@@ -290,3 +290,27 @@ fn accept_new_is_the_only_thing_that_relaxes_the_host_key_policy() {
         HostKeyPolicy::AcceptNew
     );
 }
+
+#[test]
+fn only_the_configuration_grants_a_proxy_command() {
+    // The default grants nothing, so a `ProxyCommand` host is refused until
+    // the operator names its program. No flag widens this.
+    let (config, _) = spacedeck::Inventory::from_toml("[hosts.h1]\naddr = \"h1\"\n").unwrap();
+    for accept_new in [false, true] {
+        assert!(
+            super::transport(&config, accept_new)
+                .ssh()
+                .proxy_commands()
+                .is_empty()
+        );
+    }
+
+    let (config, _) = spacedeck::Inventory::from_toml(
+        "[ssh]\nproxy_commands = [\"/usr/local/bin/tsh\"]\n[hosts.h1]\naddr = \"h1\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        super::transport(&config, false).ssh().proxy_commands(),
+        ["/usr/local/bin/tsh"]
+    );
+}

@@ -90,7 +90,7 @@ pub async fn list(
     let code = sessions_exit_code(hosts.len(), unreachable);
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             sessions_json(&rows, code, args.all, hidden, unreachable)
         );
@@ -143,10 +143,10 @@ fn print_sessions(
     // As for `jobs`: when no host answered there is no empty listing to
     // report, only the unreachable line below.
     if rows.is_empty() && code == ExitCode::Success {
-        println!("{}", no_sessions_line(hidden, all));
+        outln!("{}", no_sessions_line(hidden, all));
     }
     for (host, s) in rows {
-        println!("{}", session_row(host, s));
+        outln!("{}", session_row(host, s));
     }
     print_sessions_footer(rows.is_empty(), all, hidden, unreachable);
 }
@@ -189,9 +189,9 @@ pub(super) fn session_row(host: &str, s: &Session) -> String {
 /// The stderr lines naming the sessions and hosts a listing left out.
 fn print_sessions_footer(listed_none: bool, all: bool, hidden: usize, unreachable: usize) {
     if hidden > 0 && !all && !listed_none {
-        eprintln!("{hidden} exited session(s) hidden; --all shows them");
+        errln!("{hidden} exited session(s) hidden; --all shows them");
     }
     if unreachable > 0 {
-        eprintln!("{unreachable} host(s) unreachable; their sessions are not listed");
+        errln!("{unreachable} host(s) unreachable; their sessions are not listed");
     }
 }

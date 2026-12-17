@@ -334,7 +334,7 @@ async fn plan_gang_submission(
             return Err(CliError::from(error));
         }
         if !cli.json {
-            eprintln!("excluded {host}: {error}");
+            errln!("excluded {host}: {error}");
         }
     }
     // The plan judges host windows and weekday reservations as
@@ -377,16 +377,15 @@ fn report_manifest_storage(
     prune_failed: &[PruneFailure],
 ) {
     if stored_on.is_none() && !cli.json {
-        eprintln!(
-            "spacedeck: could not store the manifest on any host; `resume` will need the file"
-        );
+        errln!("spacedeck: could not store the manifest on any host; `resume` will need the file");
     }
     for failure in prune_failed {
         // stderr, so a `--json` consumer's stdout keeps exactly the shape its
         // schema promises.
-        eprintln!(
+        errln!(
             "warning: could not prune finished job directories on {}: {}",
-            failure.host, failure.error
+            failure.host,
+            failure.error
         );
     }
 }
@@ -507,12 +506,12 @@ fn report_uninterpretable_result(cli: &crate::Cli, printer: &Printer, message: &
     if cli.json {
         let mut body = classify::failure_summary("submit", &error, printer.anything_placed(), true);
         drain::attach_run_id(&mut body, printer.run_id.as_deref());
-        println!("{body}");
+        outln!("{body}");
     } else {
         if let Some(run_id) = printer.run_id.as_deref() {
-            eprintln!("run {run_id}");
+            errln!("run {run_id}");
         }
-        eprintln!("spacedeck: {message}");
+        errln!("spacedeck: {message}");
     }
     ExitCode::TotalFailure
 }
@@ -535,14 +534,14 @@ fn report_matrix_submit_failure(
             indeterminate,
         );
         drain::attach_run_id(&mut body, printer.run_id.as_deref());
-        println!("{body}");
+        outln!("{body}");
     } else {
         if let Some(run_id) = printer.run_id.as_deref() {
-            eprintln!("run {run_id}");
+            errln!("run {run_id}");
         }
-        eprintln!("spacedeck: {error}");
+        errln!("spacedeck: {error}");
         if indeterminate {
-            eprintln!(
+            errln!(
                 "  execution or durable progress may differ; reconcile target state before retrying"
             );
         }
@@ -575,14 +574,14 @@ async fn after_the_drain(context: &SubmitContext<'_>, prepared: &Prepared, drain
         )
         .await
         {
-            eprintln!("spacedeck: sync_after: {error}");
+            errln!("spacedeck: sync_after: {error}");
         }
     } else if !hooks.is_empty() && !context.cli.json {
         // Said rather than left to be noticed. `sync_after` fires when the last
         // job reaches a terminal state, and this path returns with the queue
         // live, so it cannot fire here — but a manifest that declares one was
         // written by somebody expecting their results to be fetched.
-        eprintln!(
+        errln!(
             "  sync_after ({}) runs when the queue finishes: `submit --drain`, or `resume`",
             hooks.join(", ")
         );
@@ -715,12 +714,12 @@ fn report_gang_failure(
             map.insert("kind".to_owned(), serde_json::json!("gang"));
             map.insert("run_id".to_owned(), serde_json::json!(run_id));
         }
-        println!("{body}");
+        outln!("{body}");
     } else {
-        eprintln!("run {run_id}");
-        eprintln!("spacedeck: {error}");
+        errln!("run {run_id}");
+        errln!("spacedeck: {error}");
         if indeterminate {
-            eprintln!(
+            errln!(
                 "  execution or durable progress may differ; reconcile target state before retrying"
             );
         }
@@ -750,7 +749,7 @@ async fn finish_gang_submission(
     warn_prune_failures(&report.prune_failed);
 
     if context.cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -774,10 +773,10 @@ async fn finish_gang_submission(
         // The rank rows are the gang's only human result; the supervision
         // warning below is guidance for what to do next.
         for (rank, host, id) in &report.launched {
-            println!("placed  rank {rank}  {host}  {id}");
+            outln!("placed  rank {rank}  {host}  {id}");
         }
         if prepared.plan.on_worker_exit == OnWorkerExit::Kill && !context.args.drain {
-            eprintln!(
+            errln!(
                 "warning: on_worker_exit = \"kill\" needs a live client to enforce it. \
                  This gang is unsupervised until someone runs `spacedeck watch {}`.",
                 prepared.manifest.manifest.name
@@ -826,9 +825,10 @@ impl DrainObserver for GangObserver {
 
 fn warn_prune_failures(failures: &[PruneFailure]) {
     for failure in failures {
-        eprintln!(
+        errln!(
             "warning: could not prune finished job directories on {}: {}",
-            failure.host, failure.error
+            failure.host,
+            failure.error
         );
     }
 }
@@ -884,12 +884,12 @@ fn report_idempotent(cli: &crate::Cli, token: &str, owner: &str, run_id: Option<
             "owner": owner,
         });
         drain::attach_run_id(&mut body, run_id);
-        println!("{body}");
+        outln!("{body}");
     } else {
         if let Some(run_id) = run_id {
-            println!("run {run_id}");
+            outln!("run {run_id}");
         }
-        println!("token {token} was already used by {owner}; nothing submitted");
+        outln!("token {token} was already used by {owner}; nothing submitted");
     }
 }
 

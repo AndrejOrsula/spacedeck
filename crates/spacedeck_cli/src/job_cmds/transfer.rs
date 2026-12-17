@@ -3,6 +3,7 @@
 use super::classify::classify_sync;
 use super::{CopyArgs, FetchArgs, Placement, SyncArgs, classify};
 use crate::error::CliError;
+use crate::stdio;
 use spacedeck::contract::{ErrorCode, ExitCode};
 use spacedeck::ssh::SshConfigFile;
 use spacedeck::sync::{
@@ -227,7 +228,7 @@ async fn watch_profile(
         .map(|s| PathBuf::from(super::expand_tilde(s)))
         .collect();
     if !cli.json {
-        eprintln!(
+        errln!(
             "watching {} path(s) for {} host(s); Ctrl-C to stop",
             paths.len(),
             hosts.len()
@@ -255,17 +256,19 @@ async fn watch_profile(
                 &callback_cancellation,
             )
             .await?;
-            if code == ExitCode::Success {
-                Ok(())
-            } else {
-                Err(sync::SyncError::CallbackFailed {
+            if code != ExitCode::Success {
+                return Err(sync::SyncError::CallbackFailed {
                     message: format!(
                         "sync callback returned {} ({})",
                         code.name(),
                         i32::from(code)
                     ),
-                })
+                });
             }
+            if stdio::stdout_stopped() {
+                callback_cancellation.cancel();
+            }
+            Ok(())
         }
     }));
     let (interrupted, result) = tokio::select! {
@@ -342,17 +345,17 @@ async fn preview_profile(
     let failed = previews.iter().filter(|preview| !preview.exact).count();
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             preview_body(name, &profile.direction.to_string(), &outcomes, &previews)
         );
     } else {
         for (outcome, preview) in outcomes.iter().zip(&previews) {
             for line in preview_lines(outcome, preview) {
-                println!("{line}");
+                outln!("{line}");
             }
         }
-        println!("  --preview changed nothing; these are the paths the same sync would delete now");
+        outln!("  --preview changed nothing; these are the paths the same sync would delete now");
     }
     Ok(fan_out_code(failed, outcomes.len()))
 }
@@ -485,7 +488,7 @@ fn close_sync_stream_with(
         }
         classify::attach_class(&mut body, error);
     }
-    println!("{body}");
+    outln!("{body}");
 }
 
 /// Ends a `sync --watch` that its watcher or a callback failed.
@@ -497,7 +500,7 @@ fn close_sync_stream_with(
 fn watch_failed(cli: &crate::Cli, total: usize, error: &CliError) -> ExitCode {
     close_sync_stream_with(cli, total, "error", false, false, Some(error));
     if !cli.json {
-        eprintln!("spacedeck: {}", error.message);
+        errln!("spacedeck: {}", error.message);
     }
     error.exit
 }
@@ -544,11 +547,11 @@ async fn run_sync_hook(
         if fatal {
             return Err(CliError::usage(message).with_code(ErrorCode::MatchedNothing));
         }
-        eprintln!("spacedeck: {message}");
+        errln!("spacedeck: {message}");
         return Ok(());
     }
     if !cli.json {
-        eprintln!("{when}: sync {name} on {} host(s)", hosts.len());
+        errln!("{when}: sync {name} on {} host(s)", hosts.len());
     }
     let code = run_profile(
         cli,
@@ -567,7 +570,7 @@ async fn run_sync_hook(
             // the exit `run_profile` already chose; it is never 2.
             return Err(CliError::total_failure(message).with_exit(code));
         }
-        eprintln!("spacedeck: {message}");
+        errln!("spacedeck: {message}");
     }
     Ok(())
 }
@@ -665,16 +668,16 @@ fn print_transfer_plan(
         if !missing_sources.is_empty() {
             body["missing_sources"] = serde_json::json!(missing_sources);
         }
-        println!("{body}");
+        outln!("{body}");
         return;
     }
-    println!("{}", profile.plan_summary(name, transfers));
-    println!(
+    outln!("{}", profile.plan_summary(name, transfers));
+    outln!(
         "  --plan ran nothing; these are rsync --dry-run invocations, and the real \
          transfer is the same line without --dry-run"
     );
     for source in &missing_sources {
-        eprintln!("warning: local source {source} does not exist; the transfer would fail");
+        errln!("warning: local source {source} does not exist; the transfer would fail");
     }
 }
 
@@ -813,7 +816,7 @@ async fn run_profile_with_cancel(
         .filter(|o| o.fails_fan_out(all_absent))
         .count();
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -866,11 +869,11 @@ fn report_transfers(outcomes: &[TransferOutcome], all_absent: bool) {
     let mut ssh_config: Option<(PathBuf, SshConfigFile)> = None;
     for outcome in outcomes {
         for line in transfer_lines(outcome, all_absent, &mut ssh_config) {
-            println!("{line}");
+            outln!("{line}");
         }
     }
     if all_absent {
-        println!(
+        outln!(
             "every host is missing the source, which is what a wrong path in the \
              profile looks like rather than an idle fleet"
         );

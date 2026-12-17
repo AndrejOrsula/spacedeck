@@ -6,6 +6,8 @@
 //! [`schema`] describes each command's output mode, including terminal handoffs
 //! and commands without a JSON result.
 
+#[macro_use]
+mod stdio;
 mod args;
 mod completions;
 mod config_file;
@@ -26,6 +28,7 @@ use args::{Command, TuiArgs};
 mod session_cmds;
 mod workflow_cmds;
 
+use spacedeck::contract::ExitCode;
 #[cfg(test)]
 use spacedeck::ssh::HostKeyPolicy;
 use std::process::ExitCode as ProcessExitCode;
@@ -46,7 +49,7 @@ use dispatch::resolve_secret;
 use dispatch::write_proposal;
 use dispatch::{
     blocking_reads, invalid_arguments, load, parse_duration, parse_whole_seconds,
-    parse_whole_seconds_u32, parse_window, record, transport, transport_for,
+    parse_whole_seconds_u32, parse_window, record, resolved_hosts, transport, transport_for,
 };
 use parsing::dash_command_refusal;
 
@@ -77,11 +80,20 @@ pub fn run() -> ProcessExitCode {
     let runtime = match runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("spacedeck: could not start the async runtime: {e}");
+            errln!("spacedeck: could not start the async runtime: {e}");
             return ProcessExitCode::from(2);
         }
     };
+    let is_mcp = matches!(cli.command, Some(Command::Mcp(_)));
     let code = runtime.block_on(dispatch::dispatch(cli));
+    if is_mcp {
+        runtime.shutdown_background();
+    }
+    let code = if stdio::stdout_failed() && code == ExitCode::Success {
+        ExitCode::TotalFailure
+    } else {
+        code
+    };
     ProcessExitCode::from(u8::try_from(i32::from(code)).unwrap_or(2))
 }
 

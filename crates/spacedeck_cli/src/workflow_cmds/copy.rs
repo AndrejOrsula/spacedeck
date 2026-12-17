@@ -214,14 +214,16 @@ fn finish_workflow_copy(
             "workflow": context,
         }));
     } else if ok {
-        println!(
+        outln!(
             "{}: workflow copy completed (exit {})",
-            host.name, outcome.exit
+            host.name,
+            outcome.exit
         );
     } else {
-        println!(
+        outln!(
             "{}: workflow copy failed (exit {})",
-            host.name, outcome.exit
+            host.name,
+            outcome.exit
         );
     }
     if ok {

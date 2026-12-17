@@ -325,18 +325,18 @@ pub(super) fn drain_failure_classified(
             indeterminate,
         );
         drain::attach_run_id(&mut body, observer.run_id.as_deref());
-        println!("{body}");
+        outln!("{body}");
     } else {
         if let Some(run_id) = observer.run_id.as_deref() {
-            eprintln!("run {run_id}");
+            errln!("run {run_id}");
         }
-        eprintln!("spacedeck: {message}");
+        errln!("spacedeck: {message}");
         if indeterminate {
-            eprintln!(
+            errln!(
                 "  execution or durable progress may differ; reconcile target state before retrying"
             );
         } else if observer.anything_placed() {
-            eprintln!(
+            errln!(
                 "  jobs were already placed before this failure; \
                  `spacedeck jobs` says what is on the fleet"
             );

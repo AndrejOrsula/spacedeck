@@ -372,7 +372,7 @@ fn plan_json(
     ) {
         body.extend(policy.clone());
     }
-    println!("{body}");
+    outln!("{body}");
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -420,16 +420,16 @@ pub(super) fn plan(
         return Ok(());
     }
 
-    println!(
+    outln!(
         "manifest {}  jobs: {}  candidate hosts matching {expression}: {}",
         manifest.manifest.name,
         planned.len(),
         hosts.len()
     );
-    println!("  proposed run {run_id}");
+    outln!("  proposed run {run_id}");
     print_plan_hooks(manifest, &unknown, shell_form);
     for job in planned {
-        println!(
+        outln!(
             "  [{:>3}] {}  slots={}",
             job.index,
             axes_text(job),
@@ -437,20 +437,20 @@ pub(super) fn plan(
         );
     }
     if !previews.is_empty() {
-        println!("  commands:");
+        outln!("  commands:");
         let mut commands = String::new();
         manifest::append_command_previews(&mut commands, &previews);
-        print!("{commands}");
+        out!("{commands}");
     }
     let eligible = eligible_candidates(manifest, hosts);
-    println!("  candidates: {}", eligible.join(", "));
+    outln!("  candidates: {}", eligible.join(", "));
     if eligible.is_empty() {
-        println!("  No hosts match the required tags. No jobs would run.");
+        outln!("  No hosts match the required tags. No jobs would run.");
     }
     for reserved in reserved_for_all(hosts, planned, Timestamp::now()) {
-        println!("  reserved {}: {}", reserved.host, reserved.reason);
+        outln!("  reserved {}: {}", reserved.host, reserved.reason);
     }
-    print!(
+    out!(
         "{}",
         policy_plan_text(manifest, policy_plan, Timestamp::now())
     );
@@ -465,19 +465,19 @@ fn print_plan_hooks(manifest: &Manifest, unknown: &[&str], shell_form: bool) {
     // can go wrong. `--plan` promises "exactly what would happen"; a plan that
     // omits a file transfer to every host does not keep that promise.
     if !manifest.manifest.sync_before.is_empty() {
-        println!(
+        outln!(
             "  first, sync: {} (and the submit stops if one fails)",
             manifest.manifest.sync_before.join(", ")
         );
     }
     if !manifest.manifest.sync_after.is_empty() {
-        println!(
+        outln!(
             "  afterwards, sync: {}",
             manifest.manifest.sync_after.join(", ")
         );
     }
     if !unknown.is_empty() {
-        println!(
+        outln!(
             "  but this configuration defines no sync profile named {}, so the submit stops \
              when it reaches that hook",
             unknown.join(", ")
@@ -486,9 +486,7 @@ fn print_plan_hooks(manifest: &Manifest, unknown: &[&str], shell_form: bool) {
     if shell_form {
         // Named in the plan because it is the one form where a parameter value
         // reaches a shell as syntax rather than as data.
-        println!(
-            "  note: this manifest uses the string command form, which the remote shell parses"
-        );
+        outln!("  note: this manifest uses the string command form, which the remote shell parses");
     }
 }
 

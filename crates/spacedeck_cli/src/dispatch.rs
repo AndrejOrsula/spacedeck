@@ -11,7 +11,7 @@ use super::output::{SetAside, Sweep};
 use super::session_cmds::{AttachArgs, PeekArgs, SessionsArgs, ShellArgs, WatchSessionArgs};
 use super::{
     completions, config_file, doctor, job_cmds, migration_cmds, output, qr, schema, session_cmds,
-    workflow_cmds,
+    stdio, workflow_cmds,
 };
 use clap::CommandFactory;
 use jiff::Timestamp;
@@ -43,9 +43,9 @@ use spacedeck_server::{ServeOptions, Spacedeck};
 use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::{env, fs, future, io, time as std_time};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::{signal, time};
 
 /// The `--json` failure envelope for `error` from `command`.
@@ -76,6 +76,65 @@ pub(super) fn json_failure(command: &str, error: &CliError) -> serde_json::Value
     body
 }
 
+fn command_manages_signals(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Mcp(_) | Command::Serve(_) | Command::Tui(_) | Command::Shell(_) | Command::Run(_)
+    )
+}
+
+fn command_handles_sigint(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Tail(_) | Command::Watch(_) | Command::WatchSession(_) | Command::Resume(_)
+    ) || matches!(command, Command::Status(args) | Command::Gpus(args) if args.watch)
+        || matches!(command, Command::Ping(args) if args.wait.is_some())
+        || matches!(command, Command::Jobs(args) if args.watch)
+        || matches!(command, Command::Logs(args) if args.follow)
+        || matches!(command, Command::Sync(args) if args.watch)
+        || matches!(command, Command::Submit(args) if args.drain)
+        || matches!(command, Command::History(args) if args.replay.is_some())
+}
+
+async fn wait_for_cli_signal(catch_sigint: bool) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{self, SignalKind};
+        let mut terminate = unix::signal(SignalKind::terminate()).ok();
+        let mut interrupt = if catch_sigint {
+            unix::signal(SignalKind::interrupt()).ok()
+        } else {
+            None
+        };
+        tokio::select! {
+            () = async {
+                match terminate.as_mut() {
+                    Some(stream) => {
+                        stream.recv().await;
+                    }
+                    None => future::pending::<()>().await,
+                }
+            } => {}
+            () = async {
+                match interrupt.as_mut() {
+                    Some(stream) => {
+                        stream.recv().await;
+                    }
+                    None => future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if catch_sigint {
+            let _ = signal::ctrl_c().await;
+        } else {
+            future::pending::<()>().await;
+        }
+    }
+}
+
 /// Runs the command and turns its failure into the process's answer.
 ///
 /// The exit code is the error's own class, and the `--json` envelope carries
@@ -83,14 +142,33 @@ pub(super) fn json_failure(command: &str, error: &CliError) -> serde_json::Value
 /// `retryable` — each omitted when the failing operation did not name one.
 /// The sentence is unchanged either way.
 pub(super) async fn dispatch(cli: Cli) -> ExitCode {
-    match Box::pin(run_command(&cli)).await {
+    let outcome = if cli.command.as_ref().is_some_and(command_manages_signals) {
+        let result = Box::pin(run_command(&cli)).await;
+        if !matches!(cli.command, Some(Command::Mcp(_) | Command::Serve(_))) {
+            ssh::stop_active_proxy_commands().await;
+        }
+        Some(result)
+    } else {
+        let catch_sigint = !cli.command.as_ref().is_some_and(command_handles_sigint);
+        let outcome = tokio::select! {
+            biased;
+            () = wait_for_cli_signal(catch_sigint) => None,
+            result = Box::pin(run_command(&cli)) => Some(result),
+        };
+        ssh::stop_active_proxy_commands().await;
+        outcome
+    };
+    let Some(result) = outcome else {
+        return ExitCode::Cancelled;
+    };
+    match result {
         Ok(code) => code,
         Err(error) => {
             if cli.json {
                 let command = cli.command.as_ref().map_or("spacedeck", Command::name);
-                println!("{}", json_failure(command, &error));
+                outln!("{}", json_failure(command, &error));
             } else {
-                eprintln!("spacedeck: {}", error.message);
+                errln!("spacedeck: {}", error.message);
             }
             error.exit
         }
@@ -304,9 +382,10 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, CliError> {
     // it — a stray line makes the transport unparseable to the client.
     // The server was running by the time this fails, so it is not a usage
     // error: exit 3, never 2.
-    spacedeck_server::serve_stdio(server)
-        .await
-        .map_err(|e| CliError::total_failure(format!("the MCP server stopped: {e}")))?;
+    if let Err(e) = spacedeck_server::serve_stdio(server).await {
+        errln!("spacedeck: the MCP server stopped: {e}");
+        return Ok(ExitCode::TotalFailure);
+    }
     Ok(ExitCode::Success)
 }
 
@@ -317,7 +396,7 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, CliError> {
 fn cmd_schema() -> Result<ExitCode, CliError> {
     let text = serde_json::to_string_pretty(&schema::current())
         .map_err(|e| format!("could not render the schema: {e}"))?;
-    println!("{text}");
+    outln!("{text}");
     Ok(ExitCode::Success)
 }
 
@@ -452,14 +531,14 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
 /// standard error is a terminal.
 fn print_serve_banner(addr: SocketAddr, options: &ServeOptions) {
     for line in serve_banner(addr, options) {
-        eprintln!("{line}");
+        errln!("{line}");
     }
     // The phone's way in: scan, open, install. Only on a terminal, where
     // the blocks render; in a log they would be noise.
     if IsTerminal::is_terminal(&io::stderr())
         && let Some(code) = qr::render(&format!("http://{addr}/"))
     {
-        eprintln!("{code}");
+        errln!("{code}");
     }
 }
 
@@ -600,7 +679,7 @@ fn hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, C
 /// The rules — matched nothing, the cap, the `no-exec` refusal, and the host a
 /// `--unsafe-any-host` name stands for — all live in core. This is only
 /// the place `--unsafe-any-host` is read.
-fn resolved_hosts(
+pub(crate) fn resolved_hosts(
     cli: &Cli,
     expression: &str,
     inventory: &Inventory,
@@ -896,6 +975,7 @@ pub(super) fn transport(config: &spacedeck::Config, accept_new: bool) -> HostTra
     };
     HostTransport::from_ssh(
         SshTransport::from_user_config(user)
+            .with_proxy_commands(config.ssh.proxy_commands.clone())
             .with_host_key_policy(policy)
             .with_connect_timeout(config.defaults.connect_timeout)
             .with_handshake_timeout(config.defaults.handshake_timeout),
@@ -1044,7 +1124,7 @@ fn unreserved_hosts(
     };
     if !plan {
         for line in aside.lines() {
-            eprintln!("{line}");
+            errln!("{line}");
         }
     }
     Ok((hosts, aside))
@@ -1100,7 +1180,7 @@ async fn picked_host(
         );
     };
     if !plan {
-        eprintln!("picked {}", chosen.name);
+        errln!("picked {}", chosen.name);
     }
     let aside = SetAside {
         reserved: Vec::new(),
@@ -1108,7 +1188,7 @@ async fn picked_host(
     };
     if !plan {
         for line in aside.lines() {
-            eprintln!("{line}");
+            errln!("{line}");
         }
     }
     Ok((vec![chosen], aside))
@@ -1156,15 +1236,22 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
     // Every malformed flag is refused first, so a pick contacts no host for
     // a line that could not run.
     let pick = args.pick_options()?;
-    let (hosts, aside) = run_targets(
-        &config,
-        &transport,
-        hosts,
-        expression,
-        pick.as_ref(),
-        args.plan,
-    )
-    .await?;
+    let Some(targets) = (tokio::select! {
+        biased;
+        () = wait_for_cli_signal(true) => None,
+        targets = run_targets(
+            &config,
+            &transport,
+            hosts,
+            expression,
+            pick.as_ref(),
+            args.plan,
+        ) => Some(targets),
+    }) else {
+        transport.shutdown().await;
+        return Ok(ExitCode::Cancelled);
+    };
+    let (hosts, aside) = targets?;
 
     if args.plan {
         return plan_run(
@@ -1268,6 +1355,11 @@ async fn run_streamed(
     hosts: &[Host],
     aside: &SetAside,
 ) -> Result<ExitCode, CliError> {
+    enum StreamStop {
+        Completed(Result<Vec<HostResult>, exec::ExecError>),
+        Interrupted,
+        StdoutStopped,
+    }
     let RunLine {
         args,
         expression,
@@ -1283,10 +1375,19 @@ async fn run_streamed(
         .placement_event()
         .inspect(output::stream_event)
         .is_some();
+    if stdio::stdout_stopped() {
+        return Ok(ExitCode::Success);
+    }
     let (tx, mut rx) = mpsc::channel(256);
+    let pipe_stopped = Arc::new(Notify::new());
+    let printer_stopped = Arc::clone(&pipe_stopped);
     let printer = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             output::stream_event(&event);
+            if stdio::stdout_stopped() {
+                printer_stopped.notify_one();
+                break;
+            }
         }
     });
     // Ctrl-C closes the stream rather than killing the process mid-line.
@@ -1294,8 +1395,11 @@ async fn run_streamed(
     // the output stop with no closing `summary` — indistinguishable from a
     // broken pipe — and the shell reported 130 where the CLI spec's table says 4.
     let streamed = tokio::select! {
-        result = exec::run_streamed(transport, hosts, script, wire, options, tx) => Some(result),
-        _ = signal::ctrl_c() => None,
+        result = exec::run_streamed(transport, hosts, script, wire, options, tx) => {
+            StreamStop::Completed(result)
+        }
+        () = wait_for_cli_signal(true) => StreamStop::Interrupted,
+        () = pipe_stopped.notified() => StreamStop::StdoutStopped,
     };
     // Either way the sender is gone by now, so the printer has drained.
     // Awaiting it before writing anything else keeps the closing line last.
@@ -1304,48 +1408,59 @@ async fn run_streamed(
     // Ctrl-C now stops the fleet as well as the stream. Closing the channel
     // signals nothing to the far side, so for a long time this printed a
     // `cancelled` summary over commands that ran on to completion.
-    if streamed.is_none() {
+    if !matches!(streamed, StreamStop::Completed(_)) {
         cancel_remote_payloads(transport, hosts, options).await;
     }
 
-    let (summary, code) = if let Some(result) = streamed {
-        let results = match result {
-            Ok(results) => results,
-            // A preflight refusal (the render, the stdin payload) stops the
-            // fan-out before any host starts. Without a pick nothing has been
-            // written yet and the refusal answers as everywhere else; after a
-            // pick's `placement` the stream has begun, so it closes as every
-            // stream does, with one failed `summary` that carries the
-            // refusal's sentence and class, and the sentence also
-            // goes to stderr for a person.
-            Err(error) if placed => {
-                let error = CliError::from(error);
-                let summary = Summary {
-                    total: hosts.len(),
-                    ..Summary::default()
-                };
-                let refusal = StreamRefusal {
-                    error: error.message.clone(),
-                    code: error.code,
-                    host: error.host.clone(),
-                    retryable: error.retryable,
-                };
-                output::stream_event(&StreamEvent::refused_summary(summary, refusal));
-                eprintln!("spacedeck: {}", error.message);
-                return Ok(error.exit);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let summary = Summary::of(&results);
-        (summary, summary.exit_code())
-    } else {
-        let summary = Summary {
-            total: hosts.len(),
-            cancelled: hosts.len(),
-            ..Summary::default()
-        };
-        output::stream_event(&StreamEvent::summary(summary));
-        (summary, ExitCode::Cancelled)
+    let (summary, code) = match streamed {
+        StreamStop::Completed(result) => {
+            let results = match result {
+                Ok(results) => results,
+                // A preflight refusal (the render, the stdin payload) stops the
+                // fan-out before any host starts. Without a pick nothing has been
+                // written yet and the refusal answers as everywhere else; after a
+                // pick's `placement` the stream has begun, so it closes as every
+                // stream does, with one failed `summary` that carries the
+                // refusal's sentence and class, and the sentence also
+                // goes to stderr for a person.
+                Err(error) if placed => {
+                    let error = CliError::from(error);
+                    let summary = Summary {
+                        total: hosts.len(),
+                        ..Summary::default()
+                    };
+                    let refusal = StreamRefusal {
+                        error: error.message.clone(),
+                        code: error.code,
+                        host: error.host.clone(),
+                        retryable: error.retryable,
+                    };
+                    output::stream_event(&StreamEvent::refused_summary(summary, refusal));
+                    errln!("spacedeck: {}", error.message);
+                    return Ok(error.exit);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let summary = Summary::of(&results);
+            (summary, summary.exit_code())
+        }
+        StreamStop::Interrupted => {
+            let summary = Summary {
+                total: hosts.len(),
+                cancelled: hosts.len(),
+                ..Summary::default()
+            };
+            output::stream_event(&StreamEvent::summary(summary));
+            (summary, ExitCode::Cancelled)
+        }
+        StreamStop::StdoutStopped => {
+            let summary = Summary {
+                total: hosts.len(),
+                cancelled: hosts.len(),
+                ..Summary::default()
+            };
+            (summary, ExitCode::Success)
+        }
     };
     // This branch returned before reaching the audit call below, so a
     // `run --stream` left no record while the same command without the flag
@@ -1376,7 +1491,7 @@ async fn run_collected(
     // table says 4, and left the fleet running whatever it had started.
     let finished = tokio::select! {
         result = exec::run(transport, &hosts, script, wire, options) => Some(result),
-        _ = signal::ctrl_c() => None,
+        () = wait_for_cli_signal(true) => None,
     };
     let Some(result) = finished else {
         cancel_remote_payloads(transport, &hosts, options).await;
@@ -1444,7 +1559,7 @@ fn note_trailing_spacedeck_flags(command: &[String]) {
     };
     for word in rest {
         if matches!(word.as_str(), "--plan" | "--json" | "--stream") {
-            eprintln!(
+            errln!(
                 "note: {word} after the command word {first:?} is part of the remote command; \
                  to make it spacedeck's, put it before the command"
             );
@@ -1458,9 +1573,9 @@ fn note_trailing_spacedeck_flags(command: &[String]) {
 /// fleet-sized host list.
 fn cmd_run_cancel_note(killed: usize, total: usize) {
     if killed == total {
-        eprintln!("cancelled: the remote process was stopped on {killed} host(s)");
+        errln!("cancelled: the remote process was stopped on {killed} host(s)");
     } else {
-        eprintln!(
+        errln!(
             "cancelled: the remote process was stopped on {killed} of {total} host(s); \
              on the rest it could not be confirmed — `spacedeck run <set> \
              'pgrep -a <program>'` says what is still there"
@@ -1713,7 +1828,7 @@ async fn gpus_idle(
 /// is worse than one that is missing.
 fn note_skipped_lines(skipped: usize, path: &Path) {
     if skipped > 0 {
-        eprintln!(
+        errln!(
             "note: {skipped} unreadable line(s) in {} were skipped; \
              the totals below are short by that much",
             path.display()
@@ -1849,6 +1964,9 @@ async fn watch_status(
             swept = tick => swept,
             _ = &mut interrupted => break,
         };
+        if stdio::stdout_stopped() {
+            return Ok(ExitCode::Success);
+        }
 
         // Summarize the full sweep, not filtered rows, so counts agree with the
         // exit code and retain unreachable hosts.
@@ -2012,7 +2130,7 @@ fn note_waiting(cli: &Cli, results: &[HostResult]) {
             .filter(|r| r.status != HostStatus::Ok)
             .map(|r| r.host.as_str())
             .collect();
-        eprintln!("waiting for {}", down.join(", "));
+        errln!("waiting for {}", down.join(", "));
     }
 }
 
@@ -2209,7 +2327,7 @@ async fn plans_revoke(cli: &Cli, store: PlanStore, token: &str) -> Result<ExitCo
             "revoked": true,
         }));
     } else {
-        println!("revoked {token}");
+        outln!("revoked {token}");
     }
     Ok(ExitCode::Success)
 }
@@ -2217,7 +2335,9 @@ async fn plans_revoke(cli: &Cli, store: PlanStore, token: &str) -> Result<ExitCo
 async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, CliError> {
     match sub {
         ConfigCommand::TokenMigrationPlan(args) => migration_cmds::run(cli, args).await,
-        ConfigCommand::Check { no_probe } => config_check(cli, *no_probe).await,
+        ConfigCommand::Check { no_probe, on, set } => {
+            config_check(cli, *no_probe, set.as_deref().or(on.as_deref())).await
+        }
         ConfigCommand::Sets => config_sets(cli),
         ConfigCommand::Profiles => config_profiles(cli),
         ConfigCommand::Hosts { on, set } => config_hosts(cli, on, set.as_deref()),
@@ -2229,17 +2349,15 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, CliError
 }
 
 /// `spacedeck config check`.
-async fn config_check(cli: &Cli, no_probe: bool) -> Result<ExitCode, CliError> {
+async fn config_check(cli: &Cli, no_probe: bool, on: Option<&str>) -> Result<ExitCode, CliError> {
     let (config, inventory) = load(cli)?;
     let probed = if no_probe {
         Vec::new()
     } else {
-        let hosts: Vec<spacedeck::Host> = inventory
-            .hosts()
-            .iter()
-            .filter(|h| !h.is_no_exec())
-            .cloned()
-            .collect();
+        let hosts = match on {
+            Some(expression) => resolved_hosts(cli, expression, &inventory, &config, Usage::Exec)?,
+            None => hostset::default_exec_hosts(&inventory, &config.limits)?,
+        };
         let transport = transport(&config, false);
         capability::probe_all(&transport, &hosts, config.defaults.max_concurrent).await
     };
@@ -2296,7 +2414,7 @@ fn config_init(cli: &Cli, ssh_config: Option<&Path>, write: bool) -> Result<Exit
         // following the first paragraph of `docs/automation.md` — "every
         // command takes `--json`, and there are exactly two shapes" —
         // got a parse error from the one command it would run first.
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -2317,13 +2435,14 @@ fn config_init(cli: &Cli, ssh_config: Option<&Path>, write: bool) -> Result<Exit
     match &written {
         // The path is the completed write's answer; the import counts
         // below are advisory narration.
-        Some(path) => println!("spacedeck: wrote {}", path.display()),
-        None => print!("{}", proposal.rendered),
+        Some(path) => outln!("spacedeck: wrote {}", path.display()),
+        None => out!("{}", proposal.rendered),
     }
-    eprintln!(
+    errln!(
         "spacedeck: proposed {} host(s); {} entry/entries were left commented out \
          because an uncurated import would put them inside @all",
-        proposal.accepted, proposal.skipped
+        proposal.accepted,
+        proposal.skipped
     );
     Ok(ExitCode::Success)
 }
@@ -2335,7 +2454,7 @@ fn config_profiles(cli: &Cli) -> Result<ExitCode, CliError> {
         // The envelope every other `config` listing answers with. Bare
         // names under `--json` were not JSON, and no profiles at all
         // was zero bytes — which a parser reads as an error.
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -2347,7 +2466,7 @@ fn config_profiles(cli: &Cli) -> Result<ExitCode, CliError> {
         return Ok(ExitCode::Success);
     }
     for name in config.sync.keys() {
-        println!("{name}");
+        outln!("{name}");
     }
     Ok(ExitCode::Success)
 }
@@ -2370,13 +2489,13 @@ fn config_print(cli: &Cli) -> Result<ExitCode, CliError> {
             "config": serde_json::to_value(&config)
                 .map_err(|e| format!("could not render the configuration: {e}"))?,
         });
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&body)
                 .map_err(|e| format!("could not render the configuration: {e}"))?
         );
     } else {
-        print!("{text}");
+        out!("{text}");
     }
     Ok(ExitCode::Success)
 }
@@ -2596,7 +2715,7 @@ async fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> 
         .await??;
     let removed: usize = files.iter().map(|(_, _, r)| r.removed).sum();
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -2657,14 +2776,14 @@ fn prune_stores(older_than_ms: u64, now_ms: u64, dry_run: bool) -> Result<Vec<Pr
 /// would be removed.
 fn print_prune(args: &HistoryArgs, window: Duration, files: &[PrunedFile], removed: usize) {
     for (name, path, report) in files {
-        println!(
+        outln!(
             "{name:<7} {:>6} to remove, {:>6} kept  {}",
             report.removed,
             report.kept,
             path.display()
         );
         if report.unreadable > 0 {
-            eprintln!(
+            errln!(
                 "spacedeck: {} line(s) in {} could not be read and were kept; a line this \
                  release cannot parse may be one a newer release writes",
                 report.unreadable,
@@ -2676,9 +2795,9 @@ fn print_prune(args: &HistoryArgs, window: Duration, files: &[PrunedFile], remov
     // is the only thing between a dry run and `--yes`.
     let span = spoken_span(window);
     if args.yes {
-        println!("removed {removed} record(s) older than {span}");
+        outln!("removed {removed} record(s) older than {span}");
     } else {
-        println!("nothing was deleted: {removed} record(s) older than {span} would be. Add --yes.");
+        outln!("nothing was deleted: {removed} record(s) older than {span} would be. Add --yes.");
     }
 }
 
@@ -2864,7 +2983,7 @@ async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError
     let entries = read.entries;
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -2913,7 +3032,7 @@ fn print_history(log: &Path, entries: &[AuditEntry]) {
     if entries.is_empty() {
         // A sentence rather than silence: an empty table and a filter that
         // matched nothing look identical, and the second is the likely one.
-        println!("no matching history in {}", log.display());
+        outln!("no matching history in {}", log.display());
         return;
     }
     for entry in entries {
@@ -2922,7 +3041,7 @@ fn print_history(log: &Path, entries: &[AuditEntry]) {
             .replay_of
             .as_deref()
             .map_or_else(String::new, |of| format!(" (replay of {of})"));
-        println!(
+        outln!(
             "{:<18} {}  {:<8} {:<14} {}{plan}{replay}",
             if entry.id.is_empty() { "-" } else { &entry.id },
             entry.at,
@@ -2975,7 +3094,7 @@ async fn cmd_usage(cli: &Cli, args: &UsageArgs) -> Result<ExitCode, CliError> {
         .await??;
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -2994,12 +3113,12 @@ async fn cmd_usage(cli: &Cli, args: &UsageArgs) -> Result<ExitCode, CliError> {
     }
 
     if !enabled {
-        println!(
+        outln!(
             "usage counting is off. To count which verbs are used, add to the configuration:\n    [usage]\n    enabled = true\n"
         );
     }
     if tally.total == 0 {
-        println!(
+        outln!(
             "no verbs counted since {} in {}",
             tally.since,
             counter.path().display()
@@ -3010,14 +3129,14 @@ async fn cmd_usage(cli: &Cli, args: &UsageArgs) -> Result<ExitCode, CliError> {
     // reader wants, and a person wants the ranking.
     let mut verbs: Vec<(&String, &VerbCount)> = tally.verbs.iter().collect();
     verbs.sort_by(|a, b| b.1.total.cmp(&a.1.total).then_with(|| a.0.cmp(b.0)));
-    println!("{:<18} {:>6}  {:<10}  FACES", "VERB", "USES", "LAST");
+    outln!("{:<18} {:>6}  {:<10}  FACES", "VERB", "USES", "LAST");
     for (verb, count) in verbs {
         let faces: Vec<String> = count
             .by_face
             .iter()
             .map(|(face, n)| format!("{face} {n}"))
             .collect();
-        println!(
+        outln!(
             "{verb:<18} {:>6}  {:<10}  {}",
             count.total,
             count.last,
@@ -3029,7 +3148,7 @@ async fn cmd_usage(cli: &Cli, args: &UsageArgs) -> Result<ExitCode, CliError> {
     } else {
         String::new()
     };
-    println!(
+    outln!(
         "
 {} use(s) since {} in {}{skipped}. `rm` the file to forget them.",
         tally.total,
@@ -3044,7 +3163,7 @@ pub(super) fn record(entry: &AuditEntry) {
         return;
     };
     if let Err(e) = log.append(entry) {
-        eprintln!("spacedeck: could not write the audit record: {e}");
+        errln!("spacedeck: could not write the audit record: {e}");
     }
 }
 
@@ -3061,8 +3180,8 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool, asi
             serde_json::to_string(&body)
         });
         match text {
-            Ok(text) => println!("{text}"),
-            Err(e) => eprintln!("spacedeck: could not serialise the result: {e}"),
+            Ok(text) => outln!("{text}"),
+            Err(e) => errln!("spacedeck: could not serialise the result: {e}"),
         }
     } else {
         output::human(&results, no_fold);

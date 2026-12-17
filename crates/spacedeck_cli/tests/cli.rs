@@ -2411,20 +2411,288 @@ fn a_maximum_wait_cannot_become_an_unrepresentable_deadline() {
 /// a fault in the fleet rather than in its own pipeline.
 #[test]
 fn a_closed_pipe_is_not_a_panic() {
-    let program = format!(
-        "{} --json config hosts --on @all | head -1",
-        env!("CARGO_BIN_EXE_spacedeck")
-    );
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(&program)
+    use std::io;
+
+    let cases: &[&[&str]] = &[
+        &["--json", "config", "hosts", "--on", "@all"],
+        &["config", "hosts", "--on", "@all"],
+        &["completions", "fish"],
+        &["schema"],
+    ];
+    for args in cases {
+        let (out_r, out_w) = io::pipe().expect("stdout pipe");
+        drop(out_r);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+        private_env().apply(&mut cmd);
+        let out = cmd
+            .args(*args)
+            .env("SPACEDECK_CONFIG", config_path())
+            .env("XDG_STATE_HOME", state_dir())
+            .stdout(Stdio::from(out_w))
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run with closed stdout");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!error.contains("panicked"), "{args:?}: {error}");
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    }
+
+    let (err_r, err_w) = io::pipe().expect("stderr pipe");
+    drop(err_r);
+    let mut err_cmd = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+    private_env().apply(&mut err_cmd);
+    let err_status = err_cmd
+        .args(["run", "nonexistent-host", "--", "true"])
         .env("SPACEDECK_CONFIG", config_path())
         .env("XDG_STATE_HOME", state_dir())
-        .output()
-        .expect("failed to run the pipeline");
-    let error = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(!error.contains("panicked"), "{error}");
-    assert!(!stdout(&out).is_empty(), "the first line still arrived");
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err_w))
+        .status()
+        .expect("run with closed stderr");
+    assert_eq!(err_status.code(), Some(2), "closed stderr: {err_status:?}");
+
+    #[cfg(unix)]
+    if Path::new("/dev/full").exists() {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let mut full_cmd = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+        private_env().apply(&mut full_cmd);
+        let full_out = full_cmd
+            .arg("schema")
+            .env("SPACEDECK_CONFIG", config_path())
+            .env("XDG_STATE_HOME", state_dir())
+            .stdout(Stdio::from(full))
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run with /dev/full stdout");
+        let stderr = String::from_utf8_lossy(&full_out.stderr);
+        assert!(!stderr.contains("panicked"), "/dev/full: {stderr}");
+        assert_eq!(
+            full_out.status.code(),
+            Some(3),
+            "/dev/full must fail non-zero without panicking: {full_out:?} stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("could not write to stdout"),
+            "/dev/full stderr: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn write_early_close_proxy_fixture(scratch: &ScratchDir) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = scratch.path().join("home");
+    let ssh_dir = home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    let script = scratch.path().join("close_stdin.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nexec 0<&-\nprintf 'SSH-2.0-OpenSSH_9.6\\r\\n'\nprintf 'early-close-diag\\n' >&2\nsleep 0.2\n",
+    )
+    .expect("write script");
+    fs::set_permissions(&script, Permissions::from_mode(0o755)).expect("chmod script");
+    fs::write(
+        ssh_dir.join("config"),
+        format!(
+            "Host boom\n    HostName 127.0.0.1\n    User nobody\n    ProxyCommand {}\n",
+            script.display()
+        ),
+    )
+    .expect("write ssh config");
+    let cfg = scratch.path().join("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "[ssh]\nproxy_commands = [{:?}]\n\n[hosts.boom]\naddr = \"boom\"\n",
+            script.display().to_string()
+        ),
+    )
+    .expect("write spacedeck config");
+    let state = scratch.path().join("state");
+    fs::create_dir_all(&state).expect("create state");
+    (home, cfg, state)
+}
+
+#[cfg(unix)]
+#[test]
+fn proxy_command_closing_stdin_early_reports_failure_instead_of_sigpipe() {
+    let scratch = ScratchDir::new("sigpipe-cli");
+    let (home, cfg, state) = write_early_close_proxy_fixture(&scratch);
+    for _ in 0..3 {
+        let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+            .args(["--json", "run", "boom", "--", "true"])
+            .env("HOME", &home)
+            .env("SPACEDECK_CONFIG", &cfg)
+            .env("XDG_STATE_HOME", &state)
+            .output()
+            .expect("run spacedeck");
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "expected exit 3 (not SIGPIPE termination); status={:?} stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid JSON envelope");
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["summary"]["unreachable"], 1, "{body}");
+        let err = body["results"][0]["error"].as_str().unwrap_or("");
+        assert!(err.contains("early-close-diag"), "{body}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_survives_proxy_command_closing_stdin_early() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+
+    let scratch = ScratchDir::new("sigpipe-mcp");
+    let (home, cfg, state) = write_early_close_proxy_fixture(&scratch);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .args(["mcp", "--stdio"])
+        .env("HOME", &home)
+        .env("SPACEDECK_CONFIG", &cfg)
+        .env("XDG_STATE_HOME", &state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spacedeck mcp");
+    let watchdog = Watchdog::arm(child.id(), time::Duration::from_secs(15));
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let mut stdout_reader = BufReader::new(child.stdout.take().expect("mcp stdout"));
+    let mut call = |stdin: &mut process::ChildStdin, msg: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{msg}").expect("write mcp message");
+        stdin.flush().expect("flush mcp message");
+        let mut line = String::new();
+        let n = stdout_reader.read_line(&mut line).expect("read mcp line");
+        assert!(n > 0, "MCP server closed stdout unexpectedly");
+        serde_json::from_str(&line).expect("jsonrpc line")
+    };
+
+    let init_reply = call(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "sigpipe-test", "version": "1" }
+            }
+        }),
+    );
+    assert_eq!(init_reply["id"], 1, "{init_reply}");
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .expect("write initialized");
+
+    let run_reply = call(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "run", "arguments": { "hosts": "boom", "command": ["true"] } }
+        }),
+    );
+    assert_eq!(run_reply["id"], 2, "{run_reply}");
+    let run_sc = &run_reply["result"]["structuredContent"];
+    assert_eq!(run_sc["ok"], false, "{run_reply}");
+    assert_eq!(run_sc["summary"]["unreachable"], 1, "{run_reply}");
+    assert!(
+        run_sc["folded"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("early-close-diag"),
+        "{run_reply}"
+    );
+
+    let doctor_reply = call(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "doctor", "arguments": { "probe": false } }
+        }),
+    );
+    assert_eq!(doctor_reply["id"], 3, "{doctor_reply}");
+    assert_ne!(doctor_reply["result"]["isError"], true, "{doctor_reply}");
+    assert_eq!(
+        doctor_reply["result"]["structuredContent"]["summary"]["fail"], 0,
+        "{doctor_reply}"
+    );
+
+    drop(stdin);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("mcp stderr")
+        .read_to_string(&mut stderr)
+        .expect("read mcp stderr");
+    let status = watchdog.disarm_and_wait(&mut child);
+    assert!(
+        status.success(),
+        "mcp must exit cleanly on EOF, not SIGPIPE; status={status:?} stderr={stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watch_stops_when_its_stdout_pipe_closes() {
+    use std::io::Read as _;
+
+    let scratch = ScratchDir::new("watch-pipe-close");
+    let cfg = scratch.path().join("config.toml");
+    fs::write(
+        &cfg,
+        "[defaults]\nconnect_timeout = \"1s\"\n\n[hosts.closed-loop]\naddr = \"127.0.0.1:1\"\n",
+    )
+    .expect("write watch config");
+    let state = scratch.path().join("state");
+    fs::create_dir_all(&state).expect("create state");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+    private_env().apply(&mut cmd);
+    let mut child = cmd
+        .env("SPACEDECK_CONFIG", &cfg)
+        .env("XDG_STATE_HOME", &state)
+        .args([
+            "--json",
+            "status",
+            "--on",
+            "closed-loop",
+            "--watch",
+            "--interval",
+            "100ms",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn watch");
+    let watchdog = Watchdog::arm(child.id(), time::Duration::from_secs(15));
+    let mut reader = child.stdout.take().expect("stdout");
+    let mut byte = [0u8; 1];
+    reader.read_exact(&mut byte).expect("first byte from watch");
+    drop(reader);
+
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    let status = watchdog.disarm_and_wait(&mut child);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(status.code(), Some(0), "status={status:?} stderr={stderr}");
 }
 
 /// A watch ends one way, and the CLI spec's table calls that exit 4.
@@ -4490,4 +4758,611 @@ fn serve_announces_its_address_and_stops_cleanly_on_sigterm() {
     );
     assert!(stderr.contains("every API request needs"), "{stderr}");
     assert!(!stderr.contains("SERVE-SECRET-VALUE"), "{stderr}");
+}
+
+fn doctor_run(home: &Path, config: &Path, args: &[&str]) -> process::Output {
+    Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", home)
+        .env("SPACEDECK_CONFIG", config)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env_remove("SSH_AUTH_SOCK")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn config_check_and_doctor_preflight_proxy_commands_and_certificates() {
+    let find_check = |body: &serde_json::Value, name: &str| -> serde_json::Value {
+        body["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("missing check {name:?} in {body}"))
+            .clone()
+    };
+
+    let home = scratch("proxy-preflight");
+    let ssh = home.join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let proxy = env::current_exe().unwrap();
+    let missing_proxy = home.join("no-such-proxy");
+    let missing_cert = home.join("missing-cert.pub");
+    fs::write(
+        ssh.join("config"),
+        format!(
+            "Host gw\n  HostName gw.internal\n  ProxyCommand \"{}\" %h %p\n  CertificateFile \"{}\"\n",
+            proxy.display(),
+            missing_cert.display(),
+        ),
+    )
+    .unwrap();
+
+    let config = home.join("config.toml");
+    fs::write(&config, "[hosts.gw]\naddr = \"gw\"\n").unwrap();
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["verdict"], "warn");
+    let gw = find_check(&body, "ssh gw");
+    assert_eq!(gw["verdict"], "warn");
+    assert!(gw["detail"].as_str().unwrap().contains("proxy_commands"));
+
+    fs::write(
+        &config,
+        format!(
+            "[ssh]\nproxy_commands = [{}]\n[hosts.gw]\naddr = \"gw\"\n",
+            toml::Value::String(missing_proxy.to_string_lossy().into_owned()),
+        ),
+    )
+    .unwrap();
+    let no_probe = json_body(&doctor_run(
+        &home,
+        &config,
+        &["--json", "doctor", "--no-probe"],
+    ));
+    let proxy_check = find_check(&no_probe, "ssh proxy");
+    assert_eq!(proxy_check["verdict"], "warn");
+    assert!(
+        proxy_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not found")
+    );
+
+    fs::write(
+        &config,
+        format!(
+            "[ssh]\nproxy_commands = [{}]\n[hosts.local]\nlocal = true\n[hosts.gw]\naddr = \"gw\"\n",
+            toml::Value::String(proxy.to_string_lossy().into_owned()),
+        ),
+    )
+    .unwrap();
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(find_check(&body, "ssh proxy")["verdict"], "ok");
+    let gw = find_check(&body, "ssh gw");
+    assert_eq!(gw["verdict"], "warn");
+    assert!(gw["detail"].as_str().unwrap().contains("does not exist"));
+
+    let no_probe = json_body(&doctor_run(
+        &home,
+        &config,
+        &["--json", "doctor", "--no-probe"],
+    ));
+    let cert_check = find_check(&no_probe, "ssh cert");
+    assert_eq!(cert_check["verdict"], "warn");
+    assert!(cert_check["detail"].as_str().unwrap().contains("gw:"));
+}
+
+#[test]
+fn doctor_on_scopes_ssh_certificate_checks_and_fails_fast_on_unknown_host() {
+    let home = scratch("doctor-on-cert-scope");
+    let ssh = home.join(".ssh");
+    fs::create_dir_all(&ssh).unwrap();
+    let proxy = env::current_exe().unwrap();
+    let missing_cert = home.join("missing-cert.pub");
+    fs::write(
+        ssh.join("config"),
+        format!(
+            "Host gw\n  HostName gw.internal\n  ProxyCommand \"{}\" %h %p\n  CertificateFile \"{}\"\n",
+            proxy.display(),
+            missing_cert.display(),
+        ),
+    )
+    .unwrap();
+    let config = home.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[ssh]\nproxy_commands = [{}]\n[hosts.local]\nlocal = true\n[hosts.gw]\naddr = \"gw\"\n",
+            toml::Value::String(proxy.to_string_lossy().into_owned()),
+        ),
+    )
+    .unwrap();
+
+    let local_doctor = json_body(&doctor_run(
+        &home,
+        &config,
+        &["--json", "doctor", "--on", "local"],
+    ));
+    let local_checks = local_doctor["checks"].as_array().unwrap();
+    assert!(
+        local_checks
+            .iter()
+            .any(|check| check["name"] == "host local"),
+        "{local_doctor}"
+    );
+    assert!(
+        local_checks.iter().all(|check| check["name"] != "ssh cert"),
+        "{local_doctor}"
+    );
+
+    let bogus = doctor_run(
+        &home,
+        &config,
+        &["--json", "doctor", "--on", "no-such-host"],
+    );
+    assert_eq!(bogus.status.code(), Some(2), "{bogus:?}");
+}
+
+#[test]
+fn default_doctor_and_config_check_enforce_max_hosts_per_op() {
+    let home = scratch("default-diag-cap");
+    let config = home.join("config.toml");
+    fs::write(
+        &config,
+        "[limits]\nmax_hosts_per_op = 1\n\
+         [hosts.a]\nlocal = true\n\
+         [hosts.b]\nlocal = true\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["--json", "doctor"][..],
+        &["--json", "config", "check"][..],
+    ] {
+        let out = doctor_run(&home, &config, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let body = json_body(&out);
+        assert_eq!(body["code"], "too_many_hosts", "{args:?}: {body}");
+    }
+}
+
+#[test]
+fn mcp_stdio_keeps_stdout_clean_under_json_and_exits_on_broken_stdout() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let home = scratch("mcp-stdio-pipe");
+    let config = home.join("config.toml");
+    fs::write(&config, "[hosts.local]\nlocal = true\n").unwrap();
+
+    let eof_out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .args(["--json", "--config"])
+        .arg(&config)
+        .args(["mcp", "--stdio"])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        eof_out.stdout.is_empty(),
+        "mcp --stdio must never emit a CLI JSON envelope on stdout: {:?}",
+        String::from_utf8_lossy(&eof_out.stdout)
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .args(["--config"])
+        .arg(&config)
+        .args(["mcp", "--stdio"])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "pipe-test", "version": "1"}
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut init_line = String::new();
+    let read = reader.read_line(&mut init_line).unwrap();
+    assert!(read > 0, "expected initialize response");
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    drop(reader);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ping_id = 2u64;
+    let status = loop {
+        let _ = writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": ping_id,
+                "method": "ping"
+            })
+        );
+        let _ = stdin.flush();
+        ping_id += 1;
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("mcp --stdio hung after stdout closed while stdin remained open");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    drop(stdin);
+    assert_eq!(
+        status.code(),
+        Some(3),
+        "mcp --stdio should exit 3 (not die by SIGPIPE or panic) after stdout write failure, got {status:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn mcp_startup_failure_writes_stderr_only() {
+    let home = scratch("mcp-startup-stderr");
+    let missing = home.join("missing-config.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .args(["--config"])
+        .arg(&missing)
+        .args(["mcp", "--stdio"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "mcp startup error must never write to protocol stdout, got: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        !output.stderr.is_empty(),
+        "mcp startup error should be reported on stderr"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_exits_cleanly_on_sigterm() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let home = scratch("mcp-stdio-sigterm");
+    let config = home.join("config.toml");
+    fs::write(&config, "[hosts.local]\nlocal = true\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .args(["--config"])
+        .arg(&config)
+        .args(["mcp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.contains("\"result\""), "expected init result: {line}");
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping"
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut ping_line = String::new();
+    stdout.read_line(&mut ping_line).unwrap();
+    assert!(
+        ping_line.contains("\"id\":2"),
+        "expected ping response before SIGTERM: {ping_line}"
+    );
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success(), "kill -TERM failed: {kill_status}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mcp --stdio did not shut down cleanly after SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    drop(stdin);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "mcp --stdio should exit 0 after graceful SIGTERM shutdown, got {status:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_exits_promptly_on_sigterm_with_full_stdout_pipe() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let home = scratch("mcp-stdio-full-stdout");
+    let config = home.join("config.toml");
+    fs::write(&config, "[hosts.local]\nlocal = true\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .args(["--config"])
+        .arg(&config)
+        .args(["mcp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.contains("\"result\""), "{line}");
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+    )
+    .unwrap();
+    for id in 2..=60 {
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/list"
+            })
+        )
+        .unwrap();
+    }
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(300));
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mcp --stdio hung on SIGTERM with unread full stdout pipe"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    drop(stdin);
+    drop(stdout);
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+fn assert_cli_signal_reaps_proxy_descendants(signal: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let home = scratch(&format!("cli-signal-proxy-{signal}"));
+    let ssh_dir = home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    let pids_file = home.join("pids.txt");
+    let proxy_script = home.join("slow-proxy.sh");
+    fs::write(
+        &proxy_script,
+        format!(
+            "#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{}.tmp\"\nmv \"{}.tmp\" \"{}\"\nwait\n",
+            pids_file.display(),
+            pids_file.display(),
+            pids_file.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&proxy_script, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        ssh_dir.join("config"),
+        format!(
+            "Host slow\n  HostName 127.0.0.1\n  Port 22\n  ProxyCommand {}\n",
+            proxy_script.display()
+        ),
+    )
+    .unwrap();
+    let config = home.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[ssh]\nproxy_commands = [{:?}]\n\n[hosts.slow]\naddr = \"slow\"\n",
+            proxy_script.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .args(["--config"])
+        .arg(&config)
+        .args(["ping", "--on", "slow"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let wait_pids = Instant::now() + Duration::from_secs(5);
+    while !pids_file.exists() {
+        assert!(Instant::now() < wait_pids, "proxy did not start ({signal})");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let pids: Vec<String> = fs::read_to_string(&pids_file)
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pids.len(), 2, "expected leader and grandchild: {pids:?}");
+    assert!(
+        Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "did not exit after {signal}");
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(status.code(), Some(4), "signal {signal}: {status:?}");
+
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    for pid in &pids {
+        let mut gone = false;
+        while Instant::now() < reap_deadline {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(gone, "proxy process {pid} survived {signal}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_sigterm_and_sigint_stop_and_reap_proxy_command_descendants() {
+    for signal in ["-TERM", "-INT"] {
+        assert_cli_signal_reaps_proxy_descendants(signal);
+    }
 }

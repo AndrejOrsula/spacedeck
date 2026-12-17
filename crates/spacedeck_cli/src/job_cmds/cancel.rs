@@ -206,7 +206,7 @@ fn print_cancel_plan(
     // `--plan` on every mutating verb, which `cancel` did not have — stopping
     // fifty jobs is exactly the sort of thing worth reading back before doing.
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "schema": contract::SCHEMA,
@@ -226,22 +226,22 @@ fn print_cancel_plan(
             })
         );
     } else {
-        println!(
+        outln!(
             "would cancel {} job(s) for {}, {}s grace:",
             targets.len(),
             selector_description(args, named),
             args.grace
         );
         for (host, id) in targets {
-            println!("  {id}  {}", host.name);
+            outln!("  {id}  {}", host.name);
         }
         if !unanswered.is_empty() {
-            println!(
+            outln!(
                 "could not ask {} host(s), where jobs it names may also be running:",
                 unanswered.len()
             );
             for u in unanswered {
-                println!("  {}: {}", u.host, u.error);
+                outln!("  {}: {}", u.host, u.error);
             }
         }
     }
@@ -342,27 +342,29 @@ fn cancel_result_row(result: &CancelResult) -> serde_json::Value {
 fn print_cancel_results(cli: &crate::Cli, results: &[CancelResult], unanswered: &[UnansweredHost]) {
     if cli.json {
         for result in results {
-            println!("{}", cancel_result_row(result));
+            outln!("{}", cancel_result_row(result));
         }
         for u in unanswered {
-            println!("{}", unanswered_cancel_row(u));
+            outln!("{}", unanswered_cancel_row(u));
         }
     } else {
         for result in results {
             let (word, explanation) = result.describe();
             if let Some(error) = &result.error {
-                println!(
+                outln!(
                     "{} on {}: {word} — {explanation}: {error}",
-                    result.id, result.host
+                    result.id,
+                    result.host
                 );
             } else {
-                println!("{} on {}: {word} — {explanation}", result.id, result.host);
+                outln!("{} on {}: {word} — {explanation}", result.id, result.host);
             }
         }
         for u in unanswered {
-            println!(
+            outln!(
                 "{}: {UNANSWERED_WORD} — {UNANSWERED_EXPLANATION}: {}",
-                u.host, u.error
+                u.host,
+                u.error
             );
         }
     }
@@ -486,12 +488,12 @@ async fn resolve_cancel_targets<'h>(
             .map(|h| h.name.as_str())
             .collect();
         if !shared.is_empty() {
-            eprintln!(
+            errln!(
                 "warning: --all-mine assumes the job tree is under your own $HOME, and these \
                  hosts have a configured state_root that another account could share: {}",
                 shared.join(", ")
             );
-            eprintln!("         name the manifest or the gang instead if that is a shared path.");
+            errln!("         name the manifest or the gang instead if that is a shared path.");
         }
     }
 
