@@ -16,7 +16,9 @@ use crate::inventory::Limits;
 use crate::inventory::Reservation;
 #[cfg(unix)]
 use crate::inventory::Weekday;
-use crate::job::{JobId, JobObservation, JobStatus, PollReport};
+#[cfg(target_os = "linux")]
+use crate::job::PollReport;
+use crate::job::{JobId, JobObservation, JobStatus};
 use crate::jobs::{JobClient, JobClientError, SubmitRequest};
 #[cfg(target_os = "linux")]
 use crate::launch::PollScope;
@@ -25,13 +27,15 @@ use crate::manifest::RenderedCommand;
 use crate::manifest::{Manifest, PlannedJob, Window};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::ring;
+#[cfg(target_os = "linux")]
+use crate::schedule::Recorder;
 use crate::schedule::model::{DrainOptions, DrainReport, JobOutcome, Release};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::prepare;
 use crate::schedule::state::{DrainState, EarlierJob};
 use crate::schedule::{
-    DrainObserver, MatrixAdmission, RELEASE_POLLS_BEFORE_HOLDING, Recorder, SilentObserver,
-    drain_loop, placement,
+    DrainObserver, MatrixAdmission, RELEASE_POLLS_BEFORE_HOLDING, SilentObserver, drain_loop,
+    placement,
 };
 #[cfg(unix)]
 use crate::telemetry::Sampler;
@@ -645,6 +649,7 @@ impl Transport for Slow {
 /// A local job client whose later polls report an explicit per-job
 /// liveness diagnostic. The first poll remains genuine, giving the
 /// scheduler an attributable status to preserve.
+#[cfg(target_os = "linux")]
 struct TerminalDiagnosticPolls {
     inner: LocalTransport,
     diagnostic_polls: atomic::AtomicUsize,
@@ -655,6 +660,7 @@ struct TerminalDiagnosticPolls {
     last_attributable_status: Mutex<Option<JobStatus>>,
 }
 
+#[cfg(target_os = "linux")]
 impl Transport for TerminalDiagnosticPolls {
     fn exec<'a>(
         &'a self,

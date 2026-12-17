@@ -4,6 +4,7 @@
 use crate::inventory::Host;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::inventory::Limits;
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::jobs::JobClient;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::launch::PollScope;
@@ -19,7 +20,9 @@ use crate::run::RunPermitState;
 use crate::run::RunReleaseEvidence;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::ResumeError;
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::model::{JobOutcome, PreparedSubmission, SubmitOptions, SubmittedSubmission};
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::observer::{DrainObserver, SilentObserver};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::prepare;
@@ -27,6 +30,7 @@ use crate::schedule::prepare;
 use crate::schedule::resume;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::run_admission;
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::state::RunMatrixAdmission;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::submit;

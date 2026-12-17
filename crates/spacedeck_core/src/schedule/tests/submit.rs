@@ -10,6 +10,7 @@ use crate::env::CapturedEnvironment;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::gang::GangPlan;
 use crate::inventory::{Host, IdentityMismatch, Limits, LocalIdentity};
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::job::{JobId, JobStatus};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::jobs;
@@ -19,7 +20,9 @@ use crate::jobs::GangAcknowledgementSink;
 use crate::jobs::GangLaunchOptions;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::jobs::GangRankAcknowledgement;
-use crate::jobs::{JobClient, JobClientError, SubmitRequest};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::jobs::SubmitRequest;
+use crate::jobs::{JobClient, JobClientError};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::launch::PollScope;
 #[cfg(all(feature = "system", target_os = "linux"))]
@@ -37,9 +40,10 @@ use crate::run::{RunId, RunPermit, RunPermitState, RunReserveResult};
 use crate::schedule::error::{PrepareError, SubmitError};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::model::SubmittedCoordinated;
-use crate::schedule::model::{
-    JobOutcome, Prepared, PreparedSubmission, SubmitOptions, SubmittedSubmission,
-};
+#[cfg(all(feature = "system", target_os = "linux"))]
+use crate::schedule::model::{JobOutcome, SubmitOptions, SubmittedSubmission};
+use crate::schedule::model::{Prepared, PreparedSubmission};
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::schedule::observer::{DrainObserver, SilentObserver};
 use crate::schedule::placement::IdentityRefusal;
 #[cfg(all(feature = "system", target_os = "linux"))]

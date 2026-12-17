@@ -206,6 +206,10 @@ struct Api {
     token: Arc<String>,
     readonly_token: Arc<Option<String>>,
     /// Origins the operator declared for `/mcp`.
+    #[cfg_attr(
+        not(feature = "mcp-http"),
+        expect(dead_code, reason = "only the `/mcp` mount reads it")
+    )]
     mcp_origins: Arc<[McpOrigin]>,
     /// How many upgraded sockets are still waiting to prove who they are.
     ///

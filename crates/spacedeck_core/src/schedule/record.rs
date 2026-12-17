@@ -594,7 +594,7 @@ pub(super) fn gang_from_token_admission(
 
 /// Resolves the immutable candidate-host snapshot carried by a durable
 /// submission record.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) async fn submission_candidate_hosts(
     client: &JobClient<'_>,
     record: &SubmissionRecord,

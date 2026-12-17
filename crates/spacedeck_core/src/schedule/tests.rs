@@ -8,6 +8,7 @@ use crate::inventory::{Host, Inventory, Reservation, Weekday};
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::job::JobObservation;
 use crate::job::{JobId, JobStatus};
+#[cfg(all(feature = "system", target_os = "linux"))]
 use crate::jobs::JobClient;
 #[cfg(all(feature = "system", target_os = "linux"))]
 use crate::launch::PollScope;

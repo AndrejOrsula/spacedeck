@@ -4,6 +4,14 @@ See [CLI](docs/reference/cli.md), [configuration](docs/reference/configuration.m
 
 ## [Unreleased]
 
+### Security
+
+- Updated serde_json to 1.0.157 for a stack overflow on deeply nested input, unvalidated
+  `RawValue` map entries and a non-UTF-8 error message (RUSTSEC-2026-0650,
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0659), and p521 to 0.14.1 for a possible private-key
+  leak through its digest and prehash signing APIs (RUSTSEC-2026-0662). Replaced the
+  yanked ecdsa, pin-project-lite and serde releases.
+
 ### Added
 
 - Hosts behind an `~/.ssh/config` `ProxyCommand`, such as Teleport nodes reached through
