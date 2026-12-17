@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::{
-    Host, HostKeyPolicy, JumpSpec, KeyVerdict, KnownHostsAnswer, ResolutionCache,
-    SSH_INCLUDE_MAX_BYTES, SSH_INCLUDE_MAX_DEPTH, SshConfigError, SshConfigFile, SshTransport,
-    TransportError, UTF8_PENDING_MAX_BYTES, Utf8Forwarder, tokenize_line,
+    CertificateRefusal, Host, HostKeyPolicy, JumpSpec, KeyVerdict, KnownHostsAnswer,
+    ResolutionCache, SSH_INCLUDE_MAX_BYTES, SSH_INCLUDE_MAX_DEPTH, SshConfigError, SshConfigFile,
+    SshTransport, TransportError, UTF8_PENDING_MAX_BYTES, Utf8Forwarder, tokenize_line,
 };
 use crate::capability::{Capabilities, JobSupport};
 use crate::contract::Stream;
@@ -13,7 +13,7 @@ use crate::launch::LaunchSpec;
 use crate::render::{Script, WireCommand};
 use crate::session::Backend;
 use crate::transport::{Chunk, Transport};
-use crate::{capability, contract, exec, render, transport};
+use crate::{capability, contract, exec, paths, render, transport};
 use futures::future;
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV6};
@@ -27,8 +27,16 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::{task, time as tokio_time};
 
 #[cfg(unix)]
+#[path = "tests/certificate_loopback.rs"]
+mod certificate_loopback;
+#[path = "tests/host_ca.rs"]
+mod host_ca;
+#[cfg(unix)]
 #[path = "tests/loopback.rs"]
 mod loopback;
+#[cfg(unix)]
+#[path = "tests/proxy_command.rs"]
+mod proxy_command;
 
 async fn collect_chunks(mut receiver: mpsc::Receiver<Chunk>) -> Vec<Chunk> {
     let mut chunks = Vec::new();
@@ -45,6 +53,7 @@ fn failure(verdict: KeyVerdict) -> String {
         "saturn",
         "saturn.example",
         22,
+        super::VerificationScope::Direct,
         None,
     )
 }
@@ -60,6 +69,7 @@ fn a_changed_key_names_the_known_hosts_entry_as_ssh_keygen_wants_it() {
             "queue1",
             host,
             port,
+            super::VerificationScope::Direct,
             None,
         )
     };
@@ -130,10 +140,94 @@ fn a_key_refused_behind_a_bastion_says_which_address_the_entry_is_keyed_by() {
         "queue1",
         "192.0.2.1",
         22,
-        Some("lab-gw"),
+        super::VerificationScope::Bastion("lab-gw"),
+        None,
     );
     assert!(message.contains("keyed by 192.0.2.1"), "{message}");
     assert!(message.contains("lab-gw"), "{message}");
+
+    let alias_message = super::describe_failure(
+        &russh::Error::UnknownKey,
+        &AtomicU8::new(KeyVerdict::Certificate(CertificateRefusal::WrongPrincipal).as_u8()),
+        "laptop",
+        "laptop",
+        22,
+        super::VerificationScope::HostKeyAlias,
+        None,
+    );
+    assert!(
+        alias_message.contains("HostKeyAlias laptop"),
+        "{alias_message}"
+    );
+    assert!(
+        alias_message.contains("set as HostKeyAlias"),
+        "{alias_message}"
+    );
+
+    let custom_hint = super::KnownHostsHint::CustomFile(PathBuf::from("/tmp/custom known_hosts"));
+    let changed_custom = super::describe_failure(
+        &russh::Error::UnknownKey,
+        &AtomicU8::new(KeyVerdict::Changed.as_u8()),
+        "custom",
+        "plain-alias",
+        22,
+        super::VerificationScope::HostKeyAlias,
+        Some(&custom_hint),
+    );
+    assert!(
+        changed_custom.contains("`ssh-keygen -f '/tmp/custom known_hosts' -R plain-alias`"),
+        "{changed_custom}"
+    );
+
+    let revoked_hint = super::KnownHostsHint::CustomFile(PathBuf::from("/tmp/custom_known_hosts"));
+    let revoked_message = super::describe_failure(
+        &russh::Error::UnknownKey,
+        &AtomicU8::new(KeyVerdict::Revoked.as_u8()),
+        "custom",
+        "plain-alias",
+        22,
+        super::VerificationScope::HostKeyAlias,
+        Some(&revoked_hint),
+    );
+    assert!(revoked_message.contains("REVOKED"), "{revoked_message}");
+    assert!(
+        revoked_message.contains("/tmp/custom_known_hosts"),
+        "{revoked_message}"
+    );
+
+    let unreadable_hint = super::KnownHostsHint::CustomFile(PathBuf::from("/tmp/fifo_known_hosts"));
+    let unreadable_message = super::describe_failure(
+        &russh::Error::UnknownKey,
+        &AtomicU8::new(KeyVerdict::KnownHostsUnreadable.as_u8()),
+        "custom",
+        "plain-alias",
+        22,
+        super::VerificationScope::HostKeyAlias,
+        Some(&unreadable_hint),
+    );
+    assert!(
+        unreadable_message.contains("could not be read whole"),
+        "{unreadable_message}"
+    );
+    assert!(
+        unreadable_message.contains("/tmp/fifo_known_hosts"),
+        "{unreadable_message}"
+    );
+
+    let none_hint = super::KnownHostsHint::NoneConfigured;
+    let could_not_learn_none = super::describe_failure(
+        &russh::Error::UnknownKey,
+        &AtomicU8::new(KeyVerdict::CouldNotLearn.as_u8()),
+        "no-kh",
+        "plain-alias",
+        22,
+        super::VerificationScope::HostKeyAlias,
+        Some(&none_hint),
+    );
+    assert!(
+        could_not_learn_none.contains("UserKnownHostsFile none"),
+        "{could_not_learn_none}"
+    );
 
     // Nothing is added on the direct path, where the address is the one the
     // operator's own configuration resolved.
@@ -175,8 +269,47 @@ fn the_verdict_survives_the_round_trip_through_the_shared_byte() {
         KeyVerdict::Unknown,
         KeyVerdict::Changed,
         KeyVerdict::CouldNotLearn,
-    ] {
+    ]
+    .into_iter()
+    .chain(CertificateRefusal::ALL.map(KeyVerdict::Certificate))
+    {
         assert_eq!(KeyVerdict::from_u8(verdict.as_u8()), verdict);
+    }
+    // A byte no verdict uses says nothing extra, rather than something wrong.
+    assert_eq!(KeyVerdict::from_u8(u8::MAX), KeyVerdict::Silent);
+}
+
+#[test]
+fn every_refused_host_certificate_says_why_and_that_no_flag_overrides_it() {
+    for (refusal, reason) in [
+        (CertificateRefusal::NotAHostCertificate, "user certificate"),
+        (CertificateRefusal::NoAuthority, "no `@cert-authority` line"),
+        (
+            CertificateRefusal::UnknownAuthority,
+            "signed by an authority",
+        ),
+        (CertificateRefusal::Revoked, "@revoked"),
+        (CertificateRefusal::WeakSignature, "SHA-1"),
+        (CertificateRefusal::BadSignature, "does not verify"),
+        (CertificateRefusal::NotYetValid, "not valid yet"),
+        (CertificateRefusal::Expired, "expired"),
+        (
+            CertificateRefusal::WrongPrincipal,
+            "not issued for the name",
+        ),
+        (CertificateRefusal::CriticalOptions, "critical options"),
+    ] {
+        let message = failure(KeyVerdict::Certificate(refusal));
+        assert!(message.contains(reason), "{refusal:?}: {message}");
+        assert!(message.contains("saturn.example"), "{message}");
+        assert!(message.contains("UserKnownHostsFile"), "{message}");
+        // Recording is the answer to an unknown plain key and never to this.
+        assert!(
+            message.contains("`--accept-new` never records one"),
+            "{message}"
+        );
+        assert!(!message.contains("ping --on"), "{message}");
+        assert!(!message.contains("ssh-keygen -R"), "{message}");
     }
 }
 
@@ -975,24 +1108,6 @@ async fn forgetting_host_a_does_not_block_host_b() {
     drop(a_listener);
 }
 
-/// A late failure on a stale session must not evict the session a
-/// concurrent retry has already reconnected.
-#[tokio::test]
-async fn a_late_failure_leaves_a_reconnected_session_pooled() {
-    let stale = Arc::new(1u8);
-    let fresh = Arc::new(2u8);
-    let cell = Mutex::new(Some(Arc::clone(&fresh)));
-    super::clear_if_current(&cell, &stale).await;
-    assert!(
-        cell.lock()
-            .await
-            .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(s, &fresh))
-    );
-    super::clear_if_current(&cell, &fresh).await;
-    assert!(cell.lock().await.is_none());
-}
-
 /// A forget that waited out a reconnect must not drop the session that
 /// reconnect stored: it is newer than the wish to forget.
 #[tokio::test]
@@ -1029,12 +1144,17 @@ async fn a_forget_that_waited_for_a_reconnect_keeps_its_fresh_session() {
 async fn an_unsupported_cached_decoder_is_reported_before_rendering() {
     let transport = SshTransport::new(SshConfigFile::default(), "nobody".to_owned());
     let host = black_hole();
-    let key = super::target_identity(&transport.resolve(&host));
+    let key = transport
+        .full_session_endpoint(&transport.resolve(&host))
+        .unwrap();
     let cell = {
         let mut map = transport.capabilities.lock().await;
-        Arc::clone(map.entry(key).or_default())
+        Arc::clone(&map.entry(key).or_default().1)
     };
-    *cell.lock().await = Some(Capabilities::parse("base64=none\n"));
+    cell.value
+        .set(Capabilities::parse("base64=none\n"))
+        .ok()
+        .unwrap();
 
     let error = transport
         .wire_command_for(&host, &WireCommand::default())
@@ -1506,6 +1626,18 @@ fn approval_identity_binds_resolved_target_and_connection_policy() {
     assert_eq!(identity["connect_timeout_nanos"], 11);
     assert_eq!(identity["handshake_timeout_secs"], 13);
     assert_eq!(identity["handshake_timeout_nanos"], 17);
+    assert!(identity.get("host_key_alias").is_none());
+    assert!(identity.get("proxy_command").is_none());
+    assert!(identity.get("certificate_files").is_none());
+    assert!(identity.get("user_known_hosts_files").is_none());
+    assert!(identity["proxy_jump"].get("host_key_alias").is_none());
+    assert!(identity["proxy_jump"].get("proxy_command").is_none());
+    assert!(identity["proxy_jump"].get("certificate_files").is_none());
+    assert!(
+        identity["proxy_jump"]
+            .get("user_known_hosts_files")
+            .is_none()
+    );
 }
 
 #[test]
@@ -1522,12 +1654,14 @@ fn a_wildcard_proxy_jump_can_be_cancelled_per_host() {
     );
 }
 
-/// A `ProxyCommand` russh cannot run must not become a direct connection:
-/// a Cloudflare Access or other tunnel would be silently bypassed.
+/// A `ProxyCommand` nobody granted must not become a direct connection: a
+/// Cloudflare Access or other tunnel would be silently bypassed. The refusal
+/// names the line and the grant that would allow it.
 #[test]
-fn a_matching_proxy_command_is_refused_with_its_source() {
+fn a_matching_proxy_command_is_refused_with_its_source_until_it_is_granted() {
+    const PROGRAM: &str = "/usr/local/bin/cloudflared";
     let cfg = SshConfigFile::parse(
-        "Host tunnelled\n  HostName tunnelled.example\n  ProxyCommand cloudflared access ssh --hostname %h\nHost plain\n  HostName plain.example\n",
+        "Host tunnelled\n  HostName tunnelled.example\n  ProxyCommand /usr/local/bin/cloudflared access ssh --hostname %h\nHost plain\n  HostName plain.example\n",
     );
     let error = cfg
         .resolve_checked("tunnelled", "me")
@@ -1536,34 +1670,109 @@ fn a_matching_proxy_command_is_refused_with_its_source() {
     assert!(error.contains("ProxyCommand"), "{error}");
     assert!(error.contains("ProxyJump"), "{error}");
     assert!(error.contains(":3"), "{error}");
-    // A block that does not match the alias leaves it untouched.
+    assert!(error.contains(PROGRAM), "{error}");
+    assert!(error.contains("proxy_commands under [ssh]"), "{error}");
+    // The arguments are not echoed: they can carry a token or a tenant name.
+    assert!(!error.contains("--hostname"), "{error}");
+    // Granting another program grants nothing here.
+    let other = cfg.resolve_granting("tunnelled", "me", &["/usr/bin/nc".to_owned()]);
+    assert!(other.proxy_command.is_none(), "{other:?}");
+    assert_eq!(other.unresolved.len(), 1, "{other:?}");
+
+    let granted = cfg.resolve_granting("tunnelled", "me", &[PROGRAM.to_owned()]);
+    assert!(granted.unresolved.is_empty(), "{granted:?}");
     assert_eq!(
-        cfg.resolve_checked("plain", "me")
-            .expect("an unrelated host remains usable")
-            .hostname,
-        "plain.example"
+        granted.proxy_command.as_deref(),
+        Some(
+            &[
+                PROGRAM.to_owned(),
+                "access".to_owned(),
+                "ssh".to_owned(),
+                "--hostname".to_owned(),
+                "tunnelled.example".to_owned(),
+            ][..]
+        )
     );
+    // A block that does not match the alias leaves it untouched.
+    let plain = cfg
+        .resolve_checked("plain", "me")
+        .expect("an unrelated host remains usable");
+    assert_eq!(plain.hostname, "plain.example");
+    assert!(plain.proxy_command.is_none());
 }
 
 #[test]
-fn a_top_level_proxy_command_is_refused_for_every_alias() {
-    let cfg = SshConfigFile::parse("ProxyCommand nc %h %p\nHost a\n  HostName a.example\n");
+fn a_top_level_proxy_command_is_refused_for_every_alias_until_it_is_granted() {
+    let cfg =
+        SshConfigFile::parse("ProxyCommand /usr/bin/nc %h %p\nHost a\n  HostName a.example\n");
     let error = cfg
         .resolve_checked("a", "me")
         .expect_err("a global ProxyCommand applies to every alias")
         .to_string();
     assert!(error.contains("ProxyCommand"), "{error}");
+
+    let grant = ["/usr/bin/nc".to_owned()];
+    for (alias, hostname) in [("a", "a.example"), ("b", "b")] {
+        let target = cfg.resolve_granting(alias, "me", &grant);
+        assert!(target.unresolved.is_empty(), "{target:?}");
+        assert_eq!(
+            target.proxy_command,
+            Some(vec![
+                "/usr/bin/nc".to_owned(),
+                hostname.to_owned(),
+                "22".to_owned()
+            ])
+        );
+    }
+}
+
+/// `PATH` is whatever the calling environment says it is, so a program that
+/// is not an absolute path is refused even when a grant spells the same word.
+#[test]
+fn a_proxy_command_program_must_be_an_absolute_path() {
+    let cfg = SshConfigFile::parse("Host a\n  ProxyCommand nc %h %p\n");
+    for grant in [&[][..], &["nc".to_owned()][..]] {
+        let target = cfg.resolve_granting("a", "me", grant);
+        assert!(target.proxy_command.is_none(), "{target:?}");
+        let reason = target.unresolved.join("; ");
+        assert!(
+            reason.contains("not written as an absolute path"),
+            "{reason}"
+        );
+        assert!(reason.contains("never searches PATH"), "{reason}");
+        assert!(reason.contains("proxy_commands under [ssh]"), "{reason}");
+    }
+    // A token cannot stand in for the program either.
+    let cfg = SshConfigFile::parse("Host a\n  ProxyCommand /opt/%h/relay %p\n");
+    let target = cfg.resolve_granting("a", "me", &["/opt/a/relay".to_owned()]);
+    assert!(target.proxy_command.is_none(), "{target:?}");
+    assert_eq!(target.unresolved.len(), 1, "{target:?}");
+    assert!(
+        target.unresolved[0].contains("names its program with a token"),
+        "{target:?}"
+    );
 }
 
 #[test]
 fn proxy_command_none_is_a_direct_connection() {
-    let cfg =
-        SshConfigFile::parse("Host direct\n  ProxyCommand none\nHost *\n  ProxyCommand nc %h %p\n");
+    let cfg = SshConfigFile::parse(
+        "Host direct\n  ProxyCommand none\nHost *\n  ProxyCommand /usr/bin/nc %h %p\n",
+    );
     let target = cfg
         .resolve_checked("direct", "me")
         .expect("ProxyCommand none disables the inherited command");
     assert!(target.proxy_jump.is_none());
     assert!(cfg.resolve_checked("other", "me").is_err());
+    // With the grant too: `none` is an obtained value, not an absent one.
+    let grant = ["/usr/bin/nc".to_owned()];
+    let direct = cfg.resolve_granting("direct", "me", &grant);
+    assert!(direct.unresolved.is_empty(), "{direct:?}");
+    assert!(direct.proxy_command.is_none(), "{direct:?}");
+    assert!(
+        cfg.resolve_granting("other", "me", &grant)
+            .proxy_command
+            .is_some()
+    );
 }
 
 /// OpenSSH keeps the first `ProxyJump` or `ProxyCommand` it obtains, across
@@ -1571,8 +1780,9 @@ fn proxy_command_none_is_a_direct_connection() {
 #[test]
 fn the_first_of_proxy_jump_and_proxy_command_wins() {
     let cfg = SshConfigFile::parse(
-        "Host jumped\n  ProxyJump bastion\nHost same-block\n  ProxyJump bastion\n  ProxyCommand nc %h %p\nHost commanded\n  ProxyCommand nc %h %p\n  ProxyJump bastion\nHost *\n  ProxyCommand nc %h %p\n  ProxyJump fallback\n",
+        "Host jumped\n  ProxyJump bastion\nHost same-block\n  ProxyJump bastion\n  ProxyCommand /usr/bin/nc %h %p\nHost commanded\n  ProxyCommand /usr/bin/nc %h %p\n  ProxyJump bastion\nHost *\n  ProxyCommand /usr/bin/nc %h %p\n  ProxyJump fallback\n",
     );
+    let grant = ["/usr/bin/nc".to_owned()];
     for alias in ["jumped", "same-block"] {
         let target = cfg
             .resolve_checked(alias, "me")
@@ -1581,6 +1791,10 @@ fn the_first_of_proxy_jump_and_proxy_command_wins() {
             target.proxy_jump.map(|jump| jump.host),
             Some("bastion".to_owned())
         );
+        // Granting the command does not revive it.
+        let granted = cfg.resolve_granting(alias, "me", &grant);
+        assert!(granted.proxy_command.is_none(), "{granted:?}");
+        assert!(granted.proxy_jump.is_some(), "{granted:?}");
     }
     let error = cfg
         .resolve_checked("commanded", "me")
@@ -1594,10 +1808,465 @@ fn the_first_of_proxy_jump_and_proxy_command_wins() {
     let target = cfg.resolve("other", "me");
     assert!(target.proxy_jump.is_none(), "{target:?}");
     assert!(!target.unresolved.is_empty());
-    // `ProxyJump none` is also an obtained value.
-    let cfg =
-        SshConfigFile::parse("Host free\n  ProxyJump none\nHost *\n  ProxyCommand nc %h %p\n");
-    assert!(cfg.resolve_checked("free", "me").is_ok());
+    for alias in ["commanded", "other"] {
+        let granted = cfg.resolve_granting(alias, "me", &grant);
+        assert!(granted.unresolved.is_empty(), "{granted:?}");
+        assert!(granted.proxy_jump.is_none(), "{granted:?}");
+        assert!(granted.proxy_command.is_some(), "{granted:?}");
+    }
+    // `ProxyJump none` cancels only later `ProxyJump` directives, not a later
+    // `ProxyCommand` (verified with `ssh -G`).
+    let cfg = SshConfigFile::parse(
+        "Host free\n  ProxyJump none\nHost *\n  ProxyCommand /usr/bin/nc %h %p\n",
+    );
+    assert!(cfg.resolve_checked("free", "me").is_err());
+    assert!(
+        cfg.resolve_granting("free", "me", &grant)
+            .proxy_command
+            .is_some()
+    );
+    // `ProxyCommand none` disables both later `ProxyCommand` and `ProxyJump`,
+    // whereas quoted `"none"` or trailing comments stay literal commands.
+    let cfg = SshConfigFile::parse(
+        "Host off\n  ProxyCommand none\n\
+         Host literal\n  ProxyCommand \"none\"\n\
+         Host commented\n  ProxyCommand none # comment\n\
+         Host *\n  ProxyJump bastion\n  ProxyCommand /usr/bin/nc %h %p\n",
+    );
+    let off = cfg.resolve_granting("off", "me", &grant);
+    assert!(off.unresolved.is_empty(), "{off:?}");
+    assert!(off.proxy_command.is_none());
+    assert!(off.proxy_jump.is_none());
+    assert!(cfg.resolve_checked("literal", "me").is_err());
+    assert!(cfg.resolve_checked("commented", "me").is_err());
+}
+
+/// A `ProxyCommand` is a command line, not a list of `ssh_config` words: `=`
+/// stays inside an argument, and quotes group the way a shell groups them.
+#[test]
+fn a_proxy_command_is_read_as_a_command_line() {
+    let grant = ["/opt/teleport/bin/tsh".to_owned()];
+    for line in [
+        "ProxyCommand \"/opt/teleport/bin/tsh\" proxy ssh --cluster=lab --proxy=proxy.example:443 %r@%h:%p",
+        "proxycommand=/opt/teleport/bin/tsh proxy ssh --cluster=lab --proxy=proxy.example:443 %r@%h:%p",
+        "  ProxyCommand = /opt/teleport/bin/tsh proxy ssh '--cluster=lab' --proxy=proxy.example:443 %r@%h:%p  ",
+    ] {
+        let cfg = SshConfigFile::parse(&format!(
+            "Host ws\n  HostName node.lab.example\n  Port 3022\n  User alice\n{line}\n"
+        ));
+        let target = cfg.resolve_granting("ws", "me", &grant);
+        assert!(target.unresolved.is_empty(), "{line}: {target:?}");
+        assert_eq!(
+            target.proxy_command.as_deref(),
+            Some(
+                &[
+                    "/opt/teleport/bin/tsh".to_owned(),
+                    "proxy".to_owned(),
+                    "ssh".to_owned(),
+                    "--cluster=lab".to_owned(),
+                    "--proxy=proxy.example:443".to_owned(),
+                    "alice@node.lab.example:3022".to_owned(),
+                ][..]
+            ),
+            "{line}"
+        );
+    }
+}
+
+/// Without a shell, shell syntax would reach the program as literal
+/// arguments. A granted program does not change that.
+#[test]
+fn a_granted_proxy_command_that_needs_a_shell_is_still_refused() {
+    let grant = ["/usr/bin/ssh".to_owned()];
+    for (command, reason) in [
+        ("/usr/bin/ssh -W %h:%p bastion 2>/dev/null", "shell syntax"),
+        ("/usr/bin/ssh -W %h:%p $BASTION", "shell syntax"),
+        ("/usr/bin/ssh -W %h:%p bastion | cat", "shell syntax"),
+        ("/usr/bin/ssh -W %h:%p `hostname`", "shell syntax"),
+        (
+            "/usr/bin/ssh -i ~/.ssh/key -W %h:%p bastion",
+            "shell syntax",
+        ),
+        ("/usr/bin/ssh -W %h:%p bastion; true", "shell syntax"),
+        ("/usr/bin/ssh -W %h:%C bastion", "token %C is not supported"),
+        ("/usr/bin/ssh -W %h:%p bastion %", "trailing %"),
+    ] {
+        let cfg = SshConfigFile::parse(&format!("Host a\n  ProxyCommand {command}\n"));
+        let target = cfg.resolve_granting("a", "me", &grant);
+        assert!(target.proxy_command.is_none(), "{command}: {target:?}");
+        let message = target.unresolved.join("; ");
+        assert!(message.contains(reason), "{command}: {message}");
+        assert!(message.contains("ProxyCommand at"), "{command}: {message}");
+    }
+    let cfg = SshConfigFile::parse("Host a\n  ProxyCommand /usr/bin/ssh -W %h:%p 'bastion\n");
+    let target = cfg.resolve_granting("a", "me", &grant);
+    assert!(target.proxy_command.is_none(), "{target:?}");
+    assert!(
+        target.unresolved.join("; ").contains("quote is not closed"),
+        "{target:?}"
+    );
+    let backslash = SshConfigFile::parse(
+        "Host a\n  ProxyCommand /usr/bin/ssh -o 'Tag=foo\\' -W %h:%p bastion\n",
+    );
+    let target = backslash.resolve_granting("a", "me", &grant);
+    assert!(target.unresolved.is_empty(), "{target:?}");
+    assert_eq!(
+        target.proxy_command.as_deref(),
+        Some(
+            &[
+                "/usr/bin/ssh".to_owned(),
+                "-o".to_owned(),
+                "Tag=foo\\".to_owned(),
+                "-W".to_owned(),
+                "a:22".to_owned(),
+                "bastion".to_owned(),
+            ][..]
+        )
+    );
+}
+
+/// A value that begins with `-` would be read by the program as an option.
+#[test]
+fn a_proxy_command_is_not_started_with_an_option_like_or_malformed_value() {
+    let grant = ["/usr/bin/nc".to_owned()];
+    for (config, alias, reason) in [
+        (
+            "Host a\n  HostName -oProxyCommand=evil\n  ProxyCommand /usr/bin/nc %h %p\n",
+            "a",
+            "hostname (%h)",
+        ),
+        (
+            "Host a\n  User -l\n  ProxyCommand /usr/bin/nc -u %r %h\n",
+            "a",
+            "user (%r)",
+        ),
+        (
+            "Host *\n  HostName fine.example\n  ProxyCommand /usr/bin/nc %n\n",
+            "-v",
+            "alias (%n)",
+        ),
+        (
+            "Host a\n  HostName bad;name\n  ProxyCommand /usr/bin/nc %h\n",
+            "a",
+            "characters a hostname cannot have",
+        ),
+        (
+            "Host a\n  User \"two words\"\n  ProxyCommand /usr/bin/nc %r@%h\n",
+            "a",
+            "whitespace or shell characters",
+        ),
+    ] {
+        let cfg = SshConfigFile::parse(config);
+        let target = cfg.resolve_granting(alias, "me", &grant);
+        assert!(target.proxy_command.is_none(), "{config}: {target:?}");
+        let message = target.unresolved.join("; ");
+        assert!(message.contains(reason), "{config}: {message}");
+    }
+    // A value the command does not refer to is not this check's business.
+    let cfg = SshConfigFile::parse("Host a\n  User -l\n  ProxyCommand /usr/bin/nc %h %p\n");
+    assert!(
+        cfg.resolve_granting("a", "me", &grant)
+            .proxy_command
+            .is_some()
+    );
+}
+
+#[test]
+fn certificate_and_known_hosts_files_are_resolved_from_the_configuration() {
+    let cfg = SshConfigFile::parse(
+        "Host ws\n  CertificateFile ~/.tsh/keys/proxy/alice-ssh/lab-cert.pub\n  UserKnownHostsFile ~/.tsh/known_hosts /etc/ssh/extra_hosts\nHost quiet\n  UserKnownHostsFile none\nHost *\n  CertificateFile /etc/ssh/fallback-cert.pub\n  UserKnownHostsFile /dev/null\n",
+    );
+    let ws = cfg.resolve("ws", "me");
+    // Certificates accumulate like identities; the first known-hosts list wins.
+    assert_eq!(ws.certificate_files.len(), 2, "{ws:?}");
+    assert!(ws.certificate_files[0].is_absolute());
+    assert!(ws.certificate_files[0].ends_with(".tsh/keys/proxy/alice-ssh/lab-cert.pub"));
+    assert_eq!(
+        ws.certificate_files[1],
+        PathBuf::from("/etc/ssh/fallback-cert.pub")
+    );
+    let known = ws.user_known_hosts_files.expect("the block sets it");
+    assert_eq!(known.len(), 2);
+    assert!(known[0].is_absolute() && known[0].ends_with(".tsh/known_hosts"));
+    assert_eq!(known[1], PathBuf::from("/etc/ssh/extra_hosts"));
+
+    // `none` is a list with nothing in it, and still the first obtained.
+    assert_eq!(
+        cfg.resolve("quiet", "me").user_known_hosts_files,
+        Some(Vec::new())
+    );
+    assert_eq!(
+        cfg.resolve("other", "me").user_known_hosts_files,
+        Some(vec![PathBuf::from("/dev/null")])
+    );
+    let unset = SshConfigFile::parse("Host a\n  HostName a.example\n").resolve("a", "me");
+    assert_eq!(unset.user_known_hosts_files, None);
+    assert!(unset.certificate_files.is_empty());
+}
+
+fn commanded_host(tags: &[&str]) -> Host {
+    Host {
+        name: "worker".to_owned(),
+        addr: "inner".to_owned(),
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        ..black_hole()
+    }
+}
+
+/// A `no-exec` host is in the inventory to be seen and synced. Nothing is
+/// started on this machine for it, grant or not.
+#[test]
+fn a_no_exec_host_is_never_given_a_proxy_command() {
+    let cfg = SshConfigFile::parse("Host inner\n  ProxyCommand /usr/bin/nc %h %p\n");
+    let transport = SshTransport::new(cfg, "default".to_owned())
+        .with_proxy_commands(vec!["/usr/bin/nc".to_owned()]);
+    let allowed = transport.resolve(&commanded_host(&[]));
+    assert!(allowed.unresolved.is_empty(), "{allowed:?}");
+    assert!(allowed.proxy_command.is_some(), "{allowed:?}");
+
+    let refused = transport.resolve(&commanded_host(&["gpu", "no-exec"]));
+    assert!(refused.proxy_command.is_none(), "{refused:?}");
+    let reason = refused.unresolved.join("; ");
+    assert!(reason.contains("worker is tagged no-exec"), "{reason}");
+    assert!(reason.contains("starts no ProxyCommand"), "{reason}");
+    let error = transport
+        .approval_identity(&commanded_host(&["no-exec"]))
+        .expect_err("an unresolved target has no identity to approve")
+        .to_string();
+    assert!(error.contains("no-exec"), "{error}");
+}
+
+#[test]
+fn approval_identity_binds_the_command_that_would_be_started() {
+    let cfg = SshConfigFile::parse(
+        "Host inner\n  HostName node.lab.example\n  User deploy\n  Port 3022\n  ProxyCommand /usr/bin/nc -X connect %h %p\n  CertificateFile /keys/deploy-cert.pub\n  UserKnownHostsFile /keys/known_hosts\n",
+    );
+    let host = commanded_host(&[]);
+    let refused = SshTransport::new(cfg.clone(), "default".to_owned())
+        .approval_identity(&host)
+        .expect_err("no grant, no identity")
+        .to_string();
+    assert!(refused.contains("proxy_commands under [ssh]"), "{refused}");
+
+    let identity = SshTransport::new(cfg, "default".to_owned())
+        .with_proxy_commands(vec!["/usr/bin/nc".to_owned()])
+        .approval_identity(&host)
+        .unwrap();
+    assert_eq!(
+        identity["proxy_command"],
+        serde_json::json!(["/usr/bin/nc", "-X", "connect", "node.lab.example", "3022"])
+    );
+    assert!(identity["proxy_jump"].is_null());
+    assert_eq!(
+        identity["certificate_files"],
+        serde_json::json!(["/keys/deploy-cert.pub"])
+    );
+    assert_eq!(
+        identity["user_known_hosts_files"],
+        serde_json::json!(["/keys/known_hosts"])
+    );
+}
+
+#[test]
+fn host_key_alias_is_resolved_first_wins_and_bound_in_approval_identity() {
+    let cfg = SshConfigFile::parse(
+        "Host tunneled\n  HostName 127.0.0.1\n  Port 2222\n  HostKeyAlias MyLaptop\n\
+         Host bracketed\n  HostName 127.0.0.1\n  HostKeyAlias [Trusted]\n\
+         Host equals\n  HostName 127.0.0.1\n  HostKeyAlias one=two\n\
+         Host double-eq\n  HostName 127.0.0.1\n  HostKeyAlias==Foo\n\
+         Host backslash\n  HostName 127.0.0.1\n  HostKeyAlias My\\Host\n\
+         Host mid-quote\n  HostName 127.0.0.1\n  HostKeyAlias my\"Host\"\n\
+         Host esc-quote\n  HostName 127.0.0.1\n  HostKeyAlias foo\\\"Bar\n\
+         Host trailing-bs\n  HostName 127.0.0.1\n  HostKeyAlias Foo\\\n\
+         Host *\n  HostKeyAlias fallback\n",
+    );
+    let resolved = cfg.resolve("tunneled", "me");
+    assert_eq!(resolved.host_key_alias.as_deref(), Some("mylaptop"));
+    assert_eq!(resolved.verification_host_port(), ("mylaptop", 22));
+
+    let bracketed = cfg.resolve("bracketed", "me");
+    assert_eq!(bracketed.host_key_alias.as_deref(), Some("[trusted]"));
+    assert_eq!(bracketed.verification_host_port(), ("[trusted]", 22));
+    assert_eq!(super::keygen_remove_target("[trusted]", 22), "'[trusted]'");
+    assert_eq!(super::keygen_remove_target("$(id)", 22), "'$(id)'");
+    assert_eq!(super::keygen_remove_target("a'b", 22), "'a'\\''b'");
+
+    let equals = cfg.resolve("equals", "me");
+    assert_eq!(equals.host_key_alias.as_deref(), Some("one=two"));
+    assert_eq!(equals.verification_host_port(), ("one=two", 22));
+
+    let double_eq = cfg.resolve("double-eq", "me");
+    assert_eq!(double_eq.host_key_alias.as_deref(), Some("=foo"));
+
+    let backslash = cfg.resolve("backslash", "me");
+    assert_eq!(backslash.host_key_alias.as_deref(), Some("my\\host"));
+
+    let mid_quote = cfg.resolve("mid-quote", "me");
+    assert_eq!(mid_quote.host_key_alias.as_deref(), Some("myhost"));
+
+    let esc_quote = cfg.resolve("esc-quote", "me");
+    assert_eq!(esc_quote.host_key_alias.as_deref(), Some("foo\"bar"));
+
+    let trailing_bs = cfg.resolve("trailing-bs", "me");
+    assert_eq!(trailing_bs.host_key_alias.as_deref(), Some("foo\\"));
+    assert!(trailing_bs.unresolved.is_empty());
+
+    let direct = cfg.resolve("other", "me");
+    assert_eq!(direct.host_key_alias.as_deref(), Some("fallback"));
+
+    let host = Host {
+        name: "tunneled".to_owned(),
+        addr: "tunneled".to_owned(),
+        ..black_hole()
+    };
+    let identity = SshTransport::new(cfg, "me".to_owned())
+        .approval_identity(&host)
+        .unwrap();
+    assert_eq!(identity["host_key_alias"], serde_json::json!("mylaptop"));
+}
+
+#[test]
+fn invalid_explicit_proxy_jump_ports_are_marked_unresolved() {
+    for bad in [
+        "bastion:bogus",
+        "bastion:65536",
+        "bastion:0",
+        "bastion:2222=bogus",
+        "bastion:2222:bogus",
+        "[bastion:2222:bogus]",
+        "fe80::1%eth0:bogus",
+        "fe80::1%eth0]",
+        "[fe80::1%eth0%extra]:2222",
+        "[::1]:0",
+        "[::1]:65536",
+        "[::1]:bogus",
+        "user@",
+        ":2222",
+        "[]",
+    ] {
+        let cfg = SshConfigFile::parse(&format!(
+            "Host inner\n  HostName 192.0.2.1\n  ProxyJump {bad}\n"
+        ));
+        let resolved = cfg.resolve("inner", "me");
+        assert!(
+            resolved
+                .unresolved
+                .iter()
+                .any(|reason| reason.contains("invalid port")),
+            "{bad}: {:?}",
+            resolved.unresolved
+        );
+    }
+    let bad_quote = SshConfigFile::parse("Host inner\n  ProxyJump \"unterminated\n");
+    let resolved = bad_quote.resolve("inner", "me");
+    assert!(
+        resolved
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("ProxyJump") && !reason.contains("HostKeyAlias")),
+        "{:?}",
+        resolved.unresolved
+    );
+    let at_user = SshConfigFile::parse("Host inner\n  ProxyJump a@b@bastion:2222\n");
+    let jump = at_user.resolve("inner", "me").proxy_jump.unwrap();
+    assert_eq!(jump.user.as_deref(), Some("a@b"));
+    assert_eq!(jump.host, "bastion");
+    assert_eq!(jump.port, Some(2222));
+    let equals_paths = SshConfigFile::parse(
+        "Host eqpaths\n  UserKnownHostsFile=/tmp/kh=prod\n  IdentityFile /tmp/id=prod\n  CertificateFile /tmp/cert=prod.pub\n\
+         Host badkh\n  UserKnownHostsFile none /tmp/other\n",
+    );
+    let resolved = equals_paths.resolve("eqpaths", "me");
+    assert!(resolved.unresolved.is_empty(), "{resolved:?}");
+    assert_eq!(
+        resolved.user_known_hosts_files.as_deref(),
+        Some(&[PathBuf::from("/tmp/kh=prod")][..])
+    );
+    assert_eq!(resolved.identity_files, vec![PathBuf::from("/tmp/id=prod")]);
+    assert_eq!(
+        resolved.certificate_files,
+        vec![PathBuf::from("/tmp/cert=prod.pub")]
+    );
+    assert!(
+        equals_paths
+            .resolve("badkh", "me")
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("must appear alone"))
+    );
+}
+
+#[test]
+fn unsafe_or_multi_word_host_key_alias_is_refused_as_unresolved() {
+    for bad in [
+        "\"@cert-authority *\"",
+        "@revoked",
+        "\"#comment\"",
+        "a,b",
+        "wild*",
+        "one two",
+        "\"\"",
+    ] {
+        let cfg = SshConfigFile::parse(&format!(
+            "Host bad\n  HostName 127.0.0.1\n  HostKeyAlias {bad}\n"
+        ));
+        let resolved = cfg.resolve("bad", "me");
+        assert!(resolved.host_key_alias.is_none(), "{bad}: {resolved:?}");
+        assert!(
+            resolved
+                .unresolved
+                .iter()
+                .any(|reason| reason.contains("HostKeyAlias")),
+            "{bad}: {:?}",
+            resolved.unresolved
+        );
+    }
+}
+
+#[test]
+fn a_no_exec_host_behind_a_proxy_command_bastion_is_refused() {
+    let cfg = SshConfigFile::parse(
+        "Host inner\n  HostName 192.0.2.1\n  ProxyJump bastion\nHost bastion\n  ProxyCommand /usr/bin/nc %h %p\n",
+    );
+    let transport = SshTransport::new(cfg, "default".to_owned())
+        .with_proxy_commands(vec!["/usr/bin/nc".to_owned()]);
+    let refused = transport.resolve(&commanded_host(&["no-exec"]));
+    let reason = refused.unresolved.join("; ");
+    assert!(reason.contains("worker is tagged no-exec"), "{reason}");
+    assert!(reason.contains("starts no ProxyCommand"), "{reason}");
+    let error = transport
+        .approval_identity(&commanded_host(&["no-exec"]))
+        .expect_err("no-exec host behind ProxyCommand bastion has no approval identity")
+        .to_string();
+    assert!(error.contains("no-exec"), "{error}");
+}
+
+#[tokio::test]
+async fn a_bastion_behind_a_proxy_command_requires_a_grant_and_binds_overrides() {
+    let cfg = SshConfigFile::parse(
+        "Host mute\n  HostName 192.0.2.1\n  ProxyJump jumpuser@bastion:2222\nHost bastion\n  HostKeyAlias bastion-key\n  ProxyCommand /usr/bin/nc %r@%h:%p\n",
+    );
+    let ungranted = SshTransport::new(cfg.clone(), "me".to_owned())
+        .with_connect_timeout(Duration::from_millis(200));
+    let error = ungranted
+        .exec(&black_hole(), "true", None)
+        .await
+        .expect_err("an ungranted bastion ProxyCommand must not be bypassed")
+        .to_string();
+    assert!(error.contains("proxy_commands under [ssh]"), "{error}");
+    assert_eq!(ungranted.connections_opened(), 0);
+
+    let granted =
+        SshTransport::new(cfg, "me".to_owned()).with_proxy_commands(vec!["/usr/bin/nc".to_owned()]);
+    let identity = granted.approval_identity(&black_hole()).unwrap();
+    assert_eq!(
+        identity["proxy_jump"]["proxy_command"],
+        serde_json::json!(["/usr/bin/nc", "jumpuser@bastion:2222"])
+    );
+    assert_eq!(
+        identity["proxy_jump"]["host_key_alias"],
+        serde_json::json!("bastion-key")
+    );
 }
 
 #[tokio::test]
@@ -2505,4 +3174,1371 @@ fn a_wildcard_directory_that_cannot_be_read_is_refused() {
         "{error:?}"
     );
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn proxy_jump_none_cancels_later_jump_but_keeps_later_proxy_command_across_blocks() {
+    let cfg = SshConfigFile::parse(
+        "Host inner\n  ProxyJump none\n\
+         Host cmd-first\n  ProxyCommand /usr/bin/nc %h %p\n  ProxyJump bastion\n\
+         Host quoted-none\n  ProxyJump \"none\"\n\
+         Host spaced-none\n  ProxyJump \" none \"\n\
+         Host commented-none\n  ProxyJump none # trailing comment\n\
+         Host blank-jump\n  ProxyJump \" \"\n\
+         Host extra-arg\n  ProxyJump bastion extra\n\
+         Host *\n  ProxyJump bastion\n  ProxyCommand /usr/bin/nc %h %p\n",
+    );
+    let grants = vec!["/usr/bin/nc".to_owned()];
+
+    let inner = cfg.resolve_granting("inner", "alice", &grants);
+    assert_eq!(inner.proxy_jump, None, "{inner:?}");
+    assert_eq!(
+        inner.proxy_command.as_deref(),
+        Some(
+            ["/usr/bin/nc", "inner", "22"]
+                .map(ToOwned::to_owned)
+                .as_slice()
+        ),
+        "{inner:?}"
+    );
+    assert!(inner.unresolved.is_empty(), "{inner:?}");
+
+    let cmd_first = cfg.resolve_granting("cmd-first", "alice", &grants);
+    assert_eq!(cmd_first.proxy_jump, None, "{cmd_first:?}");
+    assert_eq!(
+        cmd_first.proxy_command.as_deref(),
+        Some(
+            ["/usr/bin/nc", "cmd-first", "22"]
+                .map(ToOwned::to_owned)
+                .as_slice()
+        ),
+        "{cmd_first:?}"
+    );
+    assert!(cmd_first.unresolved.is_empty(), "{cmd_first:?}");
+
+    for ambiguous in ["quoted-none", "spaced-none", "commented-none"] {
+        let target = cfg.resolve_granting(ambiguous, "alice", &grants);
+        assert!(
+            target
+                .unresolved
+                .iter()
+                .any(|reason| reason.contains("ambiguous ProxyJump")),
+            "{ambiguous}: {target:?}"
+        );
+    }
+
+    let extra = cfg.resolve_granting("extra-arg", "alice", &grants);
+    assert!(
+        extra
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("ProxyJump must be a single value")),
+        "{extra:?}"
+    );
+
+    let blank = cfg.resolve_granting("blank-jump", "alice", &grants);
+    assert!(
+        blank
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("proxyjump requires a value")),
+        "{blank:?}"
+    );
+}
+
+#[test]
+fn user_known_hosts_file_expands_openssh_tokens_and_refuses_unknown_tokens() {
+    let cfg = SshConfigFile::parse(
+        "Host tok\n  HostName Real.Example.COM\n  User bob\n  Port 2200\n  \
+         UserKnownHostsFile /tmp/kh_%h_%n_%p_%r_%%\n\
+         Host badtok\n  UserKnownHostsFile /tmp/kh_%i\n\
+         Host trailtok\n  UserKnownHostsFile /tmp/kh_%\n\
+         Host envtok\n  UserKnownHostsFile ${HOME}/known_hosts\n",
+    );
+    let tok = cfg.resolve("tok", "alice");
+    assert!(tok.unresolved.is_empty(), "{tok:?}");
+    assert_eq!(
+        tok.user_known_hosts_files,
+        Some(vec![PathBuf::from(
+            "/tmp/kh_real.example.com_tok_2200_bob_%"
+        )])
+    );
+
+    let bad = cfg.resolve("badtok", "alice");
+    assert!(
+        bad.unresolved
+            .iter()
+            .any(|reason| reason.contains("unsupported token %i")),
+        "{bad:?}"
+    );
+
+    let trail = cfg.resolve("trailtok", "alice");
+    assert!(
+        trail
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("trailing % token")),
+        "{trail:?}"
+    );
+
+    let env = cfg.resolve("envtok", "alice");
+    assert!(
+        env.unresolved
+            .iter()
+            .any(|reason| reason.contains("unsupported environment variable expansion")),
+        "{env:?}"
+    );
+}
+
+#[test]
+fn append_known_hosts_entry_rejects_unsafe_names_and_oversized_files_and_fixes_newlines() {
+    let key = super::keys::parse_public_key_base64(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    )
+    .unwrap();
+    let dir = temp_config_dir("append-kh");
+    let kh = dir.join("known_hosts");
+
+    assert!(super::append_known_hosts_entry("*", 22, &key, &kh).is_err());
+    assert!(!kh.exists());
+
+    fs::write(
+        &kh,
+        "existing.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    )
+    .unwrap();
+    super::append_known_hosts_entry("added.example", 2222, &key, &kh).unwrap();
+    let text = fs::read_to_string(&kh).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text:?}");
+    assert!(lines[1].starts_with("[added.example]:2222 "), "{text:?}");
+
+    let near_limit = dir.join("near_limit");
+    fs::write(
+        &near_limit,
+        vec![b'#'; usize::try_from(super::host_ca::KNOWN_HOSTS_MAX_BYTES).unwrap() - 4],
+    )
+    .unwrap();
+    assert!(super::append_known_hosts_entry("added.example", 22, &key, &near_limit).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn connect_timeout_parses_openssh_durations() {
+    let cfg = SshConfigFile::parse(
+        "Host fast\n  ConnectTimeout 2\n  ConnectTimeout 9\n\
+         Host eq\n  ConnectTimeout=1m30s\n\
+         Host combo\n  ConnectTimeout 1m30\n\
+         Host plus\n  ConnectTimeout +5\n\
+         Host plus-mid\n  ConnectTimeout 1m+30s\n\
+         Host neg-zero\n  ConnectTimeout -0\n\
+         Host neg-zero-s\n  ConnectTimeout -0s\n\
+         Host minus-zero-mid\n  ConnectTimeout 1m-0s\n\
+         Host spaced\n  ConnectTimeout \"1m 30s\"\n\
+         Host leading-space\n  ConnectTimeout \" 5\"\n\
+         Host frac-trunc\n  ConnectTimeout 1.5s\n\
+         Host frac-min\n  ConnectTimeout 0.5m\n\
+         Host frac-zero\n  ConnectTimeout 0.5\n\
+         Host frac-neg-zero\n  ConnectTimeout -0.0\n\
+         Host units\n  ConnectTimeout 1H\n\
+         Host unset-none\n  ConnectTimeout none\n\
+         Host keep-before-none\n  ConnectTimeout 4\n  ConnectTimeout none\n\
+         Host cancel-zero\n  ConnectTimeout 0s\n\
+         Host bad-upper-none\n  ConnectTimeout NONE\n\
+         Host bad-neg\n  ConnectTimeout -1\n\
+         Host bad-neg-mid\n  ConnectTimeout 1m-10s\n\
+         Host bad-neg-frac\n  ConnectTimeout -0.1\n\
+         Host bad-plus-nosuffix\n  ConnectTimeout 0+0\n\
+         Host bad-double-plus\n  ConnectTimeout ++5\n\
+         Host bad-dangling-plus\n  ConnectTimeout 1m+\n\
+         Host bad-dangling-dot\n  ConnectTimeout 1.\n\
+         Host bad-leading-dot\n  ConnectTimeout .5\n\
+         Host bad-extra\n  ConnectTimeout 2 3\n\
+         Host bad-overflow\n  ConnectTimeout 2147483648\n\
+         Host bad-empty\n  ConnectTimeout \"\"\n\
+         Host *\n  ConnectTimeout 15\n",
+    );
+    for (host, expected) in [
+        ("fast", Some(2)),
+        ("eq", Some(90)),
+        ("combo", Some(90)),
+        ("plus", Some(5)),
+        ("plus-mid", Some(90)),
+        ("neg-zero", None),
+        ("neg-zero-s", None),
+        ("minus-zero-mid", Some(60)),
+        ("spaced", Some(90)),
+        ("leading-space", Some(5)),
+        ("frac-trunc", Some(1)),
+        ("frac-min", Some(30)),
+        ("frac-zero", None),
+        ("frac-neg-zero", None),
+        ("units", Some(3600)),
+        ("unset-none", Some(15)),
+        ("keep-before-none", Some(4)),
+        ("cancel-zero", None),
+        ("other", Some(15)),
+    ] {
+        assert_eq!(
+            cfg.resolve(host, "me").connect_timeout,
+            expected.map(Duration::from_secs),
+            "{host}"
+        );
+    }
+
+    let only_none = SshConfigFile::parse("Host a\n  ConnectTimeout none\n");
+    let only_none_resolved = only_none.resolve("a", "me");
+    assert!(only_none_resolved.unresolved.is_empty());
+    assert_eq!(only_none_resolved.connect_timeout, None);
+
+    for bad in [
+        "bad-upper-none",
+        "bad-neg",
+        "bad-neg-mid",
+        "bad-neg-frac",
+        "bad-plus-nosuffix",
+        "bad-double-plus",
+        "bad-dangling-plus",
+        "bad-dangling-dot",
+        "bad-leading-dot",
+        "bad-extra",
+        "bad-overflow",
+        "bad-empty",
+    ] {
+        let resolved = cfg.resolve(bad, "me");
+        assert!(!resolved.unresolved.is_empty(), "{bad}: {resolved:?}");
+    }
+}
+
+#[test]
+fn connect_timeout_tightens_transport_and_approval_identity() {
+    let cfg = SshConfigFile::parse(
+        "Host fast\n  ConnectTimeout 2\n\
+         Host cancel-zero\n  ConnectTimeout 0s\n\
+         Host hopped\n  ProxyJump fast\n\
+         Host *\n  ConnectTimeout 3\n",
+    );
+    let wide = SshTransport::new(cfg.clone(), "me".to_owned())
+        .with_connect_timeout(Duration::from_secs(10));
+    assert_eq!(
+        wide.effective_connect_timeout(&cfg.resolve("fast", "me")),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        wide.effective_connect_timeout(&cfg.resolve("other", "me")),
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        wide.effective_connect_timeout(&cfg.resolve("cancel-zero", "me")),
+        Duration::from_secs(10)
+    );
+
+    let host_for = |alias: &str| Host {
+        name: alias.to_owned(),
+        addr: alias.to_owned(),
+        local: false,
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus: 0,
+        slots: 1,
+        slots_explicit: false,
+        strict_gpu: false,
+        strict_runner: false,
+        path: None,
+        state_root: None,
+        mac: None,
+        reserve: None,
+        window: None,
+        identity: None,
+    };
+    let fast_id = wide.approval_identity(&host_for("fast")).unwrap();
+    assert_eq!(fast_id["connect_timeout_secs"], 2);
+    assert_eq!(fast_id["connect_timeout_nanos"], 0);
+
+    let hopped_id = wide.approval_identity(&host_for("hopped")).unwrap();
+    assert_eq!(hopped_id["connect_timeout_secs"], 3);
+    assert_eq!(hopped_id["proxy_jump"]["connect_timeout_secs"], 2);
+
+    let tight =
+        SshTransport::new(cfg, "me".to_owned()).with_connect_timeout(Duration::from_millis(500));
+    let tight_hopped = tight.approval_identity(&host_for("hopped")).unwrap();
+    assert_eq!(tight_hopped["connect_timeout_secs"], 0);
+    assert_eq!(tight_hopped["connect_timeout_nanos"], 500_000_000);
+    assert!(
+        tight_hopped["proxy_jump"]
+            .get("connect_timeout_secs")
+            .is_none()
+    );
+
+    let asymmetric = SshConfigFile::parse(
+        "Host bastion\n  HostName bastion.example\n\
+         Host fast-over-unconstrained\n  ConnectTimeout 2\n  ProxyJump bastion\n\
+         Host plain-over-unconstrained\n  ProxyJump bastion\n",
+    );
+    let t10 = SshTransport::new(asymmetric.clone(), "me".to_owned())
+        .with_connect_timeout(Duration::from_secs(10));
+    let t20 = SshTransport::new(asymmetric, "me".to_owned())
+        .with_connect_timeout(Duration::from_secs(20));
+    let id10 = t10
+        .approval_identity(&host_for("fast-over-unconstrained"))
+        .unwrap();
+    let id20 = t20
+        .approval_identity(&host_for("fast-over-unconstrained"))
+        .unwrap();
+    assert_eq!(id10["connect_timeout_secs"], 2);
+    assert_eq!(id20["connect_timeout_secs"], 2);
+    assert_eq!(id10["proxy_jump"]["connect_timeout_secs"], 10);
+    assert_eq!(id20["proxy_jump"]["connect_timeout_secs"], 20);
+    assert_ne!(id10, id20);
+
+    let plain_id = t10
+        .approval_identity(&host_for("plain-over-unconstrained"))
+        .unwrap();
+    assert!(plain_id["proxy_jump"].get("connect_timeout_secs").is_none());
+}
+
+#[cfg(unix)]
+fn run_locked_known_hosts_learn(
+    path: PathBuf,
+    key: &super::keys::PublicKey,
+    writer: impl FnOnce() + Send + 'static,
+) -> (bool, KeyVerdict) {
+    use rustix::fs::{FlockOperation, flock};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex, mpsc};
+    use std::thread;
+    use std::time::Instant;
+
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    flock(&lock_file, FlockOperation::LockExclusive).unwrap();
+    let (contended_tx, contended_rx) = mpsc::sync_channel::<()>(1);
+    let holder = thread::spawn(move || {
+        contended_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("learner must contend on flock before holder mutates");
+        writer();
+        drop(lock_file);
+    });
+    let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
+    let verifier = super::KeyVerifier {
+        host: "peer.example".to_owned(),
+        port: 22,
+        policy: HostKeyPolicy::AcceptNew,
+        learn_timeout: Duration::from_secs(5),
+        verdict: Arc::clone(&verdict),
+        verdict_file: Arc::new(StdMutex::new(None)),
+        cancel: super::HandshakeCancel::new().0,
+        authority_files: vec![path],
+    };
+    let cancelled = AtomicBool::new(false);
+    let mut signaled = false;
+    let accepted = verifier.learn_plain_key_with_hooks(
+        key,
+        Instant::now().checked_add(Duration::from_secs(5)),
+        &cancelled,
+        || {
+            if !signaled {
+                signaled = true;
+                let _ = contended_tx.send(());
+            }
+        },
+        || {},
+    );
+    assert!(signaled, "learner never contended on held flock");
+    holder.join().unwrap();
+    (
+        accepted,
+        KeyVerdict::from_u8(verdict.load(Ordering::Relaxed)),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn accept_new_known_hosts_waits_for_flock_and_deduplicates_or_rejects_conflict() {
+    let first_key = super::keys::parse_public_key_base64(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    )
+    .unwrap();
+    let other_key = super::keys::parse_public_key_base64(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIA3M277m8Y0eH7G4t1xV5V6f8X4Y3L1J9Z0B2C4D6E8F",
+    )
+    .unwrap();
+    let first_encoded = first_key.to_openssh().unwrap();
+    let other_encoded = other_key.to_openssh().unwrap();
+    let dir = temp_config_dir("flock-kh");
+
+    let kh_same = dir.join("same");
+    let kh_same_writer = kh_same.clone();
+    let first_for_same = first_encoded.clone();
+    let (accepted, _) = run_locked_known_hosts_learn(kh_same.clone(), &first_key, move || {
+        fs::write(&kh_same_writer, format!("peer.example {first_for_same}\n")).unwrap();
+    });
+    assert!(accepted);
+    assert_eq!(fs::read_to_string(&kh_same).unwrap().lines().count(), 1);
+
+    let kh_diff = dir.join("diff");
+    let kh_diff_writer = kh_diff.clone();
+    let other_for_diff = other_encoded.clone();
+    let (accepted, verdict) =
+        run_locked_known_hosts_learn(kh_diff.clone(), &first_key, move || {
+            fs::write(&kh_diff_writer, format!("peer.example {other_for_diff}\n")).unwrap();
+        });
+    assert!(!accepted);
+    assert_eq!(verdict, KeyVerdict::Changed);
+    assert_eq!(fs::read_to_string(&kh_diff).unwrap().lines().count(), 1);
+
+    let kh_replaced = dir.join("replaced");
+    let kh_replaced_target = kh_replaced.clone();
+    let kh_replaced_tmp = dir.join("replaced.tmp");
+    let other_for_replaced = other_encoded.clone();
+    let (accepted, _) = run_locked_known_hosts_learn(kh_replaced.clone(), &first_key, move || {
+        fs::write(
+            &kh_replaced_tmp,
+            format!("other.example {other_for_replaced}\n"),
+        )
+        .unwrap();
+        fs::rename(&kh_replaced_tmp, &kh_replaced_target).unwrap();
+    });
+    assert!(accepted);
+    let content = fs::read_to_string(&kh_replaced).unwrap();
+    assert!(content.contains("other.example "), "{content:?}");
+    assert!(
+        content.contains(&format!("peer.example {first_encoded}")),
+        "{content:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn accept_new_known_hosts_handles_replacement_after_recheck() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Instant;
+
+    let first_key = super::keys::parse_public_key_base64(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    )
+    .unwrap();
+    let other_key = super::keys::parse_public_key_base64(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIA3M277m8Y0eH7G4t1xV5V6f8X4Y3L1J9Z0B2C4D6E8F",
+    )
+    .unwrap();
+    let first_encoded = first_key.to_openssh().unwrap();
+    let other_encoded = other_key.to_openssh().unwrap();
+    let dir = temp_config_dir("flock-mid-replace");
+    let cancelled = AtomicBool::new(false);
+
+    let kh_mid_replace = dir.join("mid-replace");
+    let kh_mid_tmp = dir.join("mid-replace.tmp");
+    fs::write(&kh_mid_replace, "").unwrap();
+    let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
+    let verifier = super::KeyVerifier {
+        host: "peer.example".to_owned(),
+        port: 22,
+        policy: HostKeyPolicy::AcceptNew,
+        learn_timeout: Duration::from_secs(5),
+        verdict: Arc::clone(&verdict),
+        verdict_file: Arc::new(StdMutex::new(None)),
+        cancel: super::HandshakeCancel::new().0,
+        authority_files: vec![kh_mid_replace.clone()],
+    };
+    let mut replaced_once = false;
+    let accepted = verifier.learn_plain_key_with_hooks(
+        &first_key,
+        Instant::now().checked_add(Duration::from_secs(5)),
+        &cancelled,
+        || {},
+        || {
+            if !replaced_once {
+                replaced_once = true;
+                fs::write(&kh_mid_tmp, format!("other.example {other_encoded}\n")).unwrap();
+                fs::rename(&kh_mid_tmp, &kh_mid_replace).unwrap();
+            }
+        },
+    );
+    assert!(replaced_once);
+    assert!(accepted);
+    let mid_content = fs::read_to_string(&kh_mid_replace).unwrap();
+    assert!(mid_content.contains("other.example "), "{mid_content:?}");
+    assert!(
+        mid_content.contains(&format!("peer.example {first_encoded}")),
+        "{mid_content:?}"
+    );
+
+    let kh_mid_conflict = dir.join("mid-conflict");
+    let kh_mid_conflict_tmp = dir.join("mid-conflict.tmp");
+    fs::write(&kh_mid_conflict, "").unwrap();
+    let conflict_verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
+    let conflict_verifier = super::KeyVerifier {
+        host: "peer.example".to_owned(),
+        port: 22,
+        policy: HostKeyPolicy::AcceptNew,
+        learn_timeout: Duration::from_secs(5),
+        verdict: Arc::clone(&conflict_verdict),
+        verdict_file: Arc::new(StdMutex::new(None)),
+        cancel: super::HandshakeCancel::new().0,
+        authority_files: vec![kh_mid_conflict.clone()],
+    };
+    let mut conflict_replaced = false;
+    let accepted = conflict_verifier.learn_plain_key_with_hooks(
+        &first_key,
+        Instant::now().checked_add(Duration::from_secs(5)),
+        &cancelled,
+        || {},
+        || {
+            if !conflict_replaced {
+                conflict_replaced = true;
+                fs::write(
+                    &kh_mid_conflict_tmp,
+                    format!("peer.example {other_encoded}\n"),
+                )
+                .unwrap();
+                fs::rename(&kh_mid_conflict_tmp, &kh_mid_conflict).unwrap();
+            }
+        },
+    );
+    assert!(!accepted);
+    assert_eq!(
+        KeyVerdict::from_u8(conflict_verdict.load(Ordering::Relaxed)),
+        KeyVerdict::Changed
+    );
+    assert_eq!(
+        fs::read_to_string(&kh_mid_conflict)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn accept_new_known_hosts_cancels_cleanly_and_isolates_unrelated_files() {
+    use russh::client::Handler as _;
+    use rustix::fs::{FlockOperation, flock};
+    use std::sync::atomic::AtomicU8;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::time;
+
+    let first_key = super::keys::parse_public_key_base64(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+    )
+    .unwrap();
+    let dir = temp_config_dir("flock-cancel");
+    let kh_blocked = dir.join("blocked");
+    let kh_other = dir.join("unrelated");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&kh_blocked)
+        .unwrap();
+    flock(&held, FlockOperation::LockExclusive).unwrap();
+    let presented = super::PublicKeyOrCertificate::PublicKey {
+        key: first_key,
+        hash_alg: None,
+    };
+    let mut blocked_verifier = super::KeyVerifier {
+        host: "peer.example".to_owned(),
+        port: 22,
+        policy: HostKeyPolicy::AcceptNew,
+        learn_timeout: Duration::from_secs(5),
+        verdict: Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8())),
+        verdict_file: Arc::new(StdMutex::new(None)),
+        cancel: super::HandshakeCancel::new().0,
+        authority_files: vec![kh_blocked.clone()],
+    };
+    let mut other_verifier = super::KeyVerifier {
+        host: "other.example".to_owned(),
+        port: 22,
+        policy: HostKeyPolicy::AcceptNew,
+        learn_timeout: Duration::from_secs(5),
+        verdict: Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8())),
+        verdict_file: Arc::new(StdMutex::new(None)),
+        cancel: super::HandshakeCancel::new().0,
+        authority_files: vec![kh_other],
+    };
+    let (cancelled_res, unrelated_res) = tokio::join!(
+        time::timeout(
+            Duration::from_millis(40),
+            blocked_verifier.check_server_key(&presented),
+        ),
+        other_verifier.check_server_key(&presented),
+    );
+    assert!(cancelled_res.is_err(), "held lock must time out");
+    assert!(
+        unrelated_res.unwrap(),
+        "unrelated known_hosts file must not block on another file's lock"
+    );
+    drop(held);
+    time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        fs::read_to_string(&kh_blocked).unwrap(),
+        "",
+        "cancelled check_server_key must not write after lock release"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn direct_and_bastion_share_timeout_memo_with_caller_host_label() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::timeout;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted_count = Arc::new(AtomicUsize::new(0));
+    let accept_task = {
+        let accepted_count = Arc::clone(&accepted_count);
+        tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted_count.fetch_add(1, Ordering::SeqCst);
+                accepted.push(stream);
+            }
+        })
+    };
+
+    let config = SshConfigFile::parse(&format!(
+        "Host bastion\n  HostName 127.0.0.1\n  Port {port}\n\
+         Host bastion-alt\n  HostName 127.0.0.1\n  Port {port}\n\
+         Host bastion-fast\n  HostName 127.0.0.1\n  Port {port}\n  ConnectTimeout 1\n\
+         Host alias-a\n  HostName 127.0.0.1\n  Port {port}\n\
+         Host faster\n  HostName 127.0.0.1\n  Port {port}\n  ConnectTimeout 1\n\
+         Host behind\n  HostName 127.0.0.1\n  Port 1\n  ProxyJump bastion\n\
+         Host behind-alt\n  HostName 127.0.0.1\n  Port 1\n  ProxyJump bastion-alt\n\
+         Host behind-fast\n  HostName 127.0.0.1\n  Port 1\n  ProxyJump bastion-fast\n"
+    ));
+    let transport = SshTransport::new(config, "nobody".to_owned())
+        .with_connect_timeout(Duration::from_secs(2))
+        .with_handshake_timeout(Duration::from_millis(120));
+
+    let make_host = |name: &str, addr: &str| Host {
+        name: name.to_owned(),
+        addr: addr.to_owned(),
+        ..black_hole()
+    };
+
+    for (name, addr, expected_host, expected_accepts) in [
+        ("alias-a", "alias-a", "alias-a", 1),
+        ("behind", "behind", "bastion", 1),
+        ("behind", "behind-alt", "bastion-alt", 1),
+        ("behind", "behind-fast", "bastion-fast", 1),
+        ("faster", "faster", "faster", 1),
+    ] {
+        let err = transport
+            .exec(&make_host(name, addr), "true", None)
+            .await
+            .expect_err("silent listener must time out handshake");
+        assert_eq!(err.host(), expected_host, "{name}->{addr}");
+        assert_eq!(
+            accepted_count.load(Ordering::SeqCst),
+            expected_accepts,
+            "{name}->{addr}"
+        );
+    }
+
+    let transport = transport.with_handshake_timeout(Duration::from_millis(150));
+    let fourth_err = transport
+        .exec(&make_host("behind", "behind"), "true", None)
+        .await
+        .expect_err("changed handshake timeout must invalidate prior timeout memo");
+    assert_eq!(fourth_err.host(), "bastion");
+    assert_eq!(accepted_count.load(Ordering::SeqCst), 2);
+
+    let transport = transport.with_connect_timeout(Duration::from_secs(3));
+    let fifth_err = transport
+        .exec(&make_host("alias-a", "alias-a"), "true", None)
+        .await
+        .expect_err("changed connect timeout must invalidate prior timeout memo");
+    assert_eq!(fifth_err.host(), "alias-a");
+    assert_eq!(accepted_count.load(Ordering::SeqCst), 3);
+    assert!(
+        transport.direct_sessions.lock().unwrap().is_empty(),
+        "failed direct connections must prune empty pool cells"
+    );
+
+    let transport = transport.with_handshake_timeout(Duration::from_millis(250));
+    let cancelled = timeout(
+        Duration::from_millis(30),
+        transport.exec(&make_host("alias-a", "alias-a"), "true", None),
+    )
+    .await;
+    assert!(cancelled.is_err(), "outer timeout must cancel handshake");
+    assert!(
+        transport.direct_sessions.lock().unwrap().is_empty(),
+        "cancelled direct connect must prune its empty pool cell"
+    );
+
+    accept_task.abort();
+}
+
+#[test]
+fn endpoint_keys_preserve_field_boundaries() {
+    let config = SshConfigFile::parse(
+        "Host first\n  User alice@corp\n  HostName box\n\
+         Host second\n  User alice\n  HostName corp@box\n\
+         Host bracket-host\n  User alice\n  HostName foo[bar]\n\
+         Host alias-host\n  User alice\n  HostName foo\n  HostKeyAlias bar\n\
+         Host kh-file\n  User alice\n  HostName box\n  UserKnownHostsFile /tmp/kh\n  IdentityFile /tmp/id\n\
+         Host kh-slash\n  User alice\n  HostName box\n  UserKnownHostsFile /tmp/kh/\n  IdentityFile /tmp/id\n\
+         Host id-slash\n  User alice\n  HostName box\n  UserKnownHostsFile /tmp/kh\n  IdentityFile /tmp/id/\n",
+    );
+    let transport = SshTransport::new(config, "nobody".to_owned());
+    let resolve = |name: &str| {
+        transport.resolve(&Host {
+            name: name.to_owned(),
+            addr: name.to_owned(),
+            ..black_hole()
+        })
+    };
+
+    for (left, right) in [
+        ("first", "second"),
+        ("bracket-host", "alias-host"),
+        ("kh-file", "kh-slash"),
+        ("kh-file", "id-slash"),
+    ] {
+        let a = resolve(left);
+        let b = resolve(right);
+        assert_ne!(
+            super::DirectEndpoint::from_target(&a),
+            super::DirectEndpoint::from_target(&b),
+            "{left} vs {right}"
+        );
+        assert_ne!(
+            transport.full_session_endpoint(&a).unwrap(),
+            transport.full_session_endpoint(&b).unwrap(),
+            "{left} vs {right}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clear_unless_restored_then_holds_cell_lock_across_followup() {
+    let host_cell = Arc::new(Mutex::new(Some("stale")));
+    let direct_cell = Arc::new(Mutex::new(Some("stale")));
+
+    let held_direct = direct_cell.lock().await;
+    let forget = {
+        let host_cell = Arc::clone(&host_cell);
+        let direct_cell = Arc::clone(&direct_cell);
+        tokio::spawn(async move {
+            super::clear_unless_restored_then(
+                &host_cell,
+                || 0,
+                |_| async move {
+                    *direct_cell.lock().await = None;
+                },
+            )
+            .await;
+        })
+    };
+    for _ in 0..8 {
+        task::yield_now().await;
+    }
+    assert!(
+        host_cell.try_lock().is_err(),
+        "host cell must stay locked until direct pool eviction completes"
+    );
+    assert!(!forget.is_finished());
+
+    drop(held_direct);
+    forget.await.unwrap();
+    assert_eq!(*host_cell.lock().await, None);
+    assert_eq!(*direct_cell.lock().await, None);
+}
+
+#[test]
+fn negated_match_predicates_and_case_insensitive_match_host_follow_openssh() {
+    let negated_cfg = SshConfigFile::parse(
+        "Match host node !user alice\n\
+           ProxyCommand /usr/bin/proxy %h %p\n",
+    );
+    let resolved = negated_cfg.resolve_granting("node", "alice", &["/usr/bin/proxy".to_owned()]);
+    assert!(
+        resolved.proxy_command.is_none(),
+        "unsupported negated Match predicate must not enable ProxyCommand"
+    );
+    assert!(
+        resolved
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("!user")),
+        "{:?}",
+        resolved.unresolved
+    );
+
+    let case_cfg = SshConfigFile::parse(
+        "Host node\n\
+           HostName NODE.EXAMPLE\n\
+         Match host node.example\n\
+           ProxyCommand /usr/bin/proxy %h %p\n",
+    );
+    let case_resolved = case_cfg.resolve_granting("node", "alice", &["/usr/bin/proxy".to_owned()]);
+    assert_eq!(
+        case_resolved.proxy_command.as_deref(),
+        Some(
+            &[
+                "/usr/bin/proxy".to_owned(),
+                "NODE.EXAMPLE".to_owned(),
+                "22".to_owned()
+            ][..]
+        )
+    );
+    assert!(
+        case_resolved.unresolved.is_empty(),
+        "{:?}",
+        case_resolved.unresolved
+    );
+}
+
+#[test]
+fn hostname_tokens_expand_before_match_and_verification() {
+    let cfg = SshConfigFile::parse(
+        "Host node*\n\
+           HostName %h.example\n\
+         Match host node1.example\n\
+           Port 2222\n\
+         Host literal\n\
+           HostName a%%b.example\n\
+         Host bad-token\n\
+           HostName %r.example\n\
+         Host trailing\n\
+           HostName host%\n",
+    );
+    let n1 = cfg.resolve("node1", "alice");
+    let n2 = cfg.resolve("node2", "alice");
+    assert_eq!(n1.hostname, "node1.example");
+    assert_eq!(n1.port, 2222);
+    assert_eq!(n1.verification_host_port(), ("node1.example", 2222));
+    assert_eq!(n2.hostname, "node2.example");
+    assert_eq!(n2.port, 22);
+    assert_eq!(n2.verification_host_port(), ("node2.example", 22));
+    assert!(n1.unresolved.is_empty());
+    assert!(n2.unresolved.is_empty());
+
+    let literal = cfg.resolve("literal", "alice");
+    assert_eq!(literal.hostname, "a%b.example");
+    assert!(literal.unresolved.is_empty());
+
+    let bad = cfg.resolve("bad-token", "alice");
+    assert!(
+        bad.unresolved
+            .iter()
+            .any(|reason| reason.contains("unsupported token %r")),
+        "{:?}",
+        bad.unresolved
+    );
+    let trailing = cfg.resolve("trailing", "alice");
+    assert!(
+        trailing
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("trailing %")),
+        "{:?}",
+        trailing.unresolved
+    );
+}
+
+#[test]
+fn ssh_path_expansion_normalizes_tilde_expands_tokens_and_anchors_relative_paths() {
+    use crate::paths;
+
+    let cfg = SshConfigFile::parse(
+        "Host box\n\
+           HostName Box.Example\n\
+           Port 2222\n\
+           User alice\n\
+           UserKnownHostsFile ~//tmp/host-keys ./relative-kh\n\
+           CertificateFile ~/.ssh/%h-%r-%p-%n-cert.pub\n\
+           CertificateFile ./relative-cert.pub\n\
+           IdentityFile ~/.ssh/%h-id\n\
+           IdentityFile ./relative-id\n\
+         Host multi-id\n\
+           IdentityFile /tmp/a /tmp/b\n\
+         Host multi-cert\n\
+           CertificateFile /tmp/a /tmp/b\n\
+         Host named-tilde\n\
+           UserKnownHostsFile ~root/host-keys\n\
+         Host bad-cert-token\n\
+           CertificateFile ~/.ssh/%u-cert.pub\n\
+         Host env-id\n\
+           IdentityFile ${HOME}/.ssh/id_ed25519\n",
+    );
+    let resolved = cfg.resolve("box", "nobody");
+    assert!(resolved.unresolved.is_empty(), "{:?}", resolved.unresolved);
+    let home = paths::home().expect("HOME must be set in tests");
+    let cwd = env::current_dir().unwrap();
+
+    assert_eq!(
+        resolved.user_known_hosts_files.as_deref(),
+        Some(&[home.join("tmp/host-keys"), cwd.join("relative-kh")][..])
+    );
+    assert_eq!(
+        resolved.certificate_files,
+        vec![
+            home.join(".ssh/box.example-alice-2222-box-cert.pub"),
+            cwd.join("relative-cert.pub"),
+        ]
+    );
+    assert_eq!(
+        resolved.identity_files,
+        vec![home.join(".ssh/box.example-id"), cwd.join("relative-id")]
+    );
+
+    let multi_id = cfg.resolve("multi-id", "alice");
+    assert!(
+        multi_id
+            .unresolved
+            .iter()
+            .any(|msg| msg.contains("identityfile")),
+        "{:?}",
+        multi_id.unresolved
+    );
+    let multi_cert = cfg.resolve("multi-cert", "alice");
+    assert!(
+        multi_cert
+            .unresolved
+            .iter()
+            .any(|msg| msg.contains("certificatefile")),
+        "{:?}",
+        multi_cert.unresolved
+    );
+
+    let named = cfg.resolve("named-tilde", "alice");
+    assert!(
+        named
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("~user")),
+        "{:?}",
+        named.unresolved
+    );
+    let bad_cert = cfg.resolve("bad-cert-token", "alice");
+    assert!(
+        bad_cert
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("CertificateFile") && reason.contains("%u")),
+        "{:?}",
+        bad_cert.unresolved
+    );
+    let env_id = cfg.resolve("env-id", "alice");
+    assert!(
+        env_id.unresolved.iter().any(
+            |reason| reason.contains("IdentityFile") && reason.contains("environment variable")
+        ),
+        "{:?}",
+        env_id.unresolved
+    );
+}
+
+#[test]
+fn ssh_uri_proxy_jump_decodes_user_handles_trailing_slash_and_rejects_malformed_uris() {
+    let valid = JumpSpec::parse("ssh://alice%40realm@jump.example:3022/").unwrap();
+    assert_eq!(valid.user.as_deref(), Some("alice@realm"));
+    assert_eq!(valid.host, "jump.example");
+    assert_eq!(valid.port, Some(3022));
+
+    let v6 = JumpSpec::parse("ssh://bob%2Bops@[2001:db8::1]:2222/").unwrap();
+    assert_eq!(v6.user.as_deref(), Some("bob+ops"));
+    assert_eq!(v6.host, "2001:db8::1");
+    assert_eq!(v6.port, Some(2222));
+
+    for bad in [
+        "ssh://alice@jump.example/extra",
+        "ssh://alice@jump.example?foo=bar",
+        "ssh://alice@jump.example#frag",
+        "ssh://alice%ZZ@jump.example",
+        "ssh://alice%00@jump.example",
+        "ssh://@jump.example",
+    ] {
+        assert!(JumpSpec::parse(bad).is_none(), "{bad} must not parse");
+        let cfg = SshConfigFile::parse(&format!("Host target\n  ProxyJump {bad}\n"));
+        let resolved = cfg.resolve("target", "alice");
+        assert!(
+            !resolved.unresolved.is_empty(),
+            "{bad} must mark target unresolved"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_certificate_file_fails_without_blocking() {
+    use spacedeck_test_support::ScratchDir;
+    use std::process::Command;
+
+    let dir = ScratchDir::new("ssh-fifo-cert");
+    let fifo = dir.path().join("cert.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo must exist on unix");
+    assert!(status.success());
+
+    let problem = super::certificate_file_problem(&fifo, 1_700_000_000)
+        .expect("FIFO certificate path must be rejected");
+    assert!(problem.contains("not a regular file"), "{problem}");
+}
+
+#[test]
+fn conditional_include_preserves_enclosing_scope_and_unsupported_match() {
+    use spacedeck_test_support::ScratchDir;
+
+    let dir = ScratchDir::new("ssh-conditional-include");
+    let inc_host = dir.path().join("inc_host.conf");
+    fs::write(
+        &inc_host,
+        "Host *\n  User from_inc\n  ProxyCommand /usr/bin/nc %h %p\n",
+    )
+    .unwrap();
+    let cfg = SshConfigFile::parse_with_base(
+        &format!(
+            "Host scoped\n  Include {}\n  User parent_after\n  Port 2222\nHost other\n  Port 2223\n",
+            inc_host.display()
+        ),
+        dir.path(),
+    )
+    .unwrap();
+    let grants = vec!["/usr/bin/nc".to_owned()];
+
+    let scoped = cfg.resolve_granting("scoped", "default", &grants);
+    assert!(scoped.unresolved.is_empty(), "{:?}", scoped.unresolved);
+    assert_eq!(scoped.user, "from_inc");
+    assert_eq!(scoped.port, 2222);
+    assert!(scoped.proxy_command.is_some());
+
+    let other = cfg.resolve_granting("other", "default", &grants);
+    assert!(other.unresolved.is_empty(), "{:?}", other.unresolved);
+    assert_eq!(other.user, "default");
+    assert_eq!(other.port, 2223);
+    assert!(other.proxy_command.is_none());
+
+    let unmatched = cfg.resolve_granting("third", "default", &grants);
+    assert!(
+        unmatched.unresolved.is_empty(),
+        "{:?}",
+        unmatched.unresolved
+    );
+    assert_eq!(unmatched.user, "default");
+    assert_eq!(unmatched.port, 22);
+    assert!(unmatched.proxy_command.is_none());
+
+    let match_cfg = SshConfigFile::parse_with_base(
+        &format!("Match exec \"false\"\n  Include {}\n", inc_host.display()),
+        dir.path(),
+    )
+    .unwrap();
+    let affected = match_cfg.resolve_granting("anything", "default", &grants);
+    assert!(
+        affected
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("unsupported Match condition")),
+        "conditional Include under unsupported Match must fail closed: {:?}",
+        affected.unresolved
+    );
+    assert!(
+        affected.proxy_command.is_none(),
+        "granted ProxyCommand under unsupported Match Include must not apply"
+    );
+}
+
+#[test]
+fn host_and_match_host_patterns_treat_brackets_literally() {
+    let cfg = SshConfigFile::parse(
+        "Host node[12]\n  User bracket-host\nMatch host mnode[12]\n  User bracket-match\n",
+    );
+    assert_eq!(cfg.resolve("node1", "default").user, "default");
+    assert_eq!(cfg.resolve("node2", "default").user, "default");
+    assert_eq!(cfg.resolve("node[12]", "default").user, "bracket-host");
+    assert_eq!(cfg.resolve("mnode1", "default").user, "default");
+    assert_eq!(cfg.resolve("mnode2", "default").user, "default");
+    assert_eq!(cfg.resolve("mnode[12]", "default").user, "bracket-match");
+}
+
+#[cfg(unix)]
+#[test]
+fn approval_identity_binds_effective_known_hosts_and_encodes_non_utf8_paths_losslessly() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cfg = SshConfigFile::parse("Host target\n  HostName 192.0.2.10\n  User ops\n");
+    let transport = SshTransport::new(cfg, "default".to_owned());
+    let host = Host {
+        name: "target".to_owned(),
+        addr: "target".to_owned(),
+        local: false,
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus: 0,
+        slots: 1,
+        slots_explicit: false,
+        strict_gpu: false,
+        strict_runner: false,
+        path: None,
+        state_root: None,
+        mac: None,
+        reserve: None,
+        window: None,
+        identity: None,
+    };
+    let identity = transport.approval_identity(&host).unwrap();
+    let expected_default = paths::home()
+        .expect("HOME must be set in tests")
+        .join(".ssh")
+        .join("known_hosts");
+    let expected_str = expected_default
+        .to_str()
+        .expect("test HOME path should be valid UTF-8");
+    assert_eq!(
+        identity["known_hosts_files"],
+        serde_json::json!([expected_str])
+    );
+
+    let p1 = PathBuf::from(OsStr::from_bytes(b"/tmp/key-\x80"));
+    let p2 = PathBuf::from(OsStr::from_bytes(b"/tmp/key-\x81"));
+    assert_ne!(
+        super::encode_path(&p1),
+        super::encode_path(&p2),
+        "distinct non-UTF-8 paths must not collide in approval identity"
+    );
+}
+
+#[test]
+fn ssh_uri_jump_username_matches_openssh_plus_and_semicolon_rules() {
+    let plus = JumpSpec::parse("ssh://bob+ops@jump:2222").unwrap();
+    assert_eq!(plus.user.as_deref(), Some("bob ops"));
+    assert_eq!(plus.host, "jump");
+    assert_eq!(plus.port, Some(2222));
+
+    let semi = JumpSpec::parse("ssh://bob;par@jump:2222").unwrap();
+    assert_eq!(semi.user.as_deref(), Some("bob"));
+
+    let combined = JumpSpec::parse("ssh://bob+ops;par@jump:2222").unwrap();
+    assert_eq!(combined.user.as_deref(), Some("bob ops"));
+
+    let encoded_plus = JumpSpec::parse("ssh://bob%2bops@jump:2222").unwrap();
+    assert_eq!(encoded_plus.user.as_deref(), Some("bob+ops"));
+
+    let encoded_semi = JumpSpec::parse("ssh://bob%3bpar@jump:2222").unwrap();
+    assert_eq!(encoded_semi.user.as_deref(), Some("bob;par"));
+
+    assert!(JumpSpec::parse("ssh://;par@jump:2222").is_none());
+    let cfg = SshConfigFile::parse("Host t\n  ProxyJump ssh://;par@jump:2222\n");
+    assert!(
+        cfg.resolve("t", "me")
+            .unresolved
+            .iter()
+            .any(|msg| msg.contains("empty URI username"))
+    );
+}
+
+#[test]
+fn learn_plain_key_accepts_huge_timeout_without_panicking() {
+    use spacedeck_test_support::ScratchDir;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = ScratchDir::new("ssh-learn-huge-timeout");
+    let kh = dir.path().join("known_hosts");
+    let key = super::keys::parse_public_key_base64(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIMJ4mF0p6T5t4S3e1G6h8J2k4L6m8N0p2Q4r6S8t0U2v",
+    )
+    .unwrap();
+    let verifier = super::KeyVerifier {
+        host: "huge.example".to_owned(),
+        port: 22,
+        policy: HostKeyPolicy::AcceptNew,
+        learn_timeout: Duration::MAX,
+        verdict: Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8())),
+        verdict_file: Arc::new(StdMutex::new(None)),
+        cancel: super::HandshakeCancel::new().0,
+        authority_files: vec![kh.clone()],
+    };
+    let cancelled = AtomicBool::new(false);
+    assert!(verifier.learn_plain_key(&key, Instant::now().checked_add(Duration::MAX), &cancelled));
+    let written = fs::read_to_string(&kh).unwrap();
+    assert!(written.contains("huge.example "), "{written:?}");
+}
+
+#[test]
+fn match_host_keeps_original_verdict_across_include_and_continuation_after_hostname_change() {
+    let dir = temp_config_dir("match-verdict-include");
+    let inc = dir.join("inc.conf");
+    fs::write(&inc, "Host *\n  UserKnownHostsFile /custom/hosts\n").unwrap();
+    let root = dir.join("config");
+    fs::write(
+        &root,
+        format!(
+            "Match host alias\n  HostName real\n  Include {}\n  ProxyCommand /bin/true\n",
+            inc.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = SshConfigFile::load_result(&root).unwrap();
+    let grant = vec!["/bin/true".to_owned()];
+    let target = cfg.resolve_granting("alias", "me", &grant);
+    assert!(target.unresolved.is_empty(), "{target:?}");
+    assert_eq!(target.hostname, "real");
+    assert_eq!(
+        target.user_known_hosts_files,
+        Some(vec![PathBuf::from("/custom/hosts")])
+    );
+    assert_eq!(target.proxy_command, Some(vec!["/bin/true".to_owned()]));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ssh_config_path_directives_preserve_openssh_backslash_semantics() {
+    let cfg = SshConfigFile::parse(
+        "Host t1\n  UserKnownHostsFile /tmp/a\\b\n  CertificateFile /tmp/c\\d\n  IdentityFile /tmp/e\\f\n\
+         Host t2\n  UserKnownHostsFile \"/tmp/a\\b\" \"/tmp/x\\\\y\" \"/tmp/q\\\"r\"\n\
+         Host t3\n  UserKnownHostsFile /tmp/a\\\n",
+    );
+    let t1 = cfg.resolve("t1", "me");
+    assert!(t1.unresolved.is_empty(), "{t1:?}");
+    assert_eq!(
+        t1.user_known_hosts_files,
+        Some(vec![PathBuf::from("/tmp/a\\b")])
+    );
+    assert_eq!(t1.certificate_files, vec![PathBuf::from("/tmp/c\\d")]);
+    assert_eq!(t1.identity_files, vec![PathBuf::from("/tmp/e\\f")]);
+
+    let t2 = cfg.resolve("t2", "me");
+    assert!(t2.unresolved.is_empty(), "{t2:?}");
+    assert_eq!(
+        t2.user_known_hosts_files,
+        Some(vec![
+            PathBuf::from("/tmp/a\\b"),
+            PathBuf::from("/tmp/x\\y"),
+            PathBuf::from("/tmp/q\"r"),
+        ])
+    );
+
+    let t3 = cfg.resolve("t3", "me");
+    assert!(t3.unresolved.is_empty(), "{t3:?}");
+    assert_eq!(
+        t3.user_known_hosts_files,
+        Some(vec![PathBuf::from("/tmp/a\\")])
+    );
+}
+
+#[test]
+fn learn_plain_key_rejects_already_expired_deadline_on_unlocked_file() {
+    use spacedeck_test_support::ScratchDir;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = ScratchDir::new("ssh-learn-expired-deadline");
+    let kh = dir.path().join("known_hosts");
+    let key = super::keys::parse_public_key_base64(
+        "AAAAC3NzaC1lZDI1NTE5AAAAIMJ4mF0p6T5t4S3e1G6h8J2k4L6m8N0p2Q4r6S8t0U2v",
+    )
+    .unwrap();
+    let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
+    let verifier = super::KeyVerifier {
+        host: "expired.example".to_owned(),
+        port: 22,
+        policy: HostKeyPolicy::AcceptNew,
+        learn_timeout: Duration::from_secs(1),
+        verdict: Arc::clone(&verdict),
+        verdict_file: Arc::new(StdMutex::new(None)),
+        cancel: super::HandshakeCancel::new().0,
+        authority_files: vec![kh.clone()],
+    };
+    let cancelled = AtomicBool::new(false);
+    let expired = Instant::now().checked_sub(Duration::from_secs(1));
+    assert!(expired.is_some());
+    assert!(!verifier.learn_plain_key(&key, expired, &cancelled));
+    assert_eq!(
+        KeyVerdict::from_u8(verdict.load(Ordering::Relaxed)),
+        KeyVerdict::CouldNotLearn
+    );
+    assert!(
+        !kh.exists(),
+        "expired learn deadline must not create or append known_hosts"
+    );
+}
+
+#[test]
+fn identity_file_none_suppresses_defaults_without_resolving_literal_none() {
+    let none_only = SshConfigFile::parse("Host a\n  HostName 192.0.2.1\n  IdentityFile none\n");
+    let resolved = none_only.resolve("a", "ops");
+    assert!(resolved.identity_files.is_empty());
+    assert!(resolved.identity_files_disabled);
+
+    let eq_upper = SshConfigFile::parse("Host a\n  HostName 192.0.2.1\n  IdentityFile=NONE\n");
+    let resolved_eq = eq_upper.resolve("a", "ops");
+    assert!(resolved_eq.identity_files.is_empty());
+    assert!(resolved_eq.identity_files_disabled);
+
+    let quoted = SshConfigFile::parse("Host a\n  HostName 192.0.2.1\n  IdentityFile \"none\"\n");
+    let resolved_quoted = quoted.resolve("a", "ops");
+    assert!(resolved_quoted.identity_files.is_empty());
+    assert!(resolved_quoted.identity_files_disabled);
+
+    let none_then_key = SshConfigFile::parse(
+        "Host a\n  HostName 192.0.2.1\n  IdentityFile none\n  IdentityFile /tmp/explicit\n",
+    );
+    let resolved_after = none_then_key.resolve("a", "ops");
+    assert_eq!(
+        resolved_after.identity_files,
+        vec![PathBuf::from("/tmp/explicit")]
+    );
+    assert!(!resolved_after.identity_files_disabled);
+
+    let key_then_none = SshConfigFile::parse(
+        "Host a\n  HostName 192.0.2.1\n  IdentityFile /tmp/explicit\n  IdentityFile none\n",
+    );
+    let resolved_before = key_then_none.resolve("a", "ops");
+    assert_eq!(
+        resolved_before.identity_files,
+        vec![PathBuf::from("/tmp/explicit")]
+    );
+    assert!(!resolved_before.identity_files_disabled);
+
+    let default_cfg = SshConfigFile::parse("Host a\n  HostName 192.0.2.1\n");
+    let host = Host {
+        name: "a".to_owned(),
+        addr: "a".to_owned(),
+        local: false,
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus: 0,
+        slots: 1,
+        slots_explicit: false,
+        strict_gpu: false,
+        strict_runner: false,
+        path: None,
+        state_root: None,
+        mac: None,
+        reserve: None,
+        window: None,
+        identity: None,
+    };
+    let ep_none = super::DirectEndpoint::from_target(&none_only.resolve("a", "ops"));
+    let ep_default = super::DirectEndpoint::from_target(&default_cfg.resolve("a", "ops"));
+    assert_ne!(ep_none, ep_default);
+
+    let id_none = SshTransport::new(none_only, "ops".to_owned())
+        .approval_identity(&host)
+        .unwrap();
+    let id_default = SshTransport::new(default_cfg, "ops".to_owned())
+        .approval_identity(&host)
+        .unwrap();
+    assert_ne!(id_none, id_default);
+    assert_eq!(id_none["identity_files_disabled"], serde_json::json!(true));
 }

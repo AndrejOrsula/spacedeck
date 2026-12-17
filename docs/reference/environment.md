@@ -88,7 +88,7 @@ Used by tests and project checks.
 | `SPACEDECK_RING_APPEND_HOST` | Synthetic host name for concurrent telemetry appends. | `crates/spacedeck_core/tests/state_integrity.rs` |
 | `SPACEDECK_SCRATCH_CLEANUP_CHILD` | Scratch cleanup child under private TMPDIR. | `crates/spacedeck_test_support/src/lib.rs` |
 | `SPACEDECK_SCRATCH_LABEL_CHILD` | Scratch path-label child under its private temp root. | `crates/spacedeck_test_support/src/lib.rs` |
-| `SPACEDECK_SSH_TEST_CHILD` | Loopback SSH child (local-bastion streaming, rejected agent or file key) with private HOME and fixture agent socket. | `crates/spacedeck_core/src/ssh/tests/loopback.rs` |
+| `SPACEDECK_SSH_TEST_CHILD` | Loopback SSH child (local-bastion streaming, rejected agent or file key) with private HOME and fixture agent socket. | `crates/spacedeck_core/src/ssh/tests/certificate_loopback.rs`, `crates/spacedeck_core/src/ssh/tests/loopback.rs` |
 | `SPACEDECK_STATE_LOCK_HOLDER` | Interprocess-lock child data path. | `crates/spacedeck_core/tests/state_integrity.rs` |
 | `SPACEDECK_TUI_EDITOR_CHILD` | Editor-choice test child; value must match the editor selected from `VISUAL` and `EDITOR`. | `crates/spacedeck_tui/src/tests.rs` |
 | `SPACEDECK_TUI_NATIVE_LOCAL_CHILD` | Native local-success child with private HOME, XDG and TMPDIR. | `crates/spacedeck_tui/tests/local_success.rs` |

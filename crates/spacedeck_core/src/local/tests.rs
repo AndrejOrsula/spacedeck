@@ -1,4 +1,6 @@
-use super::{Host, HostTransport, LocalProcessContext, LocalTransport, OnceLock, SshTransport};
+use super::{
+    AtomicBool, Host, HostTransport, LocalProcessContext, LocalTransport, OnceLock, SshTransport,
+};
 use crate::ssh::SshConfigFile;
 use crate::transport::Transport;
 use std::path::PathBuf;
@@ -44,6 +46,7 @@ fn router(context: LocalProcessContext) -> HostTransport {
     HostTransport {
         ssh: SshTransport::new(SshConfigFile::default(), "fixture-user".to_owned()),
         local,
+        shutting_down: AtomicBool::new(false),
     }
 }
 

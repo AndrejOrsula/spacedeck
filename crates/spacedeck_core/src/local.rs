@@ -7,6 +7,7 @@
 //! router uses a sanitized production context for local inventory hosts.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::capability;
 use crate::inventory::{Host, LocalIdentity};
@@ -37,6 +38,7 @@ use tokio::sync::mpsc;
 pub struct HostTransport {
     ssh: SshTransport,
     local: OnceLock<Result<LocalTransport, String>>,
+    shutting_down: AtomicBool,
 }
 
 impl HostTransport {
@@ -46,6 +48,7 @@ impl HostTransport {
         Self {
             ssh,
             local: OnceLock::new(),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -53,6 +56,22 @@ impl HostTransport {
     #[must_use]
     pub fn ssh(&self) -> &SshTransport {
         &self.ssh
+    }
+
+    /// Permanently closes this transport and prevents new SSH or local operations.
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.ssh.shutdown().await;
+    }
+
+    fn reject_if_shutting_down(&self, host: &Host) -> Result<(), TransportError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(TransportError::Unreachable {
+                host: host.name.clone(),
+                message: "transport closed".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Returns the current local account and kernel hostname.
@@ -184,18 +203,18 @@ impl Transport for HostTransport {
         host: &'a Host,
         wire: &'a WireCommand,
     ) -> BoxFuture<'a, Result<WireCommand, TransportError>> {
-        if host.local && host.identity.is_some() {
-            // A local entry that pins an identity is probed before it runs
-            // anything; one without keeps the probe-free path.
+        if host.local {
             let wire = wire.clone();
             Box::pin(async move {
-                let capabilities = capability::probe(self, host).await?;
-                capability::check_identity(host, &capabilities)?;
+                self.reject_if_shutting_down(host)?;
+                if host.identity.is_some() {
+                    // A local entry that pins an identity is probed before it runs
+                    // anything; one without keeps the probe-free path.
+                    let capabilities = capability::probe(self, host).await?;
+                    capability::check_identity(host, &capabilities)?;
+                }
                 Ok(wire)
             })
-        } else if host.local {
-            let wire = wire.clone();
-            Box::pin(async move { Ok(wire) })
         } else {
             self.ssh.wire_command_for(host, wire)
         }
@@ -208,8 +227,10 @@ impl Transport for HostTransport {
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if host.local {
-            let local = self.local_transport(host);
-            Box::pin(async move { local?.exec(host, command, stdin).await })
+            Box::pin(async move {
+                self.reject_if_shutting_down(host)?;
+                self.local_transport(host)?.exec(host, command, stdin).await
+            })
         } else {
             self.ssh.exec(host, command, stdin)
         }
@@ -223,9 +244,9 @@ impl Transport for HostTransport {
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if host.local {
-            let local = self.local_transport(host);
             Box::pin(async move {
-                local?
+                self.reject_if_shutting_down(host)?;
+                self.local_transport(host)?
                     .exec_with_limit(host, command, stdin, max_bytes)
                     .await
             })
@@ -242,8 +263,12 @@ impl Transport for HostTransport {
         chunks: mpsc::Sender<Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if host.local {
-            let local = self.local_transport(host);
-            Box::pin(async move { local?.exec_streaming(host, command, stdin, chunks).await })
+            Box::pin(async move {
+                self.reject_if_shutting_down(host)?;
+                self.local_transport(host)?
+                    .exec_streaming(host, command, stdin, chunks)
+                    .await
+            })
         } else {
             self.ssh.exec_streaming(host, command, stdin, chunks)
         }
@@ -258,9 +283,9 @@ impl Transport for HostTransport {
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if host.local {
-            let local = self.local_transport(host);
             Box::pin(async move {
-                local?
+                self.reject_if_shutting_down(host)?;
+                self.local_transport(host)?
                     .exec_streaming_with_limit(host, command, stdin, chunks, max_bytes)
                     .await
             })
