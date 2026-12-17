@@ -17,15 +17,20 @@ use crate::ring::Ring;
 use crate::ssh::{SshConfigDiagnostic, SshConfigFile};
 use crate::transport::Transport;
 use crate::usage::UsageCounter;
-use crate::{capability, ledger, paths, plan, ring, ssh, statedir, telemetry};
+use crate::{capability, contract, ledger, paths, plan, ring, ssh, statedir, telemetry};
 use russh::keys;
+#[cfg(unix)]
+use rustix::fs::{Access, access};
+#[cfg(unix)]
+use rustix::io::Errno;
 use std::fmt::{Display, Formatter};
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic;
 use std::sync::atomic::AtomicU64;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fmt, fs, process};
 
 /// Local stores a face has already selected for its state reads.
@@ -191,9 +196,28 @@ pub fn local_checks_with_stores(
     config: Option<&crate::Config>,
     stores: &LocalStores,
 ) -> Vec<Check> {
+    local_checks_for_hosts(config, stores, None)
+}
+
+/// Runs local checks against selected stores, scoping per-host SSH certificate
+/// checks to `hosts` when a caller narrows `doctor` to a host subset.
+#[must_use]
+pub fn local_checks_for_hosts(
+    config: Option<&crate::Config>,
+    stores: &LocalStores,
+    hosts: Option<&[crate::Host]>,
+) -> Vec<Check> {
     let mut checks = vec![state_check_for(stores), ssh_agent()];
+    if let Some(config) = config
+        && let Some(check) = proxy_command_checks(config)
+    {
+        checks.push(check);
+    }
     if let Some(path) = ssh::user_config_path() {
         checks.extend(ssh_include_checks(&path));
+        if let Some(config) = config {
+            checks.extend(ssh_certificate_checks_for_hosts(config, hosts, &path));
+        }
     }
     checks.extend(store_checks_from(config, stores));
     checks.push(faces_check());
@@ -597,18 +621,27 @@ pub fn host_check(host: &HostCapabilities) -> Check {
 }
 
 /// One `warn` per `Include` in the SSH configuration at `path` that cannot
-/// be followed, with the reason.
+/// be followed, or for an unreadable root file, with the reason.
 ///
-/// The transport loads that file strictly and refuses every host while any
-/// include is unreadable, so this is exactly the kind of thing `doctor`
-/// exists to name: every `ping` failed with "SSH configuration is unresolved"
-/// while `doctor` said nothing. The file is read leniently here so one bad
-/// include is reported without hiding the others. A missing or unreadable
-/// root file is not reported: no configuration is a normal state.
+/// The transport loads that file strictly and refuses every host while the
+/// root file or any include is unreadable, so this is exactly the kind of
+/// thing `doctor` exists to name: every `ping` failed with "SSH configuration
+/// is unresolved" while `doctor` said nothing. The file is read leniently here
+/// so one bad include is reported without hiding the others. A missing root
+/// file is not reported: no configuration is a normal state.
 #[must_use]
 pub fn ssh_include_checks(path: &Path) -> Vec<Check> {
-    let Ok(config) = SshConfigFile::load_lenient(path) else {
-        return Vec::new();
+    let config = match SshConfigFile::load_lenient(path) {
+        Ok(config) => config,
+        Err(error) => {
+            return vec![Check::warn(
+                "ssh include",
+                format!(
+                    "{error}; spacedeck will not connect to any host while this SSH \
+                     configuration is unreadable"
+                ),
+            )];
+        }
     };
     config
         .diagnostics()
@@ -626,30 +659,129 @@ pub fn ssh_include_checks(path: &Path) -> Vec<Check> {
         .collect()
 }
 
+/// Verifies that every program granted in `[ssh] proxy_commands` exists, is a
+/// regular file, and is executable by this user.
+///
+/// Returns `None` when no `ProxyCommand` programs are configured.
+#[must_use]
+pub fn proxy_command_checks(config: &crate::Config) -> Option<Check> {
+    if config.ssh.proxy_commands.is_empty() {
+        return None;
+    }
+    let problems: Vec<String> = config
+        .ssh
+        .proxy_commands
+        .iter()
+        .filter_map(|program| proxy_command_problem(program))
+        .collect();
+    if problems.is_empty() {
+        Some(Check::ok(
+            "ssh proxy",
+            format!(
+                "{} granted program(s) executable: {}",
+                config.ssh.proxy_commands.len(),
+                config.ssh.proxy_commands.join(", ")
+            ),
+        ))
+    } else {
+        Some(Check::warn("ssh proxy", problems.join("; ")))
+    }
+}
+
+fn proxy_command_problem(program: &str) -> Option<String> {
+    let path = Path::new(program);
+    if !path.is_absolute() {
+        return Some(format!("{program}: is not an absolute path"));
+    }
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Some(format!("{program}: not found"));
+        }
+        Err(error) => return Some(format!("{program}: {error}")),
+    };
+    if !meta.is_file() {
+        return Some(format!("{program}: is not a regular file"));
+    }
+    #[cfg(unix)]
+    match access(path, Access::EXEC_OK) {
+        Ok(()) => {}
+        Err(Errno::ACCESS) => return Some(format!("{program}: is not executable")),
+        Err(error) => return Some(format!("{program}: {error}")),
+    }
+    None
+}
+
+/// Checks `CertificateFile` entries that guard granted `ProxyCommand` routes
+/// (directly or through a `ProxyJump` bastion), returning one warning per
+/// unusable certificate file with its affected hosts folded.
+#[must_use]
+pub fn ssh_certificate_checks(config: &crate::Config, ssh_config_path: &Path) -> Vec<Check> {
+    ssh_certificate_checks_for_hosts(config, None, ssh_config_path)
+}
+
+/// Checks `CertificateFile` entries for `hosts` (or every exec-eligible host
+/// in `config` when `hosts` is `None`).
+#[must_use]
+pub fn ssh_certificate_checks_for_hosts(
+    config: &crate::Config,
+    hosts: Option<&[crate::Host]>,
+    ssh_config_path: &Path,
+) -> Vec<Check> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    ssh_certificate_checks_at(config, hosts, ssh_config_path, now)
+}
+
+pub(crate) fn ssh_certificate_checks_at(
+    config: &crate::Config,
+    hosts: Option<&[crate::Host]>,
+    ssh_config_path: &Path,
+    now: u64,
+) -> Vec<Check> {
+    let Ok(ssh_config) = SshConfigFile::load_lenient(ssh_config_path) else {
+        return Vec::new();
+    };
+    let default_user = config
+        .defaults
+        .user
+        .clone()
+        .or_else(|| env::var("USER").ok())
+        .unwrap_or_else(|| "root".to_owned());
+    ssh_config
+        .proxy_command_certificate_problems(config, hosts, &default_user, now)
+        .into_iter()
+        .map(|(path, problem, hosts)| {
+            Check::warn(
+                "ssh cert",
+                format!(
+                    "{}: certificate {} {problem}",
+                    contract::fold_hosts(&hosts),
+                    path.display()
+                ),
+            )
+        })
+        .collect()
+}
+
 /// The SSH agent: reachable, and how many identities it holds.
 ///
-/// No agent is not by itself a problem. The transport falls back to key files
-/// — each alias's `IdentityFile`, else `~/.ssh/id_ed25519`, `id_ecdsa` and
-/// `id_rsa` — loaded without a passphrase, because no face can prompt for one.
-/// So an unset `SSH_AUTH_SOCK` beside a default key that loads without one is
-/// `ok`, and says which key logins will use: scoring it `warn` gave every
-/// machine that logs in with an unencrypted key a permanent exit 1 from
-/// `doctor`, a check that could never be made to pass without adding an agent
-/// nothing needed. It stays `warn` when no default key loads, since then only
-/// an `IdentityFile` this check does not read per host can log in.
+/// No agent — or an empty agent — is not by itself a problem. The transport
+/// falls back to key files — each alias's `IdentityFile`, else
+/// `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa` — loaded without a passphrase,
+/// because no face can prompt for one. So an unset `SSH_AUTH_SOCK` or a
+/// reachable agent holding no identities beside a default key that loads
+/// without a passphrase is `ok`, and says which key logins will use: scoring
+/// it `warn` gave every machine that logs in with an unencrypted key a
+/// permanent exit 1 from `doctor`, a check that could never be made to pass
+/// without loading an agent nothing needed. It stays `warn` when no default
+/// key loads, since then only an `IdentityFile` this check does not read per
+/// host can log in.
 #[must_use]
 pub fn ssh_agent() -> Check {
     let Some(sock) = env::var_os("SSH_AUTH_SOCK").filter(|s| !s.is_empty()) else {
-        let home = paths::home();
-        let candidates: Vec<PathBuf> = home
-            .map(|home| {
-                ["id_ed25519", "id_ecdsa", "id_rsa"]
-                    .iter()
-                    .map(|name| home.join(".ssh").join(name))
-                    .collect()
-            })
-            .unwrap_or_default();
-        return agentless_check(&candidates);
+        return agentless_check(&default_key_candidates());
     };
     if !Path::new(&sock).exists() {
         return Check::warn(
@@ -661,29 +793,56 @@ pub fn ssh_agent() -> Check {
         );
     }
     match Command::new("ssh-add").arg("-l").output() {
-        Ok(out) if out.status.success() => {
-            let keys = String::from_utf8_lossy(&out.stdout).lines().count();
-            Check::ok("ssh-agent", format!("{keys} identity(ies) loaded"))
-        }
-        Ok(out) if out.status.code() == Some(1) => Check::warn(
-            "ssh-agent",
-            "reachable and holds no identity; `ssh-add` one before the first fan-out",
-        ),
-        Ok(out) => Check::warn(
-            "ssh-agent",
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        ),
+        Ok(out) => ssh_agent_from_output(&out, &default_key_candidates()),
         Err(e) => Check::warn("ssh-agent", format!("could not run ssh-add: {e}")),
     }
+}
+
+fn ssh_agent_from_output(out: &Output, candidates: &[PathBuf]) -> Check {
+    if out.status.success() {
+        let keys = String::from_utf8_lossy(&out.stdout).lines().count();
+        return Check::ok("ssh-agent", format!("{keys} identity(ies) loaded"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(1)
+        && stderr.trim().is_empty()
+        && stdout.contains("The agent has no identities")
+    {
+        return empty_agent_check(candidates);
+    }
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim().to_owned()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        format!("ssh-add exited with status {}", out.status)
+    };
+    Check::warn("ssh-agent", detail)
+}
+
+fn default_key_candidates() -> Vec<PathBuf> {
+    paths::home()
+        .map(|home| {
+            ["id_ed25519", "id_ecdsa", "id_rsa"]
+                .iter()
+                .map(|name| home.join(".ssh").join(name))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn usable_default_key(candidates: &[PathBuf]) -> Option<&Path> {
+    candidates
+        .iter()
+        .find(|path| path.is_file() && keys::load_secret_key(path, None).is_ok())
+        .map(PathBuf::as_path)
 }
 
 /// The `ssh-agent` line when there is no agent: `ok` when one of `candidates`
 /// loads without a passphrase, `warn` otherwise.
 fn agentless_check(candidates: &[PathBuf]) -> Check {
-    let usable = candidates
-        .iter()
-        .find(|path| path.is_file() && keys::load_secret_key(path, None).is_ok());
-    match usable {
+    match usable_default_key(candidates) {
         Some(path) => Check::ok(
             "ssh-agent",
             format!(
@@ -697,6 +856,23 @@ fn agentless_check(candidates: &[PathBuf]) -> Check {
             "SSH_AUTH_SOCK is not set, and no ~/.ssh/id_ed25519, id_ecdsa or id_rsa loads without \
              a passphrase; spacedeck cannot prompt for one, so each host needs an unencrypted \
              IdentityFile in ~/.ssh/config or an agent",
+        ),
+    }
+}
+
+fn empty_agent_check(candidates: &[PathBuf]) -> Check {
+    match usable_default_key(candidates) {
+        Some(path) => Check::ok(
+            "ssh-agent",
+            format!(
+                "reachable and holds no identity; logins use {}, which needs no passphrase \
+                 (an alias's own IdentityFile takes precedence)",
+                path.display()
+            ),
+        ),
+        None => Check::warn(
+            "ssh-agent",
+            "reachable and holds no identity; `ssh-add` one before the first fan-out",
         ),
     }
 }

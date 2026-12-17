@@ -18,6 +18,16 @@ fn an_unreadable_ssh_include_is_a_warning_with_its_reason() {
     fs::write(&root, "Include good/*\n").unwrap();
     assert!(super::ssh_include_checks(&root).is_empty());
     assert!(super::ssh_include_checks(&dir.join("absent")).is_empty());
+
+    fs::write(&root, [0xff_u8, 0xfe]).unwrap();
+    let invalid = super::ssh_include_checks(&root);
+    assert_eq!(invalid.len(), 1, "{invalid:?}");
+    assert_eq!(invalid[0].verdict, Verdict::Warn);
+    assert!(
+        invalid[0].detail.contains("will not connect"),
+        "{}",
+        invalid[0].detail
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -49,6 +59,54 @@ fn no_agent_with_an_unencrypted_key_is_ok_and_names_the_key() {
         "{}",
         check.detail
     );
+
+    let empty_ok = super::empty_agent_check(&[
+        dir.join("id_missing"),
+        dir.join("id_rsa"),
+        dir.join("id_ed25519"),
+    ]);
+    assert_eq!(empty_ok.verdict, Verdict::Ok, "{}", empty_ok.detail);
+    assert!(
+        empty_ok.detail.contains("reachable and holds no identity")
+            && empty_ok.detail.contains("id_ed25519"),
+        "{}",
+        empty_ok.detail
+    );
+
+    let empty_warn = super::empty_agent_check(&[dir.join("id_rsa"), dir.join("id_missing")]);
+    assert_eq!(empty_warn.verdict, Verdict::Warn, "{}", empty_warn.detail);
+    assert!(
+        empty_warn.detail.contains("ssh-add"),
+        "{}",
+        empty_warn.detail
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::{ExitStatus, Output};
+        let candidates = [dir.join("id_ed25519")];
+        let empty_out = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: b"The agent has no identities.\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        let ok = super::ssh_agent_from_output(&empty_out, &candidates);
+        assert_eq!(ok.verdict, Verdict::Ok, "{}", ok.detail);
+
+        let broken_out = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"error fetching identities: agent refused operation\n".to_vec(),
+        };
+        let warn = super::ssh_agent_from_output(&broken_out, &candidates);
+        assert_eq!(warn.verdict, Verdict::Warn, "{}", warn.detail);
+        assert!(
+            warn.detail.contains("agent refused operation"),
+            "{}",
+            warn.detail
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 use crate::audit::AuditLog;
@@ -506,5 +564,216 @@ fn an_audit_trail_reports_no_record_yet_or_its_record_count() {
     let check = super::audit_check(&log);
     assert_eq!(check.verdict, Verdict::Ok, "{check:?}");
     assert!(check.detail.ends_with(": 2 record(s)"), "{check:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proxy_command_checks_verify_existence_file_type_and_exec_permission() {
+    let dir = doctor_scratch("proxy-commands");
+
+    let empty = crate::Config::default();
+    assert!(super::proxy_command_checks(&empty).is_none());
+
+    let executable = env::current_exe().unwrap();
+    let mut good = crate::Config::default();
+    good.ssh.proxy_commands = vec![executable.to_string_lossy().into_owned()];
+    let ok = super::proxy_command_checks(&good).expect("configured proxy_commands produce a check");
+    assert_eq!(ok.name, "ssh proxy");
+    assert_eq!(ok.verdict, Verdict::Ok, "{ok:?}");
+    assert!(
+        ok.detail.contains("1 granted program(s) executable"),
+        "{ok:?}"
+    );
+    assert!(
+        ok.detail.contains(&executable.display().to_string()),
+        "{ok:?}"
+    );
+
+    let missing = dir.join("missing-proxy");
+    let subdir = dir.join("subdir");
+    fs::create_dir_all(&subdir).unwrap();
+    let non_exec = dir.join("non-exec-proxy");
+    fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut bad = crate::Config::default();
+    bad.ssh.proxy_commands = vec![
+        "relative/proxy".to_owned(),
+        missing.to_string_lossy().into_owned(),
+        subdir.to_string_lossy().into_owned(),
+        non_exec.to_string_lossy().into_owned(),
+    ];
+    let warn = super::proxy_command_checks(&bad).expect("bad proxy_commands produce a warning");
+    assert_eq!(warn.verdict, Verdict::Warn, "{warn:?}");
+    assert!(
+        warn.detail
+            .contains("relative/proxy: is not an absolute path"),
+        "{warn:?}"
+    );
+    assert!(warn.detail.contains("not found"), "{warn:?}");
+    assert!(warn.detail.contains("is not a regular file"), "{warn:?}");
+    #[cfg(unix)]
+    assert!(warn.detail.contains("is not executable"), "{warn:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn write_test_cert(path: &Path, user_cert: bool) {
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    use russh::keys::{Algorithm, PrivateKey, key};
+
+    let ca = PrivateKey::random(&mut key::safe_rng(), Algorithm::Ed25519).unwrap();
+    let subject = PrivateKey::random(&mut key::safe_rng(), Algorithm::Ed25519).unwrap();
+    let mut builder = Builder::new(
+        [9_u8; 16],
+        subject.public_key().key_data().clone(),
+        1_000,
+        2_000,
+    )
+    .unwrap();
+    builder
+        .cert_type(if user_cert {
+            CertType::User
+        } else {
+            CertType::Host
+        })
+        .unwrap();
+    builder.key_id("test-cert").unwrap();
+    builder.valid_principal("alice").unwrap();
+    let cert = builder.sign(&ca).unwrap();
+    fs::write(path, cert.to_openssh().unwrap()).unwrap();
+}
+
+#[test]
+fn ssh_certificate_checks_fold_expired_proxy_command_and_jump_hosts() {
+    let dir = doctor_scratch("ssh-certs");
+    let proxy = dir.join("fake-tsh");
+    fs::write(&proxy, "#!/bin/sh\n").unwrap();
+
+    let cert_path = dir.join("teleport-cert.pub");
+    write_test_cert(&cert_path, true);
+    let missing_cert = dir.join("missing-cert.pub");
+
+    let ssh_config = dir.join("ssh_config");
+    fs::write(
+        &ssh_config,
+        format!(
+            "Host ws\n  HostName ws.internal\n  ProxyCommand {} proxy ssh %r@%h:%p\n  CertificateFile {}\n\
+             Host lab1\n  HostName lab1.internal\n  ProxyJump ws\n\
+             Host direct\n  HostName direct.internal\n  CertificateFile {}\n\
+             Host ignored\n  HostName ignored.internal\n  ProxyCommand {} proxy ssh %r@%h:%p\n  CertificateFile {}\n",
+            proxy.display(),
+            cert_path.display(),
+            missing_cert.display(),
+            proxy.display(),
+            missing_cert.display(),
+        ),
+    )
+    .unwrap();
+
+    let (config, inventory) = crate::Inventory::from_toml(&format!(
+        "[ssh]\nproxy_commands = [{}]\n\
+         [hosts.ws]\naddr = \"ws\"\n\
+         [hosts.lab1]\naddr = \"lab1\"\n\
+         [hosts.direct]\naddr = \"direct\"\n\
+         [hosts.ignored]\naddr = \"ignored\"\ntags = [\"no-exec\"]\n",
+        toml::Value::String(proxy.to_string_lossy().into_owned()),
+    ))
+    .unwrap();
+
+    assert!(
+        super::ssh_certificate_checks_at(&config, None, &ssh_config, 1_500).is_empty(),
+        "valid cert produces no warnings, direct and no-exec hosts ignored"
+    );
+
+    let expired = super::ssh_certificate_checks_at(&config, None, &ssh_config, 2_500);
+    assert_eq!(expired.len(), 1, "{expired:?}");
+    assert_eq!(expired[0].name, "ssh cert");
+    assert_eq!(expired[0].verdict, Verdict::Warn);
+    assert!(expired[0].detail.contains("lab1,ws:"), "{expired:?}");
+    assert!(
+        expired[0].detail.contains(&cert_path.display().to_string()),
+        "{expired:?}"
+    );
+    assert!(expired[0].detail.contains("expired"), "{expired:?}");
+
+    let select = |name: &str| -> Vec<_> {
+        inventory
+            .hosts()
+            .iter()
+            .filter(|host| host.name == name)
+            .cloned()
+            .collect()
+    };
+    assert!(
+        super::ssh_certificate_checks_at(&config, Some(&select("direct")), &ssh_config, 2_500)
+            .is_empty(),
+        "narrowing doctor to a non-ProxyCommand host must skip unrelated expired certs"
+    );
+    let lab_expired =
+        super::ssh_certificate_checks_at(&config, Some(&select("lab1")), &ssh_config, 2_500);
+    assert_eq!(lab_expired.len(), 1, "{lab_expired:?}");
+    assert!(
+        lab_expired[0].detail.starts_with("lab1:"),
+        "{lab_expired:?}"
+    );
+
+    fs::write(
+        &ssh_config,
+        format!(
+            "Host ws\n  HostName ws.internal\n  ProxyCommand {} proxy ssh %r@%h:%p\n  CertificateFile {}\n  CertificateFile {}/\n",
+            proxy.display(),
+            cert_path.display(),
+            cert_path.display(),
+        ),
+    )
+    .unwrap();
+    let trailing_slash = super::ssh_certificate_checks_at(&config, None, &ssh_config, 1_500);
+    assert_eq!(trailing_slash.len(), 1, "{trailing_slash:?}");
+    assert_eq!(trailing_slash[0].verdict, Verdict::Warn);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_certificate_checks_reject_host_certificates() {
+    let dir = doctor_scratch("ssh-host-cert");
+    let proxy = dir.join("fake-tsh");
+    fs::write(&proxy, "#!/bin/sh\n").unwrap();
+    let host_cert_path = dir.join("host-cert.pub");
+    write_test_cert(&host_cert_path, false);
+
+    let ssh_config = dir.join("ssh_config");
+    fs::write(
+        &ssh_config,
+        format!(
+            "Host ws\n  HostName ws.internal\n  ProxyCommand {} proxy ssh %r@%h:%p\n  CertificateFile {}\n",
+            proxy.display(),
+            host_cert_path.display(),
+        ),
+    )
+    .unwrap();
+    let (config, _) = crate::Inventory::from_toml(&format!(
+        "[ssh]\nproxy_commands = [{}]\n[hosts.ws]\naddr = \"ws\"\n",
+        toml::Value::String(proxy.to_string_lossy().into_owned()),
+    ))
+    .unwrap();
+
+    let wrong_type = super::ssh_certificate_checks_at(&config, None, &ssh_config, 1_500);
+    assert_eq!(
+        wrong_type.len(),
+        1,
+        "unexpired host cert must be refused as a user CertificateFile: {wrong_type:?}"
+    );
+    assert_eq!(wrong_type[0].verdict, Verdict::Warn);
+    assert!(
+        wrong_type[0].detail.contains("not a user certificate"),
+        "{:?}",
+        wrong_type[0]
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
